@@ -793,3 +793,4 @@ fn sanitize_query(query: &str) -> String {
         query.to_string()
     }
 }
+

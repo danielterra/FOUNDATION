@@ -1,4 +1,5 @@
 // App-crate OWL façade: re-exports the ontology primitives from foundation-core.
+pub use foundation_core::eavto::query::{RelatedProjectionField, RelatedProjectionRow};
 pub use foundation_core::owl::*;
 
 pub fn with_transaction<T, F>(conn: &mut Connection, operation: F) -> std::result::Result<T, String>
@@ -162,6 +163,81 @@ pub fn get_property_values_page(
     })
 }
 
+pub fn get_backlinks_page(
+    conn: &Connection,
+    object_iri: &str,
+    predicate: &str,
+    source_class_iri: Option<&str>,
+    after: Option<(i64, String)>,
+    limit: usize,
+    snapshot_tx: i64,
+) -> std::result::Result<Vec<(String, i64)>, String> {
+    foundation_core::eavto::query::get_backlinks_page(
+        conn,
+        object_iri,
+        predicate,
+        source_class_iri,
+        after,
+        limit,
+        snapshot_tx,
+    )
+    .map_err(|error| error.to_string())
+}
+
+pub fn get_incoming_relation_page(
+    conn: &Connection,
+    target_iri: &str,
+    link_predicate: &str,
+    source_class_iri: &str,
+    sort_property_iri: &str,
+    sort_direction: &str,
+    after: Option<(String, String)>,
+    total_count_hint: Option<usize>,
+    limit: usize,
+    snapshot_tx: i64,
+) -> std::result::Result<foundation_core::eavto::query::IncomingRelationPage, String> {
+    foundation_core::eavto::query::get_incoming_relation_page(
+        conn,
+        target_iri,
+        link_predicate,
+        source_class_iri,
+        sort_property_iri,
+        sort_direction,
+        after,
+        total_count_hint,
+        limit,
+        snapshot_tx,
+    )
+    .map_err(|error| error.to_string())
+}
+
+pub fn get_related_projection_page(
+    conn: &Connection,
+    parent_iris: &[String],
+    relation_predicate: &str,
+    direction: &str,
+    related_class_iri: &str,
+    order_by_predicate: &str,
+    order_direction: &str,
+    fields: &[RelatedProjectionField],
+    limit_per_parent: usize,
+    snapshot_tx: i64,
+) -> std::result::Result<Vec<RelatedProjectionRow>, String> {
+    foundation_core::eavto::query::get_related_projection_page(
+        conn,
+        parent_iris,
+        relation_predicate,
+        direction,
+        related_class_iri,
+        order_by_predicate,
+        order_direction,
+        fields,
+        limit_per_parent,
+        snapshot_tx,
+    )
+    .map_err(|error| error.to_string())
+}
+
 pub fn get_property_values_as_of(
     conn: &Connection,
     subject: &str,
@@ -287,6 +363,31 @@ pub fn query_by_predicate_object(
         .map(|result| QueryResult {
             triples: result.triples,
         })
+        .map_err(|error| OwlError::DatabaseError(error.to_string()))
+}
+
+pub fn query_by_predicate_literal_value(
+    conn: &Connection,
+    predicate: &str,
+    value: &str,
+) -> Result<QueryResult> {
+    foundation_core::eavto::query::get_by_predicate_literal_value(conn, predicate, value)
+        .map(|result| QueryResult {
+            triples: result.triples,
+        })
+        .map_err(|error| OwlError::DatabaseError(error.to_string()))
+}
+
+pub fn count_literal_values_by_predicate(
+    conn: &Connection,
+    predicate: &str,
+) -> Result<std::collections::HashMap<String, usize>> {
+    foundation_core::eavto::query::get_literal_value_counts_by_predicate(conn, predicate)
+        .map_err(|error| OwlError::DatabaseError(error.to_string()))
+}
+
+pub fn sum_integer_values_by_predicate(conn: &Connection, predicate: &str) -> Result<i64> {
+    foundation_core::eavto::query::sum_integer_values_by_predicate(conn, predicate)
         .map_err(|error| OwlError::DatabaseError(error.to_string()))
 }
 

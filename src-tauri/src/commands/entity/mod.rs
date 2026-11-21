@@ -691,16 +691,9 @@ pub async fn inspector__get_entity(
         &format!("[CMD] inspector__get_entity({entity_id})"),
     );
     let entity_id_log = entity_id.clone();
-    let track_id = entity_id.clone();
-    let executor_clone = executor.inner().clone();
-    tokio::spawn(async move {
-        let _ = executor_clone
-            .write(move |conn| {
-                crate::search::track_access(conn, &track_id);
-                Ok(String::new())
-            })
-            .await;
-    });
+    // Keep the popularity update asynchronous; the central index worker
+    // batches both the persisted counter and the corresponding Tantivy refresh.
+    crate::search::track_access(&entity_id);
 
     let snapshot_tx = executor.current_snapshot_tx().await?;
     let entity_id_for_read = entity_id.clone();

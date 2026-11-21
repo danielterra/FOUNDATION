@@ -51,7 +51,13 @@ export type SemanticRecordsCriteria = {
 };
 
 export type SemanticRecordsSource = { alias: string; label?: string; classIri?: string };
-export type SemanticRecordsRow = { entityIri: string; sourceAlias: string; values: Record<string, BoundPropertyItem[]> };
+export type SemanticRecordsRow = {
+  entityIri: string;
+  sourceAlias: string;
+  values: Record<string, BoundPropertyItem[]>;
+  relatedRecords?: Record<string, Record<string, BoundPropertyItem[]>>;
+  relatedRecordEntityIris?: Record<string, string>;
+};
 export type SemanticRecordsPageState = {
   rows: SemanticRecordsRow[];
   sources: SemanticRecordsSource[];
@@ -59,6 +65,19 @@ export type SemanticRecordsPageState = {
   loading: boolean;
   error: string;
   criteria: SemanticRecordsCriteria;
+};
+
+export type SemanticFileAssetState = {
+  status: 'loading' | 'ready' | 'error';
+  filePath?: string;
+  fileName?: string;
+  mimeType?: string;
+  fileSize?: number;
+};
+
+export type SemanticEntityAvatarState = {
+  status: 'loading' | 'ready' | 'unavailable' | 'error';
+  fileIri?: string;
 };
 
 export type EntityBindingContext = {
@@ -69,6 +88,10 @@ export type EntityBindingContext = {
   getRecords(elementId: string): SemanticRecordsPageState | undefined;
   loadRecords(elementId: string, criteria: SemanticRecordsCriteria, cursor?: string): void;
   retryRecords(elementId: string): void;
+  getFileAsset(entityIri: string): SemanticFileAssetState | undefined;
+  loadFileAsset(entityIri: string): void;
+  getEntityAvatar(entityIri: string): SemanticEntityAvatarState | undefined;
+  loadEntityAvatar(entityIri: string): void;
 };
 
 export const ENTITY_BINDING_CONTEXT = Symbol.for('foundation.semantic-entity-bindings');

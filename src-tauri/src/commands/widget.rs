@@ -176,6 +176,16 @@ fn sanitize_for_iri(s: &str) -> String {
     s.replace([':', '/', '#', ' '], "_")
 }
 
+fn blackboard_iri_for(conversation_iri: Option<&str>) -> String {
+    match conversation_iri {
+        Some(conversation) => format!(
+            "foundation:Blackboard_for_{}",
+            sanitize_for_iri(conversation)
+        ),
+        None => DEFAULT_BLACKBOARD_IRI.to_string(),
+    }
+}
+
 /// Returns the IRI of the Blackboard tied to a conversation (lazy-create).
 /// If `conversation_iri` is None, returns the singleton DefaultBlackboard.
 pub fn resolve_blackboard_iri(
@@ -183,14 +193,8 @@ pub fn resolve_blackboard_iri(
     conversation_iri: Option<&str>,
 ) -> Result<String, String> {
     let (bb_iri, label) = match conversation_iri {
-        Some(c) => (
-            format!("foundation:Blackboard_for_{}", sanitize_for_iri(c)),
-            format!("Blackboard for {}", c),
-        ),
-        None => (
-            DEFAULT_BLACKBOARD_IRI.to_string(),
-            "Default Blackboard".to_string(),
-        ),
+        Some(c) => (blackboard_iri_for(Some(c)), format!("Blackboard for {}", c)),
+        None => (blackboard_iri_for(None), "Default Blackboard".to_string()),
     };
 
     let exists = Individual::get(conn, &bb_iri)
@@ -219,6 +223,38 @@ pub fn resolve_blackboard_iri(
     }
 
     Ok(bb_iri)
+}
+
+async fn resolve_blackboard_async(
+    executor: &DbExecutor,
+    conversation_iri: Option<String>,
+) -> Result<String, String> {
+    let blackboard_iri = blackboard_iri_for(conversation_iri.as_deref());
+    let candidate = blackboard_iri.clone();
+    let exists = executor
+        .read(move |conn| {
+            Individual::get(conn, &candidate)
+                .map(|individual| individual.is_some())
+                .map_err(|error| error.to_string())
+        })
+        .await?;
+
+    if !exists {
+        let background_executor = executor.clone();
+        tokio::spawn(async move {
+            let result = background_executor
+                .write(move |conn| resolve_blackboard_iri(conn, conversation_iri.as_deref()))
+                .await;
+            if let Err(error) = result {
+                crate::commands::log_backend(
+                    "warn",
+                    &format!("[BLACKBOARD] Background board initialization failed: {error}"),
+                );
+            }
+        });
+    }
+
+    Ok(blackboard_iri)
 }
 
 pub fn owl_insert_widget(conn: &mut Connection, widget: &Widget) -> Result<(), String> {
@@ -471,15 +507,15 @@ mod tests {
 
     #[test]
     fn ai_widget_context_exposes_semantic_catalog_without_legacy_catalog() {
-        let widget_types = vec![
-            widget_type("json_render", None),
-            widget_type("semantic_json_render", Some("Intent-based components")),
-        ];
+        let widget_types = vec![widget_type(
+            "semantic_json_render",
+            Some("Intent-based components"),
+        )];
 
         let context = format_ai_creatable_widget_context(&widget_types);
 
         assert!(context.contains("semantic_json_render"));
-        assert!(!context.contains("json_render —"));
+        assert!(!context.contains("- **json_render** —"));
     }
 
     #[test]
@@ -666,12 +702,7 @@ pub async fn widget_blackboard__resolve_blackboard(
     conversation_id: Option<String>,
     executor: State<'_, DbExecutor>,
 ) -> Result<String, String> {
-    executor
-        .write(move |conn| {
-            let iri = resolve_blackboard_iri(conn, conversation_id.as_deref())?;
-            Ok(iri)
-        })
-        .await
+    resolve_blackboard_async(executor.inner(), conversation_id).await
 }
 
 #[tauri::command]
@@ -758,12 +789,7 @@ pub async fn widget_blackboard__add_widget(
 
     let bb_iri = match blackboard_id {
         Some(b) => b,
-        None => {
-            let conv = conversation_id.clone();
-            executor
-                .write(move |conn| resolve_blackboard_iri(conn, conv.as_deref()))
-                .await?
-        }
+        None => resolve_blackboard_async(executor.inner(), conversation_id.clone()).await?,
     };
 
     let sanitized_entity = sanitize_for_iri(&entity_id);

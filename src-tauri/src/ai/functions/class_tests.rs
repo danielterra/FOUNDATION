@@ -223,6 +223,81 @@ fn test_allowed_statuses_accepts_valid_status_with_icon() {
     assert!(result.success, "Expected success, got error: {:?}", result.error);
 }
 
+#[test]
+fn test_class_update_treats_null_optional_parameters_as_omitted() {
+    let mut conn = setup_test_db();
+    store::assert_triples(
+        &mut conn,
+        &[
+            Triple::new(
+                "foundation:TestClass",
+                "rdf:type",
+                Object::Iri("owl:Class".to_string()),
+            ),
+            Triple::new(
+                "foundation:TestClass",
+                "rdfs:label",
+                Object::Literal {
+                    value: "Test Class".to_string(),
+                    datatype: Some("xsd:string".to_string()),
+                    language: None,
+                },
+            ),
+            Triple::new(
+                "foundation:TestClass",
+                "rdfs:subClassOf",
+                Object::Iri("owl:Thing".to_string()),
+            ),
+            Triple::new(
+                "foundation:StatusWithIcon",
+                "rdf:type",
+                Object::Iri("foundation:Status".to_string()),
+            ),
+            Triple::new(
+                "foundation:StatusWithIcon",
+                "rdfs:label",
+                Object::Literal {
+                    value: "Pending".to_string(),
+                    datatype: Some("xsd:string".to_string()),
+                    language: None,
+                },
+            ),
+            Triple::new(
+                "foundation:StatusWithIcon",
+                "foundation:hasIcon",
+                Object::Iri(crate::owl::icon_name_to_iri("hourglass_empty")),
+            ),
+        ],
+        "test",
+    )
+    .unwrap();
+
+    let result = define_class_one(
+        &mut conn,
+        &serde_json::json!({
+            "iri": "foundation:TestClass",
+            "label": null,
+            "icon": null,
+            "super_classes": null,
+            "disjoint_with": null,
+            "all_disjoint_classes": null,
+            "allowed_statuses": ["foundation:StatusWithIcon"],
+            "add_properties": null,
+            "remove_properties": null,
+            "cascade_rules": null,
+            "property_restrictions": null
+        }),
+    );
+
+    assert!(result.success, "Expected nullable optional values to be omitted, got: {:?}", result.error);
+    assert_eq!(
+        crate::owl::get_all_iri_properties(&conn, "foundation:TestClass", "rdfs:subClassOf")
+            .unwrap(),
+        vec!["owl:Thing".to_string()],
+        "Omitted null super_classes must preserve the existing parent"
+    );
+}
+
 // ── remove_properties ────────────────────────────────────────────────────
 
 fn setup_two_concepts_with_shared_property(conn: &mut crate::eavto::Connection) {

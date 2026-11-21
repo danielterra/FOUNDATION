@@ -10,7 +10,8 @@
     "Confirmation",
     "Comparison",
     "Distribution",
-    "Records"
+    "Records",
+    "Transcription"
   ],
   "actionIds": [
     "announce",
@@ -313,8 +314,8 @@
     },
     {
       "id": "Information",
-      "contractVersion": 0,
-      "description": "Organiza informação relacionada em linhas e colunas deliberadas. O primeiro filho recebe hierarquia visual primária, os grupos usam uma superfície semântica compartilhada, descrições ficam subordinadas e um único valor ligado usa o título como rótulo.",
+      "contractVersion": 1,
+      "description": "Organiza informação relacionada em linhas e colunas deliberadas. Pode atribuir uma extensão de colunas a cada filho, na ordem declarada, para composições como conversa principal e fatos laterais. O primeiro filho recebe hierarquia visual primária, os grupos usam uma superfície semântica compartilhada, descrições ficam subordinadas e um único valor ligado usa o título como rótulo.",
       "propsSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -354,6 +355,15 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 6
+              },
+              "childSpans": {
+                "maxItems": 12,
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 6
+                }
               }
             },
             "required": [
@@ -782,7 +792,7 @@
     },
     {
       "id": "Records",
-      "contractVersion": 1,
+      "contractVersion": 3,
       "description": "Permite inspecionar uma coleção estruturada, comparar seus campos e refinar o conjunto com filtros, ordenação e paginação, sem ocultar registros.",
       "propsSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -911,6 +921,16 @@
                       "label": {
                         "type": "string"
                       },
+                      "direction": {
+                        "type": "string",
+                        "enum": [
+                          "incoming"
+                        ]
+                      },
+                      "classIri": {
+                        "type": "string",
+                        "minLength": 1
+                      },
                       "fields": {
                         "type": "object",
                         "propertyNames": {
@@ -919,6 +939,415 @@
                         "additionalProperties": {
                           "type": "string",
                           "minLength": 1
+                        }
+                      },
+                      "relatedRecords": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "alias": {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            "classIri": {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            "propertyIri": {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            "direction": {
+                              "type": "string",
+                              "enum": [
+                                "incoming",
+                                "outgoing"
+                              ]
+                            },
+                            "fields": {
+                              "type": "object",
+                              "propertyNames": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "additionalProperties": {
+                                "type": "string",
+                                "minLength": 1
+                              }
+                            },
+                            "cardinality": {
+                              "type": "string",
+                              "enum": [
+                                "latest"
+                              ]
+                            },
+                            "orderBy": {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            "order": {
+                              "type": "string",
+                              "enum": [
+                                "asc",
+                                "desc"
+                              ]
+                            },
+                            "limit": {
+                              "type": "number",
+                              "const": 1
+                            }
+                          },
+                          "required": [
+                            "alias",
+                            "classIri",
+                            "propertyIri",
+                            "direction",
+                            "fields",
+                            "cardinality",
+                            "orderBy",
+                            "order",
+                            "limit"
+                          ],
+                          "additionalProperties": false
+                        }
+                      },
+                      "membershipWatch": {
+                        "type": "object",
+                        "properties": {
+                          "classIri": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "predicate": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "objectBinding": {
+                            "type": "object",
+                            "properties": {
+                              "source": {
+                                "type": "string",
+                                "const": "entity"
+                              },
+                              "propertyIri": {
+                                "type": "string",
+                                "minLength": 1
+                              }
+                            },
+                            "required": [
+                              "source",
+                              "propertyIri"
+                            ],
+                            "additionalProperties": false
+                          }
+                        },
+                        "required": [
+                          "classIri",
+                          "predicate",
+                          "objectBinding"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": [
+                      "source",
+                      "propertyIri",
+                      "alias",
+                      "fields"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "sources"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "description": "Bindings declarados no elemento JSON, ao lado de type/props. O valor é lido da entidade em foundation:rendersEntity e nunca copiado para specSource."
+        }
+      },
+      "slots": []
+    },
+    {
+      "id": "Transcription",
+      "contractVersion": 5,
+      "description": "Apresenta mensagens como uma conversa cronológica, com remetente, horário, conteúdo e mídia vinculados ao vivo à ontologia; em grupos, cada mensagem identifica quem a enviou. Por padrão abre na janela das mensagens mais recentes; páginas anteriores são inseridas antes mantendo a ordem cronológica.",
+      "propsSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "columns": {
+            "minItems": 2,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "label": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "valueType": {
+                  "type": "string",
+                  "enum": [
+                    "text",
+                    "number",
+                    "currency",
+                    "percentage",
+                    "date",
+                    "date_time",
+                    "reference"
+                  ]
+                },
+                "unit": {
+                  "type": "string"
+                },
+                "sortable": {
+                  "type": "boolean"
+                },
+                "filterOperators": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "equals",
+                      "contains",
+                      "gt",
+                      "gte",
+                      "lt",
+                      "lte"
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "id",
+                "label",
+                "valueType"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "defaultSort": {
+            "type": "object",
+            "properties": {
+              "columnId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "direction": {
+                "type": "string",
+                "enum": [
+                  "asc",
+                  "desc"
+                ]
+              }
+            },
+            "required": [
+              "columnId",
+              "direction"
+            ],
+            "additionalProperties": false
+          },
+          "initialWindow": {
+            "default": "latest",
+            "type": "string",
+            "enum": [
+              "latest",
+              "earliest"
+            ]
+          },
+          "senderColumn": {
+            "type": "string",
+            "minLength": 1
+          },
+          "timestampColumn": {
+            "type": "string",
+            "minLength": 1
+          },
+          "contentColumn": {
+            "type": "string",
+            "minLength": 1
+          },
+          "mediaColumn": {
+            "type": "string"
+          },
+          "mediaTypeColumn": {
+            "type": "string"
+          },
+          "mediaStatusColumn": {
+            "type": "string"
+          },
+          "extractionStatusColumn": {
+            "type": "string"
+          },
+          "payloadTypeColumn": {
+            "type": "string"
+          },
+          "ingestionStatus": {
+            "type": "object",
+            "properties": {
+              "sourceAlias": {
+                "type": "string",
+                "minLength": 1
+              },
+              "field": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "sourceAlias",
+              "field"
+            ],
+            "additionalProperties": false
+          },
+          "pageSize": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "emptyMessage": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "columns",
+          "defaultSort",
+          "initialWindow",
+          "senderColumn",
+          "timestampColumn",
+          "contentColumn"
+        ],
+        "additionalProperties": false,
+        "x-foundation-element-bindings": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "messages": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "object",
+              "properties": {
+                "sources": {
+                  "minItems": 1,
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "source": {
+                        "type": "string",
+                        "const": "entity"
+                      },
+                      "propertyIri": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "alias": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "label": {
+                        "type": "string"
+                      },
+                      "direction": {
+                        "type": "string",
+                        "enum": [
+                          "incoming"
+                        ]
+                      },
+                      "classIri": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "fields": {
+                        "type": "object",
+                        "propertyNames": {
+                          "type": "string"
+                        },
+                        "additionalProperties": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      },
+                      "relatedRecords": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "alias": {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            "classIri": {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            "propertyIri": {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            "direction": {
+                              "type": "string",
+                              "enum": [
+                                "incoming",
+                                "outgoing"
+                              ]
+                            },
+                            "fields": {
+                              "type": "object",
+                              "propertyNames": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "additionalProperties": {
+                                "type": "string",
+                                "minLength": 1
+                              }
+                            },
+                            "cardinality": {
+                              "type": "string",
+                              "enum": [
+                                "latest"
+                              ]
+                            },
+                            "orderBy": {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            "order": {
+                              "type": "string",
+                              "enum": [
+                                "asc",
+                                "desc"
+                              ]
+                            },
+                            "limit": {
+                              "type": "number",
+                              "const": 1
+                            }
+                          },
+                          "required": [
+                            "alias",
+                            "classIri",
+                            "propertyIri",
+                            "direction",
+                            "fields",
+                            "cardinality",
+                            "orderBy",
+                            "order",
+                            "limit"
+                          ],
+                          "additionalProperties": false
                         }
                       },
                       "membershipWatch": {
@@ -1407,6 +1836,115 @@
                     "description": "foundation:transactionDescription",
                     "amount": "foundation:transactionAmount"
                   }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "Transcription": {
+      "root": "conversation",
+      "elements": {
+        "conversation": {
+          "type": "Transcription",
+          "children": [],
+          "props": {
+            "title": "Conversa",
+            "columns": [
+              {
+                "id": "sender",
+                "label": "Remetente",
+                "valueType": "reference"
+              },
+              {
+                "id": "timestamp",
+                "label": "Horário",
+                "valueType": "date_time",
+                "sortable": true
+              },
+              {
+                "id": "content",
+                "label": "Mensagem",
+                "valueType": "text"
+              },
+              {
+                "id": "media",
+                "label": "Mídia",
+                "valueType": "reference"
+              },
+              {
+                "id": "mediaType",
+                "label": "Tipo de mídia",
+                "valueType": "text"
+              },
+              {
+                "id": "mediaStatus",
+                "label": "Estado da mídia",
+                "valueType": "text"
+              },
+              {
+                "id": "extractionStatus",
+                "label": "Estado do conteúdo",
+                "valueType": "text"
+              },
+              {
+                "id": "payloadType",
+                "label": "Tipo de mensagem",
+                "valueType": "text"
+              }
+            ],
+            "defaultSort": {
+              "columnId": "timestamp",
+              "direction": "asc"
+            },
+            "initialWindow": "latest",
+            "senderColumn": "sender",
+            "timestampColumn": "timestamp",
+            "contentColumn": "content",
+            "mediaColumn": "media",
+            "mediaTypeColumn": "mediaType",
+            "mediaStatusColumn": "mediaStatus",
+            "extractionStatusColumn": "extractionStatus",
+            "payloadTypeColumn": "payloadType",
+            "ingestionStatus": {
+              "sourceAlias": "ingestion",
+              "field": "status"
+            },
+            "pageSize": 25
+          },
+          "bindings": {
+            "messages": {
+              "sources": [
+                {
+                  "source": "entity",
+                  "alias": "messages",
+                  "propertyIri": "foundation:exampleConversationMessages",
+                  "fields": {
+                    "sender": "foundation:exampleSender",
+                    "timestamp": "foundation:exampleTimestamp",
+                    "content": "foundation:exampleContent",
+                    "media": "foundation:exampleMedia",
+                    "mediaType": "foundation:exampleMediaType",
+                    "mediaStatus": "foundation:exampleMediaStatus",
+                    "extractionStatus": "foundation:exampleExtractionStatus",
+                    "payloadType": "foundation:examplePayloadType"
+                  },
+                  "relatedRecords": [
+                    {
+                      "alias": "ingestion",
+                      "classIri": "foundation:IngestionItem",
+                      "propertyIri": "foundation:ingestionSourceEntity",
+                      "direction": "incoming",
+                      "fields": {
+                        "status": "foundation:ingestionItemStatus"
+                      },
+                      "cardinality": "latest",
+                      "orderBy": "foundation:ingestionReceivedAt",
+                      "order": "desc",
+                      "limit": 1
+                    }
+                  ]
                 }
               ]
             }

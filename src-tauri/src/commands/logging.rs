@@ -44,9 +44,5 @@ pub fn get_log_file_path_command() -> Result<String, String> {
 
 #[tauri::command]
 pub fn clear_logs() -> Result<(), String> {
-    let log_path = crate::diagnostics::get_log_file_path()?;
-    if log_path.exists() {
-        std::fs::remove_file(&log_path).map_err(|e| format!("Failed to clear log file: {}", e))?;
-    }
-    Ok(())
+    crate::log_retention::clear_logs()
 }

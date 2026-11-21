@@ -1713,6 +1713,20 @@ mod setup_ai_mode_tests {
         service
             .assert_without_icon(conn, "foundation:AIAPIService", "Test service", "test")
             .unwrap();
+        crate::eavto::store::assert_triples(
+            conn,
+            &[Triple::new(
+                iri,
+                "foundation:aiAuthenticationMode",
+                Object::Literal {
+                    value: "api_key".to_string(),
+                    datatype: Some("xsd:string".to_string()),
+                    language: None,
+                },
+            )],
+            "test",
+        )
+        .unwrap();
         if let Some(endpoint) = endpoint {
             crate::eavto::store::assert_triples(
                 conn,
@@ -1755,6 +1769,20 @@ mod setup_ai_mode_tests {
         Individual::new(iri)
             .assert_without_icon(conn, "foundation:AIAPIService", "Test service", "test")
             .unwrap();
+        crate::eavto::store::assert_triples(
+            conn,
+            &[Triple::new(
+                iri,
+                "foundation:aiAuthenticationMode",
+                Object::Literal {
+                    value: "api_key".to_string(),
+                    datatype: Some("xsd:string".to_string()),
+                    language: None,
+                },
+            )],
+            "test",
+        )
+        .unwrap();
         crate::eavto::store::assert_triples(
             conn,
             &[Triple::new(

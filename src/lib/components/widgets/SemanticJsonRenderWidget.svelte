@@ -7,15 +7,18 @@
   import WidgetContainer from './WidgetContainer.svelte';
   import { Button } from '$lib/components/ui/button';
   import { registry } from '$lib/json-render/semantic/registry';
-import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticSpecLoadError, isSemanticRequestCurrent, partitionSemanticComponentCompatibility, resolveSemanticRefreshSnapshot, resolveSemanticWidgetSource, semanticComponentContractVersionMap, semanticPaginationAdvanced, semanticWidgetEventAction, semanticWidgetLoadIdentity, shouldContinueSemanticPagination, shouldReloadSemanticTemplate, SEMANTIC_COMPONENT_CONTRACT_VERSIONS, type SemanticComponentCompatibility } from '$lib/json-render/semantic/runtimeSpec';
+import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticSpecLoadError, isSemanticRequestCurrent, matchesSemanticRelatedRecordMembership, mergeTranscriptionPage, partitionSemanticComponentCompatibility, resolveSemanticRefreshSnapshot, resolveSemanticWidgetSource, resolveTranscriptionPageSort, semanticComponentContractVersionMap, semanticPaginationAdvanced, semanticWidgetEventAction, semanticWidgetLoadIdentity, shouldContinueSemanticPagination, shouldReloadSemanticTemplate, SEMANTIC_COMPONENT_CONTRACT_VERSIONS, type SemanticComponentCompatibility } from '$lib/json-render/semantic/runtimeSpec';
   import { validateSemanticSpec } from '$lib/json-render/semantic/spec';
   import type { SemanticBindingRequest } from '$lib/json-render/semantic/runtimeSpec';
+  import { onDevInvokeReady } from '$lib/devInvokeReadiness';
   import {
     ENTITY_BINDING_CONTEXT,
     type BoundPropertyItem,
     type BoundPropertyState,
     type EntityBindingContext,
     type SemanticRecordsCriteria,
+    type SemanticEntityAvatarState,
+    type SemanticFileAssetState,
     type SemanticRecordsPageState,
     type SemanticRecordsRow,
   } from '$lib/json-render/semantic/entityBindingContext';
@@ -55,7 +58,20 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
     alias: string;
     label?: string;
     propertyIri: string;
+    direction?: 'incoming';
+    classIri?: string;
     fields: Record<string, string>;
+    relatedRecords?: Array<{
+      alias: string;
+      classIri: string;
+      propertyIri: string;
+      direction: 'incoming' | 'outgoing';
+      fields: Record<string, string>;
+      cardinality: 'latest';
+      orderBy: string;
+      order: 'asc' | 'desc';
+      limit: 1;
+    }>;
     membershipWatch?: { classIri: string; predicate: string; objectBinding: { propertyIri: string } };
   };
   type RecordsBinding = { sources: RecordsSourceBinding[] };
@@ -63,7 +79,7 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
     entityIri: string;
     snapshotTx: number;
     sources: Array<{ alias: string; sourceClassIri?: string }>;
-    rows: Array<{ entityIri: string; sourceAlias: string; values: Record<string, SnapshotItem[]> }>;
+    rows: Array<{ entityIri: string; sourceAlias: string; values: Record<string, SnapshotItem[]>; relatedRecords?: Record<string, Record<string, SnapshotItem[]>>; relatedRecordEntityIris?: Record<string, string> }>;
     pageInfo: { returnedCount: number; totalCount: number; hasMore: boolean; nextCursor?: string };
   };
 
@@ -86,6 +102,8 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
   let compatibility = $derived(partitionSemanticComponentCompatibility(componentCompatibility));
   let bindingStates = $state<Record<string, BoundPropertyState>>({});
   let recordsStates = $state<Record<string, SemanticRecordsPageState>>({});
+  let fileAssetStates = $state<Record<string, SemanticFileAssetState>>({});
+  let entityAvatarStates = $state<Record<string, SemanticEntityAvatarState>>({});
   const recordsRequestGeneration: Record<string, number> = {};
   let sourceEntityIri = '';
   let sourceSnapshotTx = 0;
@@ -130,6 +148,10 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
       const current = recordsStates[elementId];
       if (current) void loadRecordsPage(elementId, current.criteria);
     },
+    getFileAsset: (entityIri) => fileAssetStates[entityIri],
+    loadFileAsset: (entityIri) => { void loadFileAsset(entityIri); },
+    getEntityAvatar: (entityIri) => entityAvatarStates[entityIri],
+    loadEntityAvatar: (entityIri) => { void loadEntityAvatar(entityIri); },
   };
   setContext(ENTITY_BINDING_CONTEXT, entityBindingContext);
   setContext(SEMANTIC_COMPONENT_CONTRACT_VERSIONS, componentContractVersions);
@@ -157,13 +179,15 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
       watchedPredicates: Object.values(bindingTargets).flat(),
     });
     const changedRecordMembership = event.type === 'joined-set'
-      && getRecordsBindings().some(({ sources }) => sources.some(({ membershipWatch }) => {
-        if (!membershipWatch
-          || membershipWatch.classIri !== event.classIri
-          || membershipWatch.predicate !== event.predicate
-          || !event.objectValue) return false;
-        return (bindingStates[membershipWatch.objectBinding.propertyIri]?.items ?? [])
-          .some((item) => item.isObjectProperty && item.value === event.objectValue);
+      && getRecordsBindings().some(({ sources }) => sources.some((source) => {
+        const membershipWatch = source.membershipWatch;
+        if (membershipWatch
+          && membershipWatch.classIri === event.classIri
+          && membershipWatch.predicate === event.predicate
+          && event.objectValue
+          && (bindingStates[membershipWatch.objectBinding.propertyIri]?.items ?? [])
+            .some((item) => item.isObjectProperty && item.value === event.objectValue)) return true;
+        return matchesSemanticRelatedRecordMembership([source], Object.values(recordsStates).flatMap((state) => state.rows), event);
       }));
     if (action === 'ignore' && changedRecordMembership) {
       void refreshSourceSnapshot(event.tx);
@@ -228,11 +252,68 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
     return jsonProperties(entity).find((property) => property.property === iri)?.value ?? '';
   }
 
+  async function loadFileAsset(entityIri: string) {
+    const current = fileAssetStates[entityIri];
+    if (current?.status === 'loading' || current?.status === 'ready') return;
+    fileAssetStates[entityIri] = { status: 'loading' };
+    try {
+      const raw = await invoke<string>('inspector__get_entity', { entityId: entityIri });
+      const file = JSON.parse(raw) as EntityData;
+      const filePath = readProperty(file, 'foundation:filePath');
+      const fileName = readProperty(file, 'foundation:fileName') || file.label || 'Arquivo';
+      const fileType = readProperty(file, 'foundation:hasFileType');
+      const fileSize = Number(readProperty(file, 'foundation:fileSize')) || undefined;
+      const extensionMimeTypes: Record<string, string> = {
+        jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp',
+        bmp: 'image/bmp', svg: 'image/svg+xml', mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime',
+        mp3: 'audio/mpeg', ogg: 'audio/ogg', opus: 'audio/ogg', m4a: 'audio/mp4', aac: 'audio/aac',
+        pdf: 'application/pdf',
+      };
+      const fileTypeMimeTypes: Record<string, string> = {
+        'foundation:FileType_JPEG': 'image/jpeg', 'foundation:FileType_JPG': 'image/jpeg',
+        'foundation:FileType_PNG': 'image/png', 'foundation:FileType_GIF': 'image/gif',
+        'foundation:FileType_WEBP': 'image/webp', 'foundation:FileType_BMP': 'image/bmp',
+        'foundation:FileType_SVG': 'image/svg+xml', 'foundation:FileType_PDF': 'application/pdf',
+      };
+      const extension = fileName.split('.').pop()?.toLocaleLowerCase() ?? '';
+      fileAssetStates[entityIri] = {
+        status: filePath ? 'ready' : 'error',
+        filePath,
+        fileName,
+        fileSize,
+        mimeType: extensionMimeTypes[extension] ?? fileTypeMimeTypes[fileType] ?? 'application/octet-stream',
+      };
+    } catch (error) {
+      console.warn('[SemanticJsonRenderWidget] Could not resolve message attachment:', { entityIri, error });
+      fileAssetStates[entityIri] = { status: 'error' };
+    }
+  }
+
+  async function loadEntityAvatar(entityIri: string) {
+    const current = entityAvatarStates[entityIri];
+    if (current) return;
+    entityAvatarStates[entityIri] = { status: 'loading' };
+    try {
+      const raw = await invoke<string>('inspector__get_entity', { entityId: entityIri });
+      const entity = JSON.parse(raw) as EntityData;
+      const profileImage = jsonProperties(entity).find((property) => property.property === 'foundation:profileImage');
+      if (!profileImage?.isObjectProperty || !profileImage.value) {
+        entityAvatarStates[entityIri] = { status: 'unavailable' };
+        return;
+      }
+      entityAvatarStates[entityIri] = { status: 'ready', fileIri: profileImage.value };
+      void loadFileAsset(profileImage.value);
+    } catch (error) {
+      console.warn('[SemanticJsonRenderWidget] Could not resolve sender profile image:', { entityIri, error });
+      entityAvatarStates[entityIri] = { status: 'error' };
+    }
+  }
+
   function extractBindings(parsed: RuntimeSpec) {
     const requests: SemanticBindingRequest[] = [];
     for (const [elementId, element] of Object.entries(parsed.elements)) {
       for (const [target, binding] of Object.entries(element.bindings ?? {})) {
-        if (element.type === 'Records' && target === 'records') {
+        if ((element.type === 'Records' && target === 'records') || (element.type === 'Transcription' && target === 'messages')) {
           const recordsBinding = binding as unknown as RecordsBinding;
           for (const source of recordsBinding.sources ?? []) {
             if (source.membershipWatch?.objectBinding.propertyIri) {
@@ -271,16 +352,28 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
     const snapshots = [templateSnapshotTx, sourceSnapshotTx].filter((tx) => tx > 0);
     const sinceTx = snapshots.length ? Math.min(...snapshots) : 0;
     const recordsBindings = getRecordsBindings();
+    const incomingSourceAliases = new Set(recordsBindings.flatMap(({ sources }) => sources.filter((source) => source.direction === 'incoming').map((source) => source.alias)));
     const recordsSourceTypes = [...new Set([
-      ...Object.values(recordsStates).flatMap((state) => state.sources.map((source) => source.classIri ?? '')),
+      ...Object.values(recordsStates).flatMap((state) => state.sources.filter((source) => !incomingSourceAliases.has(source.alias)).map((source) => source.classIri ?? '')),
+      ...recordsBindings.flatMap(({ sources }) => sources.filter((source) => source.direction !== 'incoming').map((source) => source.classIri ?? '')),
       ...recordsBindings.flatMap(({ sources }) => sources.map((source) => source.membershipWatch?.classIri ?? '')),
     ])].filter(Boolean).sort();
     const creationQueries = recordsBindings.flatMap(({ sources }) => sources.flatMap((source) => {
+      const sourceRows = Object.values(recordsStates).flatMap((state) => state.rows.filter((row) => row.sourceAlias === source.alias));
+      if (source.direction === 'incoming' && source.classIri) {
+        return [
+          { classIri: source.classIri, predicate: source.propertyIri, objectValue: sourceEntityIri },
+          ...(source.relatedRecords ?? []).filter((related) => related.direction === 'incoming').flatMap((related) =>
+            sourceRows.map((row) => ({ classIri: related.classIri, predicate: related.propertyIri, objectValue: row.entityIri }))),
+        ];
+      }
       const watch = source.membershipWatch;
-      if (!watch) return [];
-      return (bindingStates[watch.objectBinding.propertyIri]?.items ?? [])
+      const membershipQueries = !watch ? [] : (bindingStates[watch.objectBinding.propertyIri]?.items ?? [])
         .filter((item) => item.isObjectProperty)
         .map((item) => ({ classIri: watch.classIri, predicate: watch.predicate, objectValue: item.value }));
+      const relatedQueries = (source.relatedRecords ?? []).filter((related) => related.direction === 'incoming').flatMap((related) =>
+        sourceRows.map((row) => ({ classIri: related.classIri, predicate: related.propertyIri, objectValue: row.entityIri })));
+      return [...membershipQueries, ...relatedQueries];
     }));
     const replayKey = JSON.stringify([sortedIris, recordsSourceTypes, creationQueries, sinceTx]);
     if (replayKey === subscriptionReplayKey) return;
@@ -324,13 +417,17 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
     };
     try {
       const columns = (spec?.elements[elementId]?.props?.columns as Array<{ id: string }> | undefined) ?? [];
+      const element = spec?.elements[elementId];
+      const isTranscription = element?.type === 'Transcription';
+      const initialWindow = element?.props?.initialWindow === 'earliest' ? 'earliest' : 'latest';
+      const requestSort = isTranscription ? resolveTranscriptionPageSort(criteria.sort, initialWindow) : criteria.sort;
       const raw = await invoke<string>('widget_inspector__get_entity_records_page', {
         request: {
           entityIri: sourceEntityIri,
           snapshotTx: sourceSnapshotTx,
-          sources: recordsBinding.sources.map(({ source, alias, propertyIri, fields, membershipWatch }) => ({ source, alias, propertyIri, fields, membershipWatch })),
+          sources: recordsBinding.sources,
           filters: criteria.filters,
-          sort: criteria.sort,
+          sort: requestSort,
           pageSize: Number(spec?.elements[elementId]?.props?.pageSize ?? 25),
           cursor,
         },
@@ -341,15 +438,34 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
         entityIri: row.entityIri,
         sourceAlias: row.sourceAlias,
         values: Object.fromEntries(columns.map(({ id }) => [id, normalizeSnapshotItems(row.values[id] ?? [])])),
+        relatedRecords: Object.fromEntries(Object.entries(row.relatedRecords ?? {}).map(([alias, fields]) => [
+          alias,
+          Object.fromEntries(Object.entries(fields).map(([field, items]) => [field, normalizeSnapshotItems(items)])),
+        ])),
+        relatedRecordEntityIris: row.relatedRecordEntityIris ?? {},
       }));
       recordsStates[elementId] = {
-        rows: cursor ? [...(previousState?.rows ?? []), ...rows] : rows,
+        rows: isTranscription
+          ? mergeTranscriptionPage(cursor ? previousState?.rows ?? [] : [], rows, Boolean(cursor), initialWindow)
+          : cursor ? [...(previousState?.rows ?? []), ...rows] : rows,
         sources: recordsBinding.sources.map(({ alias, label }) => ({ alias, label, classIri: response.sources?.find((source) => source.alias === alias)?.sourceClassIri })),
         pageInfo: response.pageInfo,
         loading: false,
         error: '',
         criteria,
       };
+      if (isTranscription) {
+        const senderColumn = String(element?.props?.senderColumn ?? '');
+        const mediaColumn = String(element?.props?.mediaColumn ?? '');
+        for (const row of rows) {
+          for (const sender of row.values[senderColumn] ?? []) {
+            if (sender.isObjectProperty) void loadEntityAvatar(sender.value);
+          }
+          for (const attachment of row.values[mediaColumn] ?? []) {
+            if (attachment.isObjectProperty) void loadFileAsset(attachment.value);
+          }
+        }
+      }
       syncReferenceSubscriptions();
     } catch (error) {
       if (recordsRequestGeneration[elementId] !== requestGeneration) return;
@@ -474,7 +590,7 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
         current = next;
       }
     }));
-    const recordElements = Object.entries(spec?.elements ?? {}).filter(([, element]) => element.type === 'Records');
+    const recordElements = Object.entries(spec?.elements ?? {}).filter(([, element]) => element.type === 'Records' || element.type === 'Transcription');
     await Promise.all(recordElements.map(([elementId, element]) => {
       const criteria = recordsStates[elementId]?.criteria ?? {
         filters: [],
@@ -515,6 +631,7 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
       ...state.items.flatMap((item) => (item.projectedProperties ?? []).flatMap((page) => page.items.filter((child) => child.isObjectProperty).map((child) => child.value))),
     ]).concat(Object.values(recordsStates).flatMap((state) => [
       ...state.rows.map((row) => row.entityIri),
+      ...state.rows.flatMap((row) => Object.values(row.relatedRecordEntityIris ?? {})),
       ...state.rows.flatMap((row) => Object.values(row.values).flat().filter((item) => item.isObjectProperty).map((item) => item.value)),
     ])));
     setSubscriptionIris();
@@ -659,7 +776,7 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
       bindingTargets = runtime.bindingTargets;
       spec = runtime.spec;
       setSubscriptionIris();
-      const initialRecords = Object.entries(runtime.spec.elements).filter(([, element]) => element.type === 'Records');
+      const initialRecords = Object.entries(runtime.spec.elements).filter(([, element]) => element.type === 'Records' || element.type === 'Transcription');
       for (const [elementId, element] of initialRecords) {
         const criteria = { filters: [], sort: (element.props?.defaultSort as SemanticRecordsCriteria['sort']) ?? { columnId: '', direction: 'desc' as const } };
         void loadRecordsPage(elementId, criteria);
@@ -702,7 +819,17 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
   onMount(() => {
     mounted = true;
     activeLoadIdentity = semanticWidgetLoadIdentity(entityId, specTemplateIri);
+    const unlistenDevInvokeReady = onDevInvokeReady(() => {
+      if (spec) return;
+      console.info('[SemanticJsonRenderWidget] Dev bridge is ready; retrying specification load:', {
+        widgetId,
+        entityId,
+        specTemplateIri,
+      });
+      void loadSpec(true);
+    });
     void loadSpec(true);
+    return unlistenDevInvokeReady;
   });
 
   $effect(() => {

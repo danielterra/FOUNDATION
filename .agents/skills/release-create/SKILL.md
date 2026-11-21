@@ -5,6 +5,10 @@ description: "Creates a new FOUNDATION release — bumps version, updates CHANGE
 
 # Release FOUNDATION
 
+## Specialist guidance
+
+Follow `.agents/guidance/devops.md` for branch, tag, build, and deployment constraints.
+
 ## Current Version
 Execute `grep '^version' src-tauri/Cargo.toml | head -1`.
 ## Recent Commits (since last tag)

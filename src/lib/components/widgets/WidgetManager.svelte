@@ -19,10 +19,10 @@
   import NotificationCenterWidget from './NotificationCenterWidget.svelte';
   import AICallHistoryWidget from './AICallHistoryWidget.svelte';
   import EmailViewerWidget from './EmailViewerWidget.svelte';
-  import JsonRenderWidget from './JsonRenderWidget.svelte';
   import SemanticJsonRenderWidget from './SemanticJsonRenderWidget.svelte';
   import WidgetSidebar from './WidgetSidebar.svelte';
   import { openEntity } from '$lib/blackboard';
+  import { getDevInvokeConnectionGeneration, isDevInvokeConnected, onDevInvokeReady } from '$lib/devInvokeReadiness';
 
   let { activeBlackboardIri = null, activeConversationIri = null } = $props();
 
@@ -36,7 +36,33 @@
 
   let widgets = $state([]);
   let unlisteners = [];
+  let unlistenDevInvokeReady = null;
   let widgetLoadRequestId = 0;
+  let waitingForWidgetLoad = false;
+  let waitingForWidgetListeners = false;
+  let widgetListenerRetryGeneration = -1;
+  let widgetListenerRegistration = null;
+  const widgetLoadRetryGenerationByBoard = new Map();
+
+  function retryWidgetLoadAfterBridgeReadiness(blackboardIri) {
+    if (!waitingForWidgetLoad || !blackboardIri || !isDevInvokeConnected()) return;
+
+    const connectionGeneration = getDevInvokeConnectionGeneration();
+    if (widgetLoadRetryGenerationByBoard.get(blackboardIri) === connectionGeneration) return;
+
+    widgetLoadRetryGenerationByBoard.set(blackboardIri, connectionGeneration);
+    void loadWidgets(blackboardIri, true);
+  }
+
+  function retryWidgetListenersAfterBridgeReadiness() {
+    if (!waitingForWidgetListeners || !isDevInvokeConnected()) return;
+
+    const connectionGeneration = getDevInvokeConnectionGeneration();
+    if (widgetListenerRetryGeneration === connectionGeneration) return;
+
+    widgetListenerRetryGeneration = connectionGeneration;
+    void registerWidgetListeners();
+  }
   let managerDestroyed = false;
   let draggedWidget = $state(null);
   let dragOffset = $state({ x: 0, y: 0 });
@@ -89,24 +115,35 @@
       .catch(() => {});
   });
 
-  async function loadWidgets(blackboardIri) {
+  async function loadWidgets(blackboardIri, afterDevInvokeReady = false) {
     const requestId = ++widgetLoadRequestId;
     if (!blackboardIri) {
       widgets = [];
+      waitingForWidgetLoad = false;
       return;
     }
     try {
+      if (afterDevInvokeReady) {
+        console.info('Reloading blackboard widgets after the dev bridge connected:', { blackboardIri, requestId });
+      }
       const result = await invoke('widget_blackboard__get_widgets', { blackboardId: blackboardIri });
       if (requestId !== widgetLoadRequestId || blackboardIri !== activeBlackboardIri) return;
+      waitingForWidgetLoad = false;
+      widgetLoadRetryGenerationByBoard.delete(blackboardIri);
       widgets = result.map((w, index) => ({
         ...w,
         zIndex: BASE_WIDGET_Z_INDEX + index
       }));
+      if (afterDevInvokeReady) {
+        console.info('Blackboard widgets reloaded after the dev bridge connected:', { blackboardIri, count: widgets.length });
+      }
       topZIndex = Math.max(BASE_WIDGET_Z_INDEX, ...widgets.map(w => w.zIndex));
 
     } catch (error) {
       if (requestId !== widgetLoadRequestId || blackboardIri !== activeBlackboardIri) return;
+      waitingForWidgetLoad = true;
       console.error('Failed to load widgets:', error);
+      retryWidgetLoadAfterBridgeReadiness(blackboardIri);
     }
   }
 
@@ -415,6 +452,57 @@
     for (const unlisten of listeners) unlisten();
   }
 
+  async function registerWidgetListeners() {
+    if (managerDestroyed || unlisteners.length) return;
+    if (widgetListenerRegistration) return widgetListenerRegistration;
+
+    widgetListenerRegistration = (async () => {
+      const registrations = await Promise.allSettled([
+        listen('widget-added', handleWidgetAdded),
+        listen('widget-removed', handleWidgetRemoved),
+        listen('widgets-cleared', handleWidgetsCleared),
+      ]);
+      const registeredListeners = registrations
+        .filter((registration) => registration.status === 'fulfilled')
+        .map((registration) => registration.value);
+      const failedRegistration = registrations.find((registration) => registration.status === 'rejected');
+
+      if (managerDestroyed) {
+        removeListeners(registeredListeners);
+        return;
+      }
+      if (failedRegistration) {
+        removeListeners(registeredListeners);
+        waitingForWidgetListeners = true;
+        console.error('Failed to subscribe to widget lifecycle events:', failedRegistration.reason);
+        retryWidgetListenersAfterBridgeReadiness();
+        return;
+      }
+
+      waitingForWidgetListeners = false;
+      widgetListenerRetryGeneration = -1;
+      unlisteners = registeredListeners;
+    })().finally(() => {
+      widgetListenerRegistration = null;
+    });
+
+    return widgetListenerRegistration;
+  }
+
+  async function loadWidgetDefinitions() {
+    try {
+      const defs = await invoke('widget_blackboard__list_widget_definitions', { classIri: null });
+      for (const definition of defs) {
+        widgetTypeInfo.set(definition.widget_type, {
+          description: definition.description,
+          icon: definition.icon,
+        });
+      }
+    } catch (error) {
+      console.error('Failed to load widget definitions:', error);
+    }
+  }
+
   function updateMotionPreference() {
     reducedMotion = motionPreference?.matches ?? false;
   }
@@ -424,28 +512,16 @@
     updateMotionPreference();
     motionPreference.addEventListener('change', updateMotionPreference);
 
-    const registeredListeners = await Promise.all([
-      listen('widget-added', handleWidgetAdded),
-      listen('widget-removed', handleWidgetRemoved),
-      listen('widgets-cleared', handleWidgetsCleared),
-    ]);
-    if (managerDestroyed) {
-      removeListeners(registeredListeners);
-      return;
-    }
-    unlisteners = registeredListeners;
+    unlistenDevInvokeReady = onDevInvokeReady(() => {
+      retryWidgetListenersAfterBridgeReadiness();
+      void loadWidgetDefinitions();
+      retryWidgetLoadAfterBridgeReadiness(activeBlackboardIri);
+    });
 
-    try {
-      const defs = await invoke('widget_blackboard__list_widget_definitions', { classIri: null });
-      for (const definition of defs) {
-        widgetTypeInfo.set(definition.widget_type, {
-          description: definition.description,
-          icon: definition.icon,
-        });
-      }
-    } catch (e) {
-      console.error('Failed to load widget definitions:', e);
-    }
+    await registerWidgetListeners();
+    retryWidgetListenersAfterBridgeReadiness();
+    retryWidgetLoadAfterBridgeReadiness(activeBlackboardIri);
+    await loadWidgetDefinitions();
 
     if (managerDestroyed) return;
 
@@ -458,6 +534,7 @@
     managerDestroyed = true;
     motionPreference?.removeEventListener('change', updateMotionPreference);
     removeListeners(unlisteners);
+    unlistenDevInvokeReady?.();
     document.removeEventListener('mousemove', onDrag);
     document.removeEventListener('mouseup', stopDrag);
     canvasElement?.removeEventListener('wheel', onCanvasWheel);
@@ -553,8 +630,6 @@
       <AICallHistoryWidget widgetId={widget.id} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
     {:else if widget.widget_type === 'email_viewer'}
       <EmailViewerWidget widgetId={widget.id} entityId={widget.entity_id} conversationIri={activeConversationIri} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
-    {:else if widget.widget_type === 'json_render'}
-      <JsonRenderWidget widgetId={widget.id} entityId={widget.entity_id} conversationIri={activeConversationIri} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
     {:else if widget.widget_type === 'semantic_json_render'}
       <SemanticJsonRenderWidget widgetId={widget.id} entityId={widget.entity_id} specTemplateIri={widget.spec_template_iri ?? null} conversationIri={activeConversationIri} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
     {/if}

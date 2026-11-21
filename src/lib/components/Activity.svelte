@@ -38,8 +38,7 @@
 		color: var(--color-neutral);
 		font-size: 0.875rem;
 		margin: 0;
-		max-width: 300px;
-		line-height: 1.4;
+		max-width: 350px;
 		display: -webkit-box;
 		-webkit-line-clamp: 2;
 		line-clamp: 2;

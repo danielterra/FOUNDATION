@@ -5,6 +5,10 @@ description: "Use when committing changes to FOUNDATION. Covers pre-commit valid
 
 # Code Commit
 
+## Specialist guidance
+
+Follow `.agents/guidance/devops.md` and the orchestrator's explicit authorization rules before committing or pushing.
+
 ## Recent commits (style reference)
 Execute `git log --oneline -n 15`.
 ## Pre-commit checklist

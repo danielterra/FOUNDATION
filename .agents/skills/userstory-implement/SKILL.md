@@ -5,6 +5,15 @@ description: "Use when the user (PO) asks to implement / develop a Foundation Us
 
 # Implement User Story
 
+## Specialist guidance
+
+Include these role guides in the self-contained briefs sent to subagents:
+- `architect`: `.agents/guidance/architect.md`
+- Include `.agents/guidance/product-workflow.md` in architect and QA briefs; include `ontology-modeling.md` whenever ontology semantics or class selection matter.
+- `developer-backend`: `.agents/guidance/developer-backend.md`; add `ingestion.md` or `runtime-agents.md` when relevant.
+- `developer-frontend`: `.agents/guidance/developer-frontend-ux.md`; add `ingestion.md` when relevant.
+- `qa`: `.agents/guidance/qa.md`; add `ingestion.md` when relevant.
+
 Skill que executa uma `foundation:UserStory` já planejada e a entrega para validação do QA, transitando dentro do ciclo de vida oficial:
 
 ```

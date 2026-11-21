@@ -5,6 +5,10 @@ description: "Run a read-only integrity audit of Foundation Features, User Stori
 
 # Product Integrity Audit
 
+## Specialist guidance
+
+Include `.agents/guidance/architect.md`, `.agents/guidance/product-owner.md`, `.agents/guidance/product-workflow.md`, and `.agents/guidance/qa.md` when reviewing feature scope, statuses, criteria, or evidence; include `ontology-modeling.md` when reviewing class/property semantics.
+
 Run a read-only audit of the product graph. This procedure reports inconsistencies; it never changes status, criteria, scope, or changelog values.
 
 ## Data sources

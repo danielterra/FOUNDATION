@@ -1,6 +1,6 @@
 use tauri::State;
 
-use crate::eavto::query::PropertyFilter;
+use crate::eavto::query::{PropertyFilter, SortDirection, SortSpec};
 use crate::eavto::DbExecutor;
 use crate::owl::Individual;
 
@@ -34,14 +34,22 @@ pub async fn notification__count_pending(executor: State<'_, DbExecutor>) -> Res
 pub async fn notification__list_iris(
     status_iri: Option<String>,
     limit: Option<usize>,
+    offset: Option<usize>,
     executor: State<'_, DbExecutor>,
 ) -> Result<Vec<String>, String> {
     executor
         .read(move |conn| {
-            let limit = limit.unwrap_or(usize::MAX);
-            let filters: Vec<PropertyFilter> = match status_iri.as_deref() {
-                Some(iri) if !iri.is_empty() => vec![PropertyFilter::Compare(HAS_STATUS, iri, "=")],
-                _ => vec![],
+            let limit = limit.unwrap_or(20).clamp(1, 100);
+            let offset = offset.unwrap_or_default();
+            let filters: Vec<PropertyFilter> = status_iri
+                .as_deref()
+                .filter(|iri| !iri.is_empty())
+                .map(|iri| PropertyFilter::Compare(HAS_STATUS, iri, "="))
+                .into_iter()
+                .collect();
+            let sort = SortSpec {
+                property_iri: "foundation:createdAt".into(),
+                direction: SortDirection::Desc,
             };
             let (iris, _) = Individual::find_by_class_and_properties_with_options(
                 conn,
@@ -49,8 +57,8 @@ pub async fn notification__list_iris(
                 &filters,
                 false,
                 limit,
-                0,
-                None,
+                offset,
+                Some(&sort),
             )
             .map_err(|e| e.to_string())?;
             Ok(iris)

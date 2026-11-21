@@ -5,6 +5,10 @@ description: "Use when permanently removing a Foundation widget — retracts the
 
 # Widget Remove
 
+## Specialist guidance
+
+Include `.agents/guidance/developer-frontend-ux.md` in component briefs and `developer-backend.md` plus `ontology-modeling.md` when ontology/Rust dispatch is affected.
+
 ## Steps
 1. Find the WidgetType individual: `search(class_iri: "foundation:WidgetType", filters: [{detail: "rdfs:label", value: "<name>"}])`. Capture the IRI and the `widget_type` ID.
 2. Retract the WidgetType: `retract_individual({ iri: "<iri>" })`.

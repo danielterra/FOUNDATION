@@ -31,8 +31,8 @@
       "hash": "sha256:ac770c44f28765d3077ad762f2faaf00a459d1c559fe1035aaae15df85103eb8"
     },
     "Information": {
-      "contractVersion": 0,
-      "hash": "sha256:68d27fee5f66186593f19aebd68a6eb65d12053e339527bbf5bc4c6fc9a93b51"
+      "contractVersion": 1,
+      "hash": "sha256:13af0bef411e5da13d733f21ae9cef1910c811ab1702059caccfb05ae0d7896e"
     },
     "Details": {
       "contractVersion": 2,
@@ -51,8 +51,12 @@
       "hash": "sha256:85538cd94c225b50dd06f2d545773db21112e0b56f7cdbbd904a08cd981a6c57"
     },
     "Records": {
-      "contractVersion": 1,
-      "hash": "sha256:45a90b66d9248c260ba177bbbaeb83238ffb24b0f3808f18fd7d0e953857bc33"
+      "contractVersion": 3,
+      "hash": "sha256:aea5415bea9d7155a8440ceea1b9c832d6295321d67d92cb9142f6839c14fa81"
+    },
+    "Transcription": {
+      "contractVersion": 5,
+      "hash": "sha256:f096cdfdf728993ccbbb7e2bab502298357c14a0cfc3fc64481c3ac6730f8e02"
     }
   },
   "actionCanonicalPayload": "{\"actionsSchema\":[{\"description\":\"Apresenta uma mensagem local no widget.\",\"id\":\"announce\",\"paramsSchema\":{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"message\":{\"maxLength\":500,\"type\":\"string\"}},\"required\":[\"message\"],\"type\":\"object\"}},{\"description\":\"Executa uma ação local explicitamente conectada pelo widget.\",\"id\":\"perform\",\"paramsSchema\":{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{},\"type\":\"object\"}},{\"description\":\"Atualiza estado local do widget.\",\"id\":\"setState\",\"paramsSchema\":{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"statePath\":{\"type\":\"string\"},\"value\":{}},\"required\":[\"statePath\",\"value\"],\"type\":\"object\"}},{\"description\":\"Adiciona valor ao estado local do widget.\",\"id\":\"pushState\",\"paramsSchema\":{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"statePath\":{\"type\":\"string\"},\"value\":{}},\"required\":[\"statePath\",\"value\"],\"type\":\"object\"}},{\"description\":\"Remove valor do estado local do widget.\",\"id\":\"removeState\",\"paramsSchema\":{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"index\":{\"type\":\"number\"},\"statePath\":{\"type\":\"string\"}},\"required\":[\"statePath\",\"index\"],\"type\":\"object\"}},{\"description\":\"Valida formulário local.\",\"id\":\"validateForm\",\"paramsSchema\":{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"formPath\":{\"type\":\"string\"}},\"required\":[\"formPath\"],\"type\":\"object\"}}],\"componentId\":\"Action\",\"examples\":{\"elements\":{\"sync\":{\"children\":[],\"on\":{\"press\":{\"action\":\"announce\",\"params\":{\"message\":\"A sincronização foi solicitada.\"}}},\"props\":{\"available\":true,\"frequency\":\"occasional\",\"icon\":\"sync\",\"label\":\"Sincronizar agora\",\"objective\":\"Buscar novos dados da conta.\",\"priority\":\"primary\"},\"type\":\"Action\"}},\"root\":\"sync\"},\"intent\":\"Expõe uma ação de acordo com sua prioridade, frequência, impacto, disponibilidade e resultado.\",\"propsSchema\":{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"additionalProperties\":false,\"properties\":{\"available\":{\"type\":\"boolean\"},\"frequency\":{\"enum\":[\"routine\",\"occasional\",\"rare\"],\"type\":\"string\"},\"icon\":{\"type\":\"string\"},\"impact\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"objective\":{\"type\":\"string\"},\"priority\":{\"enum\":[\"primary\",\"supporting\",\"destructive\"],\"type\":\"string\"},\"progress\":{\"type\":\"string\"},\"result\":{\"type\":\"string\"},\"reversibility\":{\"enum\":[\"reversible\",\"hard_to_reverse\",\"irreversible\"],\"type\":\"string\"}},\"required\":[\"label\",\"icon\"],\"type\":\"object\"}}"

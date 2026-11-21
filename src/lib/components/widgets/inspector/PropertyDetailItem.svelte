@@ -314,12 +314,22 @@
     editingRefKey = null;
   }
 
-  async function saveRefEdit(propertyIri, iris) {
+  function referenceDeltaFrom(iris) {
+    const baseline = new Set(detailGroup.values.map((item) => item.value));
+    const selected = new Set(iris);
+    return {
+      added: [...selected].filter((iri) => !baseline.has(iri)),
+      removed: [...baseline].filter((iri) => !selected.has(iri)),
+    };
+  }
+
+  async function saveRefEdit(propertyIri, iris, delta = null) {
     if (!onSaveReference || savingRef) return;
+    const changes = delta ?? referenceDeltaFrom(iris);
     savingRef = true;
     try {
-      if (editMode && onDraftChange) onDraftChange(propertyIri, iris, null, 'references');
-      else await onSaveReference(propertyIri, iris);
+      if (editMode && onDraftChange) onDraftChange(propertyIri, iris, null, 'references', changes);
+      else await onSaveReference(propertyIri, changes, detailGroup.groupTotal ?? detailGroup.values.length);
     } finally {
       savingRef = false;
       editingRefKey = null;

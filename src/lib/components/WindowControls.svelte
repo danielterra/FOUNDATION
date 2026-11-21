@@ -6,16 +6,19 @@
     minimize: () => Promise<void>;
     toggleMaximize: () => Promise<void>;
     close: () => Promise<void>;
+    hide: () => Promise<void>;
     isMaximized: () => Promise<boolean>;
     onResized: (cb: () => void | Promise<void>) => Promise<() => void>;
   };
 
   let win = $state<WindowHandle | null>(null);
   let maximized = $state(false);
+  let isMac = $state(false);
   let unlisten: (() => void) | undefined;
 
   onMount(async () => {
     try {
+      isMac = navigator.platform.toLowerCase().includes('mac');
       const { getCurrentWindow } = await import('@tauri-apps/api/window');
       const handle = getCurrentWindow() as unknown as WindowHandle;
       win = handle;
@@ -29,17 +32,39 @@
   });
 
   onDestroy(() => { unlisten?.(); });
+
+  async function minimizeWindow() {
+    await runWindowAction('minimize', () => win?.minimize());
+  }
+
+  async function toggleWindowMaximize() {
+    await runWindowAction('toggle maximize', () => win?.toggleMaximize());
+  }
+
+  async function hideWindow() {
+    await runWindowAction(isMac ? 'hide' : 'close', () =>
+      isMac ? win?.hide() : win?.close()
+    );
+  }
+
+  async function runWindowAction(action: string, operation: () => Promise<void> | undefined) {
+    try {
+      await operation();
+    } catch (error) {
+      console.error(`[WindowControls] failed to ${action}:`, error);
+    }
+  }
 </script>
 
 {#if win}
   <div class="window-controls">
-    <Button variant="ghost" class="ctrl" onclick={() => win!.minimize()} aria-label="Minimizar" title="Minimizar">
+    <Button variant="ghost" class="ctrl" onclick={minimizeWindow} aria-label="Minimizar" title="Minimizar">
       <span class="material-symbols-outlined">horizontal_rule</span>
     </Button>
-    <Button variant="ghost" class="ctrl" onclick={() => win!.toggleMaximize()} aria-label={maximized ? 'Restaurar' : 'Maximizar'} title={maximized ? 'Restaurar' : 'Maximizar'}>
+    <Button variant="ghost" class="ctrl" onclick={toggleWindowMaximize} aria-label={maximized ? 'Restaurar' : 'Maximizar'} title={maximized ? 'Restaurar' : 'Maximizar'}>
       <span class="material-symbols-outlined">{maximized ? 'filter_none' : 'check_box_outline_blank'}</span>
     </Button>
-    <Button variant="ghost" class="ctrl close" onclick={() => win!.close()} aria-label="Fechar" title="Fechar">
+    <Button variant="ghost" class="ctrl close" onclick={hideWindow} aria-label="Fechar janela" title="Fechar janela">
       <span class="material-symbols-outlined">close</span>
     </Button>
   </div>

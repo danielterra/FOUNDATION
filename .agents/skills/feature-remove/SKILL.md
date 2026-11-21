@@ -5,6 +5,8 @@ description: "Use when permanently removing a Foundation SoftwareFeature — lis
 
 # Remove Software Feature
 
+Include `.agents/guidance/ontology-modeling.md` and `product-workflow.md` for ontology-safe removal and lifecycle readback.
+
 Skill que remove permanentemente uma `foundation:SoftwareFeature` e suas `foundation:UserStory` filhas do grafo, juntamente com referências dependentes.
 
 > **AVISO**: esta skill é **destrutiva**. Use somente quando a Feature inteira foi cancelada e nenhum trabalho dela deve permanecer no kanban. Para cancelar mantendo o histórico, mude o status para `foundation:Status_1772570972069` (Cancelado) sem retract.

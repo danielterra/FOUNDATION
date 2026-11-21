@@ -5,6 +5,10 @@ description: "Start the FOUNDATION dev server (npm run tauri dev) under PM2 mana
 
 # Server Start
 
+## Specialist guidance
+
+Follow `.agents/guidance/devops.md` for logs and managed process lifecycle.
+
 Starts the dev server as the PM2 process `foundation-dev` (defined in `ecosystem.config.cjs` at the repo root).
 
 ## Steps

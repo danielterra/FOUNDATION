@@ -5,6 +5,8 @@ description: "Use when the user asks to implement / develop a Foundation Softwar
 
 # Implement Software Feature
 
+Include `.agents/guidance/product-workflow.md` in feature status work; follow `$userstory-implement` for each child story.
+
 Skill que executa uma `foundation:SoftwareFeature` já planejada e a entrega para validação do usuário, orquestrando a implementação de todas as `foundation:UserStory` filhas.
 
 ```

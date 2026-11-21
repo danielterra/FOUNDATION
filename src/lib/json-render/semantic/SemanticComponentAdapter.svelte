@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { convertFileSrc } from '@tauri-apps/api/core';
+  import { openPath } from '@tauri-apps/plugin-opener';
   import { getBoundProp, type BaseComponentProps } from '@json-render/svelte';
   import { getContext } from 'svelte';
   import { Button } from '$lib/components/ui/button';
@@ -16,6 +18,7 @@
   import { aggregateDistribution, resolveDistributionCoverage } from './distribution';
   import { formatLocalizedDate, formatLocalizedDateTime, formatRelativeCalendarDate, formatRelativeTime } from '$lib/utils/dateFormatters';
   import { onMount } from 'svelte';
+  import { legacyWhatsAppPlaceholderMediaType, transcriptionAvatarInitials, transcriptionExtractionStatusMessage, transcriptionIngestionPresentation, transcriptionMediaPresentation, transcriptionMediaStatusMessage, transcriptionPayloadHasMedia, transcriptionPayloadPresentation } from './transcriptionPresentation';
 
   type Candidate = { value: string; title: string; description?: string; disabled?: boolean; comparison?: Record<string, string> };
   type Fact = { label: string; value: string; unit?: string };
@@ -81,6 +84,88 @@
   let recordsElementId = $derived(String(props.__semanticElementId ?? ''));
   let recordsPage = $derived(recordsElementId ? entityBindingContext?.getRecords(recordsElementId) : undefined);
   let recordsColumns = $derived((Array.isArray(props.columns) ? props.columns : []) as Array<{ id: string; label: string; valueType: string; unit?: string; sortable?: boolean; filterOperators?: string[] }>);
+  let transcriptionSenderColumn = $derived(String(props.senderColumn ?? ''));
+  let transcriptionTimestampColumn = $derived(String(props.timestampColumn ?? ''));
+  let transcriptionContentColumn = $derived(String(props.contentColumn ?? ''));
+  let transcriptionMediaColumn = $derived(String(props.mediaColumn ?? ''));
+  let transcriptionMediaTypeColumn = $derived(String(props.mediaTypeColumn ?? ''));
+  let transcriptionMediaStatusColumn = $derived(String(props.mediaStatusColumn ?? ''));
+  let transcriptionExtractionStatusColumn = $derived(String(props.extractionStatusColumn ?? ''));
+  let transcriptionPayloadTypeColumn = $derived(String(props.payloadTypeColumn ?? ''));
+  let transcriptionIngestionStatus = $derived(props.ingestionStatus as { sourceAlias: string; field: string } | undefined);
+  let transcriptionInitialWindow = $derived(props.initialWindow === 'earliest' ? 'earliest' : 'latest');
+  let informationChildSpanStyle = $derived((Array.isArray((props.layout as { childSpans?: unknown } | undefined)?.childSpans)
+    ? (props.layout as { childSpans: number[] }).childSpans
+    : []).map((span, index) => `--information-child-span-${index + 1}: ${span}`).join(';'));
+  let transcriptionScrollContainer = $state<HTMLDivElement | undefined>(undefined);
+  let initialTranscriptionPositioned = false;
+  let pendingTranscriptionAnchor: { entityIri: string; offset: number; scrollTop: number; scrollHeight: number; rowCount: number } | null = null;
+  function isThisUserSender(sender: BoundPropertyItem | undefined) {
+    if (!sender?.isObjectProperty) return false;
+    return sender.value === 'foundation:ThisUser' || /(?:\/|#)ThisUser$/.test(sender.value);
+  }
+  function sameTranscriptionSender(left: BoundPropertyItem | undefined, right: BoundPropertyItem | undefined) {
+    if (!left || !right) return false;
+    return left.isObjectProperty && right.isObjectProperty
+      ? left.value === right.value
+      : (left.valueLabel ?? left.value) === (right.valueLabel ?? right.value);
+  }
+  function handleTranscriptionScroll() {
+    const container = transcriptionScrollContainer;
+    const page = recordsPage;
+    if (!container || !page || page.loading || !page.pageInfo.hasMore || pendingTranscriptionAnchor) return;
+    const atPageEdge = transcriptionInitialWindow === 'latest'
+      ? container.scrollTop <= 32
+      : container.scrollTop + container.clientHeight >= container.scrollHeight - 32;
+    if (!atPageEdge) return;
+    if (transcriptionInitialWindow === 'latest') {
+      const containerTop = container.getBoundingClientRect().top;
+      const anchor = Array.from(container.querySelectorAll<HTMLElement>('[data-message-iri]'))
+        .find((node) => node.getBoundingClientRect().bottom > containerTop);
+      pendingTranscriptionAnchor = {
+        entityIri: anchor?.dataset.messageIri ?? '',
+        offset: anchor ? anchor.getBoundingClientRect().top - containerTop : 0,
+        scrollTop: container.scrollTop,
+        scrollHeight: container.scrollHeight,
+        rowCount: page.rows.length,
+      };
+    }
+    entityBindingContext?.loadRecords(recordsElementId, page.criteria, page.pageInfo.nextCursor);
+  }
+
+  $effect(() => {
+    const page = recordsPage;
+    const container = transcriptionScrollContainer;
+    if (componentType !== 'Transcription' || !page?.rows.length || !container || page.loading) return;
+    if (pendingTranscriptionAnchor) {
+      const anchor = pendingTranscriptionAnchor;
+      const nodes = Array.from(container.querySelectorAll<HTMLElement>('[data-message-iri]'));
+      const anchorNode = nodes.find((node) => node.dataset.messageIri === anchor.entityIri);
+      if (anchorNode) {
+        const currentOffset = anchorNode.getBoundingClientRect().top - container.getBoundingClientRect().top;
+        container.scrollTop += currentOffset - anchor.offset;
+      } else if (page.rows.length > anchor.rowCount) {
+        container.scrollTop = anchor.scrollTop + container.scrollHeight - anchor.scrollHeight;
+      }
+      pendingTranscriptionAnchor = null;
+      return;
+    }
+    if (!initialTranscriptionPositioned) {
+      initialTranscriptionPositioned = true;
+      requestAnimationFrame(() => {
+        if (transcriptionScrollContainer) {
+          transcriptionScrollContainer.scrollTop = transcriptionInitialWindow === 'latest' ? transcriptionScrollContainer.scrollHeight : 0;
+        }
+      });
+    }
+  });
+  async function openTranscriptionFile(filePath: string) {
+    try {
+      await openPath(filePath);
+    } catch (error) {
+      console.error('Não foi possível abrir o anexo da conversa:', error);
+    }
+  }
   let recordsFilterColumn = $state('');
   let recordsFilterValue = $state('');
   let recordsFilterOperator = $state('contains');
@@ -532,7 +617,7 @@
       {:else}<p class="supporting-text">Sem valor registrado.</p>{/if}
     {/if}
     {#if supportsDefaultSlot && children}
-    <div class="semantic-children" data-layout-columns={informationColumns} style={`--information-columns: ${informationColumns}`}>
+    <div class="semantic-children" data-layout-columns={informationColumns} style={`--information-columns: ${informationColumns}; ${informationChildSpanStyle}`}>
       {@render children()}
     </div>
     {/if}
@@ -761,6 +846,140 @@
       <p class="supporting-text" role="status">Preparando a lista de registros…</p>
     {/if}
   </section>
+{:else if componentType === 'Transcription'}
+  <section class="semantic-block transcription-block" aria-label={String(props.title || 'Mensagens da conversa')} aria-busy={recordsPage?.loading ?? true}>
+    {#if recordsPage?.loading && !recordsPage.rows.length}
+      <p class="supporting-text" role="status">Carregando mensagens…</p>
+    {:else if recordsPage?.error && !recordsPage.rows.length}
+      <div class="binding-error" role="alert"><span>{recordsPage.error}</span><Button variant="outline" size="sm" onclick={() => entityBindingContext?.retryRecords(recordsElementId)}>Tentar novamente</Button></div>
+    {:else if recordsPage?.rows.length}
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <div class="transcription-scroll" bind:this={transcriptionScrollContainer} onscroll={handleTranscriptionScroll} tabindex="0" role="region" aria-label={String(props.title || 'Mensagens da conversa')}>
+        {#if recordsPage.pageInfo.hasMore || recordsPage.loading || recordsPage.error}
+          <p class="transcription-page-status semantic-metadata" role={recordsPage.error ? 'alert' : 'status'} aria-live="polite">
+            {#if recordsPage.loading}<span class="material-symbols-outlined" aria-hidden="true">progress_activity</span>{transcriptionInitialWindow === 'latest' ? 'Carregando mensagens anteriores…' : 'Carregando próximas mensagens…'}
+            {:else if recordsPage.error}{recordsPage.error}
+            {:else}<span class="material-symbols-outlined" aria-hidden="true">{transcriptionInitialWindow === 'latest' ? 'expand_less' : 'expand_more'}</span>{transcriptionInitialWindow === 'latest' ? 'Role para cima para ver mensagens anteriores' : 'Role para baixo para ver próximas mensagens'}{/if}
+          </p>
+        {/if}
+      <ol class="transcription-list" aria-label={String(props.title || 'Mensagens da conversa')}>
+        {#each recordsPage.rows as row, index (`${row.sourceAlias}:${row.entityIri}`)}
+          {@const sender = row.values[transcriptionSenderColumn]?.[0]}
+          {@const previousSender = index > 0 ? recordsPage.rows[index - 1].values[transcriptionSenderColumn]?.[0] : undefined}
+          {@const timestamp = row.values[transcriptionTimestampColumn]?.[0]}
+          {@const content = row.values[transcriptionContentColumn]?.[0]}
+          {@const mediaItems = transcriptionMediaColumn ? row.values[transcriptionMediaColumn] ?? [] : []}
+          {@const mediaTypeValue = transcriptionMediaTypeColumn ? row.values[transcriptionMediaTypeColumn]?.[0]?.value : undefined}
+          {@const mediaStatus = transcriptionMediaStatusColumn ? row.values[transcriptionMediaStatusColumn]?.[0]?.value : undefined}
+          {@const extractionStatus = transcriptionExtractionStatusColumn ? row.values[transcriptionExtractionStatusColumn]?.[0]?.value : undefined}
+          {@const payloadType = transcriptionPayloadTypeColumn ? row.values[transcriptionPayloadTypeColumn]?.[0]?.value : undefined}
+          {@const senderName = sender?.valueLabel ?? sender?.value ?? 'Remetente não identificado'}
+          {@const senderAvatarState = sender?.isObjectProperty ? entityBindingContext?.getEntityAvatar(sender.value) : undefined}
+          {@const senderAvatarFile = senderAvatarState?.fileIri ? entityBindingContext?.getFileAsset(senderAvatarState.fileIri) : undefined}
+          {@const senderAvatarUrl = senderAvatarFile?.status === 'ready' && senderAvatarFile.filePath ? convertFileSrc(senderAvatarFile.filePath) : ''}
+          {@const senderAvatarInitials = transcriptionAvatarInitials(senderName)}
+          {@const ingestionStatusValue = transcriptionIngestionStatus ? row.relatedRecords?.[transcriptionIngestionStatus.sourceAlias]?.[transcriptionIngestionStatus.field]?.[0]?.value : undefined}
+          {@const ingestionPresentation = transcriptionIngestionPresentation(ingestionStatusValue)}
+          {@const isOutgoing = isThisUserSender(sender)}
+          {@const groupedWithPrevious = !isOutgoing && sameTranscriptionSender(previousSender, sender)}
+          {@const contentText = content && !content.isObjectProperty ? content.value : ''}
+          {@const contentIsPlaceholder = /^\[?conteúdo(?:\s+de)?\s+whatsapp(?::[^\]]*)?\]?$/i.test(contentText.trim()) || /^\[?mensagem\s+(?:de\s+)?whatsapp\]?$/i.test(contentText.trim())}
+          {@const legacyMediaType = contentIsPlaceholder ? legacyWhatsAppPlaceholderMediaType(contentText) : null}
+          {@const explicitMediaPresentation = transcriptionMediaPresentation(mediaTypeValue) ?? transcriptionMediaPresentation(legacyMediaType ?? undefined)}
+          {@const payloadPresentation = transcriptionPayloadPresentation(payloadType)}
+          {@const isMediaPayload = Boolean(explicitMediaPresentation || transcriptionPayloadHasMedia(payloadType))}
+          {@const displayPresentation = explicitMediaPresentation ?? payloadPresentation}
+          {@const extractionMessage = transcriptionExtractionStatusMessage(extractionStatus)}
+          {@const mediaStatusMessage = transcriptionMediaStatusMessage(mediaStatus, displayPresentation?.label ?? 'mídia')}
+          <li class="transcription-message-row" class:outgoing={isOutgoing} class:grouped={groupedWithPrevious} data-message-iri={row.entityIri}>
+            <div class="transcription-avatar" role="img" aria-label={`Foto de perfil de ${senderName}`} title={senderName}>
+              {#if senderAvatarUrl}<img src={senderAvatarUrl} alt={senderName} />
+              {:else if senderAvatarInitials}<span aria-hidden="true">{senderAvatarInitials}</span>
+              {:else}<span class="material-symbols-outlined" aria-hidden="true">person</span>{/if}
+            </div>
+            <article class="transcription-message" class:outgoing={isOutgoing} aria-label={isOutgoing ? 'Mensagem enviada' : `Mensagem de ${senderName}`}>
+              {#if !isOutgoing && !groupedWithPrevious}<span class="transcription-sender">{senderName}</span>{/if}
+              {#if contentText && !contentIsPlaceholder}<p class="transcription-content">{contentText}</p>{/if}
+              {#each mediaItems as media, mediaIndex (`${media.value}:${mediaIndex}`)}
+                {#if media.isObjectProperty}
+                  {@const asset = entityBindingContext?.getFileAsset(media.value)}
+                  {@const mediaReady = asset?.status === 'ready' && Boolean(asset.filePath) && (!mediaStatus || mediaStatus === 'downloaded')}
+                  {@const assetUrl = mediaReady ? convertFileSrc(asset.filePath!) : ''}
+                  {@const isImageAsset = mediaReady && asset.mimeType?.startsWith('image/')}
+                  {@const isAudioAsset = mediaReady && (asset.mimeType?.startsWith('audio/') || mediaTypeValue === 'audio')}
+                  {@const isVideoAsset = mediaReady && (asset.mimeType?.startsWith('video/') || mediaTypeValue === 'video' || mediaTypeValue === 'video_note')}
+                  {#if isImageAsset}
+                    <figure class="transcription-media-preview">
+                      <img class="transcription-image" src={assetUrl} alt={`${displayPresentation?.label ?? 'Imagem'} enviada por ${senderName}`} />
+                      {#if displayPresentation}<figcaption class="semantic-metadata transcription-media-caption"><span class="material-symbols-outlined" aria-hidden="true">{displayPresentation.icon}</span>{displayPresentation.label}</figcaption>{/if}
+                    </figure>
+                  {:else if isAudioAsset}
+                    <div class="transcription-media-player">
+                      <audio controls preload="metadata" src={assetUrl} aria-label={`Áudio de ${senderName}`}></audio>
+                      {#if asset.fileName}<span class="semantic-metadata transcription-media-caption">{asset.fileName}</span>{/if}
+                    </div>
+                  {:else if isVideoAsset}
+                    <figure class="transcription-media-preview">
+                      <!-- WhatsApp attachments do not provide caption tracks; the enclosing message supplies its sender and timestamp. -->
+                      <!-- svelte-ignore a11y_media_has_caption -->
+                      <video controls playsinline preload="metadata" src={assetUrl} aria-label={`${displayPresentation?.label ?? 'Vídeo'} enviado por ${senderName}`}></video>
+                      {#if displayPresentation}<figcaption class="semantic-metadata transcription-media-caption"><span class="material-symbols-outlined" aria-hidden="true">{displayPresentation.icon}</span>{displayPresentation.label}</figcaption>{/if}
+                    </figure>
+                  {:else if mediaReady}
+                    <div class="transcription-document">
+                      <span class="material-symbols-outlined" aria-hidden="true">{displayPresentation?.icon ?? 'description'}</span>
+                      <div class="transcription-document-info">
+                        <strong>{asset.fileName ?? displayPresentation?.label ?? 'Documento'}</strong>
+                        <span class="semantic-metadata">{displayPresentation?.label ?? 'Arquivo'}{#if asset.fileSize} · {new Intl.NumberFormat().format(asset.fileSize)} bytes{/if}</span>
+                      </div>
+                      <Button variant="outline" size="sm" onclick={() => openTranscriptionFile(asset.filePath!)}><span class="material-symbols-outlined" aria-hidden="true">open_in_new</span>Abrir</Button>
+                    </div>
+                  {:else}
+                    <div class="transcription-attachment-state" role="status">
+                      <span class="material-symbols-outlined" aria-hidden="true">{asset?.status === 'loading' ? 'progress_activity' : displayPresentation?.icon ?? 'attach_file'}</span>
+                      <span>{displayPresentation?.label ?? 'Anexo'}{asset?.status === 'loading' ? ' · Preparando prévia…' : ''}</span>
+                      {#if asset?.status === 'error'}<span> · Arquivo indisponível</span><Button variant="outline" size="sm" onclick={() => entityBindingContext?.loadFileAsset(media.value)}>Tentar novamente</Button>{/if}
+                      {#if !asset && mediaStatus === 'downloaded'}<span> · Carregando arquivo…</span>{/if}
+                    </div>
+                  {/if}
+                {:else if media.value}
+                  <div class="transcription-attachment"><span class="material-symbols-outlined" aria-hidden="true">{displayPresentation?.icon ?? 'attach_file'}</span><span class="transcription-attachment-type">{displayPresentation?.label ?? media.value}</span></div>
+                {/if}
+              {/each}
+              {#if isMediaPayload && !mediaItems.length}
+                <p class="transcription-message-state" role="status"><span class="material-symbols-outlined" aria-hidden="true">{mediaStatus === 'pending_download' || extractionStatus === 'pending_extraction' || extractionStatus === 'reimport_pending' ? 'progress_activity' : displayPresentation?.icon ?? 'attach_file'}</span>{mediaStatusMessage ?? extractionMessage ?? `Arquivo de ${(displayPresentation?.label ?? 'mídia').toLocaleLowerCase()} indisponível`}</p>
+              {:else if extractionMessage && (contentIsPlaceholder || !contentText || extractionStatus !== 'available')}
+                <p class="transcription-message-state" role="status"><span class="material-symbols-outlined" aria-hidden="true">{extractionStatus === 'pending_extraction' || extractionStatus === 'reimport_pending' ? 'progress_activity' : displayPresentation?.icon ?? 'info'}</span>{displayPresentation && !isMediaPayload ? `${displayPresentation.label} · ` : ''}{extractionMessage}</p>
+              {:else if contentIsPlaceholder && !mediaItems.length}
+                <p class="transcription-message-state" role="status"><span class="material-symbols-outlined" aria-hidden="true">{displayPresentation?.icon ?? 'info'}</span>{displayPresentation ? `${displayPresentation.label} indisponível` : 'Conteúdo indisponível'}</p>
+              {:else if displayPresentation && !isMediaPayload && !contentText}
+                <p class="transcription-message-state"><span class="material-symbols-outlined" aria-hidden="true">{displayPresentation.icon}</span>{displayPresentation.label}</p>
+              {:else if !contentText && !mediaItems.length && !extractionMessage}
+                <p class="transcription-message-state"><span class="material-symbols-outlined" aria-hidden="true">info</span>Mensagem sem conteúdo de texto</p>
+              {/if}
+              {#if mediaItems.length && mediaStatusMessage && mediaStatus !== 'downloaded'}
+                <p class="transcription-message-state" role="status"><span class="material-symbols-outlined" aria-hidden="true">{mediaStatus === 'pending_download' ? 'progress_activity' : 'warning'}</span>{mediaStatusMessage}</p>
+              {/if}
+              <footer class="transcription-message-meta">
+                {#if timestamp && !timestamp.isObjectProperty}
+                  {@const date = dateValue(timestamp.value, 'date_time')}
+                  {#if date}<time class="semantic-metadata transcription-time" datetime={date.dateTime} title={date.absolute}>{date.relative}</time>{:else}<time class="semantic-metadata transcription-time">{timestamp.value}</time>{/if}
+                {/if}
+                {#if ingestionPresentation}<span class={`transcription-ingestion-status ${ingestionPresentation.state}`} role="status" aria-label={ingestionPresentation.label} title={ingestionPresentation.label}><span class="material-symbols-outlined" aria-hidden="true">{ingestionPresentation.icon}</span><span class="visually-hidden">{ingestionPresentation.label}</span></span>{/if}
+                <button type="button" class="transcription-open" aria-label="Abrir mensagem" title="Abrir mensagem" onclick={() => entityBindingContext?.openEntity(row.entityIri)}><span class="material-symbols-outlined" aria-hidden="true">open_in_new</span></button>
+              </footer>
+            </article>
+          </li>
+        {/each}
+      </ol>
+      </div>
+      <footer class="records-pagination" aria-live="polite">
+        <span class="semantic-metadata">{new Intl.NumberFormat().format(recordsPage.rows.length)} mensagens carregadas{#if recordsPage.loading} · atualizando{/if}</span>
+      </footer>
+    {:else}
+      <p class="supporting-text">{props.emptyMessage ?? 'Nenhuma mensagem nesta conversa.'}</p>
+    {/if}
+  </section>
 {:else if componentType === 'Confirmation'}
   <section class="semantic-block confirmation-block" aria-labelledby={semanticDomIds.confirmationTitle}>
     <header class="confirmation-heading">
@@ -784,6 +1003,18 @@
   .semantic-children { display: grid; grid-template-columns: repeat(var(--information-columns, 1), minmax(0, 1fr)); align-items: start; gap: var(--spacing-section); min-width: 0; }
   :global(.semantic-children > *) { min-width: 0; }
   :global(.information-block.first-child-spans > .semantic-children > .semantic-block:first-child) { grid-column: 1 / -1; }
+  :global(.information-block:not(.first-child-spans) > .semantic-children > :nth-child(1)) { grid-column: span var(--information-child-span-1, 1); }
+  :global(.information-block:not(.first-child-spans) > .semantic-children > :nth-child(2)) { grid-column: span var(--information-child-span-2, 1); }
+  :global(.information-block:not(.first-child-spans) > .semantic-children > :nth-child(3)) { grid-column: span var(--information-child-span-3, 1); }
+  :global(.information-block:not(.first-child-spans) > .semantic-children > :nth-child(4)) { grid-column: span var(--information-child-span-4, 1); }
+  :global(.information-block:not(.first-child-spans) > .semantic-children > :nth-child(5)) { grid-column: span var(--information-child-span-5, 1); }
+  :global(.information-block:not(.first-child-spans) > .semantic-children > :nth-child(6)) { grid-column: span var(--information-child-span-6, 1); }
+  :global(.information-block:not(.first-child-spans) > .semantic-children > :nth-child(7)) { grid-column: span var(--information-child-span-7, 1); }
+  :global(.information-block:not(.first-child-spans) > .semantic-children > :nth-child(8)) { grid-column: span var(--information-child-span-8, 1); }
+  :global(.information-block:not(.first-child-spans) > .semantic-children > :nth-child(9)) { grid-column: span var(--information-child-span-9, 1); }
+  :global(.information-block:not(.first-child-spans) > .semantic-children > :nth-child(10)) { grid-column: span var(--information-child-span-10, 1); }
+  :global(.information-block:not(.first-child-spans) > .semantic-children > :nth-child(11)) { grid-column: span var(--information-child-span-11, 1); }
+  :global(.information-block:not(.first-child-spans) > .semantic-children > :nth-child(12)) { grid-column: span var(--information-child-span-12, 1); }
   :global(.information-block > .semantic-children > .semantic-block:not(:first-child) h2) { font-size: var(--type-body); }
   :global(.information-block.contract-base > .semantic-children > .semantic-block) {
     padding: var(--spacing-widget-inset);
@@ -897,6 +1128,44 @@
   .records-sort .material-symbols-outlined, .records-open .material-symbols-outlined { font-size: var(--type-icon-small); }
   .records-open { justify-content: center; min-width: var(--size-touch-target); min-height: var(--size-touch-target); }
   .records-pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--spacing-control-internal); }
+  .transcription-list { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
+  .transcription-scroll { max-height: min(72vh, 48rem); min-height: 16rem; overflow-y: auto; overscroll-behavior: contain; scroll-behavior: auto; }
+  .transcription-page-status { display: flex; align-items: center; justify-content: center; gap: var(--spacing-inline-related); min-height: var(--size-touch-target); margin: 0; }
+  .transcription-page-status .material-symbols-outlined { color: var(--color-transition); font-size: var(--type-icon-small); }
+  .transcription-message-row { display: flex; align-items: flex-start; justify-content: flex-start; gap: var(--spacing-inline-related); min-width: 0; margin-block-start: var(--spacing-control-internal); }
+  .transcription-message-row.grouped { margin-block-start: var(--spacing-label-to-value); }
+  .transcription-message-row.outgoing { flex-direction: row-reverse; justify-content: flex-end; }
+  .transcription-avatar { display: grid; place-items: center; flex: 0 0 var(--size-transcription-avatar); width: var(--size-transcription-avatar); height: var(--size-transcription-avatar); overflow: hidden; color: var(--text-secondary); background: var(--color-surface-2); border: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); border-radius: 50%; font-size: var(--type-label); font-weight: var(--weight-primary-title); }
+  .transcription-avatar img { display: block; width: 100%; height: 100%; object-fit: cover; }
+  .transcription-avatar .material-symbols-outlined { font-size: var(--type-icon-small); }
+  .transcription-message { display: grid; gap: var(--spacing-label-to-value); width: fit-content; max-width: min(84%, 48rem); min-width: 0; padding: var(--spacing-control-internal) var(--spacing-widget-inset); border-radius: var(--radius); background: var(--color-chat-bubble-assistant); }
+  .transcription-message.outgoing { background: var(--color-chat-bubble-user); }
+  .transcription-sender { color: var(--text-accent); font-size: var(--type-label); overflow-wrap: anywhere; }
+  .transcription-message-meta { display: flex; justify-content: flex-end; align-items: center; gap: var(--spacing-label-to-value); min-height: 1rem; }
+  .transcription-time { white-space: nowrap; }
+  .transcription-ingestion-status { display: inline-flex; align-items: center; color: var(--text-secondary); }
+  .transcription-ingestion-status .material-symbols-outlined { font-size: var(--type-icon-small); }
+  .transcription-ingestion-status.pending, .transcription-ingestion-status.processing { color: var(--color-transition); }
+  .transcription-ingestion-status.completed { color: var(--color-success); }
+  .transcription-ingestion-status.failed { color: var(--color-error); }
+  .transcription-content { color: var(--text-primary); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .transcription-attachment { display: flex; align-items: center; gap: var(--spacing-control-internal); width: 100%; min-width: 0; padding: var(--spacing-control-internal); color: var(--text-primary); text-align: start; overflow-wrap: anywhere; background: var(--color-surface-2); border: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); }
+  .transcription-attachment-type { flex: 0 0 auto; }
+  .transcription-attachment .material-symbols-outlined { color: var(--color-interactive); font-size: var(--type-icon-small); }
+  .transcription-media-preview { display: grid; gap: var(--spacing-inline); width: min(var(--size-transcription-media-max-width), 100%); max-width: 100%; margin: 0; }
+  .transcription-image, .transcription-media-preview video { display: block; width: 100%; max-width: 100%; max-height: var(--size-transcription-media-max-height); aspect-ratio: 4 / 3; object-fit: contain; }
+  .transcription-media-player { display: grid; gap: var(--spacing-inline); width: min(var(--size-transcription-media-max-width), 100%); max-width: 100%; }
+  .transcription-media-player audio { width: 100%; max-width: 100%; }
+  .transcription-media-caption { display: inline-flex; align-items: center; gap: var(--spacing-inline); }
+  .transcription-document, .transcription-attachment-state { display: flex; align-items: center; gap: var(--spacing-control-internal); width: min(var(--size-transcription-media-max-width), 100%); max-width: 100%; min-width: 0; padding: var(--spacing-control-internal); background: var(--color-surface-2); border: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); }
+  .transcription-document > .material-symbols-outlined, .transcription-attachment-state > .material-symbols-outlined { flex: 0 0 auto; color: var(--color-interactive); }
+  .transcription-document-info { display: grid; min-width: 0; flex: 1; }
+  .transcription-document-info strong { overflow-wrap: anywhere; }
+  .transcription-message-state { display: flex; align-items: center; gap: var(--spacing-label-to-value); margin: 0; color: var(--text-secondary); font-size: var(--type-label); overflow-wrap: anywhere; }
+  .transcription-message-state .material-symbols-outlined { flex: 0 0 auto; color: var(--color-transition); font-size: var(--type-icon-small); }
+  .transcription-message-state .material-symbols-outlined:first-child { min-width: var(--type-icon-small); }
+  .transcription-open { display: inline-flex; align-items: center; padding: 0; color: var(--color-interactive); background: transparent; border: 0; cursor: pointer; }
+  .transcription-open .material-symbols-outlined { font-size: var(--type-icon-small); }
   .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 
   @media (max-width: 34rem) {

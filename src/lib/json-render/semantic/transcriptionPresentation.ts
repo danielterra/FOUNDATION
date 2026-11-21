@@ -1,0 +1,107 @@
+export type TranscriptionMediaPresentation = { label: string; icon: string };
+export type TranscriptionIngestionPresentation = { label: string; icon: string; state: 'pending' | 'processing' | 'completed' | 'failed' };
+
+export function transcriptionAvatarInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (!parts.length) return '';
+  return (parts.length === 1 ? parts[0].slice(0, 2) : `${parts[0][0]}${parts.at(-1)?.[0] ?? ''}`).toLocaleUpperCase();
+}
+
+export function transcriptionIngestionPresentation(value: string | undefined): TranscriptionIngestionPresentation | null {
+  switch (value?.trim().toLocaleLowerCase()) {
+    case 'pending': return { label: 'Aguardando ingestão', icon: 'schedule', state: 'pending' };
+    case 'processing': return { label: 'Em ingestão', icon: 'sync', state: 'processing' };
+    case 'completed': return { label: 'Ingestão concluída', icon: 'task_alt', state: 'completed' };
+    case 'failed': return { label: 'Falha na ingestão', icon: 'error', state: 'failed' };
+    default: return null;
+  }
+}
+
+const mediaPresentation: Record<string, TranscriptionMediaPresentation> = {
+  image: { label: 'Imagem', icon: 'image' },
+  sticker: { label: 'Figurinha', icon: 'emoji_emotions' },
+  gif: { label: 'GIF', icon: 'gif' },
+  audio: { label: 'Áudio', icon: 'audio_file' },
+  video: { label: 'Vídeo', icon: 'movie' },
+  video_note: { label: 'Vídeo curto', icon: 'play_circle' },
+  document: { label: 'Documento', icon: 'description' },
+};
+const payloadPresentation: Record<string, TranscriptionMediaPresentation> = {
+  imageMessage: mediaPresentation.image,
+  stickerMessage: mediaPresentation.sticker,
+  lottieStickerMessage: mediaPresentation.sticker,
+  videoMessage: mediaPresentation.video,
+  audioMessage: mediaPresentation.audio,
+  documentMessage: mediaPresentation.document,
+  documentWithCaptionMessage: mediaPresentation.document,
+  contactMessage: { label: 'Contato', icon: 'person' },
+  contactsArrayMessage: { label: 'Contatos', icon: 'groups' },
+  locationMessage: { label: 'Localização', icon: 'location_on' },
+  liveLocationMessage: { label: 'Localização ao vivo', icon: 'my_location' },
+  pollCreationMessage: { label: 'Enquete', icon: 'poll' },
+  pollCreationMessageV2: { label: 'Enquete', icon: 'poll' },
+  pollCreationMessageV3: { label: 'Enquete', icon: 'poll' },
+  pollCreationMessageV4: { label: 'Enquete', icon: 'poll' },
+  pollCreationMessageV5: { label: 'Enquete', icon: 'poll' },
+  pollCreationMessageV6: { label: 'Enquete', icon: 'poll' },
+  pollUpdateMessage: { label: 'Atualização de enquete', icon: 'poll' },
+  pollResultSnapshotMessage: { label: 'Resultado da enquete', icon: 'poll' },
+  pollResultSnapshotMessageV3: { label: 'Resultado da enquete', icon: 'poll' },
+  reactionMessage: { label: 'Reação', icon: 'mood' },
+  call: { label: 'Chamada', icon: 'call' },
+  callLogMesssage: { label: 'Chamada', icon: 'call' },
+};
+const mediaPayloadTypes = new Set([
+  'imageMessage', 'stickerMessage', 'lottieStickerMessage', 'videoMessage', 'audioMessage',
+  'documentMessage', 'documentWithCaptionMessage',
+]);
+
+export function transcriptionMediaPresentation(value: string | undefined): TranscriptionMediaPresentation | null {
+  return value ? mediaPresentation[value.toLocaleLowerCase()] ?? null : null;
+}
+
+export function transcriptionPayloadPresentation(value: string | undefined): TranscriptionMediaPresentation | null {
+  return value ? payloadPresentation[value] ?? null : null;
+}
+
+export function transcriptionPayloadHasMedia(value: string | undefined): boolean {
+  return Boolean(value && mediaPayloadTypes.has(value));
+}
+
+export function transcriptionExtractionStatusMessage(value: string | undefined): string | null {
+  switch (value) {
+    case 'pending_extraction': return 'Interpretando conteúdo…';
+    case 'reimport_pending': return 'Aguardando reimportação do conteúdo';
+    case 'unavailable':
+    case 'reimport_unavailable': return 'Conteúdo indisponível';
+    case 'unsupported': return 'Tipo de mensagem incompatível';
+    case 'control': return 'Evento do WhatsApp';
+    default: return null;
+  }
+}
+
+export function transcriptionMediaStatusMessage(status: string | undefined, mediaLabel: string): string | null {
+  if (!status || status === 'downloaded') return null;
+  const label = mediaLabel.toLocaleLowerCase();
+  switch (status) {
+    case 'pending_download': return `Baixando ${label}…`;
+    case 'retry_pending':
+    case 'retry_pending_http_403': return `O WhatsApp recusou temporariamente o download de ${label}; vamos tentar novamente.`;
+    case 'retrying': return `Tentando baixar ${label} novamente…`;
+    case 'download_failed': return `Não foi possível baixar ${label}`;
+    case 'persistence_failed': return `Não foi possível salvar ${label}`;
+    default: return 'Estado da mídia indisponível';
+  }
+}
+
+export function legacyWhatsAppPlaceholderMediaType(value: string): string | null {
+  const detail = value.trim().match(/^\[?\s*(?:conteúdo|mensagem)\s+(?:de\s+)?whatsapp(?::\s*([^\]]+))?\s*\]?$/i)?.[1]?.toLocaleLowerCase();
+  if (!detail) return null;
+  if (/sticker|figurinha/.test(detail)) return 'sticker';
+  if (/\bgif\b/.test(detail)) return 'gif';
+  if (/imagem|\bimage\b/.test(detail)) return 'image';
+  if (/áudio|audio|voice|\bptt\b/.test(detail)) return 'audio';
+  if (/vídeo|video|ptv/.test(detail)) return 'video';
+  if (/documento|document/.test(detail)) return 'document';
+  return null;
+}

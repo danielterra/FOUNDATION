@@ -66,6 +66,9 @@
 
   async function initializeHome() {
     try {
+      await invoke('initialize_app');
+      appState.databaseReadyForCurrentWebview = true;
+
       const setupDone = await invoke('setup__check');
       if (!setupDone) { goto('/'); return; }
     } catch {
@@ -73,17 +76,23 @@
       return;
     }
 
+    // The default blackboard must not wait for AI preferences or full chat history.
+    // Those are secondary state and can hydrate after the canvas is already usable.
+    homeInitialized = true;
+    void hydrateHomeState();
+  }
+
+  async function hydrateHomeState() {
     await checkChatEnabled();
     if (providerState === 'configured') {
       await loadChatVisibility();
-      await loadConversations();
       restoreActiveConversation();
+      void loadConversations({ all: false });
     } else {
       activeConversationIri = null;
       isChatOpen = false;
       chatVisibilityReady = true;
     }
-    homeInitialized = true;
   }
 
   async function loadChatVisibility() {
@@ -127,8 +136,8 @@
     await checkChatEnabled();
     if (providerState === 'configured') {
       await loadChatVisibility();
-      await loadConversations();
       restoreActiveConversation();
+      void loadConversations({ all: false });
     } else {
       activeConversationIri = null;
       isChatOpen = false;
@@ -208,14 +217,12 @@
   }
 
   function restoreActiveConversation() {
-    if (!isChatOpen || activeConversationIri || conversations.length === 0) return;
+    if (!isChatOpen || activeConversationIri) return;
     const saved = localStorage.getItem('activeConversationIri');
-    if (saved && conversations.some(conversation => conversation.iri === saved)) {
-      activeConversationIri = saved;
-    }
+    if (saved) activeConversationIri = saved;
   }
 
-  async function loadConversations() {
+  async function loadConversations({ all = true } = {}) {
     if (providerState !== 'configured') return;
     const requestId = ++conversationsLoadId;
     conversationsLoading = true;
@@ -225,7 +232,7 @@
       let cursor = null;
       let snapshotTx = null;
       let hasMore = true;
-      while (hasMore) {
+      while (true) {
         const page = await invoke('chat__list_conversations', {
           limit: 200,
           afterCursorTx: cursor?.order_tx ?? null,
@@ -239,6 +246,7 @@
         hasMore = page.has_more;
         cursor = page.next_cursor;
         if (hasMore && !cursor) throw new Error('A paginação retornou um cursor inválido.');
+        if (!all || !hasMore) break;
       }
       if (requestId !== conversationsLoadId) return;
       conversations = allItems;

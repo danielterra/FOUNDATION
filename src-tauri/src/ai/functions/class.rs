@@ -401,7 +401,7 @@ fn define_class_one(conn: &mut Connection, args: &Value) -> ToolResult {
             Class::set_comment(conn, iri, comment, "ai")?;
         }
 
-        let super_classes_val = args.get("super_classes");
+        let super_classes_val = args.get("super_classes").filter(|value| !value.is_null());
 
         if is_new {
             let iris: Vec<&str> = super_classes_val
@@ -431,7 +431,7 @@ fn define_class_one(conn: &mut Connection, args: &Value) -> ToolResult {
             Class::set_super_classes(conn, iri, &iris, "ai")?;
         }
 
-        if let Some(disjoint_val) = args.get("disjoint_with") {
+        if let Some(disjoint_val) = args.get("disjoint_with").filter(|value| !value.is_null()) {
             let iris: Vec<&str> = disjoint_val
                 .as_array()
                 .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
@@ -439,7 +439,10 @@ fn define_class_one(conn: &mut Connection, args: &Value) -> ToolResult {
             Class::set_disjoint_with(conn, iri, &iris, "ai")?;
         }
 
-        if let Some(all_disjoint_val) = args.get("all_disjoint_classes") {
+        if let Some(all_disjoint_val) = args
+            .get("all_disjoint_classes")
+            .filter(|value| !value.is_null())
+        {
             let members: Vec<&str> = all_disjoint_val
                 .as_array()
                 .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())

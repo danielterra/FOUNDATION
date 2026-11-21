@@ -8,6 +8,7 @@
 	import * as Select from '$lib/components/ui/select';
 	import OpenRouterModelSelector from '$lib/components/OpenRouterModelSelector.svelte';
 	import ChatGPTSubscriptionSettings from '$lib/components/ChatGPTSubscriptionSettings.svelte';
+	import WhatsAppIntegrationSettings from '$lib/components/WhatsAppIntegrationSettings.svelte';
 	import { aiServiceDisplayName } from '$lib/utils/aiServiceDisplayName';
 	import openRouterLogo from '$lib/assets/providers/openrouter.svg';
 	import anthropicLogo from '$lib/assets/providers/anthropic.svg';
@@ -1829,6 +1830,7 @@
 			</div>
 
 			<div class="settings-tabpanel settings-panel-grid" id="settings-panel-integrations" role="region" aria-labelledby="settings-nav-integrations" hidden={activeSettingsTab !== 'integrations'}>
+			<WhatsAppIntegrationSettings />
 			<section class="settings-section">
 				<h3 class="section-title">
 					<span class="material-symbols-outlined">extension</span>
@@ -2025,9 +2027,6 @@
 		grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--size-settings-section-min-width)), 1fr));
 		gap: var(--spacing-section);
 		align-content: start;
-	}
-
-	#settings-panel-ai {
 		width: 100%;
 		max-width: var(--size-settings-content-max-width);
 		margin-inline: auto;

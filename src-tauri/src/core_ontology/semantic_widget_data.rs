@@ -13,6 +13,7 @@ const MAX_PROJECTED_PROPERTIES_PER_REFERENCE: usize = 25;
 const MAX_RECORD_SOURCES: usize = 20;
 const MAX_RECORD_FIELDS_PER_SOURCE: usize = 25;
 const MAX_RECORD_FILTERS: usize = 25;
+const MAX_RECORD_RELATED_SOURCES: usize = 10;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,9 +21,43 @@ pub struct EntityRecordsSource {
     pub source: String,
     pub alias: String,
     pub property_iri: String,
+    #[serde(default)]
+    pub direction: Option<String>,
+    #[serde(default)]
+    pub class_iri: Option<String>,
     pub fields: BTreeMap<String, String>,
     #[serde(default)]
+    pub related_records: Vec<EntityRecordsRelatedSource>,
+    #[serde(default)]
     pub membership_watch: Option<EntityRecordsMembershipWatch>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntityRecordsRelatedSource {
+    pub alias: String,
+    pub property_iri: String,
+    pub direction: String,
+    pub class_iri: String,
+    #[serde(rename = "orderBy", alias = "orderByPropertyIri")]
+    pub order_by: String,
+    #[serde(rename = "order", default = "default_related_order_direction")]
+    pub order: String,
+    pub fields: BTreeMap<String, String>,
+    #[serde(default = "default_related_cardinality")]
+    pub cardinality: String,
+    #[serde(rename = "limit", default = "default_related_limit")]
+    pub limit: usize,
+}
+
+fn default_related_order_direction() -> String {
+    "desc".to_string()
+}
+fn default_related_cardinality() -> String {
+    "latest".to_string()
+}
+fn default_related_limit() -> usize {
+    1
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -92,6 +127,10 @@ pub struct EntityRecordRow {
     pub entity_iri: String,
     pub source_alias: String,
     pub values: BTreeMap<String, Vec<SnapshotPropertyValue>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub related_records: BTreeMap<String, BTreeMap<String, Vec<SnapshotPropertyValue>>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub related_record_entity_iris: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -110,6 +149,12 @@ struct EntityRecordsCursor {
     snapshot_tx: i64,
     criteria_hash: String,
     next_offset: usize,
+    #[serde(default)]
+    after_sort_value: Option<String>,
+    #[serde(default)]
+    after_subject: Option<String>,
+    #[serde(default)]
+    total_count: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -122,9 +167,7 @@ struct EntityRecordsCriteria<'a> {
     page_size: usize,
 }
 
-/// Reads all configured record sources at one immutable revision, applies filters and
-/// a stable global ordering, then returns the requested page. The cost is proportional
-/// to the full matching source collections because filtering and sorting precede paging.
+/// Reads configured record sources at one immutable revision and returns a stable page.
 pub fn get_entity_records_page(
     conn: &Connection,
     request: &EntityRecordsPageRequest,
@@ -163,7 +206,7 @@ pub fn get_entity_records_page(
         return Err(format!("Invalid records snapshot revision: {snapshot_tx}"));
     }
 
-    let offset = match decoded_cursor {
+    let offset = match decoded_cursor.as_ref() {
         Some(cursor) => {
             if cursor.entity_iri != request.entity_iri
                 || cursor.snapshot_tx != snapshot_tx
@@ -178,6 +221,104 @@ pub fn get_entity_records_page(
         }
         None => 0,
     };
+
+    let incoming = request
+        .sources
+        .iter()
+        .any(|source| source.direction.as_deref() == Some("incoming"));
+    if incoming {
+        if request.sources.len() != 1 || !request.filters.is_empty() {
+            return Err(
+                "Incoming Records currently requires one source and no post-query filters".into(),
+            );
+        }
+        let source = &request.sources[0];
+        let class_iri = source.class_iri.as_deref().ok_or_else(|| {
+            format!(
+                "Incoming records source '{}' requires classIri",
+                source.alias
+            )
+        })?;
+        let sort_property = source.fields.get(&request.sort.column_id).ok_or_else(|| {
+            format!(
+                "Incoming Records sort column '{}' must be projected by its source",
+                request.sort.column_id
+            )
+        })?;
+        let after = decoded_cursor.as_ref().and_then(|cursor| {
+            cursor
+                .after_sort_value
+                .clone()
+                .zip(cursor.after_subject.clone())
+        });
+        let total_count_hint = decoded_cursor
+            .as_ref()
+            .and_then(|cursor| cursor.total_count);
+        let page = owl::get_incoming_relation_page(
+            conn,
+            &request.entity_iri,
+            &source.property_iri,
+            class_iri,
+            sort_property,
+            &request.sort.direction,
+            after,
+            total_count_hint,
+            page_size,
+            snapshot_tx,
+        )?;
+        let mut rows = Vec::with_capacity(page.items.len());
+        for (entity_iri, _) in &page.items {
+            let mut values = BTreeMap::new();
+            for (column_id, property_iri) in &source.fields {
+                values.insert(
+                    column_id.clone(),
+                    read_all_property_values(conn, entity_iri, property_iri, snapshot_tx)?,
+                );
+            }
+            rows.push(EntityRecordRow {
+                entity_iri: entity_iri.clone(),
+                source_alias: source.alias.clone(),
+                values,
+                related_records: BTreeMap::new(),
+                related_record_entity_iris: BTreeMap::new(),
+            });
+        }
+        attach_related_records(conn, &mut rows, &request.sources, snapshot_tx)?;
+        let next_cursor = if page.has_more {
+            page.items
+                .last()
+                .map(|(subject, sort_value)| {
+                    encode_records_cursor(&EntityRecordsCursor {
+                        entity_iri: request.entity_iri.clone(),
+                        snapshot_tx,
+                        criteria_hash,
+                        next_offset: 0,
+                        after_sort_value: Some(sort_value.clone()),
+                        after_subject: Some(subject.clone()),
+                        total_count: Some(page.total_count),
+                    })
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        return Ok(EntityRecordsPage {
+            entity_iri: request.entity_iri.clone(),
+            snapshot_tx,
+            sources: vec![EntityRecordsSourceInfo {
+                alias: source.alias.clone(),
+                property_iri: source.property_iri.clone(),
+                source_class_iri: Some(class_iri.to_string()),
+            }],
+            page_info: EntityRecordsPageInfo {
+                returned_count: rows.len(),
+                total_count: page.total_count,
+                has_more: page.has_more,
+                next_cursor,
+            },
+            rows,
+        });
+    }
 
     let mut source_info = Vec::with_capacity(request.sources.len());
     let mut rows = Vec::new();
@@ -196,6 +337,7 @@ pub fn get_entity_records_page(
             source_class_iri,
         });
 
+        let mut source_entities = Vec::new();
         let mut source_cursor = None;
         loop {
             let page = owl::get_property_values_page(
@@ -206,36 +348,41 @@ pub fn get_entity_records_page(
                 snapshot_tx,
                 source_cursor.as_ref(),
             )?;
-            for triple in page.items {
-                let entity_iri = triple
-                    .object
-                    .as_iri()
-                    .ok_or_else(|| {
-                        format!(
-                            "Records source '{}' contains a non-entity value",
-                            source.alias
-                        )
-                    })?
-                    .to_string();
-                let mut values = BTreeMap::new();
-                for (column_id, property_iri) in &source.fields {
-                    values.insert(
-                        column_id.clone(),
-                        read_all_property_values(conn, &entity_iri, property_iri, snapshot_tx)?,
-                    );
-                }
-                let row = EntityRecordRow {
-                    entity_iri,
-                    source_alias: source.alias.clone(),
-                    values,
-                };
-                if records_row_matches_filters(&row, &request.filters)? {
-                    rows.push(row);
-                }
-            }
+            source_entities.extend(
+                page.items
+                    .into_iter()
+                    .map(|triple| {
+                        triple.object.as_iri().map(str::to_string).ok_or_else(|| {
+                            format!(
+                                "Records source '{}' contains a non-entity value",
+                                source.alias
+                            )
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
             source_cursor = page.next_cursor;
             if source_cursor.is_none() {
                 break;
+            }
+        }
+        for entity_iri in source_entities {
+            let mut values = BTreeMap::new();
+            for (column_id, property_iri) in &source.fields {
+                values.insert(
+                    column_id.clone(),
+                    read_all_property_values(conn, &entity_iri, property_iri, snapshot_tx)?,
+                );
+            }
+            let row = EntityRecordRow {
+                entity_iri,
+                source_alias: source.alias.clone(),
+                values,
+                related_records: BTreeMap::new(),
+                related_record_entity_iris: BTreeMap::new(),
+            };
+            if records_row_matches_filters(&row, &request.filters)? {
+                rows.push(row);
             }
         }
     }
@@ -265,11 +412,12 @@ pub fn get_entity_records_page(
         return Err("Records cursor offset exceeds the current snapshot result count".to_string());
     }
     let end = offset.saturating_add(page_size).min(total_count);
-    let page_rows = rows
+    let mut page_rows = rows
         .into_iter()
         .skip(offset)
         .take(end - offset)
         .collect::<Vec<_>>();
+    attach_related_records(conn, &mut page_rows, &request.sources, snapshot_tx)?;
     let has_more = end < total_count;
     let next_cursor = if has_more {
         Some(encode_records_cursor(&EntityRecordsCursor {
@@ -277,6 +425,9 @@ pub fn get_entity_records_page(
             snapshot_tx,
             criteria_hash,
             next_offset: end,
+            after_sort_value: None,
+            after_subject: None,
+            total_count: None,
         })?)
     } else {
         None
@@ -325,11 +476,22 @@ fn validate_records_request(
     }
     let mut aliases = HashSet::with_capacity(request.sources.len());
     let mut all_columns = HashSet::new();
+    let mut related_source_count = 0usize;
     for source in &request.sources {
         if source.source != "entity" {
             return Err(format!(
                 "Unsupported records source '{}' for alias '{}'",
                 source.source, source.alias
+            ));
+        }
+        let direction = source.direction.as_deref().unwrap_or("outgoing");
+        if !matches!(direction, "outgoing" | "incoming") {
+            return Err(format!("Unsupported records source direction: {direction}"));
+        }
+        if direction == "incoming" && source.class_iri.as_deref().is_none_or(str::is_empty) {
+            return Err(format!(
+                "Incoming records source '{}' must declare classIri",
+                source.alias
             ));
         }
         if let Some(watch) = &source.membership_watch {
@@ -365,6 +527,58 @@ fn validate_records_request(
             }
             all_columns.insert(column_id.as_str());
         }
+        let mut related_aliases = HashSet::new();
+        related_source_count = related_source_count.saturating_add(source.related_records.len());
+        if related_source_count > MAX_RECORD_RELATED_SOURCES {
+            return Err(format!(
+                "A Records request supports at most {MAX_RECORD_RELATED_SOURCES} related projections"
+            ));
+        }
+        for related in &source.related_records {
+            if related.alias.trim().is_empty()
+                || related.property_iri.trim().is_empty()
+                || related.class_iri.trim().is_empty()
+                || related.order_by.trim().is_empty()
+                || !related_aliases.insert(related.alias.as_str())
+            {
+                return Err(format!(
+                    "Records source '{}' has an empty or duplicate related-record alias/configuration",
+                    source.alias
+                ));
+            }
+            if !matches!(related.direction.as_str(), "incoming" | "outgoing")
+                || !matches!(related.order.as_str(), "asc" | "desc")
+                || related.cardinality != "latest"
+                || related.limit != 1
+            {
+                return Err(format!(
+                    "Related Records '{}' must use incoming/outgoing direction and latest cardinality with limit 1",
+                    related.alias
+                ));
+            }
+            if related.fields.is_empty() || related.fields.len() > MAX_RECORD_FIELDS_PER_SOURCE {
+                return Err(format!(
+                    "Related Records '{}' must project between 1 and {MAX_RECORD_FIELDS_PER_SOURCE} fields",
+                    related.alias
+                ));
+            }
+            if related
+                .fields
+                .iter()
+                .any(|(key, predicate)| key.trim().is_empty() || predicate.trim().is_empty())
+            {
+                return Err(format!(
+                    "Related Records '{}' contains an empty field key or IRI",
+                    related.alias
+                ));
+            }
+            if related.alias == source.alias {
+                return Err(format!(
+                    "Related Records alias '{}' must differ from its source alias",
+                    related.alias
+                ));
+            }
+        }
     }
     if !all_columns.contains(request.sort.column_id.as_str()) {
         return Err(format!(
@@ -387,6 +601,86 @@ fn validate_records_request(
                 "Unsupported records filter operator: {}",
                 filter.operator
             ));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves every related-record projection for the final page in a single bounded
+/// database query per declared relationship, always reusing the outer page snapshot.
+fn attach_related_records(
+    conn: &Connection,
+    rows: &mut [EntityRecordRow],
+    sources: &[EntityRecordsSource],
+    snapshot_tx: i64,
+) -> Result<(), String> {
+    for source in sources {
+        let parent_iris = rows
+            .iter()
+            .filter(|row| row.source_alias == source.alias)
+            .map(|row| row.entity_iri.clone())
+            .collect::<Vec<_>>();
+        if parent_iris.is_empty() {
+            continue;
+        }
+        for related in &source.related_records {
+            let fields = related
+                .fields
+                .iter()
+                .map(|(key, predicate)| owl::RelatedProjectionField {
+                    key: key.clone(),
+                    predicate: predicate.clone(),
+                })
+                .collect::<Vec<_>>();
+            let projected = owl::get_related_projection_page(
+                conn,
+                &parent_iris,
+                &related.property_iri,
+                &related.direction,
+                &related.class_iri,
+                &related.order_by,
+                &related.order,
+                &fields,
+                related.limit,
+                snapshot_tx,
+            )?;
+            let by_parent = projected
+                .into_iter()
+                .map(|record| {
+                    let fields = record
+                        .fields
+                        .into_iter()
+                        .map(|(key, value)| {
+                            (
+                                key,
+                                vec![SnapshotPropertyValue {
+                                    value_type: "literal".to_string(),
+                                    value: value.value,
+                                    datatype: value.datatype,
+                                    language: None,
+                                    entity_kind: None,
+                                    label: None,
+                                    icon: None,
+                                    status: None,
+                                    projected_properties: None,
+                                }],
+                            )
+                        })
+                        .collect::<BTreeMap<_, _>>();
+                    (record.parent_iri, (record.related_entity_iri, fields))
+                })
+                .collect::<HashMap<_, _>>();
+            for row in rows
+                .iter_mut()
+                .filter(|row| row.source_alias == source.alias)
+            {
+                if let Some((related_entity_iri, values)) = by_parent.get(&row.entity_iri) {
+                    row.related_records
+                        .insert(related.alias.clone(), values.clone());
+                    row.related_record_entity_iris
+                        .insert(related.alias.clone(), related_entity_iri.clone());
+                }
+            }
         }
     }
     Ok(())
@@ -984,6 +1278,43 @@ mod tests {
     use crate::eavto::{store, test_helpers::setup_test_db, Object, Triple};
 
     #[test]
+    fn records_related_projection_deserializes_semantic_widget_contract() {
+        let request: EntityRecordsPageRequest = serde_json::from_value(serde_json::json!({
+            "entityIri": "test:conversation",
+            "snapshotTx": 12,
+            "sources": [{
+                "source": "entity",
+                "alias": "messages",
+                "propertyIri": "test:conversation",
+                "classIri": "test:Message",
+                "fields": {"body": "test:body"},
+                "relatedRecords": [{
+                    "alias": "ingestion",
+                    "classIri": "test:IngestionItem",
+                    "propertyIri": "test:sourceEntity",
+                    "direction": "incoming",
+                    "fields": {"status": "test:status"},
+                    "cardinality": "latest",
+                    "orderBy": "test:receivedAt",
+                    "order": "desc",
+                    "limit": 1
+                }]
+            }],
+            "filters": [],
+            "sort": {"columnId": "body", "direction": "asc"},
+            "pageSize": 25,
+            "cursor": null
+        }))
+        .unwrap();
+
+        let related = &request.sources[0].related_records[0];
+        assert_eq!(related.alias, "ingestion");
+        assert_eq!(related.order_by, "test:receivedAt");
+        assert_eq!(related.order, "desc");
+        assert_eq!(related.limit, 1);
+    }
+
+    #[test]
     fn requested_properties_and_pages_remain_at_the_initial_snapshot() {
         let mut conn = setup_test_db();
         let values = (1..=3)
@@ -1057,6 +1388,129 @@ mod tests {
         )
         .is_err());
         assert!(get_entity_property_snapshot(&conn, "test:entity", &[], None, 0, None).is_err());
+    }
+
+    #[test]
+    fn incoming_records_query_projects_and_pages_entities_linked_to_owner() {
+        let mut conn = setup_test_db();
+        let triples = [
+            Triple::new(
+                "test:message-a",
+                "rdf:type",
+                Object::Iri("test:Message".into()),
+            ),
+            Triple::new(
+                "test:message-b",
+                "rdf:type",
+                Object::Iri("test:Message".into()),
+            ),
+            Triple::new(
+                "test:message-c",
+                "rdf:type",
+                Object::Iri("test:Message".into()),
+            ),
+            Triple::new("test:other", "rdf:type", Object::Iri("test:Other".into())),
+            Triple::new(
+                "test:message-a",
+                "test:conversation",
+                Object::Iri("test:conversation-1".into()),
+            ),
+            Triple::new(
+                "test:message-b",
+                "test:conversation",
+                Object::Iri("test:conversation-1".into()),
+            ),
+            Triple::new(
+                "test:message-c",
+                "test:conversation",
+                Object::Iri("test:conversation-1".into()),
+            ),
+            Triple::new(
+                "test:other",
+                "test:conversation",
+                Object::Iri("test:conversation-1".into()),
+            ),
+            Triple::new(
+                "test:message-a",
+                "test:body",
+                Object::Literal {
+                    value: "A".into(),
+                    datatype: None,
+                    language: None,
+                },
+            ),
+            Triple::new(
+                "test:message-b",
+                "test:body",
+                Object::Literal {
+                    value: "B".into(),
+                    datatype: None,
+                    language: None,
+                },
+            ),
+            Triple::new(
+                "test:message-c",
+                "test:body",
+                Object::Literal {
+                    value: "C".into(),
+                    datatype: None,
+                    language: None,
+                },
+            ),
+            Triple::new(
+                "test:other",
+                "test:body",
+                Object::Literal {
+                    value: "ignored".into(),
+                    datatype: None,
+                    language: None,
+                },
+            ),
+        ];
+        store::assert_triples(&mut conn, &triples, "semantic-widget-test").unwrap();
+
+        let request = EntityRecordsPageRequest {
+            entity_iri: "test:conversation-1".into(),
+            snapshot_tx: None,
+            sources: vec![EntityRecordsSource {
+                source: "entity".into(),
+                alias: "messages".into(),
+                property_iri: "test:conversation".into(),
+                direction: Some("incoming".into()),
+                class_iri: Some("test:Message".into()),
+                fields: BTreeMap::from([("body".into(), "test:body".into())]),
+                related_records: Vec::new(),
+                membership_watch: None,
+            }],
+            filters: Vec::new(),
+            sort: EntityRecordsSort {
+                column_id: "body".into(),
+                direction: "asc".into(),
+            },
+            page_size: Some(2),
+            cursor: None,
+        };
+
+        let first_page = get_entity_records_page(&conn, &request).unwrap();
+        assert_eq!(first_page.page_info.total_count, 3);
+        assert_eq!(first_page.page_info.returned_count, 2);
+        assert!(first_page.page_info.has_more);
+        assert_eq!(first_page.rows[0].entity_iri, "test:message-a");
+        assert_eq!(first_page.rows[1].entity_iri, "test:message-b");
+
+        let second_page = get_entity_records_page(
+            &conn,
+            &EntityRecordsPageRequest {
+                snapshot_tx: Some(first_page.snapshot_tx),
+                cursor: first_page.page_info.next_cursor,
+                ..request
+            },
+        )
+        .unwrap();
+        assert_eq!(second_page.page_info.total_count, 3);
+        assert_eq!(second_page.page_info.returned_count, 1);
+        assert!(!second_page.page_info.has_more);
+        assert_eq!(second_page.rows[0].entity_iri, "test:message-c");
     }
 
     #[test]

@@ -5,6 +5,10 @@ description: "Use when reviewing pending code changes (working tree + staged) be
 
 # Code Review
 
+## Specialist guidance
+
+Review Rust/ontology changes against `.agents/guidance/developer-backend.md` and `.agents/guidance/ontology-modeling.md`, Svelte/UI changes against `.agents/guidance/developer-frontend-ux.md`, ingestion changes against `.agents/guidance/ingestion.md`, runtime prompts/tools against `.agents/guidance/runtime-agents.md`, and evidence/status requirements against `.agents/guidance/qa.md` plus `.agents/guidance/product-workflow.md`.
+
 ## Pending changes
 Execute `git status --short`.
 ## Diff stats

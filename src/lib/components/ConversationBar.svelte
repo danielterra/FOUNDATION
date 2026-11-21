@@ -41,6 +41,7 @@
 		searchQuery = '';
 		renamingIri = null;
 		confirmDeleteIri = null;
+		void onRefresh?.({ all: true });
 		await tick();
 		searchInputEl?.focus();
 	}
@@ -212,7 +213,7 @@
 					</div>
 				{/each}
 				{#if filteredConversations.length === 0}
-					<div class="dropdown-empty">Nenhuma conversa encontrada</div>
+					<div class="dropdown-empty">{conversationsLoading ? 'Carregando conversas…' : 'Nenhuma conversa encontrada'}</div>
 				{/if}
 			</div>
 		</div>

@@ -27,13 +27,16 @@
     maxCount?: number | null
     saving?: boolean
     draftOnly?: boolean
-    onsave: (propertyIri: string, iris: string[]) => Promise<void>
+    onsave: (propertyIri: string, iris: string[], changes: { added: string[]; removed: string[] }) => Promise<void>
     oncancel: () => void
   } = $props()
 
   let selected = $state<RefItem[]>(
     untrack(() => currentValues.map(v => ({ iri: v.iri, label: v.label, icon: v.icon ?? null })))
   )
+  // This is the bounded set the user could see when this editor opened. Keep it
+  // stable while drafts change so persistence can send only explicit additions/removals.
+  const baselineIris = untrack(() => new Set(currentValues.map(v => v.iri)))
 
   const maxReached = $derived(maxCount != null && selected.length >= maxCount)
 
@@ -64,13 +67,21 @@
     if (maxReached) return
     if (!selected.some(s => s.iri === item.id)) {
       selected = [...selected, { iri: item.id, label: item.label, icon: item.icon ?? null }]
-      if (draftOnly) await onsave(propertyIri, selected.map(s => s.iri))
+      if (draftOnly) await onsave(propertyIri, selected.map(s => s.iri), currentDelta())
     }
   }
 
   async function remove(iri: string) {
     selected = selected.filter(s => s.iri !== iri)
-    if (draftOnly) await onsave(propertyIri, selected.map(s => s.iri))
+    if (draftOnly) await onsave(propertyIri, selected.map(s => s.iri), currentDelta())
+  }
+
+  function currentDelta() {
+    const selectedIris = new Set(selected.map(item => item.iri))
+    return {
+      added: [...selectedIris].filter(iri => !baselineIris.has(iri)),
+      removed: [...baselineIris].filter(iri => !selectedIris.has(iri)),
+    }
   }
 
   function isIconUrl(icon: string): boolean {
@@ -83,7 +94,7 @@
 
   async function save() {
     if (saving) return
-    await onsave(propertyIri, selected.map(s => s.iri))
+    await onsave(propertyIri, selected.map(s => s.iri), currentDelta())
   }
 </script>
 

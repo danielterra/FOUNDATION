@@ -9,6 +9,7 @@ pub struct AgentConfig {
     pub provider: AiProvider,
     pub model_identifier: String,
     pub system_prompt: String,
+    pub max_input_tokens: usize,
 }
 
 /// Resolves a fully configured AiProvider for the given agent IRI,
@@ -42,6 +43,7 @@ async fn resolve_agent_config_inner(
         fallback_models,
         timeout_secs,
         system_prompt,
+        max_input_tokens,
     ) = executor
         .read(move |conn| {
             let service_iri = get_iri_property(conn, &agent_iri, "foundation:usesService")
@@ -91,6 +93,36 @@ async fn resolve_agent_config_inner(
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| format!("Model {} has no modelIdentifier", model_iri))?;
 
+            let model = Individual::get(conn, &model_iri)
+                .map_err(|error| format!("Failed to read model context limit: {error}"))?
+                .ok_or_else(|| format!("Model {} not found", model_iri))?;
+            let agent = Individual::get(conn, &agent_iri)
+                .map_err(|error| format!("Failed to read agent context preference: {error}"))?
+                .ok_or_else(|| format!("Agent {} not found", agent_iri))?;
+            let max_input_tokens = agent
+                .properties
+                .iter()
+                .find(|(property, _)| property == "foundation:maxInputTokensPreference")
+                .and_then(|(_, value)| match value {
+                    crate::owl::Object::Integer(value) => usize::try_from(*value).ok(),
+                    crate::owl::Object::Literal { value, .. } => value.parse::<usize>().ok(),
+                    _ => None,
+                })
+                .or_else(|| {
+                    model
+                        .properties
+                        .iter()
+                        .find(|(property, _)| property == "foundation:maxInputTokens")
+                        .and_then(|(_, value)| match value {
+                            crate::owl::Object::Integer(value) => usize::try_from(*value).ok(),
+                            crate::owl::Object::Literal { value, .. } => {
+                                value.parse::<usize>().ok()
+                            }
+                            _ => None,
+                        })
+                })
+                .unwrap_or(180_000);
+
             let base_url = get_literal_property(conn, &service_iri, "foundation:apiBaseUrl")
                 .unwrap_or_default()
                 .unwrap_or_default();
@@ -133,6 +165,7 @@ async fn resolve_agent_config_inner(
                 fallback_models,
                 timeout_secs,
                 system_prompt,
+                max_input_tokens,
             ))
         })
         .await?;
@@ -159,6 +192,7 @@ async fn resolve_agent_config_inner(
         provider,
         model_identifier,
         system_prompt,
+        max_input_tokens,
     })
 }
 

@@ -20,12 +20,26 @@ const recordsColumn = z.object({
   sortable: z.boolean().optional(),
   filterOperators: z.array(recordFilterOperator).optional(),
 }).strict();
+const relatedRecordsSource = z.object({
+  alias: text.min(1),
+  classIri: text.min(1),
+  propertyIri: text.min(1),
+  direction: z.enum(['incoming', 'outgoing']),
+  fields: z.record(text.min(1), text.min(1)),
+  cardinality: z.enum(['latest']),
+  orderBy: text.min(1),
+  order: z.enum(['asc', 'desc']),
+  limit: z.literal(1),
+}).strict();
 const recordsSource = z.object({
   source: z.literal('entity'),
   propertyIri: text.min(1),
   alias: text.min(1),
   label: optionalText,
+  direction: z.enum(['incoming']).optional(),
+  classIri: text.min(1).optional(),
   fields: z.record(text, text.min(1)),
+  relatedRecords: z.array(relatedRecordsSource).optional(),
   membershipWatch: z.object({
     classIri: text.min(1),
     predicate: text.min(1),
@@ -103,7 +117,7 @@ export const semanticCatalog = defineCatalog(schema, {
       description: 'Expõe uma ação de acordo com sua prioridade, frequência, impacto, disponibilidade e resultado.',
     },
     Information: {
-      contractVersion: 0,
+      contractVersion: 1,
       props: z.object({
         title: text,
         summary: optionalText,
@@ -111,12 +125,15 @@ export const semanticCatalog = defineCatalog(schema, {
         priority: z.enum(['primary', 'supporting', 'supplemental']).optional(),
         urgency: z.enum(['routine', 'attention', 'urgent']).optional(),
         status: optionalText,
-        layout: z.object({ columns: z.number().int().min(1).max(6) }).strict(),
+        layout: z.object({
+          columns: z.number().int().min(1).max(6),
+          childSpans: z.array(z.number().int().min(1).max(6)).max(12).optional(),
+        }).strict(),
         facts: z.array(fact).optional(),
         relationships: z.array(relationship).optional(),
       }).strict(),
       slots: defaultSlot,
-      description: 'Organiza informação relacionada em linhas e colunas deliberadas. O primeiro filho recebe hierarquia visual primária, os grupos usam uma superfície semântica compartilhada, descrições ficam subordinadas e um único valor ligado usa o título como rótulo.',
+      description: 'Organiza informação relacionada em linhas e colunas deliberadas. Pode atribuir uma extensão de colunas a cada filho, na ordem declarada, para composições como conversa principal e fatos laterais. O primeiro filho recebe hierarquia visual primária, os grupos usam uma superfície semântica compartilhada, descrições ficam subordinadas e um único valor ligado usa o título como rótulo.',
     },
     Details: {
       contractVersion: 2,
@@ -168,7 +185,7 @@ export const semanticCatalog = defineCatalog(schema, {
       description: 'Agrupa valores numéricos projetados de uma coleção por valores literais ou referências projetadas, contabiliza itens sem agrupamento e informa total e cobertura da coleção paginada.',
     },
     Records: {
-      contractVersion: 1,
+      contractVersion: 3,
       props: z.object({
         title: text,
         columns: z.array(recordsColumn).min(1),
@@ -178,6 +195,28 @@ export const semanticCatalog = defineCatalog(schema, {
       }).strict(),
       slots: [],
       description: 'Permite inspecionar uma coleção estruturada, comparar seus campos e refinar o conjunto com filtros, ordenação e paginação, sem ocultar registros.',
+    },
+    Transcription: {
+      contractVersion: 5,
+      props: z.object({
+        title: text,
+        columns: z.array(recordsColumn).min(2),
+        defaultSort: z.object({ columnId: text.min(1), direction: z.enum(['asc', 'desc']) }).strict(),
+        initialWindow: z.enum(['latest', 'earliest']).default('latest'),
+        senderColumn: text.min(1),
+        timestampColumn: text.min(1),
+        contentColumn: text.min(1),
+        mediaColumn: optionalText,
+        mediaTypeColumn: optionalText,
+        mediaStatusColumn: optionalText,
+        extractionStatusColumn: optionalText,
+        payloadTypeColumn: optionalText,
+        ingestionStatus: z.object({ sourceAlias: text.min(1), field: text.min(1) }).strict().optional(),
+        pageSize: z.number().int().min(1).max(100).optional(),
+        emptyMessage: optionalText,
+      }).strict(),
+      slots: [],
+      description: 'Apresenta mensagens como uma conversa cronológica, com remetente, horário, conteúdo e mídia vinculados ao vivo à ontologia; em grupos, cada mensagem identifica quem a enviou. Por padrão abre na janela das mensagens mais recentes; páginas anteriores são inseridas antes mantendo a ordem cronológica.',
     },
   },
   actions: {
@@ -207,6 +246,7 @@ const componentBindingTargets: Record<string, string[]> = {
   Comparison: ['current', 'reference', 'periodStart', 'periodEnd'],
   Distribution: ['collection'],
   Records: ['records'],
+  Transcription: ['messages'],
 };
 
 export function semanticComponentPropsContract(componentId: string) {
@@ -220,7 +260,7 @@ export function semanticComponentPropsContract(componentId: string) {
       additionalProperties: false,
       properties: Object.fromEntries(targets.map((target) => [target, componentId === 'Distribution' && target === 'collection'
         ? projectionBinding.toJSONSchema()
-        : componentId === 'Records' && target === 'records'
+        : (componentId === 'Records' && target === 'records') || (componentId === 'Transcription' && target === 'messages')
           ? recordsBinding.toJSONSchema()
         : entityBindingContract])),
       description: 'Bindings declarados no elemento JSON, ao lado de type/props. O valor é lido da entidade em foundation:rendersEntity e nunca copiado para specSource.',

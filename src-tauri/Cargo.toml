@@ -31,7 +31,7 @@ path = "src/bin/purge_retracted.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-foundation-core = { git = "https://github.com/danielterra/foundation-core", rev = "ef8fd0f" }
+foundation-core = { path = "../../foundation-core" }
 tauri = { version = "2", features = ["protocol-asset", "test", "devtools"] }
 tauri-plugin-opener = "2"
 tauri-plugin-fs = "2"
@@ -52,16 +52,19 @@ hostname = "0.4"  # For hostname detection
 tokio = { version = "1", features = ["sync", "rt-multi-thread", "macros", "net", "io-util"] }  # For async executor and tests
 axum = { version = "0.7", features = ["json"] }  # For embedded MCP HTTP server
 axum-server = { version = "0.7", features = ["tls-rustls"] }  # HTTPS for MCP
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
 rcgen = "0.13"  # Self-signed TLS certificate generation
 reqwest = { version = "0.12", features = ["blocking", "json", "stream"] }  # For HTTP API calls
 futures-util = "0.3"  # For SSE stream processing
 async-trait = "0.1"  # For async trait definitions
+bytes = "1"
 jsonwebtoken = "9"
 rand = "0.8"
 uuid = { version = "1", features = ["v4"] }
 url = "2"
 tiktoken-rs = "0.6"  # For accurate token counting (Claude/GPT compatible)
 base64 = "0.22.1"
+dom_query = "0.27.0"
 pdf-extract = "0.10.0"
 lopdf = "0.34"
 image = "0.25.9"
@@ -75,6 +78,7 @@ native-tls = "0.2"
 mailparse = "0.15"
 handlebars = "6"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+whatsapp-rust = { path = "../vendor/whatsapp-rust", version = "=0.7.0", default-features = false, features = ["tokio-runtime", "tokio-native", "tokio-transport", "ureq-client"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 llama-cpp-2 = { version = "0.1.143", features = ["metal", "sampler"] }
@@ -84,7 +88,7 @@ llama-cpp-2 = { version = "0.1.143", features = ["sampler"] }
 
 [dev-dependencies]
 tempfile = "3.8"  # Temporary files for tests
-foundation-core = { git = "https://github.com/danielterra/foundation-core", rev = "ef8fd0f", features = ["test-helpers"] }
+foundation-core = { path = "../../foundation-core", features = ["test-helpers"] }
 
 [profile.dev]
 incremental = true

@@ -10,12 +10,16 @@
   import { listen } from '@tauri-apps/api/event';
   import { openUrl } from '@tauri-apps/plugin-opener';
   import { Button } from '$lib/components/ui/button';
+  import { siWhatsapp } from 'simple-icons';
   import GlobalModal from '$lib/components/GlobalModal.svelte';
   import ThinkingDots from '$lib/components/ThinkingDots.svelte';
   import AppHeader from '$lib/components/AppHeader.svelte';
   import { appState } from '$lib/appState.svelte';
+  import { whatsappImportPhaseLabel, whatsappImportRateDescription, whatsappImportRateLabel } from '$lib/whatsappImportProgress';
   import { openEntity } from '$lib/blackboard';
   import { getCurrentWindow } from '@tauri-apps/api/window';
+
+  appState.databaseReadyForCurrentWebview = false;
 
   type TaskCompletedEvent = {
     task_iri: string;
@@ -27,8 +31,10 @@
 
   const TASK_NOTIFICATION_DURATION_MS = 8000;
   const AUTOMATION_SUCCESS_TOAST_DURATION_MS = 8000;
+  const INGESTION_COMPLETED_TOAST_DURATION_MS = 5000;
   const TOAST_SUMMARY_MAX_CHARS = 80;
   const automationSuccessTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const ingestionCompletedTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   function openTaskInspector(taskIri: string) {
     openEntity(taskIri, appState.activeConversationIri).catch(e => console.error('[toast] Failed to open entity:', e));
@@ -380,80 +386,215 @@
 
   type IngestionProgressEvent = {
     sessionIri: string;
-    batchIri?: string | null;
+    batchIri: string | null;
+    sourceConversationIri?: string | null;
+    conversationLabel?: string | null;
     stage: string;
-    completedToolCalls?: number;
-    toolName?: string | null;
-    toolSucceeded?: boolean | null;
+    status: 'running' | 'retrying' | 'completed' | 'failed' | 'cancelled';
+    detail: string;
+    attempt: number | null;
+    error: string | null;
+    updatedAt: string;
   };
 
   type IngestionProgress = {
     sessionIri: string;
-    status: 'running' | 'done' | 'error';
+    batchIri: string | null;
+    sourceConversationIri: string | null;
+    conversationLabel: string | null;
+    status: IngestionProgressEvent['status'];
     stage: string;
-    completedToolCalls: number;
+    detail: string;
+    error: string | null;
+    updatedAt: string;
+  };
+
+  type WhatsAppHistoryProgress = {
+    state?: string;
+    importedCount?: number;
+    phase?: string;
+    messagesPerMinute?: number | null;
+    rateWindowSeconds?: number;
+    rateStatus?: 'calculating' | 'available' | string;
+    activeConversationLabel?: string | null;
+  };
+
+  type WhatsAppImportToast = {
+    state: 'processing' | 'completed' | 'interrupted' | 'error';
+    importedCount: number;
+    phase?: string;
+    messagesPerMinute?: number | null;
+    rateWindowSeconds?: number;
+    rateStatus?: string;
+    activeConversationLabel?: string | null;
   };
 
   let imapSyncs = $state<ImapSyncToast[]>([]);
   let imapExtractions = $state<ImapExtractionToast[]>([]);
   let ingestionProgress = $state<IngestionProgress[]>([]);
-  let ingestionProgressDismissTimer: ReturnType<typeof setTimeout> | undefined;
+  let whatsAppImportToast = $state<WhatsAppImportToast | null>(null);
+  let whatsAppImportEventVersion = 0;
+  let ingestionEventVersion = 0;
+  let whatsAppImportDismissTimer: ReturnType<typeof setTimeout> | undefined;
+  let whatsAppStatusRestorePromise: Promise<void> | null = null;
   let unlistenImapSyncStarted: (() => void) | undefined;
   let unlistenImapSyncFinished: (() => void) | undefined;
   let unlistenImapExtractionStarted: (() => void) | undefined;
   let unlistenImapExtractionFinished: (() => void) | undefined;
   let unlistenIngestionProgress: (() => void) | undefined;
+  let unlistenImportComplete: (() => void) | undefined;
+  let unlistenWhatsAppHistory: (() => void) | undefined;
 
-  function ingestionProgressMessage() {
-    const running = ingestionProgress.filter(item => item.status === 'running');
-    const failed = ingestionProgress.filter(item => item.status === 'error');
-    if (running.length > 0) {
-      const calls = running.reduce((total, item) => total + item.completedToolCalls, 0);
-      const count = running.length > 1 ? ` (${running.length} conversas)` : '';
-      return {
-        status: 'running' as const,
-        label: `Organizando conteúdo${count}`,
-        detail: calls > 0 ? `${calls} ações concluídas` : 'A IA está lendo e registrando os fatos',
-      };
+  function applyWhatsAppHistoryProgress(payload: WhatsAppHistoryProgress) {
+    const state = payload.state;
+    if (state !== 'processing' && state !== 'completed' && state !== 'interrupted' && state !== 'error') {
+      whatsAppImportToast = null;
+      if (whatsAppImportDismissTimer) clearTimeout(whatsAppImportDismissTimer);
+      return;
     }
-    if (failed.length > 0) {
-      return {
-        status: 'error' as const,
-        label: `Falha ao organizar ${failed.length === 1 ? 'conteúdo' : `${failed.length} conversas`}`,
-        detail: 'A ingestão não foi confirmada; o conteúdo continua pendente.',
-      };
+    if (whatsAppImportDismissTimer) clearTimeout(whatsAppImportDismissTimer);
+    whatsAppImportToast = {
+      state,
+      importedCount: payload.importedCount ?? 0,
+      phase: payload.phase,
+      messagesPerMinute: payload.messagesPerMinute,
+      rateWindowSeconds: payload.rateWindowSeconds,
+      rateStatus: payload.rateStatus,
+      activeConversationLabel: payload.activeConversationLabel,
+    };
+    if (state === 'completed') {
+      whatsAppImportDismissTimer = setTimeout(() => {
+        if (whatsAppImportToast?.state === 'completed') whatsAppImportToast = null;
+      }, 5000);
     }
-    return { status: 'done' as const, label: 'Conteúdo organizado', detail: '' };
   }
 
-  function dismissIngestionProgress() {
-    if (ingestionProgressDismissTimer) clearTimeout(ingestionProgressDismissTimer);
-    ingestionProgressDismissTimer = undefined;
-    ingestionProgress = [];
+  function restoreWhatsAppImportProgress() {
+    if (whatsAppStatusRestorePromise) return whatsAppStatusRestorePromise;
+    const eventVersionBeforeSnapshot = whatsAppImportEventVersion;
+    whatsAppStatusRestorePromise = invoke<string>('whatsapp__get_status')
+      .then((raw) => {
+        if (whatsAppImportEventVersion !== eventVersionBeforeSnapshot) return;
+        const snapshot = JSON.parse(raw) as { historySync?: WhatsAppHistoryProgress };
+        if (snapshot.historySync) {
+          applyWhatsAppHistoryProgress(snapshot.historySync);
+          console.debug('[layout] Restored WhatsApp import progress snapshot');
+        }
+      })
+      .catch((error) => console.error('[layout] Could not restore WhatsApp import progress:', error))
+      .finally(() => { whatsAppStatusRestorePromise = null; });
+    return whatsAppStatusRestorePromise;
+  }
+
+  function dismissWhatsAppImportToast() {
+    if (whatsAppImportDismissTimer) clearTimeout(whatsAppImportDismissTimer);
+    whatsAppImportToast = null;
+  }
+
+  function ingestionStageLabel(stage: string) {
+    const labels: Record<string, string> = {
+      processing: 'Preparando conteúdo',
+      awaiting_model: 'Analisando mensagens',
+      executing_tool: 'Registrando fatos',
+      tool_result_received: 'Continuando a análise',
+      retrying: 'Retomando o registro',
+      retry_scheduled: 'Registro será retomado',
+      recovered: 'Retomando o registro',
+      cursor_confirmed: 'Fatos registrados',
+      failed: 'Não foi possível registrar os fatos',
+      cancelled: 'Registro da conversa interrompido',
+    };
+    return labels[stage] ?? stage;
+  }
+
+  function ingestionProgressDetail(progress: IngestionProgress) {
+    if (progress.status === 'failed') return progress.error ?? progress.detail;
+    if (progress.status === 'cancelled') return progress.error ?? 'O processamento foi interrompido.';
+    const counts = progress.detail.match(/(\d+) de (\d+) itens confirmados nesta conversa(?:; lote atual: (\d+)–(\d+))?/);
+    if (counts) {
+      const [, confirmed, total, first, last] = counts;
+      return first && last
+        ? `${confirmed} de ${total} mensagens processadas; analisando ${first}–${last}.`
+        : `${confirmed} de ${total} mensagens processadas.`;
+    }
+
+    const details: Record<string, string> = {
+      processing: 'Preparando as mensagens para análise.',
+      awaiting_model: 'Identificando informações importantes para guardar.',
+      executing_tool: 'Salvando as informações identificadas.',
+      tool_result_received: 'Verificando se ainda há informações para guardar.',
+      retry_scheduled: 'O conteúdo continua salvo e será processado novamente.',
+      recovered: 'O registro foi retomado do ponto em que parou.',
+      cursor_confirmed: '',
+    };
+    return details[progress.stage] ?? progress.detail;
+  }
+
+  function dismissIngestionProgress(sessionIri: string) {
+    const timer = ingestionCompletedTimers.get(sessionIri);
+    if (timer) clearTimeout(timer);
+    ingestionCompletedTimers.delete(sessionIri);
+    ingestionProgress = ingestionProgress.filter(item => item.sessionIri !== sessionIri);
+  }
+
+  function openIngestionConversation(progress: IngestionProgress) {
+    if (!progress.sourceConversationIri) return;
+    openEntity(progress.sourceConversationIri, appState.activeConversationIri)
+      .catch(error => console.error('[toast] Failed to open ingestion conversation:', error));
   }
 
   function handleIngestionProgress(event: { payload: IngestionProgressEvent }) {
+    ingestionEventVersion += 1;
     const payload = event.payload;
     if (!payload.sessionIri) return;
-    if (ingestionProgressDismissTimer) clearTimeout(ingestionProgressDismissTimer);
-    ingestionProgressDismissTimer = undefined;
-    const status = payload.stage === 'cursor_confirmed'
-      ? 'done'
-      : payload.stage === 'failed'
-        ? 'error'
-        : 'running';
+    const existingTimer = ingestionCompletedTimers.get(payload.sessionIri);
+    if (existingTimer) clearTimeout(existingTimer);
+    ingestionCompletedTimers.delete(payload.sessionIri);
     const existing = ingestionProgress.findIndex(item => item.sessionIri === payload.sessionIri);
     const entry: IngestionProgress = {
       sessionIri: payload.sessionIri,
-      status,
+      batchIri: payload.batchIri,
+      sourceConversationIri: payload.sourceConversationIri ?? ingestionProgress[existing]?.sourceConversationIri ?? null,
+      conversationLabel: payload.conversationLabel ?? ingestionProgress[existing]?.conversationLabel ?? null,
+      status: payload.status,
       stage: payload.stage,
-      completedToolCalls: payload.completedToolCalls ?? 0,
+      detail: payload.detail,
+      error: payload.error,
+      updatedAt: payload.updatedAt,
     };
-    if (existing >= 0) ingestionProgress[existing] = entry;
+    if (existing >= 0) {
+      ingestionProgress = ingestionProgress.map((item, index) => index === existing ? entry : item);
+    }
     else ingestionProgress = [...ingestionProgress, entry];
+    if (payload.status === 'completed') {
+      const timer = setTimeout(() => {
+        ingestionProgress = ingestionProgress.filter(item =>
+          item.sessionIri !== payload.sessionIri || item.status !== 'completed'
+        );
+        ingestionCompletedTimers.delete(payload.sessionIri);
+      }, INGESTION_COMPLETED_TOAST_DURATION_MS);
+      ingestionCompletedTimers.set(payload.sessionIri, timer);
+    }
+  }
 
-    if (ingestionProgress.length > 0 && ingestionProgress.every(item => item.status === 'done')) {
-      ingestionProgressDismissTimer = setTimeout(dismissIngestionProgress, 5000);
+  async function restoreIngestionProgress() {
+    const eventVersionBeforeSnapshot = ingestionEventVersion;
+    try {
+      const snapshot = await invoke<IngestionProgressEvent[]>('ingestion__get_active_progress');
+      if (ingestionEventVersion !== eventVersionBeforeSnapshot) return;
+      ingestionProgress = snapshot.map((entry) => ({
+        sessionIri: entry.sessionIri,
+        batchIri: entry.batchIri,
+        sourceConversationIri: entry.sourceConversationIri ?? null,
+        conversationLabel: entry.conversationLabel ?? null,
+        status: entry.status,
+        stage: entry.stage,
+        detail: entry.detail,
+        error: entry.error,
+        updatedAt: entry.updatedAt,
+      }));
+    } catch (error) {
+      console.error('[layout] Could not restore ingestion progress:', error);
     }
   }
 
@@ -562,6 +703,14 @@
     });
 
     unlistenIngestionProgress = await listen<IngestionProgressEvent>('ingestion-progress', handleIngestionProgress);
+    unlistenImportComplete = await listen('import-complete', () => {
+      void restoreIngestionProgress();
+    });
+    void restoreIngestionProgress();
+    unlistenWhatsAppHistory = await listen<WhatsAppHistoryProgress>('whatsapp:history-sync', (event) => {
+      whatsAppImportEventVersion += 1;
+      applyWhatsAppHistoryProgress(event.payload);
+    });
 
     unlistenRecalc = await listen<FormulaProgressEvent>('formula-recalc-progress', (event) => {
       const { jobId, classLabel, percent, status, sourceEntityIri, error } = event.payload;
@@ -585,6 +734,10 @@
     });
   });
 
+  $effect(() => {
+    if (appState.databaseReadyForCurrentWebview) void restoreWhatsAppImportProgress();
+  });
+
   onDestroy(() => {
     for (const timer of automationSuccessTimers.values()) clearTimeout(timer);
     automationSuccessTimers.clear();
@@ -601,7 +754,11 @@
     unlistenImapExtractionStarted?.();
     unlistenImapExtractionFinished?.();
     unlistenIngestionProgress?.();
-    if (ingestionProgressDismissTimer) clearTimeout(ingestionProgressDismissTimer);
+    unlistenImportComplete?.();
+    unlistenWhatsAppHistory?.();
+    if (whatsAppImportDismissTimer) clearTimeout(whatsAppImportDismissTimer);
+    for (const timer of ingestionCompletedTimers.values()) clearTimeout(timer);
+    ingestionCompletedTimers.clear();
   });
 </script>
 
@@ -614,7 +771,7 @@
 
 <GlobalModal />
 
-{#if automationUpdates.length > 0 || retentionRunning || taskNotifications.length > 0 || imapSyncs.length > 0 || imapExtractions.length > 0 || ingestionProgress.length > 0}
+{#if automationUpdates.length > 0 || retentionRunning || taskNotifications.length > 0 || imapSyncs.length > 0 || imapExtractions.length > 0 || ingestionProgress.length > 0 || whatsAppImportToast}
   <div class="toast-stack">
     {#each automationUpdates as update (update.sourceUpdateId)}
       {@const status = automationUpdateStatus(update)}
@@ -694,6 +851,58 @@
       </section>
     {/each}
 
+    {#if whatsAppImportToast}
+      <section
+        class="automation-toast whatsapp-import-toast"
+        class:running={whatsAppImportToast.state === 'processing'}
+        class:done={whatsAppImportToast.state === 'completed'}
+        class:cancelled={whatsAppImportToast.state === 'interrupted'}
+        class:failed={whatsAppImportToast.state === 'error'}
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+      >
+        {#if whatsAppImportToast.state === 'processing'}
+          <div class="toast-thinking"><ThinkingDots /></div>
+        {:else}
+          <span class="material-symbols-outlined toast-icon" aria-hidden="true">
+            {whatsAppImportToast.state === 'completed' ? 'task_alt' : whatsAppImportToast.state === 'interrupted' ? 'pause_circle' : 'error'}
+          </span>
+        {/if}
+        <div class="toast-body">
+          <span class="toast-label whatsapp-toast-state">
+            <svg class="whatsapp-toast-brand" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path fill="currentColor" d={siWhatsapp.path} />
+            </svg>
+            <span>{whatsAppImportToast.state === 'processing'
+              ? 'Importando mensagens'
+              : whatsAppImportToast.state === 'completed'
+                ? 'Importação concluída'
+                : whatsAppImportToast.state === 'interrupted'
+                  ? 'Importação interrompida'
+                  : 'Falha na importação'}</span>
+          </span>
+          {#if whatsAppImportToast.state === 'processing' && whatsappImportPhaseLabel(whatsAppImportToast.phase)}
+            <span class="toast-detail">
+              {whatsAppImportToast.phase === 'conversation_recovery' && whatsAppImportToast.activeConversationLabel
+                ? `Recuperando: ${whatsAppImportToast.activeConversationLabel}`
+                : whatsappImportPhaseLabel(whatsAppImportToast.phase)}
+            </span>
+          {/if}
+          <span class="toast-detail">{whatsAppImportToast.importedCount.toLocaleString()} mensagens importadas</span>
+          {#if whatsAppImportToast.state === 'processing'}
+            {@const rateLabel = whatsappImportRateLabel(whatsAppImportToast)}
+            {#if rateLabel}
+              <span class="toast-detail" title={whatsappImportRateDescription(whatsAppImportToast.rateWindowSeconds, whatsAppImportToast.phase)}>{rateLabel}</span>
+            {/if}
+          {/if}
+        </div>
+        <Button variant="ghost" size="icon-sm" class="toast-close" aria-label="Fechar aviso da importação do WhatsApp" onclick={dismissWhatsAppImportToast}>
+          <span class="material-symbols-outlined">close</span>
+        </Button>
+      </section>
+    {/if}
+
     {#if retentionRunning}
       <div class="system-toast">
         <span class="material-symbols-outlined toast-icon">cleaning_services</span>
@@ -760,21 +969,67 @@
     {/each}
 
     {#if ingestionProgress.length > 0}
-      {@const progress = ingestionProgressMessage()}
-      <section class="automation-toast" class:failed={progress.status === 'error'} class:done={progress.status === 'done'} class:running={progress.status === 'running'} role="status" aria-live={progress.status === 'error' ? 'assertive' : 'polite'}>
-        {#if progress.status === 'running'}
-          <div class="toast-thinking"><ThinkingDots /></div>
-        {:else}
-          <span class="material-symbols-outlined toast-icon">{progress.status === 'done' ? 'task_alt' : 'error'}</span>
-        {/if}
-        <div class="toast-body">
-          <span class="toast-label">{progress.label}</span>
-          {#if progress.detail}<span class="toast-detail">{progress.detail}</span>{/if}
-        </div>
-        <Button variant="ghost" size="icon-sm" class="toast-close" aria-label="Fechar aviso de ingestão" onclick={dismissIngestionProgress}>
-          <span class="material-symbols-outlined">close</span>
-        </Button>
-      </section>
+      {#each ingestionProgress as progress (progress.sessionIri)}
+        <section
+          class="automation-toast"
+          class:failed={progress.status === 'failed'}
+          class:cancelled={progress.status === 'cancelled'}
+          class:done={progress.status === 'completed'}
+          class:running={progress.status === 'running' || progress.status === 'retrying'}
+          role={progress.status === 'failed' || progress.status === 'cancelled' ? 'alert' : 'status'}
+          aria-live={progress.status === 'failed' || progress.status === 'cancelled' ? 'assertive' : 'polite'}
+          aria-atomic="true"
+        >
+          {#if progress.status === 'running' || progress.status === 'retrying'}
+            <div class="toast-thinking"><ThinkingDots /></div>
+          {:else}
+            <span class="material-symbols-outlined toast-icon">
+              {progress.status === 'completed' ? 'task_alt' : progress.status === 'cancelled' ? 'cancel' : 'error'}
+            </span>
+          {/if}
+          {#if progress.sourceConversationIri}
+            <button
+              class="toast-body toast-open-conversation"
+              type="button"
+              aria-label={`Abrir conversa ${progress.conversationLabel ?? ''} e inspecionar o conteúdo`}
+              onclick={() => openIngestionConversation(progress)}
+            >
+              <span class="toast-label">
+                {progress.status === 'completed'
+                  ? 'Conteúdo registrado'
+                  : progress.status === 'failed'
+                    ? 'Falha na ingestão'
+                    : progress.status === 'cancelled'
+                      ? 'Ingestão cancelada'
+                      : ingestionStageLabel(progress.stage)}
+                {#if progress.conversationLabel}<span class="ingestion-conversation-name"> · {progress.conversationLabel}</span>{/if}
+                <span class="material-symbols-outlined ingestion-open-icon" aria-hidden="true">open_in_new</span>
+              </span>
+              {#if ingestionProgressDetail(progress)}
+                <span class="toast-detail" class:toast-error={progress.status === 'failed'}>{ingestionProgressDetail(progress)}</span>
+              {/if}
+            </button>
+          {:else}
+            <div class="toast-body">
+              <span class="toast-label">
+                {progress.status === 'completed'
+                  ? 'Conteúdo registrado'
+                  : progress.status === 'failed'
+                    ? 'Falha na ingestão'
+                    : progress.status === 'cancelled'
+                      ? 'Ingestão cancelada'
+                      : ingestionStageLabel(progress.stage)}
+              </span>
+              {#if ingestionProgressDetail(progress)}
+                <span class="toast-detail" class:toast-error={progress.status === 'failed'}>{ingestionProgressDetail(progress)}</span>
+              {/if}
+            </div>
+          {/if}
+          <Button variant="ghost" size="icon-sm" class="toast-close" aria-label="Fechar aviso de ingestão" onclick={() => dismissIngestionProgress(progress.sessionIri)}>
+            <span class="material-symbols-outlined">close</span>
+          </Button>
+        </section>
+      {/each}
     {/if}
 
   </div>
@@ -807,13 +1062,14 @@
 
   .toast-stack {
     position: fixed;
-    top: calc(var(--app-header-height) + var(--space-4));
-    right: var(--space-4);
+    bottom: auto;
+    left: var(--space-4);
+    top: 56px;
     display: flex;
     flex-direction: column;
     gap: var(--space-2);
     width: min(var(--size-toast-max-width), calc(100vw - var(--space-6)));
-    max-height: var(--size-toast-stack-max-height);
+    max-height: min(var(--size-toast-stack-max-height), calc(100dvh - var(--app-header-height) - var(--space-8)));
     overflow-y: auto;
     padding: var(--space-1);
     z-index: var(--z-toast);
@@ -888,6 +1144,40 @@
     flex: 1;
   }
 
+  .toast-open-conversation {
+    appearance: none;
+    border: 0;
+    padding: 0;
+    margin: 0;
+    background: transparent;
+    color: inherit;
+    text-align: left;
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .toast-open-conversation:hover .toast-label,
+  .toast-open-conversation:focus-visible .toast-label {
+    color: var(--color-interactive);
+  }
+
+  .toast-open-conversation:focus-visible {
+    outline: var(--size-hud-grid-dot) solid var(--color-selection);
+    outline-offset: var(--space-1);
+  }
+
+  .ingestion-conversation-name {
+    color: var(--color-interactive);
+  }
+
+  .ingestion-open-icon {
+    display: inline-block;
+    margin-left: var(--space-1);
+    font-size: var(--type-icon-small);
+    color: var(--color-interactive);
+    vertical-align: text-bottom;
+  }
+
   .toast-label {
     color: var(--text-primary);
     line-height: 1.45;
@@ -899,6 +1189,19 @@
     color: var(--color-toast-detail);
     word-break: break-word;
     line-height: 1.45;
+  }
+
+  .whatsapp-toast-brand {
+    width: var(--type-icon-small);
+    height: var(--type-icon-small);
+    flex: 0 0 auto;
+    color: var(--color-brand-whatsapp);
+  }
+
+  .whatsapp-toast-state {
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-field-group);
   }
 
   :global([data-slot="button"].toast-action-btn) {

@@ -5,6 +5,10 @@ description: "Use when the user (PO) asks to plan a Foundation User Story (e.g. 
 
 # Plan User Story
 
+## Specialist guidance
+
+Include `.agents/guidance/architect.md` and `.agents/guidance/product-workflow.md` in the architect brief, plus `.agents/guidance/product-owner.md` for scope and story language. Include `.agents/guidance/developer-frontend-ux.md` in the UX brief when the story touches UI; include `.agents/guidance/ontology-modeling.md` for schema decisions and `ingestion.md` for ingestion or integration work.
+
 Skill que conduz uma `foundation:UserStory` da fase **Pendente** para **Planejado** dentro do ciclo de vida oficial:
 
 ```

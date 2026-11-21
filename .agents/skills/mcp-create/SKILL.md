@@ -5,6 +5,10 @@ description: "Creates a new Foundation MCP tool — implements the Rust handler,
 
 # MCP Tool Create
 
+## Specialist guidance
+
+Include `.agents/guidance/developer-backend.md`, `.agents/guidance/ontology-modeling.md`, and `.agents/guidance/runtime-agents.md` in the implementation brief.
+
 ## Existing tool definitions (handler signatures)
 Execute `grep -nE 'pub fn [a-z_]+\(conn: &(?:mut )?Connection' src-tauri/src/ai/functions/*.rs | head -40`.
 ## Tool template + dispatch wiring

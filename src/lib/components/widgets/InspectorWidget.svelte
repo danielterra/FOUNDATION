@@ -85,6 +85,7 @@
   let propertyDrafts = $state({});
   let propertyDraftDatatypes = $state({});
   let propertyDraftKinds = $state({});
+  let propertyDraftReferenceChanges = $state({});
   let propertyDraftErrors = $state({});
   let draftOwnerEntityId = $state(null);
   let removeConfirmProp = $state(null);
@@ -108,6 +109,7 @@
     propertyDrafts = {};
     propertyDraftDatatypes = {};
     propertyDraftKinds = {};
+    propertyDraftReferenceChanges = {};
     propertyDraftErrors = {};
   });
 
@@ -337,14 +339,19 @@
     if (isLocked || entityData?.isClass || orderingProperties) return;
     propertyDrafts = {};
     propertyDraftDatatypes = {};
+    propertyDraftKinds = {};
+    propertyDraftReferenceChanges = {};
     propertyDraftErrors = {};
     editingProperties = true;
   }
 
-  function updatePropertyDraft(propertyIri, value, datatype = null, kind = 'literal') {
+  function updatePropertyDraft(propertyIri, value, datatype = null, kind = 'literal', referenceChanges = null) {
     propertyDrafts = { ...propertyDrafts, [propertyIri]: value };
     propertyDraftDatatypes = { ...propertyDraftDatatypes, [propertyIri]: datatype };
     propertyDraftKinds = { ...propertyDraftKinds, [propertyIri]: kind };
+    if (kind === 'references' && referenceChanges) {
+      propertyDraftReferenceChanges = { ...propertyDraftReferenceChanges, [propertyIri]: referenceChanges };
+    }
     if (propertyDraftErrors[propertyIri]) {
       const { [propertyIri]: _removed, ...remaining } = propertyDraftErrors;
       propertyDraftErrors = remaining;
@@ -355,6 +362,7 @@
     propertyDrafts = {};
     propertyDraftDatatypes = {};
     propertyDraftKinds = {};
+    propertyDraftReferenceChanges = {};
     propertyDraftErrors = {};
     editingProperties = false;
   }
@@ -430,10 +438,29 @@
       const currentProperties = (entityData.properties ?? []).filter((property) => property.property === propertyIri && !property.isEmpty);
       const current = currentProperties[0];
       const kind = propertyDraftKinds[propertyIri] ?? 'literal';
-      const currentValue = kind === 'references' || kind === 'literal-set'
+      if (kind === 'references') {
+        const changes = propertyDraftReferenceChanges[propertyIri] ?? { added: [], removed: [] };
+        if (changes.added.length === 0 && changes.removed.length === 0) {
+          delete remainingDrafts[propertyIri];
+          delete errors[propertyIri];
+          continue;
+        }
+        try {
+          await applyReferenceDelta(propertyIri, changes);
+          const currentCount = current?.groupTotal ?? currentProperties.length;
+          const resultingCount = currentCount - changes.removed.length + changes.added.length;
+          if (resultingCount <= 0) await clearDependentsOf(propertyIri);
+          delete remainingDrafts[propertyIri];
+          delete errors[propertyIri];
+        } catch (err) {
+          errors[propertyIri] = String(err);
+        }
+        continue;
+      }
+      const currentValue = kind === 'literal-set'
         ? currentProperties.map((property) => String(property.value)).sort()
         : (current?.isEmpty ? '' : String(current?.value ?? ''));
-      const nextValue = kind === 'references' || kind === 'literal-set'
+      const nextValue = kind === 'literal-set'
         ? [...value].map(String).sort()
         : String(value);
       if (JSON.stringify(nextValue) === JSON.stringify(currentValue)) {
@@ -442,10 +469,7 @@
         continue;
       }
       try {
-        if (kind === 'references') {
-          await invoke('widget_inspector__set_references', { entityId: entityData.id, propertyIri, iris: value });
-          if (!value || value.length === 0) await clearDependentsOf(propertyIri);
-        } else if (kind === 'literal-set') {
+        if (kind === 'literal-set') {
           await invoke('widget_inspector__set_literal_values', {
             entityId: entityData.id,
             propertyIri,
@@ -473,6 +497,7 @@
       editingProperties = false;
       propertyDraftDatatypes = {};
       propertyDraftKinds = {};
+      propertyDraftReferenceChanges = {};
       scheduleLoad();
     }
   }
@@ -508,11 +533,22 @@
     }
   }
 
-  async function saveReferences(propertyIri, iris) {
+  async function applyReferenceDelta(propertyIri, changes) {
+    for (const valueIri of changes.removed) {
+      await invoke('widget_inspector__remove_property_value', { entityId, propertyIri, valueIri });
+    }
+    for (const valueIri of changes.added) {
+      await invoke('widget_inspector__add_property_value', { entityId, propertyIri, valueIri });
+    }
+  }
+
+  async function saveReferences(propertyIri, changes, currentCount = null) {
     try {
-      await invoke('widget_inspector__set_references', { entityId, propertyIri, iris });
-      // Emptying a reference field is a clear — the dependents go with it.
-      if (!iris || iris.length === 0) await clearDependentsOf(propertyIri);
+      await applyReferenceDelta(propertyIri, changes);
+      const resultingCount = currentCount == null
+        ? null
+        : currentCount - changes.removed.length + changes.added.length;
+      if (resultingCount === 0) await clearDependentsOf(propertyIri);
     } catch (err) {
       console.error('Failed to update references:', err);
     }

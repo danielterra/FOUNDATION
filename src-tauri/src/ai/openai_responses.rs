@@ -152,7 +152,7 @@ impl OpenAIResponsesProvider {
                             })),
                             ContentBlock::ToolResult { tool_use_id, content, is_error: _ } => input.push(json!({
                                 "type":"function_call_output", "call_id":tool_use_id,
-                                "output": if let Some(text) = content.as_str() { text.to_string() } else { content.to_string() }
+                                "output": content
                             })),
                             ContentBlock::Image { source } => input.push(json!({
                                 "role": message.role,
@@ -403,6 +403,33 @@ mod tests {
         let body = provider.request_body(&request()).unwrap();
 
         assert_eq!(body["stream"], true);
+    }
+
+    #[test]
+    fn function_call_output_preserves_multimodal_content_arrays() {
+        let provider = OpenAIResponsesProvider::new("token".into(), "model".into(), 30);
+        let mut request = request();
+        request.messages = vec![ChatMessage {
+            role: "user".into(),
+            content: crate::ai::providers::MessageContent::ContentBlocks(vec![
+                crate::ai::providers::ContentBlock::ToolResult {
+                    tool_use_id: "call-read-image".into(),
+                    content: json!([
+                        {"type":"input_text", "text":"Profile photo"},
+                        {"type":"input_image", "image_url":"data:image/png;base64,aGVsbG8="}
+                    ]),
+                    is_error: Some(false),
+                },
+            ]),
+        }];
+
+        let body = provider.request_body(&request).unwrap();
+        assert_eq!(body["input"][0]["type"], "function_call_output");
+        assert_eq!(body["input"][0]["output"][1]["type"], "input_image");
+        assert_eq!(
+            body["input"][0]["output"][1]["image_url"],
+            "data:image/png;base64,aGVsbG8="
+        );
     }
 
     #[test]

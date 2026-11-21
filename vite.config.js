@@ -3,6 +3,7 @@ import { sveltekit } from "@sveltejs/kit/vite";
 import tailwindcss from "@tailwindcss/vite";
 import { isIP } from "node:net";
 import { fileURLToPath } from "node:url";
+import adapter from "@sveltejs/adapter-static";
 
 // @ts-expect-error process is a nodejs global
 const host = process.env.TAURI_DEV_HOST;
@@ -51,7 +52,15 @@ function localDevInvokeGuard() {
 
 // https://vite.dev/config/
 export default defineConfig(async () => ({
-  plugins: [localDevInvokeGuard(), tailwindcss(), sveltekit()],
+  plugins: [
+    localDevInvokeGuard(), 
+    tailwindcss(), 
+    sveltekit({
+      adapter: adapter({
+        fallback: "index.html",
+      })
+    })
+  ],
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //

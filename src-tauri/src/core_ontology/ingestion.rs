@@ -45,10 +45,16 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
     for (iri, label, comment, domain, range, kind) in [
         ("foundation:ingestionSourceKind", "Ingestion Source Kind", "Transport or subsystem that supplied the content.", "foundation:IngestionSession", "xsd:string", PropertyType::DatatypeProperty),
         ("foundation:ingestionConversationKey", "Ingestion Conversation Key", "Stable source conversation identifier used to group context.", "foundation:IngestionSession", "xsd:string", PropertyType::DatatypeProperty),
+        ("foundation:ingestionSourceConversation", "Ingestion Source Conversation", "Conversation whose received content is being processed.", "foundation:IngestionSession", "owl:Thing", PropertyType::ObjectProperty),
+        ("foundation:ingestionConversationLabel", "Ingestion Conversation Label", "Friendly conversation name shown in progress and history views.", "foundation:IngestionSession", "xsd:string", PropertyType::DatatypeProperty),
+        ("foundation:ingestionProducedEntity", "Facts recorded from this conversation", "Ontology entities created or changed while structuring content from this source conversation.", "owl:Thing", "owl:Thing", PropertyType::ObjectProperty),
         ("foundation:ingestionCursor", "Ingestion Cursor", "Highest per-session sequence confirmed as processed.", "foundation:IngestionSession", "xsd:integer", PropertyType::DatatypeProperty),
         ("foundation:ingestionNextSequence", "Ingestion Next Sequence", "Next monotonically increasing item sequence for the session.", "foundation:IngestionSession", "xsd:integer", PropertyType::DatatypeProperty),
         ("foundation:ingestionSessionStatus", "Ingestion Session Status", "Current queue state for this session.", "foundation:IngestionSession", "xsd:string", PropertyType::DatatypeProperty),
         ("foundation:ingestionProgressStage", "Ingestion Progress Stage", "Last confirmed processing stage for this session; no estimated progress is stored.", "foundation:IngestionSession", "xsd:string", PropertyType::DatatypeProperty),
+        ("foundation:ingestionProgressDetail", "Ingestion Progress Detail", "Short factual description of the current ingestion stage.", "foundation:IngestionSession", "xsd:string", PropertyType::DatatypeProperty),
+        ("foundation:ingestionProgressUpdatedAt", "Ingestion Progress Updated At", "Time of the last confirmed ingestion state transition.", "foundation:IngestionSession", "xsd:dateTime", PropertyType::DatatypeProperty),
+        ("foundation:ingestionNextRetryAt", "Ingestion Next Retry At", "Earliest time a failed ingestion attempt may be retried; this is backoff, not a processing deadline.", "foundation:IngestionSession", "xsd:dateTime", PropertyType::DatatypeProperty),
         ("foundation:ingestionAgentConversation", "Ingestion Agent Conversation", "Private AI conversation retaining ontology-agent context for this session.", "foundation:IngestionSession", "foundation:AIConversation", PropertyType::ObjectProperty),
         ("foundation:ingestionInternalSession", "Ingestion Internal Session", "Marks an AI conversation used internally by the ingestion worker so its prompts are not recursively queued.", "foundation:AIConversation", "foundation:IngestionSession", PropertyType::ObjectProperty),
         ("foundation:ingestionSession", "Ingestion Session", "Session that owns this content item or processing batch.", "foundation:IngestionItem", "foundation:IngestionSession", PropertyType::ObjectProperty),
@@ -58,7 +64,12 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
         ("foundation:ingestionItemStatus", "Ingestion Item Status", "Queue state for the content item.", "foundation:IngestionItem", "xsd:string", PropertyType::DatatypeProperty),
         ("foundation:ingestionBatch", "Ingestion Batch", "Batch currently or previously processing this item.", "foundation:IngestionItem", "foundation:IngestionBatch", PropertyType::ObjectProperty),
         ("foundation:ingestionBatchUpperBound", "Ingestion Batch Upper Bound", "Frozen last item sequence included in this batch.", "foundation:IngestionBatch", "xsd:integer", PropertyType::DatatypeProperty),
+        ("foundation:ingestionBatchSession", "Ingestion Batch Session", "Session whose frozen content belongs to this batch.", "foundation:IngestionBatch", "foundation:IngestionSession", PropertyType::ObjectProperty),
         ("foundation:ingestionBatchStatus", "Ingestion Batch Status", "Lifecycle state of the immutable batch.", "foundation:IngestionBatch", "xsd:string", PropertyType::DatatypeProperty),
+        ("foundation:ingestionBatchProgressStage", "Ingestion Batch Progress Stage", "Last confirmed processing stage of this batch.", "foundation:IngestionBatch", "xsd:string", PropertyType::DatatypeProperty),
+        ("foundation:ingestionBatchProgressDetail", "Ingestion Batch Progress Detail", "Short factual description of the current batch stage.", "foundation:IngestionBatch", "xsd:string", PropertyType::DatatypeProperty),
+        ("foundation:ingestionBatchProgressUpdatedAt", "Ingestion Batch Progress Updated At", "Time of the last confirmed batch state transition.", "foundation:IngestionBatch", "xsd:dateTime", PropertyType::DatatypeProperty),
+        ("foundation:ingestionRetryCount", "Ingestion Retry Count", "Number of explicitly failed attempts for this batch.", "foundation:IngestionBatch", "xsd:integer", PropertyType::DatatypeProperty),
         ("foundation:ingestionFailure", "Ingestion Failure", "Sanitized failure detail for a retryable or terminal queue failure.", "foundation:IngestionBatch", "xsd:string", PropertyType::DatatypeProperty),
         ("foundation:ingestionReceivedAt", "Ingestion Received At", "When the queue received the content item.", "foundation:IngestionItem", "xsd:dateTime", PropertyType::DatatypeProperty),
         ("foundation:ingestionActionBatch", "Ingestion Action Batch", "Batch that owns this idempotent write action.", "foundation:IngestionAction", "foundation:IngestionBatch", PropertyType::ObjectProperty),
@@ -93,6 +104,25 @@ pub fn enqueue_source_item(
     conversation_key: &str,
     source_entity: &str,
     stable_key: &str,
+) -> Result<bool, String> {
+    enqueue_source_item_with_context(
+        conn,
+        source_kind,
+        conversation_key,
+        source_entity,
+        stable_key,
+        None,
+    )
+}
+
+/// Adds a source item and records the conversation entity used to inspect its ingestion.
+pub fn enqueue_source_item_with_context(
+    conn: &mut Connection,
+    source_kind: &str,
+    conversation_key: &str,
+    source_entity: &str,
+    stable_key: &str,
+    source_conversation: Option<(&str, &str)>,
 ) -> Result<bool, String> {
     let session_iri = stable_iri("IngestionSession", &[source_kind, conversation_key]);
     let item_iri = stable_iri("IngestionItem", &[source_kind, stable_key]);
@@ -170,6 +200,26 @@ pub fn enqueue_source_item(
                 conn,
                 "foundation:ingestionProgressStage",
                 vec![literal("Waiting for a quiet conversation window")],
+                "ingestion",
+            )
+            .map_err(|error| error.to_string())?;
+    }
+
+    if let Some((conversation_iri, conversation_label)) = source_conversation {
+        let session = Individual::new(&session_iri);
+        session
+            .add_property(
+                conn,
+                "foundation:ingestionSourceConversation",
+                vec![Object::Iri(conversation_iri.to_string())],
+                "ingestion",
+            )
+            .map_err(|error| error.to_string())?;
+        session
+            .add_property(
+                conn,
+                "foundation:ingestionConversationLabel",
+                vec![literal(conversation_label)],
                 "ingestion",
             )
             .map_err(|error| error.to_string())?;
@@ -294,6 +344,104 @@ fn stable_iri(kind: &str, parts: &[&str]) -> String {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
     )
+}
+
+pub(crate) fn source_conversation_context(
+    conn: &Connection,
+    session_iri: &str,
+) -> Result<(Option<String>, Option<String>), String> {
+    let Some(session) = Individual::get(conn, session_iri).map_err(|error| error.to_string())?
+    else {
+        return Ok((None, None));
+    };
+    let value = |predicate: &str| {
+        session
+            .properties
+            .iter()
+            .find(|(property, _)| property == predicate)
+            .map(|(_, object)| object)
+    };
+    let literal_value = |predicate: &str| value(predicate).and_then(Object::as_literal);
+    let mut conversation_iri = value("foundation:ingestionSourceConversation")
+        .and_then(Object::as_iri)
+        .map(str::to_string);
+    if conversation_iri.is_none()
+        && literal_value("foundation:ingestionSourceKind") == Some("whatsapp".to_string())
+    {
+        if let Some(key) = literal_value("foundation:ingestionConversationKey") {
+            conversation_iri = Some(crate::whatsapp_store::stable_iri(
+                "WhatsAppConversation",
+                &key,
+            ));
+        }
+    }
+    let conversation_key = literal_value("foundation:ingestionConversationKey");
+    let stored_label = literal_value("foundation:ingestionConversationLabel");
+    let entity_label = conversation_iri.as_deref().and_then(|iri| {
+        crate::owl::get_literal_property(conn, iri, "rdfs:label")
+            .ok()
+            .flatten()
+    });
+    let conversation_label = stored_label
+        .clone()
+        .filter(|label| !is_whatsapp_placeholder_label(label))
+        .or_else(|| {
+            entity_label
+                .clone()
+                .filter(|label| !is_whatsapp_placeholder_label(label))
+        })
+        .or_else(|| {
+            if literal_value("foundation:ingestionSourceKind").as_deref() == Some("whatsapp") {
+                conversation_key
+                    .as_deref()
+                    .and_then(|key| whatsapp_conversation_contact_label(conn, key))
+            } else {
+                None
+            }
+        })
+        .or(stored_label)
+        .or(entity_label);
+    Ok((conversation_iri, conversation_label))
+}
+
+fn is_whatsapp_placeholder_label(label: &str) -> bool {
+    matches!(
+        label,
+        "Conversa do WhatsApp" | "Grupo do WhatsApp" | "Contato do WhatsApp"
+    ) || label.starts_with("Contato +")
+}
+
+fn whatsapp_conversation_contact_label(
+    conn: &Connection,
+    conversation_key: &str,
+) -> Option<String> {
+    let people = Individual::find_by_class_and_properties(
+        conn,
+        "foundation:Person",
+        &[("foundation:whatsappParticipantKey", conversation_key)],
+    )
+    .ok()?;
+    let person_iri = people.first()?;
+    let person_name = crate::owl::get_literal_property(conn, person_iri, "foundation:name")
+        .ok()
+        .flatten()
+        .or_else(|| {
+            crate::owl::get_literal_property(conn, person_iri, "rdfs:label")
+                .ok()
+                .flatten()
+        });
+    if let Some(name) = person_name.filter(|name| !is_whatsapp_placeholder_label(name)) {
+        return Some(name);
+    }
+
+    crate::owl::get_all_literal_properties(conn, person_iri, "foundation:whatsappParticipantKey")
+        .ok()?
+        .into_iter()
+        .find_map(|key| {
+            let phone = key.strip_suffix("@s.whatsapp.net")?;
+            (!phone.is_empty() && phone.bytes().all(|byte| byte.is_ascii_digit()))
+                .then(|| format!("Contato +{phone}"))
+        })
 }
 
 fn literal(value: &str) -> Object {

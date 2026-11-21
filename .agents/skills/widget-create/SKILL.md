@@ -5,6 +5,10 @@ description: "Creates a new Foundation blackboard widget — registers it in the
 
 # Create Widget
 
+## Specialist guidance
+
+Include `.agents/guidance/developer-frontend-ux.md` in component briefs; include `developer-backend.md` and `ontology-modeling.md` for ontology or Rust work and `ingestion.md` for message, email, import, or media widgets.
+
 ## WidgetManager component dispatch block
 Execute `grep -n "widget_type\|import.*Widget" src/lib/components/widgets/WidgetManager.svelte | head -40`.
 ---

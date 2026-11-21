@@ -5,6 +5,10 @@ description: "Stop the FOUNDATION dev server managed by PM2, including orphan ch
 
 # Server Stop
 
+## Specialist guidance
+
+Follow `.agents/guidance/devops.md` for managed process shutdown and orphan cleanup.
+
 Stops the PM2 process `foundation-dev` and guarantees no orphan children survive.
 
 ## Steps

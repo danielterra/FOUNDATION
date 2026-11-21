@@ -278,6 +278,20 @@ pub(super) fn run_atomic(
     }
 
     let mut pending_events = take_events();
+    if let Some(context) = active_ingestion_idempotency() {
+        if let Err(error) = link_ingestion_outputs_to_source(conn, &context, &mut pending_events) {
+            conn.execute_batch("ROLLBACK").ok();
+            take_events();
+            return ToolResult {
+                success: false,
+                result: None,
+                error: Some(format!(
+                    "Failed to link recorded facts to their source: {error}"
+                )),
+                concept: None,
+            };
+        }
+    }
     for (_, payload) in &mut pending_events {
         if let Some(entity_id) = payload.get("entityId").and_then(serde_json::Value::as_str) {
             let tx = match crate::owl::entity_last_tx(conn, entity_id) {
@@ -428,6 +442,73 @@ fn persist_ingestion_action_result(
     Ok(())
 }
 
+fn link_ingestion_outputs_to_source(
+    conn: &mut Connection,
+    context: &IngestionIdempotencyContext,
+    pending_events: &mut Vec<(String, Value)>,
+) -> Result<(), String> {
+    let Some(session_iri) =
+        crate::owl::get_iri_property(conn, &context.batch_iri, "foundation:ingestionBatchSession")
+            .map_err(|error| error.to_string())?
+    else {
+        return Ok(());
+    };
+    let (source_iri, _) =
+        crate::core_ontology::ingestion::source_conversation_context(conn, &session_iri)?;
+    let Some(source_iri) = source_iri else {
+        return Ok(());
+    };
+
+    let entity_iris = pending_events
+        .iter()
+        .filter_map(|(_, payload)| {
+            payload
+                .get("entityId")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    for entity_iri in entity_iris {
+        if entity_iri == source_iri {
+            continue;
+        }
+        let entity_type = crate::owl::get_iri_property(conn, &entity_iri, "rdf:type")
+            .map_err(|error| error.to_string())?;
+        if entity_type.as_deref().is_some_and(|entity_type| {
+            entity_type == "owl:Class"
+                || entity_type == "owl:ObjectProperty"
+                || entity_type == "owl:DatatypeProperty"
+                || entity_type.starts_with("foundation:Ingestion")
+                || entity_type == "foundation:AIConversation"
+                || entity_type == "foundation:AIConversationMessage"
+                || entity_type == "foundation:WhatsAppMessage"
+        }) {
+            continue;
+        }
+        let already_linked = crate::owl::Individual::get(conn, &source_iri)
+            .map_err(|error| error.to_string())?
+            .is_some_and(|source| {
+                source.properties.iter().any(|(predicate, object)| {
+                    predicate == "foundation:ingestionProducedEntity"
+                        && object.as_iri() == Some(entity_iri.as_str())
+                })
+            });
+        if already_linked {
+            continue;
+        }
+        crate::owl::Individual::new(&source_iri)
+            .append_property(
+                conn,
+                "foundation:ingestionProducedEntity",
+                vec![Object::Iri(entity_iri)],
+                "ingestion",
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    pending_events.extend(take_events());
+    Ok(())
+}
+
 fn dispatch_formula_recalcs(_conn: &Connection, app: &tauri::AppHandle) {
     use crate::commands::formula_worker::FormulaWorker;
     use tauri::Manager;
@@ -569,5 +650,103 @@ mod idempotency_tests {
         assert!(second.success);
         assert_eq!(first.result, second.result);
         assert_eq!(mutation_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn committed_ingestion_facts_link_back_to_the_source_conversation() {
+        let mut conn = setup_test_db();
+        crate::owl::seed_icon_library(&mut conn);
+        crate::core_ontology::ingestion::sync_schema(&mut conn).unwrap();
+        crate::owl::Class::new("foundation:Status")
+            .assert(
+                &mut conn,
+                crate::owl::ClassType::OwlClass,
+                "Status",
+                "task_alt",
+                None,
+                "test",
+            )
+            .unwrap();
+        if crate::core_ontology::status::resolve_active_status(&conn).is_err() {
+            Individual::new("foundation:TestActiveStatus")
+                .assert_without_icon(&mut conn, "foundation:Status", "Ativo", "test")
+                .unwrap();
+        }
+        crate::core_ontology::whatsapp::sync_schema(&mut conn).unwrap();
+        Individual::new("foundation:WhatsAppConversation_fixture")
+            .assert_without_icon(
+                &mut conn,
+                "foundation:WhatsAppConversation",
+                "Conversation fixture",
+                "test",
+            )
+            .unwrap();
+        Individual::new("foundation:IngestionSession_fixture")
+            .assert_without_icon(
+                &mut conn,
+                "foundation:IngestionSession",
+                "Session fixture",
+                "test",
+            )
+            .unwrap();
+        Individual::new("foundation:IngestionSession_fixture")
+            .add_property(
+                &mut conn,
+                "foundation:ingestionSourceConversation",
+                vec![crate::owl::Object::Iri(
+                    "foundation:WhatsAppConversation_fixture".into(),
+                )],
+                "test",
+            )
+            .unwrap();
+        Individual::new("foundation:IngestionBatch_fixture")
+            .assert_without_icon(
+                &mut conn,
+                "foundation:IngestionBatch",
+                "Batch fixture",
+                "test",
+            )
+            .unwrap();
+        Individual::new("foundation:IngestionBatch_fixture")
+            .add_property(
+                &mut conn,
+                "foundation:ingestionBatchSession",
+                vec![crate::owl::Object::Iri(
+                    "foundation:IngestionSession_fixture".into(),
+                )],
+                "test",
+            )
+            .unwrap();
+
+        let context = ingestion_action_context(
+            "foundation:IngestionBatch_fixture",
+            "assert_individual",
+            &json!({"iri":"foundation:RecordedFact_fixture"}),
+        );
+        let result = with_ingestion_idempotency(context, || {
+            run_atomic(&mut conn, &json!([{}]), None, |conn, _operation| {
+                crate::ai::functions::individual::assert_individual_one(
+                    conn,
+                    &json!({
+                        "class_iri":"foundation:WhatsAppConversation",
+                        "label":"Recorded conversation fact",
+                        "icon":"forum"
+                    }),
+                )
+            })
+        });
+
+        assert!(result.success, "{:?}", result.error);
+        let recorded_iri = result
+            .result
+            .as_ref()
+            .and_then(|result| result["results"][0]["iri"].as_str())
+            .expect("assert_individual returns its ontology IRI");
+        let source = Individual::get(&conn, "foundation:WhatsAppConversation_fixture")
+            .unwrap()
+            .unwrap();
+        assert!(source.properties.iter().any(|(property, value)| {
+            property == "foundation:ingestionProducedEntity" && value.as_iri() == Some(recorded_iri)
+        }));
     }
 }

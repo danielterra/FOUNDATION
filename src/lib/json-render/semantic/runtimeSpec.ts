@@ -13,7 +13,20 @@ export type SemanticRecordsSourceBinding = {
   propertyIri: string;
   alias: string;
   label?: string;
+  direction?: 'incoming';
+  classIri?: string;
   fields: Record<string, string>;
+  relatedRecords?: Array<{
+    alias: string;
+    classIri: string;
+    propertyIri: string;
+    direction: 'incoming' | 'outgoing';
+    fields: Record<string, string>;
+    cardinality: 'latest';
+    orderBy: string;
+    order: 'asc' | 'desc';
+    limit: 1;
+  }>;
   membershipWatch?: {
     classIri: string;
     predicate: string;
@@ -22,6 +35,18 @@ export type SemanticRecordsSourceBinding = {
 };
 
 export type SemanticRecordsBinding = { sources: SemanticRecordsSourceBinding[] };
+
+export function matchesSemanticRelatedRecordMembership(
+  sources: Array<{ alias: string; relatedRecords?: Array<{ classIri: string; propertyIri: string; direction: 'incoming' | 'outgoing' }> }>,
+  rows: Array<{ entityIri: string; sourceAlias: string }>,
+  event: { classIri?: string; predicate?: string; objectValue?: string },
+) {
+  if (!event.objectValue) return false;
+  return sources.some((source) => (source.relatedRecords ?? []).some((related) => related.direction === 'incoming'
+    && related.classIri === event.classIri
+    && related.propertyIri === event.predicate
+    && rows.some((row) => row.sourceAlias === source.alias && row.entityIri === event.objectValue)));
+}
 
 type RuntimeElement = { props?: Record<string, unknown>; [key: string]: unknown };
 export type RuntimeSemanticSpec = Spec & { elements: Record<string, RuntimeElement> };
@@ -79,7 +104,7 @@ export function semanticComponentContractVersionMap(entries: SemanticComponentCo
 }
 
 export function informationPrimaryChildSpans(contractVersion: number | null | undefined) {
-  return contractVersion == null || ![0, 6, 7].includes(contractVersion);
+  return contractVersion == null || ![0, 1, 6, 7].includes(contractVersion);
 }
 
 export function informationSummaryVisible(contractVersion: number | null | undefined, summary: unknown, title: unknown) {
@@ -223,6 +248,33 @@ export function semanticPaginationAdvanced(previous: { items: unknown[]; cursor:
     && JSON.stringify(current.cursor) !== JSON.stringify(previous.cursor);
 }
 
+export function resolveTranscriptionPageSort<T extends { columnId: string; direction: 'asc' | 'desc' }>(
+  sort: T,
+  initialWindow: 'latest' | 'earliest' = 'latest',
+) {
+  return { ...sort, direction: initialWindow === 'latest' ? 'desc' as const : 'asc' as const };
+}
+
+export function mergeTranscriptionPage<T extends { entityIri: string }>(
+  existingRows: T[],
+  pageRows: T[],
+  isContinuation: boolean,
+  initialWindow: 'latest' | 'earliest' = 'latest',
+) {
+  const chronologicalPage = initialWindow === 'latest' ? [...pageRows].reverse() : pageRows;
+  const existingIris = new Set(existingRows.map(({ entityIri }) => entityIri));
+  const unseenPageRows = chronologicalPage.filter(({ entityIri }) => !existingIris.has(entityIri));
+  const combined = isContinuation && initialWindow === 'latest'
+    ? [...unseenPageRows, ...existingRows]
+    : [...existingRows, ...unseenPageRows];
+  const seen = new Set<string>();
+  return combined.filter((row) => {
+    if (seen.has(row.entityIri)) return false;
+    seen.add(row.entityIri);
+    return true;
+  });
+}
+
 export function resolveSemanticWidgetSource({ entityId, specTemplateIri, templateSourceEntityIri }: SemanticWidgetSource) {
   if (specTemplateIri) {
     return { templateEntityIri: specTemplateIri, targetEntityIri: entityId };
@@ -276,11 +328,12 @@ export function buildRuntimeSemanticSpec(source: RuntimeSemanticSpec, requests: 
   }
 
   for (const [elementId, element] of Object.entries(spec.elements)) {
-    if (element.type === 'Records') {
+    if (element.type === 'Records' || element.type === 'Transcription') {
       element.props ??= {};
       element.props.__semanticElementId = elementId;
     }
-    const recordsBinding = (element.bindings as Record<string, unknown> | undefined)?.records as SemanticRecordsBinding | undefined;
+    const declaredBindings = element.bindings as Record<string, unknown> | undefined;
+    const recordsBinding = (declaredBindings?.records ?? declaredBindings?.messages) as SemanticRecordsBinding | undefined;
     if (!recordsBinding) continue;
     element.props ??= {};
     element.props.__ontologyRecordsBinding = recordsBinding;

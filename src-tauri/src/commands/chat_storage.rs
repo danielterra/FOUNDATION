@@ -323,16 +323,7 @@ pub(crate) async fn create_message(
         })
         .await?;
 
-    let iri_for_reindex = message_iri.clone();
-    let executor_for_reindex = executor.clone();
-    tauri::async_runtime::spawn(async move {
-        let _ = executor_for_reindex
-            .read(move |conn| {
-                crate::search::reindex_subjects(conn, &[iri_for_reindex]);
-                Ok(String::new())
-            })
-            .await;
-    });
+    crate::search::enqueue_reindex_subjects(&[message_iri.clone()]);
 
     Ok(message_iri)
 }

@@ -5,6 +5,10 @@ description: "Use when modifying an existing Foundation MCP tool — updating it
 
 # MCP Tool Change
 
+## Specialist guidance
+
+Include `.agents/guidance/developer-backend.md` and `.agents/guidance/ontology-modeling.md` in the implementation brief; add `runtime-agents.md` when tool schemas or prompts are affected.
+
 ## Common change targets
 - Handler logic only → edit `src-tauri/src/ai/functions/<module>.rs`. No registry changes.
 - Parameters / description → update `ToolTemplate` in `definitions.rs` AND the `foundation:MCPTool` individual.

@@ -9,6 +9,9 @@ use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::{AddBos, LlamaChatMessage, LlamaModel};
+use llama_cpp_2::model::{LlamaChatMessage, LlamaModel};
+use llama_cpp_2::vocab::AddBos;
+
 use llama_cpp_2::sampling::LlamaSampler;
 
 use crate::ai::providers::{MessageContent, ToolDefinition, UsageInfo};

@@ -24,7 +24,7 @@ const contractHashGolden = JSON.parse(
   await readFile(new URL('../../../../scripts/ontology-base-pipeline/contract-hash-golden.json', import.meta.url), 'utf8'),
 );
 const runtimeSpecModule: any = await jiti.import('./runtimeSpec.ts');
-const { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticSpecLoadError, informationFactLabelVisible, informationPrimaryChildSpans, informationSummaryVisible, isSemanticRequestCurrent, partitionSemanticComponentCompatibility, resolveSemanticRefreshSnapshot, resolveSemanticWidgetSource, semanticComponentContractVersionMap, semanticPaginationAdvanced, semanticWidgetEventAction, semanticWidgetLoadIdentity, shouldContinueSemanticPagination, shouldReloadSemanticTemplate } = runtimeSpecModule;
+const { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticSpecLoadError, informationFactLabelVisible, informationPrimaryChildSpans, informationSummaryVisible, isSemanticRequestCurrent, matchesSemanticRelatedRecordMembership, mergeTranscriptionPage, partitionSemanticComponentCompatibility, resolveSemanticRefreshSnapshot, resolveSemanticWidgetSource, resolveTranscriptionPageSort, semanticComponentContractVersionMap, semanticPaginationAdvanced, semanticWidgetEventAction, semanticWidgetLoadIdentity, shouldContinueSemanticPagination, shouldReloadSemanticTemplate } = runtimeSpecModule;
 const domIdsModule: any = await jiti.import('./domIds.ts');
 const { createSemanticDomIds } = domIdsModule;
 const comparisonModule: any = await jiti.import('./comparison.ts');
@@ -115,11 +115,11 @@ test('the exported manifest and runtime use the same component and action contra
   assert.equal(semanticCatalogManifest.version, 2);
   assert.deepEqual(
     semanticCatalogManifest.components.map((component: { id: string }) => component.id).sort(),
-    ['Action', 'Comparison', 'Confirmation', 'Decision', 'Details', 'Distribution', 'Information', 'Records', 'ValueEntry'].sort(),
+    ['Action', 'Comparison', 'Confirmation', 'Decision', 'Details', 'Distribution', 'Information', 'Records', 'Transcription', 'ValueEntry'].sort(),
   );
   for (const component of semanticCatalogManifest.components as Array<{ id: string; contractVersion: number }>) {
     assert.equal(Number.isInteger(component.contractVersion), true, `${component.id} must have an independent integer contract version`);
-    assert.ok(component.id === 'Information' ? component.contractVersion === 0 : component.contractVersion > 0, `${component.id} must have its canonical contract version`);
+    assert.ok(component.id === 'Information' ? component.contractVersion === 1 : component.contractVersion > 0, `${component.id} must have its canonical contract version`);
     assert.equal(
       semanticCatalog.data.components[component.id as keyof typeof semanticCatalog.data.components].contractVersion,
       component.contractVersion,
@@ -229,17 +229,144 @@ test('ontology-published component contract versions match the frontend declarat
 
   assert.equal(semanticCatalogManifest.version, 2, 'component contract updates must not bump the global manifest version');
   assert.deepEqual(
-    { ValueEntry: versions.ValueEntry, Information: versions.Information, Details: versions.Details, Comparison: versions.Comparison, Distribution: versions.Distribution },
-    { ValueEntry: 2, Information: 0, Details: 2, Comparison: 3, Distribution: 2 },
+    { ValueEntry: versions.ValueEntry, Information: versions.Information, Details: versions.Details, Comparison: versions.Comparison, Distribution: versions.Distribution, Records: versions.Records, Transcription: versions.Transcription },
+    { ValueEntry: 2, Information: 1, Details: 2, Comparison: 3, Distribution: 2, Records: 3, Transcription: 5 },
   );
 });
 
 test('all semantic examples validate against the semantic catalog', () => {
-  assert.deepEqual(Object.keys(semanticExamples).sort(), ['Action', 'Comparison', 'Confirmation', 'Decision', 'Details', 'Distribution', 'Information', 'Records', 'ValueEntry'].sort());
+  assert.deepEqual(Object.keys(semanticExamples).sort(), ['Action', 'Comparison', 'Confirmation', 'Decision', 'Details', 'Distribution', 'Information', 'Records', 'Transcription', 'ValueEntry'].sort());
   for (const [intent, example] of Object.entries(semanticExamples)) {
     assert.equal(semanticCatalog.validate(example).success, true, `${intent} example should match its schema`);
     assert.equal(validateSemanticSpec(example).success, true, `${intent} example should be renderable`);
   }
+});
+
+test('Transcription validates a live chronological message collection with sender, time, content, and media', () => {
+  const result = validateSemanticSpec(semanticExamples.Transcription);
+  assert.equal(result.success, true);
+  const invalid = structuredClone(semanticExamples.Transcription) as any;
+  delete invalid.elements.conversation.bindings.messages;
+  assert.equal(validateSemanticSpec(invalid).success, false);
+  const invalidIncoming = structuredClone(semanticExamples.Transcription) as any;
+  invalidIncoming.elements.conversation.bindings.messages.sources[0] = {
+    ...invalidIncoming.elements.conversation.bindings.messages.sources[0],
+    direction: 'incoming',
+  };
+  assert.equal(validateSemanticSpec(invalidIncoming).success, false, 'incoming relation queries must declare a target class');
+  const invalidMediaColumn = structuredClone(semanticExamples.Transcription) as any;
+  invalidMediaColumn.elements.conversation.props.mediaTypeColumn = 'missing-column';
+  assert.equal(validateSemanticSpec(invalidMediaColumn).success, false, 'media-state columns must reference declared projections');
+  const invalidIngestionStatus = structuredClone(semanticExamples.Transcription) as any;
+  invalidIngestionStatus.elements.conversation.props.ingestionStatus.field = 'missing-field';
+  assert.equal(validateSemanticSpec(invalidIngestionStatus).success, false, 'ingestion state must reference a correlated field');
+});
+
+test('Transcription opens at the latest page and prepends older cursor pages in chronological order', () => {
+  const rows = (ids: string[]) => ids.map((entityIri) => ({ entityIri }));
+  assert.deepEqual(resolveTranscriptionPageSort({ columnId: 'timestamp', direction: 'asc' }), { columnId: 'timestamp', direction: 'desc' });
+  assert.deepEqual(resolveTranscriptionPageSort({ columnId: 'timestamp', direction: 'desc' }, 'earliest'), { columnId: 'timestamp', direction: 'asc' });
+
+  const latestPage = mergeTranscriptionPage([], rows(['m5', 'm4', 'm3']), false, 'latest');
+  assert.deepEqual(latestPage.map((row: { entityIri: string }) => row.entityIri), ['m3', 'm4', 'm5']);
+  const withOlderPage = mergeTranscriptionPage(latestPage, rows(['m2', 'm1', 'm4']), true, 'latest');
+  assert.deepEqual(withOlderPage.map((row: { entityIri: string }) => row.entityIri), ['m1', 'm2', 'm3', 'm4', 'm5']);
+  assert.deepEqual(mergeTranscriptionPage([], rows(['m1', 'm2']), false, 'earliest').map((row: { entityIri: string }) => row.entityIri), ['m1', 'm2']);
+});
+
+test('the WhatsApp conversation spec lays out chat and facts and binds related ingestion state', () => {
+  const persistedSpec = {
+    root: 'conversation-overview',
+    elements: {
+      'conversation-overview': {
+        type: 'Information',
+        children: ['transcript', 'recorded-facts'],
+        props: { title: 'Conversa de WhatsApp', layout: { columns: 4, childSpans: [3, 1] }, facts: [], relationships: [] },
+      },
+      transcript: {
+        type: 'Transcription',
+        children: [],
+        props: {
+          title: 'Mensagens',
+          columns: [
+            { id: 'sender', label: 'Remetente', valueType: 'reference' },
+            { id: 'timestamp', label: 'Horário', valueType: 'date_time', sortable: true },
+            { id: 'content', label: 'Mensagem', valueType: 'text' },
+            { id: 'media', label: 'Mídia', valueType: 'reference' },
+            { id: 'mediaType', label: 'Tipo de mídia', valueType: 'text' },
+            { id: 'mediaStatus', label: 'Estado da mídia', valueType: 'text' },
+            { id: 'extractionStatus', label: 'Estado do conteúdo', valueType: 'text' },
+            { id: 'payloadType', label: 'Tipo de mensagem', valueType: 'text' },
+          ],
+          defaultSort: { columnId: 'timestamp', direction: 'asc' },
+          initialWindow: 'latest',
+          senderColumn: 'sender',
+          timestampColumn: 'timestamp',
+          contentColumn: 'content',
+          mediaColumn: 'media',
+          mediaTypeColumn: 'mediaType',
+          mediaStatusColumn: 'mediaStatus',
+          extractionStatusColumn: 'extractionStatus',
+          payloadTypeColumn: 'payloadType',
+          ingestionStatus: { sourceAlias: 'ingestion', field: 'status' },
+          pageSize: 25,
+          emptyMessage: 'Esta conversa ainda não tem mensagens importadas.',
+        },
+        bindings: {
+          messages: {
+            sources: [{
+              source: 'entity',
+              alias: 'messages',
+              propertyIri: 'foundation:whatsappMessageConversation',
+              direction: 'incoming',
+              classIri: 'foundation:WhatsAppMessage',
+              fields: {
+                sender: 'foundation:whatsappMessageSender',
+                timestamp: 'foundation:whatsappMessageTimestamp',
+                content: 'foundation:whatsappMessageContent',
+                media: 'foundation:whatsappMessageAttachment',
+                mediaType: 'foundation:whatsappMessageMediaType',
+                mediaStatus: 'foundation:whatsappMessageMediaStatus',
+                extractionStatus: 'foundation:whatsappMessageExtractionStatus',
+                payloadType: 'foundation:whatsappMessagePayloadType',
+              },
+              relatedRecords: [{
+                alias: 'ingestion',
+                classIri: 'foundation:IngestionItem',
+                propertyIri: 'foundation:ingestionSourceEntity',
+                direction: 'incoming',
+                fields: { status: 'foundation:ingestionItemStatus' },
+                cardinality: 'latest',
+                orderBy: 'foundation:ingestionReceivedAt',
+                order: 'desc',
+                limit: 1,
+              }],
+            }],
+          },
+        },
+      },
+      'recorded-facts': {
+        type: 'Information',
+        children: [],
+        props: { title: 'Fatos registrados', layout: { columns: 1 }, relationships: [] },
+        bindings: { relationships: { source: 'entity', propertyIri: 'foundation:ingestionProducedEntity' } },
+      },
+    },
+  };
+
+  assert.equal(validateSemanticSpec(persistedSpec).success, true);
+  const runtime = buildRuntimeSemanticSpec(persistedSpec, []);
+
+  assert.equal(runtime.spec.elements[runtime.spec.root].type, 'Information');
+  assert.deepEqual(runtime.spec.elements[runtime.spec.root].children, ['transcript', 'recorded-facts']);
+  assert.equal(runtime.spec.elements.transcript.type, 'Transcription');
+  assert.equal(runtime.spec.elements.transcript.props.__semanticElementId, 'transcript');
+  assert.deepEqual(runtime.spec.elements.transcript.props.__ontologyRecordsBinding, persistedSpec.elements.transcript.bindings.messages);
+  assert.equal(runtime.spec.elements.transcript.props.mediaTypeColumn, 'mediaType');
+  assert.equal(runtime.spec.elements.transcript.props.initialWindow, 'latest');
+  assert.deepEqual(runtime.spec.elements['conversation-overview'].props.layout, { columns: 4, childSpans: [3, 1] });
+  assert.equal(semanticCatalog.data.components.Information.slots.includes('default'), true);
+  assert.ok(semanticCatalog.data.components.Transcription);
 });
 
 test('Comparison requires live current and reference entity bindings', () => {
@@ -265,7 +392,7 @@ test('Comparison requires live current and reference entity bindings', () => {
   assert.equal(validateSemanticSpec(missingReference).success, false);
 });
 
-test('Information v0 establishes the default deliberate layout and preserves child order', () => {
+test('Information v1 establishes deliberate child column spans and preserves child order', () => {
   const valid = {
     root: 'group',
     elements: {
@@ -275,7 +402,16 @@ test('Information v0 establishes the default deliberate layout and preserves chi
     },
   };
   assert.equal(validateSemanticSpec(valid).success, true);
-  assert.equal(semanticCatalog.data.components.Information.contractVersion, 0);
+  assert.equal(semanticCatalog.data.components.Information.contractVersion, 1);
+  const deliberateColumns = structuredClone(valid);
+  (deliberateColumns.elements.group.props as Record<string, unknown>).layout = { columns: 4, childSpans: [3, 1] };
+  assert.equal(validateSemanticSpec(deliberateColumns).success, true);
+  const invalidSpans = structuredClone(deliberateColumns);
+  (invalidSpans.elements.group.props as Record<string, unknown>).layout = { columns: 4, childSpans: [3] };
+  assert.equal(validateSemanticSpec(invalidSpans).success, false);
+  const oversizedSpan = structuredClone(deliberateColumns);
+  (oversizedSpan.elements.group.props as Record<string, unknown>).layout = { columns: 4, childSpans: [5, 1] };
+  assert.equal(validateSemanticSpec(oversizedSpan).success, false);
   const missingLayout = structuredClone(valid);
   delete (missingLayout.elements.group.props as Record<string, unknown>).layout;
   assert.equal(validateSemanticSpec(missingLayout).success, false);
@@ -290,6 +426,7 @@ test('Information v0 establishes the base presentation while v4-v7 renderer beha
   assert.equal(informationPrimaryChildSpans(6), false);
   assert.equal(informationPrimaryChildSpans(7), false);
   assert.equal(informationPrimaryChildSpans(0), false);
+  assert.equal(informationPrimaryChildSpans(1), false);
   assert.equal(informationSummaryVisible(6, 'Data inicial', 'Data inicial'), true);
   assert.equal(informationSummaryVisible(0, 'Data inicial', 'Data inicial'), false);
   assert.equal(informationSummaryVisible(0, 'Período selecionado', 'Data inicial'), true);
@@ -786,6 +923,29 @@ test('deleting a row referenced by a Records collection refreshes the collection
     referencedEntityIris: ['foundation:Transaction_42'],
     watchedPredicates: ['foundation:statementTransactions'],
   }), 'refresh-target');
+});
+
+test('a new correlated related record refreshes its owning paginated collection', () => {
+  const sources = [{ alias: 'messages', propertyIri: 'foundation:whatsappMessageConversation', source: 'entity', fields: {}, relatedRecords: [{
+    alias: 'ingestion', classIri: 'foundation:IngestionItem', propertyIri: 'foundation:ingestionSourceEntity', direction: 'incoming', fields: { status: 'foundation:ingestionItemStatus' }, cardinality: 'latest', orderBy: 'foundation:ingestionReceivedAt', order: 'desc', limit: 1,
+  }] }];
+  const rows = [{ entityIri: 'foundation:WhatsAppMessage_1', sourceAlias: 'messages' }];
+
+  assert.equal(matchesSemanticRelatedRecordMembership(sources, rows, {
+    classIri: 'foundation:IngestionItem',
+    predicate: 'foundation:ingestionSourceEntity',
+    objectValue: 'foundation:WhatsAppMessage_1',
+  }), true);
+  assert.equal(matchesSemanticRelatedRecordMembership(sources, rows, {
+    classIri: 'foundation:Other',
+    predicate: 'foundation:ingestionSourceEntity',
+    objectValue: 'foundation:WhatsAppMessage_1',
+  }), false);
+  assert.equal(matchesSemanticRelatedRecordMembership(sources, rows, {
+    classIri: 'foundation:IngestionItem',
+    predicate: 'foundation:ingestionSourceEntity',
+    objectValue: 'foundation:WhatsAppMessage_2',
+  }), false);
 });
 
 test('a target update uses its event transaction as the binding snapshot', () => {

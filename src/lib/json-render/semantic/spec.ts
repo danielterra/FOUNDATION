@@ -8,7 +8,20 @@ type RecordsSourceBinding = {
   source?: string;
   propertyIri?: string;
   alias?: string;
+  direction?: 'incoming';
+  classIri?: string;
   fields?: Record<string, string>;
+  relatedRecords?: Array<{
+    alias?: string;
+    classIri?: string;
+    propertyIri?: string;
+    direction?: 'incoming' | 'outgoing';
+    fields?: Record<string, string>;
+    cardinality?: 'latest';
+    orderBy?: string;
+    order?: 'asc' | 'desc';
+    limit?: 1;
+  }>;
   membershipWatch?: { classIri?: string; predicate?: string; objectBinding?: EntityPropertyBinding };
 };
 type RecordsBinding = { sources?: RecordsSourceBinding[] };
@@ -24,6 +37,7 @@ const allowedEvents: Record<string, string[]> = {
   Comparison: [],
   Distribution: [],
   Records: [],
+  Transcription: [],
 };
 
 export type SemanticSpecValidation = { success: true; spec: Spec } | { success: false; message: string };
@@ -129,6 +143,13 @@ export function validateSemanticSpec(input: unknown): SemanticSpecValidation {
     if (element.children?.length && !componentSchema.slots.includes('default')) {
       return { success: false, message: 'A intenção contém componentes filhos, mas não declara um slot compatível.' };
     }
+    if (type === 'Information') {
+      const layout = props.layout as { columns?: number; childSpans?: number[] } | undefined;
+      if (layout?.childSpans && (layout.childSpans.length !== (element.children?.length ?? 0)
+        || layout.childSpans.some((span) => span > Number(layout.columns ?? 1)))) {
+        return { success: false, message: 'A distribuição de colunas precisa declarar uma extensão válida para cada filho.' };
+      }
+    }
     const propertyBindings = element.bindings ?? {};
     const bindingTargets: Record<string, string[]> = {
       ValueEntry: ['value'],
@@ -137,33 +158,52 @@ export function validateSemanticSpec(input: unknown): SemanticSpecValidation {
       Comparison: ['current', 'reference', 'periodStart', 'periodEnd'],
       Distribution: ['collection'],
       Records: ['records'],
+      Transcription: ['messages'],
     };
     for (const [target, binding] of Object.entries(propertyBindings)) {
-      if (type === 'Records') {
-        if (target !== 'records' || !binding || typeof binding !== 'object' || Array.isArray(binding)
+      if (type === 'Records' || type === 'Transcription') {
+        const expectedTarget = type === 'Records' ? 'records' : 'messages';
+        if (target !== expectedTarget || !binding || typeof binding !== 'object' || Array.isArray(binding)
           || Object.keys(binding).some((key) => key !== 'sources')) {
-          return { success: false, message: 'Um vínculo de Records precisa declarar uma única lista de coleções.' };
+          return { success: false, message: 'O vínculo precisa declarar uma única lista de coleções.' };
         }
         const sources = (binding as RecordsBinding).sources;
         if (!Array.isArray(sources) || sources.length === 0) {
-          return { success: false, message: 'Records precisa vincular ao menos uma coleção da entidade.' };
+          return { success: false, message: 'A coleção precisa vincular ao menos uma propriedade da entidade.' };
         }
         const aliases = new Set<string>();
         const columnIds = new Set((Array.isArray(props.columns) ? props.columns : []).map((column) => String((column as { id?: unknown }).id ?? '')));
         for (const source of sources) {
           if (!source || typeof source !== 'object' || Array.isArray(source)
-            || Object.keys(source).some((key) => !['source', 'propertyIri', 'alias', 'label', 'fields', 'membershipWatch'].includes(key))
+            || Object.keys(source).some((key) => !['source', 'propertyIri', 'alias', 'label', 'direction', 'classIri', 'fields', 'membershipWatch', 'relatedRecords'].includes(key))
             || source.source !== 'entity'
             || typeof source.propertyIri !== 'string' || !source.propertyIri.trim()
+            || (source.direction !== undefined && source.direction !== 'incoming')
+            || (source.classIri !== undefined && (typeof source.classIri !== 'string' || !source.classIri.trim()))
+            || (source.direction === 'incoming' && !source.classIri)
             || typeof source.alias !== 'string' || !source.alias.trim() || aliases.has(source.alias)
             || !source.fields || typeof source.fields !== 'object' || Array.isArray(source.fields)) {
-            return { success: false, message: 'Uma coleção de Records precisa de propriedade, alias único e projeções válidas.' };
+            return { success: false, message: 'A coleção precisa de propriedade, alias único e projeções válidas.' };
           }
           aliases.add(source.alias);
           for (const [columnId, propertyIri] of Object.entries(source.fields)) {
             if (!columnIds.has(columnId) || typeof propertyIri !== 'string' || !propertyIri.trim()) {
-              return { success: false, message: 'Uma projeção de Records referencia uma coluna inexistente ou não informa a propriedade.' };
+              return { success: false, message: 'Uma projeção referencia uma coluna inexistente ou não informa a propriedade.' };
             }
+          }
+          const relatedAliases = new Set<string>();
+          for (const related of source.relatedRecords ?? []) {
+            if (!related || typeof related.alias !== 'string' || !related.alias.trim() || relatedAliases.has(related.alias)
+              || typeof related.classIri !== 'string' || !related.classIri.trim()
+              || typeof related.propertyIri !== 'string' || !related.propertyIri.trim()
+              || !['incoming', 'outgoing'].includes(related.direction ?? '')
+              || !related.fields || typeof related.fields !== 'object' || Array.isArray(related.fields)
+              || related.cardinality !== 'latest' || typeof related.orderBy !== 'string' || !related.orderBy.trim()
+              || !['asc', 'desc'].includes(related.order ?? '') || related.limit !== 1
+              || Object.values(related.fields).some((iri) => typeof iri !== 'string' || !iri.trim())) {
+              return { success: false, message: 'Uma relação correlacionada precisa de alias, classe, propriedade e seleção do registro atual válidos.' };
+            }
+            relatedAliases.add(related.alias);
           }
           if (source.membershipWatch) {
             const watch = source.membershipWatch;
@@ -174,7 +214,7 @@ export function validateSemanticSpec(input: unknown): SemanticSpecValidation {
               || !objectBinding || objectBinding.source !== 'entity'
               || typeof objectBinding.propertyIri !== 'string' || !objectBinding.propertyIri.trim()
               || Object.keys(objectBinding).some((key) => !['source', 'propertyIri'].includes(key))) {
-              return { success: false, message: 'A observação de entrada em Records precisa declarar classe, propriedade e vínculo ao objeto do titular.' };
+              return { success: false, message: 'A observação de entrada precisa declarar classe, propriedade e vínculo ao objeto do titular.' };
             }
           }
         }
@@ -229,6 +269,28 @@ export function validateSemanticSpec(input: unknown): SemanticSpecValidation {
         for (const columnId of Object.keys(source.fields ?? {})) {
           if (!columnIds.has(columnId)) return { success: false, message: 'Uma projeção de Records referencia uma coluna inexistente.' };
         }
+      }
+    }
+    if (type === 'Transcription') {
+      const messageBinding = propertyBindings.messages as RecordsBinding | undefined;
+      const columns = Array.isArray(props.columns) ? props.columns as Array<{ id: string }> : [];
+      const columnIds = new Set(columns.map(({ id }) => id));
+      if (!messageBinding || !Array.isArray(messageBinding.sources) || !messageBinding.sources.length) {
+        return { success: false, message: 'A intenção Transcription precisa vincular as mensagens à entidade.' };
+      }
+      if (![props.senderColumn, props.timestampColumn, props.contentColumn, props.mediaColumn, props.mediaTypeColumn, props.mediaStatusColumn, props.extractionStatusColumn, props.payloadTypeColumn]
+        .filter((value) => typeof value === 'string' && value.length > 0)
+        .every((value) => columnIds.has(String(value)))) {
+        return { success: false, message: 'Transcription precisa apontar remetente, horário e conteúdo para campos projetados.' };
+      }
+      if (messageBinding.sources.some((source) => !Object.keys(source.fields ?? {}).length
+        || Object.keys(source.fields ?? {}).some((columnId) => !columnIds.has(columnId)))) {
+        return { success: false, message: 'As projeções de Transcription precisam corresponder aos campos declarados.' };
+      }
+      const ingestionStatus = props.ingestionStatus as { sourceAlias?: unknown; field?: unknown } | undefined;
+      if (ingestionStatus && !messageBinding.sources.some((source) => source.relatedRecords?.some((related) =>
+        related.alias === ingestionStatus.sourceAlias && Object.hasOwn(related.fields ?? {}, String(ingestionStatus.field ?? ''))))) {
+        return { success: false, message: 'O estado de ingestão precisa apontar para um campo de uma relação correlacionada.' };
       }
     }
 

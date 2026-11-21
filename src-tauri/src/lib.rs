@@ -1,7 +1,9 @@
 #![allow(non_snake_case)]
 
+use tauri::Manager;
 use tauri_plugin_opener::OpenerExt;
 
+mod log_retention;
 mod namespaces;
 
 // Re-export foundation-core leaf modules that have no app-crate additions.
@@ -27,6 +29,7 @@ pub mod ingestion;
 mod mcp;
 pub mod process_automation;
 pub mod realtime;
+pub mod whatsapp_store;
 
 #[derive(serde::Serialize)]
 pub struct TripleData {
@@ -124,6 +127,7 @@ pub struct ImportProgress {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut builder = tauri::Builder::default();
 
     #[cfg(debug_assertions)]
@@ -151,6 +155,15 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_dialog::init())
+        .on_window_event(|window, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                if let Err(error) = window.hide() {
+                    eprintln!("failed to hide Foundation window after close request: {error}");
+                }
+            }
+        })
         .manage(process_automation::scheduler::SchedulerState::new())
         .manage(process_automation::task_scheduler::TaskSchedulerState::new())
         .manage(process_automation::task_manager::TaskExecutionState::new())
@@ -158,11 +171,15 @@ pub fn run() {
         .manage(commands::ConversationProcessingState::new())
         .manage(commands::LocalModelDownloadState::default())
         .manage(commands::SetupEmailVerificationState::default())
+        .manage(commands::WhatsAppService::default())
         .manage(crate::ai::chatgpt_auth::ChatGptAuthState::default())
         .manage(realtime::SubscriptionRegistry::default())
         .setup(|app| {
             let app_handle = app.handle().clone();
             foundation_core::paths::configure("Foundation", "FOUNDATION.db", "org.w3id.foundation");
+            if let Err(error) = log_retention::start() {
+                eprintln!("failed to initialize automatic log retention: {error}");
+            }
 
             let window_config = app
                 .config()
@@ -211,6 +228,14 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::initialize_app,
+            commands::whatsapp__get_status,
+            commands::whatsapp__reimport_message,
+            commands::ingestion__get_active_progress,
+            commands::whatsapp__get_saved_message_count,
+            commands::whatsapp__connect,
+            commands::whatsapp__repair_profile_images,
+            commands::whatsapp__regenerate_qr,
+            commands::whatsapp__disconnect,
             commands::setup__check,
             commands::setup__reset,
             commands::setup__init,
@@ -353,7 +378,25 @@ pub fn run() {
             realtime::events__set_subscriptions_v2,
             realtime::events__replay_since
         ])
-        .run(tauri::generate_context!());
+        .build(tauri::generate_context!())
+        .map(|app| {
+            app.run(|handle, event| {
+                #[cfg(target_os = "macos")]
+                if let tauri::RunEvent::Reopen {
+                    has_visible_windows: false,
+                    ..
+                } = event
+                {
+                    if let Some(window) = handle.get_webview_window("main") {
+                        if let Err(error) = window.show() {
+                            eprintln!("failed to show Foundation window on app reopen: {error}");
+                        } else if let Err(error) = window.set_focus() {
+                            eprintln!("failed to focus Foundation window on app reopen: {error}");
+                        }
+                    }
+                }
+            });
+        });
 
     match result {
         Ok(()) => {}

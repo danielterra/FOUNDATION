@@ -1012,7 +1012,7 @@ Example — find all active Tasks whose due date is before this Project's deadli
         ToolTemplate {
             name: "add_widget_to_blackboard".to_string(),
             array_mode: false,
-            description: "Open a widget on a blackboard to display an entity. If a widget for the same entity already exists on this blackboard, returns the existing widget instead of creating a duplicate. For a newly generated foundation:JsonRenderSpec, always use 'semantic_json_render'; the legacy 'json_render' type is only for opening an already-existing legacy widget. widget_type defaults to 'inspector' (universal) for other entities. Use list_blackboard_widgets first to avoid duplicates.".to_string(),
+            description: "Open a widget on a blackboard to display an entity. If a widget for the same entity already exists on this blackboard, returns the existing widget instead of creating a duplicate. For a foundation:JsonRenderSpec, use 'semantic_json_render'. widget_type defaults to 'inspector' (universal) for other entities. Use list_blackboard_widgets first to avoid duplicates.".to_string(),
             parameters: vec![
                 Parameter {
                     name: "entity_iri".to_string(),
@@ -1024,7 +1024,7 @@ Example — find all active Tasks whose due date is before this Project's deadli
                 Parameter {
                     name: "widget_type".to_string(),
                     param_type: "string".to_string(),
-                    description: "Widget type ID. For a newly generated foundation:JsonRenderSpec use 'semantic_json_render'; use legacy 'json_render' only to reopen an already-existing legacy widget. Omit to use the class default or 'inspector' for other entities.".to_string(),
+                    description: "Widget type ID. For a foundation:JsonRenderSpec use 'semantic_json_render'. Omit to use the class default or 'inspector' for other entities.".to_string(),
                     required: false,
                     schema: None,
                 },

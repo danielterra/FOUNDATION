@@ -5,6 +5,10 @@ description: "Use when modifying an existing Foundation widget — updating its 
 
 # Widget Change
 
+## Specialist guidance
+
+Include `.agents/guidance/developer-frontend-ux.md` in component briefs; include `developer-backend.md` and `ontology-modeling.md` for ontology or Rust work, and `ingestion.md` for conversation/import widgets.
+
 ## Common change targets
 - WidgetType metadata (icon, default size, supported class, usage note) → ontology change.
 - Component visual/behavior → edit `src/lib/components/widgets/<PascalCaseName>Widget.svelte`.

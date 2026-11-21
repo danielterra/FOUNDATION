@@ -19,8 +19,12 @@
   let filterType = $state('all');
   let filterStatus = $state('pending');
   let selectedIris = $state({});
+  let hasMore = $state(false);
+  let loadingMore = $state(false);
+  let nextOffset = 0;
   // Snapshot tx cursor: max(tx) at the time of the last loadNotifications call.
   let snapshotTx = 0;
+  const PAGE_SIZE = 20;
 
   const entitySub = createEntitySubscription(async (event) => {
     if (event.type === 'joined-set') {
@@ -200,16 +204,25 @@
   async function loadNotifications() {
     loading = true;
     error = null;
+    notifications = [];
+    hasMore = false;
+    nextOffset = 0;
     try {
       const [iris, snapTx] = await Promise.all([
-        invoke('notification__list_iris', { statusIri: statusIriForFilter(filterStatus) }),
+        invoke('notification__list_iris', {
+          statusIri: statusIriForFilter(filterStatus),
+          limit: PAGE_SIZE,
+          offset: 0,
+        }),
         invoke('chat__get_conversation_snapshot_tx', { conversationId: 'foundation:AINotification' }).catch(() => 0),
       ]);
       const details = await fetchBatched(iris);
+      nextOffset = iris.length;
       notifications = details
         .filter(n => n !== null)
         .map(n => ({ ...n, _ts: resolveTimestamp(n) }))
         .sort((a, b) => b._ts - a._ts);
+      hasMore = iris.length === PAGE_SIZE;
       // Declare the flat set of notification IRIs for atomic updates.
       entitySub.setIris(notifications.map(n => n.iri));
       snapshotTx = /** @type {number} */ (snapTx);
@@ -219,6 +232,31 @@
       error = String(err);
     } finally {
       loading = false;
+    }
+  }
+
+  async function loadMoreNotifications() {
+    if (loadingMore || !hasMore) return;
+    loadingMore = true;
+    error = null;
+    try {
+      const iris = await invoke('notification__list_iris', {
+        statusIri: statusIriForFilter(filterStatus),
+        limit: PAGE_SIZE,
+        offset: nextOffset,
+      });
+      const details = await fetchBatched(iris);
+      nextOffset += iris.length;
+      const next = details
+        .filter(n => n !== null)
+        .map(n => ({ ...n, _ts: resolveTimestamp(n) }));
+      notifications = [...notifications, ...next].sort((a, b) => b._ts - a._ts);
+      hasMore = iris.length === PAGE_SIZE;
+      entitySub.setIris(notifications.map(n => n.iri));
+    } catch (err) {
+      error = String(err);
+    } finally {
+      loadingMore = false;
     }
   }
 
@@ -341,9 +379,13 @@
   });
 
   let mounted = $state(false);
+  let lastLoadedStatus = 'pending';
   $effect(() => {
-    filterStatus;
-    if (untrack(() => mounted)) loadNotifications();
+    const status = filterStatus;
+    if (untrack(() => mounted) && status !== lastLoadedStatus) {
+      lastLoadedStatus = status;
+      loadNotifications();
+    }
   });
 
   onDestroy(() => {
@@ -443,8 +485,16 @@
       {#if filteredNotifications.length === 0}
         <div class="state-msg empty">
           <span class="material-symbols-outlined">filter_alt_off</span>
-          <span>Nenhuma notificação corresponde ao filtro.</span>
+          <span>{hasMore ? 'Nenhuma notificação deste tipo nesta página.' : 'Nenhuma notificação corresponde ao filtro.'}</span>
         </div>
+        {#if hasMore}
+          <div class="notification-load-more">
+            <Button variant="outline" size="sm" onclick={loadMoreNotifications} disabled={loadingMore}>
+              <span class="material-symbols-outlined" class:spinning={loadingMore}>{loadingMore ? 'progress_activity' : 'expand_more'}</span>
+              <span>{loadingMore ? 'Carregando…' : 'Ver mais notificações'}</span>
+            </Button>
+          </div>
+        {/if}
       {:else}
       <ul class="notification-list">
         {#each filteredNotifications as notif (notif.iri)}
@@ -536,6 +586,14 @@
           </li>
         {/each}
       </ul>
+      {#if hasMore}
+        <div class="notification-load-more">
+          <Button variant="outline" size="sm" onclick={loadMoreNotifications} disabled={loadingMore}>
+            <span class="material-symbols-outlined" class:spinning={loadingMore}>{loadingMore ? 'progress_activity' : 'expand_more'}</span>
+            <span>{loadingMore ? 'Carregando…' : 'Carregar mais notificações'}</span>
+          </Button>
+        </div>
+      {/if}
       {/if}
     {/if}
   </div>
@@ -600,6 +658,12 @@
     padding: 0;
     display: flex;
     flex-direction: column;
+  }
+
+  .notification-load-more {
+    display: flex;
+    justify-content: flex-start;
+    padding: var(--spacing-field-group);
   }
 
   .notification-item {

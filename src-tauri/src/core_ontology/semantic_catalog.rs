@@ -2245,6 +2245,19 @@ fn validate_json_schema_value(schema: &Value, value: &Value, path: &str) -> Resu
             validate_json_schema_value(items, item, &format!("{path}[{index}]"))?;
         }
     }
+    if let Some(limit) = schema.get("maxItems") {
+        let limit = limit
+            .as_u64()
+            .ok_or_else(|| format!("{path} contract has a non-integer maxItems"))?;
+        if value
+            .as_array()
+            .is_some_and(|array| array.len() > limit as usize)
+        {
+            return Err(format!(
+                "{path} has more items than the new contract allows"
+            ));
+        }
+    }
     if let Some(minimum) = schema.get("minLength").and_then(Value::as_u64) {
         if value
             .as_str()
@@ -2276,6 +2289,7 @@ fn validate_json_schema_value(schema: &Value, value: &Value, path: &str) -> Resu
             "additionalProperties",
             "items",
             "minItems",
+            "maxItems",
             "minLength",
             "minimum",
             "maximum",
@@ -2557,6 +2571,29 @@ mod tests {
     }
 
     #[test]
+    fn compatibility_proof_enforces_inclusive_array_max_items() {
+        let schema = serde_json::json!({
+            "type": "array",
+            "items": { "type": "integer" },
+            "maxItems": 2
+        });
+
+        for values in [
+            serde_json::json!([]),
+            serde_json::json!([1]),
+            serde_json::json!([1, 2]),
+        ] {
+            assert!(validate_json_schema_value(&schema, &values, "props.childSpans").is_ok());
+        }
+        assert!(validate_json_schema_value(
+            &schema,
+            &serde_json::json!([1, 2, 3]),
+            "props.childSpans"
+        )
+        .is_err());
+    }
+
+    #[test]
     fn compatibility_proof_validates_object_property_names() {
         let schema = serde_json::json!({
             "type": "object",
@@ -2747,12 +2784,14 @@ mod tests {
         let manifest: SemanticCatalogManifest = serde_json::from_str(MANIFEST).unwrap();
         let expected_versions = BTreeMap::from([
             ("Action", 1_u64),
-            ("Comparison", 2),
+            ("Comparison", 3),
             ("Confirmation", 1),
             ("Decision", 1),
             ("Details", 2),
             ("Distribution", 2),
             ("Information", 0),
+            ("Records", 1),
+            ("Transcription", 1),
             ("ValueEntry", 2),
         ]);
         let component_ids = manifest

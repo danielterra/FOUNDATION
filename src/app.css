@@ -2,7 +2,6 @@
  * FOUNDATION — Tokens canônicos + Tailwind v4 + shadcn-svelte bridge
  *
  * Este arquivo é a FONTE ÚNICA de tokens de cor, espaçamento e raio.
- * Não existe mais src/lib/colors.css — tudo foi absorvido aqui.
  *
  * Estrutura:
  *   1. @layer declaration (prioridade crescente)
@@ -51,6 +50,7 @@
   --color-success-base:     #4caf50;
   --color-error-base:       #f44336;
   --color-definition-base:  #ff6bd6;
+  --color-brand-whatsapp:   #25D366;
   --color-black:            rgb(0, 0, 0);
   --color-white:            rgb(242, 253, 255);
 
@@ -118,6 +118,9 @@
   --line-height-body: 1.5;
   --line-height-compact: 1.35;
   --size-chat-bubble-streaming-rule: 1px;
+  --size-transcription-media-max-width: 22rem;
+  --size-transcription-media-max-height: 20rem;
+  --size-transcription-avatar: 2rem;
   --size-toast-edge: 2px;
   --size-toast-min-width: 260px;
   --size-toast-max-width: 380px;
@@ -285,7 +288,7 @@
    * TIPOGRAFIA — famílias de fonte (complementa fonts.css)
    * -------------------------------------------------------- */
 
-  --font-family-app: 'Monaspace Krypton';
+  --font-family-app: 'Helvetica';
   --font-title: var(--font-family-app);
   --font-body: var(--font-family-app);
   --font-code: var(--font-family-app);

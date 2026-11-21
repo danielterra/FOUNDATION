@@ -2,11 +2,14 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::watch;
 
 use super::setup_system_info::{get_cpu_info, get_locale_info, get_memory_info, get_os_info};
+
+static APP_INITIALIZATION: OnceLock<tokio::sync::Mutex<bool>> = OnceLock::new();
+static APP_INITIALIZATION_CALLS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
 pub struct StartupRetentionGate {
@@ -151,6 +154,29 @@ use crate::owl::{self, Connection, DbExecutor, Individual, Object};
 #[tauri::command]
 #[allow(non_snake_case)]
 pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
+    let invocation = APP_INITIALIZATION_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    super::log_backend(
+        "info",
+        &format!(
+            "[STARTUP] initialize_app invocation={} pid={}",
+            invocation,
+            std::process::id()
+        ),
+    );
+    let mut initialized = APP_INITIALIZATION
+        .get_or_init(|| tokio::sync::Mutex::new(false))
+        .lock()
+        .await;
+    if *initialized {
+        super::log_backend(
+            "info",
+            &format!(
+                "[STARTUP] initialize_app invocation={} skipped=already_initialized",
+                invocation
+            ),
+        );
+        return Ok(());
+    }
     let retention_gate = StartupRetentionGate::default();
 
     // Skip initialization during CI/CD — the runner doesn't have a real user DB
@@ -162,6 +188,7 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
         app.manage(executor);
         retention_gate.mark_complete();
         app.manage(retention_gate);
+        *initialized = true;
         let _ = app.emit("import-complete", ());
         return Ok(());
     }
@@ -298,6 +325,7 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
     executor
         .write(|conn| {
             crate::core_ontology::ingestion::sync_schema(conn)?;
+            crate::core_ontology::whatsapp::sync_schema(conn)?;
             Ok(String::new())
         })
         .await
@@ -315,6 +343,33 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
         .map_err(|error| format!("Failed to migrate active AI model configuration: {}", error))?;
     let executor_for_worker = executor.clone();
     app.manage(executor);
+    let reindex_executor = app.state::<DbExecutor>().inner().clone();
+    if let Err(error) = reindex_executor
+        .write(|conn| {
+            crate::search::ensure_access_table(conn).map_err(|error| error.to_string())?;
+            Ok("search access table ready".to_string())
+        })
+        .await
+    {
+        super::log_backend("warn", &format!("[SEARCH] Access tracking setup failed: {error}"));
+    }
+    crate::search::start_reindex_worker(reindex_executor);
+    let whatsapp_service = app.state::<super::WhatsAppService>().inner().clone();
+    let whatsapp_app = app.clone();
+    let whatsapp_executor = app.state::<DbExecutor>().inner().clone();
+    tauri::async_runtime::spawn(async move {
+        match whatsapp_service
+            .restore_if_paired(whatsapp_app.clone(), whatsapp_executor)
+            .await
+        {
+            Ok(true) => super::log_backend("info", "Restoring the persisted WhatsApp Web session"),
+            Ok(false) => {}
+            Err(error) => super::log_backend(
+                "warn",
+                &format!("Unable to restore the persisted WhatsApp Web session: {error}"),
+            ),
+        }
+    });
     super::openai_model_catalog::start_daily_sync(
         app.clone(),
         app.state::<DbExecutor>().inner().clone(),
@@ -340,7 +395,6 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
     });
 
     let app_for_notify = app.clone();
-    let executor_for_reindex = app.state::<DbExecutor>().inner().clone();
     let executor_for_type_resolve = app.state::<DbExecutor>().inner().clone();
     tauri::async_runtime::spawn(async move {
         while let Some((subject_predicates, iri_objects, written_triples)) = notify_rx.recv().await
@@ -452,18 +506,12 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
                 }
             }
 
-            // Search reindex is unconditional — always runs regardless of subscriptions.
+            // Reindexing is unconditional, but coalesced and deferred so a write
+            // batch never waits for search indexing and the worker stays singular.
             if !seen_subjects.is_empty() {
-                let executor = executor_for_reindex.clone();
-                tauri::async_runtime::spawn(async move {
-                    let _ = executor
-                        .read(move |conn| {
-                            crate::search::reindex_subjects(conn, &seen_subjects);
-                            Ok(String::new())
-                        })
-                        .await;
-                });
+                crate::search::enqueue_reindex_subjects(&seen_subjects);
             }
+            crate::search::note_committed_tx(batch_tx);
         }
     });
 
@@ -539,6 +587,7 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
 
     let _ = app.emit("import-complete", ());
 
+    *initialized = true;
     Ok(())
 }
 
@@ -844,11 +893,23 @@ fn setup_check_operation(conn: &mut crate::owl::Connection) -> Result<String, St
 #[tauri::command]
 #[allow(non_snake_case)]
 pub async fn setup__check(executor: State<'_, DbExecutor>) -> Result<bool, String> {
-    let result = executor.write(setup_check_operation).await?;
-    match result.parse::<bool>() {
-        Ok(is_complete) => Ok(is_complete),
-        Err(error) => Err(format!("Failed to parse setup status: {}", error)),
+    // The normal startup path is read-only. Do not put the home screen behind the
+    // serialized writer queue, which can be busy with background ingestion.
+    let is_complete = executor
+        .read(|conn| {
+            crate::core_ontology::setup::is_setup_complete(conn)
+                .map_err(|error| format!("Failed to check setup status: {error}"))
+        })
+        .await?;
+    if is_complete {
+        return Ok(true);
     }
+
+    // Preserve the existing recovery behavior only for an incomplete profile.
+    let result = executor.write(setup_check_operation).await?;
+    result
+        .parse::<bool>()
+        .map_err(|error| format!("Failed to parse setup status: {error}"))
 }
 
 /// Deletes foundation:ThisFoundationInstance to force the setup wizard on next launch.

@@ -1,4 +1,5 @@
 <script>
+  import { appState } from '$lib/appState.svelte';
   import { onMount, onDestroy } from 'svelte';
   import { goto } from "$app/navigation";
   import { invoke } from "@tauri-apps/api/core";
@@ -164,6 +165,7 @@
 
     try {
       await invoke('initialize_app');
+      appState.databaseReadyForCurrentWebview = true;
     } catch (err) {
       const errorMsg = String(err);
       stopStartupTracking();

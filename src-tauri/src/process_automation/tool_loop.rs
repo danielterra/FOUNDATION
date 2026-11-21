@@ -78,6 +78,8 @@ pub struct ProgressEventConfig {
     pub event_name: String,
     pub session_iri: String,
     pub batch_iri: String,
+    pub source_conversation_iri: Option<String>,
+    pub conversation_label: Option<String>,
 }
 
 pub struct CompletionToolConfig {
@@ -114,7 +116,6 @@ pub async fn run_tool_loop(
     let mut messages = initial_messages;
     let mut last_text = String::new();
     let mut completion: Option<CompletionResult> = None;
-    let mut completed_tool_calls = 0usize;
 
     let conv_label = config
         .persist_to
@@ -131,13 +132,13 @@ pub async fn run_tool_loop(
 
     'outer: for iteration in 0..config.max_iterations {
         emit_progress(
+            executor,
             app,
             config.progress_event.as_ref(),
             "awaiting_model",
-            completed_tool_calls,
             None,
-            None,
-        );
+        )
+        .await?;
         let request = GenerateRequest {
             messages: messages.clone(),
             max_tokens: Some(config.max_tokens),
@@ -273,12 +274,7 @@ pub async fn run_tool_loop(
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    let output_value = tc
-                        .input
-                        .get("output_value")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
+                    let output_value = completion_output_value(&tc.input);
                     let msg = tc
                         .input
                         .get("message")
@@ -327,14 +323,16 @@ pub async fn run_tool_loop(
                 name: tc.name.clone(),
                 arguments: tc.input.clone(),
             };
+            let tool_name = call.name.clone();
+            let tool_arguments = call.arguments.clone();
             emit_progress(
+                executor,
                 app,
                 config.progress_event.as_ref(),
                 "executing_tool",
-                completed_tool_calls,
-                Some(&tc.name),
                 None,
-            );
+            )
+            .await?;
             let tc_id = tc.id.clone();
             let result_json = if is_async_tool(&call.name) {
                 let idempotency_scope = config.idempotency_scope.as_deref();
@@ -382,28 +380,27 @@ pub async fn run_tool_loop(
                     error: Some(result_json.clone()),
                     concept: None,
                 });
-            completed_tool_calls += 1;
             emit_progress(
+                executor,
                 app,
                 config.progress_event.as_ref(),
                 "tool_result_received",
-                completed_tool_calls,
-                Some(&tc.name),
-                Some(tool_result.success),
-            );
+                tool_result.error.as_deref(),
+            )
+            .await?;
 
-            let content = if tool_result.success {
-                tool_result
-                    .result
-                    .map(|v| serde_json::to_string(&v).unwrap_or_else(|_| v.to_string()))
-                    .unwrap_or_default()
-            } else {
-                tool_result.error.unwrap_or_default()
-            };
+            let content = format_tool_result_content(
+                provider,
+                &tool_name,
+                &tool_arguments,
+                tool_result.success,
+                tool_result.result,
+                tool_result.error,
+            );
 
             result_blocks.push(ContentBlock::ToolResult {
                 tool_use_id: tc_id,
-                content: serde_json::Value::String(content),
+                content,
                 is_error: Some(!tool_result.success),
             });
         }
@@ -427,28 +424,225 @@ pub async fn run_tool_loop(
     })
 }
 
-fn emit_progress(
+fn completion_output_value(input: &serde_json::Value) -> String {
+    input
+        .get("output_value")
+        .map(|value| match value {
+            serde_json::Value::String(text) => text.clone(),
+            structured => serde_json::to_string(structured).unwrap_or_default(),
+        })
+        .unwrap_or_default()
+}
+
+fn format_tool_result_content(
+    provider: &AiProvider,
+    tool_name: &str,
+    arguments: &serde_json::Value,
+    success: bool,
+    result: Option<serde_json::Value>,
+    error: Option<String>,
+) -> serde_json::Value {
+    if !success {
+        return serde_json::Value::String(error.unwrap_or_default());
+    }
+
+    let Some(result) = result else {
+        return serde_json::Value::String(String::new());
+    };
+
+    if !matches!(provider, AiProvider::OpenAIResponses(_)) || tool_name != "read_binary_file" {
+        return serde_json::Value::String(
+            serde_json::to_string(&result).unwrap_or_else(|_| result.to_string()),
+        );
+    }
+
+    let Some(media_type) = result.get("media_type").and_then(serde_json::Value::as_str) else {
+        return serde_json::Value::String(result.to_string());
+    };
+    let Some(data) = result.get("data").and_then(serde_json::Value::as_str) else {
+        return serde_json::Value::String(result.to_string());
+    };
+    let file_iri = arguments
+        .get("file_iri")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("attachment");
+    let filename = file_iri
+        .rsplit(['/', '#', ':'])
+        .next()
+        .unwrap_or("attachment");
+    let filename = if filename.contains('.') {
+        filename.to_string()
+    } else if media_type == "application/pdf" {
+        format!("{filename}.pdf")
+    } else {
+        filename.to_string()
+    };
+    let source = format!("data:{media_type};base64,{data}");
+
+    if media_type.starts_with("image/") {
+        serde_json::json!([
+            {"type":"input_text", "text":format!("Ontology attachment: {file_iri} ({media_type}).")},
+            {"type":"input_image", "image_url":source, "detail":"auto"}
+        ])
+    } else if media_type == "application/pdf" {
+        serde_json::json!([
+            {"type":"input_text", "text":format!("Ontology attachment: {file_iri} ({media_type}).")},
+            {"type":"input_file", "filename":filename, "file_data":source, "detail":"auto"}
+        ])
+    } else {
+        serde_json::Value::String(format!(
+            "Attachment {file_iri} has unsupported direct-inspection media type {media_type}; do not treat its encoded bytes as text. Use a content-extraction tool for this media type or report it as unavailable."
+        ))
+    }
+}
+
+async fn emit_progress(
+    executor: &DbExecutor,
     app: Option<&tauri::AppHandle>,
     config: Option<&ProgressEventConfig>,
     stage: &str,
-    completed_tool_calls: usize,
-    tool_name: Option<&str>,
-    tool_succeeded: Option<bool>,
-) {
+    error: Option<&str>,
+) -> Result<()> {
     let (Some(app), Some(config)) = (app, config) else {
-        return;
+        return Ok(());
     };
+    let session = config.session_iri.clone();
+    let batch = config.batch_iri.clone();
+    let stage_value = stage.to_string();
+    let error = error.map(|value| value.chars().take(1000).collect::<String>());
+    let stage_detail = match stage {
+        "awaiting_model" => "A IA está analisando a conversa".to_string(),
+        "executing_tool" => "Registrando informações na ontologia".to_string(),
+        "tool_result_received" if error.is_some() => format!(
+            "Uma ação na ontologia retornou um erro: {}",
+            error.as_deref().unwrap_or_default()
+        ),
+        "tool_result_received" => "Uma ação na ontologia foi concluída".to_string(),
+        _ => stage.to_string(),
+    };
+    let session_iri = config.session_iri.clone();
+    let batch_iri = config.batch_iri.clone();
+    let progress = executor
+        .read(move |conn| {
+            let Some(session) = crate::owl::Individual::get(conn, &session_iri)
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(None);
+            };
+            let literal = |predicate: &str| {
+                session
+                    .properties
+                    .iter()
+                    .find(|(property, _)| property == predicate)
+                    .and_then(|(_, value)| value.as_literal())
+            };
+            let cursor =
+                literal("foundation:ingestionCursor").and_then(|value| value.parse::<i64>().ok());
+            let total = literal("foundation:ingestionNextSequence")
+                .and_then(|value| value.parse::<i64>().ok())
+                .map(|next| next.saturating_sub(1));
+            let batch =
+                crate::owl::Individual::get(conn, &batch_iri).map_err(|error| error.to_string())?;
+            let upper_bound = batch.and_then(|individual| {
+                individual
+                    .properties
+                    .iter()
+                    .find(|(property, _)| property == "foundation:ingestionBatchUpperBound")
+                    .and_then(|(_, value)| value.as_literal())
+                    .and_then(|value| value.parse::<i64>().ok())
+            });
+            Ok(cursor
+                .zip(total)
+                .map(|(cursor, total)| (cursor, total, upper_bound)))
+        })
+        .await?;
+    let detail = match progress {
+        Some((cursor, total, Some(upper_bound))) if total > 0 => format!(
+            "{stage_detail}. {cursor} de {total} itens confirmados nesta conversa; lote atual: {}–{upper_bound}.",
+            cursor.saturating_add(1)
+        ),
+        Some((cursor, total, _)) if total > 0 => format!(
+            "{stage_detail}. {cursor} de {total} itens confirmados nesta conversa."
+        ),
+        _ => stage_detail,
+    };
+    let stored_stage = stage_value.clone();
+    let stored_detail = detail.clone();
+    let updated_at = chrono::Utc::now().to_rfc3339();
+    let updated_at_for_write = updated_at.clone();
+    executor
+        .write(move |conn| {
+            let timestamp = crate::owl::Object::Literal {
+                value: updated_at_for_write,
+                datatype: Some("xsd:dateTime".into()),
+                language: None,
+            };
+            for (iri, stage_predicate, detail_predicate, updated_predicate) in [
+                (
+                    session.as_str(),
+                    "foundation:ingestionProgressStage",
+                    "foundation:ingestionProgressDetail",
+                    "foundation:ingestionProgressUpdatedAt",
+                ),
+                (
+                    batch.as_str(),
+                    "foundation:ingestionBatchProgressStage",
+                    "foundation:ingestionBatchProgressDetail",
+                    "foundation:ingestionBatchProgressUpdatedAt",
+                ),
+            ] {
+                crate::owl::Individual::new(iri)
+                    .add_property(
+                        conn,
+                        stage_predicate,
+                        vec![crate::owl::Object::Literal {
+                            value: stored_stage.clone(),
+                            datatype: Some("xsd:string".into()),
+                            language: None,
+                        }],
+                        "ingestion_progress",
+                    )
+                    .map_err(|error| error.to_string())?;
+                crate::owl::Individual::new(iri)
+                    .add_property(
+                        conn,
+                        detail_predicate,
+                        vec![crate::owl::Object::Literal {
+                            value: stored_detail.clone(),
+                            datatype: Some("xsd:string".into()),
+                            language: None,
+                        }],
+                        "ingestion_progress",
+                    )
+                    .map_err(|error| error.to_string())?;
+                crate::owl::Individual::new(iri)
+                    .add_property(
+                        conn,
+                        updated_predicate,
+                        vec![timestamp.clone()],
+                        "ingestion_progress",
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(String::new())
+        })
+        .await?;
     let _ = app.emit(
         &config.event_name,
         serde_json::json!({
             "sessionIri": config.session_iri,
             "batchIri": config.batch_iri,
+            "sourceConversationIri": config.source_conversation_iri,
+            "conversationLabel": config.conversation_label,
             "stage": stage,
-            "completedToolCalls": completed_tool_calls,
-            "toolName": tool_name,
-            "toolSucceeded": tool_succeeded,
+            "status": "running",
+            "detail": detail,
+            "updatedAt": updated_at,
+            "attempt": serde_json::Value::Null,
+            "error": error,
         }),
     );
+    Ok(())
 }
 
 async fn persist_message(
@@ -457,7 +651,8 @@ async fn persist_message(
     msg: &ChatMessage,
     model: Option<&str>,
 ) {
-    let blocks = super::agent_task::to_storage_blocks(&msg.content);
+    let persisted_content = compact_multimodal_tool_results(&msg.content);
+    let blocks = super::agent_task::to_storage_blocks(&persisted_content);
     if let Err(e) = crate::commands::chat_storage::create_message(
         executor, conv_iri, &msg.role, blocks, model, None, None,
     )
@@ -468,6 +663,62 @@ async fn persist_message(
             &format!("[tool_loop] persist_message failed for {}: {}", conv_iri, e),
         );
     }
+}
+
+pub(crate) fn compact_multimodal_tool_results(content: &MessageContent) -> MessageContent {
+    let MessageContent::ContentBlocks(blocks) = content else {
+        return content.clone();
+    };
+    MessageContent::ContentBlocks(
+        blocks
+            .iter()
+            .map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } if compact_tool_result_content(content).is_some() => ContentBlock::ToolResult {
+                    tool_use_id: tool_use_id.clone(),
+                    content: serde_json::Value::String(
+                        compact_tool_result_content(content).unwrap_or_default(),
+                    ),
+                    is_error: *is_error,
+                },
+                other => other.clone(),
+            })
+            .collect(),
+    )
+}
+
+fn compact_tool_result_content(content: &serde_json::Value) -> Option<String> {
+    let parsed;
+    let content = if let Some(raw) = content.as_str() {
+        parsed = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+        &parsed
+    } else {
+        content
+    };
+    if let Some(object) = content.as_object() {
+        let media_type = object.get("media_type")?.as_str()?;
+        object.get("data")?.as_str()?;
+        return Some(format!(
+            "Attachment content ({media_type}) was made available for inspection; encoded bytes omitted from stored history. The original file remains in the ontology."
+        ));
+    }
+    let parts = content.as_array()?;
+    let descriptions = parts
+        .iter()
+        .filter_map(|part| match part["type"].as_str() {
+            Some("input_text") => part["text"].as_str().map(str::to_string),
+            Some("input_image") => Some("Image content was sent to the model for inspection; encoded bytes omitted from stored history.".to_string()),
+            Some("input_file") => {
+                let filename = part["filename"].as_str().unwrap_or("attachment");
+                Some(format!("File {filename} was sent to the model for inspection; encoded bytes omitted from stored history."))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    (!descriptions.is_empty()).then(|| descriptions.join(" "))
 }
 
 /// Summarise the message history into a single user message so the loop can continue
@@ -690,6 +941,98 @@ mod tests {
             context_full_threshold: 0.90,
             context_window,
             ..ToolLoopConfig::default()
+        }
+    }
+
+    #[test]
+    fn completion_output_preserves_text_and_serializes_structured_json() {
+        assert_eq!(
+            completion_output_value(&serde_json::json!({"output_value":"summary"})),
+            "summary"
+        );
+        let serialized = completion_output_value(&serde_json::json!({
+            "output_value": {"reviewed_sequences":[1,2],"items_with_facts":[1,2]}
+        }));
+        let parsed: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({"reviewed_sequences":[1,2],"items_with_facts":[1,2]})
+        );
+    }
+
+    #[test]
+    fn openai_binary_image_result_is_sent_as_image_content_not_base64_text() {
+        let provider =
+            AiProvider::OpenAIResponses(crate::ai::openai_responses::OpenAIResponsesProvider::new(
+                "token".into(),
+                "model".into(),
+                30,
+            ));
+        let content = format_tool_result_content(
+            &provider,
+            "read_binary_file",
+            &serde_json::json!({"file_iri":"foundation:File_photo"}),
+            true,
+            Some(serde_json::json!({"media_type":"image/jpeg","data":"aGVsbG8="})),
+            None,
+        );
+
+        assert_eq!(content[1]["type"], "input_image");
+        assert_eq!(content[1]["image_url"], "data:image/jpeg;base64,aGVsbG8=");
+        assert!(!content[0]["text"].as_str().unwrap().contains("aGVsbG8="));
+    }
+
+    #[test]
+    fn openai_binary_pdf_result_uses_file_input_content() {
+        let provider =
+            AiProvider::OpenAIResponses(crate::ai::openai_responses::OpenAIResponsesProvider::new(
+                "token".into(),
+                "model".into(),
+                30,
+            ));
+        let content = format_tool_result_content(
+            &provider,
+            "read_binary_file",
+            &serde_json::json!({"file_iri":"foundation:File_report"}),
+            true,
+            Some(serde_json::json!({"media_type":"application/pdf","data":"JVBERi0="})),
+            None,
+        );
+
+        assert_eq!(content[1]["type"], "input_file");
+        assert_eq!(content[1]["filename"], "File_report.pdf");
+        assert_eq!(
+            content[1]["file_data"],
+            "data:application/pdf;base64,JVBERi0="
+        );
+    }
+
+    #[test]
+    fn multimodal_tool_results_are_compacted_before_storage_or_history_replay() {
+        for original in [
+            serde_json::json!([
+                {"type":"input_text", "text":"Ontology attachment: foundation:File_photo (image/jpeg)."},
+                {"type":"input_image", "image_url":"data:image/jpeg;base64,large-payload"}
+            ]),
+            serde_json::Value::String(
+                serde_json::json!({"media_type":"image/jpeg","data":"large-payload"}).to_string(),
+            ),
+        ] {
+            let compacted = compact_multimodal_tool_results(&MessageContent::ContentBlocks(vec![
+                ContentBlock::ToolResult {
+                    tool_use_id: "call-read-file".into(),
+                    content: original,
+                    is_error: Some(false),
+                },
+            ]));
+            let MessageContent::ContentBlocks(blocks) = compacted else {
+                panic!("tool result should remain a content block");
+            };
+            let ContentBlock::ToolResult { content, .. } = &blocks[0] else {
+                panic!("tool result should remain a tool result");
+            };
+            assert!(!content.to_string().contains("large-payload"));
+            assert!(content.as_str().unwrap().contains("encoded bytes omitted"));
         }
     }
 
