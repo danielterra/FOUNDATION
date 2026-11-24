@@ -52,7 +52,7 @@ export const componentCatalog = defineCatalog(schema, {
     PopoverContent: { props: z.object({ side: z.enum(['top', 'right', 'bottom', 'left']).optional(), align: z.enum(['start', 'center', 'end']).optional() }), slots: childrenSlot, description: 'Conteúdo de popover.' },
     Select: { props: z.object({ value: z.string().optional(), placeholder: z.string().optional() }), slots: childrenSlot, description: 'Raiz de seleção de opção.' },
     SelectGroup: { props: noProps, slots: childrenSlot, description: 'Grupo de opções.' },
-    SelectValue: { props: z.object({ placeholder: z.string().optional() }), slots: [], description: 'Valor visível do seletor.' },
+    SelectValue: { props: z.object({ placeholder: z.string().optional() }), slots: [], description: 'Texto de placeholder do seletor quando nenhuma opção está selecionada.' },
     SelectTrigger: { props: containerProps, slots: childrenSlot, description: 'Gatilho do seletor.' },
     SelectContent: { props: noProps, slots: childrenSlot, description: 'Lista de opções.' },
     SelectItem: { props: z.object({ value: z.string(), label: z.string(), disabled: z.boolean().optional() }), slots: [], description: 'Opção do seletor.' },

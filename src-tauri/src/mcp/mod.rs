@@ -38,12 +38,12 @@ fn generate_or_load_cert(config_dir: &std::path::Path) -> Result<(Vec<u8>, Vec<u
         return Ok((cert, key));
     }
 
-    let CertifiedKey { cert, key_pair } =
+    let CertifiedKey { cert, signing_key } =
         generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
             .map_err(|e| e.to_string())?;
 
     let cert_pem = cert.pem();
-    let key_pem = key_pair.serialize_pem();
+    let key_pem = signing_key.serialize_pem();
 
     std::fs::write(&cert_path, &cert_pem).map_err(|e| e.to_string())?;
     std::fs::write(&key_path, &key_pem).map_err(|e| e.to_string())?;

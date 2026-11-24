@@ -55,7 +55,7 @@ pub fn setup_email_account_fingerprint(
         digest.update((part.len() as u64).to_be_bytes());
         digest.update(part);
     }
-    format!("{:x}", digest.finalize())
+    hex::encode(digest.finalize())
 }
 
 impl SetupEmailVerificationState {
@@ -76,7 +76,7 @@ impl SetupEmailVerificationState {
                 .as_nanos(),
             sequence
         );
-        let token = format!("{:x}", Sha256::digest(token_material.as_bytes()));
+        let token = hex::encode(Sha256::digest(token_material.as_bytes()));
         let mut verifications = self
             .verifications
             .lock()
@@ -351,7 +351,10 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
         })
         .await
     {
-        super::log_backend("warn", &format!("[SEARCH] Access tracking setup failed: {error}"));
+        super::log_backend(
+            "warn",
+            &format!("[SEARCH] Access tracking setup failed: {error}"),
+        );
     }
     crate::search::start_reindex_worker(reindex_executor);
     let whatsapp_service = app.state::<super::WhatsAppService>().inner().clone();

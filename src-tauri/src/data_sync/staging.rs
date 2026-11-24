@@ -102,7 +102,7 @@ pub async fn stage_raw_record(
     };
     let payload_hash = large_payload
         .as_ref()
-        .map(|_| format!("sha256:{:x}", Sha256::digest(&payload)));
+        .map(|_| format!("sha256:{}", hex::encode(Sha256::digest(&payload))));
     let payload_size = payload.len() as i64;
     let status_iri = if external_id.is_some() {
         STATUS_PENDING
@@ -220,8 +220,8 @@ pub async fn stage_raw_record(
 fn deterministic_record_iri(data_source_iri: &str, external_id: &str) -> String {
     let identity = format!("{data_source_iri}\0{external_id}");
     format!(
-        "foundation:RawDataRecord_{:x}",
-        Sha256::digest(identity.as_bytes())
+        "foundation:RawDataRecord_{}",
+        hex::encode(Sha256::digest(identity.as_bytes()))
     )
 }
 

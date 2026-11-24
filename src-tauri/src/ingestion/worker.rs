@@ -2245,13 +2245,7 @@ fn date_time_literal(value: chrono::DateTime<chrono::Utc>) -> Object {
 fn stable_iri(kind: &str, source: &str) -> String {
     use sha2::Digest;
     let digest = sha2::Sha256::digest(source.as_bytes());
-    format!(
-        "foundation:{kind}_{}",
-        digest
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    )
+    format!("foundation:{kind}_{}", hex::encode(digest))
 }
 
 #[cfg(test)]

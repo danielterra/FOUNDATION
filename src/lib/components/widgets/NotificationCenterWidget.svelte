@@ -463,7 +463,7 @@
       <div class="filter-bar">
         <Select.Root type="single" bind:value={filterType}>
           <Select.Trigger class="filter-select" aria-label="Filtrar por tipo">
-            <Select.Value />
+            {TYPE_FILTERS.find((filter) => filter.value === filterType)?.label ?? 'Todos os tipos'}
           </Select.Trigger>
           <Select.Content>
             {#each TYPE_FILTERS as f}
@@ -473,7 +473,7 @@
         </Select.Root>
         <Select.Root type="single" bind:value={filterStatus}>
           <Select.Trigger class="filter-select" aria-label="Filtrar por status">
-            <Select.Value />
+            {STATUS_FILTERS.find((filter) => filter.value === filterStatus)?.label ?? 'Todos os status'}
           </Select.Trigger>
           <Select.Content>
             {#each STATUS_FILTERS as f}

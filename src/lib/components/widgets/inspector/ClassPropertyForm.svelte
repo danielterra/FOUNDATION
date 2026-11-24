@@ -136,7 +136,7 @@
         onValueChange={(v) => { if (v) range = v; }}
       >
         <Select.Trigger class="cpf-select-trigger">
-          <Select.Value placeholder="Selecionar tipo" />
+          {XSD_TYPES.find((type) => type.value === range)?.label ?? 'Selecionar tipo'}
         </Select.Trigger>
         <Select.Content>
           {#each XSD_TYPES as xsd}

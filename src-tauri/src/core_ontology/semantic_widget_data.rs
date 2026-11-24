@@ -183,10 +183,7 @@ pub fn get_entity_records_page(
         page_size,
     };
     let criteria_json = serde_json::to_vec(&criteria).map_err(|error| error.to_string())?;
-    let criteria_hash = Sha256::digest(criteria_json)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let criteria_hash = hex::encode(Sha256::digest(criteria_json));
 
     let decoded_cursor = request
         .cursor

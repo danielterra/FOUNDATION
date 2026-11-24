@@ -116,7 +116,7 @@
               onValueChange={(v) => { if (v) updateFilter(i, 'operator', v); }}
             >
               <Select.Trigger class="qc-select-trigger">
-                <Select.Value />
+                {OPERATORS.find((operator) => operator.value === filter.operator)?.label ?? '= igual a'}
               </Select.Trigger>
               <Select.Content>
                 {#each OPERATORS as op}

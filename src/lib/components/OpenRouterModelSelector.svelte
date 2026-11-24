@@ -270,7 +270,7 @@
 			<div class="control-field">
 				<label class="semantic-label" for={`${idPrefix}-sort`}>Ordenar por</label>
 				<Select.Root type="single" value={sortBy} onValueChange={handleSortChange}>
-					<Select.Trigger id={`${idPrefix}-sort`}><Select.Value /></Select.Trigger>
+					<Select.Trigger id={`${idPrefix}-sort`}>{sortBy === 'capability' ? 'Capacidade avaliada' : sortBy === 'price' ? 'Preço combinado' : sortBy === 'size' ? 'Tamanho' : 'Publicador'}</Select.Trigger>
 					<Select.Content>
 						<Select.Item value="capability" disabled={!benchmarks?.available}>Capacidade avaliada</Select.Item>
 						<Select.Item value="price">Preço combinado</Select.Item>
@@ -282,7 +282,7 @@
 			<div class="control-field">
 				<label class="semantic-label" for={`${idPrefix}-direction`}>Direção</label>
 				<Select.Root type="single" value={direction} onValueChange={handleDirectionChange}>
-					<Select.Trigger id={`${idPrefix}-direction`}><Select.Value /></Select.Trigger>
+					<Select.Trigger id={`${idPrefix}-direction`}>{direction === 'asc' ? 'Crescente' : 'Decrescente'}</Select.Trigger>
 					<Select.Content>
 						<Select.Item value="asc">Crescente</Select.Item>
 						<Select.Item value="desc">Decrescente</Select.Item>
@@ -293,7 +293,7 @@
 				<div class="control-field">
 					<label class="semantic-label" for={`${idPrefix}-dimension`}>Dimensão de capacidade</label>
 					<Select.Root type="single" value={benchmarkDimension} onValueChange={handleDimensionChange}>
-						<Select.Trigger id={`${idPrefix}-dimension`}><Select.Value /></Select.Trigger>
+						<Select.Trigger id={`${idPrefix}-dimension`}>{dimensionLabel(benchmarkDimension)}</Select.Trigger>
 						<Select.Content>
 							{#each benchmarks.availableDimensions as dimension}
 								<Select.Item value={dimension}>{dimensionLabel(dimension)}</Select.Item>

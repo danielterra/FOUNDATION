@@ -78,7 +78,7 @@
 	};
 	type OpenRouterBenchmark = { score: number; dimension: string; source: string; asOf: string };
 	type OpenRouterBenchmarks = { available: boolean; availableDimensions: string[]; source: string; sourceUrl: string | null; citation: string | null; asOf: string | null; models: { modelId: string; benchmarks: Record<string, OpenRouterBenchmark> }[]; ambiguousModelIds: string[] };
-	let { onComplete } = $props<{ onComplete?: () => void }>();
+	let { onComplete }: { onComplete?: () => void } = $props();
 
 	let step = $state(1);
 	let isSubmitting = $state(false);
@@ -961,7 +961,7 @@
 											onValueChange={handleAIModelChange}
 										>
 											<Select.Trigger id="setup-ai-model">
-												<Select.Value placeholder="Selecione um modelo" />
+												{getSelectedAIModel()?.label ?? 'Selecione um modelo'}
 											</Select.Trigger>
 											<Select.Content>
 												{#each aiModels as model}

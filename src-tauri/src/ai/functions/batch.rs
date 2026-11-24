@@ -48,8 +48,8 @@ pub(crate) fn ingestion_action_context(
 
     let canonical_arguments = canonical_json(arguments);
     let input_hash = format!(
-        "sha256:{:x}",
-        Sha256::digest(canonical_arguments.as_bytes())
+        "sha256:{}",
+        hex::encode(Sha256::digest(canonical_arguments.as_bytes()))
     );
     let identity = format!("{batch_iri}\0{tool_name}\0{input_hash}");
     let action_hash = Sha256::digest(identity.as_bytes());

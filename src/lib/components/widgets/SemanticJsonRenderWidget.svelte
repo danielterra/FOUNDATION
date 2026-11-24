@@ -83,14 +83,14 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
     pageInfo: { returnedCount: number; totalCount: number; hasMore: boolean; nextCursor?: string };
   };
 
-  let { widgetId, entityId = '', specTemplateIri = null, conversationIri = null, windowState = 'normal', onWindowStateChange } = $props<{
+  let { widgetId, entityId = '', specTemplateIri = null, conversationIri = null, windowState = 'normal', onWindowStateChange }: {
     widgetId: string;
     entityId?: string;
     specTemplateIri?: string | null;
     conversationIri?: string | null;
     windowState?: string;
     onWindowStateChange?: (state: string) => void;
-  }>();
+  } = $props();
 
   let label = $state('Interface semântica');
   let spec = $state<RuntimeSpec | null>(null);

@@ -41,43 +41,44 @@ tauri-plugin-dev-invoke = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 unicode-normalization = "0.1"
-rusqlite = { version = "0.32", features = ["bundled"] }
-dirs = "5.0"
+rusqlite = { version = "0.43", features = ["bundled"] }
+dirs = "7.0"
 lazy_static = "1.4"
-sha2 = "0.10"
+sha2 = "0.11"
 chrono = "0.4"
-cron = "0.12"
-sysinfo = "0.32"  # For system information
+cron = "0.17"
+sysinfo = "0.40"  # For system information
 hostname = "0.4"  # For hostname detection
 tokio = { version = "1", features = ["sync", "rt-multi-thread", "macros", "net", "io-util"] }  # For async executor and tests
-axum = { version = "0.7", features = ["json"] }  # For embedded MCP HTTP server
-axum-server = { version = "0.7", features = ["tls-rustls"] }  # HTTPS for MCP
+axum = { version = "0.8", features = ["json"] }  # For embedded MCP HTTP server
+axum-server = { version = "0.9", features = ["tls-rustls"] }  # HTTPS for MCP
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
-rcgen = "0.13"  # Self-signed TLS certificate generation
-reqwest = { version = "0.12", features = ["blocking", "json", "stream"] }  # For HTTP API calls
+rcgen = "0.14"  # Self-signed TLS certificate generation
+reqwest = { version = "0.13", features = ["blocking", "json", "stream", "form"] }  # For HTTP API calls
 futures-util = "0.3"  # For SSE stream processing
 async-trait = "0.1"  # For async trait definitions
 bytes = "1"
-jsonwebtoken = "9"
-rand = "0.8"
+jsonwebtoken = "12"
+rand = "0.10"
+hex = "0.4"
 uuid = { version = "1", features = ["v4"] }
 url = "2"
-tiktoken-rs = "0.6"  # For accurate token counting (Claude/GPT compatible)
-base64 = "0.22.1"
-dom_query = "0.27.0"
-pdf-extract = "0.10.0"
-lopdf = "0.34"
+tiktoken-rs = "0.12"  # For accurate token counting (Claude/GPT compatible)
+base64 = "0.23.1"
+dom_query = "0.30.0"
+pdf-extract = "0.12.1"
+lopdf = "0.47"
 image = "0.25.9"
 libc = "0.2"
-tantivy = "0.22"
+tantivy = "0.27"
 encoding_rs = "0.8"
 rhai = { version = "^1", features = ["sync"] }
-async-imap = { version = "0.10", default-features = false, features = ["runtime-tokio"] }
+async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
 imap = { version = "3.0.0-alpha.15", default-features = false, features = ["native-tls"] }
 native-tls = "0.2"
-mailparse = "0.15"
+mailparse = "0.19"
 handlebars = "6"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.8", default-features = false, features = ["deflate"] }
 whatsapp-rust = { path = "../vendor/whatsapp-rust", version = "=0.7.0", default-features = false, features = ["tokio-runtime", "tokio-native", "tokio-transport", "ureq-client"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

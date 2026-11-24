@@ -151,7 +151,7 @@
         onValueChange={(v) => { if (v) mode = v; }}
       >
         <Select.Trigger class="freq-select-trigger">
-          <Select.Value />
+          {mode === 'none' ? 'Nunca' : mode === 'minutely' ? 'A Cada N Minutos' : mode === 'hourly' ? 'A Cada Hora' : mode === 'daily' ? 'Diariamente' : mode === 'weekdays' ? 'Dias de Semana' : mode === 'weekends' ? 'Fins de Semana' : mode === 'weekly' ? 'Semanalmente' : mode === 'biweekly' ? 'Quinzenalmente' : mode === 'monthly' ? 'Mensalmente' : mode === 'quarterly' ? 'A Cada 3 Meses' : mode === 'semiannual' ? 'A Cada 6 Meses' : 'Anualmente'}
         </Select.Trigger>
         <Select.Content>
           <Select.Item value="none">Nunca</Select.Item>
@@ -245,7 +245,7 @@
               onValueChange={(v) => { if (v) ordinalPos = parseInt(v, 10); }}
             >
               <Select.Trigger class="ordinal-select-trigger">
-                <Select.Value />
+                {ORDINALS.find((ordinal) => ordinal.value === ordinalPos)?.label ?? 'Primeiro'}
               </Select.Trigger>
               <Select.Content>
                 {#each ORDINALS as o}
@@ -259,7 +259,7 @@
               onValueChange={(v) => { if (v) ordinalWd = v; }}
             >
               <Select.Trigger class="ordinal-select-trigger">
-                <Select.Value />
+                {WD_OPTIONS.find((weekday) => weekday.code === ordinalWd)?.label ?? 'Domingo'}
               </Select.Trigger>
               <Select.Content>
                 {#each WD_OPTIONS as wd}
@@ -301,7 +301,7 @@
             onValueChange={(v) => { if (v) ordinalPos = parseInt(v, 10); }}
           >
             <Select.Trigger class="ordinal-select-trigger">
-              <Select.Value />
+              {ORDINALS.find((ordinal) => ordinal.value === ordinalPos)?.label ?? 'Primeiro'}
             </Select.Trigger>
             <Select.Content>
               {#each ORDINALS as o}
@@ -315,7 +315,7 @@
             onValueChange={(v) => { if (v) ordinalWd = v; }}
           >
             <Select.Trigger class="ordinal-select-trigger">
-              <Select.Value />
+              {WD_OPTIONS.find((weekday) => weekday.code === ordinalWd)?.label ?? 'Domingo'}
             </Select.Trigger>
             <Select.Content>
               {#each WD_OPTIONS as wd}

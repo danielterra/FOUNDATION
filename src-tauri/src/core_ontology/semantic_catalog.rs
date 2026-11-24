@@ -1050,7 +1050,10 @@ fn contract_hash(
         "actionsSchema": actions,
         "examples": examples,
     }))?;
-    Ok(format!("sha256:{:x}", Sha256::digest(canonical.as_bytes())))
+    Ok(format!(
+        "sha256:{}",
+        hex::encode(Sha256::digest(canonical.as_bytes()))
+    ))
 }
 
 fn create_contract(

@@ -1538,7 +1538,7 @@
 								onValueChange={(v) => { if (v !== undefined && !aiSaving) { selectedModelIri = v; saveSelectedModel(v); } }}
 							>
 								<Select.Trigger id="settings-model-select" class="flex-1" disabled={aiSaving}>
-									<Select.Value placeholder="Selecione um modelo…" />
+									{models.find((model) => model.iri === selectedModelIri)?.label ?? 'Selecione um modelo…'}
 								</Select.Trigger>
 								<Select.Content>
 									{#each models as model}

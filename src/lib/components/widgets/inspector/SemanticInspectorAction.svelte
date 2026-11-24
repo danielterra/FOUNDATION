@@ -10,13 +10,13 @@
     priority = 'supporting',
     available = true,
     onpress,
-  } = $props<{
+  }: {
     label: string;
     icon: string;
     priority?: 'primary' | 'supporting' | 'destructive';
     available?: boolean;
     onpress: () => void;
-  }>();
+  } = $props();
 
   const specResult = $derived(validateSemanticSpec({
     root: 'inspector-action',

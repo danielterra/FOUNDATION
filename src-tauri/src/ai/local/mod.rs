@@ -8,9 +8,7 @@ use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
-use llama_cpp_2::model::{AddBos, LlamaChatMessage, LlamaModel};
 use llama_cpp_2::model::{LlamaChatMessage, LlamaModel};
-use llama_cpp_2::vocab::AddBos;
 
 use llama_cpp_2::sampling::LlamaSampler;
 
@@ -916,9 +914,9 @@ where
         .apply_chat_template(&tmpl, &chat_messages, true)
         .map_err(|e| format!("Failed to apply chat template: {}", e))?;
 
-    let tokens = model
-        .str_to_token(&prompt, AddBos::Always)
-        .map_err(|e| format!("Tokenization failed: {}", e))?;
+    let vocab = model.vocab();
+    let mut tokens = vocab.tokenize(prompt.as_bytes(), false, true);
+    tokens.insert(0, vocab.bos());
 
     let n_input = tokens.len();
 
@@ -972,7 +970,7 @@ where
         .map(|d| d.subsec_nanos())
         .unwrap_or(42);
     let mut sampler = LlamaSampler::chain_simple([
-        LlamaSampler::penalties(64, 1.1, 0.0, 0.0),
+        LlamaSampler::penalties(model.n_vocab(), 64, 1.1, 0.0, 0.0),
         LlamaSampler::temp(1.0),
         LlamaSampler::top_p(0.95, 1),
         LlamaSampler::dist(seed),
@@ -985,13 +983,14 @@ where
         let token = sampler.sample(ctx, batch.n_tokens() - 1);
         sampler.accept(token);
 
-        if model.is_eog_token(token) {
+        if vocab.is_eog(token) {
             break;
         }
 
-        let piece = model
-            .token_to_piece(token, &mut decoder, true, None)
-            .unwrap_or_default();
+        let piece_bytes = vocab.token_to_piece(token, true, None);
+        let mut piece = String::with_capacity(piece_bytes.len().saturating_mul(3));
+        let (_, bytes_read, _) = decoder.decode_to_string(&piece_bytes, &mut piece, false);
+        debug_assert_eq!(bytes_read, piece_bytes.len());
         if !piece.is_empty() && !on_token(piece) {
             // Caller requested stop (e.g. tool call complete, channel closed).
             n_cur += 1;

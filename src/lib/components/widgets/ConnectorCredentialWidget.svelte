@@ -253,7 +253,7 @@
         onValueChange={changeAuthType}
       >
         <Select.Trigger id="field-auth-type" class="select-trigger-override">
-          <Select.Value />
+          {authType === 'api_key' ? 'API Key' : authType === 'token' ? 'Bearer Token' : authType === 'username_password' ? 'Username / Password' : 'OAuth2'}
         </Select.Trigger>
         <Select.Content>
           <Select.Item value="api_key">API Key</Select.Item>

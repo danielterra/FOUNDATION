@@ -22,7 +22,7 @@
   type Kpis = { totalStarted: number; terminalCount: number; minDurationMs: number | null; averageDurationMs: number | null; maxDurationMs: number | null; errorRate: number | null }
   type ExecutionPage = Page<Execution> & { kpis: Kpis }
 
-  let { automationIri, onOpenEntity } = $props<{ automationIri: string; onOpenEntity: (entityIri: string) => Promise<void> }>()
+  let { automationIri, onOpenEntity }: { automationIri: string; onOpenEntity: (entityIri: string) => Promise<void> } = $props()
   const PAGE_SIZE = 50
   let rangeEnd = $state(new Date())
   let rangeStart = $state(new Date(Date.now() - 30 * 24 * 60 * 60 * 1000))

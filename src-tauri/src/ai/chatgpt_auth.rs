@@ -2,7 +2,7 @@ use crate::owl::{self, DbExecutor, Individual, Object};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use jsonwebtoken::{decode, decode_header, DecodingKey, Validation};
-use rand::{rngs::OsRng, RngCore};
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -610,7 +610,7 @@ fn get_or_create_host_id() -> String {
 
 fn random_secret() -> String {
     let mut bytes = [0_u8; 32];
-    OsRng.fill_bytes(&mut bytes);
+    rand::rng().fill(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
 }
 

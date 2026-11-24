@@ -42,7 +42,7 @@ pub fn mime_from_extension(file_name: &str) -> &'static str {
 }
 
 pub fn sha256_hex(raw: &[u8]) -> String {
-    format!("sha256:{:x}", Sha256::digest(raw))
+    format!("sha256:{}", hex::encode(Sha256::digest(raw)))
 }
 
 pub fn sanitize_filename(file_name: &str) -> String {

@@ -4,12 +4,12 @@
   import WidgetContainer from './WidgetContainer.svelte';
   import { createEntitySubscription } from '$lib/realtime/subscriptions';
 
-  let { widgetId, entityId, windowState = 'normal', onWindowStateChange } = $props<{
+  let { widgetId, entityId, windowState = 'normal', onWindowStateChange }: {
     widgetId: string;
     entityId: string;
     windowState?: string;
     onWindowStateChange?: (state: string) => void;
-  }>();
+  } = $props();
 
   // ── Tipos ─────────────────────────────────────────────────────────────────
 

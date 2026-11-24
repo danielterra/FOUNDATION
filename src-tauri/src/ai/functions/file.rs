@@ -505,11 +505,17 @@ pub fn unzip_file(conn: &Connection, args: &Value) -> ToolResult {
 
     // Directory entries carry no content, so they're not listable targets.
     // `file_names()` iterates a hash map, so sort for a stable listing.
-    let mut entry_names: Vec<String> = archive
+    let mut entry_names: Vec<String> = match archive
         .file_names()
-        .filter(|n| !n.ends_with('/'))
-        .map(|n| n.to_string())
-        .collect();
+        .map(|name| name.map(|name| name.into_owned()))
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(names) => names
+            .into_iter()
+            .filter(|name| !name.ends_with('/'))
+            .collect(),
+        Err(error) => return err(format!("Could not list ZIP entries: {error}")),
+    };
     entry_names.sort();
 
     // Bank archives are routinely password-protected (C6 uses the first 6 CPF
@@ -1425,7 +1431,9 @@ mod tests {
             let mut opts = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Stored);
             if let Some(pw) = password {
-                opts = opts.with_deprecated_encryption(pw.as_bytes());
+                opts = opts
+                    .with_deprecated_encryption(pw.as_bytes())
+                    .expect("configure encrypted ZIP test entry");
             }
             for (name, data) in entries {
                 w.start_file(*name, opts).expect("start entry");

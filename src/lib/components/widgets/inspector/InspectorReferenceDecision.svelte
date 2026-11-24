@@ -9,13 +9,13 @@
     multiple,
     selectedValues = [],
     children,
-  } = $props<{
+  }: {
     title: string;
     rangeLabel?: string | null;
     multiple: boolean;
     selectedValues?: Array<{ iri: string; label: string }>;
     children: Snippet;
-  }>();
+  } = $props();
 
   const specResult = $derived(validateSemanticSpec({
     root: 'reference-decision',

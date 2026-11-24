@@ -196,7 +196,7 @@ fn persist_attachment(
     // can move between machines without breaking attachment references.
     let stored_path = crate::paths::to_portable_path(&target_path);
 
-    let hash = format!("sha256:{:x}", Sha256::digest(&att.content));
+    let hash = format!("sha256:{}", hex::encode(Sha256::digest(&att.content)));
     let size = att.content.len() as i64;
     let is_csv = is_csv_attachment(&att.mime_type, &att.file_name);
     let (class_iri, icon) = if is_csv {

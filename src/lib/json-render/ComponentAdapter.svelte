@@ -55,7 +55,6 @@
     PopoverContent: PopoverUI.PopoverContent,
     Select: SelectUI.Select,
     SelectGroup: SelectUI.SelectGroup,
-    SelectValue: SelectUI.SelectValue,
     SelectTrigger: SelectUI.SelectTrigger,
     SelectContent: SelectUI.SelectContent,
     SelectItem: SelectUI.SelectItem,
@@ -166,6 +165,8 @@
   {/if}
 {:else if componentType === 'SelectItem'}
   <SelectUI.SelectItem value={String(componentProps.value)} disabled={Boolean(componentProps.disabled)}>{String(componentProps.label)}</SelectUI.SelectItem>
+{:else if componentType === 'SelectValue'}
+  <span>{String(componentProps.placeholder ?? '')}</span>
 {:else if componentType === 'SelectLabel' || componentType === 'CardTitle' || componentType === 'CardDescription' || componentType === 'DialogTitle' || componentType === 'DialogDescription' || componentType === 'AlertDialogTitle' || componentType === 'AlertDialogDescription'}
   {@const Component = selectedComponent}
   <Component>{componentProps.text}</Component>

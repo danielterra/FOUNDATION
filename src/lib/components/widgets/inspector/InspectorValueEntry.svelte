@@ -12,7 +12,7 @@
     language,
     required = false,
     onvaluechange,
-  } = $props<{
+  }: {
     label: string;
     value?: string | string[];
     cardinality?: 'single' | 'multiple';
@@ -20,7 +20,7 @@
     language?: string | null;
     required?: boolean;
     onvaluechange: (value: string | string[]) => void;
-  }>();
+  } = $props();
 
   let inputState = $state<{ value: string | string[] }>({ value: '' });
   $effect(() => {
