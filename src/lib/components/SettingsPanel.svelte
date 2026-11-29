@@ -1,20 +1,19 @@
 <script>
 	import { onDestroy } from 'svelte';
 	import { invoke } from '@tauri-apps/api/core';
-	import { Button } from '$lib/components/ui/button';
-	import * as Dialog from '$lib/components/ui/dialog';
-	import { Input } from '$lib/components/ui/input';
-	import { Checkbox } from '$lib/components/ui/checkbox';
-	import * as Select from '$lib/components/ui/select';
-	import OpenRouterModelSelector from '$lib/components/OpenRouterModelSelector.svelte';
-	import ChatGPTSubscriptionSettings from '$lib/components/ChatGPTSubscriptionSettings.svelte';
-	import WhatsAppIntegrationSettings from '$lib/components/WhatsAppIntegrationSettings.svelte';
-	import { aiServiceDisplayName } from '$lib/utils/aiServiceDisplayName';
-	import openRouterLogo from '$lib/assets/providers/openrouter.svg';
-	import anthropicLogo from '$lib/assets/providers/anthropic.svg';
-	import chatgptLogo from '$lib/assets/providers/chatgpt-logo-white.svg';
+	import { Button } from '#lib/components/ui/button';
+	import * as Dialog from '#lib/components/ui/dialog';
+	import { Input } from '#lib/components/ui/input';
+	import { Checkbox } from '#lib/components/ui/checkbox';
+	import * as Select from '#lib/components/ui/select';
+	import OpenRouterModelSelector from '#lib/components/OpenRouterModelSelector.svelte';
+	import ChatGPTSubscriptionSettings from '#lib/components/ChatGPTSubscriptionSettings.svelte';
+	import { aiServiceDisplayName } from '#lib/utils/aiServiceDisplayName';
+	import openRouterLogo from '#lib/assets/providers/openrouter.svg';
+	import anthropicLogo from '#lib/assets/providers/anthropic.svg';
+	import chatgptLogo from '#lib/assets/providers/chatgpt-logo-white.svg';
 	import posthog from 'posthog-js';
-	import { createEntitySubscription } from '$lib/realtime/subscriptions';
+	import { createEntitySubscription } from '#lib/realtime/subscriptions';
 
 	let { onClose } = $props();
 	const settingsTabs = [
@@ -1830,7 +1829,19 @@
 			</div>
 
 			<div class="settings-tabpanel settings-panel-grid" id="settings-panel-integrations" role="region" aria-labelledby="settings-nav-integrations" hidden={activeSettingsTab !== 'integrations'}>
-			<WhatsAppIntegrationSettings />
+			<section class="settings-section whatsapp-hub-settings" aria-labelledby="whatsapp-hub-settings-title">
+				<h3 class="section-title" id="whatsapp-hub-settings-title">
+					<span class="material-symbols-outlined" aria-hidden="true">forum</span>
+					WhatsApp
+				</h3>
+			<p class="hint">Conecte sua conta e acompanhe a importação pelo widget WhatsApp da lousa.</p>
+			<div class="field-row">
+				<Button variant="default" onclick={onClose}>
+					<span class="material-symbols-outlined" aria-hidden="true">dashboard</span>
+					Voltar à lousa
+				</Button>
+			</div>
+			</section>
 			<section class="settings-section">
 				<h3 class="section-title">
 					<span class="material-symbols-outlined">extension</span>

@@ -1,12 +1,12 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { invoke } from '@tauri-apps/api/core';
-	import { Button } from '$lib/components/ui/button';
-	import { Input } from '$lib/components/ui/input';
-	import { Checkbox } from '$lib/components/ui/checkbox';
-	import * as Select from '$lib/components/ui/select';
-	import OpenRouterModelSelector from '$lib/components/OpenRouterModelSelector.svelte';
-	import { aiServiceDisplayName } from '$lib/utils/aiServiceDisplayName';
+	import { Button } from '#lib/components/ui/button';
+	import { Input } from '#lib/components/ui/input';
+	import { Checkbox } from '#lib/components/ui/checkbox';
+	import * as Select from '#lib/components/ui/select';
+	import OpenRouterModelSelector from '#lib/components/OpenRouterModelSelector.svelte';
+	import { aiServiceDisplayName } from '#lib/utils/aiServiceDisplayName';
 
 	type EmailProvider = {
 		id: string;
@@ -1278,7 +1278,7 @@
 		display: flex;
 		align-items: center;
 		gap: var(--spacing-inline-tight);
-		color: var(--color-interactive);
+		color: var(--color-action);
 		font-size: var(--type-body-compact);
 		padding: 0;
 		height: auto;
@@ -1286,7 +1286,7 @@
 
 	:global([data-slot="button"].instructions-toggle:hover) {
 		background: transparent;
-		color: var(--color-interactive);
+		color: var(--color-action-hover);
 	}
 
 	:global([data-slot="button"].instructions-toggle .material-symbols-outlined) {

@@ -436,7 +436,6 @@ pub fn describe_individual(conn: &Connection, args: &Value) -> ToolResult {
     let mut errors = Vec::new();
     for v in iris {
         if let Some(iri) = v.as_str() {
-            crate::search::track_access(iri);
             let r = describe_individual_one(conn, &serde_json::json!({ "iri": iri }));
             if r.success {
                 if let Some(val) = r.result {

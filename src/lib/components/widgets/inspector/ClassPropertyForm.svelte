@@ -1,11 +1,11 @@
 <script>
   import { untrack } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
-  import { Button } from '$lib/components/ui/button';
-  import { Input } from '$lib/components/ui/input';
-  import { Textarea } from '$lib/components/ui/textarea';
-  import * as Select from '$lib/components/ui/select';
-  import * as ToggleGroup from '$lib/components/ui/toggle-group';
+  import { Button } from '#lib/components/ui/button';
+  import { Input } from '#lib/components/ui/input';
+  import { Textarea } from '#lib/components/ui/textarea';
+  import * as Select from '#lib/components/ui/select';
+  import * as ToggleGroup from '#lib/components/ui/toggle-group';
   import EntitySearchCombobox from './EntitySearchCombobox.svelte';
 
   let {
@@ -319,9 +319,9 @@
   }
 
   :global([data-slot="button"].cpf-clear-btn) {
-    height: auto;
+    height: var(--size-action-target-min);
     padding: 0;
-    color: var(--color-neutral);
+    color: var(--color-action);
   }
 
   :global([data-slot="button"].cpf-clear-btn .material-symbols-outlined) {

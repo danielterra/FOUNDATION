@@ -1,7 +1,7 @@
 <script lang="ts">
-	import { modal } from '$lib/stores/modal';
-	import { Button } from '$lib/components/ui/button';
-	import type { SubconsciousEntity } from '$lib/stores/modal';
+	import { modal } from '#lib/stores/modal';
+	import { Button } from '#lib/components/ui/button';
+	import type { SubconsciousEntity } from '#lib/stores/modal';
 
 	let {
 		entities,
@@ -44,7 +44,7 @@
 						onclick={() => handleOpenEntity(entity.iri)}
 						aria-label="Abrir {entity.label}"
 					>
-						<span class="material-symbols-outlined open-entity-icon">open_in_new</span>
+						<span class="material-symbols-outlined open-entity-icon open-widget-icon">open_in_new</span>
 					</Button>
 				</div>
 				{#if entity.property_hits?.length > 0}
@@ -86,7 +86,7 @@
 						onclick={() => handleOpenEntity(entity.iri)}
 						aria-label="Abrir {entity.label}"
 					>
-						<span class="material-symbols-outlined open-entity-icon">open_in_new</span>
+						<span class="material-symbols-outlined open-entity-icon open-widget-icon">open_in_new</span>
 					</Button>
 				</div>
 				{#if entity.property_hits?.length > 0}
@@ -190,9 +190,9 @@
 	}
 
 	:global([data-slot="button"].open-entity-btn) {
-		width: 20px;
-		height: 20px;
-		min-width: 20px;
+		width: var(--size-action-target-min);
+		height: var(--size-action-target-min);
+		min-width: var(--size-action-target-min);
 		padding: 0;
 		flex-shrink: 0;
 		color: var(--color-neutral-disabled);
@@ -202,8 +202,8 @@
 	}
 
 	:global([data-slot="button"].open-entity-btn:hover) {
-		color: var(--color-interactive);
-		background: color-mix(in srgb, var(--color-interactive) 12%, transparent);
+		color: var(--color-action-hover);
+		background: color-mix(in srgb, var(--color-action) 12%, transparent);
 	}
 
 	.open-entity-icon {

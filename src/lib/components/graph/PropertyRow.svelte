@@ -1,6 +1,6 @@
 <script>
-	import { Button } from '$lib/components/ui/button';
-	import { isIconUrl, resolveIconSrc } from '$lib/utils/icon';
+	import { Button } from '#lib/components/ui/button';
+	import { isIconUrl, resolveIconSrc } from '#lib/utils/icon';
 
 	let {
 		label = '',
@@ -117,11 +117,11 @@
 	}
 
 	:global([data-slot="button"].value-pill.clickable:hover) {
-		background: color-mix(in srgb, var(--color-neutral) 8%, transparent);
+		background: var(--color-action-hover-surface);
 	}
 
 	:global([data-slot="button"].value-pill.clickable .value-icon .material-symbols-outlined) {
-		color: var(--color-interactive);
+		color: var(--color-action);
 	}
 
 	:global([data-slot="button"].value-pill.clickable:hover .value-icon .material-symbols-outlined) {

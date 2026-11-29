@@ -1,10 +1,10 @@
 <script>
 	import { onMount } from 'svelte';
 	import { invoke } from '@tauri-apps/api/core';
-	import TopBar from '$lib/components/graph/TopBar.svelte';
-	import GraphVisualization from '$lib/components/graph/GraphVisualization.svelte';
-	import SetupWizard from '$lib/components/SetupWizard.svelte';
-	import EntityInspectorPanel from '$lib/components/graph/EntityInspectorPanel.svelte';
+	import TopBar from '#lib/components/graph/TopBar.svelte';
+	import GraphVisualization from '#lib/components/graph/GraphVisualization.svelte';
+	import SetupWizard from '#lib/components/SetupWizard.svelte';
+	import EntityInspectorPanel from '#lib/components/graph/EntityInspectorPanel.svelte';
 
 	let loading = $state(true);
 	let error = $state(null);

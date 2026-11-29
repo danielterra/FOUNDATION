@@ -1,7 +1,7 @@
 <script>
   import { slide } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
-  import { Button } from '$lib/components/ui/button';
+  import { Button } from '#lib/components/ui/button';
   import FileGrid from './FileGrid.svelte';
   import PropertyEditForm from './PropertyEditForm.svelte';
   import PropertyValuesGroup from './PropertyValuesGroup.svelte';
@@ -10,8 +10,8 @@
   import PropertySelect from './PropertySelect.svelte';
   import RecurrenceEditor from './RecurrenceEditor.svelte';
   import QueryConfigEditor from './QueryConfigEditor.svelte';
-  import { Input } from '$lib/components/ui/input';
-  import * as Tooltip from '$lib/components/ui/tooltip';
+  import { Input } from '#lib/components/ui/input';
+  import * as Tooltip from '#lib/components/ui/tooltip';
   import InspectorValueEntry from './InspectorValueEntry.svelte';
   import InspectorReferenceDecision from './InspectorReferenceDecision.svelte';
   import InspectorInformation from './InspectorInformation.svelte';
@@ -674,7 +674,7 @@
           title="Inspect property"
           onclick={() => openEntityInspector(detailGroup.property)}
         >
-          <span class="material-symbols-outlined">open_in_new</span>
+          <span class="material-symbols-outlined open-widget-icon">open_in_new</span>
         </Button>
         {#if onRemoveProperty && !detailGroup.sourceClassLabel}
           <Button
@@ -1086,7 +1086,7 @@
   }
 
   .preview-toggle-container :global([data-slot="button"].preview-toggle-button) {
-    color: var(--color-interactive);
+    color: var(--color-action);
     justify-content: flex-start;
     border: 1px solid var(--color-hud-line-subtle);
     border-radius: 0;
@@ -1094,7 +1094,7 @@
 
   .preview-toggle-container :global([data-slot="button"].preview-toggle-button:hover) {
     background: var(--color-surface-hover-subtle);
-    border-color: var(--color-interactive);
+    border-color: var(--color-action);
   }
 
   .load-all-values {
@@ -1240,14 +1240,14 @@
   }
 
   :global([data-slot="button"].edit-btn) {
-    color: var(--color-interactive);
+    color: var(--color-action);
     opacity: 0;
     transition: color 0.15s, opacity 0.15s;
     flex-shrink: 0;
   }
 
   :global([data-slot="button"].edit-btn:hover) {
-    color: var(--color-neutral-active);
+    color: var(--color-action-hover);
     background: color-mix(in srgb, var(--color-white) 8%, transparent);
   }
 
@@ -1404,7 +1404,7 @@
 
   :global([data-slot="button"].load-more-btn) {
     margin-top: 6px;
-    color: var(--color-interactive);
+    color: var(--color-action);
     opacity: 0.7;
     font-size: var(--type-label);
     padding-inline: 0;

@@ -2,7 +2,7 @@
   import { untrack } from 'svelte'
   import { invoke } from '@tauri-apps/api/core'
   import { inspectorIconSource, inspectorIconSymbol } from './iconSource'
-  import { Button } from '$lib/components/ui/button'
+  import { Button } from '#lib/components/ui/button'
   import EntitySearchCombobox from './EntitySearchCombobox.svelte'
 
   type RefItem = { iri: string; label: string; icon?: string | null }
@@ -205,14 +205,14 @@
   }
 
   :global([data-slot="button"].chip-remove) {
-    height: auto;
+    height: var(--size-action-target-min);
     padding: 0;
-    width: auto;
-    color: var(--color-neutral);
+    width: var(--size-action-target-min);
+    color: var(--color-action);
   }
 
   :global([data-slot="button"].chip-remove:hover) {
-    color: var(--color-neutral-active);
+    color: var(--color-action-hover);
     background: transparent;
   }
 

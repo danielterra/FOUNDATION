@@ -1,8 +1,8 @@
 <script lang="ts">
   import { inspectorIconSource, inspectorIconSymbol } from './iconSource'
   import { onDestroy } from 'svelte'
-  import { Input } from '$lib/components/ui/input'
-  import { Button } from '$lib/components/ui/button'
+  import { Input } from '#lib/components/ui/input'
+  import { Button } from '#lib/components/ui/button'
 
   type SearchResult = { id: string; label: string; icon?: string | null }
 

@@ -2,11 +2,11 @@
   import { onMount, onDestroy } from 'svelte'
   import { invoke } from '@tauri-apps/api/core'
   import { listen } from '@tauri-apps/api/event'
-  import { createEntitySubscription } from '$lib/realtime/subscriptions'
+  import { createEntitySubscription } from '#lib/realtime/subscriptions'
   import MarkdownValue from './inspector/MarkdownValue.svelte'
   import WidgetContainer from './WidgetContainer.svelte'
-  import { Button } from '$lib/components/ui/button'
-  import { openEntity } from '$lib/blackboard'
+  import { Button } from '#lib/components/ui/button'
+  import { openEntity } from '#lib/blackboard'
 
   let { widgetId, entityId, conversationIri = null, windowState = 'normal', onWindowStateChange } = $props()
 
@@ -287,7 +287,7 @@
   {#if detail?.controlInstanceIri}
     <div class="widget-footer">
       <Button variant="ghost" class="footer-btn" aria-label="Abrir inspetor da instância de controle" onclick={openControlInstanceInspector}>
-        <span class="material-symbols-outlined">open_in_new</span>
+        <span class="material-symbols-outlined open-widget-icon">open_in_new</span>
         Abrir instância de controle
       </Button>
     </div>
@@ -528,7 +528,7 @@
   :global(.widget-footer .footer-btn) {
     width: 100%;
     justify-content: flex-start;
-    color: var(--color-interactive) !important;
+    color: var(--color-action) !important;
     font-size: 12px;
     font-weight: 600;
     padding: 8px 12px;

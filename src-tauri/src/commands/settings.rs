@@ -40,7 +40,7 @@ pub async fn settings__set_chat_panel_visibility(
     }
 
     executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             let setting = Individual::get(conn, CHAT_PANEL_VISIBILITY_SETTING_IRI)
                 .map_err(|error| format!("Failed to read chat panel visibility setting: {error}"))?
                 .ok_or_else(|| "Chat panel visibility setting not found".to_string())?;
@@ -168,7 +168,7 @@ pub async fn settings__set_history_retention_days(
     executor: State<'_, DbExecutor>,
 ) -> Result<(), String> {
     executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             let setting = Individual::get(conn, HISTORY_RETENTION_DAYS_SETTING_IRI)
                 .map_err(|e| format!("Failed to get HistoryRetentionDaysSetting: {}", e))?
                 .ok_or_else(|| "HistoryRetentionDaysSetting not found".to_string())?;

@@ -859,7 +859,7 @@ pub async fn inspector__save_property_order(
     executor: State<'_, DbExecutor>,
 ) -> Result<String, String> {
     executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             let order = crate::core_ontology::inspector_property_order::save(
                 conn,
                 &class_iri,
@@ -882,7 +882,7 @@ pub async fn widget_inspector__clear_property(
     let entity_id_clone = entity_id.clone();
     let property_iri_clone = property_iri.clone();
     executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             Individual::clear_property(conn, &entity_id_clone, &property_iri_clone, "user")
                 .map_err(|e| e.to_string())?;
             Ok(String::new())
@@ -914,7 +914,7 @@ pub async fn widget_inspector__update_property(
     let is_property_formula =
         property_iri == "foundation:formula" || property_iri == "foundation:aggregation";
     executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             if !value.is_empty() {
                 let effective_datatype = datatype.unwrap_or_else(|| {
                     Property::get(conn, &property_iri_clone)
@@ -975,7 +975,7 @@ pub async fn widget_inspector__set_literal_values(
     let is_property_formula =
         property_iri == "foundation:formula" || property_iri == "foundation:aggregation";
     executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             let effective_datatype = datatype.unwrap_or_else(|| {
                 Property::get(conn, &property_iri_clone)
                     .ok()
@@ -1034,7 +1034,7 @@ pub async fn widget_inspector__set_references(
     let entity_id_clone = entity_id.clone();
     let property_iri_clone = property_iri.clone();
     executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             Individual::clear_property(conn, &entity_id_clone, &property_iri_clone, "user")
                 .map_err(|e| e.to_string())?;
             if !iris.is_empty() {
@@ -1069,7 +1069,7 @@ pub async fn widget_inspector__add_property_value(
 ) -> Result<(), String> {
     let entity_id_clone = entity_id.clone();
     executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             Individual::add_iri_value(conn, &entity_id_clone, &property_iri, &value_iri, "user")
                 .map_err(|e| e.to_string())?;
             Ok("added".to_string())
@@ -1090,7 +1090,7 @@ pub async fn widget_inspector__remove_property_value(
 ) -> Result<(), String> {
     let entity_id_clone = entity_id.clone();
     executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             Individual::remove_iri_value(conn, &entity_id_clone, &property_iri, &value_iri, "user")
                 .map_err(|e| e.to_string())?;
             Ok("removed".to_string())
@@ -1110,7 +1110,7 @@ pub async fn widget_inspector__update_status(
 ) -> Result<(), String> {
     let entity_id_clone = entity_id.clone();
     executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             let individual = Individual::new(&entity_id_clone);
             individual
                 .add_property(
@@ -1165,7 +1165,7 @@ pub async fn widget_inspector__delete_individual(
 ) -> Result<(), String> {
     let entity_id_clone = entity_id.clone();
     let retracted_json = executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             let widget_iris =
                 crate::commands::widget::owl_find_widgets_for_entity(conn, &entity_id_clone)?;
             let mut iris = Individual::retract_collecting(conn, &entity_id_clone, "user")
@@ -1223,7 +1223,7 @@ pub async fn widget_inspector__define_class_property(
     let final_iri_clone = final_iri.clone();
 
     executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             let prop_type = match property_type.as_str() {
                 "object" => crate::owl::PropertyType::ObjectProperty,
                 _ => crate::owl::PropertyType::DatatypeProperty,
@@ -1344,7 +1344,7 @@ pub async fn widget_inspector__remove_class_property(
     let property_iri_clone = property_iri.clone();
 
     executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             let prop = Property::get(conn, &property_iri_clone)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("Property {} not found", property_iri_clone))?;
@@ -1393,7 +1393,7 @@ pub async fn widget_inspector__set_system_locked(
 ) -> Result<(), String> {
     let entity_id_clone = entity_id.clone();
     executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             owl::set_system_locked(conn, &entity_id_clone, locked).map_err(|e| e.to_string())?;
             Ok(String::new())
         })
@@ -1414,7 +1414,7 @@ pub async fn widget_inspector__set_property_cardinality(
 ) -> Result<(), String> {
     let class_id_clone = class_id.clone();
     executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             let mut restrictions =
                 crate::owl::cardinality::get_class_cardinality_restrictions(conn, &class_id_clone)
                     .map_err(|e| e.to_string())?;
@@ -1466,7 +1466,9 @@ pub async fn widget_inspector__set_property_query_config(
     let prop_iri = property_iri.clone();
     let json = query_config_json.clone();
 
-    let domain_iris: Vec<String> = executor.write(move |conn| {
+    let domain_iris: Vec<String> = executor.write_with_priority(
+        crate::write_priority::USER_ACTION,
+        move |conn| {
         let config = crate::owl::query_property::parse_query_config(&json)
             .map_err(|e| e.to_string())?;
         crate::owl::query_property::validate_query_config(conn, &config)
@@ -1489,8 +1491,11 @@ pub async fn widget_inspector__set_property_query_config(
             })
             .unwrap_or_default();
 
-        Ok(domains.join(","))
-    }).await.map(|s| s.split(',').filter(|s| !s.is_empty()).map(String::from).collect())?;
+                Ok(domains.join(","))
+            },
+        )
+        .await
+        .map(|s| s.split(',').filter(|s| !s.is_empty()).map(String::from).collect())?;
 
     for domain_iri in &domain_iris {
         let dom = domain_iri.clone();
@@ -2193,7 +2198,7 @@ pub async fn widget_inspector__add_class_disjoint(
     let class_iri_clone = class_iri.clone();
     let disjoint_iri_clone = disjoint_iri.clone();
     executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             Class::add_disjoint_with(conn, &class_iri_clone, &disjoint_iri_clone, "user")
                 .map_err(|e| e.to_string())?;
             Ok(String::new())
@@ -2215,7 +2220,7 @@ pub async fn widget_inspector__remove_disjoint_pair(
     let class_iri_clone = class_iri.clone();
     let disjoint_iri_clone = disjoint_iri.clone();
     executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             Class::remove_disjoint_with(conn, &class_iri_clone, &disjoint_iri_clone, "user")
                 .map_err(|e| e.to_string())?;
             Ok(String::new())
@@ -2235,7 +2240,7 @@ pub async fn widget_inspector__retract_disjoint_set(
 ) -> Result<(), String> {
     let group_id_clone = group_id.clone();
     let members_json = executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             let members = Class::get_all_disjoint_classes_members(conn, &group_id_clone)
                 .map_err(|e| e.to_string())?;
             Class::retract_all_disjoint_classes(conn, &group_id_clone, "user")

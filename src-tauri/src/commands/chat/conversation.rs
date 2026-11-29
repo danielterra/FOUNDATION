@@ -18,7 +18,7 @@ pub async fn chat__create_conversation(
     let label_clone = conv_label.clone();
 
     executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             let conv = Individual::new(&iri_clone);
 
             conv.assert(
@@ -285,7 +285,7 @@ pub async fn chat__delete_conversation(
     executor: State<'_, DbExecutor>,
 ) -> Result<(), String> {
     executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             let message_iris = Individual::find_by_class_and_properties(
                 conn,
                 "foundation:AIConversationMessage",
@@ -338,7 +338,7 @@ pub async fn chat__rename_conversation(
     executor: State<'_, DbExecutor>,
 ) -> Result<(), String> {
     executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             let ind = Individual::new(&conversation_id);
             ind.add_property(
                 conn,
@@ -423,7 +423,7 @@ pub async fn chat__set_conversation_agent(
     let agent_iri_clone = agent_iri.clone();
     let conv_id_clone = conversation_id.clone();
     executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             let exists = Individual::get(conn, &agent_iri_clone)
                 .map_err(|e| format!("Failed to look up agent: {}", e))?
                 .is_some();

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
-  import { Button } from '$lib/components/ui/button';
+  import { Button } from '#lib/components/ui/button';
 
   type WindowHandle = {
     minimize: () => Promise<void>;
@@ -88,7 +88,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    color: var(--accent-foreground);
+    color: var(--color-action);
     cursor: pointer;
     transition: background 0.1s;
   }
@@ -98,8 +98,8 @@
   }
 
   :global([data-slot="button"].ctrl:hover) {
-    background: color-mix(in srgb, var(--accent-foreground) 10%, transparent);
-    color: var(--accent-foreground);
+    background: color-mix(in srgb, var(--color-action) 10%, transparent);
+    color: var(--color-action-hover);
   }
 
   :global([data-slot="button"].ctrl.close:hover) {

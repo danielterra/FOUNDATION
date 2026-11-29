@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { Button } from '$lib/components/ui/button';
-  import { isIconUrl, resolveIconSrc } from '$lib/utils/icon';
+  import { Button } from '#lib/components/ui/button';
+  import { isIconUrl, resolveIconSrc } from '#lib/utils/icon';
 
   // Icons whose image failed to load fall back to the default ligature
   // instead of leaving an empty slot in the row.
@@ -292,7 +292,7 @@
   }
 
   :global([data-slot="button"].sidebar-entry:hover) {
-    background: var(--accent);
+    background: var(--color-action-hover-surface);
     color: var(--accent-foreground);
   }
 

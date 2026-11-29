@@ -40,18 +40,22 @@ pub(crate) fn with_ingestion_idempotency<R>(
 }
 
 pub(crate) fn ingestion_action_context(
-    batch_iri: &str,
+    idempotency_scope: &str,
     tool_name: &str,
     arguments: &Value,
 ) -> IngestionIdempotencyContext {
     use sha2::{Digest, Sha256};
 
+    let (batch_iri, action_scope) = idempotency_scope
+        .split_once("|source-items=")
+        .map(|(batch_iri, source_items)| (batch_iri, source_items))
+        .unwrap_or((idempotency_scope, idempotency_scope));
     let canonical_arguments = canonical_json(arguments);
     let input_hash = format!(
         "sha256:{}",
         hex::encode(Sha256::digest(canonical_arguments.as_bytes()))
     );
-    let identity = format!("{batch_iri}\0{tool_name}\0{input_hash}");
+    let identity = format!("{action_scope}\0{tool_name}\0{input_hash}");
     let action_hash = Sha256::digest(identity.as_bytes());
     let action_iri = format!(
         "foundation:IngestionAction_{}",
@@ -453,8 +457,8 @@ fn link_ingestion_outputs_to_source(
     else {
         return Ok(());
     };
-    let (source_iri, _) =
-        crate::core_ontology::ingestion::source_conversation_context(conn, &session_iri)?;
+    let (source_iri, _, _, _) =
+        crate::core_ontology::ingestion::source_context(conn, &session_iri)?;
     let Some(source_iri) = source_iri else {
         return Ok(());
     };
@@ -602,6 +606,29 @@ mod idempotency_tests {
     }
 
     #[test]
+    fn action_key_is_stable_for_the_same_source_across_revisions_but_not_other_sources() {
+        let first_revision = ingestion_action_context(
+            "foundation:IngestionBatch_1|source-items=foundation:IngestionItem_status1",
+            "assert_individual",
+            &json!({"iri":"foundation:Event_1", "label":"Release"}),
+        );
+        let later_revision = ingestion_action_context(
+            "foundation:IngestionBatch_2|source-items=foundation:IngestionItem_status1",
+            "assert_individual",
+            &json!({"label":"Release", "iri":"foundation:Event_1"}),
+        );
+        let another_source = ingestion_action_context(
+            "foundation:IngestionBatch_2|source-items=foundation:IngestionItem_status2",
+            "assert_individual",
+            &json!({"iri":"foundation:Event_1", "label":"Release"}),
+        );
+
+        assert_eq!(first_revision.action_iri, later_revision.action_iri);
+        assert_ne!(first_revision.batch_iri, later_revision.batch_iri);
+        assert_ne!(first_revision.action_iri, another_source.action_iri);
+    }
+
+    #[test]
     fn committed_write_replays_result_without_running_mutation_again() {
         let mut conn = setup_test_db();
         crate::owl::seed_icon_library(&mut conn);
@@ -615,8 +642,17 @@ mod idempotency_tests {
                 "test",
             )
             .unwrap();
+        Individual::new("foundation:IngestionBatch_fixture_revision_2")
+            .assert(
+                &mut conn,
+                "foundation:IngestionBatch",
+                "Fixture Batch Revision 2",
+                "home",
+                "test",
+            )
+            .unwrap();
         let context = ingestion_action_context(
-            "foundation:IngestionBatch_fixture",
+            "foundation:IngestionBatch_fixture|source-items=foundation:IngestionItem_fixture",
             "assert_individual",
             &json!({"iri":"foundation:IngestionFixture_1"}),
         );
@@ -634,7 +670,14 @@ mod idempotency_tests {
                 }
             })
         });
-        let second = with_ingestion_idempotency(context, || {
+        let next_revision_context = ingestion_action_context(
+            "foundation:IngestionBatch_fixture_revision_2|source-items=foundation:IngestionItem_fixture",
+            "assert_individual",
+            &json!({"iri":"foundation:IngestionFixture_1"}),
+        );
+        assert_eq!(context.action_iri, next_revision_context.action_iri);
+        assert_ne!(context.batch_iri, next_revision_context.batch_iri);
+        let second = with_ingestion_idempotency(next_revision_context, || {
             run_atomic(&mut conn, &arguments, None, |_conn, _operation| {
                 mutation_count.fetch_add(1, Ordering::SeqCst);
                 ToolResult {
@@ -673,6 +716,18 @@ mod idempotency_tests {
                 .unwrap();
         }
         crate::core_ontology::whatsapp::sync_schema(&mut conn).unwrap();
+        if !crate::owl::Class::exists(&conn, "foundation:AbstractContinuant") {
+            crate::owl::Class::new("foundation:AbstractContinuant")
+                .assert(
+                    &mut conn,
+                    crate::owl::ClassType::OwlClass,
+                    "Abstract Continuant",
+                    "category",
+                    None,
+                    "test",
+                )
+                .unwrap();
+        }
         Individual::new("foundation:WhatsAppConversation_fixture")
             .assert_without_icon(
                 &mut conn,
@@ -747,6 +802,94 @@ mod idempotency_tests {
             .unwrap();
         assert!(source.properties.iter().any(|(property, value)| {
             property == "foundation:ingestionProducedEntity" && value.as_iri() == Some(recorded_iri)
+        }));
+
+        crate::core_ontology::whatsapp::sync_schema(&mut conn).unwrap();
+        Individual::new("foundation:WhatsAppStatus_fixture")
+            .assert_without_icon(
+                &mut conn,
+                "foundation:WhatsAppStatus",
+                "Publication fixture",
+                "test",
+            )
+            .unwrap();
+        Individual::new("foundation:IngestionSession_publication_fixture")
+            .assert_without_icon(
+                &mut conn,
+                "foundation:IngestionSession",
+                "Publication ingestion session",
+                "test",
+            )
+            .unwrap();
+        Individual::new("foundation:IngestionSession_publication_fixture")
+            .add_property(
+                &mut conn,
+                "foundation:ingestionSourceType",
+                vec![crate::owl::Object::Literal {
+                    value: "publication".into(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                }],
+                "test",
+            )
+            .unwrap();
+        Individual::new("foundation:IngestionSession_publication_fixture")
+            .add_property(
+                &mut conn,
+                "foundation:ingestionSessionSourceEntity",
+                vec![crate::owl::Object::Iri(
+                    "foundation:WhatsAppStatus_fixture".into(),
+                )],
+                "test",
+            )
+            .unwrap();
+        Individual::new("foundation:IngestionBatch_publication_fixture")
+            .assert_without_icon(
+                &mut conn,
+                "foundation:IngestionBatch",
+                "Publication batch",
+                "test",
+            )
+            .unwrap();
+        Individual::new("foundation:IngestionBatch_publication_fixture")
+            .add_property(
+                &mut conn,
+                "foundation:ingestionBatchSession",
+                vec![crate::owl::Object::Iri(
+                    "foundation:IngestionSession_publication_fixture".into(),
+                )],
+                "test",
+            )
+            .unwrap();
+        let publication_context = ingestion_action_context(
+            "foundation:IngestionBatch_publication_fixture|source-items=foundation:IngestionItem_publication",
+            "assert_individual",
+            &json!({"label":"Publication fact"}),
+        );
+        let publication_result = with_ingestion_idempotency(publication_context, || {
+            run_atomic(&mut conn, &json!([{}]), None, |conn, _operation| {
+                crate::ai::functions::individual::assert_individual_one(
+                    conn,
+                    &json!({
+                        "class_iri":"foundation:AbstractContinuant",
+                        "label":"Recorded publication fact",
+                        "icon":"description"
+                    }),
+                )
+            })
+        });
+        assert!(publication_result.success, "{:?}", publication_result.error);
+        let publication_fact = publication_result
+            .result
+            .as_ref()
+            .and_then(|result| result["results"][0]["iri"].as_str())
+            .expect("publication action returns its ontology IRI");
+        let publication = Individual::get(&conn, "foundation:WhatsAppStatus_fixture")
+            .unwrap()
+            .unwrap();
+        assert!(publication.properties.iter().any(|(property, value)| {
+            property == "foundation:ingestionProducedEntity"
+                && value.as_iri() == Some(publication_fact)
         }));
     }
 }

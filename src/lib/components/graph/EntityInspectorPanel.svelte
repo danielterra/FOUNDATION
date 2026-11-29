@@ -1,10 +1,10 @@
 <script>
 	import { invoke } from '@tauri-apps/api/core';
-	import { Card } from '$lib/components/ui/card';
-	import { isIconUrl, resolveIconSrc } from '$lib/utils/icon';
-	import { Button } from '$lib/components/ui/button';
-	import PropertyRow from '$lib/components/graph/PropertyRow.svelte';
-	import PropertyGroup from '$lib/components/graph/PropertyGroup.svelte';
+	import { Card } from '#lib/components/ui/card';
+	import { isIconUrl, resolveIconSrc } from '#lib/utils/icon';
+	import { Button } from '#lib/components/ui/button';
+	import PropertyRow from '#lib/components/graph/PropertyRow.svelte';
+	import PropertyGroup from '#lib/components/graph/PropertyGroup.svelte';
 
 	let {
 		entityId = '',

@@ -1,7 +1,7 @@
 <script lang="ts">
-  import type { Snippet } from 'svelte'
+  import { getContext, type Snippet } from 'svelte'
   import { convertFileSrc, invoke } from '@tauri-apps/api/core';
-  import { Button } from '$lib/components/ui/button';
+  import { Button } from '#lib/components/ui/button';
 
   type CopyState = 'nominal' | 'copied' | 'error';
 
@@ -13,6 +13,7 @@
     windowState = 'normal',
     onWindowStateChange,
     onClose,
+    canClose = true,
     entityId,
     canOpenInspector = true,
     canCopyId = true,
@@ -32,6 +33,7 @@
     windowState?: string
     onWindowStateChange?: (state: string) => void
     onClose?: () => void
+    canClose?: boolean
     entityId?: string
     canOpenInspector?: boolean
     canCopyId?: boolean
@@ -47,6 +49,17 @@
 
   let copyState = $state<CopyState>('nominal');
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  const requestWidgetClose = getContext<((widgetId: string) => void) | undefined>('foundation:widget-close-request');
+
+  function closeWidget(event: MouseEvent) {
+    const widgetId = (event.currentTarget as HTMLElement)
+      .closest<HTMLElement>('[data-widget-id]')?.dataset.widgetId;
+    if (widgetId && requestWidgetClose) {
+      requestWidgetClose(widgetId);
+      return;
+    }
+    onClose?.();
+  }
 
   function openInspector() {
     if (!entityId) return;
@@ -142,7 +155,9 @@
           title={windowState === 'minimized' ? 'Restore' : 'Minimize'}
           onclick={toggleMinimize}
         ><span class="material-symbols-outlined">{windowState === 'minimized' ? 'filter_none' : 'horizontal_rule'}</span></Button>
-        <Button variant="ghost" size="icon-touch" title="Close" onclick={onClose}><span class="material-symbols-outlined">close</span></Button>
+        {#if canClose}
+          <Button variant="ghost" size="icon-touch" title="Close" aria-label="Fechar widget" onclick={closeWidget}><span class="material-symbols-outlined">close</span></Button>
+        {/if}
       </div>
     </div>
     {#if headerActions}
@@ -167,8 +182,7 @@
     display: flex;
     flex-direction: column;
     flex-shrink: 0;
-    background: color-mix(in srgb, var(--color-widget-surface-front) var(--opacity-widget-surface), transparent);
-    backdrop-filter: blur(var(--blur-widget-surface));
+    background: var(--background);
     border: 0;
     border-radius: 0;
     overflow: visible;
@@ -187,20 +201,21 @@
   }
 
   .widget::before {
+    --widget-frame-line: calc(2 * var(--size-hud-frame-line));
     content: '';
     position: absolute;
     inset: 0;
     z-index: 3;
     pointer-events: none;
     background:
-      radial-gradient(circle, var(--widget-selection-accent, var(--color-hud-point)) 0 1.5px, transparent 2px) left top / var(--size-hud-marker) var(--size-hud-marker) no-repeat,
-      radial-gradient(circle, var(--color-hud-point) 0 1.5px, transparent 2px) right top / var(--size-hud-marker) var(--size-hud-marker) no-repeat,
-      radial-gradient(circle, var(--color-hud-point) 0 1.5px, transparent 2px) left bottom / var(--size-hud-marker) var(--size-hud-marker) no-repeat,
-      radial-gradient(circle, var(--color-hud-point) 0 1.5px, transparent 2px) right bottom / var(--size-hud-marker) var(--size-hud-marker) no-repeat,
-      linear-gradient(var(--color-hud-line-subtle) 0 0) top / 100% var(--size-hud-frame-line) no-repeat,
-      linear-gradient(var(--color-hud-line-subtle) 0 0) bottom / 100% var(--size-hud-frame-line) no-repeat,
-      linear-gradient(var(--color-hud-line-subtle) 0 0) left / var(--size-hud-frame-line) 100% no-repeat,
-      linear-gradient(var(--color-hud-line-subtle) 0 0) right / var(--size-hud-frame-line) 100% no-repeat;
+      linear-gradient(var(--widget-selection-accent, var(--color-interactive)) 0 0) top left / var(--size-hud-frame-run) var(--widget-frame-line) no-repeat,
+      linear-gradient(var(--widget-selection-accent, var(--color-interactive)) 0 0) top left / var(--widget-frame-line) var(--size-hud-frame-run) no-repeat,
+      linear-gradient(var(--widget-selection-accent, var(--color-interactive)) 0 0) top right / var(--size-hud-frame-run) var(--widget-frame-line) no-repeat,
+      linear-gradient(var(--widget-selection-accent, var(--color-interactive)) 0 0) top right / var(--widget-frame-line) var(--size-hud-frame-run) no-repeat,
+      linear-gradient(var(--widget-selection-accent, var(--color-interactive)) 0 0) bottom left / var(--size-hud-frame-run) var(--widget-frame-line) no-repeat,
+      linear-gradient(var(--widget-selection-accent, var(--color-interactive)) 0 0) bottom left / var(--widget-frame-line) var(--size-hud-frame-run) no-repeat,
+      linear-gradient(var(--widget-selection-accent, var(--color-interactive)) 0 0) bottom right / var(--size-hud-frame-run) var(--widget-frame-line) no-repeat,
+      linear-gradient(var(--widget-selection-accent, var(--color-interactive)) 0 0) bottom right / var(--widget-frame-line) var(--size-hud-frame-run) no-repeat;
     filter: drop-shadow(0 0 var(--size-hud-glow-blur) var(--color-hud-glow));
   }
 
@@ -208,7 +223,7 @@
     display: flex;
     flex-direction: column;
     flex-shrink: 0;
-    border-bottom: 1px solid var(--color-hud-line-subtle);
+    background: var(--color-widget-header-surface);
   }
 
   .header-top {

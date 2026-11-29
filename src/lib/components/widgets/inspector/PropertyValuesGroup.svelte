@@ -2,14 +2,14 @@
   import { openUrl } from '@tauri-apps/plugin-opener';
   import { inspectorIconSource, inspectorIconSymbol } from './iconSource';
   import NumberFlow from '@number-flow/svelte';
-  import { Button } from '$lib/components/ui/button';
+  import { Button } from '#lib/components/ui/button';
   import MarkdownValue from './MarkdownValue.svelte';
   import SafeHtmlFrame from './SafeHtmlFrame.svelte';
   import PropertyEditForm from './PropertyEditForm.svelte';
   import RecurrenceEditor from './RecurrenceEditor.svelte';
-  import { Input } from '$lib/components/ui/input';
+  import { Input } from '#lib/components/ui/input';
   import CodeEditor from './CodeEditor.svelte';
-  import { formatRelativeTime, formatLocalizedDate } from '$lib/utils/dateFormatters';
+  import { formatRelativeTime, formatLocalizedDate } from '#lib/utils/dateFormatters';
   import OntologyEntityIdentity from './OntologyEntityIdentity.svelte';
   import OntologyEntityReferenceChip from './OntologyEntityReferenceChip.svelte';
 
@@ -491,11 +491,11 @@
 
   :global([data-slot="button"].copy-btn) {
     align-self: flex-end;
-    color: var(--color-neutral);
+    color: var(--color-action);
   }
 
   :global([data-slot="button"].copy-btn:hover) {
-    color: var(--color-neutral-active);
+    color: var(--color-action-hover);
   }
 
   .value-text {
@@ -542,7 +542,7 @@
     flex: 1;
     justify-content: flex-start;
     padding: 0;
-    color: var(--color-interactive);
+    color: var(--color-action);
   }
 
   :global([data-slot="button"].url-value:hover) .value-text {

@@ -1,13 +1,13 @@
 <script>
   import { onMount, onDestroy, untrack } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
-  import { createEntitySubscription } from '$lib/realtime/subscriptions';
-  import { openEntity } from '$lib/blackboard';
+  import { createEntitySubscription } from '#lib/realtime/subscriptions';
+  import { openEntity } from '#lib/blackboard';
   import WidgetContainer from './WidgetContainer.svelte';
-  import { Button } from '$lib/components/ui/button';
-  import * as Select from '$lib/components/ui/select';
-  import { Checkbox } from '$lib/components/ui/checkbox';
-  import { formatLocalizedDateTime, formatRelativeTime } from '$lib/utils/dateFormatters';
+  import { Button } from '#lib/components/ui/button';
+  import * as Select from '#lib/components/ui/select';
+  import { Checkbox } from '#lib/components/ui/checkbox';
+  import { formatLocalizedDateTime, formatRelativeTime } from '#lib/utils/dateFormatters';
 
   let { widgetId, windowState = 'normal', onWindowStateChange, conversationIri = null } = $props();
 
@@ -711,7 +711,7 @@
   }
 
   :global([data-slot="button"].notification-row:hover) {
-    background: var(--accent);
+    background: var(--color-action-hover-surface);
     color: var(--foreground);
   }
 
@@ -754,11 +754,11 @@
 
   :global(.row-action) {
     flex-shrink: 0;
-    color: var(--primary) !important;
+    color: var(--color-action) !important;
   }
 
   :global(.row-action.reopen) {
-    color: var(--muted-foreground) !important;
+    color: var(--color-action) !important;
   }
 
   :global(.row-action .material-symbols-outlined) {

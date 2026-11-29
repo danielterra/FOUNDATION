@@ -1,8 +1,8 @@
 <script>
 	import { invoke } from '@tauri-apps/api/core';
-	import { Button } from '$lib/components/ui/button';
-	import { Textarea } from '$lib/components/ui/textarea';
-	import { Checkbox } from '$lib/components/ui/checkbox';
+	import { Button } from '#lib/components/ui/button';
+	import { Textarea } from '#lib/components/ui/textarea';
+	import { Checkbox } from '#lib/components/ui/checkbox';
 
 	let { q, answer = null, isLast, conversationId } = $props();
 

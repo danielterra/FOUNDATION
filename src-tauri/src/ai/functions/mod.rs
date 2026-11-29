@@ -294,9 +294,6 @@ pub(crate) fn is_ontology_write_tool(name: &str) -> bool {
 /// read-only set (use `is_read_only_tool`). Uses `&Connection` so it can run
 /// on the read pool concurrently with writes.
 ///
-/// Note: `describe_individual` may incidentally INSERT into `entity_access_count`
-/// via `track_access`, but that's a benign single-row write that doesn't acquire
-/// long locks under WAL — it's fine to issue from a read-pool connection.
 pub fn execute_read_only_tool(conn: &Connection, call: &ToolCall) -> ToolResult {
     let is_array_mode = get_available_tools()
         .iter()
@@ -865,6 +862,7 @@ fn add_widget_to_blackboard_tool(
         width: default_width,
         window_state: WindowState::Normal,
         blackboard_iri: bb_iri,
+        system_managed: false,
         spec_template_iri,
     };
 

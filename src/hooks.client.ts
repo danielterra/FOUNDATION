@@ -8,7 +8,7 @@ export async function init(): Promise<void> {
 	}
 
 	const devInvokeUrl = `${window.location.origin}/__dev-invoke`;
-	const { startDevInvokeReadiness } = await import('$lib/devInvokeReadiness');
+	const { startDevInvokeReadiness } = await import('./lib/devInvokeReadiness');
 	startDevInvokeReadiness(devInvokeUrl);
 
 	const { setupDevInvoke } = await import('tauri-plugin-dev-invoke-api');

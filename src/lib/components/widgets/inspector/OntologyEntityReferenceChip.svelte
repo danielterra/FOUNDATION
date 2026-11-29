@@ -42,7 +42,7 @@
 <button
   {...triggerProps}
   type="button"
-  class="entity-reference-chip"
+  class="entity-reference-chip hover-corners"
   class:class-reference={kind === 'class'}
   class:individual-reference={kind === 'individual'}
   class:status-reference={statusColor}
@@ -65,7 +65,7 @@
     <OntologyEntityIdentity {kind} {label} {icon} compact reference color={statusColor} />
   {/if}
   {#if mode === 'reference'}
-    <span class="material-symbols-outlined reference-open-icon" aria-hidden="true">open_in_new</span>
+    <span class="material-symbols-outlined reference-open-icon open-widget-icon" aria-hidden="true">open_in_new</span>
   {:else if mode === 'trigger'}
     <span class="material-symbols-outlined reference-open-icon" aria-hidden="true">expand_more</span>
   {:else if selected}

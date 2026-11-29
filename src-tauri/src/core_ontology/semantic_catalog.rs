@@ -18,6 +18,9 @@ const COMPONENT_MANIFEST_VERSION: &str = "foundation:componentManifestVersion";
 const CONTRACT_VERSION: &str = "foundation:componentContractVersion";
 const CONTRACT_HASH: &str = "foundation:componentContractHash";
 const SPEC_CLASS: &str = "foundation:JsonRenderSpec";
+const SEMANTIC_WIDGET_TYPE: &str = "foundation:WidgetType_1793923655031";
+const WIDGET_TYPE_CLASS: &str = "foundation:WidgetType";
+const SEMANTIC_WIDGET_USAGE_NOTE: &str = "Before composing or editing a semantic widget, search for foundation:SemanticComponentDefinition by componentId and use its highest componentContractVersion; read intent, schemas, actions, and examples with describe_individual. Every generated or updated JsonRenderSpec is linked automatically to the exact component contract versions used. When a contract hash changes, find specs linked to the old version through foundation:usesComponentContract and adapt only those, preserving intent and entity/property bindings; leave unaffected specs untouched. Specs are declarative data only: no JavaScript, HTML, callbacks, external modules, direct graph mutations, or destructive actions.";
 const CLASS_DEFAULT_WIDGET_SPEC: &str = "foundation:defaultWidgetSpec";
 const SPEC_SOURCE: &str = "foundation:specSource";
 const SPEC_CONTRACT: &str = "foundation:usesComponentContract";
@@ -135,9 +138,16 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
     }
     if !Class::exists(conn, SPEC_CLASS) {
-        return Err(format!(
-            "Ontology class {SPEC_CLASS} is missing from the foundation-core base ontology"
-        ));
+        Class::new(SPEC_CLASS)
+            .assert(
+                conn,
+                ClassType::OwlClass,
+                "Json Render Spec",
+                "dynamic_form",
+                Some("foundation:AbstractContinuant"),
+                SCHEMA_SYNC_ORIGIN,
+            )
+            .map_err(|error| error.to_string())?;
     }
 
     for (iri, label, property_type, range, domains) in [
@@ -211,11 +221,95 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
             SPEC_CLASS,
             vec!["owl:Class"],
         ),
+        (
+            SPEC_SOURCE,
+            "Specification Source",
+            PropertyType::DatatypeProperty,
+            "xsd:string",
+            vec![SPEC_CLASS],
+        ),
+        (
+            SPEC_RENDERS_ENTITY,
+            "Renders Entity",
+            PropertyType::ObjectProperty,
+            "owl:Thing",
+            vec![SPEC_CLASS],
+        ),
     ] {
         ensure_property_schema(conn, iri, label, property_type, range, &domains)?;
     }
 
     ensure_registry_schema(conn)?;
+    ensure_semantic_widget_type(conn)?;
+    Ok(())
+}
+
+fn ensure_semantic_widget_type(conn: &mut Connection) -> Result<(), String> {
+    if Individual::get(conn, SEMANTIC_WIDGET_TYPE)
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        return Ok(());
+    }
+
+    let status = crate::core_ontology::status::resolve_active_status(conn)?;
+    let widget = Individual::new(SEMANTIC_WIDGET_TYPE);
+    widget
+        .assert(
+            conn,
+            WIDGET_TYPE_CLASS,
+            "Semantic JSON Render",
+            "foundation:icon-material-symbols-name-category",
+            SCHEMA_SYNC_ORIGIN,
+        )
+        .map_err(|error| error.to_string())?;
+    for (predicate, object) in [
+        (
+            "foundation:widgetTypeId",
+            Object::Literal {
+                value: "semantic_json_render".to_string(),
+                datatype: Some("xsd:string".to_string()),
+                language: None,
+            },
+        ),
+        (
+            "foundation:widgetSupportedClass",
+            Object::Literal {
+                value: SPEC_CLASS.to_string(),
+                datatype: Some("xsd:string".to_string()),
+                language: None,
+            },
+        ),
+        (
+            "foundation:widgetDefaultWidth",
+            Object::Literal {
+                value: "700".to_string(),
+                datatype: Some("xsd:decimal".to_string()),
+                language: None,
+            },
+        ),
+        (
+            "foundation:widgetDefaultHeight",
+            Object::Literal {
+                value: "500".to_string(),
+                datatype: Some("xsd:decimal".to_string()),
+                language: None,
+            },
+        ),
+        (
+            "foundation:widgetUsageNote",
+            Object::Literal {
+                value: SEMANTIC_WIDGET_USAGE_NOTE.to_string(),
+                datatype: Some("xsd:string".to_string()),
+                language: None,
+            },
+        ),
+        ("foundation:hasStatus", Object::Iri(status)),
+    ] {
+        widget
+            .add_property(conn, predicate, vec![object], SCHEMA_SYNC_ORIGIN)
+            .map_err(|error| error.to_string())?;
+    }
     Ok(())
 }
 
@@ -2444,8 +2538,8 @@ mod tests {
                 Some("foundation:Continuant"),
             ),
             (
-                SPEC_CLASS,
-                "JSON Render Spec",
+                WIDGET_TYPE_CLASS,
+                "Widget Type",
                 Some("foundation:AbstractContinuant"),
             ),
             ("foundation:Status", "Status", None),
@@ -2468,34 +2562,6 @@ mod tests {
                     None,
                     &["foundation:Continuant"],
                     Some("foundation:Status"),
-                    None,
-                    "test",
-                )
-                .unwrap();
-        }
-        if Property::get(conn, SPEC_SOURCE).unwrap().is_none() {
-            Property::new(SPEC_SOURCE)
-                .assert(
-                    conn,
-                    PropertyType::DatatypeProperty,
-                    "Spec Source",
-                    None,
-                    &[SPEC_CLASS],
-                    Some("xsd:string"),
-                    None,
-                    "test",
-                )
-                .unwrap();
-        }
-        if Property::get(conn, SPEC_RENDERS_ENTITY).unwrap().is_none() {
-            Property::new(SPEC_RENDERS_ENTITY)
-                .assert(
-                    conn,
-                    PropertyType::ObjectProperty,
-                    "Renders Entity",
-                    None,
-                    &[SPEC_CLASS],
-                    Some("owl:Thing"),
                     None,
                     "test",
                 )
@@ -2525,10 +2591,82 @@ mod tests {
                 )
                 .unwrap();
         }
+        for (iri, label, range) in [
+            ("foundation:widgetTypeId", "Widget Type ID", "xsd:string"),
+            (
+                "foundation:widgetSupportedClass",
+                "Widget Supported Class",
+                "xsd:string",
+            ),
+            (
+                "foundation:widgetDefaultWidth",
+                "Widget Default Width",
+                "xsd:decimal",
+            ),
+            (
+                "foundation:widgetDefaultHeight",
+                "Widget Default Height",
+                "xsd:decimal",
+            ),
+            (
+                "foundation:widgetUsageNote",
+                "Widget Usage Note",
+                "xsd:string",
+            ),
+        ] {
+            if Property::get(conn, iri).unwrap().is_none() {
+                Property::new(iri)
+                    .assert(
+                        conn,
+                        PropertyType::DatatypeProperty,
+                        label,
+                        None,
+                        &[WIDGET_TYPE_CLASS],
+                        Some(range),
+                        None,
+                        "test",
+                    )
+                    .unwrap();
+            }
+        }
+        if Property::get(conn, "foundation:widgetSystemManaged")
+            .unwrap()
+            .is_none()
+        {
+            Property::new("foundation:widgetSystemManaged")
+                .assert(
+                    conn,
+                    PropertyType::DatatypeProperty,
+                    "Widget System Managed",
+                    Some("Whether the widget is required platform UI and cannot be removed."),
+                    &["foundation:Widget"],
+                    Some("xsd:boolean"),
+                    None,
+                    SCHEMA_SYNC_ORIGIN,
+                )
+                .unwrap();
+        }
         if crate::core_ontology::status::resolve_active_status(conn).is_err() {
             Individual::new("test:ActiveStatus")
                 .assert_without_icon(conn, "foundation:Status", "Ativo", "test")
                 .unwrap();
+        }
+    }
+
+    #[test]
+    fn schema_sync_installs_app_owned_spec_schema_idempotently() {
+        let mut conn = crate::eavto::test_helpers::setup_test_db();
+        seed_catalog_test_ontology(&mut conn);
+
+        sync_schema(&mut conn).unwrap();
+        assert!(Class::exists(&conn, SPEC_CLASS));
+        assert!(Class::exists(&conn, COMPONENT_CLASS));
+        sync_schema(&mut conn).unwrap();
+
+        assert!(Class::exists(&conn, SPEC_CLASS));
+        assert!(Class::exists(&conn, COMPONENT_CLASS));
+        for property in [SPEC_SOURCE, SPEC_RENDERS_ENTITY, SPEC_CONTRACT] {
+            assert!(Property::get(&conn, property).unwrap().is_some());
         }
     }
 
@@ -2792,9 +2930,9 @@ mod tests {
             ("Decision", 1),
             ("Details", 2),
             ("Distribution", 2),
-            ("Information", 0),
-            ("Records", 1),
-            ("Transcription", 1),
+            ("Information", 1),
+            ("Records", 3),
+            ("Transcription", 5),
             ("ValueEntry", 2),
         ]);
         let component_ids = manifest

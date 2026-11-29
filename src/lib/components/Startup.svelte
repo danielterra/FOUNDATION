@@ -1,12 +1,12 @@
 <script>
-  import { appState } from '$lib/appState.svelte';
+  import { appState } from '#lib/appState.svelte';
   import { onMount, onDestroy } from 'svelte';
   import { goto } from "$app/navigation";
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
-  import SetupWizard from "$lib/components/SetupWizard.svelte";
-  import { Button } from '$lib/components/ui/button';
-  import { Input } from '$lib/components/ui/input';
+  import SetupWizard from "#lib/components/SetupWizard.svelte";
+  import { Button } from '#lib/components/ui/button';
+  import { Input } from '#lib/components/ui/input';
 
   // null = verificando, true = configurada, false = precisa configurar
   let folderConfigured = $state(null);

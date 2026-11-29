@@ -1,7 +1,7 @@
 <script>
-  import { Textarea } from '$lib/components/ui/textarea';
-  import { Button } from '$lib/components/ui/button';
-  import { cn } from '$lib/utils';
+  import { Textarea } from '#lib/components/ui/textarea';
+  import { Button } from '#lib/components/ui/button';
+  import { cn } from '#lib/utils';
   import CodeEditor from './CodeEditor.svelte';
   let { propertyIri, draftValue = $bindable(), saving, mono = false, codeLanguage = null, fieldLabel = 'Código', onsave, oncancel } = $props();
 

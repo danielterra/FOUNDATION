@@ -1,6 +1,6 @@
 <script>
-	import { Button } from '$lib/components/ui/button';
-	import { Input } from '$lib/components/ui/input';
+	import { Button } from '#lib/components/ui/button';
+	import { Input } from '#lib/components/ui/input';
 
 	let { apiKey = $bindable(''), onSave } = $props();
 </script>

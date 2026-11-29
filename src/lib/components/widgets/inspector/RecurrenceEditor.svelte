@@ -1,12 +1,12 @@
 <script>
   import { untrack } from 'svelte';
-  import * as Select from '$lib/components/ui/select';
-  import * as RadioGroup from '$lib/components/ui/radio-group';
-  import * as ToggleGroup from '$lib/components/ui/toggle-group';
-  import { Checkbox } from '$lib/components/ui/checkbox';
-  import { Label } from '$lib/components/ui/label';
-  import { Button } from '$lib/components/ui/button';
-  import { Input } from '$lib/components/ui/input';
+  import * as Select from '#lib/components/ui/select';
+  import * as RadioGroup from '#lib/components/ui/radio-group';
+  import * as ToggleGroup from '#lib/components/ui/toggle-group';
+  import { Checkbox } from '#lib/components/ui/checkbox';
+  import { Label } from '#lib/components/ui/label';
+  import { Button } from '#lib/components/ui/button';
+  import { Input } from '#lib/components/ui/input';
 
   let { value = '', onconfirm, oncancel, draftOnly = false, onDraftChange = null } = $props();
 

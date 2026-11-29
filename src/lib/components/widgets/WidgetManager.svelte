@@ -1,10 +1,10 @@
 <script>
-  import { onMount, onDestroy, tick } from 'svelte';
+  import { onMount, onDestroy, tick, setContext } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
   import { fly } from 'svelte/transition';
   import { cubicOut, cubicIn } from 'svelte/easing';
-  import { Button } from '$lib/components/ui/button';
+  import { Button } from '#lib/components/ui/button';
   import InspectorWidget from './InspectorWidget.svelte';
   import MermaidWidget from './MermaidWidget.svelte';
   import ProcessStatusWidget from './ProcessStatusWidget.svelte';
@@ -20,9 +20,12 @@
   import AICallHistoryWidget from './AICallHistoryWidget.svelte';
   import EmailViewerWidget from './EmailViewerWidget.svelte';
   import SemanticJsonRenderWidget from './SemanticJsonRenderWidget.svelte';
+  import WhatsAppHubWidget from './WhatsAppHubWidget.svelte';
   import WidgetSidebar from './WidgetSidebar.svelte';
-  import { openEntity } from '$lib/blackboard';
-  import { getDevInvokeConnectionGeneration, isDevInvokeConnected, onDevInvokeReady } from '$lib/devInvokeReadiness';
+  import { openEntity, registerActiveBlackboardEntityOpener } from '#lib/blackboard';
+  import { getDevInvokeConnectionGeneration, isDevInvokeConnected, onDevInvokeReady } from '#lib/devInvokeReadiness';
+  import { restoreRemovedWidget } from '#lib/widgetRemoval';
+  import { resolveEntityIris, watchEntityResolutions } from '#lib/ontologyReadRequests';
 
   let { activeBlackboardIri = null, activeConversationIri = null } = $props();
 
@@ -35,8 +38,11 @@
   const CANVAS_SCALE_STEP = 0.1;
 
   let widgets = $state([]);
+  const pendingWidgetRemovals = new Map();
+  const widgetCloseContextKey = 'foundation:widget-close-request';
   let unlisteners = [];
   let unlistenDevInvokeReady = null;
+  let unregisterActiveBlackboardEntityOpener = null;
   let widgetLoadRequestId = 0;
   let waitingForWidgetLoad = false;
   let waitingForWidgetListeners = false;
@@ -65,6 +71,7 @@
   }
   let managerDestroyed = false;
   let draggedWidget = $state(null);
+  let dragOrigin = null;
   let dragOffset = $state({ x: 0, y: 0 });
   let panningCanvas = $state(false);
   let panStart = $state({ mouseX: 0, mouseY: 0, cameraX: 0, cameraY: 0 });
@@ -75,7 +82,12 @@
   let reducedMotion = $state(false);
   let motionPreference = null;
   const pendingEntityOpens = new Set();
+  const pendingWidgetPlacements = new Set();
+  const pendingWidgetGrowth = new Set();
+  let widgetPlacementQueue = Promise.resolve();
   let widgetAnnouncement = $state('');
+
+  setContext(widgetCloseContextKey, requestWidgetClose);
 
   const widgetTypeInfo = new Map();
 
@@ -103,16 +115,23 @@
   $effect(() => {
     const entityIds = [...new Set(widgets.map(w => w.entity_id).filter(Boolean))];
     if (entityIds.length === 0) return;
-    invoke('entity__resolve_iris', { iris: entityIds })
-      .then(json => {
-        const parsed = JSON.parse(json);
-        const next = new Map();
-        for (const [iri, val] of Object.entries(parsed)) {
-          next.set(iri, val);
-        }
-        entityResolutionByIri = next;
-      })
-      .catch(() => {});
+    let active = true;
+    const updateResolutions = () => {
+      void resolveEntityIris(entityIds)
+        .then((resolved) => {
+          if (!active) return;
+          const next = new Map();
+          for (const [iri, val] of Object.entries(resolved)) next.set(iri, val);
+          entityResolutionByIri = next;
+        })
+        .catch(() => {});
+    };
+    const unwatch = watchEntityResolutions(entityIds, updateResolutions);
+    updateResolutions();
+    return () => {
+      active = false;
+      unwatch();
+    };
   });
 
   async function loadWidgets(blackboardIri, afterDevInvokeReady = false) {
@@ -130,10 +149,12 @@
       if (requestId !== widgetLoadRequestId || blackboardIri !== activeBlackboardIri) return;
       waitingForWidgetLoad = false;
       widgetLoadRetryGenerationByBoard.delete(blackboardIri);
-      widgets = result.map((w, index) => ({
-        ...w,
-        zIndex: BASE_WIDGET_Z_INDEX + index
-      }));
+      widgets = result
+        .filter((w) => pendingWidgetRemovals.get(w.id)?.blackboardIri !== blackboardIri)
+        .map((w, index) => ({
+          ...w,
+          zIndex: BASE_WIDGET_Z_INDEX + index
+        }));
       if (afterDevInvokeReady) {
         console.info('Blackboard widgets reloaded after the dev bridge connected:', { blackboardIri, count: widgets.length });
       }
@@ -156,6 +177,41 @@
     widgets = widgets.map(w =>
       w.id === widgetId ? { ...w, zIndex: topZIndex } : w
     );
+  }
+
+  async function requestWidgetClose(widgetId) {
+    const blackboardIri = activeBlackboardIri;
+    const originalIndex = widgets.findIndex((candidate) => candidate.id === widgetId);
+    const widget = widgets[originalIndex];
+    if (!widget || widget.widget_type === 'whatsapp_hub' || !blackboardIri) return;
+
+    const requestToken = Symbol(widgetId);
+    pendingWidgetRemovals.set(widgetId, { blackboardIri, requestToken });
+    widgets = widgets.filter((candidate) => candidate.id !== widgetId);
+
+    try {
+      await invoke('widget_blackboard__remove_widget', { widgetId });
+      if (pendingWidgetRemovals.get(widgetId)?.requestToken === requestToken) {
+        pendingWidgetRemovals.delete(widgetId);
+      }
+    } catch (error) {
+      console.error('Failed to remove widget:', error);
+      const pending = pendingWidgetRemovals.get(widgetId);
+      if (pending?.requestToken !== requestToken) return;
+      pendingWidgetRemovals.delete(widgetId);
+
+      if (activeBlackboardIri === blackboardIri && !widgets.some((candidate) => candidate.id === widgetId)) {
+        widgets = restoreRemovedWidget(widgets, widget, originalIndex);
+        widgetAnnouncement = 'Não foi possível remover o widget. Ele foi restaurado à lousa.';
+      }
+
+      window.dispatchEvent(new CustomEvent('foundation:widget-remove-error', {
+        detail: {
+          title: 'Não foi possível remover o widget',
+          message: 'O widget foi restaurado à lousa.',
+        },
+      }));
+    }
   }
 
   async function focusWidget(widgetId, atActualSize = false) {
@@ -215,11 +271,28 @@
     }
   }
 
+  async function openEntityOnCurrentBlackboard(entityIri) {
+    const blackboardIri = activeBlackboardIri;
+    if (!blackboardIri) throw new Error('A lousa ativa ainda está carregando.');
+
+    const widget = await invoke('widget_blackboard__add_widget', {
+      widgetType: '',
+      entityId: entityIri,
+      position: null,
+      blackboardId: blackboardIri,
+      conversationId: activeConversationIri,
+    });
+
+    if (blackboardIri !== activeBlackboardIri) return;
+    handleWidgetAdded({ payload: widget });
+  }
+
   function startDrag(event, widget) {
     if (event.button !== 0 || !event.target.closest('.widget-header')) return;
     if (event.target.closest('button, a, input, textarea, select, [contenteditable="true"], [role="button"], .header-actions')) return;
 
     draggedWidget = widget;
+    dragOrigin = { ...widget.position };
     dragOffset = {
       x: (event.clientX - camera.x) / camera.scale - widget.position.x,
       y: (event.clientY - camera.y) / camera.scale - widget.position.y
@@ -260,26 +333,105 @@
     const widget = widgets.find(w => w.id === draggedWidget.id);
     draggedWidget = null;
 
-    if (widget) {
-      invoke('widget_blackboard__update_widget_position', {
-        widgetId: widget.id,
-        position: widget.position
-      }).catch(error => {
-        console.error('Failed to update widget position:', error);
-      });
+    if (widget && dragOrigin && (widget.position.x !== dragOrigin.x || widget.position.y !== dragOrigin.y)) {
+      moveWidget(widget.id, widget.position);
+    }
+    dragOrigin = null;
+    resolvePendingWidgetGrowth();
+  }
+
+  function resolvePendingWidgetGrowth() {
+    if (draggedWidget) return;
+    for (const id of pendingWidgetGrowth) {
+      if (pendingWidgetPlacements.has(id)) continue;
+      pendingWidgetGrowth.delete(id);
+      const widget = widgets.find(candidate => candidate.id === id);
+      if (widget && widget.window_state !== 'minimized') moveWidget(id, widget.position, false);
     }
   }
 
-  function moveWidget(widgetId, position) {
-    widgets = widgets.map(w =>
-      w.id === widgetId ? { ...w, position } : w
-    );
-    invoke('widget_blackboard__update_widget_position', {
-      widgetId,
-      position
-    }).catch(error => {
-      console.error('Failed to update widget position:', error);
-    });
+  function moveWidget(widgetId, position, snapPosition = true) {
+    const grid = parseFloat(getComputedStyle(canvasElement).getPropertyValue('--size-hud-grid')) || 24;
+    const snap = value => Math.round(value / grid) * grid;
+    const positions = new Map(widgets.map(w => [w.id, { ...w.position }]));
+    const sizes = new Map();
+    for (const element of canvasElement.querySelectorAll('.widget-container')) {
+      if (element.offsetWidth && element.offsetHeight) {
+        sizes.set(element.dataset.widgetId, { width: element.offsetWidth, height: element.offsetHeight });
+      }
+    }
+    if (snapPosition) positions.set(widgetId, { x: snap(position.x), y: snap(position.y) });
+    const queue = [widgetId];
+    const moved = new Set(snapPosition ? queue : []);
+    while (queue.length) {
+      const currentId = queue.shift();
+      const current = positions.get(currentId);
+      const size = sizes.get(currentId);
+      if (!size) continue;
+      const collisions = widgets.filter(w => {
+        if (w.id === currentId || w.id === widgetId || w.window_state === 'minimized') return false;
+        const other = positions.get(w.id);
+        const otherSize = sizes.get(w.id);
+        return otherSize && current.x < other.x + otherSize.width + grid && current.x + size.width + grid > other.x &&
+          current.y < other.y + otherSize.height + grid && current.y + size.height + grid > other.y;
+      }).sort((a, b) => positions.get(a.id).x - positions.get(b.id).x);
+      for (const other of collisions) {
+        const previous = positions.get(other.id);
+        positions.set(other.id, { x: Math.ceil((current.x + size.width + grid) / grid) * grid, y: snap(previous.y) });
+        moved.add(other.id);
+        queue.push(other.id);
+      }
+    }
+    widgets = widgets.map(w => moved.has(w.id) ? { ...w, position: positions.get(w.id) } : w);
+    for (const id of moved) {
+      invoke('widget_blackboard__update_widget_position', { widgetId: id, position: positions.get(id) })
+        .catch(error => console.error('Failed to update widget position:', error));
+    }
+  }
+
+  function alignWidgetHeight(node, top) {
+    const widgetElement = node.querySelector('.widget');
+    if (!widgetElement) return {};
+    const originalPadding = widgetElement.style.paddingBottom;
+    const basePadding = parseFloat(getComputedStyle(widgetElement).paddingBottom) || 0;
+    let addedPadding = 0;
+    let widgetTop = top;
+    let previousHeight = null;
+    let pendingResolution = null;
+
+    function align() {
+      const grid = parseFloat(getComputedStyle(node).getPropertyValue('--size-hud-grid')) || 24;
+      const naturalHeight = widgetElement.getBoundingClientRect().height / camera.scale - addedPadding;
+      const bottom = Math.ceil((widgetTop + naturalHeight - 0.001) / grid) * grid;
+      const nextPadding = Math.max(0, bottom - widgetTop - naturalHeight);
+      const alignedHeight = naturalHeight + nextPadding;
+      if (previousHeight !== null && alignedHeight > previousHeight + 0.01 && !pendingResolution) {
+        pendingResolution = requestAnimationFrame(() => {
+          pendingResolution = null;
+          const widget = widgets.find(candidate => candidate.id === node.dataset.widgetId);
+          if (widget && widget.window_state !== 'minimized') {
+            pendingWidgetGrowth.add(widget.id);
+            resolvePendingWidgetGrowth();
+          }
+        });
+      }
+      previousHeight = alignedHeight;
+      if (Math.abs(nextPadding - addedPadding) < 0.01) return;
+      addedPadding = nextPadding;
+      widgetElement.style.paddingBottom = `${basePadding + addedPadding}px`;
+    }
+
+    const observer = new ResizeObserver(align);
+    observer.observe(widgetElement);
+    align();
+    return {
+      update(nextTop) { widgetTop = nextTop; align(); },
+      destroy() {
+        observer.disconnect();
+        if (pendingResolution !== null) cancelAnimationFrame(pendingResolution);
+        widgetElement.style.paddingBottom = originalPadding;
+      }
+    };
   }
 
   function startCanvasPan(event) {
@@ -338,7 +490,8 @@
 
   function moveWidgetByKeyboard(event, widget) {
     if (event.target !== event.currentTarget || !event.altKey) return;
-    const step = event.shiftKey ? 40 : 10;
+    const grid = parseFloat(getComputedStyle(canvasElement).getPropertyValue('--size-hud-grid')) || 24;
+    const step = event.shiftKey ? grid * 4 : grid;
     const movement = {
       ArrowLeft: { x: -step, y: 0 }, ArrowRight: { x: step, y: 0 },
       ArrowUp: { x: 0, y: -step }, ArrowDown: { x: 0, y: step }
@@ -394,7 +547,7 @@
       console.error('Failed to update widget window state:', error);
     });
     bringToFront(widgetId);
-    focusWidget(widgetId, atActualSize);
+    scheduleWidgetPlacement(widgetId, activeBlackboardIri, atActualSize);
   }
 
   function onSidebarSelect(widgetId) {
@@ -406,6 +559,58 @@
       bringToFront(widgetId);
       focusWidget(widgetId);
     }
+  }
+
+  function scheduleWidgetPlacement(widgetId, blackboardIri, atActualSize) {
+    if (!canvasElement || pendingWidgetPlacements.has(widgetId)) return;
+    const center = {
+      x: (canvasElement.clientWidth / 2 - camera.x) / camera.scale,
+      y: (canvasElement.clientHeight / 2 - camera.y) / camera.scale
+    };
+    pendingWidgetPlacements.add(widgetId);
+    widgetPlacementQueue = widgetPlacementQueue
+      .then(() => placeWidgetNearCenter(widgetId, blackboardIri, atActualSize, center))
+      .catch(error => console.error('Failed to place widget:', error))
+      .finally(() => {
+        pendingWidgetPlacements.delete(widgetId);
+        resolvePendingWidgetGrowth();
+      });
+  }
+
+  async function placeWidgetNearCenter(widgetId, blackboardIri, atActualSize, center) {
+    await tick();
+    if (blackboardIri !== activeBlackboardIri || !canvasElement) return;
+
+    const grid = parseFloat(getComputedStyle(canvasElement).getPropertyValue('--size-hud-grid')) || 24;
+    const elements = new Map([...canvasElement.querySelectorAll('.widget-container')]
+      .map(element => [element.dataset.widgetId, element]));
+    const element = elements.get(widgetId);
+    const widget = widgets.find(candidate => candidate.id === widgetId);
+    if (!widget || !element || !element.offsetWidth || !element.offsetHeight) return;
+
+    const others = widgets.filter(candidate => candidate.id !== widgetId && candidate.window_state !== 'minimized')
+      .map(candidate => ({ widget: candidate, element: elements.get(candidate.id) }))
+      .filter(entry => entry.element?.offsetWidth && entry.element?.offsetHeight);
+    const distanceToCenter = ({ widget: candidate, element: node }) => {
+      const dx = Math.max(candidate.position.x - center.x, 0, center.x - candidate.position.x - node.offsetWidth);
+      const dy = Math.max(candidate.position.y - center.y, 0, center.y - candidate.position.y - node.offsetHeight);
+      return dx * dx + dy * dy;
+    };
+    others.sort((a, b) => distanceToCenter(a) - distanceToCenter(b) || b.widget.zIndex - a.widget.zIndex);
+    const reference = others[0];
+    const snap = value => Math.round(value / grid) * grid;
+    let position = reference
+      ? { x: Math.ceil((reference.widget.position.x + reference.element.offsetWidth + grid) / grid) * grid, y: snap(reference.widget.position.y) }
+      : { x: snap(center.x - element.offsetWidth / 2), y: snap(center.y - element.offsetHeight / 2) };
+
+    let collision;
+    while ((collision = others.find(({ widget: candidate, element: node }) =>
+      position.x < candidate.position.x + node.offsetWidth + grid && position.x + element.offsetWidth + grid > candidate.position.x &&
+      position.y < candidate.position.y + node.offsetHeight + grid && position.y + element.offsetHeight + grid > candidate.position.y))) {
+      position = { ...position, x: Math.ceil((collision.widget.position.x + collision.element.offsetWidth + grid) / grid) * grid };
+    }
+    moveWidget(widgetId, position);
+    focusWidget(widgetId, atActualSize);
   }
 
   function handleWidgetAdded(event) {
@@ -422,6 +627,7 @@
     widgetLoadRequestId += 1;
     const existingIdx = widgets.findIndex(existing => existing.id === w.id);
     if (existingIdx >= 0) {
+      if (pendingWidgetPlacements.has(w.id)) return;
       const existing = widgets[existingIdx];
       if (existing.window_state === 'minimized') restoreFromMinimized(w.id, atActualSize);
       else {
@@ -434,18 +640,18 @@
     topZIndex = Math.min(topZIndex + 1, MAX_WIDGET_Z_INDEX);
     const newWidget = { ...w, zIndex: topZIndex };
     widgets = [...widgets, newWidget];
-    focusWidget(w.id, atActualSize);
+    scheduleWidgetPlacement(w.id, activeBlackboardIri, atActualSize);
   }
 
   function handleWidgetRemoved(event) {
     widgetLoadRequestId += 1;
-    widgets = widgets.filter(w => w.id !== event.payload);
+    widgets = widgets.filter(w => w.id !== event.payload || w.widget_type === 'whatsapp_hub');
     loadWidgets(activeBlackboardIri);
   }
 
   function handleWidgetsCleared() {
     widgetLoadRequestId += 1;
-    widgets = [];
+    widgets = widgets.filter(w => w.widget_type === 'whatsapp_hub');
   }
 
   function removeListeners(listeners) {
@@ -508,6 +714,7 @@
   }
 
   async function initializeWidgetManager() {
+    unregisterActiveBlackboardEntityOpener = registerActiveBlackboardEntityOpener(openEntityOnCurrentBlackboard);
     motionPreference = window.matchMedia('(prefers-reduced-motion: reduce)');
     updateMotionPreference();
     motionPreference.addEventListener('change', updateMotionPreference);
@@ -535,6 +742,7 @@
     motionPreference?.removeEventListener('change', updateMotionPreference);
     removeListeners(unlisteners);
     unlistenDevInvokeReady?.();
+    unregisterActiveBlackboardEntityOpener?.();
     document.removeEventListener('mousemove', onDrag);
     document.removeEventListener('mouseup', stopDrag);
     canvasElement?.removeEventListener('wheel', onCanvasWheel);
@@ -587,6 +795,7 @@
   <div
     class="widget-container"
     data-widget-id={widget.id}
+    use:alignWidgetHeight={widget.position.y}
     class:dragging={draggedWidget?.id === widget.id}
     class:is-front={widget.zIndex === topZIndex}
     style:left="{widget.position.x}px"
@@ -632,6 +841,8 @@
       <EmailViewerWidget widgetId={widget.id} entityId={widget.entity_id} conversationIri={activeConversationIri} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
     {:else if widget.widget_type === 'semantic_json_render'}
       <SemanticJsonRenderWidget widgetId={widget.id} entityId={widget.entity_id} specTemplateIri={widget.spec_template_iri ?? null} conversationIri={activeConversationIri} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
+    {:else if widget.widget_type === 'whatsapp_hub'}
+      <WhatsAppHubWidget widgetId={widget.id} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} onOpenEntity={openReferencedEntity} />
     {/if}
   </div>
 {/each}
@@ -668,8 +879,10 @@
     height: 100%;
     min-width: 0;
     background-image: radial-gradient(var(--color-hud-grid-dot) var(--size-hud-grid-dot), transparent var(--size-hud-grid-dot));
-    background-size: var(--size-hud-grid) var(--size-hud-grid);
-    background-position: var(--canvas-pan-x) var(--canvas-pan-y);
+    background-size: calc(var(--size-hud-grid) * var(--canvas-scale)) calc(var(--size-hud-grid) * var(--canvas-scale));
+    background-position:
+      calc(var(--canvas-pan-x) - var(--size-hud-grid) * var(--canvas-scale) / 2)
+      calc(var(--canvas-pan-y) - var(--size-hud-grid) * var(--canvas-scale) / 2);
     overflow: hidden;
     cursor: grab;
     touch-action: none;
@@ -700,17 +913,17 @@
   .canvas-scale {
     min-width: 4ch;
     color: var(--text-metadata);
-    font-family: var(--font-mono);
+    font-family: var(--font-body);
     font-size: var(--type-caption-compact);
     text-align: center;
   }
 
   :global([data-slot="button"].canvas-control) {
-    color: var(--color-interactive);
+    color: var(--color-action);
   }
 
   :global([data-slot="button"].canvas-control:disabled) {
-    color: var(--color-interactive-disabled);
+    color: var(--color-action-disabled);
   }
 
   .widget-world {

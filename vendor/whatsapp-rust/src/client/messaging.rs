@@ -2,6 +2,13 @@
 
 use super::*;
 
+fn protocol_receipt_target<'a>(id: &str, own_jid: Option<&'a Jid>) -> Result<&'a Jid, String> {
+    if id.is_empty() {
+        return Err("Cannot send protocol receipt without a message ID".into());
+    }
+    own_jid.ok_or_else(|| "Cannot send protocol receipt without the account's phone JID".into())
+}
+
 impl Client {
     /// Send pre-marshaled plaintext bytes through the noise socket.
     ///
@@ -424,32 +431,26 @@ impl Client {
         &self,
         id: String,
         receipt_type: crate::types::presence::ReceiptType,
-    ) {
-        if id.is_empty() {
-            return;
-        }
+    ) -> Result<(), String> {
         let device_snapshot = self.persistence_manager.get_device_snapshot();
-        if let Some(own_jid) = &device_snapshot.pn {
-            // Single source of truth for the wire mapping (ReceiptType::Sent is a derived
-            // incoming-only state and is never sent by us).
-            let type_str = receipt_type.as_wire_str();
+        let own_jid = protocol_receipt_target(&id, device_snapshot.pn.as_ref())?;
+        // Single source of truth for the wire mapping (ReceiptType::Sent is a derived
+        // incoming-only state and is never sent by us).
+        let type_str = receipt_type.as_wire_str();
 
-            // Borrow `id` for the attr so it stays available for the error log
-            // below (the warn used to log self.unique_id, the client UUID, by
-            // mistake). Separate .attr calls avoid cloning into a homogeneous map.
-            let node = NodeBuilder::new("receipt")
-                .attr("id", id.as_str())
-                .attr("type", type_str)
-                .attr("to", own_jid.to_non_ad_string())
-                .build();
+        // Borrow `id` for the attr so it stays available for the error log
+        // below (the warn used to log self.unique_id, the client UUID, by
+        // mistake). Separate .attr calls avoid cloning into a homogeneous map.
+        let node = NodeBuilder::new("receipt")
+            .attr("id", id.as_str())
+            .attr("type", type_str)
+            .attr("to", own_jid.to_non_ad_string())
+            .build();
 
-            if let Err(e) = self.send_node(node).await {
-                warn!(
-                    "Failed to send protocol receipt of type {:?} for message ID {}: {:?}",
-                    receipt_type, id, e
-                );
-            }
-        }
+        self.send_node(node)
+            .await
+            .map_err(|_| "Protocol receipt transport failed; delivery is unknown".to_string())?;
+        Ok(())
     }
 
     /// Register a chatstate handler which will be invoked when a `<chatstate>` stanza is received.
@@ -606,6 +607,14 @@ fn build_secret_message_edit(
 #[cfg(test)]
 mod secret_message_edit_tests {
     use super::*;
+
+    #[test]
+    fn protocol_receipt_requires_id_and_phone_jid() {
+        let phone: Jid = "5511777777777@s.whatsapp.net".parse().unwrap();
+        assert!(protocol_receipt_target("", Some(&phone)).is_err());
+        assert!(protocol_receipt_target("id", None).is_err());
+        assert_eq!(protocol_receipt_target("id", Some(&phone)).unwrap(), &phone);
+    }
 
     #[test]
     fn secret_message_edit_roundtrip() {

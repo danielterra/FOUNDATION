@@ -1,7 +1,7 @@
 <script>
-  import rhaiLogo from '$lib/assets/languages/rhai.svg';
-  import rustLogo from '$lib/assets/languages/rust.svg';
-  import typescriptLogo from '$lib/assets/languages/typescript.svg';
+  import rhaiLogo from '#lib/assets/languages/rhai.svg';
+  import rustLogo from '#lib/assets/languages/rust.svg';
+  import typescriptLogo from '#lib/assets/languages/typescript.svg';
 
   let {
     value = $bindable(''),

@@ -67,6 +67,11 @@
   --color-selection:        var(--color-selection-base);
   --color-selection-hover:  color-mix(in srgb, var(--color-selection-base) 85%, white);
   --color-selection-active: color-mix(in srgb, var(--color-selection-base) 70%, white);
+  --color-action:           var(--color-selection);
+  --color-action-hover:     var(--color-selection-hover);
+  --color-action-hover-surface: color-mix(in srgb, var(--color-action) 3%, transparent);
+  --color-action-hover-corner: color-mix(in srgb, var(--color-action) 20%, transparent);
+  --color-action-disabled: color-mix(in srgb, var(--color-selection-base) 30%, black);
   --color-selection-subtle: color-mix(in srgb, var(--color-selection-base) 20%, transparent);
   --color-selection-hover-subtle: color-mix(in srgb, var(--color-selection-base) 30%, transparent);
   --color-selection-glow:   color-mix(in srgb, var(--color-selection-base) 80%, transparent);
@@ -75,6 +80,7 @@
   --color-hud-line: color-mix(in srgb, var(--color-interactive) 58%, transparent);
   --color-hud-point: color-mix(in srgb, var(--color-interactive) 78%, transparent);
   --color-hud-grid-dot: color-mix(in srgb, var(--color-interactive) 45%, transparent);
+  --color-widget-header-surface: color-mix(in srgb, var(--color-interactive) 8%, var(--background));
   --color-information-group-surface: color-mix(in srgb, var(--color-surface-3) 45%, var(--color-surface-1));
   --color-hud-glow: color-mix(in srgb, var(--color-interactive) 32%, transparent);
   --color-widget-surface-front: color-mix(in srgb, var(--color-surface-4) 34%, var(--color-black));
@@ -168,11 +174,11 @@
   --color-neutral-dark:         color-mix(in srgb, var(--color-white) 15%, black);
 
   /* Text roles separate reading priority from true disabled states. */
-  --text-primary:   var(--color-neutral-active);
-  --text-body:      var(--color-neutral);
+  --text-primary:   color-mix(in srgb, var(--color-white) 80%, black);
+  --text-body:      var(--text-primary);
   --text-secondary: var(--color-neutral-secondary);
-  --text-label:     var(--color-neutral);
-  --text-metadata:  color-mix(in srgb, var(--color-white) 72%, black);
+  --text-label:     var(--text-primary);
+  --text-metadata:  color-mix(in srgb, var(--text-primary) 80%, black);
   --text-tertiary:  color-mix(in srgb, var(--color-white) 58%, black);
   --text-disabled:  var(--color-neutral-disabled);
   --text-accent:    var(--color-interactive);
@@ -250,6 +256,7 @@
   --type-icon-large: 48px;
   --line-height-hud-compact: 1.15;
   --size-touch-target: 44px;
+  --size-action-target-min: 22px;
   --size-settings-priority-indicator: var(--space-6);
 
   /* Shared spacing scale, based on 4 px. */
@@ -288,11 +295,11 @@
    * TIPOGRAFIA — famílias de fonte (complementa fonts.css)
    * -------------------------------------------------------- */
 
-  --font-family-app: 'Helvetica';
+  --font-family-app: 'Aldrich', sans-serif;
   --font-title: var(--font-family-app);
   --font-body: var(--font-family-app);
-  --font-code: var(--font-family-app);
-  --font-mono: var(--font-family-app);
+  --font-code: 'Menlo', 'Consolas', monospace;
+  --font-mono: var(--font-code);
   --color-code-keyword: var(--color-selection);
   --color-code-string: var(--color-success-hover);
   --color-code-number: var(--color-warning-hover);
@@ -337,15 +344,17 @@
   display: inline-flex;
   align-items: center;
   gap: var(--spacing-inline-related);
-  width: fit-content;
+  box-sizing: border-box;
+  width: 100%;
+  flex: 0 1 auto;
   max-width: 100%;
   min-width: 0;
   min-height: var(--size-entity-reference-chip);
   padding: var(--spacing-inline-tight) var(--spacing-control-internal);
-  border: 1px solid color-mix(in srgb, var(--color-ontology-individual) 35%, transparent);
-  border-radius: var(--radius-entity-chip);
-  background: color-mix(in srgb, var(--color-ontology-individual) 8%, var(--color-surface-2));
-  color: var(--color-ontology-individual);
+  border: 0;
+  border-radius: 0;
+  background: var(--color-widget-header-surface);
+  color: var(--text-primary);
   font: inherit;
   font-size: var(--type-body-compact);
   line-height: var(--line-height-hud-compact);
@@ -360,16 +369,13 @@
   font-size: var(--type-icon-medium);
 }
 
-.entity-reference-chip.class-reference {
-  border-color: color-mix(in srgb, var(--color-ontology-class) 35%, transparent);
-  background: color-mix(in srgb, var(--color-ontology-class) 8%, var(--color-surface-2));
-  color: var(--color-ontology-class);
+.entity-reference-chip .ontology-entity-identity {
+  flex: 1 1 0;
+  min-width: 0;
 }
 
-.entity-reference-chip.status-reference {
-  border-color: color-mix(in srgb, var(--status-color) 42%, transparent);
-  background: color-mix(in srgb, var(--status-color) 12%, var(--color-surface-2));
-  color: var(--status-color);
+.entity-reference-chip .ontology-entity-identity .identity-label {
+  color: var(--text-primary);
 }
 
 .entity-reference-chip.status-reference.selected {
@@ -377,8 +383,7 @@
 }
 
 .entity-reference-chip:hover {
-  border-color: color-mix(in srgb, var(--color-interactive) 55%, transparent);
-  background: color-mix(in srgb, var(--color-interactive) 12%, var(--color-surface-2));
+  background: var(--color-action-hover-surface);
 }
 
 .entity-reference-chip:focus-visible {
@@ -386,9 +391,13 @@
   outline-offset: 2px;
 }
 
+.open-widget-icon {
+  transform: scale(0.75);
+}
+
 .entity-reference-chip .reference-open-icon {
   flex: 0 0 auto;
-  color: var(--color-interactive);
+  color: var(--color-action);
   font-size: var(--type-icon-small);
 }
 
@@ -484,7 +493,7 @@
 
   .semantic-label {
     color: var(--text-label);
-    font-family: var(--font-mono);
+    font-family: var(--font-body);
     font-size: var(--type-label);
     font-weight: 400;
     letter-spacing: var(--tracking-hud-label);
@@ -536,9 +545,9 @@
     --accent:     var(--color-surface-4);
 
     /* Texto */
-    --foreground:         var(--color-neutral);
-    --card-foreground:    var(--color-neutral);
-    --popover-foreground: var(--color-neutral);
+    --foreground:         var(--text-body);
+    --card-foreground:    var(--text-body);
+    --popover-foreground: var(--text-body);
     --muted-foreground:   var(--text-secondary);
     --accent-foreground:  var(--color-neutral-active);
 

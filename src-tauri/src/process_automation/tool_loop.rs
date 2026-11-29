@@ -1,5 +1,6 @@
 use crate::ai::functions::{
-    execute_tool as execute_fn, is_async_tool, ToolCall as FunctionToolCall,
+    execute_read_only_tool, execute_tool as execute_fn, is_async_tool, is_read_only_tool,
+    ToolCall as FunctionToolCall,
 };
 use crate::ai::providers::{ContentBlock, MessageContent, ToolDefinition};
 use crate::ai::{AiProvider, ChatMessage, GenerateOnce, GenerateRequest, GenerateResponse};
@@ -7,6 +8,23 @@ use crate::owl::DbExecutor;
 use tauri::Emitter;
 
 type Result<T> = std::result::Result<T, String>;
+
+pub(crate) async fn dispatch_sync_db_tool<R, W>(
+    executor: &DbExecutor,
+    name: &str,
+    read: R,
+    write: W,
+) -> Result<String>
+where
+    R: FnOnce(&crate::owl::Connection) -> Result<String> + Send + 'static,
+    W: FnOnce(&mut crate::owl::Connection) -> Result<String> + Send + 'static,
+{
+    if is_read_only_tool(name) {
+        executor.read(read).await
+    } else {
+        executor.write(write).await
+    }
+}
 
 const DEFAULT_MAX_TOKENS: u32 = 4096;
 const DEFAULT_TEMPERATURE: f32 = 0.3;
@@ -80,6 +98,10 @@ pub struct ProgressEventConfig {
     pub batch_iri: String,
     pub source_conversation_iri: Option<String>,
     pub conversation_label: Option<String>,
+    pub source_iri: Option<String>,
+    pub source_type: Option<String>,
+    pub source_key: Option<String>,
+    pub source_label: Option<String>,
 }
 
 pub struct CompletionToolConfig {
@@ -356,8 +378,15 @@ pub async fn run_tool_loop(
                         )
                     });
                 let app_handle = app.cloned();
-                executor
-                    .write(move |conn| {
+                let read_call = call.clone();
+                dispatch_sync_db_tool(
+                    executor,
+                    &tool_name,
+                    move |conn| {
+                        let result = execute_read_only_tool(conn, &read_call);
+                        serde_json::to_string(&result).map_err(|e| e.to_string())
+                    },
+                    move |conn| {
                         let mut execute = || execute_fn(conn, &call, app_handle.as_ref(), None);
                         let r = match idempotency_context {
                             Some(context) => {
@@ -368,9 +397,10 @@ pub async fn run_tool_loop(
                             None => execute(),
                         };
                         serde_json::to_string(&r).map_err(|e| e.to_string())
-                    })
-                    .await
-                    .unwrap_or_else(|e| format!("\"{}\"", e))
+                    },
+                )
+                .await
+                .unwrap_or_else(|e| format!("\"{}\"", e))
             };
 
             let tool_result: crate::ai::functions::ToolResult = serde_json::from_str(&result_json)
@@ -511,7 +541,7 @@ async fn emit_progress(
     let stage_value = stage.to_string();
     let error = error.map(|value| value.chars().take(1000).collect::<String>());
     let stage_detail = match stage {
-        "awaiting_model" => "A IA está analisando a conversa".to_string(),
+        "awaiting_model" => "A IA está analisando o conteúdo recebido".to_string(),
         "executing_tool" => "Registrando informações na ontologia".to_string(),
         "tool_result_received" if error.is_some() => format!(
             "Uma ação na ontologia retornou um erro: {}",
@@ -558,11 +588,11 @@ async fn emit_progress(
         .await?;
     let detail = match progress {
         Some((cursor, total, Some(upper_bound))) if total > 0 => format!(
-            "{stage_detail}. {cursor} de {total} itens confirmados nesta conversa; lote atual: {}–{upper_bound}.",
+            "{stage_detail}. {cursor} de {total} itens confirmados nesta origem; lote atual: {}–{upper_bound}.",
             cursor.saturating_add(1)
         ),
         Some((cursor, total, _)) if total > 0 => format!(
-            "{stage_detail}. {cursor} de {total} itens confirmados nesta conversa."
+            "{stage_detail}. {cursor} de {total} itens confirmados nesta origem."
         ),
         _ => stage_detail,
     };
@@ -634,6 +664,10 @@ async fn emit_progress(
             "batchIri": config.batch_iri,
             "sourceConversationIri": config.source_conversation_iri,
             "conversationLabel": config.conversation_label,
+            "sourceIri": config.source_iri,
+            "sourceType": config.source_type,
+            "sourceKey": config.source_key,
+            "sourceLabel": config.source_label,
             "stage": stage,
             "status": "running",
             "detail": detail,
@@ -916,6 +950,229 @@ mod tests {
     use crate::ai::{GenerateOnce, GenerateRequest, GenerateResponse};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn real_tantivy_lock_does_not_block_agent_writes() {
+        const CHILD: &str = "FOUNDATION_TANTIVY_LOCK_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "process_automation::tool_loop::tests::real_tantivy_lock_does_not_block_agent_writes",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("start isolated search test");
+            assert!(
+                output.status.success(),
+                "isolated search test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("tantivy-lock.sqlite");
+                let conn = foundation_core::eavto::initialize_db(&path).unwrap();
+                let executor = DbExecutor::new(conn, path);
+                let guard = foundation_core::search::test_helpers::lock_search_index();
+                let before = foundation_core::search::test_helpers::initialization_lock_attempts();
+                let search = FunctionToolCall {
+                    name: "search".to_string(),
+                    arguments: serde_json::json!({"query": "isolated-needle", "limit": 5}),
+                };
+                let read_call = search.clone();
+                let reader_executor = executor.clone();
+                let reader = tokio::spawn(async move {
+                    dispatch_sync_db_tool(
+                        &reader_executor,
+                        "search",
+                        move |conn| {
+                            serde_json::to_string(&execute_read_only_tool(conn, &read_call))
+                                .map_err(|error| error.to_string())
+                        },
+                        |_| Err("search reached writer".to_string()),
+                    )
+                    .await
+                });
+
+                tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                    while foundation_core::search::test_helpers::initialization_lock_attempts()
+                        == before
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("search did not reach the Tantivy mutex");
+                assert!(
+                    !reader.is_finished(),
+                    "search unexpectedly passed the held mutex"
+                );
+
+                for (priority, iri) in [
+                    (crate::write_priority::USER_ACTION, "test:priority-zero"),
+                    (crate::write_priority::BACKGROUND, "test:priority-two"),
+                ] {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(15),
+                        executor.write_with_priority(priority, move |conn| {
+                            crate::owl::assert_raw_triples_with_tx(
+                                conn,
+                                &[crate::owl::Triple::new(
+                                    iri,
+                                    "test:value",
+                                    crate::owl::Object::Integer(1),
+                                )],
+                                "tantivy-lock-test",
+                            )
+                            .map_err(|error| error.to_string())?;
+                            Ok(String::new())
+                        }),
+                    )
+                    .await
+                    .expect("write waited for the Tantivy mutex")
+                    .unwrap();
+                }
+                assert!(
+                    !reader.is_finished(),
+                    "search should remain blocked until release"
+                );
+                drop(guard);
+                let result = tokio::time::timeout(std::time::Duration::from_secs(15), reader)
+                    .await
+                    .expect("search did not finish after release")
+                    .unwrap()
+                    .unwrap();
+                let expected = executor
+                    .read(move |conn| {
+                        serde_json::to_string(&execute_read_only_tool(conn, &search))
+                            .map_err(|error| error.to_string())
+                    })
+                    .await
+                    .unwrap();
+                let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+                assert_eq!(result["success"], true, "search must succeed after release");
+                assert_eq!(
+                    result,
+                    serde_json::from_str::<serde_json::Value>(&expected).unwrap()
+                );
+                for iri in ["test:priority-zero", "test:priority-two"] {
+                    let value = executor
+                        .read(move |conn| {
+                            crate::owl::get_literal_property(conn, iri, "test:value")
+                                .map_err(|error| error.to_string())
+                        })
+                        .await
+                        .unwrap();
+                    assert_eq!(value.as_deref(), Some("1"));
+                }
+            });
+    }
+
+    #[tokio::test]
+    async fn blocked_read_tool_does_not_hold_write_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tool-read-concurrency.sqlite");
+        let conn = foundation_core::eavto::initialize_db(&path).unwrap();
+        let executor = DbExecutor::new(conn, path);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let reader_executor = executor.clone();
+        let reader = tokio::spawn(async move {
+            dispatch_sync_db_tool(
+                &reader_executor,
+                "search",
+                move |_| {
+                    entered_tx
+                        .send(())
+                        .map_err(|_| "read start lost".to_string())?;
+                    release_rx.recv().map_err(|e| e.to_string())?;
+                    Ok("search result".to_string())
+                },
+                |_| Err("search reached writer".to_string()),
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        for priority in [
+            crate::write_priority::USER_ACTION,
+            crate::write_priority::BACKGROUND,
+        ] {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                executor.write_with_priority(priority, |_| Ok("committed".to_string())),
+            )
+            .await
+            .expect("write must not wait for blocked read")
+            .unwrap();
+        }
+        release_tx.send(()).unwrap();
+        assert_eq!(reader.await.unwrap().unwrap(), "search result");
+
+        assert_eq!(
+            dispatch_sync_db_tool(
+                &executor,
+                "replace_property_values",
+                |_| Err("mutation reached read pool".to_string()),
+                |_| Ok("mutation writer".to_string()),
+            )
+            .await
+            .unwrap(),
+            "mutation writer"
+        );
+        assert_eq!(
+            dispatch_sync_db_tool(
+                &executor,
+                "unknown_tool",
+                |_| Ok("unexpected read".to_string()),
+                |_| Err("writer error".to_string()),
+            )
+            .await
+            .unwrap_err(),
+            "writer error"
+        );
+    }
+
+    #[test]
+    fn read_tools_keep_results_and_do_not_track_inspection() {
+        let mut conn = crate::eavto::test_helpers::setup_test_db();
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS entity_access_count (iri TEXT PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0)")
+            .unwrap();
+        let search = FunctionToolCall {
+            name: "search".to_string(),
+            arguments: serde_json::json!({"query": "", "limit": 5}),
+        };
+        let read_result = execute_read_only_tool(&conn, &search);
+        let write_result = execute_fn(&mut conn, &search, None, None);
+        assert_eq!(
+            serde_json::to_value(read_result).unwrap(),
+            serde_json::to_value(write_result).unwrap()
+        );
+
+        let describe = FunctionToolCall {
+            name: "describe_individual".to_string(),
+            arguments: serde_json::json!({"iris": ["test:not_present"]}),
+        };
+        let _ = execute_read_only_tool(&conn, &describe);
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM entity_access_count", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0);
+    }
 
     fn empty_response(input_tokens: u32) -> GenerateResponse {
         GenerateResponse {

@@ -1,9 +1,9 @@
 <script>
 	import { invoke } from '@tauri-apps/api/core';
 	import { tick } from 'svelte';
-	import { Button } from '$lib/components/ui/button';
-	import { Input } from '$lib/components/ui/input';
-	import * as Dialog from '$lib/components/ui/dialog';
+	import { Button } from '#lib/components/ui/button';
+	import { Input } from '#lib/components/ui/input';
+	import * as Dialog from '#lib/components/ui/dialog';
 
 	let {
 		conversations = $bindable([]),
@@ -353,7 +353,7 @@
 	}
 
 	.dropdown-item:hover:not(.active) {
-		background: var(--accent);
+		background: var(--color-action-hover-surface);
 	}
 
 	:global([data-slot="button"].item-name) {

@@ -2,8 +2,8 @@
   import PropertyDetailItem from './PropertyDetailItem.svelte';
   import OntologyEntityIdentity from './OntologyEntityIdentity.svelte';
   import BigNumberCard from './BigNumberCard.svelte';
-  import { Button } from '$lib/components/ui/button';
-  import * as Tooltip from '$lib/components/ui/tooltip';
+  import { Button } from '#lib/components/ui/button';
+  import * as Tooltip from '#lib/components/ui/tooltip';
   import { onMount } from 'svelte';
 
   let {
@@ -387,12 +387,12 @@
   }
 
   .property-order-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--spacing-field-group); margin-bottom: var(--spacing-field-group); color: var(--color-neutral); }
-  :global(.organize-action) { color: var(--color-interactive); gap: var(--spacing-inline-tight); }
+  :global(.organize-action) { color: var(--color-action); gap: var(--spacing-inline-tight); }
   :global(.organize-action .material-symbols-outlined) { font-size: var(--type-icon-small); }
   .property-order-list { display: flex; flex-direction: column; gap: var(--spacing-field-group); padding: 0; margin: 0; list-style: none; }
   .property-order-item { display: flex; align-items: center; gap: var(--spacing-control-internal); padding: var(--spacing-control-internal); background: var(--color-surface-2); }
   .property-order-number { min-width: 2ch; color: var(--color-neutral); text-align: center; font-family: var(--font-mono); }
-  .property-order-grip-button { display: grid; place-items: center; flex: 0 0 auto; width: 2.5rem; height: 2.5rem; padding: 0; border: 0; background: transparent; color: var(--color-interactive); cursor: grab; touch-action: none; }
+  .property-order-grip-button { display: grid; place-items: center; flex: 0 0 auto; width: 2.5rem; height: 2.5rem; padding: 0; border: 0; background: transparent; color: var(--color-action); cursor: grab; touch-action: none; }
   .property-order-grip-button:active { cursor: grabbing; }
   .property-order-grip-button:focus-visible { outline: 2px solid var(--color-interactive); outline-offset: 2px; }
   .property-order-grip { color: inherit; pointer-events: none; }
@@ -400,7 +400,7 @@
   .property-order-insertion { min-height: 3.5rem; border: 1px dashed var(--color-interactive); background: color-mix(in srgb, var(--color-interactive) 12%, transparent); }
   .property-order-label { display: flex; flex: 1; min-width: 0; flex-direction: column; gap: var(--spacing-inline-tight); overflow-wrap: anywhere; }
   .property-order-controls { display: flex; align-items: center; gap: var(--spacing-inline-tight); }
-  :global(.order-control) { width: var(--size-touch-target); height: var(--size-touch-target); padding: 0; color: var(--color-interactive); }
+  :global(.order-control) { width: var(--size-touch-target); height: var(--size-touch-target); padding: 0; color: var(--color-action); }
   :global(.order-control .material-symbols-outlined) { font-size: var(--type-icon-small); }
 
   .section-body {

@@ -7,7 +7,7 @@ description: "Run a read-only integrity audit of Foundation Features, User Stori
 
 ## Specialist guidance
 
-Include `.agents/guidance/architect.md`, `.agents/guidance/product-owner.md`, `.agents/guidance/product-workflow.md`, and `.agents/guidance/qa.md` when reviewing feature scope, statuses, criteria, or evidence; include `ontology-modeling.md` when reviewing class/property semantics.
+Include `.agents/guidance/architect.md`, `.agents/guidance/product-owner.md` as a product-language reference, `.agents/guidance/product-workflow.md`, and `.agents/guidance/qa.md` when reviewing feature scope, statuses, criteria, or evidence; include `ontology-modeling.md` when reviewing class/property semantics. The primary Codex agent owns product-scope decisions; no Product Owner subagent is used.
 
 Run a read-only audit of the product graph. This procedure reports inconsistencies; it never changes status, criteria, scope, or changelog values.
 

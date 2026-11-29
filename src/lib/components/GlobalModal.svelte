@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { modal } from '$lib/stores/modal';
-  import * as Dialog from '$lib/components/ui/dialog';
-  import SubconsciousMemoryList from '$lib/components/SubconsciousMemoryList.svelte';
+  import { modal } from '#lib/stores/modal';
+  import * as Dialog from '#lib/components/ui/dialog';
+  import SubconsciousMemoryList from '#lib/components/SubconsciousMemoryList.svelte';
 
   function close() {
     modal.set(null);

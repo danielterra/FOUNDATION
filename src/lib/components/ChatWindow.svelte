@@ -1,8 +1,8 @@
 <script>
 	import { invoke } from '@tauri-apps/api/core';
 	import { onMount } from 'svelte';
-	import { createEntitySubscription } from '$lib/realtime/subscriptions';
-	import { openEntity } from '$lib/blackboard';
+	import { createEntitySubscription } from '#lib/realtime/subscriptions';
+	import { openEntity } from '#lib/blackboard';
 	import { marked } from 'marked';
 	import ChatAttachmentPreview from './ChatAttachmentPreview.svelte';
 	import ChatInputArea from './ChatInputArea.svelte';

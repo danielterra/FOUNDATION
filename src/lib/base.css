@@ -9,6 +9,35 @@
   }
 }
 
+/* Shared corner frame for information groups on the blackboard. */
+.hud-corners,
+.hover-corners,
+.information-block.contract-base > .semantic-children > .semantic-block {
+  position: relative;
+}
+
+.hud-corners::before,
+.hover-corners:hover::before,
+.information-block.contract-base > .semantic-children > .semantic-block::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    linear-gradient(var(--corner-frame-color, var(--color-hud-line-subtle)), var(--corner-frame-color, var(--color-hud-line-subtle))) top left / var(--size-hud-frame-run) var(--size-hud-frame-line) no-repeat,
+    linear-gradient(var(--corner-frame-color, var(--color-hud-line-subtle)), var(--corner-frame-color, var(--color-hud-line-subtle))) top left / var(--size-hud-frame-line) var(--size-hud-frame-run) no-repeat,
+    linear-gradient(var(--corner-frame-color, var(--color-hud-line-subtle)), var(--corner-frame-color, var(--color-hud-line-subtle))) top right / var(--size-hud-frame-run) var(--size-hud-frame-line) no-repeat,
+    linear-gradient(var(--corner-frame-color, var(--color-hud-line-subtle)), var(--corner-frame-color, var(--color-hud-line-subtle))) top right / var(--size-hud-frame-line) var(--size-hud-frame-run) no-repeat,
+    linear-gradient(var(--corner-frame-color, var(--color-hud-line-subtle)), var(--corner-frame-color, var(--color-hud-line-subtle))) bottom left / var(--size-hud-frame-run) var(--size-hud-frame-line) no-repeat,
+    linear-gradient(var(--corner-frame-color, var(--color-hud-line-subtle)), var(--corner-frame-color, var(--color-hud-line-subtle))) bottom left / var(--size-hud-frame-line) var(--size-hud-frame-run) no-repeat,
+    linear-gradient(var(--corner-frame-color, var(--color-hud-line-subtle)), var(--corner-frame-color, var(--color-hud-line-subtle))) bottom right / var(--size-hud-frame-run) var(--size-hud-frame-line) no-repeat,
+    linear-gradient(var(--corner-frame-color, var(--color-hud-line-subtle)), var(--corner-frame-color, var(--color-hud-line-subtle))) bottom right / var(--size-hud-frame-line) var(--size-hud-frame-run) no-repeat;
+}
+
+.hover-corners:hover::before {
+  --corner-frame-color: var(--color-action-hover-corner);
+}
+
 /* A consistent pointer cue makes every enabled semantic control feel actionable. */
 button:not(:disabled),
 a[href],
@@ -61,7 +90,7 @@ input[type="radio"]:not(:disabled) {
 /* Shared label and metadata role across fields, widgets, and summaries. */
 .semantic-label,
 .field-label {
-  font-family: var(--font-mono);
+  font-family: var(--font-body);
   font-size: var(--type-label);
   font-weight: 400;
   text-transform: uppercase;
@@ -75,7 +104,7 @@ input[type="radio"]:not(:disabled) {
 }
 
 .semantic-metadata {
-  font-family: var(--font-mono);
+  font-family: var(--font-body);
   font-size: var(--type-overline);
   font-weight: 400;
   text-transform: uppercase;

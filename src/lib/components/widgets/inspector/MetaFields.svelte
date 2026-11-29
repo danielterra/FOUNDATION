@@ -1,6 +1,6 @@
 <script>
   import MarkdownValue from './MarkdownValue.svelte';
-  import { Textarea } from '$lib/components/ui/textarea';
+  import { Textarea } from '#lib/components/ui/textarea';
 
   let { comment, onSave, openEntityInspector = null } = $props();
 

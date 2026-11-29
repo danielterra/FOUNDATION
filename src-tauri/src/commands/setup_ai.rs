@@ -1304,7 +1304,7 @@ pub async fn setup__save_ai_service(
     executor: State<'_, DbExecutor>,
 ) -> Result<(), String> {
     executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             validate_setup_ai_service_structure(conn, &service_iri)?;
             if let Some(current_service_iri) =
                 crate::commands::chat::settings::get_ai_service_iri(conn)?
@@ -1353,7 +1353,7 @@ pub async fn setup__save_ai_model(
     executor: State<'_, DbExecutor>,
 ) -> Result<(), String> {
     executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             let service_iri = crate::commands::chat::settings::get_ai_service_iri(conn)?
                 .ok_or_else(|| "AI service must be selected before saving a model".to_string())?;
             set_setup_ai_model_for_service(conn, &service_iri, &model_iri)?;
@@ -1373,7 +1373,7 @@ pub async fn setup__save_ai_configuration(
     executor: State<'_, DbExecutor>,
 ) -> Result<serde_json::Value, String> {
     let result = executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             validate_setup_ai_model(conn, &model_iri, &service_iri)?;
 
             if let Some(current_service_iri) =
@@ -1504,7 +1504,7 @@ pub async fn agent__set_ai_config(
     executor: State<'_, DbExecutor>,
 ) -> Result<(), String> {
     executor
-        .write(move |conn| {
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             if let Some(ref svc) = service_iri {
                 if svc.is_empty() {
                     owl::replace_all_property_iris(

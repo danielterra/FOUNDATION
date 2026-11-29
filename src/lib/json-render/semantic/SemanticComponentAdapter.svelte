@@ -3,20 +3,20 @@
   import { openPath } from '@tauri-apps/plugin-opener';
   import { getBoundProp, type BaseComponentProps } from '@json-render/svelte';
   import { getContext } from 'svelte';
-  import { Button } from '$lib/components/ui/button';
-  import * as Tooltip from '$lib/components/ui/tooltip';
+  import { Button } from '#lib/components/ui/button';
+  import * as Tooltip from '#lib/components/ui/tooltip';
   import { resolveDecisionPresentation } from './decisionPresentation';
-  import CodeEditor from '$lib/components/widgets/inspector/CodeEditor.svelte';
-  import QueryConfigEditor from '$lib/components/widgets/inspector/QueryConfigEditor.svelte';
-  import RecurrenceEditor from '$lib/components/widgets/inspector/RecurrenceEditor.svelte';
-  import OntologyEntityReferenceChip from '$lib/components/widgets/inspector/OntologyEntityReferenceChip.svelte';
+  import CodeEditor from '#lib/components/widgets/inspector/CodeEditor.svelte';
+  import QueryConfigEditor from '#lib/components/widgets/inspector/QueryConfigEditor.svelte';
+  import RecurrenceEditor from '#lib/components/widgets/inspector/RecurrenceEditor.svelte';
+  import OntologyEntityReferenceChip from '#lib/components/widgets/inspector/OntologyEntityReferenceChip.svelte';
   import { ENTITY_BINDING_CONTEXT, type BoundPropertyItem, type EntityBindingContext, type SemanticRecordsCriteria, type SemanticRecordsRow } from './entityBindingContext';
   import { semanticCatalog } from './catalog';
   import { informationFactLabelVisible, informationPrimaryChildSpans as shouldSpanPrimaryInformationChild, informationSummaryVisible, SEMANTIC_COMPONENT_CONTRACT_VERSIONS } from './runtimeSpec';
   import { createSemanticDomIds } from './domIds';
   import { areComparisonUnitsCompatible, calculateComparison, canCalculateComparison, formatComparisonMonth, formatSemanticAmount, formatSemanticPercent, isComparisonPeriodClosed, previousComparisonMonth } from './comparison';
   import { aggregateDistribution, resolveDistributionCoverage } from './distribution';
-  import { formatLocalizedDate, formatLocalizedDateTime, formatRelativeCalendarDate, formatRelativeTime } from '$lib/utils/dateFormatters';
+  import { formatLocalizedDate, formatLocalizedDateTime, formatRelativeCalendarDate, formatRelativeTime } from '#lib/utils/dateFormatters';
   import { onMount } from 'svelte';
   import { legacyWhatsAppPlaceholderMediaType, transcriptionAvatarInitials, transcriptionExtractionStatusMessage, transcriptionIngestionPresentation, transcriptionMediaPresentation, transcriptionMediaStatusMessage, transcriptionPayloadHasMedia, transcriptionPayloadPresentation } from './transcriptionPresentation';
 
@@ -1018,7 +1018,7 @@
   :global(.information-block > .semantic-children > .semantic-block:not(:first-child) h2) { font-size: var(--type-body); }
   :global(.information-block.contract-base > .semantic-children > .semantic-block) {
     padding: var(--spacing-widget-inset);
-    background: var(--color-information-group-surface);
+    background: var(--background);
   }
   :global(.information-block.contract-base > .semantic-children > .semantic-block:first-child h2) {
     font-size: var(--type-title);
@@ -1035,7 +1035,7 @@
   .semantic-heading, .confirmation-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--spacing-section); }
   h2, p { margin: 0; }
   h2 { color: var(--text-primary); font-size: var(--type-heading); font-weight: 400; overflow-wrap: anywhere; }
-  .eyebrow { margin-block-end: var(--spacing-label-to-value); color: var(--text-accent); font-family: var(--font-mono); font-size: var(--type-label); text-transform: uppercase; letter-spacing: 0.08em; }
+  .eyebrow { margin-block-end: var(--spacing-label-to-value); color: var(--text-accent); font-family: var(--font-body); font-size: var(--type-label); text-transform: uppercase; letter-spacing: 0.08em; }
   .supporting-text { color: var(--text-secondary); font-size: var(--type-body-compact); line-height: 1.45; overflow-wrap: anywhere; }
   .semantic-icon { color: var(--text-accent); font-size: var(--type-icon-large); }
   .candidate-list { display: grid; gap: var(--spacing-control-internal); }
@@ -1076,7 +1076,7 @@
   :global(.context-tooltip-trigger:hover), :global(.context-tooltip-trigger:focus-visible) { color: var(--color-interactive); }
   :global(.context-tooltip-trigger:focus-visible) { outline: var(--size-hud-frame-line) solid var(--color-interactive); outline-offset: var(--spacing-label-to-value); }
   :global(.context-tooltip-trigger .material-symbols-outlined) { font-size: var(--type-icon-small); }
-  .fact-list, .relationship-list { display: grid; gap: var(--spacing-control-internal); margin: 0; }
+  .fact-list, .relationship-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--spacing-control-internal); min-width: 0; margin: 0; }
   .fact, .relationship-list > div { display: grid; grid-template-columns: minmax(0, 0.7fr) minmax(0, 1.3fr); gap: var(--spacing-label-to-value); min-width: 0; }
   .fact:not(.fact-labeled) { grid-template-columns: minmax(0, 1fr); }
   dt { min-width: 0; color: var(--text-secondary); font-size: var(--type-body-compact); overflow-wrap: anywhere; }
@@ -1134,7 +1134,7 @@
   .transcription-page-status .material-symbols-outlined { color: var(--color-transition); font-size: var(--type-icon-small); }
   .transcription-message-row { display: flex; align-items: flex-start; justify-content: flex-start; gap: var(--spacing-inline-related); min-width: 0; margin-block-start: var(--spacing-control-internal); }
   .transcription-message-row.grouped { margin-block-start: var(--spacing-label-to-value); }
-  .transcription-message-row.outgoing { flex-direction: row-reverse; justify-content: flex-end; }
+  .transcription-message-row.outgoing { flex-direction: row-reverse; justify-content: flex-start; }
   .transcription-avatar { display: grid; place-items: center; flex: 0 0 var(--size-transcription-avatar); width: var(--size-transcription-avatar); height: var(--size-transcription-avatar); overflow: hidden; color: var(--text-secondary); background: var(--color-surface-2); border: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); border-radius: 50%; font-size: var(--type-label); font-weight: var(--weight-primary-title); }
   .transcription-avatar img { display: block; width: 100%; height: 100%; object-fit: cover; }
   .transcription-avatar .material-symbols-outlined { font-size: var(--type-icon-small); }
@@ -1164,8 +1164,8 @@
   .transcription-message-state { display: flex; align-items: center; gap: var(--spacing-label-to-value); margin: 0; color: var(--text-secondary); font-size: var(--type-label); overflow-wrap: anywhere; }
   .transcription-message-state .material-symbols-outlined { flex: 0 0 auto; color: var(--color-transition); font-size: var(--type-icon-small); }
   .transcription-message-state .material-symbols-outlined:first-child { min-width: var(--type-icon-small); }
-  .transcription-open { display: inline-flex; align-items: center; padding: 0; color: var(--color-interactive); background: transparent; border: 0; cursor: pointer; }
-  .transcription-open .material-symbols-outlined { font-size: var(--type-icon-small); }
+  .transcription-open { display: inline-flex; align-items: center; padding: 0; color: var(--color-action); background: transparent; border: 0; cursor: pointer; }
+  .transcription-open .material-symbols-outlined { color: var(--color-action); font-size: var(--type-icon-small); }
   .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 
   @media (max-width: 34rem) {

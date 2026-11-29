@@ -1,7 +1,73 @@
 use crate::owl::{Class, ClassType, Connection, Individual, Object, Property, PropertyType};
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, OnceLock};
+use std::time::{Duration, Instant};
 
 const ORIGIN: &str = "core_ontology_sync";
+static ENQUEUE_TRACE_ID: AtomicU64 = AtomicU64::new(1);
+static ENQUEUE_LOG_SENDER: OnceLock<Option<mpsc::SyncSender<(&'static str, String)>>> =
+    OnceLock::new();
+
+fn emit_enqueue_timing(level: &'static str, message: String) {
+    let sender = ENQUEUE_LOG_SENDER.get_or_init(|| {
+        let (sender, receiver) = mpsc::sync_channel::<(&'static str, String)>(256);
+        std::thread::Builder::new()
+            .name("ingestion-enqueue-timing".into())
+            .spawn(move || {
+                while let Ok((level, message)) = receiver.recv() {
+                    crate::diagnostics::log_backend(level, &message);
+                }
+            })
+            .ok()
+            .map(|_| sender)
+    });
+    if let Some(sender) = sender {
+        let _ = sender.try_send((level, message));
+    }
+}
+
+struct EnqueueTiming {
+    id: u64,
+    started: Instant,
+    last: Instant,
+    phases: Vec<(&'static str, Duration)>,
+}
+
+impl EnqueueTiming {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            id: ENQUEUE_TRACE_ID.fetch_add(1, Ordering::Relaxed),
+            started: now,
+            last: now,
+            phases: Vec::new(),
+        }
+    }
+
+    fn mark(&mut self, phase: &'static str) {
+        let now = Instant::now();
+        self.phases.push((phase, now.duration_since(self.last)));
+        self.last = now;
+    }
+}
+
+impl Drop for EnqueueTiming {
+    fn drop(&mut self) {
+        let total = self.started.elapsed();
+        if total < Duration::from_millis(500) && self.id % 100 != 0 {
+            return;
+        }
+        let phases = self.phases.iter().map(|(name, duration)| {
+            format!("{name}_ms={}", duration.as_millis())
+        }).collect::<Vec<_>>().join(" ");
+        emit_enqueue_timing(
+            if total >= Duration::from_millis(500) { "warn" } else { "info" },
+            format!("[INGESTION_ENQUEUE] trace={} total_ms={} {} remaining_ms={}",
+                self.id, total.as_millis(), phases, self.last.elapsed().as_millis()),
+        );
+    }
+}
 
 /// Installs the ontology vocabulary used by the asynchronous content-ingestion queue.
 pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
@@ -9,7 +75,7 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
         (
             "foundation:IngestionSession",
             "Ingestion Session",
-            "Durable context and cursor for ingesting one source conversation.",
+            "Durable context and cursor for ingesting one semantic source.",
         ),
         (
             "foundation:IngestionItem",
@@ -47,6 +113,10 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
         ("foundation:ingestionConversationKey", "Ingestion Conversation Key", "Stable source conversation identifier used to group context.", "foundation:IngestionSession", "xsd:string", PropertyType::DatatypeProperty),
         ("foundation:ingestionSourceConversation", "Ingestion Source Conversation", "Conversation whose received content is being processed.", "foundation:IngestionSession", "owl:Thing", PropertyType::ObjectProperty),
         ("foundation:ingestionConversationLabel", "Ingestion Conversation Label", "Friendly conversation name shown in progress and history views.", "foundation:IngestionSession", "xsd:string", PropertyType::DatatypeProperty),
+        ("foundation:ingestionSourceType", "Ingestion Source Type", "Semantic kind of source content, such as a conversation, email thread, or publication.", "foundation:IngestionSession", "xsd:string", PropertyType::DatatypeProperty),
+        ("foundation:ingestionSourceKey", "Ingestion Source Key", "Stable identity used to group content from the same semantic source.", "foundation:IngestionSession", "xsd:string", PropertyType::DatatypeProperty),
+        ("foundation:ingestionSourceLabel", "Ingestion Source Label", "Human-readable name of the source used in progress and inspection views.", "foundation:IngestionSession", "xsd:string", PropertyType::DatatypeProperty),
+        ("foundation:ingestionSessionSourceEntity", "Ingestion Session Source Entity", "Ontology entity representing the source context, when it is not a conversation.", "foundation:IngestionSession", "owl:Thing", PropertyType::ObjectProperty),
         ("foundation:ingestionProducedEntity", "Facts recorded from this conversation", "Ontology entities created or changed while structuring content from this source conversation.", "owl:Thing", "owl:Thing", PropertyType::ObjectProperty),
         ("foundation:ingestionCursor", "Ingestion Cursor", "Highest per-session sequence confirmed as processed.", "foundation:IngestionSession", "xsd:integer", PropertyType::DatatypeProperty),
         ("foundation:ingestionNextSequence", "Ingestion Next Sequence", "Next monotonically increasing item sequence for the session.", "foundation:IngestionSession", "xsd:integer", PropertyType::DatatypeProperty),
@@ -69,9 +139,13 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
         ("foundation:ingestionBatchProgressStage", "Ingestion Batch Progress Stage", "Last confirmed processing stage of this batch.", "foundation:IngestionBatch", "xsd:string", PropertyType::DatatypeProperty),
         ("foundation:ingestionBatchProgressDetail", "Ingestion Batch Progress Detail", "Short factual description of the current batch stage.", "foundation:IngestionBatch", "xsd:string", PropertyType::DatatypeProperty),
         ("foundation:ingestionBatchProgressUpdatedAt", "Ingestion Batch Progress Updated At", "Time of the last confirmed batch state transition.", "foundation:IngestionBatch", "xsd:dateTime", PropertyType::DatatypeProperty),
+        ("foundation:ingestionBatchFrozenPayload", "Ingestion Batch Frozen Payload", "Serialized immutable source snapshot used to recover the same batch after interruption.", "foundation:IngestionBatch", "xsd:string", PropertyType::DatatypeProperty),
         ("foundation:ingestionRetryCount", "Ingestion Retry Count", "Number of explicitly failed attempts for this batch.", "foundation:IngestionBatch", "xsd:integer", PropertyType::DatatypeProperty),
         ("foundation:ingestionFailure", "Ingestion Failure", "Sanitized failure detail for a retryable or terminal queue failure.", "foundation:IngestionBatch", "xsd:string", PropertyType::DatatypeProperty),
         ("foundation:ingestionReceivedAt", "Ingestion Received At", "When the queue received the content item.", "foundation:IngestionItem", "xsd:dateTime", PropertyType::DatatypeProperty),
+        ("foundation:ingestionContentRevision", "Ingestion Content Revision", "Fingerprint of the latest semantic source content and available attachments.", "foundation:IngestionItem", "xsd:string", PropertyType::DatatypeProperty),
+        ("foundation:ingestionProcessingRevision", "Ingestion Processing Revision", "Fingerprint frozen into the active ingestion batch.", "foundation:IngestionItem", "xsd:string", PropertyType::DatatypeProperty),
+        ("foundation:ingestionProcessedRevision", "Ingestion Processed Revision", "Fingerprint of the latest successfully processed source content.", "foundation:IngestionItem", "xsd:string", PropertyType::DatatypeProperty),
         ("foundation:ingestionActionBatch", "Ingestion Action Batch", "Batch that owns this idempotent write action.", "foundation:IngestionAction", "foundation:IngestionBatch", PropertyType::ObjectProperty),
         ("foundation:ingestionActionStatus", "Ingestion Action Status", "Processing state of this durable ontology-agent action.", "foundation:IngestionAction", "xsd:string", PropertyType::DatatypeProperty),
         ("foundation:ingestionActionTool", "Ingestion Action Tool", "Ontology write tool that produced this action.", "foundation:IngestionAction", "xsd:string", PropertyType::DatatypeProperty),
@@ -124,19 +198,130 @@ pub fn enqueue_source_item_with_context(
     stable_key: &str,
     source_conversation: Option<(&str, &str)>,
 ) -> Result<bool, String> {
-    let session_iri = stable_iri("IngestionSession", &[source_kind, conversation_key]);
-    let item_iri = stable_iri("IngestionItem", &[source_kind, stable_key]);
-    if Individual::get(conn, &item_iri)
-        .map_err(|error| error.to_string())?
-        .is_some()
-    {
-        return Ok(false);
+    enqueue_source_item_with_descriptor(
+        conn,
+        &IngestionSourceDescriptor {
+            source_kind,
+            source_type: if source_conversation.is_some() {
+                "conversation"
+            } else {
+                source_kind
+            },
+            source_key: conversation_key,
+            source_label: source_conversation.map(|(_, label)| label),
+            source_entity: source_conversation.map(|(iri, _)| iri),
+            source_conversation,
+        },
+        source_entity,
+        stable_key,
+    )
+}
+
+/// Semantic origin of queued content. Only actual conversations populate the legacy
+/// conversation fields; publications and other source records use source_entity.
+pub struct IngestionSourceDescriptor<'a> {
+    pub source_kind: &'a str,
+    pub source_type: &'a str,
+    pub source_key: &'a str,
+    pub source_label: Option<&'a str>,
+    pub source_entity: Option<&'a str>,
+    pub source_conversation: Option<(&'a str, &'a str)>,
+}
+
+pub fn enqueue_source_item_with_descriptor(
+    conn: &mut Connection,
+    source: &IngestionSourceDescriptor<'_>,
+    source_item_entity: &str,
+    stable_key: &str,
+) -> Result<bool, String> {
+    let mut timing = EnqueueTiming::new();
+    let session_iri = stable_iri("IngestionSession", &[source.source_kind, source.source_key]);
+    let item_iri = stable_iri("IngestionItem", &[source.source_kind, stable_key]);
+    let current_revision = source_content_revision(conn, source_item_entity)?;
+    timing.mark("source_revision");
+    let existing_item = Individual::get(conn, &item_iri).map_err(|error| error.to_string())?;
+    timing.mark("item_lookup");
+    if let Some(item) = existing_item {
+        let previous_revision = item
+            .properties
+            .iter()
+            .find(|(property, _)| property == "foundation:ingestionContentRevision")
+            .and_then(|(_, value)| object_string(value));
+        if previous_revision.as_deref() == Some(current_revision.as_str()) {
+            return Ok(false);
+        }
+
+        let item_status = item
+            .properties
+            .iter()
+            .find(|(property, _)| property == "foundation:ingestionItemStatus")
+            .and_then(|(_, value)| object_string(value))
+            .unwrap_or_default();
+        let batch_iri = item
+            .properties
+            .iter()
+            .find(|(property, _)| property == "foundation:ingestionBatch")
+            .and_then(|(_, value)| value.as_iri());
+        let frozen_batch = batch_iri
+            .map(|iri| Individual::get(conn, iri))
+            .transpose()
+            .map_err(|error| error.to_string())?
+            .flatten();
+        let batch_status = frozen_batch.as_ref().and_then(|batch| {
+            batch
+                .properties
+                .iter()
+                .find(|(property, _)| property == "foundation:ingestionBatchStatus")
+                .and_then(|(_, value)| object_string(value))
+        });
+        let is_frozen = item_status == "Processing"
+            || matches!(
+                batch_status.as_deref(),
+                Some("Processing" | "RetryPending" | "Failed" | "Pending")
+            );
+
+        let item_ref = Individual::new(&item_iri);
+        item_ref
+            .add_property(
+                conn,
+                "foundation:ingestionContentRevision",
+                vec![literal(&current_revision)],
+                "ingestion_source_revision",
+            )
+            .map_err(|error| error.to_string())?;
+
+        if is_frozen {
+            return Ok(true);
+        }
+
+        if item_status == "Completed" || batch_status.as_deref() == Some("Completed") {
+            enqueue_next_revision(conn, &item_iri, &session_iri)?;
+            return Ok(true);
+        }
+
+        item_ref
+            .add_property(
+                conn,
+                "foundation:ingestionItemStatus",
+                vec![literal("Pending")],
+                "ingestion_source_revision",
+            )
+            .map_err(|error| error.to_string())?;
+        item_ref
+            .add_property(
+                conn,
+                "foundation:hasStatus",
+                vec![Object::Iri("foundation:Pending".into())],
+                "ingestion_source_revision",
+            )
+            .map_err(|error| error.to_string())?;
+        return Ok(true);
     }
 
-    if Individual::get(conn, &session_iri)
-        .map_err(|error| error.to_string())?
-        .is_none()
-    {
+    let session_exists = Individual::exists(conn, &session_iri)
+        .map_err(|error| error.to_string())?;
+    timing.mark("session_lookup");
+    if !session_exists {
         let session = Individual::new(&session_iri);
         session
             .assert(
@@ -159,15 +344,33 @@ pub fn enqueue_source_item_with_context(
             .add_property(
                 conn,
                 "foundation:ingestionSourceKind",
-                vec![literal(source_kind)],
+                vec![literal(source.source_kind)],
+                "ingestion",
+            )
+            .map_err(|error| error.to_string())?;
+        if source.source_type != "publication" {
+            session
+                .add_property(
+                    conn,
+                    "foundation:ingestionConversationKey",
+                    vec![literal(source.source_key)],
+                    "ingestion",
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        session
+            .add_property(
+                conn,
+                "foundation:ingestionSourceType",
+                vec![literal(source.source_type)],
                 "ingestion",
             )
             .map_err(|error| error.to_string())?;
         session
             .add_property(
                 conn,
-                "foundation:ingestionConversationKey",
-                vec![literal(conversation_key)],
+                "foundation:ingestionSourceKey",
+                vec![literal(source.source_key)],
                 "ingestion",
             )
             .map_err(|error| error.to_string())?;
@@ -199,13 +402,14 @@ pub fn enqueue_source_item_with_context(
             .add_property(
                 conn,
                 "foundation:ingestionProgressStage",
-                vec![literal("Waiting for a quiet conversation window")],
+                vec![literal("Waiting for a quiet source window")],
                 "ingestion",
             )
             .map_err(|error| error.to_string())?;
     }
 
-    if let Some((conversation_iri, conversation_label)) = source_conversation {
+    timing.mark("session_create");
+    if let Some((conversation_iri, conversation_label)) = source.source_conversation {
         let session = Individual::new(&session_iri);
         session
             .add_property(
@@ -215,6 +419,7 @@ pub fn enqueue_source_item_with_context(
                 "ingestion",
             )
             .map_err(|error| error.to_string())?;
+        timing.mark("source_conversation_reference");
         session
             .add_property(
                 conn,
@@ -223,16 +428,71 @@ pub fn enqueue_source_item_with_context(
                 "ingestion",
             )
             .map_err(|error| error.to_string())?;
+        Individual::new(&session_iri)
+            .add_property(
+                conn,
+                "foundation:ingestionSourceType",
+                vec![literal("conversation")],
+                "ingestion",
+            )
+            .map_err(|error| error.to_string())?;
+        Individual::new(&session_iri)
+            .add_property(
+                conn,
+                "foundation:ingestionSourceKey",
+                vec![literal(source.source_key)],
+                "ingestion",
+            )
+            .map_err(|error| error.to_string())?;
+    } else if let Some(source_entity) = source.source_entity {
+        Individual::new(&session_iri)
+            .add_property(
+                conn,
+                "foundation:ingestionSessionSourceEntity",
+                vec![Object::Iri(source_entity.to_string())],
+                "ingestion",
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    if let Some(source_label) = source.source_label {
+        Individual::new(&session_iri)
+            .add_property(
+                conn,
+                "foundation:ingestionSourceLabel",
+                vec![literal(source_label)],
+                "ingestion",
+            )
+            .map_err(|error| error.to_string())?;
+        if source.source_type == "conversation" {
+            Individual::new(&session_iri)
+                .add_property(
+                    conn,
+                    "foundation:ingestionConversationLabel",
+                    vec![literal(source_label)],
+                    "ingestion",
+                )
+                .map_err(|error| error.to_string())?;
+        }
     }
 
-    let session = Individual::get(conn, &session_iri)
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| format!("Ingestion session {session_iri} disappeared during enqueue"))?;
-    let sequence = session
-        .properties
-        .iter()
-        .find(|(predicate, _)| predicate == "foundation:ingestionNextSequence")
-        .and_then(|(_, value)| object_string(value))
+    timing.mark("session_metadata");
+    let snapshot_tx = crate::owl::current_snapshot_tx(conn)?;
+    if !Individual::exists(conn, &session_iri).map_err(|error| error.to_string())? {
+        return Err(format!(
+            "Ingestion session {session_iri} disappeared during enqueue"
+        ));
+    }
+    let sequence_value = Individual::first_property_value_as_of(
+        conn,
+        &session_iri,
+        "foundation:ingestionNextSequence",
+        snapshot_tx,
+    )
+    .map_err(|error| error.to_string())?;
+    timing.mark("session_sequence_lookup");
+    let sequence = sequence_value
+        .as_ref()
+        .and_then(object_string)
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(1);
     let ingestion_session = Individual::new(&session_iri);
@@ -271,7 +531,7 @@ pub fn enqueue_source_item_with_context(
     item.add_property(
         conn,
         "foundation:ingestionSourceEntity",
-        vec![Object::Iri(source_entity.to_string())],
+        vec![Object::Iri(source_item_entity.to_string())],
         "ingestion",
     )
     .map_err(|error| error.to_string())?;
@@ -279,6 +539,13 @@ pub fn enqueue_source_item_with_context(
         conn,
         "foundation:ingestionStableKey",
         vec![literal(stable_key)],
+        "ingestion",
+    )
+    .map_err(|error| error.to_string())?;
+    item.add_property(
+        conn,
+        "foundation:ingestionContentRevision",
+        vec![literal(&current_revision)],
         "ingestion",
     )
     .map_err(|error| error.to_string())?;
@@ -346,13 +613,141 @@ fn stable_iri(kind: &str, parts: &[&str]) -> String {
     )
 }
 
-pub(crate) fn source_conversation_context(
+pub(crate) fn enqueue_next_revision(
+    conn: &mut Connection,
+    item_iri: &str,
+    session_iri: &str,
+) -> Result<(), String> {
+    let session = Individual::get(conn, session_iri)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("Ingestion session {session_iri} not found"))?;
+    let sequence = session
+        .properties
+        .iter()
+        .find(|(property, _)| property == "foundation:ingestionNextSequence")
+        .and_then(|(_, value)| object_string(value))
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(1);
+    Individual::new(session_iri)
+        .add_property(
+            conn,
+            "foundation:ingestionNextSequence",
+            vec![integer_value(sequence + 1)],
+            "ingestion_source_revision",
+        )
+        .map_err(|error| error.to_string())?;
+    Individual::new(item_iri)
+        .add_property(
+            conn,
+            "foundation:ingestionSequence",
+            vec![integer_value(sequence)],
+            "ingestion_source_revision",
+        )
+        .map_err(|error| error.to_string())?;
+    Individual::new(item_iri)
+        .add_property(
+            conn,
+            "foundation:ingestionItemStatus",
+            vec![literal("Pending")],
+            "ingestion_source_revision",
+        )
+        .map_err(|error| error.to_string())?;
+    Individual::new(item_iri)
+        .add_property(
+            conn,
+            "foundation:hasStatus",
+            vec![Object::Iri("foundation:Pending".into())],
+            "ingestion_source_revision",
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+pub(crate) fn source_content_revision(
+    conn: &Connection,
+    source_entity: &str,
+) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+
+    let source = Individual::get(conn, source_entity)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("Ingestion source entity {source_entity} not found"))?;
+    let mut semantic_properties = source
+        .properties
+        .iter()
+        .filter(|(property, _)| !is_volatile_source_property(property))
+        .map(|(property, value)| (property.clone(), fingerprint_object(value)))
+        .collect::<Vec<_>>();
+    if let Some(label) = source.label {
+        semantic_properties.push(("rdfs:label".into(), format!("literal:xsd:string::{label}")));
+    }
+    if let Some(comment) = source.comment {
+        semantic_properties.push((
+            "rdfs:comment".into(),
+            format!("literal:xsd:string::{comment}"),
+        ));
+    }
+    semantic_properties.sort();
+    let canonical =
+        serde_json::to_string(&semantic_properties).map_err(|error| error.to_string())?;
+    let digest = Sha256::digest(canonical.as_bytes());
+    Ok(format!(
+        "sha256:{}",
+        digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    ))
+}
+
+fn is_volatile_source_property(property: &str) -> bool {
+    let property = property.to_ascii_lowercase();
+    property == "foundation:hasstatus"
+        || property == "foundation:lastupdatedat"
+        || property.starts_with("foundation:ingestion")
+        || property.contains("rawpayload")
+        || property.contains("mediastatus")
+        || property.contains("retry")
+        || property.contains("download")
+        || property.contains("protocol")
+}
+
+fn fingerprint_object(value: &Object) -> String {
+    match value {
+        Object::Iri(value) => format!("iri:{value}"),
+        Object::Blank(value) => format!("blank:{value}"),
+        Object::Literal {
+            value,
+            datatype,
+            language,
+        } => format!(
+            "literal:{}:{}:{}",
+            datatype.as_deref().unwrap_or_default(),
+            language.as_deref().unwrap_or_default(),
+            value
+        ),
+        Object::Integer(value) => format!("integer:{value}"),
+        Object::Number(value) => format!("number:{value}"),
+        Object::Boolean(value) => format!("boolean:{value}"),
+        Object::DateTime(value) => format!("datetime:{value}"),
+    }
+}
+
+pub(crate) fn source_context(
     conn: &Connection,
     session_iri: &str,
-) -> Result<(Option<String>, Option<String>), String> {
+) -> Result<
+    (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ),
+    String,
+> {
     let Some(session) = Individual::get(conn, session_iri).map_err(|error| error.to_string())?
     else {
-        return Ok((None, None));
+        return Ok((None, None, None, None));
     };
     let value = |predicate: &str| {
         session
@@ -362,27 +757,43 @@ pub(crate) fn source_conversation_context(
             .map(|(_, object)| object)
     };
     let literal_value = |predicate: &str| value(predicate).and_then(Object::as_literal);
-    let mut conversation_iri = value("foundation:ingestionSourceConversation")
-        .and_then(Object::as_iri)
-        .map(str::to_string);
-    if conversation_iri.is_none()
+    let source_type = literal_value("foundation:ingestionSourceType").or_else(|| {
+        if value("foundation:ingestionSourceConversation").is_some() {
+            Some("conversation".to_string())
+        } else {
+            literal_value("foundation:ingestionSourceKind")
+        }
+    });
+    let source_key = literal_value("foundation:ingestionSourceKey")
+        .or_else(|| literal_value("foundation:ingestionConversationKey"));
+    let mut source_iri = if source_type.as_deref() == Some("conversation") {
+        value("foundation:ingestionSourceConversation")
+            .and_then(Object::as_iri)
+            .map(str::to_string)
+    } else {
+        value("foundation:ingestionSessionSourceEntity")
+            .and_then(Object::as_iri)
+            .map(str::to_string)
+    };
+    if source_iri.is_none()
+        && source_type.as_deref() == Some("conversation")
         && literal_value("foundation:ingestionSourceKind") == Some("whatsapp".to_string())
     {
-        if let Some(key) = literal_value("foundation:ingestionConversationKey") {
-            conversation_iri = Some(crate::whatsapp_store::stable_iri(
+        if let Some(key) = source_key.as_deref() {
+            source_iri = Some(crate::whatsapp_store::stable_iri(
                 "WhatsAppConversation",
-                &key,
+                key,
             ));
         }
     }
-    let conversation_key = literal_value("foundation:ingestionConversationKey");
-    let stored_label = literal_value("foundation:ingestionConversationLabel");
-    let entity_label = conversation_iri.as_deref().and_then(|iri| {
+    let stored_label = literal_value("foundation:ingestionSourceLabel")
+        .or_else(|| literal_value("foundation:ingestionConversationLabel"));
+    let entity_label = source_iri.as_deref().and_then(|iri| {
         crate::owl::get_literal_property(conn, iri, "rdfs:label")
             .ok()
             .flatten()
     });
-    let conversation_label = stored_label
+    let label = stored_label
         .clone()
         .filter(|label| !is_whatsapp_placeholder_label(label))
         .or_else(|| {
@@ -391,8 +802,10 @@ pub(crate) fn source_conversation_context(
                 .filter(|label| !is_whatsapp_placeholder_label(label))
         })
         .or_else(|| {
-            if literal_value("foundation:ingestionSourceKind").as_deref() == Some("whatsapp") {
-                conversation_key
+            if source_type.as_deref() == Some("conversation")
+                && literal_value("foundation:ingestionSourceKind").as_deref() == Some("whatsapp")
+            {
+                source_key
                     .as_deref()
                     .and_then(|key| whatsapp_conversation_contact_label(conn, key))
             } else {
@@ -401,7 +814,7 @@ pub(crate) fn source_conversation_context(
         })
         .or(stored_label)
         .or(entity_label);
-    Ok((conversation_iri, conversation_label))
+    Ok((source_iri, source_type, source_key, label))
 }
 
 fn is_whatsapp_placeholder_label(label: &str) -> bool {
@@ -466,7 +879,10 @@ fn object_string(value: &Object) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{enqueue_source_item, individuals_of_class, stable_iri, sync_schema};
+    use super::{
+        enqueue_source_item, enqueue_source_item_with_descriptor, individuals_of_class,
+        source_context, stable_iri, sync_schema, IngestionSourceDescriptor,
+    };
     use crate::eavto::test_helpers::setup_test_db;
     use crate::owl::{get_literal_property, Class, ClassType, Individual, Property, PropertyType};
 
@@ -592,6 +1008,275 @@ mod tests {
         assert_eq!(
             individuals_of_class(&conn, "foundation:IngestionItem").unwrap(),
             expected_items
+        );
+    }
+
+    #[test]
+    fn enqueue_sequence_matches_individual_projection_for_missing_invalid_and_multiple_values() {
+        let mut conn = test_connection();
+        let thread = "account:sequence-cases";
+        let source = "foundation:Email_fixture";
+        enqueue_source_item(&mut conn, "imap_email", thread, source, "case-initial").unwrap();
+        let session = stable_iri("IngestionSession", &["imap_email", thread]);
+        let property = "foundation:ingestionNextSequence";
+
+        let cases = vec![
+            vec![],
+            vec![super::literal("invalid")],
+            vec![super::integer_value(7)],
+            vec![super::literal("2"), super::literal("12")],
+            vec![crate::owl::Object::Number(4.0)],
+        ];
+        for (index, values) in cases.into_iter().enumerate() {
+            if values.is_empty() {
+                Individual::clear_property(&mut conn, &session, property, "test").unwrap();
+            } else {
+                Individual::new(&session)
+                    .add_property(&mut conn, property, values, "test")
+                    .unwrap();
+            }
+            let previous = Individual::get(&conn, &session).unwrap().unwrap();
+            let expected = previous.properties.iter()
+                .find(|(predicate, _)| predicate == property)
+                .and_then(|(_, value)| super::object_string(value))
+                .and_then(|value| value.parse::<i64>().ok())
+                .unwrap_or(1);
+            let key = format!("case-{index}");
+            let item = stable_iri("IngestionItem", &["imap_email", &key]);
+            assert!(enqueue_source_item(&mut conn, "imap_email", thread, source, &key).unwrap());
+            assert_eq!(
+                get_literal_property(&conn, &item, "foundation:ingestionSequence")
+                    .unwrap().as_deref(),
+                Some(expected.to_string().as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn enqueue_rollback_preserves_sequence_and_retry_assigns_it_once() {
+        let mut conn = test_connection();
+        let thread = "account:rollback-case";
+        let source = "foundation:Email_fixture";
+        enqueue_source_item(&mut conn, "imap_email", thread, source, "rollback-first").unwrap();
+        let session = stable_iri("IngestionSession", &["imap_email", thread]);
+        let item = stable_iri("IngestionItem", &["imap_email", "rollback-second"]);
+        let result = crate::owl::with_transaction(&mut conn, |conn| {
+            enqueue_source_item(conn, "imap_email", thread, source, "rollback-second")?;
+            Err::<(), _>("forced rollback".to_string())
+        });
+        assert_eq!(result.unwrap_err(), "forced rollback");
+        assert!(!Individual::exists(&conn, &item).unwrap());
+        assert_eq!(get_literal_property(&conn, &session, "foundation:ingestionNextSequence").unwrap().as_deref(), Some("2"));
+        assert!(enqueue_source_item(&mut conn, "imap_email", thread, source, "rollback-second").unwrap());
+        assert!(!enqueue_source_item(&mut conn, "imap_email", thread, source, "rollback-second").unwrap());
+        assert_eq!(get_literal_property(&conn, &item, "foundation:ingestionSequence").unwrap().as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn completed_source_revision_reopens_the_same_item_once_when_media_is_added() {
+        use crate::owl::Object;
+
+        let mut conn = test_connection();
+        Property::new("foundation:emailBody")
+            .assert(
+                &mut conn,
+                PropertyType::DatatypeProperty,
+                "Email Body",
+                None,
+                &["foundation:Email"],
+                Some("xsd:string"),
+                None,
+                "test",
+            )
+            .unwrap();
+        Class::new("foundation:AbstractContinuant")
+            .assert(
+                &mut conn,
+                ClassType::OwlClass,
+                "Abstract Continuant",
+                "category",
+                None,
+                "test",
+            )
+            .unwrap();
+        Property::new("foundation:attachments")
+            .assert(
+                &mut conn,
+                PropertyType::ObjectProperty,
+                "Attachments",
+                None,
+                &["foundation:Email"],
+                Some("foundation:AbstractContinuant"),
+                None,
+                "test",
+            )
+            .unwrap();
+        Individual::new("foundation:File_media_fixture")
+            .assert(
+                &mut conn,
+                "foundation:AbstractContinuant",
+                "Status media fixture",
+                "attach_file",
+                "test",
+            )
+            .unwrap();
+        Individual::new("foundation:Email_fixture")
+            .add_property(
+                &mut conn,
+                "foundation:emailBody",
+                vec![Object::Literal {
+                    value: "Published update".into(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                }],
+                "test",
+            )
+            .unwrap();
+
+        assert!(enqueue_source_item(
+            &mut conn,
+            "whatsapp_status",
+            "status-key",
+            "foundation:Email_fixture",
+            "status-key",
+        )
+        .unwrap());
+        let item_iri = stable_iri("IngestionItem", &["whatsapp_status", "status-key"]);
+        let session_iri = stable_iri("IngestionSession", &["whatsapp_status", "status-key"]);
+        let initial_revision =
+            get_literal_property(&conn, &item_iri, "foundation:ingestionContentRevision")
+                .unwrap()
+                .unwrap();
+        Individual::new(&item_iri)
+            .add_property(
+                &mut conn,
+                "foundation:ingestionItemStatus",
+                vec![Object::Literal {
+                    value: "Completed".into(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                }],
+                "test",
+            )
+            .unwrap();
+        Individual::new(&item_iri)
+            .add_property(
+                &mut conn,
+                "foundation:ingestionSequence",
+                vec![Object::Integer(1)],
+                "test",
+            )
+            .unwrap();
+        Individual::new(&session_iri)
+            .add_property(
+                &mut conn,
+                "foundation:ingestionNextSequence",
+                vec![Object::Integer(2)],
+                "test",
+            )
+            .unwrap();
+        Individual::new("foundation:Email_fixture")
+            .add_property(
+                &mut conn,
+                "foundation:attachments",
+                vec![Object::Iri("foundation:File_media_fixture".into())],
+                "test",
+            )
+            .unwrap();
+
+        assert!(enqueue_source_item(
+            &mut conn,
+            "whatsapp_status",
+            "status-key",
+            "foundation:Email_fixture",
+            "status-key",
+        )
+        .unwrap());
+        let items = individuals_of_class(&conn, "foundation:IngestionItem").unwrap();
+        assert_eq!(items, vec![item_iri.clone()]);
+        assert_eq!(
+            get_literal_property(&conn, &item_iri, "foundation:ingestionItemStatus")
+                .unwrap()
+                .as_deref(),
+            Some("Pending")
+        );
+        assert_eq!(
+            get_literal_property(&conn, &item_iri, "foundation:ingestionSequence")
+                .unwrap()
+                .as_deref(),
+            Some("2")
+        );
+        assert_ne!(
+            get_literal_property(&conn, &item_iri, "foundation:ingestionContentRevision")
+                .unwrap()
+                .as_deref(),
+            Some(initial_revision.as_str())
+        );
+        assert!(!enqueue_source_item(
+            &mut conn,
+            "whatsapp_status",
+            "status-key",
+            "foundation:Email_fixture",
+            "status-key",
+        )
+        .unwrap());
+        assert_eq!(
+            get_literal_property(&conn, &session_iri, "foundation:ingestionNextSequence")
+                .unwrap()
+                .as_deref(),
+            Some("3")
+        );
+    }
+
+    #[test]
+    fn publication_source_has_generic_context_without_fabricated_conversation() {
+        let mut conn = test_connection();
+        Individual::new("foundation:TestActiveStatus")
+            .assert_without_icon(&mut conn, "foundation:Status", "Ativo", "test")
+            .unwrap();
+        crate::core_ontology::whatsapp::sync_schema(&mut conn).unwrap();
+        Individual::new("foundation:WhatsAppStatus_fixture")
+            .assert_without_icon(
+                &mut conn,
+                "foundation:WhatsAppStatus",
+                "Status de Ana",
+                "test",
+            )
+            .unwrap();
+        let descriptor = IngestionSourceDescriptor {
+            source_kind: "whatsapp_status",
+            source_type: "publication",
+            source_key: "status-key-1",
+            source_label: Some("Status de Ana"),
+            source_entity: Some("foundation:WhatsAppStatus_fixture"),
+            source_conversation: None,
+        };
+        assert!(enqueue_source_item_with_descriptor(
+            &mut conn,
+            &descriptor,
+            "foundation:WhatsAppStatus_fixture",
+            "status-key-1",
+        )
+        .unwrap());
+        let session = stable_iri("IngestionSession", &["whatsapp_status", "status-key-1"]);
+        let (source_iri, source_type, source_key, source_label) =
+            source_context(&conn, &session).unwrap();
+        assert_eq!(
+            source_iri.as_deref(),
+            Some("foundation:WhatsAppStatus_fixture")
+        );
+        assert_eq!(source_type.as_deref(), Some("publication"));
+        assert_eq!(source_key.as_deref(), Some("status-key-1"));
+        assert_eq!(source_label.as_deref(), Some("Status de Ana"));
+        assert_eq!(
+            get_literal_property(&conn, &session, "foundation:ingestionConversationKey").unwrap(),
+            None
+        );
+        assert_eq!(
+            get_literal_property(&conn, &session, "foundation:ingestionSourceType")
+                .unwrap()
+                .as_deref(),
+            Some("publication")
         );
     }
 

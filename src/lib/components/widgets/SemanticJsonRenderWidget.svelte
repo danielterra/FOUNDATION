@@ -1,16 +1,16 @@
 <script lang="ts">
   import { onDestroy, onMount, setContext } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
-  import { createEntitySubscription } from '$lib/realtime/subscriptions';
+  import { createEntitySubscription } from '#lib/realtime/subscriptions';
   import type { Spec } from '@json-render/core';
   import { JsonUIProvider, Renderer } from '@json-render/svelte';
   import WidgetContainer from './WidgetContainer.svelte';
-  import { Button } from '$lib/components/ui/button';
-  import { registry } from '$lib/json-render/semantic/registry';
-import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticSpecLoadError, isSemanticRequestCurrent, matchesSemanticRelatedRecordMembership, mergeTranscriptionPage, partitionSemanticComponentCompatibility, resolveSemanticRefreshSnapshot, resolveSemanticWidgetSource, resolveTranscriptionPageSort, semanticComponentContractVersionMap, semanticPaginationAdvanced, semanticWidgetEventAction, semanticWidgetLoadIdentity, shouldContinueSemanticPagination, shouldReloadSemanticTemplate, SEMANTIC_COMPONENT_CONTRACT_VERSIONS, type SemanticComponentCompatibility } from '$lib/json-render/semantic/runtimeSpec';
-  import { validateSemanticSpec } from '$lib/json-render/semantic/spec';
-  import type { SemanticBindingRequest } from '$lib/json-render/semantic/runtimeSpec';
-  import { onDevInvokeReady } from '$lib/devInvokeReadiness';
+  import { Button } from '#lib/components/ui/button';
+  import { registry } from '#lib/json-render/semantic/registry';
+import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticSpecLoadError, isSemanticRequestCurrent, matchesSemanticRelatedRecordMembership, mergeTranscriptionPage, partitionSemanticComponentCompatibility, resolveSemanticRefreshSnapshot, resolveSemanticWidgetSource, resolveTranscriptionPageSort, semanticComponentContractVersionMap, semanticPaginationAdvanced, semanticWidgetEventAction, semanticWidgetLoadIdentity, shouldContinueSemanticPagination, shouldReloadSemanticTemplate, SEMANTIC_COMPONENT_CONTRACT_VERSIONS, type SemanticComponentCompatibility } from '#lib/json-render/semantic/runtimeSpec';
+  import { validateSemanticSpec } from '#lib/json-render/semantic/spec';
+  import type { SemanticBindingRequest } from '#lib/json-render/semantic/runtimeSpec';
+  import { onDevInvokeReady } from '#lib/devInvokeReadiness';
   import {
     ENTITY_BINDING_CONTEXT,
     type BoundPropertyItem,
@@ -21,7 +21,7 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
     type SemanticFileAssetState,
     type SemanticRecordsPageState,
     type SemanticRecordsRow,
-  } from '$lib/json-render/semantic/entityBindingContext';
+  } from '#lib/json-render/semantic/entityBindingContext';
 
   type PropertyValue = {
     property: string;
@@ -141,7 +141,7 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
     get: (propertyIri) => bindingStates[propertyIri],
     loadMore: (propertyIri) => { void loadMoreProperty(propertyIri); },
     retry: (propertyIri) => { void loadProperty(propertyIri, true); },
-    openEntity: (iri) => { void import('$lib/blackboard').then(({ openEntity }) => openEntity(iri, conversationIri)); },
+    openEntity: (iri) => { void import('#lib/blackboard').then(({ openEntity }) => openEntity(iri, conversationIri)); },
     getRecords: (elementId) => recordsStates[elementId],
     loadRecords: (elementId, criteria, cursor) => { void loadRecordsPage(elementId, criteria, cursor); },
     retryRecords: (elementId) => {

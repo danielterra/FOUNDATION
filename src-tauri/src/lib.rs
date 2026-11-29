@@ -30,6 +30,7 @@ mod mcp;
 pub mod process_automation;
 pub mod realtime;
 pub mod whatsapp_store;
+pub mod write_priority;
 
 #[derive(serde::Serialize)]
 pub struct TripleData {
@@ -229,6 +230,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::initialize_app,
             commands::whatsapp__get_status,
+            commands::whatsapp__get_hub_snapshot,
+            commands::whatsapp__get_hub_conversations_page,
+            commands::whatsapp__get_hub_profile_images,
+            commands::whatsapp__get_hub_statuses_page,
+            commands::whatsapp__set_ingestion_paused,
             commands::whatsapp__reimport_message,
             commands::ingestion__get_active_progress,
             commands::whatsapp__get_saved_message_count,
@@ -380,13 +386,15 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .map(|app| {
-            app.run(|handle, event| {
+            app.run(|handle, event| match event {
+                tauri::RunEvent::Exit => {
+                    foundation_core::eavto::executor::shutdown_wal_checkpoint_workers();
+                }
                 #[cfg(target_os = "macos")]
-                if let tauri::RunEvent::Reopen {
+                tauri::RunEvent::Reopen {
                     has_visible_windows: false,
                     ..
-                } = event
-                {
+                } => {
                     if let Some(window) = handle.get_webview_window("main") {
                         if let Err(error) = window.show() {
                             eprintln!("failed to show Foundation window on app reopen: {error}");
@@ -395,6 +403,7 @@ pub fn run() {
                         }
                     }
                 }
+                _ => {}
             });
         });
 

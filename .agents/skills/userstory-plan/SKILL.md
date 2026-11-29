@@ -7,7 +7,7 @@ description: "Use when the user (PO) asks to plan a Foundation User Story (e.g. 
 
 ## Specialist guidance
 
-Include `.agents/guidance/architect.md` and `.agents/guidance/product-workflow.md` in the architect brief, plus `.agents/guidance/product-owner.md` for scope and story language. Include `.agents/guidance/developer-frontend-ux.md` in the UX brief when the story touches UI; include `.agents/guidance/ontology-modeling.md` for schema decisions and `ingestion.md` for ingestion or integration work.
+The primary Codex agent consults `.agents/guidance/product-owner.md` for scope/story language and confirms the explicit Feature/User Story IRI and recorded AC coverage before dispatch. Include `.agents/guidance/architect.md` and `.agents/guidance/product-workflow.md` in the architect brief. Include `.agents/guidance/developer-frontend-ux.md` in the UX brief when the story touches UI; include `.agents/guidance/ontology-modeling.md` for schema decisions and `ingestion.md` for ingestion or integration work.
 
 Skill que conduz uma `foundation:UserStory` da fase **Pendente** para **Planejado** dentro do ciclo de vida oficial:
 
@@ -25,6 +25,12 @@ Esta skill cobre apenas a transição **Pendente → Planejado**: ela exige que 
 ## Pré-requisitos
 
 A skill recebe a IRI da User Story como argumento (ex. `foundation:UserStory_1778074850125`). Se o usuário não informar, peça antes de prosseguir.
+
+## Gate obrigatório — requisito registrado antes do plano
+
+Antes de planejar, exija a IRI explícita da Feature ou US; se não foi fornecida, peça-a e não tente adivinhar. Confirme no grafo atual Feature → US → AC que o comportamento solicitado já está descrito e vinculado à US correta. Se o pedido acrescenta ou muda comportamento, o agente principal, como PO, atualiza a Feature/US/AC existente (ou cria o artefato estritamente necessário), lê de volta conteúdo, vínculos e status e só então prossegue. AC novo ou alterado permanece Pendente até QA provar o resultado. Mudança posterior a QA/Conclusão exige a US em Mudança Pendente antes do replanejamento. Não despache arquitetura ou desenvolvimento enquanto registro, vínculo ou status estiverem incertos.
+
+Este gate não cria trabalho de produto para comportamento exclusivo de uma aplicação configurada sobre o Foundation; nesse caso, siga a regra de escopo abaixo e altere apenas a ontologia/automação/widget daquela aplicação.
 
 ---
 

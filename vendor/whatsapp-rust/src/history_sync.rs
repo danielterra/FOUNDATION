@@ -1,10 +1,9 @@
-use crate::types::events::{Event, LazyHistorySync};
+use crate::types::events::LazyHistorySync;
 use bytes::Bytes;
 use futures::channel::oneshot;
-use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use wacore::history_sync::{
     HistoryMsgSecretRecordRef, HistoryMsgSecretRecordVisitor, TcTokenCandidate,
     process_history_sync_bytes_with_record_sink,
@@ -18,110 +17,122 @@ use crate::client::Client;
 
 const HISTORY_MSG_SECRET_SIZE: usize = wacore::reporting_token::MESSAGE_SECRET_SIZE;
 
-type HistorySyncAckKey = [u8; 32];
-
-pub(crate) struct PendingHistorySyncAck {
-    message_id: String,
-    decision: oneshot::Sender<bool>,
+pub(crate) struct HistorySyncDecision {
+    accepted: bool,
+    completion: oneshot::Sender<Result<(), String>>,
 }
 
-pub(crate) type HistorySyncAckRegistry =
-    Arc<async_lock::Mutex<HashMap<HistorySyncAckKey, VecDeque<PendingHistorySyncAck>>>>;
+pub(crate) struct HistorySyncAckRegistry {
+    sender: async_lock::Mutex<Option<async_channel::Sender<HistorySyncDelivery>>>,
+    next_token: AtomicU64,
+}
 
 pub(crate) fn new_history_sync_ack_registry() -> HistorySyncAckRegistry {
-    Arc::new(async_lock::Mutex::new(HashMap::new()))
+    HistorySyncAckRegistry {
+        sender: async_lock::Mutex::new(None),
+        next_token: AtomicU64::new(1),
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct HistorySyncDeliveryToken(u64);
+
+pub struct HistorySyncDelivery {
+    token: HistorySyncDeliveryToken,
+    payload: LazyHistorySync,
+    decision: oneshot::Sender<HistorySyncDecision>,
+}
+
+impl HistorySyncDelivery {
+    pub fn token(&self) -> HistorySyncDeliveryToken {
+        self.token
+    }
+    pub fn payload(&self) -> &LazyHistorySync {
+        &self.payload
+    }
+    pub async fn acknowledge(self) -> Result<(), String> {
+        self.settle(true).await
+    }
+    pub async fn reject(self) -> Result<(), String> {
+        self.settle(false).await
+    }
+    async fn settle(self, accepted: bool) -> Result<(), String> {
+        let (completion, result) = oneshot::channel();
+        self.decision
+            .send(HistorySyncDecision {
+                accepted,
+                completion,
+            })
+            .map_err(|_| {
+                "The history sync worker stopped before receiving its decision".to_string()
+            })?;
+        result.await.map_err(|_| "The history sync worker stopped before reporting the receipt outcome; delivery is unknown".to_string())?
+    }
+}
+
+pub struct HistorySyncReceiver(async_channel::Receiver<HistorySyncDelivery>);
+impl HistorySyncReceiver {
+    pub async fn recv(&self) -> Result<HistorySyncDelivery, async_channel::RecvError> {
+        self.0.recv().await
+    }
+}
+
 enum HistorySyncAckOutcome {
-    Acknowledged,
-    Rejected,
+    Decision(HistorySyncDecision),
     ConsumerDropped,
     Shutdown,
 }
 
-fn history_sync_ack_key(history: &LazyHistorySync) -> HistorySyncAckKey {
-    let mut digest = Sha256::new();
-    digest.update(history.sync_type().to_be_bytes());
-    digest.update(history.chunk_order().unwrap_or(u32::MAX).to_be_bytes());
-    digest.update(history.progress().unwrap_or(u32::MAX).to_be_bytes());
-    match history.peer_data_request_session_id() {
-        Some(request_id) => {
-            digest.update([1]);
-            digest.update((request_id.len() as u64).to_be_bytes());
-            digest.update(request_id.as_bytes());
-        }
-        None => digest.update([0]),
-    }
-    digest.update(history.compressed_bytes());
-    digest.finalize().into()
-}
-
-async fn resolve_history_sync_ack(
-    registry: &HistorySyncAckRegistry,
-    history: &LazyHistorySync,
-    accepted: bool,
-) -> Result<(), String> {
-    let key = history_sync_ack_key(history);
-    let pending = {
-        let mut pending_by_key = registry.lock().await;
-        let Some(queue) = pending_by_key.get_mut(&key) else {
-            return Err("No pending history sync receipt matches this payload".into());
-        };
-        let pending = queue
-            .pop_front()
-            .ok_or_else(|| "No pending history sync receipt matches this payload".to_string())?;
-        if queue.is_empty() {
-            pending_by_key.remove(&key);
-        }
-        pending
-    };
-
-    pending
-        .decision
-        .send(accepted)
-        .map_err(|_| "The history sync worker stopped before receiving its decision".into())
-}
-
-async fn remove_pending_history_sync_ack(
-    registry: &HistorySyncAckRegistry,
-    key: HistorySyncAckKey,
-    message_id: &str,
-) {
-    let mut pending_by_key = registry.lock().await;
-    let Some(queue) = pending_by_key.get_mut(&key) else {
-        return;
-    };
-    queue.retain(|pending| pending.message_id != message_id);
-    if queue.is_empty() {
-        pending_by_key.remove(&key);
-    }
-}
-
 async fn wait_for_history_sync_ack(
-    receiver: oneshot::Receiver<bool>,
+    receiver: oneshot::Receiver<HistorySyncDecision>,
     shutdown: impl Future<Output = ()>,
 ) -> HistorySyncAckOutcome {
     use futures::future::{Either, select};
-    match select(receiver, Box::pin(shutdown)).await {
-        Either::Left((Ok(true), _)) => HistorySyncAckOutcome::Acknowledged,
-        Either::Left((Ok(false), _)) => HistorySyncAckOutcome::Rejected,
-        Either::Left((Err(_), _)) => HistorySyncAckOutcome::ConsumerDropped,
-        Either::Right(((), _)) => HistorySyncAckOutcome::Shutdown,
+    match select(Box::pin(shutdown), receiver).await {
+        Either::Right((Ok(decision), _)) => HistorySyncAckOutcome::Decision(decision),
+        Either::Right((Err(_), _)) => HistorySyncAckOutcome::ConsumerDropped,
+        Either::Left(((), _)) => HistorySyncAckOutcome::Shutdown,
     }
 }
 
-impl Client {
-    /// Confirm a history-sync payload after the consumer has durably persisted
-    /// all of its messages. Only then is the protocol receipt sent to WhatsApp.
-    pub async fn acknowledge_history_sync(&self, history: &LazyHistorySync) -> Result<(), String> {
-        resolve_history_sync_ack(&self.history_sync_acknowledgements, history, true).await
-    }
+async fn complete_history_sync_decision(
+    decision: HistorySyncDecision,
+    receipt: impl Future<Output = Result<(), String>>,
+    shutdown: impl Future<Output = ()>,
+) {
+    use futures::future::{Either, select};
+    let result = if decision.accepted {
+        match select(Box::pin(shutdown), Box::pin(receipt)).await {
+            Either::Right((result, _)) => result,
+            Either::Left(((), _)) => {
+                Err("Shutdown interrupted receipt transmission; delivery is unknown".into())
+            }
+        }
+    } else {
+        Ok(())
+    };
+    let _ = decision.completion.send(result);
+}
 
-    /// Reject a history-sync payload after a parse or persistence failure. The
-    /// worker is released, but no protocol receipt is sent to WhatsApp.
-    pub async fn reject_history_sync(&self, history: &LazyHistorySync) -> Result<(), String> {
-        resolve_history_sync_ack(&self.history_sync_acknowledgements, history, false).await
+impl Client {
+    /// Register the unique bounded history-sync consumer before connecting.
+    pub async fn subscribe_history_sync(
+        &self,
+        capacity: usize,
+    ) -> Result<HistorySyncReceiver, String> {
+        if capacity == 0 {
+            return Err("History sync capacity must be positive".into());
+        }
+        if self.is_connected() {
+            return Err("Register the history sync consumer before connecting".into());
+        }
+        let mut current = self.history_sync_acknowledgements.sender.lock().await;
+        if current.as_ref().is_some_and(|sender| !sender.is_closed()) {
+            return Err("A history sync consumer is already registered".into());
+        }
+        let (sender, receiver) = async_channel::bounded(capacity);
+        *current = Some(sender);
+        Ok(HistorySyncReceiver(receiver))
     }
 }
 
@@ -330,16 +341,13 @@ impl Client {
                 message_id,
                 notification.notification.sync_type
             );
-            // Send receipt so the phone considers this chunk delivered and stops
-            // retrying. This intentionally diverges from WhatsApp Web's AB prop
-            // drop path (which sends no receipt) because bots will never process
-            // history, and without the receipt the phone would keep re-uploading
-            // blobs that will never be consumed.
-            self.send_protocol_receipt(
-                message_id,
-                crate::types::presence::ReceiptType::HistorySync,
-            )
-            .await;
+            // Explicit opt-in discards history and confirms it without persistence.
+            if let Err(error) = self
+                .send_protocol_receipt(message_id, crate::types::presence::ReceiptType::HistorySync)
+                .await
+            {
+                log::warn!("Failed to send skipped history receipt: {error}");
+            }
             return;
         }
 
@@ -360,9 +368,8 @@ impl Client {
         }
     }
 
-    /// Process history sync: decompress, extract internal data (tctokens,
-    /// pushname, nct_salt), then dispatch a single `Event::HistorySync`
-    /// with the full decompressed blob for on-demand consumer decoding.
+    /// Extract internal history metadata, then deliver the lazy payload to the
+    /// registered consumer for durable processing and receipt settlement.
     #[cfg(test)]
     pub(crate) async fn process_history_sync_task(
         self: &Arc<Self>,
@@ -452,10 +459,7 @@ impl Client {
         let mut secret_collector =
             HistorySecretSeedCollector::new(secret_seed_config, own_pn, own_lid);
 
-        // Always carry the compressed input through (a move, no copy or extra
-        // inflate); handler interest is evaluated at dispatch time below, so a
-        // handler that registers while a large blob is being parsed still gets
-        // the event instead of racing a pre-parse snapshot.
+        // Carry the compressed input through without an additional copy or inflate.
         // Small blobs (PushName, Recent): decode inline to avoid spawn_blocking overhead.
         // Large blobs: use blocking thread to avoid stalling the async runtime.
         const INLINE_THRESHOLD: usize = 256 * 1024;
@@ -552,11 +556,6 @@ impl Client {
                     .await;
                 }
 
-                // No interest pre-check: dispatch() evaluates handler interest
-                // against a single bus snapshot (and skips materializing the
-                // Arc when nobody listens), so deferring to it removes the
-                // check-to-dispatch race window entirely. Building the event
-                // is just a Bytes refcount move plus metadata.
                 if let Some(compressed) = sync_result.compressed_bytes {
                     let lazy_hs = LazyHistorySync::new(
                         compressed,
@@ -568,36 +567,81 @@ impl Client {
                     .with_peer_data_request_session_id(
                         notification.peer_data_request_session_id.take(),
                     );
-                    let ack_key = history_sync_ack_key(&lazy_hs);
-                    let (decision_tx, decision_rx) = oneshot::channel();
-                    {
-                        let mut pending_by_key = self.history_sync_acknowledgements.lock().await;
-                        pending_by_key.entry(ack_key).or_default().push_back(
-                            PendingHistorySyncAck {
-                                message_id: message_id.clone(),
-                                decision: decision_tx,
-                            },
-                        );
-                    }
-                    self.core
-                        .event_bus
-                        .dispatch(Event::HistorySync(Box::new(lazy_hs.clone())));
-
-                    match wait_for_history_sync_ack(decision_rx, self.shutdown_notifier.listen())
+                    let sender = self
+                        .history_sync_acknowledgements
+                        .sender
+                        .lock()
                         .await
+                        .clone();
+                    let Some(sender) = sender else {
+                        log::warn!("No history sync consumer; leaving page unacknowledged");
+                        return;
+                    };
+                    let token = match self.history_sync_acknowledgements.next_token.fetch_update(
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                        |value| value.checked_add(1),
+                    ) {
+                        Ok(value) => HistorySyncDeliveryToken(value),
+                        Err(_) => {
+                            log::error!("History sync delivery token space exhausted");
+                            return;
+                        }
+                    };
+                    let (decision_tx, decision_rx) = oneshot::channel();
+                    let delivery = HistorySyncDelivery {
+                        token,
+                        payload: lazy_hs,
+                        decision: decision_tx,
+                    };
+                    use futures::future::{Either, select};
+                    match select(
+                        Box::pin(sender.send(delivery)),
+                        Box::pin(self.shutdown_notifier.listen()),
+                    )
+                    .await
                     {
-                        HistorySyncAckOutcome::Acknowledged => {
-                            self.send_protocol_receipt(
-                                message_id.clone(),
-                                crate::types::presence::ReceiptType::HistorySync,
+                        Either::Left((Ok(()), _)) => {}
+                        Either::Left((Err(_), _)) | Either::Right(((), _)) => {
+                            log::warn!(
+                                "History sync consumer unavailable; leaving page unacknowledged"
+                            );
+                            return;
+                        }
+                    }
+                    let cancelled = async {
+                        let _ = select(
+                            Box::pin(sender.closed()),
+                            Box::pin(self.shutdown_notifier.listen()),
+                        )
+                        .await;
+                    };
+                    match wait_for_history_sync_ack(decision_rx, cancelled).await {
+                        HistorySyncAckOutcome::Decision(decision) => {
+                            if !decision.accepted {
+                                log::warn!(
+                                    "History sync {} was rejected by its consumer; leaving it unacknowledged",
+                                    message_id
+                                );
+                            }
+                            complete_history_sync_decision(
+                                decision,
+                                async {
+                                    self.send_protocol_receipt(
+                                        message_id.clone(),
+                                        crate::types::presence::ReceiptType::HistorySync,
+                                    )
+                                    .await
+                                },
+                                async {
+                                    let _ = select(
+                                        Box::pin(sender.closed()),
+                                        Box::pin(self.shutdown_notifier.listen()),
+                                    )
+                                    .await;
+                                },
                             )
                             .await;
-                        }
-                        HistorySyncAckOutcome::Rejected => {
-                            log::warn!(
-                                "History sync {} was rejected by its consumer; leaving it unacknowledged",
-                                message_id
-                            );
                         }
                         HistorySyncAckOutcome::ConsumerDropped => {
                             log::warn!(
@@ -612,12 +656,6 @@ impl Client {
                             );
                         }
                     }
-                    remove_pending_history_sync_ack(
-                        &self.history_sync_acknowledgements,
-                        ack_key,
-                        &message_id,
-                    )
-                    .await;
                 }
             }
             Some((Err(e), _)) => {
@@ -819,75 +857,339 @@ mod tests {
     use waproto::whatsapp as wa;
     use waproto::whatsapp::message::HistorySyncNotification;
 
-    #[tokio::test]
-    async fn history_sync_receipt_waits_for_consumer_commit_ack() {
-        let history = LazyHistorySync::new(Bytes::from_static(b"payload"), 7, 1, Some(2), Some(25));
-        let key = history_sync_ack_key(&history);
-        let registry = new_history_sync_ack_registry();
-        let (decision_tx, decision_rx) = oneshot::channel();
-        registry
-            .lock()
-            .await
-            .entry(key)
-            .or_default()
-            .push_back(PendingHistorySyncAck {
-                message_id: "history-message-1".into(),
-                decision: decision_tx,
-            });
+    async fn finish_test_history_sync(
+        client: &Arc<Client>,
+        id: &str,
+        notification: HistorySyncNotification,
+    ) -> LazyHistorySync {
+        let receiver = client.subscribe_history_sync(4).await.unwrap();
+        let worker = client.process_history_sync_task(id.to_string(), notification.into());
+        let consumer = async {
+            let delivery = receiver.recv().await.unwrap();
+            let payload = delivery.payload().clone();
+            delivery.reject().await.unwrap();
+            payload
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let (_, payload) = tokio::join!(worker, consumer);
+            payload
+        })
+        .await
+        .expect("history worker and test consumer must settle")
+    }
 
-        let receipt_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let receipt_sent_by_worker = receipt_sent.clone();
-        let mut worker = Box::pin(async move {
-            if wait_for_history_sync_ack(decision_rx, futures::future::pending()).await
-                == HistorySyncAckOutcome::Acknowledged
-            {
-                receipt_sent_by_worker.store(true, Ordering::SeqCst);
-            }
-        });
-
-        assert!(worker.as_mut().now_or_never().is_none());
-        assert!(!receipt_sent.load(Ordering::SeqCst));
-
-        resolve_history_sync_ack(&registry, &history, true)
-            .await
-            .expect("consumer commit acknowledgement should resolve the pending batch");
-        worker.await;
-        assert!(receipt_sent.load(Ordering::SeqCst));
+    fn test_delivery(token: u64) -> (HistorySyncDelivery, oneshot::Receiver<HistorySyncDecision>) {
+        let (decision, receiver) = oneshot::channel();
+        (
+            HistorySyncDelivery {
+                token: HistorySyncDeliveryToken(token),
+                payload: LazyHistorySync::new(Bytes::from_static(b"payload"), 7, 1, None, None),
+                decision,
+            },
+            receiver,
+        )
     }
 
     #[tokio::test]
-    async fn identical_history_payloads_have_separate_fifo_receipts() {
-        let first = LazyHistorySync::new(
-            Bytes::from_static(b"same payload"),
-            12,
-            1,
-            Some(3),
-            Some(40),
-        );
-        let second = first.clone();
-        let registry = new_history_sync_ack_registry();
-        let (first_tx, first_rx) = oneshot::channel();
-        let (second_tx, second_rx) = oneshot::channel();
-        let key = history_sync_ack_key(&first);
-        registry.lock().await.entry(key).or_default().extend([
-            PendingHistorySyncAck {
-                message_id: "first".into(),
-                decision: first_tx,
-            },
-            PendingHistorySyncAck {
-                message_id: "second".into(),
-                decision: second_tx,
-            },
-        ]);
+    async fn identical_deliveries_are_settled_by_owner_in_reverse_order() {
+        let (first, first_rx) = test_delivery(1);
+        let (second, second_rx) = test_delivery(2);
+        assert!(first.token() != second.token());
+        let worker = async {
+            let second_decision = second_rx.await.unwrap();
+            assert!(!second_decision.accepted);
+            second_decision.completion.send(Ok(())).unwrap();
+            let first_decision = first_rx.await.unwrap();
+            assert!(first_decision.accepted);
+            first_decision.completion.send(Ok(())).unwrap();
+        };
+        let consumer = async {
+            second.reject().await.unwrap();
+            first.acknowledge().await.unwrap();
+        };
+        futures::join!(worker, consumer);
+    }
 
-        resolve_history_sync_ack(&registry, &first, true)
+    #[tokio::test]
+    async fn receipt_outcome_waits_for_transport_and_reports_errors_and_shutdown() {
+        let (completion, mut result) = oneshot::channel();
+        let (transport_tx, transport_rx) = oneshot::channel::<Result<(), String>>();
+        let mut worker = Box::pin(complete_history_sync_decision(
+            HistorySyncDecision {
+                accepted: true,
+                completion,
+            },
+            async { transport_rx.await.unwrap() },
+            futures::future::pending(),
+        ));
+        assert!(worker.as_mut().now_or_never().is_none());
+        assert!(result.try_recv().unwrap().is_none());
+        transport_tx.send(Err("socket failed".into())).unwrap();
+        worker.await;
+        assert_eq!(result.await.unwrap().unwrap_err(), "socket failed");
+
+        let (completion, result) = oneshot::channel();
+        complete_history_sync_decision(
+            HistorySyncDecision {
+                accepted: true,
+                completion,
+            },
+            futures::future::pending(),
+            futures::future::ready(()),
+        )
+        .await;
+        assert!(
+            result
+                .await
+                .unwrap()
+                .unwrap_err()
+                .contains("delivery is unknown")
+        );
+
+        let (completion, result) = oneshot::channel();
+        complete_history_sync_decision(
+            HistorySyncDecision {
+                accepted: true,
+                completion,
+            },
+            async { Ok(()) },
+            futures::future::pending(),
+        )
+        .await;
+        assert_eq!(result.await.unwrap(), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn receipt_reject_and_cancel_are_explicit() {
+        let (delivery, rx) = test_delivery(1);
+        drop(delivery);
+        assert!(rx.await.is_err());
+        let (delivery, rx) = test_delivery(2);
+        drop(rx);
+        assert!(
+            delivery
+                .acknowledge()
+                .await
+                .unwrap_err()
+                .contains("stopped")
+        );
+        let (completion, result) = oneshot::channel();
+        complete_history_sync_decision(
+            HistorySyncDecision {
+                accepted: false,
+                completion,
+            },
+            async { panic!("rejected receipt must never be sent") },
+            futures::future::pending(),
+        )
+        .await;
+        assert_eq!(result.await.unwrap(), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn subscriber_is_unique_and_channel_is_bounded() {
+        let client =
+            crate::test_utils::create_test_client_with_name("history_unique_receiver").await;
+        assert!(client.subscribe_history_sync(0).await.is_err());
+        let receiver = client.subscribe_history_sync(1).await.unwrap();
+        assert!(client.subscribe_history_sync(1).await.is_err());
+        let sender = client
+            .history_sync_acknowledgements
+            .sender
+            .lock()
             .await
+            .clone()
             .unwrap();
-        resolve_history_sync_ack(&registry, &second, false)
-            .await
-            .unwrap();
-        assert_eq!(first_rx.await, Ok(true));
-        assert_eq!(second_rx.await, Ok(false));
+        let (first, _) = test_delivery(1);
+        let (second, _) = test_delivery(2);
+        assert!(sender.send(first).await.is_ok());
+        let mut blocked = Box::pin(sender.send(second));
+        assert!(blocked.as_mut().now_or_never().is_none());
+        drop(receiver);
+        assert!(blocked.await.is_err());
+        assert!(client.subscribe_history_sync(1).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn closing_consumer_aborts_wait_even_if_delivery_is_retained() {
+        let (sender, receiver) = async_channel::bounded::<HistorySyncDelivery>(1);
+        let (delivery, decision_rx) = test_delivery(1);
+        assert!(sender.send(delivery).await.is_ok());
+        let delivery = receiver.recv().await.unwrap();
+        drop(receiver);
+        assert!(matches!(
+            wait_for_history_sync_ack(decision_rx, sender.closed()).await,
+            HistorySyncAckOutcome::Shutdown
+        ));
+        assert!(delivery.acknowledge().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_decision_does_not_claim_delivery() {
+        let (delivery, rx) = test_delivery(1);
+        let mut consumer = Box::pin(delivery.acknowledge());
+        assert!(consumer.as_mut().now_or_never().is_none());
+        let decision = rx.await.unwrap();
+        assert!(decision.accepted);
+        drop(consumer);
+        assert!(
+            decision
+                .completion
+                .send(Err("delivery is unknown".into()))
+                .is_err()
+        );
+
+        let (delivery, rx) = test_delivery(3);
+        let (cancel, cancelled) = oneshot::channel::<()>();
+        let worker = async {
+            let decision = rx.await.unwrap();
+            complete_history_sync_decision(decision, futures::future::pending(), async {
+                let _ = cancelled.await;
+            })
+            .await;
+        };
+        let consumer = async {
+            let mut acknowledgement = Box::pin(delivery.acknowledge());
+            assert!(acknowledgement.as_mut().now_or_never().is_none());
+            cancel.send(()).unwrap();
+            assert!(
+                acknowledgement
+                    .await
+                    .unwrap_err()
+                    .contains("delivery is unknown")
+            );
+        };
+        futures::join!(worker, consumer);
+    }
+
+    #[tokio::test]
+    async fn history_worker_with_no_consumer_returns_without_ack() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client
+            .persistence_manager
+            .process_command(wacore::store::commands::DeviceCommand::SetId(Some(
+                "5511000000001:0@s.whatsapp.net".parse().unwrap(),
+            )))
+            .await;
+        client.set_skip_history_sync(false);
+        let history = wa::HistorySync {
+            sync_type: wa::history_sync::HistorySyncType::INITIAL_BOOTSTRAP,
+            ..Default::default()
+        };
+        let compressed = compress_history_sync(&history);
+        let notification = HistorySyncNotification {
+            file_length: Some(compressed.len() as u64),
+            sync_type: Some(wa::message::HistorySyncType::INITIAL_BOOTSTRAP),
+            initial_hist_bootstrap_inline_payload: Some(compressed),
+            ..Default::default()
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.process_history_sync_task("fixture".into(), notification.into()),
+        )
+        .await
+        .expect("worker must not block without a consumer");
+        assert!(transport.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn explicit_skip_emits_receipt_without_consumer() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client
+            .persistence_manager
+            .process_command(wacore::store::commands::DeviceCommand::SetId(Some(
+                "5511000000001:0@s.whatsapp.net".parse().unwrap(),
+            )))
+            .await;
+        client.set_skip_history_sync(true);
+        let notification = HistorySyncNotification::default();
+        client
+            .handle_history_sync("fixture".into(), notification.into())
+            .await;
+        assert_eq!(transport.sent().len(), 1);
+        let node = crate::test_utils::decode_sent_iq(&transport, 0).await;
+        assert_eq!(node.tag(), "receipt");
+    }
+
+    #[tokio::test]
+    async fn delivery_ack_waits_for_actual_mock_transport_receipt() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.set_connected_for_test(false);
+        client
+            .persistence_manager
+            .process_command(wacore::store::commands::DeviceCommand::SetId(Some(
+                "5511000000001:0@s.whatsapp.net".parse().unwrap(),
+            )))
+            .await;
+        client.set_skip_history_sync(false);
+        let receiver = client.subscribe_history_sync(1).await.unwrap();
+        client.set_connected_for_test(true);
+        let compressed = compress_history_sync(&wa::HistorySync {
+            sync_type: wa::history_sync::HistorySyncType::INITIAL_BOOTSTRAP,
+            ..Default::default()
+        });
+        let notification = HistorySyncNotification {
+            file_length: Some(compressed.len() as u64),
+            sync_type: Some(wa::message::HistorySyncType::INITIAL_BOOTSTRAP),
+            initial_hist_bootstrap_inline_payload: Some(compressed),
+            ..Default::default()
+        };
+        let worker = client.process_history_sync_task("fixture".into(), notification.into());
+        let consumer = async {
+            let delivery = receiver.recv().await.unwrap();
+            assert!(transport.sent().is_empty());
+            delivery.acknowledge().await.unwrap();
+            assert_eq!(transport.sent().len(), 1);
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(worker, consumer);
+        })
+        .await
+        .expect("history receipt must complete");
+        assert_eq!(
+            crate::test_utils::decode_sent_iq(&transport, 0).await.tag(),
+            "receipt"
+        );
+    }
+
+    #[tokio::test]
+    async fn identical_live_deliveries_settle_in_reverse_without_cross_ack() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.set_connected_for_test(false);
+        client
+            .persistence_manager
+            .process_command(wacore::store::commands::DeviceCommand::SetId(Some(
+                "5511000000001:0@s.whatsapp.net".parse().unwrap(),
+            )))
+            .await;
+        let receiver = client.subscribe_history_sync(2).await.unwrap();
+        client.set_connected_for_test(true);
+        let compressed = compress_history_sync(&wa::HistorySync {
+            sync_type: wa::history_sync::HistorySyncType::INITIAL_BOOTSTRAP,
+            ..Default::default()
+        });
+        let notification = HistorySyncNotification {
+            file_length: Some(compressed.len() as u64),
+            sync_type: Some(wa::message::HistorySyncType::INITIAL_BOOTSTRAP),
+            initial_hist_bootstrap_inline_payload: Some(compressed),
+            ..Default::default()
+        };
+        let first = client.process_history_sync_task("first".into(), notification.clone().into());
+        let second = client.process_history_sync_task("second".into(), notification.into());
+        let consumer = async {
+            let a = receiver.recv().await.unwrap();
+            let b = receiver.recv().await.unwrap();
+            assert!(a.token() != b.token());
+            b.reject().await.unwrap();
+            assert!(transport.sent().is_empty());
+            a.acknowledge().await.unwrap();
+            assert_eq!(transport.sent().len(), 1);
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(first, second, consumer);
+        })
+        .await
+        .expect("concurrent pages must settle");
     }
 
     fn compress_history_sync(history_sync: &wa::HistorySync) -> Vec<u8> {
@@ -1020,9 +1322,7 @@ mod tests {
             ..Default::default()
         };
 
-        client
-            .process_history_sync_task("HIST_SYNC_SECRET".to_string(), notification.into())
-            .await;
+        finish_test_history_sync(&client, "HIST_SYNC_SECRET", notification).await;
 
         let got = client
             .persistence_manager
@@ -1054,9 +1354,7 @@ mod tests {
             ..Default::default()
         };
 
-        client
-            .process_history_sync_task("HIST_SYNC_LID".to_string(), notification.into())
-            .await;
+        finish_test_history_sync(&client, "HIST_SYNC_LID", notification).await;
 
         assert_eq!(
             client
@@ -1093,18 +1391,7 @@ mod tests {
             ..Default::default()
         };
 
-        // Register a handler BEFORE the task so retain_blob is true.
-        let (handler, event_rx) = wacore::types::events::ChannelEventHandler::new();
-        client.core.event_bus.subscribe_handler(handler).detach();
-
-        client
-            .process_history_sync_task("HIST_LAZY_EVENT".to_string(), notification.into())
-            .await;
-
-        let event = event_rx.try_recv().expect("HistorySync event dispatched");
-        let Event::HistorySync(lazy) = &*event else {
-            panic!("expected HistorySync event, got {event:?}");
-        };
+        let lazy = finish_test_history_sync(&client, "HIST_LAZY_EVENT", notification).await;
 
         // The event carries the original compressed payload plus the exact
         // inflated size, and every consumption path works.
@@ -1168,9 +1455,7 @@ mod tests {
             ..Default::default()
         };
 
-        client
-            .process_history_sync_task("HIST_SYNC_BOT_SECRET".to_string(), notification.into())
-            .await;
+        finish_test_history_sync(&client, "HIST_SYNC_BOT_SECRET", notification).await;
 
         let backend = client.persistence_manager.backend();
         let primary = backend.get_msg_secret(chat, chat, parent_id).await.unwrap();
@@ -1281,9 +1566,7 @@ mod tests {
                 history_msg(chat, "RECENT_TEXT", &[0x22u8; 32], recent_ts, false),
             ],
         );
-        client
-            .process_history_sync_task("S1".to_string(), notification.into())
-            .await;
+        finish_test_history_sync(&client, "S1", notification).await;
 
         let backend = client.persistence_manager.backend();
         assert_eq!(
@@ -1316,9 +1599,7 @@ mod tests {
             chat,
             vec![history_msg(chat, "OLD_POLL", &[0x33u8; 32], ts, true)],
         );
-        client
-            .process_history_sync_task("S2".to_string(), notification.into())
-            .await;
+        finish_test_history_sync(&client, "S2", notification).await;
 
         assert_eq!(
             client
@@ -1344,9 +1625,7 @@ mod tests {
             chat,
             vec![history_msg(chat, "ANCIENT", &[0x44u8; 32], old_ts, false)],
         );
-        client
-            .process_history_sync_task("S3".to_string(), notification.into())
-            .await;
+        finish_test_history_sync(&client, "S3", notification).await;
 
         assert_eq!(
             client
@@ -1371,9 +1650,7 @@ mod tests {
             chat,
             vec![history_msg(chat, "ANY", &[0x55u8; 32], now - 60, false)],
         );
-        client
-            .process_history_sync_task("S4".to_string(), notification.into())
-            .await;
+        finish_test_history_sync(&client, "S4", notification).await;
 
         assert_eq!(
             client
@@ -1399,9 +1676,7 @@ mod tests {
             chat,
             vec![history_msg(chat, "RECENT", &[0x66u8; 32], msg_ts, false)],
         );
-        client
-            .process_history_sync_task("S5".to_string(), notification.into())
-            .await;
+        finish_test_history_sync(&client, "S5", notification).await;
 
         let backend = client.persistence_manager.backend();
         // Deadline is msg_ts + 30d ≈ now + 29d: a prune at "now" keeps it.
@@ -1459,9 +1734,7 @@ mod tests {
             chat,
             vec![history_msg(chat, "RECENT", &[0x77u8; 32], now - 60, false)],
         );
-        client
-            .process_history_sync_task("S6".to_string(), notification.into())
-            .await;
+        finish_test_history_sync(&client, "S6", notification).await;
 
         assert_eq!(
             client
@@ -1547,9 +1820,7 @@ mod tests {
                 ),
             ],
         );
-        client
-            .process_history_sync_task("SB".to_string(), notification.into())
-            .await;
+        finish_test_history_sync(&client, "SB", notification).await;
 
         let backend = client.persistence_manager.backend();
         assert_eq!(

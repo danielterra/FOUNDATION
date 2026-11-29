@@ -1,7 +1,7 @@
 <script>
 	import ThinkingDots from './ThinkingDots.svelte';
-	import { Button } from '$lib/components/ui/button';
-	import { Textarea } from '$lib/components/ui/textarea';
+	import { Button } from '#lib/components/ui/button';
+	import { Textarea } from '#lib/components/ui/textarea';
 
 	let {
 		inputText = $bindable(''),

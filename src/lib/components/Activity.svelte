@@ -1,5 +1,5 @@
 <script>
-	import { Card } from '$lib/components/ui/card';
+	import { Card } from '#lib/components/ui/card';
 	import ThinkingDots from './ThinkingDots.svelte';
 
 	let { message = '', progress = null } = $props();

@@ -1,8 +1,8 @@
 <script lang="ts">
   import { JsonUIProvider, Renderer } from '@json-render/svelte';
   import type { Spec } from '@json-render/core';
-  import { registry } from '$lib/json-render/semantic/registry';
-  import { validateSemanticSpec } from '$lib/json-render/semantic/spec';
+  import { registry } from '#lib/json-render/semantic/registry';
+  import { validateSemanticSpec } from '#lib/json-render/semantic/spec';
 
   let {
     label,

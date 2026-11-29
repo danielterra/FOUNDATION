@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { pageHeader } from '$lib/stores/pageHeader.svelte';
+  import { pageHeader } from '#lib/stores/pageHeader.svelte';
   import { onDestroy } from 'svelte';
   import type { Snippet } from 'svelte';
 

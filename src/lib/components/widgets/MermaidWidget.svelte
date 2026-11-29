@@ -2,11 +2,11 @@
   import { onMount, onDestroy } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
-  import { createEntitySubscription } from '$lib/realtime/subscriptions';
+  import { createEntitySubscription } from '#lib/realtime/subscriptions';
   import mermaid from 'mermaid';
   import WidgetContainer from './WidgetContainer.svelte';
-  import { Button } from '$lib/components/ui/button';
-  import { Textarea } from '$lib/components/ui/textarea';
+  import { Button } from '#lib/components/ui/button';
+  import { Textarea } from '#lib/components/ui/textarea';
 
   let { widgetId, entityId = '', conversationIri = null, windowState = 'normal', onWindowStateChange } = $props();
 

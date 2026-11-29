@@ -1,9 +1,9 @@
 <script>
   import { onMount, onDestroy } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
-  import { createEntitySubscription } from '$lib/realtime/subscriptions';
+  import { createEntitySubscription } from '#lib/realtime/subscriptions';
   import WidgetContainer from './WidgetContainer.svelte';
-  import { Input } from '$lib/components/ui/input';
+  import { Input } from '#lib/components/ui/input';
 
   let { widgetId, windowState = 'normal', onWindowStateChange } = $props();
 

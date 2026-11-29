@@ -5,6 +5,8 @@ Read before changing Rust/Tauri, ontology commands, storage, or platform integra
 ## Repository and backend architecture
 - ALWAYS treat the backend as Rust + Tauri under `src-tauri/`.
 - ALWAYS treat `foundation-core` as the separate public repo that owns the ontology engine (EAVTO, OWL, base ontology, and `foundation:*` vocabulary); it is infrastructure-agnostic and installable in other projects. Its `assets/ontology.sql` is embedded through `include_str!()` in its EAVTO connection module.
+- NEVER add new direct `rusqlite` dependencies, `rusqlite::Connection` access, or raw SQL access in the Foundation app. Existing app/runtime uses are legacy tracked for the planned v0.23 migration to foundation-core APIs.
+- ALWAYS keep renderer UI, semantic component manifests, `JsonRenderSpec`, and visual component contracts app-owned in Foundation. `foundation-core` owns generic ontology primitives only and must not package renderer/UI/catalog schemas or contracts in base Turtle or `assets/ontology.sql`; Foundation installs its schema and contracts locally through `core_ontology::semantic_catalog::sync_schema` before agent or widget creation.
 - ALWAYS treat the sibling `foundation-core` repository as an integral part of FOUNDATION work: review and update it when needed, test against its latest intended revision, commit its changes separately, then update and verify the app's pinned git revision.
 - ALWAYS upgrade and validate sibling `foundation-core` before aligning/updating its dependency in FOUNDATION; only then validate the app. Keep shared native-link crates (for example `rusqlite`/`libsqlite3-sys`) on compatible versions to avoid Cargo `links` conflicts.
 - ALWAYS consume `foundation-core` as a git dependency declared in `src-tauri/Cargo.toml`.
@@ -27,12 +29,14 @@ Read before changing Rust/Tauri, ontology commands, storage, or platform integra
 - ALWAYS consume frontend entity events via `createEntitySubscription` (`$lib/realtime/subscriptions`); call `setIris` (exact IRIs), `setPatterns` (collection views), `setCreationQueries` and `setSinceTx`/`replayMissed` — typically from a `$effect` — and `destroy()` in `onDestroy`. NEVER attach a raw `listen('entity-updated'/…)` in a component.
 
 - NEVER put application-specific domain rules, calculations, or presentation behavior in Foundation backend code; model them in the ontology and semantic widget. Backend changes for widgets MUST provide generic, cross-domain capabilities reusable by different applications, and the plan must state why existing generic APIs are insufficient.
+- ALWAYS protect a **Feature Widget** from permanent removal and ensure it idempotently on every blackboard; minimizing/repositioning is per-board presentation state, while its underlying Foundation capability/session remains shared. Keep this as Foundation-app behavior and do not move widget concepts into `foundation-core`.
 
 - ALWAYS inject storage identity at app boot via `foundation_core::paths::configure("Foundation","FOUNDATION.db","org.w3id.foundation")` (defaults Foundation) — `src-tauri/src/lib.rs` `.setup()`.
 - ALWAYS enforce: each layer imports ONLY from the layer directly below it. Skipping layers is a blocker.
 - ALWAYS keep the search reindex in the notify receiver UNCONDITIONAL — never gate it on subscriptions.
 
 ## Triple storage and immutability
+- ALWAYS use a transaction for the smallest complete domain unit that must be consistent: write all EAVTO facts for that unit atomically, commit, then yield the writer queue before the next unit. For bulk imports, split work at complete-unit boundaries (for example, one complete WhatsApp message), rather than wrapping a page or large batch in one transaction. Advance progress only after commit; acknowledge the source page only after all its units are durable. A failed unit rolls back without undoing earlier committed units, and replay must remain idempotent.
 - ALWAYS enforce **IMMUTABLE STORE** — Datomic-style append-only triples with monotonic `tx`; write a new triple with higher tx to update a value; NEVER `UPDATE` rows; `retracted=1` only to permanently delete a fact.
 - ALWAYS read literal lexical values from `object_value` when `object_type = 'literal'`.
 - ALWAYS interpret `object_datatype` as the literal datatype, such as `xsd:string`, `xsd:integer`, or `xsd:dateTime`.

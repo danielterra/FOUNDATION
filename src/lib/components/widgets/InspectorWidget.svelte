@@ -5,7 +5,7 @@
 
   import { invoke } from '@tauri-apps/api/core';
   import { convertFileSrc } from '@tauri-apps/api/core';
-  import { createEntitySubscription } from '$lib/realtime/subscriptions';
+  import { createEntitySubscription } from '#lib/realtime/subscriptions';
   import FilePreview from './inspector/FilePreview.svelte';
   import MetaFields from './inspector/MetaFields.svelte';
   import PropertyList from './inspector/PropertyList.svelte';
@@ -14,10 +14,10 @@
   import InspectorClassView from './inspector/InspectorClassView.svelte';
   import CriterionEvidencePanel from './inspector/CriterionEvidencePanel.svelte';
   import WidgetContainer from './WidgetContainer.svelte';
-  import { Button } from '$lib/components/ui/button';
-  import { Input } from '$lib/components/ui/input';
-  import * as Popover from '$lib/components/ui/popover';
-  import * as Tooltip from '$lib/components/ui/tooltip';
+  import { Button } from '#lib/components/ui/button';
+  import { Input } from '#lib/components/ui/input';
+  import * as Popover from '#lib/components/ui/popover';
+  import * as Tooltip from '#lib/components/ui/tooltip';
 
   let {
     entityId, widgetId, refreshKey = 0, windowState = 'normal',
@@ -1502,7 +1502,6 @@
 
   :global(.inspector-wrapper.editing .widget-header) {
     background: color-mix(in srgb, var(--color-interactive) 12%, var(--color-surface-1));
-    border-bottom-color: var(--color-interactive);
   }
 
   .locked-banner {
@@ -1585,16 +1584,16 @@
 
   :global(.inspector-wrapper .header-actions [data-slot="button"]),
   :global(.inspector-wrapper .header-actions .delete-trigger) {
-    color: var(--color-interactive);
+    color: var(--color-action);
   }
 
   :global(.inspector-wrapper .header-actions [data-slot="button"]:hover),
   :global(.inspector-wrapper .header-actions .delete-trigger:hover) {
-    color: var(--color-interactive-hover);
+    color: var(--color-action-hover);
   }
 
   :global(.inspector-wrapper .header-actions [data-slot="button"]:disabled) {
-    color: var(--color-interactive-disabled);
+    color: var(--color-action-disabled);
   }
 
   :global(.inspector-wrapper .header-actions .delete-trigger:hover) {
@@ -1605,8 +1604,8 @@
   :global([data-slot="button"].action-bar-btn) {
     gap: var(--spacing-control-internal);
     padding: var(--spacing-control-internal);
-    background: color-mix(in srgb, var(--color-interactive) 12%, transparent);
-    color: var(--color-interactive);
+    background: color-mix(in srgb, var(--color-action) 12%, transparent);
+    color: var(--color-action);
     font-family: var(--font-body);
     font-size: var(--type-label);
     height: auto;
@@ -1622,8 +1621,8 @@
   }
 
   :global([data-slot="button"].action-bar-btn:hover) {
-    background: color-mix(in srgb, var(--color-interactive) 22%, transparent);
-    color: var(--color-neutral-active);
+    background: color-mix(in srgb, var(--color-action) 22%, transparent);
+    color: var(--color-action-hover);
   }
 
   :global([data-slot="button"].action-bar-btn:disabled) {

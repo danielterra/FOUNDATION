@@ -1,6 +1,6 @@
 /* All @import statements must come first */
 @import '@material-symbols/font-400/outlined.css';
-@import '@fontsource/monaspace-krypton/400.css';
+@import '@fontsource/aldrich/400.css';
 
 /*
  * Resets e estilos globais em foundation-reset: menor prioridade

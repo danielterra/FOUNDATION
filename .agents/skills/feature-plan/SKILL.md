@@ -5,7 +5,7 @@ description: "Use when the user asks to plan a Foundation SoftwareFeature — or
 
 # Plan Software Feature
 
-Include `.agents/guidance/product-owner.md`, `product-workflow.md`, and `ontology-modeling.md` in the product-owner/architect context; follow `$userstory-plan` for each child story.
+The primary Codex agent consults `.agents/guidance/product-owner.md`, `product-workflow.md`, and `ontology-modeling.md` while verifying/updating product scope. Do not invoke a Product Owner subagent. Follow `$userstory-plan` for each child story.
 
 Skill que conduz uma `foundation:SoftwareFeature` da fase **Pendente** para **Planejado**, orquestrando o planejamento de todas as `foundation:UserStory` filhas.
 

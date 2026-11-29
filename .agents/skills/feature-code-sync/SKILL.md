@@ -5,7 +5,7 @@ description: "Use when the user asks to reconcile a Foundation SoftwareFeature w
 
 # Sync Software Feature with Code
 
-Include `.agents/guidance/product-owner.md`, `product-workflow.md`, and `ontology-modeling.md` for scope, story/AC reconciliation, and ontology readback; use `$product-integrity-audit` after synchronization.
+The primary Codex agent consults `.agents/guidance/product-owner.md`, `product-workflow.md`, and `ontology-modeling.md` for scope, story/AC reconciliation, and ontology readback; no Product Owner subagent is used. Use `$product-integrity-audit` after synchronization.
 
 Skill que **reconcilia** uma `foundation:SoftwareFeature` com o estado atual da base de código. O grafo (ontologia) e o código tendem a divergir ao longo do tempo — esta skill identifica o delta e atualiza o grafo para refletir a realidade do código.
 

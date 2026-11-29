@@ -1,7 +1,7 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core'
   import EntitySearchCombobox from './EntitySearchCombobox.svelte'
-  import { Button } from '$lib/components/ui/button'
+  import { Button } from '#lib/components/ui/button'
 
   let {
     excludeIris = [],
@@ -73,9 +73,9 @@
 
   :global([data-slot="button"].cancel-btn) {
     padding: 4px 8px;
-    height: auto;
+    min-height: var(--size-action-target-min);
     background: color-mix(in srgb, var(--color-neutral) 12%, transparent);
-    color: var(--color-neutral);
+    color: var(--color-action);
   }
 
   :global([data-slot="button"].cancel-btn:disabled) {

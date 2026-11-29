@@ -1,6 +1,6 @@
 <script lang="ts">
   import { inspectorIconSource, inspectorIconSymbol } from './iconSource';
-  import * as Collapsible from '$lib/components/ui/collapsible';
+  import * as Collapsible from '#lib/components/ui/collapsible';
 
   interface BacklinkEntity {
     iri: string;

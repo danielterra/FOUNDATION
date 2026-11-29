@@ -1,6 +1,6 @@
 <script>
-	import { Button } from '$lib/components/ui/button';
-	import chatgptLogo from '$lib/assets/providers/chatgpt-logo-white.svg';
+	import { Button } from '#lib/components/ui/button';
+	import chatgptLogo from '#lib/assets/providers/chatgpt-logo-white.svg';
 
 	let { errorMessage, onDismiss } = $props();
 	let usageLimitReached = $derived(/subscription_sharing_usage_(limit_exceeded|unavailable)|usage[_ ]limit/i.test(String(errorMessage ?? '')));

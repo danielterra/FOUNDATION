@@ -4,8 +4,8 @@
 	import { cubicOut } from 'svelte/easing';
 	import { invoke } from '@tauri-apps/api/core';
 	import { convertFileSrc } from '@tauri-apps/api/core';
-	import { Card } from '$lib/components/ui/card';
-	import { Button } from '$lib/components/ui/button';
+	import { Card } from '#lib/components/ui/card';
+	import { Button } from '#lib/components/ui/button';
 
 	let { onSelectResult } = $props();
 

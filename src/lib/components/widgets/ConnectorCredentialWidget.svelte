@@ -1,9 +1,9 @@
 <script>
   import { invoke } from '@tauri-apps/api/core';
   import WidgetContainer from './WidgetContainer.svelte';
-  import { Button } from '$lib/components/ui/button';
-  import * as Select from '$lib/components/ui/select';
-  import { Input } from '$lib/components/ui/input';
+  import { Button } from '#lib/components/ui/button';
+  import * as Select from '#lib/components/ui/select';
+  import { Input } from '#lib/components/ui/input';
 
   let { widgetId, entityId = '', windowState = 'normal', onWindowStateChange } = $props();
 
@@ -551,14 +551,14 @@
   }
 
   .secret-row :global([data-slot="button"]) {
-    color: var(--color-neutral);
+    color: var(--color-action);
     flex-shrink: 0;
     background: color-mix(in srgb, var(--color-white) 8%, transparent);
     border-radius: 0;
   }
 
   .secret-row :global([data-slot="button"]:hover) {
-    color: var(--color-neutral-active);
+    color: var(--color-action-hover);
     background: color-mix(in srgb, var(--color-white) 14%, transparent);
   }
 
@@ -599,12 +599,12 @@
   }
 
   :global(.scope-chip-remove) {
-    color: var(--color-interactive) !important;
+    color: var(--color-action) !important;
     opacity: 0.7;
     padding: 0 !important;
-    width: auto !important;
-    height: auto !important;
-    min-width: 0 !important;
+    width: var(--size-action-target-min) !important;
+    height: var(--size-action-target-min) !important;
+    min-width: var(--size-action-target-min) !important;
   }
 
   :global(.scope-chip-remove:hover) {
@@ -627,14 +627,14 @@
   }
 
   :global(.scope-add-btn) {
-    color: var(--color-interactive) !important;
-    background: color-mix(in srgb, var(--color-interactive) 20%, transparent) !important;
+    color: var(--color-action) !important;
+    background: color-mix(in srgb, var(--color-action) 20%, transparent) !important;
     border-radius: 0 !important;
     flex-shrink: 0;
   }
 
   :global(.scope-add-btn:hover:not(:disabled)) {
-    background: color-mix(in srgb, var(--color-interactive) 35%, transparent) !important;
+    background: color-mix(in srgb, var(--color-action) 35%, transparent) !important;
   }
 
   :global(.scope-add-btn .material-symbols-outlined) {

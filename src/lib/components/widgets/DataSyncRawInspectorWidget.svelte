@@ -2,7 +2,7 @@
   import { onDestroy } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import WidgetContainer from './WidgetContainer.svelte';
-  import { createEntitySubscription } from '$lib/realtime/subscriptions';
+  import { createEntitySubscription } from '#lib/realtime/subscriptions';
 
   let { widgetId, entityId, windowState = 'normal', onWindowStateChange }: {
     widgetId: string;
@@ -486,7 +486,7 @@
     cursor: pointer;
     border: none;
     background: color-mix(in srgb, var(--color-neutral) 10%, transparent);
-    color: var(--color-neutral);
+    color: var(--color-action);
     font-family: inherit;
     transition: background 100ms ease, color 100ms ease;
   }
@@ -585,15 +585,15 @@
     border-radius: var(--radius);
     border: none;
     background: color-mix(in srgb, var(--color-neutral) 10%, transparent);
-    color: var(--color-neutral);
+    color: var(--color-action);
     cursor: pointer;
     font-family: inherit;
     transition: background 100ms ease;
   }
 
   .pager-btn:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--color-interactive) 18%, transparent);
-    color: var(--color-interactive);
+    background: color-mix(in srgb, var(--color-action) 18%, transparent);
+    color: var(--color-action-hover);
   }
 
   .pager-btn:disabled {
@@ -881,16 +881,17 @@
     align-self: flex-start;
     font-size: 11px;
     font-weight: 600;
-    color: var(--color-interactive);
+    color: var(--color-action);
     background: none;
     border: none;
     padding: 0;
+    min-height: var(--size-action-target-min);
     cursor: pointer;
     font-family: inherit;
   }
 
   .expand-btn:hover {
-    color: var(--color-interactive-hover);
+    color: var(--color-action-hover);
   }
 
   /* ── Erro inline de retry ── */

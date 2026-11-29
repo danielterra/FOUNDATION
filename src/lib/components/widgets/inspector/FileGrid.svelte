@@ -1,7 +1,7 @@
 <script>
   import { convertFileSrc } from '@tauri-apps/api/core';
   import { openPath } from '@tauri-apps/plugin-opener';
-  import { Button } from '$lib/components/ui/button';
+  import { Button } from '#lib/components/ui/button';
 
   let { values, openEntityInspector } = $props();
 
@@ -100,7 +100,7 @@
   }
 
   :global([data-slot="button"].file-grid-card:hover) {
-    background: color-mix(in srgb, var(--color-white) 10%, transparent);
+    background: var(--color-action-hover-surface);
     transform: translateY(-1px);
   }
 

@@ -1,6 +1,6 @@
 <script lang="ts">
 	import type { HTMLLabelAttributes } from "svelte/elements";
-	import { cn, type WithElementRef } from "$lib/utils.js";
+	import { cn, type WithElementRef } from "#lib/utils.js";
 
 	type Props = WithElementRef<HTMLLabelAttributes>;
 

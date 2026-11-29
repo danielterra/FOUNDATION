@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 oxttl = "0.2.5"
 oxrdf = "0.3.5"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy, tick } from 'svelte'
   import { invoke } from '@tauri-apps/api/core'
-  import { createEntitySubscription, type EntityEvent } from '$lib/realtime/subscriptions'
+  import { createEntitySubscription, type EntityEvent } from '#lib/realtime/subscriptions'
   import MarkdownValue from '../inspector/MarkdownValue.svelte'
 
   type Cursor = { orderKey: number; iri: string }
@@ -397,8 +397,8 @@
   .period { display: flex; flex-wrap: wrap; align-items: end; gap: var(--spacing-inline-related); }
   .period label { display: grid; gap: var(--spacing-label-to-value); }
   .period input { min-height: var(--size-touch-target); padding: var(--space-1) var(--space-2); border: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); border-radius: var(--radius); background: var(--color-surface-2); color: var(--text-primary); color-scheme: dark; font: inherit; }
-  .apply, .load-more { min-height: var(--size-touch-target); padding: var(--space-1) var(--space-3); border: var(--size-hud-frame-line) solid var(--color-hud-line); border-radius: var(--radius); background: var(--color-surface-2); color: var(--color-interactive); cursor: pointer; font: inherit; font-size: var(--type-caption-compact); }
-  .apply:hover, .load-more:hover:not(:disabled) { background: color-mix(in srgb, var(--color-interactive) 12%, var(--color-surface-2)); }
+  .apply, .load-more { min-height: var(--size-touch-target); padding: var(--space-1) var(--space-3); border: var(--size-hud-frame-line) solid var(--color-hud-line); border-radius: var(--radius); background: var(--color-surface-2); color: var(--color-action); cursor: pointer; font: inherit; font-size: var(--type-caption-compact); }
+  .apply:hover, .load-more:hover:not(:disabled) { background: color-mix(in srgb, var(--color-action) 12%, var(--color-surface-2)); }
   .apply:focus-visible, .load-more:focus-visible, .execution-item:focus-visible, .step-toggle:focus-visible { outline: var(--size-toast-edge) solid var(--color-selection); outline-offset: var(--size-hud-frame-line); }
   .history-body { display: grid; grid-template-columns: minmax(220px, 0.34fr) minmax(0, 1fr); }
   .execution-list { display: flex; flex-direction: column; border-right: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); }
@@ -406,7 +406,7 @@
   .pagination-count { font-variant-numeric: tabular-nums; }
   .execution-items, .step-list { min-width: 0; }
   .execution-item { width: 100%; display: flex; align-items: start; gap: var(--spacing-inline-related); padding: var(--space-2) var(--space-3); border: 0; border-bottom: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); border-left: var(--size-toast-edge) solid transparent; background: transparent; color: inherit; text-align: left; cursor: pointer; }
-  .execution-item:hover { background: var(--color-surface-hover-subtle); }
+  .execution-item:hover { background: var(--color-action-hover-surface); }
   .execution-item.selected { border-left-color: var(--color-selection); background: var(--color-selection-subtle); }
   .status-icon, .execution-state { display: inline-flex; align-items: center; gap: var(--space-1); }
   .status-icon .material-symbols-outlined, .execution-state .material-symbols-outlined { font-size: var(--type-icon-medium); }
@@ -432,7 +432,7 @@
   .step-name { flex: 1; min-width: 0; font-size: var(--type-body-compact); overflow-wrap: anywhere; }
   .step-status { flex: 0 0 auto; display: inline-flex; align-items: center; gap: var(--spacing-label-to-value); font-size: var(--type-caption-compact); }
   .step-status .material-symbols-outlined { font-size: var(--type-icon-small); }
-  .disclosure { color: var(--text-secondary); font-size: var(--type-icon-medium); }
+  .disclosure { color: var(--color-action); font-size: var(--type-icon-medium); }
   .step-content { display: grid; gap: var(--spacing-field-group); padding: 0 0 var(--spacing-widget-inset) var(--spacing-section); }
   .data-block { min-width: 0; }
   .data-block h3 { margin: 0 0 var(--spacing-label-to-value); color: var(--text-secondary); font-size: var(--type-caption-compact); font-weight: 400; }

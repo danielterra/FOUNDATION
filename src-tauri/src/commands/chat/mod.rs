@@ -23,7 +23,7 @@ use crate::owl::{DbExecutor, Individual, Object};
 use base64::Engine as _;
 use tauri::{Emitter, Manager, State};
 
-use super::chat_storage::create_message;
+use super::chat_storage::create_user_message_with_blocks;
 pub use super::chat_storage::{create_user_message, load_conversation_history, ContentBlock};
 
 use cancellation::AiCancellationState as CancellationState;
@@ -263,16 +263,7 @@ pub async fn chat__send_and_reply(
                 text: content.clone(),
             });
         }
-        create_message(
-            &executor,
-            &conversation_id,
-            "user",
-            blocks,
-            None,
-            None,
-            None,
-        )
-        .await?
+        create_user_message_with_blocks(&executor, &conversation_id, blocks).await?
     } else {
         create_user_message(&executor, &conversation_id, &content).await?
     };
@@ -284,7 +275,7 @@ pub async fn chat__send_and_reply(
     if !camera_file_data.is_empty() || !existing_file_iris.is_empty() {
         let msg_iri = user_msg_iri.clone();
         executor
-            .write(move |conn| {
+            .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
                 let mut all_attachment_iris: Vec<String> = existing_file_iris;
                 for (file_iri, file_name, file_path) in camera_file_data {
                     let ind = Individual::new(&file_iri);

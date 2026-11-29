@@ -1,5 +1,9 @@
 // App-crate OWL façade: re-exports the ontology primitives from foundation-core.
-pub use foundation_core::eavto::query::{RelatedProjectionField, RelatedProjectionRow};
+pub use foundation_core::eavto::query::{
+    AsOfPageRow, BacklinkReference, RelatedCollectionCursor, RelatedCollectionField,
+    RelatedCollectionFieldKind, RelatedCollectionItem, RelatedCollectionPage,
+    RelatedCollectionValue, RelatedProjectionField, RelatedProjectionRow,
+};
 pub use foundation_core::owl::*;
 
 pub fn with_transaction<T, F>(conn: &mut Connection, operation: F) -> std::result::Result<T, String>
@@ -184,6 +188,23 @@ pub fn get_backlinks_page(
     .map_err(|error| error.to_string())
 }
 
+pub fn get_all_backlinks_page(
+    conn: &Connection,
+    object_iri: &str,
+    snapshot_tx: i64,
+    after: Option<(i64, String, String)>,
+    limit: usize,
+) -> std::result::Result<Vec<BacklinkReference>, String> {
+    foundation_core::eavto::query::get_all_backlinks_page(
+        conn,
+        object_iri,
+        snapshot_tx,
+        after,
+        limit,
+    )
+    .map_err(|error| error.to_string())
+}
+
 pub fn get_incoming_relation_page(
     conn: &Connection,
     target_iri: &str,
@@ -207,6 +228,58 @@ pub fn get_incoming_relation_page(
         total_count_hint,
         limit,
         snapshot_tx,
+    )
+    .map_err(|error| error.to_string())
+}
+
+pub fn get_related_collection_pages(
+    conn: &Connection,
+    parent_iris: &[String],
+    relation_predicate: &str,
+    direction: &str,
+    related_class_iri: &str,
+    order_by_predicate: &str,
+    order_direction: &str,
+    after_cursors: &[RelatedCollectionCursor],
+    fields: &[RelatedCollectionField],
+    limit_per_parent: usize,
+    snapshot_tx: i64,
+) -> std::result::Result<Vec<RelatedCollectionPage>, String> {
+    foundation_core::eavto::query::get_related_collection_pages(
+        conn,
+        parent_iris,
+        relation_predicate,
+        direction,
+        related_class_iri,
+        order_by_predicate,
+        order_direction,
+        after_cursors,
+        fields,
+        limit_per_parent,
+        snapshot_tx,
+    )
+    .map_err(|error| error.to_string())
+}
+
+pub fn page_as_of(
+    conn: &Connection,
+    membership_predicate: &str,
+    membership_object: &str,
+    snapshot_tx: i64,
+    order_predicate: &str,
+    limit: i64,
+    after: Option<(Option<i64>, &str)>,
+    extra_membership: Option<(&str, &str)>,
+) -> std::result::Result<Vec<foundation_core::eavto::query::AsOfPageRow>, String> {
+    foundation_core::eavto::query::page_as_of(
+        conn,
+        membership_predicate,
+        membership_object,
+        snapshot_tx,
+        order_predicate,
+        limit,
+        after,
+        extra_membership,
     )
     .map_err(|error| error.to_string())
 }
@@ -372,6 +445,18 @@ pub fn query_by_predicate_literal_value(
     value: &str,
 ) -> Result<QueryResult> {
     foundation_core::eavto::query::get_by_predicate_literal_value(conn, predicate, value)
+        .map(|result| QueryResult {
+            triples: result.triples,
+        })
+        .map_err(|error| OwlError::DatabaseError(error.to_string()))
+}
+
+pub fn query_by_predicate_literal_values(
+    conn: &Connection,
+    predicate: &str,
+    values: &[String],
+) -> Result<QueryResult> {
+    foundation_core::eavto::query::get_by_predicate_literal_values(conn, predicate, values)
         .map(|result| QueryResult {
             triples: result.triples,
         })

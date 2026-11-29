@@ -1,7 +1,7 @@
 <script>
   import { onDestroy } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
-  import { createEntitySubscription } from '$lib/realtime/subscriptions';
+  import { createEntitySubscription } from '#lib/realtime/subscriptions';
   import WidgetContainer from './WidgetContainer.svelte';
   import SafeHtmlFrame from './inspector/SafeHtmlFrame.svelte';
 

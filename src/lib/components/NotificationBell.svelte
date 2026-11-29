@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
-  import { createEntitySubscription } from '$lib/realtime/subscriptions';
-  import { Button } from '$lib/components/ui/button';
-  import { appState } from '$lib/appState.svelte';
+  import { createEntitySubscription } from '#lib/realtime/subscriptions';
+  import { Button } from '#lib/components/ui/button';
+  import { appState } from '#lib/appState.svelte';
 
   let pendingCount = $state(0);
   const entitySub = createEntitySubscription((event) => {

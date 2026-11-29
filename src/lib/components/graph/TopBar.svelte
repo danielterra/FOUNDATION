@@ -1,6 +1,6 @@
 <script>
-	import { Card } from '$lib/components/ui/card';
-	import { Button } from '$lib/components/ui/button';
+	import { Card } from '#lib/components/ui/card';
+	import { Button } from '#lib/components/ui/button';
 
 	let { onRecenter, onOpenSearch, screenName = 'Ontology Graph' } = $props();
 </script>

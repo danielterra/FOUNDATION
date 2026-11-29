@@ -5,12 +5,12 @@
 export const ssr = false;
 
 import posthog from 'posthog-js';
-import { PUBLIC_POSTHOG_KEY, PUBLIC_POSTHOG_HOST } from '$env/static/public';
 
 export const load = () => {
-  if (!PUBLIC_POSTHOG_KEY) return;
-  posthog.init(PUBLIC_POSTHOG_KEY, {
-    api_host: PUBLIC_POSTHOG_HOST || 'https://us.i.posthog.com',
+  const posthogKey = import.meta.env.PUBLIC_POSTHOG_KEY;
+  if (!posthogKey) return;
+  posthog.init(posthogKey, {
+    api_host: import.meta.env.PUBLIC_POSTHOG_HOST || 'https://us.i.posthog.com',
     defaults: '2026-01-30',
     person_profiles: 'identified_only',
     capture_pageview: false,

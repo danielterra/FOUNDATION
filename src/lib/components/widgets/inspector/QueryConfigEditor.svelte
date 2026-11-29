@@ -1,8 +1,8 @@
 <script>
   import { untrack } from 'svelte';
-  import { Input } from '$lib/components/ui/input';
-  import * as Select from '$lib/components/ui/select';
-  import { Button } from '$lib/components/ui/button';
+  import { Input } from '#lib/components/ui/input';
+  import * as Select from '#lib/components/ui/select';
+  import { Button } from '#lib/components/ui/button';
 
   let { value = '', onconfirm, oncancel, draftOnly = false, onDraftChange = null } = $props();
 

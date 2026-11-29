@@ -2,17 +2,17 @@
   import { invoke } from '@tauri-apps/api/core';
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
-  import ChatWindow from '$lib/components/ChatWindow.svelte';
-  import WidgetManager from '$lib/components/widgets/WidgetManager.svelte';
-  import Search from '$lib/components/graph/Search.svelte';
-  import SettingsPanel from '$lib/components/SettingsPanel.svelte';
-  import { Button } from '$lib/components/ui/button';
-  import NotificationBell from '$lib/components/NotificationBell.svelte';
-  import HeaderActions from '$lib/components/HeaderActions.svelte';
-  import ConversationBar from '$lib/components/ConversationBar.svelte';
-  import { createEntitySubscription } from '$lib/realtime/subscriptions';
-  import { appState } from '$lib/appState.svelte';
-  import { openEntity } from '$lib/blackboard';
+  import ChatWindow from '#lib/components/ChatWindow.svelte';
+  import WidgetManager from '#lib/components/widgets/WidgetManager.svelte';
+  import Search from '#lib/components/graph/Search.svelte';
+  import SettingsPanel from '#lib/components/SettingsPanel.svelte';
+  import { Button } from '#lib/components/ui/button';
+  import NotificationBell from '#lib/components/NotificationBell.svelte';
+  import HeaderActions from '#lib/components/HeaderActions.svelte';
+  import ConversationBar from '#lib/components/ConversationBar.svelte';
+  import { createEntitySubscription } from '#lib/realtime/subscriptions';
+  import { appState } from '#lib/appState.svelte';
+  import { openEntity } from '#lib/blackboard';
   import { fly } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
 
@@ -414,7 +414,7 @@
     justify-content: center;
     gap: var(--spacing-inline-related);
     color: var(--text-primary);
-    font-family: var(--font-mono);
+    font-family: var(--font-body);
     font-size: var(--type-label);
   }
 

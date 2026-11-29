@@ -3,6 +3,7 @@
 Read before managing the local app, logs, branch/release delivery, or CI configuration. The orchestrator must include this guide in DevOps briefs.
 
 ## Managed development server
+- ALWAYS when a task needs browser UI inspection, use Codex's integrated browser in the background at 1440×900 (laptop/MacBook reference); bring it forward only if the user asks to watch. Never use Safari or another standalone browser.
 - ALWAYS let Codex manage `foundation-dev` through PM2 and `.agents/skills/server-start`, `server-stop`, or `server-restart`; NEVER launch `npm run tauri dev` directly or run `pm2 restart`.
 - ALWAYS inspect recent logs and process state before restarting; restart only when evidence shows the server is failed, stuck, or unable to serve local app/MCP work.
 - ALWAYS kill processes only through managed skills and targeted orphan cleanup of `FOUNDATION.exe`; NEVER kill unrelated node or cargo processes.

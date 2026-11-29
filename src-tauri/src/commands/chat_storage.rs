@@ -99,7 +99,35 @@ pub async fn create_user_message(
     let blocks = vec![ContentBlock::Text {
         text: text.to_string(),
     }];
-    create_message(executor, conversation_id, "user", blocks, None, None, None).await
+    create_message_with_priority(
+        executor,
+        conversation_id,
+        "user",
+        blocks,
+        None,
+        None,
+        None,
+        crate::write_priority::USER_ACTION,
+    )
+    .await
+}
+
+pub async fn create_user_message_with_blocks(
+    executor: &DbExecutor,
+    conversation_id: &str,
+    blocks: Vec<ContentBlock>,
+) -> Result<String, String> {
+    create_message_with_priority(
+        executor,
+        conversation_id,
+        "user",
+        blocks,
+        None,
+        None,
+        None,
+        crate::write_priority::USER_ACTION,
+    )
+    .await
 }
 
 pub async fn create_user_message_raw(
@@ -109,7 +137,17 @@ pub async fn create_user_message_raw(
 ) -> Result<String, String> {
     let blocks: Vec<ContentBlock> = serde_json::from_str(content_json)
         .map_err(|e| format!("Failed to parse content JSON: {}", e))?;
-    create_message(executor, conversation_id, "user", blocks, None, None, None).await
+    create_message_with_priority(
+        executor,
+        conversation_id,
+        "user",
+        blocks,
+        None,
+        None,
+        None,
+        crate::write_priority::USER_ACTION,
+    )
+    .await
 }
 
 pub async fn create_assistant_message(
@@ -151,6 +189,29 @@ pub(crate) async fn create_message(
     stop_reason: Option<&str>,
     tokens: Option<(usize, usize, usize, usize)>,
 ) -> Result<String, String> {
+    create_message_with_priority(
+        executor,
+        conversation_id,
+        role,
+        blocks,
+        model,
+        stop_reason,
+        tokens,
+        crate::write_priority::DEFAULT,
+    )
+    .await
+}
+
+async fn create_message_with_priority(
+    executor: &DbExecutor,
+    conversation_id: &str,
+    role: &str,
+    blocks: Vec<ContentBlock>,
+    model: Option<&str>,
+    stop_reason: Option<&str>,
+    tokens: Option<(usize, usize, usize, usize)>,
+    priority: u8,
+) -> Result<String, String> {
     let timestamp = chrono::Utc::now().timestamp_millis();
     let message_iri = format!("foundation:AIConversationMessage_{}", timestamp);
 
@@ -163,7 +224,7 @@ pub(crate) async fn create_message(
     let stop_reason_opt = stop_reason.map(|s| s.to_string());
 
     executor
-        .write(move |conn| {
+        .write_with_priority(priority, move |conn| {
             // Build all triples in memory first, then insert in a single append_triples call.
             // This bypasses the OWL validation pipeline (has_prop + cardinality + domain/range
             // checks) that add_property runs per-property. For a brand-new IRI every check

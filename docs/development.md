@@ -109,6 +109,10 @@ npm run tauri:build:linux     # Linux x64
 
 ## Architecture Layers
 
+## Refactor planejado para v0.23 — remover rusqlite direto do Foundation app
+
+**Futuro / não implementado.** O objetivo é deixar `foundation-core` como fronteira única de persistência do Foundation app. A migração substituirá os usos atuais de `rusqlite::Connection` e SQL direto em `src-tauri/` e nos scripts por APIs públicas do core, mantendo no app a lógica específica do produto, incluindo ontologia app-owned e comportamento existente. O critério final é não haver dependência nem import de `rusqlite` nos crates do app. Esta seção registra o trabalho futuro; não muda a branch nem inicia essa migração.
+
 FOUNDATION is organized in three distinct layers, each with clear responsibilities:
 
 ```mermaid

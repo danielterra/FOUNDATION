@@ -32,10 +32,11 @@
 
 <script>
   import DOMPurify from 'dompurify';
-  import { invoke, convertFileSrc } from '@tauri-apps/api/core';
+  import { convertFileSrc } from '@tauri-apps/api/core';
   import { openUrl } from '@tauri-apps/plugin-opener';
   import { parseMarkdown, replaceRemoteImageTags } from './markdownPrivacy.js';
   import { inspectorIconSymbol } from './iconSource';
+  import { resolveEntityIris, watchEntityResolutions } from '#lib/ontologyReadRequests';
 
   let { value, openEntityInspector = null } = $props();
 
@@ -89,9 +90,20 @@
     const text = value ?? '';
     const matches = [...new Set([...text.matchAll(IRI_REGEX)].map(m => m[0]))];
     if (matches.length === 0) return;
-    invoke('entity__resolve_iris', { iris: matches })
-      .then(json => { iriResolutions = JSON.parse(json); })
-      .catch(() => {});
+    let active = true;
+    const updateResolutions = () => {
+      void resolveEntityIris(matches)
+        .then((resolved) => {
+          if (active) iriResolutions = resolved;
+        })
+        .catch(() => {});
+    };
+    const unwatch = watchEntityResolutions(matches, updateResolutions);
+    updateResolutions();
+    return () => {
+      active = false;
+      unwatch();
+    };
   });
 
   function safeIconSource(icon) {

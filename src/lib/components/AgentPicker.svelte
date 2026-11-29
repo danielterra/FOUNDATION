@@ -1,6 +1,6 @@
 <script>
 	import { convertFileSrc } from '@tauri-apps/api/core';
-	import { Button } from '$lib/components/ui/button';
+	import { Button } from '#lib/components/ui/button';
 
 	let {
 		agents = [],
@@ -106,7 +106,7 @@
 	}
 
 	:global([data-slot="button"].agent-row:hover:not(:disabled)) {
-		background: var(--accent);
+		background: var(--color-action-hover-surface);
 		color: var(--accent-foreground);
 	}
 

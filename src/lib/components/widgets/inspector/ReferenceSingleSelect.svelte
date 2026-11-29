@@ -2,7 +2,7 @@
   import { invoke } from '@tauri-apps/api/core'
   import { inspectorIconSource, inspectorIconSymbol } from './iconSource'
   import EntitySearchCombobox from './EntitySearchCombobox.svelte'
-  import { Button } from '$lib/components/ui/button'
+  import { Button } from '#lib/components/ui/button'
 
   let {
     propertyIri,

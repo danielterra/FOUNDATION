@@ -1,20 +1,20 @@
 <script lang="ts">
   import type { BaseComponentProps } from '@json-render/svelte';
-  import * as ButtonUI from '$lib/components/ui/button';
-  import { Input } from '$lib/components/ui/input';
-  import { Textarea } from '$lib/components/ui/textarea';
-  import { Label } from '$lib/components/ui/label';
-  import { Checkbox } from '$lib/components/ui/checkbox';
-  import { Badge } from '$lib/components/ui/badge';
-  import * as CardUI from '$lib/components/ui/card';
-  import * as CollapsibleUI from '$lib/components/ui/collapsible';
-  import * as DialogUI from '$lib/components/ui/dialog';
-  import * as PopoverUI from '$lib/components/ui/popover';
-  import * as SelectUI from '$lib/components/ui/select';
-  import * as RadioGroupUI from '$lib/components/ui/radio-group';
-  import * as ToggleGroupUI from '$lib/components/ui/toggle-group';
-  import * as AlertDialogUI from '$lib/components/ui/alert-dialog';
-  import * as TooltipUI from '$lib/components/ui/tooltip';
+  import * as ButtonUI from '#lib/components/ui/button';
+  import { Input } from '#lib/components/ui/input';
+  import { Textarea } from '#lib/components/ui/textarea';
+  import { Label } from '#lib/components/ui/label';
+  import { Checkbox } from '#lib/components/ui/checkbox';
+  import { Badge } from '#lib/components/ui/badge';
+  import * as CardUI from '#lib/components/ui/card';
+  import * as CollapsibleUI from '#lib/components/ui/collapsible';
+  import * as DialogUI from '#lib/components/ui/dialog';
+  import * as PopoverUI from '#lib/components/ui/popover';
+  import * as SelectUI from '#lib/components/ui/select';
+  import * as RadioGroupUI from '#lib/components/ui/radio-group';
+  import * as ToggleGroupUI from '#lib/components/ui/toggle-group';
+  import * as AlertDialogUI from '#lib/components/ui/alert-dialog';
+  import * as TooltipUI from '#lib/components/ui/tooltip';
 
   type RenderProps = BaseComponentProps<Record<string, unknown>> & { componentType: string };
 

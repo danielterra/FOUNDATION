@@ -1,7 +1,7 @@
 <script lang="ts">
-	import { Button } from '$lib/components/ui/button';
-	import { Input } from '$lib/components/ui/input';
-	import * as Select from '$lib/components/ui/select';
+	import { Button } from '#lib/components/ui/button';
+	import { Input } from '#lib/components/ui/input';
+	import * as Select from '#lib/components/ui/select';
 
 	type Model = {
 		id: string;
@@ -417,13 +417,13 @@
 	.selected-note span { color: var(--text-body); }
 	.model-list { display: grid; gap: var(--space-2); max-height: 34rem; overflow-y: auto; padding-inline-end: var(--space-1); }
 	.model-option { display: grid; gap: var(--space-2); width: 100%; min-width: 0; padding: var(--spacing-widget-inset); border: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); border-radius: var(--radius); background: var(--color-surface-1); color: var(--text-body); text-align: start; cursor: pointer; transition: border-color 140ms ease, background-color 140ms ease; }
-	.model-option:hover { border-color: var(--color-hud-line); background: var(--color-surface-2); }
+	.model-option:hover { border-color: var(--color-hud-line); background: var(--color-action-hover-surface); }
 	.model-option:focus-visible { outline: var(--size-hud-frame-line) solid var(--color-interactive); outline-offset: 2px; }
 	.model-option.selected { border-color: var(--color-interactive); background: var(--color-surface-2); }
 	.model-title-row { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-2); flex-wrap: wrap; }
 	.model-name { color: var(--text-body); font-size: var(--type-title); line-height: var(--line-height-body); overflow-wrap: anywhere; }
 	.model-publisher-row { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: var(--space-1) var(--space-3); }
-	.model-publisher { color: var(--text-body); font-family: var(--font-mono); font-size: var(--type-body-compact); overflow-wrap: anywhere; }
+	.model-publisher { color: var(--text-body); font-family: var(--font-body); font-size: var(--type-body-compact); overflow-wrap: anywhere; }
 	.model-id { color: var(--text-secondary); font-family: var(--font-mono); font-size: var(--type-label); overflow-wrap: anywhere; }
 	.selection-state { display: inline-flex; align-items: center; gap: var(--space-1); color: var(--color-interactive); font-size: var(--type-label); }
 	.selection-state .material-symbols-outlined { font-size: var(--type-body); }

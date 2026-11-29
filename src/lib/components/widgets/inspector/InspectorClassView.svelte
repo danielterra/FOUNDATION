@@ -3,8 +3,8 @@
   import DisjointSelect from './DisjointSelect.svelte';
   import ProcessSelect from './ProcessSelect.svelte';
   import OntologyEntityReferenceChip from './OntologyEntityReferenceChip.svelte';
-  import * as AlertDialog from '$lib/components/ui/alert-dialog';
-  import { Button } from '$lib/components/ui/button';
+  import * as AlertDialog from '#lib/components/ui/alert-dialog';
+  import { Button } from '#lib/components/ui/button';
 
   let {
     entityData,

@@ -1,7 +1,7 @@
 <script>
   import { invoke } from '@tauri-apps/api/core';
   import { onMount } from 'svelte';
-  import { Button } from '$lib/components/ui/button';
+  import { Button } from '#lib/components/ui/button';
 
   let {
     nodeIri,
@@ -179,7 +179,7 @@
 
   :global([data-slot="button"].result .material-symbols-outlined) {
     font-size: 16px;
-    color: var(--color-interactive);
+    color: var(--color-action);
   }
 
   .result-label {

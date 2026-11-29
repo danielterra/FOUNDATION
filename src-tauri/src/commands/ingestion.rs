@@ -7,6 +7,10 @@ use tauri::{AppHandle, Manager};
 pub struct IngestionProgressSnapshot {
     session_iri: String,
     batch_iri: Option<String>,
+    source_iri: Option<String>,
+    source_type: Option<String>,
+    source_key: Option<String>,
+    source_label: Option<String>,
     source_conversation_iri: Option<String>,
     conversation_label: Option<String>,
     stage: String,
@@ -50,11 +54,14 @@ pub async fn ingestion__get_active_progress(
                     .and_then(|value| value.parse::<i64>().ok());
                 let next_sequence = literal("foundation:ingestionNextSequence")
                     .and_then(|value| value.parse::<i64>().ok());
+                let (source_iri, source_type, source_key, source_label) =
+                    crate::core_ontology::ingestion::source_context(conn, &session_iri)?;
                 let (source_conversation_iri, conversation_label) =
-                    crate::core_ontology::ingestion::source_conversation_context(
-                        conn,
-                        &session_iri,
-                    )?;
+                    if source_type.as_deref() == Some("conversation") {
+                        (source_iri.clone(), source_label.clone())
+                    } else {
+                        (None, None)
+                    };
 
                 let active_batches = Individual::find_by_class_and_properties(
                     conn,
@@ -85,10 +92,10 @@ pub async fn ingestion__get_active_progress(
                         let total = next_sequence - 1;
                         match batch_end {
                             Some(end) => format!(
-                                "{cursor} de {total} itens confirmados nesta conversa; lote atual: {}–{end}.",
+                                "{cursor} de {total} itens confirmados nesta origem; lote atual: {}–{end}.",
                                 cursor + 1
                             ),
-                            None => format!("{cursor} de {total} itens confirmados nesta conversa."),
+                            None => format!("{cursor} de {total} itens confirmados nesta origem."),
                         }
                     }
                     _ => literal("foundation:ingestionProgressDetail")
@@ -98,6 +105,10 @@ pub async fn ingestion__get_active_progress(
                 snapshots.push(IngestionProgressSnapshot {
                     session_iri,
                     batch_iri,
+                    source_iri,
+                    source_type,
+                    source_key,
+                    source_label,
                     source_conversation_iri,
                     conversation_label,
                     stage: literal("foundation:ingestionProgressStage")

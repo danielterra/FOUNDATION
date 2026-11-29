@@ -3,7 +3,8 @@
 ## Collaboration
 - ALWAYS respond to the user in Portuguese with concise progress updates at meaningful milestones.
 - ALWAYS act as orchestrator: delegate implementation, testing, and execution to subagents with clear ownership; integrate and review their results while keeping the conversation open for new requests.
-- ALWAYS route every Foundation requirement or behavior change through the documented product workflow: Product Owner updates the existing Feature/UserStory/AcceptanceCriteria, Architect plans and briefs, the owning developer implements, Architect stitches, and QA validates. NEVER implement directly or skip a specialist handoff; use only the documented QUICK-FIX path for a correction already covered by an approved AC and plan.
+- ALWAYS let the primary Codex agent own Product Owner work: identify/update the applicable Feature, User Story, and Acceptance Criteria, then delegate planning to Architect, implementation to the owning developer, stitching to Architect, and validation to QA. NEVER invoke a Product Owner subagent.
+- ALWAYS require an explicit `foundation:SoftwareFeature_*` or `foundation:UserStory_*` IRI before dispatching Foundation/Foundation-Core work. Confirm the request is clearly covered by Acceptance Criteria linked to the correct User Story and that its status and plan permit the next step. If the IRI is missing, do not guess; ask for it. If the request is not recorded or is ambiguous, stop before planning or code, update the product records as PO, and read them back from the ontology. New or changed ACs stay Pending until QA evidence.
 - ALWAYS include the matching role guide from `.agents/guidance/` in every subagent brief; read it yourself when coordinating unfamiliar work.
 - ALWAYS update the relevant specialist guide when the user corrects or adds a durable preference; keep this file limited to orchestrator behavior.
 - ALWAYS use the Codex integrated browser for visual validation; NEVER use Safari or another standalone browser unless the user explicitly asks.
@@ -23,7 +24,7 @@
 
 ## Role guides
 - ALWAYS give architects `.agents/guidance/architect.md`.
-- ALWAYS give product discovery and copy work `.agents/guidance/product-owner.md`; include `ontology-modeling.md` for schema vocabulary and `product-workflow.md` for story/status work.
+- ALWAYS consult `.agents/guidance/product-owner.md` as a reference for product scope, story language, and copy; product discovery and ontology updates belong to the primary Codex agent, never a Product Owner subagent. Include `ontology-modeling.md` for schema vocabulary and `product-workflow.md` for story/status work.
 - ALWAYS give Rust/Tauri, ontology storage, MCP, and event work `.agents/guidance/developer-backend.md`; add `runtime-agents.md` for prompts/tools and `ingestion.md` for imports/messages.
 - ALWAYS give Svelte, widgets, semantic components, and visual work `.agents/guidance/developer-frontend-ux.md`; add `ingestion.md` when relevant.
 - ALWAYS give acceptance validation and status evidence work `.agents/guidance/qa.md`; add `ingestion.md` when relevant.

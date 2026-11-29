@@ -31,6 +31,12 @@ Esta skill cobre **Planejado → Em Progresso → Em Validação (QA)**. A trans
 
 A skill recebe a IRI da User Story como argumento (ex. `foundation:UserStory_1778074850125`). Se o usuário não informar, peça antes de prosseguir.
 
+## Gate obrigatório — nenhum desenvolvimento fora do produto registrado
+
+Antes de qualquer despacho, exija a IRI explícita da Feature ou User Story; se ausente, peça-a e não adivinhe. Confronte o pedido atual com a Feature, a US, todos os ACs vinculados e o plano aprovado, lendo-os pela ontologia e confirmando os status. O pedido só pode seguir se estiver coberto explicitamente por AC(s) vinculados à US correta. Se trouxer requisito novo/alterado ou revelar lacuna de escopo, pare a execução; o agente principal, como PO, atualiza os artefatos, lê de volta textos, relações e status e usa `$userstory-plan` para replanejamento. Não escreva código, não mude status e não acione desenvolvedores enquanto esse gate não passar.
+
+O único atalho é QUICK-FIX para corrigir uma violação comprovada de AC já aprovado e coberta pelo plano vigente. QUICK-FIX não pode introduzir requisito, comportamento, arquitetura, modelo de dados ou postura de segurança novos. Em qualquer outro caso, siga o fluxo completo PO (agente principal) → Architect/UX quando aplicável → desenvolvedor dono da fatia → Architect costura → QA. QA registra evidência e atualiza/readback dos status de cada AC e da US; implementação ou changelog nunca substituem validação.
+
 ---
 
 ## Caminho rápido — correção dentro de escopo aprovado

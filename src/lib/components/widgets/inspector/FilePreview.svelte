@@ -1,7 +1,7 @@
 <script>
   import { convertFileSrc } from '@tauri-apps/api/core';
   import { openPath } from '@tauri-apps/plugin-opener';
-  import { Button } from '$lib/components/ui/button';
+  import { Button } from '#lib/components/ui/button';
 
   let { entityData } = $props();
 
@@ -197,7 +197,7 @@
     width: 28px;
     height: 28px;
     padding: 0;
-    color: var(--color-interactive);
+    color: var(--color-action);
     flex-shrink: 0;
   }
 

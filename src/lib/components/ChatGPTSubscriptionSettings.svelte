@@ -2,10 +2,10 @@
 	import { onDestroy, onMount } from 'svelte';
 	import { invoke } from '@tauri-apps/api/core';
 	import { listen } from '@tauri-apps/api/event';
-	import { Button } from '$lib/components/ui/button';
-	import { Input } from '$lib/components/ui/input';
-	import * as Dialog from '$lib/components/ui/dialog';
-	import chatgptLogo from '$lib/assets/providers/chatgpt-logo-white.svg';
+	import { Button } from '#lib/components/ui/button';
+	import { Input } from '#lib/components/ui/input';
+	import * as Dialog from '#lib/components/ui/dialog';
+	import chatgptLogo from '#lib/assets/providers/chatgpt-logo-white.svg';
 
 	let {
 		serviceIri = '',

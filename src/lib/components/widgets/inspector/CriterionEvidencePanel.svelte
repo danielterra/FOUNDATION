@@ -1,9 +1,9 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
-  import { Button } from '$lib/components/ui/button';
-  import { Label } from '$lib/components/ui/label';
-  import * as RadioGroup from '$lib/components/ui/radio-group';
-  import { Textarea } from '$lib/components/ui/textarea';
+  import { Button } from '#lib/components/ui/button';
+  import { Label } from '#lib/components/ui/label';
+  import * as RadioGroup from '#lib/components/ui/radio-group';
+  import { Textarea } from '#lib/components/ui/textarea';
 
   interface ValidationCursor {
     createdAtJulianDay: number;

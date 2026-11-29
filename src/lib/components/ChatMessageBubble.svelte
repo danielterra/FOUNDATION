@@ -4,10 +4,10 @@
 	import { openPath } from '@tauri-apps/plugin-opener';
 	import { marked } from 'marked';
 	import { onMount, onDestroy } from 'svelte';
-	import { formatLocalizedDateTime, formatRelativeTime as formatLocalizedRelativeTime } from '$lib/utils/dateFormatters';
-	import { modal } from '$lib/stores/modal';
+	import { formatLocalizedDateTime, formatRelativeTime as formatLocalizedRelativeTime } from '#lib/utils/dateFormatters';
+	import { modal } from '#lib/stores/modal';
 	import MarkdownValue from './widgets/inspector/MarkdownValue.svelte';
-	import { Button } from '$lib/components/ui/button';
+	import { Button } from '#lib/components/ui/button';
 
 	marked.setOptions({ breaks: true, gfm: true });
 

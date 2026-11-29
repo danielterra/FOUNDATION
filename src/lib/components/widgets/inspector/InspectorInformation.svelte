@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
-  import { validateSemanticSpec } from '$lib/json-render/semantic/spec';
+  import { validateSemanticSpec } from '#lib/json-render/semantic/spec';
 
   let { title, role = 'supporting', priority = 'supporting', active = true, children }: {
     title: string;

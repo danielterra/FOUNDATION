@@ -1,6 +1,6 @@
 <script lang="ts">
   import WindowControls from './WindowControls.svelte';
-  import { pageHeader } from '$lib/stores/pageHeader.svelte';
+  import { pageHeader } from '#lib/stores/pageHeader.svelte';
 </script>
 
 <header class="app-header" data-tauri-drag-region>

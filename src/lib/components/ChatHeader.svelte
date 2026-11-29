@@ -1,6 +1,6 @@
 <script>
 	import AgentPicker from './AgentPicker.svelte';
-	import { Button } from '$lib/components/ui/button';
+	import { Button } from '#lib/components/ui/button';
 	import { convertFileSrc } from '@tauri-apps/api/core';
 
 	let {

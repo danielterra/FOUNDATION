@@ -1,13 +1,13 @@
 <script>
 	import { onMount } from 'svelte';
 	import { invoke } from '@tauri-apps/api/core';
-	import InfiniteCanvas from '$lib/components/canvas/InfiniteCanvas.svelte';
-	import DraggablePanel from '$lib/components/canvas/DraggablePanel.svelte';
-	import EntityInspectorPanel from '$lib/components/graph/EntityInspectorPanel.svelte';
-	import Search from '$lib/components/graph/Search.svelte';
-	import SetupWizard from '$lib/components/SetupWizard.svelte';
-	import { calculateGraphLayout, extractRelationships, calculateBoundingBox } from '$lib/utils/graphLayout';
-	import { Button } from '$lib/components/ui/button';
+	import InfiniteCanvas from '#lib/components/canvas/InfiniteCanvas.svelte';
+	import DraggablePanel from '#lib/components/canvas/DraggablePanel.svelte';
+	import EntityInspectorPanel from '#lib/components/graph/EntityInspectorPanel.svelte';
+	import Search from '#lib/components/graph/Search.svelte';
+	import SetupWizard from '#lib/components/SetupWizard.svelte';
+	import { calculateGraphLayout, extractRelationships, calculateBoundingBox } from '#lib/utils/graphLayout';
+	import { Button } from '#lib/components/ui/button';
 
 	let canvasComponent = $state();
 	let showSetupWizard = $state(false);
