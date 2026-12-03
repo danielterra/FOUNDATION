@@ -21,6 +21,9 @@
  */
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
+import { onDevInvokeReady } from '#lib/devInvokeReadiness';
+import { createPredicateSubscriptionSync } from '#lib/realtime/predicateSubscriptionSync';
+import { createListenerLifecycle } from '#lib/realtime/listenerLifecycle';
 
 export type EntityEventType = 'updated' | 'referenced' | 'deleted' | 'joined-set';
 
@@ -31,6 +34,10 @@ export interface EntityEvent {
   changedPredicates?: string[];
   /** tx monotonic clock value from the triple store — present when the backend carries it. */
   tx?: number;
+  /** Broad invalidation or reconnection requires replay and snapshot reconciliation. */
+  replayRequired?: boolean;
+  /** A reconnected bridge invalidates in-flight snapshots. */
+  connectionReset?: boolean;
   /** For `joined-set`: the class, predicate and objectValue that matched. */
   classIri?: string;
   predicate?: string;
@@ -51,12 +58,13 @@ interface Subscription {
   patterns: Set<string>;
   creationQueries: CreationQuerySpec[];
   sinceTx: number;
+  predicates: Set<string>;
 }
 
 const subscriptions = new Set<Subscription>();
 
 let started = false;
-const unlisteners: UnlistenFn[] = [];
+
 
 function dispatch(
   type: EntityEventType,
@@ -101,21 +109,38 @@ function matchesPattern(patterns: Set<string>, entityId: string): boolean {
 function ensureStarted() {
   if (started) return;
   started = true;
-  listen<{ entityId?: string; changedPredicates?: string[]; tx?: number }>(
+  void listenerLifecycle.ready().catch(() => {});
+  if (typeof window !== 'undefined') {
+    onDevInvokeReady(() => {
+      lastSentKey = '';
+      broadAnnounced = false;
+      listenerLifecycle.invalidate();
+      predicateSync.invalidate();
+      for (const sub of subscriptions) {
+        if (sub.predicates.size) sub.handler({ type: 'updated', entityId: '', connectionReset: true });
+      }
+      scheduleSync();
+    });
+  }
+}
+
+const listenerLifecycle = createListenerLifecycle(() => {
+  const listenerPromises: Promise<UnlistenFn>[] = [];
+  listenerPromises.push(listen<{ entityId?: string; changedPredicates?: string[]; tx?: number }>(
     'entity-updated',
     (e) =>
       dispatch('updated', e.payload?.entityId, {
         changedPredicates: e.payload?.changedPredicates,
         tx: e.payload?.tx,
       }),
-  ).then((u) => unlisteners.push(u));
-  listen<{ entityId?: string; tx?: number }>('entity-referenced', (e) =>
+  ));
+  listenerPromises.push(listen<{ entityId?: string; tx?: number }>('entity-referenced', (e) =>
     dispatch('referenced', e.payload?.entityId, { tx: e.payload?.tx }),
-  ).then((u) => unlisteners.push(u));
-  listen<{ entityId?: string }>('entity-deleted', (e) =>
+  ));
+  listenerPromises.push(listen<{ entityId?: string }>('entity-deleted', (e) =>
     dispatch('deleted', e.payload?.entityId),
-  ).then((u) => unlisteners.push(u));
-  listen<{
+  ));
+  listenerPromises.push(listen<{
     entityId?: string;
     classIri?: string;
     predicate?: string;
@@ -128,16 +153,75 @@ function ensureStarted() {
       objectValue: e.payload?.objectValue,
       tx: e.payload?.tx,
     }),
-  ).then((u) => unlisteners.push(u));
-}
+  ));
+  listenerPromises.push(listen<{ predicates?: string[]; tx?: number; overflow?: boolean; mode?: string }>(
+    'predicate-invalidation', (e) => {
+      const payload = e.payload;
+      if (payload?.mode === 'broad') broadAnnounced = true;
+      const broad = payload?.overflow !== false || !Array.isArray(payload.predicates);
+      for (const sub of subscriptions) {
+        if (sub.predicates.size && (broad || payload.predicates?.some((p) => sub.predicates.has(p)))) {
+          sub.handler({ type: 'updated', entityId: '', changedPredicates: payload?.predicates, tx: payload?.tx, replayRequired: broad });
+        }
+      }
+    },
+  ));
+  listenerPromises.push(listen<{ mode?: string }>('predicate-subscription-mode', (e) => {
+    if (e.payload?.mode !== 'broad') return;
+    broadAnnounced = true;
+    for (const sub of subscriptions) {
+      if (sub.predicates.size) sub.handler({ type: 'updated', entityId: '', replayRequired: true });
+    }
+  }));
+  listenerPromises.push(listen('predicate-capacity-available', () => {
+    for (const sub of subscriptions) {
+      if (sub.predicates.size) sub.handler({ type: 'updated', entityId: '', connectionReset: true, replayRequired: true });
+    }
+    scheduleSync();
+  }));
+  return listenerPromises;
+});
 
 let syncTimer: ReturnType<typeof setTimeout> | undefined;
+let broadAnnounced = false;
 let lastSentKey = '';
 let pendingSync: Promise<void> | null = null;
 
+function newPredicateSync() {
+  return createPredicateSubscriptionSync(
+    () => [...subscriptions].flatMap((sub) => [...sub.predicates]),
+    async () => {
+      const registration = await invoke<{ mode: 'filtered'; token: string } | { mode: 'broad' }>('events__open_predicate_subscription');
+      if (!registration || (registration.mode !== 'broad' && (registration.mode !== 'filtered' || typeof registration.token !== 'string' || !registration.token))) throw new Error('Invalid predicate subscription response');
+      return registration;
+    },
+    (token, sequence, predicates) => invoke('events__set_predicate_subscriptions', { token, sequence, predicates }),
+    (token, sequence) => invoke('events__close_predicate_subscription', { token, sequence }),
+  );
+}
+let predicateSync = newPredicateSync();
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', () => {
+    void predicateSync.destroy().catch(() => {});
+  });
+  window.addEventListener('pageshow', (event) => {
+    if (!event.persisted) return;
+    broadAnnounced = false;
+    predicateSync = newPredicateSync();
+    for (const sub of subscriptions) {
+      if (sub.predicates.size) sub.handler({ type: 'updated', entityId: '', connectionReset: true });
+    }
+    scheduleSync();
+  });
+}
+
+function syncPredicatesNow(): Promise<void> {
+  return listenerLifecycle.ready().then(() => predicateSync.synchronize());
+}
+
 function scheduleSync() {
   clearTimeout(syncTimer);
-  syncTimer = setTimeout(() => { void syncNow().catch(() => {}); }, 50);
+  syncTimer = setTimeout(() => { void Promise.all([syncNow(), syncPredicatesNow()]).catch(() => {}); }, 50);
 }
 
 function syncNow(): Promise<void> {
@@ -225,6 +309,10 @@ export interface EntitySubscription {
    * the snapshot and the subscription being registered.
    */
   setSinceTx(tx: number): void;
+  /** Watch changes to these predicates, regardless of the entity's IRI. */
+  setPredicates(predicates: Iterable<string>): void;
+  replayPredicateChanges(sinceTx: number): Promise<'unverified'>;
+  getPredicateMode(): 'filtered' | 'broad' | null;
   /** Flush pending aggregate subscription changes and resolve after backend registration. */
   synchronize(): Promise<void>;
   /** Request immediate replay of events with tx > the last setSinceTx value. */
@@ -246,6 +334,7 @@ export function createEntitySubscription(handler: EntityHandler): EntitySubscrip
     patterns: new Set(),
     creationQueries: [],
     sinceTx: 0,
+    predicates: new Set(),
   };
   subscriptions.add(sub);
 
@@ -277,13 +366,43 @@ export function createEntitySubscription(handler: EntityHandler): EntitySubscrip
       syncTimer = undefined;
       void syncNow().catch(() => {});
     },
+    setPredicates(predicates: Iterable<string>) {
+      const next = new Set([...predicates].filter(Boolean));
+      if (setsEqual(sub.predicates, next)) return;
+      sub.predicates = next;
+      scheduleSync();
+    },
+    async replayPredicateChanges(sinceTx: number) {
+      const predicates = [...sub.predicates];
+      if (!predicates.length) return 'unverified';
+      let snapshotTx: number | null = null;
+      let cursor: { tx: number; subject: string; predicate: string } | null = null;
+      const seenCursors = new Set<string>();
+      do {
+        const page = await invoke<{changes: Array<{ tx: number; subject: string; predicate: string }>; snapshotTx: number; nextCursor: typeof cursor; hasMore: boolean; coverage: 'unverified'}>('events__replay_predicate_changes', { predicates, sinceTx, snapshotTx, cursor, limit: 500 });
+        if (!subscriptions.has(sub)) return 'unverified';
+        if (snapshotTx !== null && page.snapshotTx !== snapshotTx) throw new Error('Predicate replay snapshot changed');
+        for (const change of page.changes) sub.handler({ type: 'updated', entityId: change.subject, tx: change.tx, changedPredicates: [change.predicate] });
+        snapshotTx = page.snapshotTx;
+        if (page.hasMore && !page.nextCursor) throw new Error('Predicate replay cursor missing');
+        const next = page.hasMore ? page.nextCursor : null;
+        if (next) {
+          const cursorKey = JSON.stringify(next);
+          if ((cursor && next.tx < cursor.tx) || seenCursors.has(cursorKey)) throw new Error('Predicate replay cursor did not advance');
+          seenCursors.add(cursorKey);
+        }
+        cursor = next;
+      } while (cursor);
+      return 'unverified';
+    },
     setSinceTx(tx: number) {
       sub.sinceTx = tx;
     },
+    getPredicateMode() { return broadAnnounced ? 'broad' : predicateSync.mode(); },
     synchronize() {
       clearTimeout(syncTimer);
       syncTimer = undefined;
-      return syncNow();
+      return listenerLifecycle.ready().then(() => Promise.all([syncNow(), syncPredicatesNow()])).then(() => undefined);
     },
     replayMissed() {
       if (sub.sinceTx <= 0) return;

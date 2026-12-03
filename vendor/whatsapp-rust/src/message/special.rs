@@ -64,7 +64,7 @@ impl Client {
     pub(crate) async fn handle_app_state_sync_key_share(
         &self,
         keys: &wa::message::AppStateSyncKeyShare,
-    ) {
+    ) -> Result<(), &'static str> {
         struct KeyComponents<'a> {
             key_id: &'a [u8],
             data: &'a [u8],
@@ -104,18 +104,22 @@ impl Client {
                     timestamp: components.timestamp,
                 };
 
-                if let Err(e) = key_store.set_sync_key(components.key_id, new_key).await {
-                    log::error!(
-                        "Failed to store app state sync key {:02x?}: {:?}",
-                        components.key_id,
-                        e
-                    );
+                let existing = key_store.get_sync_key(components.key_id).await;
+                let saved = match existing {
+                    Ok(Some(existing)) if existing.key_data == new_key.key_data
+                        && existing.fingerprint == new_key.fingerprint
+                        && existing.timestamp == new_key.timestamp => true,
+                    Ok(Some(_)) | Err(_) => false,
+                    Ok(None) => key_store.set_sync_key(components.key_id, new_key).await.is_ok(),
+                };
+                if !saved {
+                    log::error!("Failed to store app state sync key");
                     failed_count += 1;
                 } else {
                     stored_count += 1;
                     fulfilled_request_ids.push(components.key_id);
                 }
-            }
+            } else { failed_count += 1; }
         }
 
         if !fulfilled_request_ids.is_empty() {
@@ -142,6 +146,7 @@ impl Client {
                 .store(true, Ordering::Relaxed);
             self.initial_keys_synced_notifier.notify(usize::MAX);
         }
+        if failed_count > 0 { Err("app-state key share could not be stored") } else { Ok(()) }
     }
 
     #[cfg_attr(

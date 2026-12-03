@@ -1,7 +1,9 @@
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::watch;
@@ -10,6 +12,327 @@ use super::setup_system_info::{get_cpu_info, get_locale_info, get_memory_info, g
 
 static APP_INITIALIZATION: OnceLock<tokio::sync::Mutex<bool>> = OnceLock::new();
 static APP_INITIALIZATION_CALLS: AtomicU64 = AtomicU64::new(0);
+
+const STARTUP_MAINTENANCE_EVENT: &str = "startup-maintenance-status-changed";
+const LAST_RETRACTION_PURGE_SETTING: &str = "foundation:StartupRetractionPurgeSetting";
+const LAST_RETRACTION_PURGE_KEY: &str = "startupRetractionPurgeLastSuccessAt";
+const RETRACTION_PURGE_COOLDOWN_MS: i64 = 24 * 60 * 60 * 1000;
+const RETRACTION_PURGE_BATCH_SIZE: usize = 500;
+
+type DeferredStartupFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+#[derive(Clone, Default)]
+pub struct StartupTasksState {
+    task: Arc<tokio::sync::Mutex<Option<DeferredStartupFuture>>>,
+    started: Arc<AtomicBool>,
+}
+
+impl StartupTasksState {
+    async fn set(&self, task: DeferredStartupFuture) {
+        *self.task.lock().await = Some(task);
+    }
+
+    async fn start(&self) -> Result<bool, String> {
+        if self
+            .started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        let Some(task) = self.task.lock().await.take() else {
+            self.started.store(false, Ordering::Release);
+            return Err("Background startup task is not ready".to_string());
+        };
+        tauri::async_runtime::spawn(task);
+        super::log_backend("info", "[STARTUP] deferred background tasks started after UI release");
+        Ok(true)
+    }
+}
+
+#[derive(Clone)]
+pub struct StartupMaintenanceState {
+    snapshot: Arc<Mutex<StartupMaintenanceSnapshot>>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupMaintenanceSnapshot {
+    pub phase: String,
+    pub stage: String,
+    pub started_at_ms: Option<i64>,
+    pub updated_at_ms: i64,
+    pub error: Option<String>,
+}
+
+impl Default for StartupMaintenanceState {
+    fn default() -> Self {
+        Self {
+            snapshot: Arc::new(Mutex::new(StartupMaintenanceSnapshot {
+                phase: "idle".to_string(),
+                stage: "awaiting_background_work".to_string(),
+                started_at_ms: None,
+                updated_at_ms: startup_now_ms(),
+                error: None,
+            })),
+        }
+    }
+}
+
+impl StartupMaintenanceState {
+    pub fn snapshot(&self) -> Result<StartupMaintenanceSnapshot, String> {
+        self.snapshot
+            .lock()
+            .map(|snapshot| snapshot.clone())
+            .map_err(|_| "Startup maintenance status is unavailable".to_string())
+    }
+
+    pub fn publish<R: tauri::Runtime>(
+        &self,
+        app: &tauri::AppHandle<R>,
+        phase: &str,
+        stage: &str,
+        error: Option<String>,
+    ) {
+        let now = startup_now_ms();
+        let Ok(mut snapshot) = self.snapshot.lock() else {
+            return;
+        };
+        if snapshot.phase != "running" && phase == "running" {
+            snapshot.started_at_ms = Some(now);
+        }
+        snapshot.phase = phase.to_string();
+        snapshot.stage = stage.to_string();
+        snapshot.updated_at_ms = now;
+        snapshot.error = error;
+        let value = snapshot.clone();
+        drop(snapshot);
+        let _ = app.emit(STARTUP_MAINTENANCE_EVENT, value);
+    }
+}
+
+async fn run_retraction_purge(
+    executor: &DbExecutor,
+    status: &StartupMaintenanceState,
+    app: &AppHandle,
+) -> Result<(), String> {
+    let (retention_days, last_success) = executor
+        .read(|conn| {
+            let retention_days = Individual::get(conn, "foundation:SoftwareSetting_1781110491934")
+                .map_err(|error| error.to_string())?
+                .and_then(|setting| {
+                    setting
+                        .properties
+                        .iter()
+                        .find(|(property, _)| property == "foundation:settingValue")
+                        .and_then(|(_, value)| value.as_literal())
+                        .and_then(|value| value.parse::<u64>().ok())
+                })
+                .unwrap_or(7);
+            let last_success = Individual::get(conn, LAST_RETRACTION_PURGE_SETTING)
+                .map_err(|error| error.to_string())?
+                .and_then(|setting| {
+                    setting
+                        .properties
+                        .iter()
+                        .find(|(property, _)| property == "foundation:settingValue")
+                        .and_then(|(_, value)| value.as_literal())
+                });
+            Ok((retention_days, last_success))
+        })
+        .await?;
+
+    if retention_days == 0 {
+        super::log_backend("info", "[STARTUP_MAINTENANCE] retraction_purge=disabled retention_days=0");
+        status.publish(app, "disabled", "retention_disabled", None);
+        return Ok(());
+    }
+
+    let now = chrono::Utc::now();
+    let now_ms = now.timestamp_millis();
+    if last_success
+        .as_deref()
+        .and_then(parse_retraction_purge_timestamp)
+        .is_some_and(|last| retraction_purge_within_cooldown(last, now))
+    {
+        super::log_backend("info", "[STARTUP_MAINTENANCE] retraction_purge=skipped reason=completed_within_24h");
+        status.publish(app, "skipped", "completed_within_24h", None);
+        return Ok(());
+    }
+
+    let retention_ms = (retention_days as i64).saturating_mul(RETRACTION_PURGE_COOLDOWN_MS);
+    let cutoff_ms = now_ms.saturating_sub(retention_ms);
+    status.publish(app, "running", "building_index", None);
+    let index_started = std::time::Instant::now();
+    let index_created = executor
+        .write_with_priority(crate::write_priority::BACKGROUND, |conn| {
+            foundation_core::eavto::maintenance::ensure_superseded_created_at_index(conn)
+                .map(|created| created.to_string())
+                .map_err(|error| error.to_string())
+        })
+        .await?
+        .parse::<bool>()
+        .map_err(|error| format!("Invalid retraction index result: {error}"))?;
+    super::log_backend(
+        "info",
+        &format!(
+            "[STARTUP_MAINTENANCE] retraction_index created={} duration_ms={}",
+            index_created,
+            index_started.elapsed().as_millis()
+        ),
+    );
+
+    status.publish(app, "running", "purging_old_facts", None);
+    let purge_started = std::time::Instant::now();
+    let mut rows_deleted = 0usize;
+    let mut batches = 0usize;
+    loop {
+        let cutoff = cutoff_ms;
+        let batch_started = std::time::Instant::now();
+        let deleted = executor
+            .write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
+                foundation_core::eavto::maintenance::purge_superseded_before(
+                    conn,
+                    cutoff,
+                    RETRACTION_PURGE_BATCH_SIZE,
+                )
+                .map(|count| count.to_string())
+            })
+            .await?
+            .parse::<usize>()
+            .map_err(|error| format!("Invalid retraction purge batch result: {error}"))?;
+        batches += 1;
+        rows_deleted += deleted;
+        super::log_backend(
+            if batch_started.elapsed().as_millis() >= 1000 { "warn" } else { "debug" },
+            &format!(
+                "[STARTUP_MAINTENANCE] purge_batch={} deleted={} duration_ms={}",
+                batches,
+                deleted,
+                batch_started.elapsed().as_millis()
+            ),
+        );
+
+        if deleted > 0 {
+            continue;
+        }
+
+        let completed_at = chrono::Utc::now()
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let cutoff = cutoff_ms;
+        let completion = executor
+            .write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
+                let still_pending = foundation_core::eavto::maintenance::has_superseded_before(
+                    conn, cutoff,
+                )
+                .map_err(|error| error.to_string())?;
+                if still_pending {
+                    return Ok("pending".to_string());
+                }
+                owl::with_transaction(conn, |conn| {
+                    save_last_retraction_purge_success(conn, &completed_at)
+                })?;
+                Ok("complete".to_string())
+            })
+            .await?;
+        if completion == "complete" {
+            break;
+        }
+    }
+
+    super::log_backend(
+        "info",
+        &format!(
+            "[STARTUP_MAINTENANCE] retraction_purge=complete rows_deleted={} batches={} duration_ms={}",
+            rows_deleted,
+            batches,
+            purge_started.elapsed().as_millis()
+        ),
+    );
+    status.publish(app, "complete", "retraction_purge_complete", None);
+    Ok(())
+}
+
+fn save_last_retraction_purge_success(
+    conn: &mut Connection,
+    completed_at: &str,
+) -> Result<(), String> {
+    let setting = match Individual::get(conn, LAST_RETRACTION_PURGE_SETTING)
+        .map_err(|error| error.to_string())?
+    {
+        Some(setting) => setting,
+        None => {
+            let setting = Individual::new(LAST_RETRACTION_PURGE_SETTING);
+            setting
+                .assert_without_icon(
+                    conn,
+                    "foundation:SoftwareSetting",
+                    "Última limpeza de fatos antigos",
+                    "startup_maintenance",
+                )
+                .map_err(|error| error.to_string())?;
+            setting
+                .add_property(
+                    conn,
+                    "foundation:settingKey",
+                    vec![Object::Literal {
+                        value: LAST_RETRACTION_PURGE_KEY.to_string(),
+                        datatype: Some("xsd:string".to_string()),
+                        language: None,
+                    }],
+                    "startup_maintenance",
+                )
+                .map_err(|error| error.to_string())?;
+            setting
+                .add_property(
+                    conn,
+                    "foundation:hasStatus",
+                    vec![Object::Iri("foundation:Completed".to_string())],
+                    "startup_maintenance",
+                )
+                .map_err(|error| error.to_string())?;
+            setting
+        }
+    };
+    setting
+        .add_property(
+            conn,
+            "foundation:settingValue",
+            vec![Object::Literal {
+                value: completed_at.to_string(),
+                datatype: Some("xsd:string".to_string()),
+                language: None,
+            }],
+            "startup_maintenance",
+        )
+        .map_err(|error| error.to_string())
+}
+
+fn parse_retraction_purge_timestamp(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    if let Ok(timestamp) = chrono::DateTime::parse_from_rfc3339(value) {
+        return Some(timestamp.with_timezone(&chrono::Utc));
+    }
+
+    // Read the legacy millisecond value until the next successful purge rewrites it as RFC3339.
+    let legacy_ms = value.parse::<i64>().ok()?;
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(legacy_ms)
+}
+
+fn retraction_purge_within_cooldown(
+    last_success: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let elapsed = now.signed_duration_since(last_success);
+    elapsed >= chrono::Duration::zero()
+        && elapsed < chrono::Duration::milliseconds(RETRACTION_PURGE_COOLDOWN_MS)
+}
+
+fn startup_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
 
 #[derive(Clone)]
 pub struct StartupRetentionGate {
@@ -177,7 +500,22 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
         );
         return Ok(());
     }
+    let startup_maintenance = if let Some(state) = app.try_state::<StartupMaintenanceState>() {
+        state.inner().clone()
+    } else {
+        let state = StartupMaintenanceState::default();
+        app.manage(state.clone());
+        state
+    };
+    let startup_tasks = if let Some(state) = app.try_state::<StartupTasksState>() {
+        state.inner().clone()
+    } else {
+        let state = StartupTasksState::default();
+        app.manage(state.clone());
+        state
+    };
     let retention_gate = StartupRetentionGate::default();
+    startup_maintenance.publish(&app, "running", "initializing_database", None);
 
     // Skip initialization during CI/CD — the runner doesn't have a real user DB
     if std::env::var("CI").is_ok() || std::env::var("GITHUB_ACTIONS").is_ok() {
@@ -188,14 +526,16 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
         app.manage(executor);
         retention_gate.mark_complete();
         app.manage(retention_gate);
+        startup_maintenance.publish(&app, "disabled", "ci_mode", None);
         *initialized = true;
         let _ = app.emit("import-complete", ());
         return Ok(());
     }
 
-    let (mut conn, db_path) = owl::initialize_with_progress(app.clone()).map_err(|e| {
+    let (conn, db_path) = owl::initialize_with_progress(app.clone()).map_err(|e| {
         let error_msg = format!("Failed to initialize database: {:?}", e);
         super::log_backend("error", &error_msg);
+        startup_maintenance.publish(&app, "failed", "initializing_database", Some(error_msg.clone()));
         let _ = app.emit("import-error", error_msg.clone());
         error_msg
     })?;
@@ -251,27 +591,6 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
         }
     }
 
-    let _ = app.emit(
-        "import-progress",
-        serde_json::json!({ "stage": "Loading icon library" }),
-    );
-    owl::seed_icon_library(&mut conn);
-
-    // Drain the WAL now — only one connection exists so no readers can block this.
-    // Pool connections maintain WAL read marks that prevent PASSIVE checkpoints from advancing,
-    // causing the WAL to grow unboundedly during normal operation.
-    let _ = app.emit(
-        "import-progress",
-        serde_json::json!({ "stage": "Compacting transaction log" }),
-    );
-    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-
-    let _ = app.emit(
-        "import-progress",
-        serde_json::json!({ "stage": "Cleaning up old data" }),
-    );
-    purge_old_retractions(&conn);
-
     let t0 = std::time::Instant::now();
 
     let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel::<(
@@ -280,6 +599,53 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
         Vec<crate::eavto::WrittenTriple>,
     )>();
     let executor = DbExecutor::new_with_notify(conn, db_path.clone(), Some(notify_tx));
+    app.manage(executor.clone());
+    app.manage(retention_gate.clone());
+
+    let startup_app = app.clone();
+    let startup_status = startup_maintenance.clone();
+    let startup_db_path = db_path.clone();
+    startup_maintenance.publish(&app, "idle", "waiting_for_ui_release", None);
+    *initialized = true;
+    drop(initialized);
+    let _ = app.emit("import-complete", ());
+
+    let deferred_startup: DeferredStartupFuture = Box::pin(async move {
+        startup_status.publish(&startup_app, "running", "deferred_startup", None);
+        let status_app = startup_app.clone();
+        let startup_result: Result<(), String> = async {
+            let app = startup_app;
+            let executor = app.state::<DbExecutor>().inner().clone();
+            owl::start_background_search_init_after_ui(&startup_db_path);
+            super::log_backend(
+                "info",
+                "[STARTUP] Search index initialization started asynchronously after UI release",
+            );
+
+            let purge_ready = match run_retraction_purge(&executor, &startup_status, &app).await {
+                Ok(()) => true,
+                Err(error) => {
+                    super::log_backend(
+                        "error",
+                        &format!("[STARTUP_MAINTENANCE] retraction_purge=failed error={error}"),
+                    );
+                    startup_status.publish(
+                        &app,
+                        "failed",
+                        "purging_old_facts",
+                        Some(error),
+                    );
+                    false
+                }
+            };
+
+            let _ = executor
+                .write_with_priority(crate::write_priority::BACKGROUND, |conn| {
+                    owl::seed_icon_library(conn);
+                    Ok(String::new())
+                })
+                .await;
+
     let catalog_updates = executor
         .write(|conn| {
             let ai_services_created = crate::core_ontology::ai_services::sync(conn)?;
@@ -325,6 +691,7 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
     executor
         .write(|conn| {
             crate::core_ontology::ingestion::sync_schema(conn)?;
+            crate::core_ontology::file_protection::sync_schema(conn)?;
             crate::core_ontology::whatsapp::sync_schema(conn)?;
             Ok(String::new())
         })
@@ -342,7 +709,7 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
         .await
         .map_err(|error| format!("Failed to migrate active AI model configuration: {}", error))?;
     let executor_for_worker = executor.clone();
-    app.manage(executor);
+    crate::core_ontology::file_protection::start_reconciliation(executor.clone());
     let reindex_executor = app.state::<DbExecutor>().inner().clone();
     if let Err(error) = reindex_executor
         .write(|conn| {
@@ -377,7 +744,6 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
         app.clone(),
         app.state::<DbExecutor>().inner().clone(),
     );
-    app.manage(retention_gate.clone());
     super::log_backend(
         "debug",
         &format!("[STARTUP] executor_ready={}ms", t0.elapsed().as_millis()),
@@ -398,6 +764,7 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
     });
 
     let app_for_notify = app.clone();
+    let predicate_invalidation = crate::realtime::start_predicate_invalidation_worker(app.clone());
     let executor_for_type_resolve = app.state::<DbExecutor>().inner().clone();
     tauri::async_runtime::spawn(async move {
         while let Some((subject_predicates, iri_objects, written_triples)) = notify_rx.recv().await
@@ -427,6 +794,7 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
                     predicates,
                     entity_tx,
                 );
+                predicate_invalidation.enqueue(predicates, entity_tx);
                 seen_subjects.push(iri.clone());
             }
 
@@ -526,10 +894,17 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
     );
 
     app.manage(worker);
-    crate::commands::formula_worker::spawn_startup_recovery(
-        app.clone(),
-        app.state::<DbExecutor>().inner().clone(),
-    );
+    if purge_ready {
+        crate::commands::formula_worker::spawn_startup_recovery(
+            app.clone(),
+            app.state::<DbExecutor>().inner().clone(),
+        );
+    } else {
+        super::log_backend(
+            "warn",
+            "[FORMULA_WORKER] startup recalculation deferred because retention purge did not complete",
+        );
+    }
 
     // Values built on TODAY()/NOW() have no write to react to — they go stale when
     // the date changes. Refresh them at startup and once a day.
@@ -590,65 +965,67 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
 
     let _ = app.emit("import-complete", ());
 
-    *initialized = true;
+            Ok(())
+        }
+        .await;
+        match startup_result {
+            Ok(()) => {}
+            Err(error) => {
+                super::log_backend(
+                    "error",
+                    &format!("[STARTUP] Deferred background setup failed: {error}"),
+                );
+                let _ = status_app.emit("import-error", error.clone());
+                if startup_status
+                    .snapshot()
+                    .map(|snapshot| snapshot.phase != "complete")
+                    .unwrap_or(true)
+                {
+                    startup_status.publish(&status_app, "failed", "background_setup", Some(error));
+                }
+            }
+        }
+    });
+    startup_tasks.set(deferred_startup).await;
     Ok(())
-}
-
-fn purge_old_retractions(conn: &Connection) {
-    let retention_days = Individual::get(conn, "foundation:SoftwareSetting_1781110491934")
-        .ok()
-        .flatten()
-        .and_then(|s| s.properties.iter()
-            .find(|(k, _)| k == "foundation:settingValue")
-            .and_then(|(_, v)| v.as_literal())
-            .and_then(|v| v.parse::<u64>().ok()))
-        .unwrap_or_else(|| {
-            super::log_backend("warn", "[STARTUP] HistoryRetentionDaysSetting missing or unparseable — defaulting to 7 days");
-            7
-        });
-
-    if retention_days == 0 {
-        super::log_backend(
-            "info",
-            "[STARTUP] History retention set to 0 — skipping purge (eternal history)",
-        );
-        return;
-    }
-
-    let retention_ms = (retention_days as i64) * 24 * 60 * 60 * 1000;
-    let cutoff_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
-        - retention_ms;
-
-    match purge_superseded_triples(conn, cutoff_ms) {
-        Ok(n) if n > 0 => super::log_backend(
-            "info",
-            &format!(
-                "[STARTUP] Purged {} superseded triples older than {} days",
-                n, retention_days
-            ),
-        ),
-        Ok(_) => {}
-        Err(e) => super::log_backend(
-            "warn",
-            &format!("[STARTUP] Failed to purge old retractions: {}", e),
-        ),
-    }
-}
-
-fn purge_superseded_triples(conn: &Connection, cutoff_ms: i64) -> rusqlite::Result<usize> {
-    conn.execute(
-        "DELETE FROM triples WHERE created_at < ?1 AND is_current = 0",
-        rusqlite::params![cutoff_ms],
-    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{purge_superseded_triples, StartupRetentionGate};
-    use crate::eavto::test_helpers::setup_test_db;
+    use super::{
+        parse_retraction_purge_timestamp, retraction_purge_within_cooldown,
+        StartupRetentionGate, RETRACTION_PURGE_COOLDOWN_MS,
+    };
+
+    #[test]
+    fn retraction_purge_cooldown_reads_rfc3339_and_legacy_milliseconds() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-02T12:00:00.000Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let recent = parse_retraction_purge_timestamp("2026-12-01T13:00:00.000Z").unwrap();
+        let expired = parse_retraction_purge_timestamp("2026-12-01T12:00:00.000Z").unwrap();
+        let legacy_ms = now.timestamp_millis() - 23 * 60 * 60 * 1000;
+        let legacy = parse_retraction_purge_timestamp(&legacy_ms.to_string()).unwrap();
+
+        assert!(retraction_purge_within_cooldown(recent, now));
+        assert!(!retraction_purge_within_cooldown(expired, now));
+        assert!(retraction_purge_within_cooldown(legacy, now));
+        assert_eq!(
+            chrono::Duration::milliseconds(RETRACTION_PURGE_COOLDOWN_MS),
+            chrono::Duration::hours(24)
+        );
+    }
+
+    #[test]
+    fn retraction_purge_cooldown_does_not_skip_for_future_or_invalid_timestamp() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-02T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let future = parse_retraction_purge_timestamp("2026-12-03T12:00:00Z").unwrap();
+
+        assert!(!retraction_purge_within_cooldown(future, now));
+        assert!(parse_retraction_purge_timestamp("not-a-date").is_none());
+    }
 
     #[tokio::test]
     async fn retention_gate_releases_recovery_only_after_completion() {
@@ -668,153 +1045,6 @@ mod tests {
         );
     }
 
-    fn insert_triple(
-        conn: &rusqlite::Connection,
-        subject: &str,
-        predicate: &str,
-        value: &str,
-        tx: i64,
-        created_at: i64,
-        retracted: i64,
-        is_current: i64,
-    ) {
-        conn.execute(
-            "INSERT INTO triples (subject, predicate, object_value, object_type, tx, origin_id, created_at, retracted, is_current)
-             VALUES (?1, ?2, ?3, 'literal', ?4, 1, ?5, ?6, ?7)",
-            rusqlite::params![subject, predicate, value, tx, created_at, retracted, is_current],
-        ).unwrap();
-    }
-
-    fn insert_tx(conn: &rusqlite::Connection, tx: i64) {
-        conn.execute(
-            "INSERT INTO transactions (tx, origin, created_at) VALUES (?1, 'test', 0)",
-            rusqlite::params![tx],
-        )
-        .unwrap();
-    }
-
-    fn count_rows(conn: &rusqlite::Connection, subject: &str, predicate: &str) -> i64 {
-        conn.query_row(
-            "SELECT COUNT(*) FROM triples WHERE subject=?1 AND predicate=?2",
-            rusqlite::params![subject, predicate],
-            |r| r.get(0),
-        )
-        .unwrap()
-    }
-
-    const OLD: i64 = 1_000_000;
-    const RECENT: i64 = i64::MAX;
-    const CUTOFF: i64 = 1_000_000_000;
-
-    #[test]
-    fn test_purge_deletes_superseded_old_rows() {
-        let conn = setup_test_db();
-        insert_tx(&conn, 1);
-        insert_tx(&conn, 2);
-        // tx=1 group (old, superseded by tx=2)
-        insert_triple(&conn, "ex:A", "ex:p", "v1", 1, OLD, 0, 0);
-        // tx=2 group (current)
-        insert_triple(&conn, "ex:A", "ex:p", "v2", 2, OLD, 0, 1);
-
-        let deleted = purge_superseded_triples(&conn, CUTOFF).unwrap();
-
-        assert_eq!(deleted, 1);
-        assert_eq!(count_rows(&conn, "ex:A", "ex:p"), 1);
-        let val: String = conn
-            .query_row(
-                "SELECT object_value FROM triples WHERE subject='ex:A' AND predicate='ex:p'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(val, "v2");
-    }
-
-    #[test]
-    fn test_purge_never_deletes_current_group_even_if_ancient() {
-        let conn = setup_test_db();
-        insert_tx(&conn, 1);
-        // Only one tx — it IS the max, so it must never be deleted
-        insert_triple(&conn, "ex:A", "ex:p", "v1", 1, OLD, 0, 1);
-
-        let deleted = purge_superseded_triples(&conn, CUTOFF).unwrap();
-
-        assert_eq!(deleted, 0);
-        assert_eq!(count_rows(&conn, "ex:A", "ex:p"), 1);
-    }
-
-    #[test]
-    fn test_purge_never_deletes_sentinel_even_if_ancient() {
-        // Sentinel = retracted=1 row at MAX(tx); property is empty after purge
-        let conn = setup_test_db();
-        insert_tx(&conn, 1);
-        insert_tx(&conn, 2);
-        // tx=1 group (old active values, now superseded)
-        insert_triple(&conn, "ex:A", "ex:p", "v1", 1, OLD, 0, 0);
-        // tx=2 sentinel (marks property as empty, retracted=1, it IS the current max)
-        insert_triple(&conn, "ex:A", "ex:p", "sentinel", 2, OLD, 1, 1);
-
-        let deleted = purge_superseded_triples(&conn, CUTOFF).unwrap();
-
-        // Only tx=1 row (superseded) must be deleted; sentinel at tx=2 survives
-        assert_eq!(deleted, 1);
-        assert_eq!(count_rows(&conn, "ex:A", "ex:p"), 1);
-        let (val, retracted): (String, i64) = conn.query_row(
-            "SELECT object_value, retracted FROM triples WHERE subject='ex:A' AND predicate='ex:p'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        ).unwrap();
-        assert_eq!(val, "sentinel");
-        assert_eq!(retracted, 1, "sentinel row must survive");
-        // Confirm triples_current returns nothing (property is empty)
-        let current_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM triples_current WHERE subject='ex:A' AND predicate='ex:p'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(
-            current_count, 0,
-            "property must still appear empty after purge"
-        );
-    }
-
-    #[test]
-    fn test_purge_does_not_delete_recent_superseded_rows() {
-        let conn = setup_test_db();
-        insert_tx(&conn, 1);
-        insert_tx(&conn, 2);
-        // tx=1 group is superseded but was created recently — must not be deleted
-        insert_triple(&conn, "ex:A", "ex:p", "v1", 1, RECENT, 0, 0);
-        insert_triple(&conn, "ex:A", "ex:p", "v2", 2, RECENT, 0, 1);
-
-        let deleted = purge_superseded_triples(&conn, CUTOFF).unwrap();
-
-        assert_eq!(deleted, 0);
-        assert_eq!(count_rows(&conn, "ex:A", "ex:p"), 2);
-    }
-
-    #[test]
-    fn test_purge_deletes_entire_old_superseded_multivalue_group() {
-        let conn = setup_test_db();
-        insert_tx(&conn, 1);
-        insert_tx(&conn, 2);
-        // tx=1 group has 3 values (old, superseded)
-        insert_triple(&conn, "ex:A", "ex:tags", "a", 1, OLD, 0, 0);
-        insert_triple(&conn, "ex:A", "ex:tags", "b", 1, OLD, 0, 0);
-        insert_triple(&conn, "ex:A", "ex:tags", "c", 1, OLD, 0, 0);
-        // tx=2 group is current
-        insert_triple(&conn, "ex:A", "ex:tags", "d", 2, OLD, 0, 1);
-
-        let deleted = purge_superseded_triples(&conn, CUTOFF).unwrap();
-
-        assert_eq!(
-            deleted, 3,
-            "all 3 rows of the superseded group must be deleted"
-        );
-        assert_eq!(count_rows(&conn, "ex:A", "ex:tags"), 1);
-    }
 }
 
 #[derive(Debug, Serialize, serde::Deserialize)]
@@ -913,6 +1143,22 @@ pub async fn setup__check(executor: State<'_, DbExecutor>) -> Result<bool, Strin
     result
         .parse::<bool>()
         .map_err(|error| format!("Failed to parse setup status: {error}"))
+}
+
+#[tauri::command]
+#[allow(non_snake_case)]
+pub fn setup__get_startup_maintenance_status(
+    status: State<'_, StartupMaintenanceState>,
+) -> Result<StartupMaintenanceSnapshot, String> {
+    status.snapshot()
+}
+
+#[tauri::command]
+#[allow(non_snake_case)]
+pub async fn setup__start_startup_tasks(
+    tasks: State<'_, StartupTasksState>,
+) -> Result<bool, String> {
+    tasks.start().await
 }
 
 /// Deletes foundation:ThisFoundationInstance to force the setup wizard on next launch.

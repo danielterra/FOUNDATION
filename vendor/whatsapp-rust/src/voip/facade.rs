@@ -1459,6 +1459,7 @@ async fn fanout_group_epoch_for_generation(
     let encrypted = {
         let lock_jids = client.build_session_lock_keys(&recipients).await;
         let session_guards = client.session_guards_for(&lock_jids).await;
+        let signal_cycle = client.signal_cache.lock_signal_cycle().await;
         if device.account.is_none() {
             for recipient in &recipients {
                 if client
@@ -1482,6 +1483,7 @@ async fn fanout_group_epoch_for_generation(
         )
         .await
         .map_err(|error| CallError::Setup(error.to_string()));
+        drop(signal_cycle);
         drop(session_guards);
         encrypted
     };
@@ -1649,6 +1651,7 @@ async fn place_call(
     let raw = {
         let lock_jids = client.build_session_lock_keys(devices).await;
         let _session_guards = client.session_guards_for(&lock_jids).await;
+        let signal_cycle = client.signal_cache.lock_signal_cycle().await;
 
         // Sessions were asserted upstream (`OutgoingCall::start`), so skip the network session-ensure and
         // encrypt against the existing sessions directly: a device whose session is somehow still
@@ -1665,6 +1668,7 @@ async fn place_call(
         )
         .await
         .map_err(|e| CallError::Setup(e.to_string()))?;
+        drop(signal_cycle);
         drop(_session_guards);
         client
             .persist_signal_state_pre_wire()

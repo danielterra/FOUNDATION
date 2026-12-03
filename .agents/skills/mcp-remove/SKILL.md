@@ -7,7 +7,7 @@ description: "Use when permanently removing a Foundation MCP tool — retracts t
 
 ## Specialist guidance
 
-Include `.agents/guidance/developer-backend.md`, `.agents/guidance/ontology-modeling.md`, and `.agents/guidance/runtime-agents.md` in the implementation brief.
+Include `.agents/guidance/developer-fullstack.md`, `.agents/guidance/ontology-modeling.md`, and `.agents/guidance/runtime-agents.md` in the implementation brief.
 
 ## Steps
 

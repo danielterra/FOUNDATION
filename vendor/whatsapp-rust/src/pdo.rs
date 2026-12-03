@@ -215,6 +215,45 @@ impl Client {
         oldest_msg_timestamp_ms: i64,
         count: i32,
     ) -> Result<String, anyhow::Error> {
+        let request_id = self.generate_message_id();
+        self.fetch_message_history_with_id(
+            chat_jid,
+            oldest_msg_id,
+            oldest_msg_from_me,
+            oldest_msg_timestamp_ms,
+            count,
+            &request_id,
+        )
+        .await?;
+        Ok(request_id)
+    }
+
+    /// Send an on-demand request using a previously reserved protocol message ID.
+    /// Persist the ID and recovery anchor before calling this method. A transport
+    /// error or cancellation does not prove that the request was not delivered.
+    #[cfg_attr(
+        feature = "tracing",
+        tracing::instrument(
+            name = "wa.pdo.fetch_history_reserved",
+            level = "debug",
+            skip_all,
+            fields(count),
+            err(Debug)
+        )
+    )]
+    pub async fn fetch_message_history_with_id(
+        self: &Arc<Self>,
+        chat_jid: &Jid,
+        oldest_msg_id: &str,
+        oldest_msg_from_me: bool,
+        oldest_msg_timestamp_ms: i64,
+        count: i32,
+        request_id: &str,
+    ) -> Result<(), anyhow::Error> {
+        if self.history_processing_paused() { anyhow::bail!("history processing is paused"); }
+        if request_id.is_empty() {
+            anyhow::bail!("history request ID must not be empty");
+        }
         let device_snapshot = self.persistence_manager.get_device_snapshot();
         let peer_target = self_peer_target(&device_snapshot)?;
 
@@ -255,7 +294,8 @@ impl Client {
 
         self.ensure_e2e_sessions(std::slice::from_ref(&peer_target))
             .await?;
-        self.send_peer_message(peer_target, &msg).await
+        self.send_peer_message_with_id(peer_target, &msg, request_id)
+            .await
     }
 
     /// Sends a peer message (message to our own devices).
@@ -268,19 +308,28 @@ impl Client {
     ) -> Result<String, anyhow::Error> {
         let msg_id = self.generate_message_id();
 
+        self.send_peer_message_with_id(to, msg, &msg_id).await?;
+        Ok(msg_id)
+    }
+
+    async fn send_peer_message_with_id(
+        self: &Arc<Self>,
+        to: Jid,
+        msg: &wa::Message,
+        msg_id: &str,
+    ) -> Result<(), anyhow::Error> {
         // Send with peer category and high priority
         self.send_message_impl(
             to,
             msg,
             crate::send::SendPipelineOptions {
-                request_id: Some(&msg_id),
+                request_id: Some(msg_id),
                 peer: true,
                 ..Default::default()
             },
         )
         .await?;
-
-        Ok(msg_id)
+        Ok(())
     }
 
     /// Handles a PDO response message from our primary phone.
@@ -652,6 +701,114 @@ mod tests {
         )
         .await;
         client
+    }
+
+    #[tokio::test]
+    async fn reserved_history_id_is_generated_before_any_network_send() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let request_id = client.generate_message_id();
+        assert_eq!(request_id.len(), 22);
+        assert!(transport.sent().is_empty());
+        let chat: Jid = "5511777776666@s.whatsapp.net".parse().unwrap();
+        assert!(
+            client
+                .fetch_message_history_with_id(&chat, "anchor", false, 1234, 50, "")
+                .await
+                .is_err()
+        );
+        assert!(transport.sent().is_empty());
+        assert!(
+            client
+                .fetch_message_history_with_id(&chat, "anchor", false, 1234, 50, &request_id)
+                .await
+                .is_err()
+        );
+        assert!(transport.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_history_request_ids_are_distinct() {
+        let client = setup_reconstruct_client().await;
+        let mut workers = Vec::new();
+        for _ in 0..1000 {
+            let client = client.clone();
+            workers.push(tokio::spawn(async move { client.generate_message_id() }));
+        }
+        let mut ids = std::collections::HashSet::new();
+        for worker in workers {
+            assert!(ids.insert(worker.await.unwrap()));
+        }
+        assert_eq!(ids.len(), 1000);
+    }
+
+    #[tokio::test]
+    async fn reserved_history_id_reaches_outgoing_protocol_message() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let peer: Jid = "100000000000001@lid".parse().unwrap();
+        client
+            .persistence_manager
+            .process_command(wacore::store::commands::DeviceCommand::SetLid(Some(
+                peer.clone(),
+            )))
+            .await;
+        client
+            .persistence_manager
+            .process_command(wacore::store::commands::DeviceCommand::SetAccount(Some(
+                waproto::whatsapp::ADVSignedDeviceIdentity {
+                    details: Some(vec![0; 32]),
+                    account_signature_key: Some(vec![0; 32]),
+                    account_signature: Some(vec![0; 64]),
+                    device_signature: Some(vec![0; 64]),
+                },
+            )))
+            .await;
+        crate::test_utils::seed_peer_session(&client, &peer).await;
+        let id = client.generate_message_id();
+        assert!(transport.sent().is_empty());
+        let chat: Jid = "5511777776666@s.whatsapp.net".parse().unwrap();
+        client
+            .fetch_message_history_with_id(&chat, "anchor", false, 1234, 50, &id)
+            .await
+            .unwrap();
+        let node = crate::test_utils::decode_sent_iq(&transport, 0).await;
+        assert_eq!(
+            node.attrs().optional_string("id").as_deref(),
+            Some(id.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn reserved_history_send_reports_transport_failure() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let peer: Jid = "100000000000001@lid".parse().unwrap();
+        client
+            .persistence_manager
+            .process_command(wacore::store::commands::DeviceCommand::SetLid(Some(
+                peer.clone(),
+            )))
+            .await;
+        client
+            .persistence_manager
+            .process_command(wacore::store::commands::DeviceCommand::SetAccount(Some(
+                waproto::whatsapp::ADVSignedDeviceIdentity {
+                    details: Some(vec![0; 32]),
+                    account_signature_key: Some(vec![0; 32]),
+                    account_signature: Some(vec![0; 64]),
+                    device_signature: Some(vec![0; 64]),
+                },
+            )))
+            .await;
+        crate::test_utils::seed_peer_session(&client, &peer).await;
+        let id = client.generate_message_id();
+        transport.fail_next_sends(1);
+        let chat: Jid = "5511777776666@s.whatsapp.net".parse().unwrap();
+        assert!(
+            client
+                .fetch_message_history_with_id(&chat, "anchor", false, 1234, 50, &id)
+                .await
+                .is_err()
+        );
+        assert_eq!(transport.failed_sends(), 1);
     }
 
     fn make_web_msg(

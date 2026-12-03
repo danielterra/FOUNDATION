@@ -151,6 +151,8 @@ impl Drop for HistorySyncTaskTracker {
 pub enum MajorSyncTask {
     HistorySync {
         message_id: String,
+        job: Option<String>,
+        lease: Option<crate::history_sync::HistoryNotificationLease>,
         notification: Box<DetachedHistorySyncNotification>,
         tracker: HistorySyncTaskTracker,
     },

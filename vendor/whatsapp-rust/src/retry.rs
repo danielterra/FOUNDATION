@@ -678,6 +678,7 @@ impl Client {
                         .collect(),
                 };
 
+                let signal_cycle = self.signal_cache.lock_signal_cycle().await;
                 for own_jid in jids_to_delete {
                     use wacore::libsignal::store::sender_key_name::SenderKeyName;
                     let sk_name = SenderKeyName::from_parts(
@@ -688,6 +689,7 @@ impl Client {
                         .delete_sender_key(sk_name.cache_key())
                         .await;
                 }
+                drop(signal_cycle);
 
                 // DB first, then cache invalidate — prevents a concurrent
                 // resolve_skdm_targets from reviving stale cache entries.
@@ -742,7 +744,9 @@ impl Client {
                     "Recreating session with {} for retry of {message_id}: {reason}",
                     resolved_jid.observe()
                 );
+                let signal_cycle = self.signal_cache.lock_signal_cycle().await;
                 self.signal_cache.delete_session(&signal_address).await;
+                drop(signal_cycle);
                 drop(guard);
                 self.flush_signal_cache_batch_safe_logged(
                     "should_recreate_session",
@@ -839,6 +843,7 @@ impl Client {
         let signal_address = encryption_jid.to_protocol_address();
         let session_mutex = self.session_lock_for(signal_address.as_str()).await;
         let session_guard = session_mutex.lock().await;
+        let signal_cycle = self.signal_cache.lock_signal_cycle().await;
         let mut store_adapter = self.signal_adapter().await;
         let device_snapshot = self.persistence_manager.get_device_snapshot();
         let edit = wacore::types::message::EditAttribute::infer_from_message(&message);
@@ -886,6 +891,7 @@ impl Client {
 
         // Persistence may need the processing permit, whose holder may in turn
         // need this session lock. Release it before the durability gate.
+        drop(signal_cycle);
         drop(session_guard);
         self.send_retry_stanza(stanza).await
     }
@@ -1098,7 +1104,9 @@ impl Client {
                     );
                     let lock = self.session_lock_for(signal_address.as_str()).await;
                     let _guard = lock.lock().await;
+                    let signal_cycle = self.signal_cache.lock_signal_cycle().await;
                     self.signal_cache.delete_session(&signal_address).await;
+                    drop(signal_cycle);
                     drop(_guard);
                     self.flush_signal_cache_batch_safe_logged(
                         "reg ID mismatch session deletion",
@@ -1174,7 +1182,9 @@ impl Client {
                         .await;
                     let lock = self.session_lock_for(signal_address.as_str()).await;
                     let _guard = lock.lock().await;
+                    let signal_cycle = self.signal_cache.lock_signal_cycle().await;
                     self.signal_cache.delete_session(&signal_address).await;
+                    drop(signal_cycle);
                     drop(_guard);
                     self.flush_signal_cache_batch_safe_logged(
                         "base key collision — forcing fresh session",

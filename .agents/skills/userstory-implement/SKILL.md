@@ -1,6 +1,6 @@
 ---
 name: userstory-implement
-description: "Use when the user (PO) asks to implement / develop a Foundation User Story that is already in status \"Planejado\" or \"Pronto para Dev\", or requests a quick fix for an existing Acceptance Criterion while the User Story is in \"Mudança Pendente\" or \"Em Progresso\" and its approved plan still covers the correction. The quick-fix path validates the existing AC/plan, dispatches only the owning developer, then runs focused QA without skipping evidence or status readback. The full path orchestrates execution by (1) calling the `architect` agent in Modo Execução **Briefing** to validate state, move the US to Em Progresso and produce per-dev briefings; (2) dispatching `developer-backend` and `developer-frontend` in parallel (or sequential when the plan says so) with the briefings; (3) calling the `architect` again in Modo Execução **Costura** with the dev returns to validate builds, consolidate `## Como testar` (merging UX's \"Validação pelo usuário\" checklist when present), log changelog and move the story to \"Em Validação (QA)\". This skill runs in the primary Codex agent and explicitly orchestrates the specialist subagents. The PO never talks to devs directly; the skill mediates. Skill name follows entity-action convention."
+description: "Implement a Foundation User Story in Planejado or Pronto para Desenvolvimento, or run a quick fix for an existing criterion in Mudança Pendente or Em Progresso when the approved plan still covers it. The primary agent coordinates architect briefing, developer execution, architect integration, and independent QA. Quick fixes use the owning developer and focused QA with evidence and status readback."
 ---
 
 # Implement User Story
@@ -10,8 +10,7 @@ description: "Use when the user (PO) asks to implement / develop a Foundation Us
 Include these role guides in the self-contained briefs sent to subagents:
 - `architect`: `.agents/guidance/architect.md`
 - Include `.agents/guidance/product-workflow.md` in architect and QA briefs; include `ontology-modeling.md` whenever ontology semantics or class selection matter.
-- `developer-backend`: `.agents/guidance/developer-backend.md`; add `ingestion.md` or `runtime-agents.md` when relevant.
-- `developer-frontend`: `.agents/guidance/developer-frontend-ux.md`; add `ingestion.md` when relevant.
+- `developer-fullstack`: `.agents/guidance/developer-fullstack.md`, including its backend/frontend technical references; add `ingestion.md` or `runtime-agents.md` when relevant.
 - `qa`: `.agents/guidance/qa.md`; add `ingestion.md` when relevant.
 
 Skill que executa uma `foundation:UserStory` já planejada e a entrega para validação do QA, transitando dentro do ciclo de vida oficial:
@@ -21,7 +20,7 @@ Planejado / Pronto para Dev → Em Progresso → Em Validação (QA) → (QA val
                                                               (↘ Mudança Pendente / Bloqueado / Rejeitado)
 ```
 
-Esta skill cobre **Planejado → Em Progresso → Em Validação (QA)**. A transição final para `Concluído` é responsabilidade do QA depois da validação do usuário.
+This skill covers **Planned → In Progress → In QA**. The full-stack developer visually inspects the built app before handoff; QA independently validates visual and non-visual ACs and records evidence. Use the integrated browser, never Safari; if unavailable, report the blocker to the primary agent.
 
 > **Por que a skill orquestra os devs (em vez de o architect chamar):** por desenho deste fluxo a orquestração entre papéis permanece no agente principal. O `architect` é um sub-agente. A skill roda no agente Codex principal e dispara os subagentes especializados de forma explícita. Por isso o protocolo de Execução do `architect` foi dividido em **Briefing** (devolve prompts) e **Costura** (recebe retornos) — esta skill faz a ponte entre os dois.
 
@@ -29,11 +28,11 @@ Esta skill cobre **Planejado → Em Progresso → Em Validação (QA)**. A trans
 
 ## Pré-requisitos
 
-A skill recebe a IRI da User Story como argumento (ex. `foundation:UserStory_1778074850125`). Se o usuário não informar, peça antes de prosseguir.
+Resolve the existing User Story IRI in Foundation MCP before dispatch. If the user did not supply it, search by request context; never ask the user for an IRI. If no matching record exists, offer to create it.
 
 ## Gate obrigatório — nenhum desenvolvimento fora do produto registrado
 
-Antes de qualquer despacho, exija a IRI explícita da Feature ou User Story; se ausente, peça-a e não adivinhe. Confronte o pedido atual com a Feature, a US, todos os ACs vinculados e o plano aprovado, lendo-os pela ontologia e confirmando os status. O pedido só pode seguir se estiver coberto explicitamente por AC(s) vinculados à US correta. Se trouxer requisito novo/alterado ou revelar lacuna de escopo, pare a execução; o agente principal, como PO, atualiza os artefatos, lê de volta textos, relações e status e usa `$userstory-plan` para replanejamento. Não escreva código, não mude status e não acione desenvolvedores enquanto esse gate não passar.
+Before dispatch, resolve the Feature or User Story in Foundation MCP using the product workflow guide. Verify the request against the Feature, User Story, complete set of linked acceptance criteria, approved plan, and current statuses. If the criteria leave a scope gap, stop execution. The primary agent updates the product records as PO, reads back the saved text, links, and statuses, and uses `$userstory-plan` before development resumes.
 
 O único atalho é QUICK-FIX para corrigir uma violação comprovada de AC já aprovado e coberta pelo plano vigente. QUICK-FIX não pode introduzir requisito, comportamento, arquitetura, modelo de dados ou postura de segurança novos. Em qualquer outro caso, siga o fluxo completo PO (agente principal) → Architect/UX quando aplicável → desenvolvedor dono da fatia → Architect costura → QA. QA registra evidência e atualiza/readback dos status de cada AC e da US; implementação ou changelog nunca substituem validação.
 
@@ -44,10 +43,10 @@ O único atalho é QUICK-FIX para corrigir uma violação comprovada de AC já a
 Use este caminho quando a mudança corrige um defeito que viola um AC existente, permanece no escopo da mesma US e não altera requisitos, arquitetura, modelo de dados ou postura de segurança.
 
 1. O architect faz uma checagem curta do AC, do plano existente, do dono da fatia e das verificações necessárias. Se o plano existente cobre a correção, não repetir o planejamento completo nem criar US/AC. Se não cobre, retornar ao fluxo completo de planejamento.
-2. Pular uma etapa separada de UX somente quando a correção não alterar interação visível, linguagem visual ou acessibilidade. Mudanças que afetem qualquer uma dessas áreas ainda precisam da revisão UX adequada.
+2. Skip a separate UX review only when the fix does not change visible interaction, visual language, or accessibility. Changes to any of these areas still require the appropriate UX review. The full-stack developer inspects the built app and QA validates independently using the integrated browser.
 3. O architect confirma as pré-condições e a transição de status necessária; o agente principal dispara somente o desenvolvedor dono da área.
 4. Depois dos checks do desenvolvedor, chamar o architect imediatamente para costura, registrar changelog e passos de teste, e encaminhar para QA.
-5. QA valida o AC afetado e regressões próximas, registra evidência concreta, atualiza apenas os estados confirmados e lê de volta todos os status atuais da US/ACs. ACs bloqueados por outras dependências não podem ser marcados Concluídos.
+5. O desenvolvedor atualiza cada AC atribuído para Em Desenvolvimento ao começar e Implementado após concluir código e checks; a costura lê esses status. QA move cada AC para Em Validação ao iniciar o teste e registra Concluído/Rejeitado/Bloqueado conforme evidência. Leia de volta todos os status. ACs bloqueados por outras dependências não podem ser marcados Concluídos.
 
 O caminho rápido não elimina propriedade dos especialistas, checks, QA, evidência ou leitura de status; reduz apenas handoffs de planejamento que repetiriam um plano ainda válido. Ele pode começar com a US em `Mudança Pendente` ou `Em Progresso`, desde que o architect confirme que a correção já está coberta por um AC e pelo plano aprovado. Para `Mudança Pendente`, o architect a move para `Em Progresso` imediatamente antes da implementação. Se o plano não cobre o trabalho ou o problema revela uma lacuna de requisito, usar o fluxo completo e retornar a US para planejamento.
 
@@ -69,30 +68,19 @@ Tarefa: executar o Modo 2a (Briefing) do Modo Execução conforme a sua persona:
 - Ler a lista atual de ACs e status via MCP; confirmar que todos têm status, pertencem ao escopo da US e serão cobertos pelo plano. Se um AC foi criado/alterado após QA ou conclusão, encaminhar a US para Mudança Pendente e replanejar antes de iniciar.
 - Mover a US para `foundation:InProgress` via `replace_property_values`.
 - Ler `capability` / `benefit` / `acceptanceCriteria` / `implementationPlan` inteiros.
-- Classificar a fatia (Backend / Frontend / ambos) a partir da seção "Fatia de execução" do plano.
-- Produzir um briefing PRONTO PARA EU DISPARAR a cada dev envolvido — incluindo, no briefing do `developer-frontend`, a seção `## UX/UI` INTEIRA do plano (contrato visual).
-- Indicar a ordem de disparo (paralelo / sequencial e por quê).
+- Identificar toda a fatia de execução, inclusive backend, frontend e dependências internas.
+- Produzir um único briefing PRONTO PARA EU DISPARAR ao `developer-fullstack`, incluindo a seção `## UX/UI` INTEIRA quando aplicável e todas as IRIs/ACs atribuídos.
 
-NÃO invoque os devs — eu (esta skill) faço isso. Devolva os briefings junto com a ordem; eu disparo e reinvoco você em Modo 2b com os retornos consolidados.
+NÃO invoque os devs — eu (esta skill) faço isso. Devolva o briefing; eu disparo e reinvoco você em Modo 2b com os retornos consolidados.
 
 Se o plano estiver errado/incompleto, NÃO desvie — retraia para `foundation:Status_1773581282341` (Mudança Pendente) e reporte para eu devolver ao PO.
 
 Reporte de volta a esta skill conforme o "Relatório final — Modo 2a" da sua definição.
 ```
 
-### Passo 2 — Disparar os devs conforme a ordem indicada
+### Passo 2 — Disparar o desenvolvedor full stack
 
-O `architect` devolve os briefings + a ordem. Aplique:
-
-- **Ordem: paralelo** → invoque `developer-backend` e `developer-frontend` no MESMO bloco de tool calls (paralelo real), cada um com o seu briefing.
-- **Ordem: sequencial (BE primeiro)** → invoque `developer-backend` sozinho; quando voltar, monte o briefing do `developer-frontend` substituindo o trecho "Contrato do backend (assinaturas…) <do plano>" pelo trecho equivalente do retorno BE; só então invoque `developer-frontend`.
-
-Cada dev retorna o pacote no formato da sua persona (resumo, arquivos `path:linha`, build verde, seção `## Como testar`).
-
-**Se algum dev retornar com build vermelho ou pedindo replan:**
-
-- Build vermelho → reenvie ao mesmo dev pedindo correção (uma rodada de retry). Se ainda vermelho na segunda volta, leve ao Passo 4 com flag de blocker para o architect decidir.
-- Pedido de replan (plano errado/incompleto) → vá direto ao Passo 4 com a observação; o architect retrai para Mudança Pendente.
+Invoque um único `developer-fullstack` com o briefing completo do arquiteto, incluindo todos os ACs, arquivos/limites de propriedade, contratos e spec UX quando aplicável. Ele resolve a sequência interna e integra frontend/backend, investiga e corrige problemas dentro do escopo, e retorna um relatório único com status, checks, observação visual e como testar. Não divida em handoffs entre frontend e backend. Se houver blocker material ou erro persistente, retorne ao arquiteto para decidir.
 
 ### Passo 3 — Acionar o Arquiteto em Modo 2b (Costura)
 
@@ -107,23 +95,18 @@ US: <IRI da User Story>
 
 Retornos dos devs (consolidados, no formato exato em que cada um devolveu):
 
-### Backend (`developer-backend`)
-<colar o retorno completo do dev BE — incluindo Resumo, Arquivos tocados, Build, ## Como testar (fatia backend)>
-
-### Frontend (`developer-frontend`)
-<colar o retorno completo do dev FE — incluindo Resumo, Arquivos tocados, Componentes reusados/criados, Aderência à spec UX, Build, ## Como testar (fatia frontend)>
-
-(Omitir a seção que não se aplica se uma das fatias era "nenhuma".)
+### Full stack (`developer-fullstack`)
+<colar o retorno completo com arquivos, checks, aderência UX, evidência visual e como testar>
 
 Tarefa: executar o Modo 2b (Costura) conforme a sua persona:
 - Validar que os builds estão verdes (vermelho de qualquer lado é blocker — me reporte).
 - Validar cobertura de AC (a soma das fatias cobre todos os AC).
 - Comparar a lista planejada com todos os ACs atuais da ontologia; ausência, duplicidade ou critério sem cobertura bloqueia a costura até replanejamento.
-- Confirmar que o retorno do `developer-frontend` registra um smoke visual via Computer Use no navegador local; a validação independente dos ACs de UI fica com o `qa`, que também usa Computer Use visível.
-- Consolidar `## Como testar` mesclando os itens da lista "Validação pelo usuário" da seção `## UX/UI` do plano, quando existir.
+- Confirm the `developer-fullstack` handoff lists code checks, visual observations, and reproducible steps for each visual AC in the built app.
+- Consolidate `## How to test` with visual validation items from the plan's `## UX/UI` section so QA can independently exercise each AC in the integrated browser.
 - Atualizar `foundation:changelog` via `add_property_values` com a entrega de hoje (data atual: <YYYY-MM-DD do contexto>).
 - Persistir plano (com `## Como testar` consolidado) + status `foundation:Status_1772600993751` (Em Validação (QA)) numa única `replace_property_values`.
-- Não alterar status de AC nem concluir a US; QA recebe a lista completa para validar e registrar evidência AC a AC.
+- Não alterar status da Feature; na costura, mover a US apenas para o estágio de QA definido pelo fluxo. Não declarar AC validado: verificar que o desenvolvedor atualizou os estados de implementação dos ACs atribuídos (Em Desenvolvimento/Implementado) e entregar as evidências ao QA.
 
 Reporte de volta a esta skill conforme o "Relatório final — Modo 2b" da sua definição.
 ```
@@ -135,10 +118,10 @@ Assim que a costura mover a US para Em Validação (QA), invoque o agente `qa` n
 Prompt mínimo para QA:
 
 ```
- Valide a User Story <IRI> com base nos ACs atuais e na seção `## Como testar` do implementationPlan. Rode os checks requeridos e valide cada AC por evidência concreta. Persista o status e a evidência de cada AC assim que o resultado individual estiver confirmado; não espere o fim da suíte para atualizar ACs já decididos. Leia de volta via MCP cada status persistido. Ao encerrar a rodada, persista também o status do parent: Completed se todos os ACs passaram e os checks obrigatórios estão verdes; Mudança Pendente se um AC falhou e precisa de correção; Blocked se não for possível continuar sem ação externa ou se a evidência/changelog não persistirem. Em Blocked, registre a ação exata que destrava a validação. Use Em Validação (QA) somente enquanto a rodada de validação estiver ativa. Registre a evidência no changelog e confirme a entrada por readback; se a leitura direta estiver truncada, use busca pelo valor. Releia o parent e todos os ACs antes de reportar.
+ Validate User Story <IRI> against its current ACs and the `## How to test` section of `implementationPlan`. Run required checks and validate each AC with concrete evidence. For visual ACs, independently exercise the locally built app using the integrated browser, never Safari; report a blocker if unavailable. Persist each AC's status and evidence as soon as its individual result is confirmed; do not wait for the full suite before updating already-decided ACs. Read back each persisted status through MCP. At the end of the validation round, persist the parent status too: Completed if all ACs passed and required checks are green; Pending Change if an AC failed and needs a fix; Blocked if work cannot continue without external action or evidence/changelog cannot be persisted. For Blocked, record the exact action needed to unblock validation. Use In QA only while validation is active. Record evidence in the changelog and verify it by readback; if the direct read is truncated, search for the value. Re-read the parent and every AC before reporting.
 ```
 
-QA continua sendo o único responsável por validar e concluir; o implementador e o arquiteto não alteram status de AC.
+QA owns AC validation and completion; for UI, it independently inspects the integrated browser. Developers record implementation statuses, and the architect/orchestrator does not change User Story status during implementation.
 
 ### Passo 5 — Lidar com blockers vindos do architect ou QA
 
@@ -159,8 +142,8 @@ Não faça commit nem push — `$code-commit` é skill separada e o usuário dec
 - **NEVER** invoque o `architect` na esperança de que ele dispare os devs — o `architect` é sub-agente e NÃO pode invocar outros sub-agentes. Quem dispara é esta skill.
 - **NEVER** invoque o `ux` aqui — UX só entra no Planejamento. A spec dele já está no plano como contrato.
 - **NEVER** mova status, edite o `implementationPlan` ou rode `cargo`/`npm` aqui — tudo isso é responsabilidade do `architect` (status / plano) e dos devs (build).
-- **NEVER** mova direto para `Concluído` — quem fecha é o QA depois de validar os critérios; só peça confirmação manual quando um AC realmente depender de uma observação do usuário.
-- **ALWAYS** respeite a ordem indicada pelo architect (paralelo vs sequencial).
+- **NEVER** move directly to `Completed` — QA closes the story only after evidence for all criteria and required checks. QA independently validates visual ACs in the built app using the integrated browser and records evidence.
+- **ALWAYS** atribua toda a fatia à mesma pessoa desenvolvedora full stack; ela decide a ordem interna.
 - **ALWAYS** passe a IRI da US aos agentes exatamente como o usuário forneceu — não troque por outra US "parecida".
 - **ALWAYS** passe ao Modo 2b os retornos dos devs **na íntegra** — o architect precisa do material bruto para validar builds, cobertura de AC e consolidar o `## Como testar`.
 - **ALWAYS** lembre-se: a orquestração entre papéis permanece nesta skill, executada pelo agente principal.

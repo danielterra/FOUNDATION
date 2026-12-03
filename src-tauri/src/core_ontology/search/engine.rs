@@ -383,27 +383,26 @@ pub(super) fn search_global(
     let batch = query::batch_load_triples_for_subjects(conn, &iris)
         .map_err(|e| OwlError::DatabaseError(e.to_string()))?;
 
-    let filtered: Vec<&String> = iris
+    let mut filtered: Vec<(&String, i32)> = iris
         .iter()
-        .filter(|iri| {
+        .filter_map(|iri| {
             let empty = vec![];
             let triples = batch.get(iri.as_str()).unwrap_or(&empty);
             if triples.is_empty() {
-                return false;
+                return None;
             }
-            if entity_type_filter.is_none() {
-                return true;
-            }
+            let score = score_entity_against_tokens(iri, triples, tokens, &mut Vec::new())?;
             let type_iri = triples
                 .iter()
                 .find(|t| t.predicate == "rdf:type")
                 .and_then(|t| t.object.as_iri());
-            entity_type_matches(type_iri, entity_type_filter)
+            entity_type_matches(type_iri, entity_type_filter).then_some((iri, score))
         })
         .collect();
+    filtered.sort_by(|(left, left_score), (right, right_score)| right_score.cmp(left_score).then_with(|| left.cmp(right)));
 
     let total = filtered.len();
-    let page: Vec<&String> = filtered.into_iter().skip(offset).take(limit).collect();
+    let page: Vec<&String> = filtered.into_iter().skip(offset).take(limit).map(|(iri, _)| iri).collect();
 
     let results: Vec<SearchResult> = page
         .iter()

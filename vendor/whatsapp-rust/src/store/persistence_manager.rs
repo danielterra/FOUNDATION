@@ -1,7 +1,7 @@
 use super::error::StoreError;
 use crate::store::Device;
 use crate::store::traits::Backend;
-use async_lock::RwLock;
+use async_lock::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use event_listener::Event;
 use futures::FutureExt;
 use log::{debug, error};
@@ -12,6 +12,7 @@ use wacore::runtime::{AbortHandle, Runtime, ShutdownSignal, wait_for_shutdown};
 
 pub struct PersistenceManager {
     device: Arc<RwLock<Device>>,
+    device_save_gate: Mutex<()>,
     /// Read-mostly snapshot, rebuilt under the device write guard in
     /// `modify_device` so it can never lag a committed mutation. Turns every
     /// `get_device_snapshot` into an Arc refcount bump instead of a full
@@ -26,6 +27,12 @@ pub struct PersistenceManager {
     fail_sender_key_device_clears: AtomicBool,
     #[cfg(test)]
     fail_sender_key_device_status_writes: AtomicBool,
+}
+
+/// Keeps Device mutations and saves outside an isolated local Signal cycle.
+pub struct DevicePersistenceCycleGuard<'a> {
+    _save: MutexGuard<'a, ()>,
+    _device: RwLockReadGuard<'a, Device>,
 }
 
 impl PersistenceManager {
@@ -62,6 +69,7 @@ impl PersistenceManager {
         let snapshot = Arc::new(device.clone());
         Ok(Self {
             device: Arc::new(RwLock::new(device)),
+            device_save_gate: Mutex::new(()),
             device_snapshot: std::sync::RwLock::new(snapshot),
             backend,
             dirty: Arc::new(AtomicBool::new(false)),
@@ -103,6 +111,7 @@ impl PersistenceManager {
     where
         F: FnOnce(&mut Device) -> R,
     {
+        let _save_guard = self.device_save_gate.lock().await;
         let mut device_guard = self.device.write().await;
         let result = modifier(&mut device_guard);
 
@@ -130,6 +139,11 @@ impl PersistenceManager {
     }
 
     async fn save_to_disk(&self) -> Result<(), StoreError> {
+        let _save_guard = self.device_save_gate.lock().await;
+        self.save_to_disk_locked().await
+    }
+
+    async fn save_to_disk_locked(&self) -> Result<(), StoreError> {
         if self.dirty.swap(false, Ordering::AcqRel) {
             debug!("Device state is dirty, saving to disk.");
             let device_guard = self.device.read().await;
@@ -144,6 +158,19 @@ impl PersistenceManager {
             debug!("Device state saved successfully.");
         }
         Ok(())
+    }
+
+    /// Persist pending local Device changes, then pin the Device until the
+    /// caller completes the local snapshot/decrypt/commit cycle. Never hold
+    /// this guard across network operations or callbacks into this manager.
+    pub async fn lock_device_cycle(&self) -> Result<DevicePersistenceCycleGuard<'_>, StoreError> {
+        let save = self.device_save_gate.lock().await;
+        self.save_to_disk_locked().await?;
+        let device = self.device.read().await;
+        Ok(DevicePersistenceCycleGuard {
+            _save: save,
+            _device: device,
+        })
     }
 
     /// Triggers a snapshot of the underlying storage backend.
@@ -331,6 +358,34 @@ mod tests {
     use super::*;
     use crate::runtime_impl::TokioRuntime;
     use wacore::time::Instant;
+
+    #[tokio::test]
+    async fn device_cycle_persists_then_blocks_mutation_until_release() {
+        let backend = crate::test_utils::create_test_backend().await;
+        let pm = Arc::new(PersistenceManager::new(backend.clone()).await.unwrap());
+        pm.modify_device(|device| device.push_name = "first".into())
+            .await;
+        let guard = pm.lock_device_cycle().await.unwrap();
+        assert_eq!(backend.load().await.unwrap().unwrap().push_name, "first");
+        let worker = pm.clone();
+        let mut task = tokio::spawn(async move {
+            worker
+                .modify_device(|device| device.push_name = "second".into())
+                .await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut task)
+                .await
+                .is_err()
+        );
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        pm.flush().await.unwrap();
+        assert_eq!(backend.load().await.unwrap().unwrap().push_name, "second");
+    }
 
     // Saver must observe shutdown.notify, run a final flush, and exit so the
     // AbortHandle-backed task doesn't outlive the Bot.

@@ -30,6 +30,7 @@ impl Client {
         let signal_address = jid.to_protocol_address();
         let session_mutex = self.session_lock_for(signal_address.as_str()).await;
         let session_guard = session_mutex.lock().await;
+        let signal_cycle = self.signal_cache.lock_signal_cycle().await;
 
         let identity_change = process_prekey_bundle(
             &signal_address,
@@ -41,6 +42,7 @@ impl Client {
         )
         .await?;
 
+        drop(signal_cycle);
         drop(session_guard);
         if identity_change == IdentityChange::ReplacedExisting {
             self.react_to_local_identity_change(jid);

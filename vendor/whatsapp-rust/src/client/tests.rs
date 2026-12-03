@@ -6,6 +6,20 @@ use crate::test_utils::MockHttpClient;
 use futures::channel::oneshot;
 use wacore_binary::SERVER_JID;
 
+#[test]
+fn pending_response_diagnostics_track_kind_and_send_phase() {
+    let mut waiters = ResponseWaiterMap::default();
+    let (sender, _receiver) = oneshot::channel();
+    let generation = waiters.try_insert_guarded("test".into(), ResponseWaiter::Iq(sender)).unwrap();
+    waiters.set_iq_kind("test", 2);
+    let (iq, phash, kinds, phases, _) = waiters.pending_kinds();
+    assert_eq!((iq, phash, kinds, phases), (1, 0, 2, 1));
+    waiters.mark_iq_sent("test");
+    assert_eq!(waiters.pending_kinds().3, 2);
+    waiters.remove_guarded("test", generation);
+    assert_eq!(waiters.pending_kinds(), (0, 0, 0, 0, 0));
+}
+
 #[tokio::test]
 async fn test_ack_behavior_for_incoming_stanzas() {
     let backend = crate::test_utils::create_test_backend().await;
@@ -3272,7 +3286,7 @@ async fn active_chat_lane_survives_capacity_pressure() {
         .attr("from", first.clone())
         .attr("id", "ACTIVE-LANE-1")
         .build();
-    first_lane.try_enqueue(node_to_owned_ref(node)).unwrap();
+    first_lane.try_enqueue(node_to_owned_ref(node), false).unwrap();
     drop(first_lane);
     let active_message = first_rx.recv().await.unwrap();
 
@@ -3291,7 +3305,7 @@ async fn active_chat_lane_survives_capacity_pressure() {
         .attr("id", "ACTIVE-LANE-2")
         .build();
     first_again
-        .try_enqueue(node_to_owned_ref(next_node))
+        .try_enqueue(node_to_owned_ref(next_node), false)
         .unwrap();
     drop(first_again);
     drop(active_message);

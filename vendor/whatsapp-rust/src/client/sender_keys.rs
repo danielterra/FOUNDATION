@@ -205,6 +205,7 @@ impl Client {
         use wacore::libsignal::store::sender_key_name::SenderKeyName;
         use wacore::types::jid::JidExt;
         let snapshot = self.persistence_manager.get_device_snapshot();
+        let signal_cycle = self.signal_cache.lock_signal_cycle().await;
         for own_jid in snapshot.lid.iter().chain(snapshot.pn.iter()) {
             let sk_name =
                 SenderKeyName::from_parts(group_id, own_jid.to_protocol_address().as_str());
@@ -212,6 +213,7 @@ impl Client {
                 .delete_sender_key(sk_name.cache_key())
                 .await;
         }
+        drop(signal_cycle);
 
         if let Err(e) = self.reset_sender_key_device_tracking(group_id).await {
             log::warn!("rotate_own_sender_key_state: reset failed for {group_id}: {e}");

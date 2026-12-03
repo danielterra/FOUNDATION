@@ -21,6 +21,20 @@ pub(crate) const DEFAULT_IQ_TIMEOUT: Duration = Duration::from_secs(75);
 const IQ_ID_ATTR: &str = "id";
 const IQ_TAG: &str = "iq";
 
+fn iq_kind(namespace: &str) -> u16 {
+    match namespace {
+        "w:sync:app:state" => 1,
+        "usync" => 2,
+        "encrypt" => 4,
+        "urn:xmpp:ping" | "w:p" => 8,
+        "w:m" => 32,
+        "w:g2" => 64,
+        "w:profile:picture" => 512,
+        "passive" | "urn:xmpp:whatsapp:dirty" | "md" => 128,
+        _ => 16,
+    }
+}
+
 /// Type-erased send future handed to [`Client::send_and_wait_iq`]. Boxing it
 /// keeps that function non-generic so it isn't re-monomorphized per `IqSpec`.
 /// `Send` on native (IQ awaits happen inside spawned handler tasks); dropped
@@ -306,6 +320,7 @@ impl Client {
         self.record_identity_on_span(&tracing::Span::current());
 
         let iq_timeout = query.timeout.unwrap_or(DEFAULT_IQ_TIMEOUT);
+        let diagnostic_kind = iq_kind(query.namespace);
         let req_id = query
             .id
             .clone()
@@ -319,6 +334,7 @@ impl Client {
             iq_timeout,
             Box::pin(async { self.send_node(node).await }),
             None,
+            diagnostic_kind,
         )
         .await
     }
@@ -358,6 +374,7 @@ impl Client {
             )));
         }
 
+        let diagnostic_kind = node.attrs.get("xmlns").map(|value| iq_kind(value.as_str().as_ref())).unwrap_or(16);
         let req_id = node
             .attrs
             .get(IQ_ID_ATTR)
@@ -371,6 +388,7 @@ impl Client {
             timeout.unwrap_or(DEFAULT_IQ_TIMEOUT),
             Box::pin(async { self.send_node(node).await }),
             on_sent,
+            diagnostic_kind,
         )
         .await
     }
@@ -403,7 +421,9 @@ impl Client {
             Err(e) => return Err(IqError::EncodeError(e)),
         };
 
-        let response = self.execute_prepared(req_id, prepared).await?;
+        let type_name = std::any::type_name::<S>();
+        let diagnostic_kind = if type_name.contains("PreKey") { 4 } else if type_name.contains("Usync") || type_name.contains("USync") || type_name.contains("DeviceList") { 2 } else { 16 };
+        let response = self.execute_prepared(req_id, prepared, diagnostic_kind).await?;
         spec.parse_response(response.get())
             .map_err(IqError::ParseError)
     }
@@ -414,6 +434,7 @@ impl Client {
         &self,
         req_id: String,
         prepared: PreparedIq,
+        diagnostic_kind: u16,
     ) -> Result<Arc<wacore_binary::OwnedNodeRef>, IqError> {
         match prepared {
             // Direct-encode fast path: skip the Node tree for hot IQ specs
@@ -425,6 +446,7 @@ impl Client {
                     DEFAULT_IQ_TIMEOUT,
                     Box::pin(async { self.send_raw_bytes(buf).await }),
                     None,
+                    diagnostic_kind,
                 )
                 .await
             }
@@ -454,6 +476,7 @@ impl Client {
         timeout: Duration,
         send_fn: IqSendFuture<'_>,
         on_sent: Option<IqOnSent<'_>>,
+        diagnostic_kind: u16,
     ) -> Result<Arc<wacore_binary::OwnedNodeRef>, IqError> {
         let _t = wacore::telemetry::timer(wacore::telemetry::IQ_DURATION);
         if !self.is_running.load(Ordering::Relaxed) {
@@ -473,6 +496,7 @@ impl Client {
                 wacore::telemetry::iq("error");
                 return Err(IqError::DuplicateRequestId(req_id));
             };
+            waiters.set_iq_kind(&req_id, diagnostic_kind);
             cleanup_generation
         };
         // RAII cleanup covers every exit below — including this future being
@@ -480,7 +504,7 @@ impl Client {
         // catch. So the send-fail / timeout / shutdown arms no longer remove
         // the waiter by hand; the guard does it on drop.
         let _waiter_guard =
-            ResponseWaiterGuard::new(self.response_waiters.clone(), req_id, cleanup_generation);
+            ResponseWaiterGuard::new(self.response_waiters.clone(), req_id.clone(), cleanup_generation);
 
         // Per-connection: pending IQ requests are bound to the current socket;
         // a reconnect aborts them (sender retries on the new connection).
@@ -504,6 +528,7 @@ impl Client {
             };
         }
 
+        self.response_waiters_guard().mark_iq_sent(&req_id);
         if let Some(on_sent) = on_sent {
             on_sent();
         }
@@ -613,6 +638,17 @@ mod tests {
             !waiters.lock().unwrap().contains_key("req-1"),
             "dropping the guard must remove the pending waiter"
         );
+    }
+
+    #[tokio::test]
+    async fn timed_out_request_drops_registered_waiter() {
+        let waiters: Arc<Mutex<ResponseWaiterMap>> = Arc::new(Mutex::new(ResponseWaiterMap::default()));
+        let (tx, _rx) = futures::channel::oneshot::channel();
+        let generation = waiters.lock().unwrap().try_insert_guarded("timed-out".into(), ResponseWaiter::Iq(tx)).unwrap();
+        let guard = ResponseWaiterGuard { waiters: waiters.clone(), req_id: "timed-out".into(), cleanup_generation: generation };
+        let future = async move { let _guard = guard; futures::future::pending::<()>().await };
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(1), future).await.is_err());
+        assert!(!waiters.lock().unwrap().contains_key("timed-out"));
     }
 
     // On the success path the resolver already removed the entry before the

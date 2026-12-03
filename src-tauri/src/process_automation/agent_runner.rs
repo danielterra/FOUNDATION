@@ -4,6 +4,8 @@ use crate::owl::{get_iri_property, get_literal_property, DbExecutor, Individual}
 type Result<T> = std::result::Result<T, String>;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 180;
+#[cfg(test)]
+pub(crate) static TEST_RESOLUTION_BARRIER: std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> = std::sync::Mutex::new(None);
 
 pub struct AgentConfig {
     pub provider: AiProvider,
@@ -46,6 +48,8 @@ async fn resolve_agent_config_inner(
         max_input_tokens,
     ) = executor
         .read(move |conn| {
+            #[cfg(test)]
+            if let Some((entered, release)) = TEST_RESOLUTION_BARRIER.lock().unwrap().take() { entered.send(()).unwrap(); release.recv().unwrap(); }
             let service_iri = get_iri_property(conn, &agent_iri, "foundation:usesService")
                 .map_err(|e| e.to_string())?
                 .or_else(|| {

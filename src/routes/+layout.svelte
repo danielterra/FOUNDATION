@@ -28,6 +28,55 @@
   type TaskNotification = TaskCompletedEvent & { id: number };
   type WidgetOperationError = { id: number; title: string; message: string };
 
+  type StartupMaintenanceStatus = {
+    phase: 'idle' | 'running' | 'complete' | 'skipped' | 'disabled' | 'failed' | string;
+    stage: string;
+    startedAtMs: number | null;
+    updatedAtMs: number;
+    error: string | null;
+  };
+
+  let startupMaintenanceStatus = $state<StartupMaintenanceStatus | null>(null);
+  let unlistenStartupMaintenance: (() => void) | undefined;
+
+  function updateStartupMaintenanceStatus(status: StartupMaintenanceStatus) {
+    if (!status || typeof status.updatedAtMs !== 'number') return;
+    if (!startupMaintenanceStatus || status.updatedAtMs >= startupMaintenanceStatus.updatedAtMs) {
+      startupMaintenanceStatus = status;
+    }
+  }
+
+  function startupMaintenanceToast() {
+    const status = startupMaintenanceStatus;
+    const recalculationQueued = status?.stage === 'recalculation_scheduled';
+    if (!status || (status.phase !== 'running' && status.phase !== 'failed' && !recalculationQueued)) return null;
+
+    if (status.stage === 'building_index' || status.stage === 'purging_old_facts') {
+      return {
+        title: status.phase === 'failed' ? 'Falha ao limpar dados antigos' : 'Limpando dados antigos',
+        icon: status.phase === 'failed' ? 'error' : null,
+        error: status.error,
+      };
+    }
+    if (status.stage === 'recalculating_formulas') {
+      return {
+        title: status.phase === 'failed' ? 'Falha ao atualizar campos calculados' : 'Atualizando campos calculados',
+        icon: status.phase === 'failed' ? 'error' : null,
+        error: status.error,
+      };
+    }
+    if (status.phase === 'failed') {
+      return {
+        title: 'Falha na manutenção de inicialização',
+        icon: 'error',
+        error: status.error,
+      };
+    }
+    return null;
+  }
+
+  let startupToast = $derived.by(startupMaintenanceToast);
+
   const TASK_NOTIFICATION_DURATION_MS = 8000;
   const AUTOMATION_SUCCESS_TOAST_DURATION_MS = 8000;
   const TOAST_SUMMARY_MAX_CHARS = 80;
@@ -430,6 +479,17 @@
       console.error('[layout] setDecorations failed:', e);
     }
 
+    try {
+      unlistenStartupMaintenance = await listen<StartupMaintenanceStatus>(
+        'startup-maintenance-status-changed',
+        (event) => updateStartupMaintenanceStatus(event.payload),
+      );
+      const status = await invoke<StartupMaintenanceStatus>('setup__get_startup_maintenance_status');
+      updateStartupMaintenanceStatus(status);
+    } catch (error) {
+      console.error('[layout] Failed to observe startup maintenance:', error);
+    }
+
     unlistenRetentionStarted = await listen('retention-started', () => {
       retentionRunning = true;
     });
@@ -541,6 +601,7 @@
     for (const timer of widgetOperationErrorTimers.values()) clearTimeout(timer);
     widgetOperationErrorTimers.clear();
     unlistenTaskCompleted?.();
+    unlistenStartupMaintenance?.();
     unlistenRecalc?.();
     unlistenRetentionStarted?.();
     unlistenRetentionComplete?.();
@@ -563,7 +624,7 @@
 
 <GlobalModal />
 
-{#if automationUpdates.length > 0 || retentionRunning || taskNotifications.length > 0 || widgetOperationErrors.length > 0 || imapSyncs.length > 0 || imapExtractions.length > 0}
+  {#if automationUpdates.length > 0 || retentionRunning || startupToast || taskNotifications.length > 0 || widgetOperationErrors.length > 0 || imapSyncs.length > 0 || imapExtractions.length > 0}
   <div class="toast-stack">
     {#each automationUpdates as update (update.sourceUpdateId)}
       {@const status = automationUpdateStatus(update)}
@@ -646,8 +707,29 @@
     {#if retentionRunning}
       <div class="system-toast">
         <span class="material-symbols-outlined toast-icon">cleaning_services</span>
-        <span>Cleaning up old data…</span>
+        <span>Aplicando política de retenção…</span>
       </div>
+    {/if}
+
+    {#if startupToast}
+      <section
+        class="automation-toast"
+        class:running={startupMaintenanceStatus?.phase === 'running' || startupMaintenanceStatus?.stage === 'recalculation_scheduled'}
+        class:failed={startupMaintenanceStatus?.phase === 'failed'}
+        role={startupMaintenanceStatus?.phase === 'failed' ? 'alert' : 'status'}
+        aria-live={startupMaintenanceStatus?.phase === 'failed' ? 'assertive' : 'polite'}
+        aria-atomic="true"
+      >
+        {#if startupToast.icon}
+          <span class="material-symbols-outlined toast-icon">{startupToast.icon}</span>
+        {:else}
+          <div class="toast-thinking"><ThinkingDots /></div>
+        {/if}
+        <div class="toast-body">
+          <span class="toast-label">{startupToast.title}</span>
+          {#if startupToast.error}<span class="toast-error">{startupToast.error}</span>{/if}
+        </div>
+      </section>
     {/if}
 
     {#each taskNotifications as notif (notif.id)}

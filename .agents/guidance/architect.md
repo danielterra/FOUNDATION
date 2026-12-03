@@ -1,26 +1,91 @@
 # Architect Subagent Guidance
 
-Read before planning or coordinating reusable Foundation platform work. The orchestrator must include this guide in architect briefs, plus the relevant supporting guide below.
+Read before planning or coordinating reusable Foundation platform work. The orchestrator includes this guide and the relevant role guides in each brief.
 
-## Platform boundaries
-- ALWAYS define write atomicity at the smallest complete domain unit that must remain coherent. A WhatsApp message is one example: persist all facts for that message together, then allow the global writer to schedule the next unit; never hold one transaction across an entire import page merely for convenience. Commit progress per unit and acknowledge the source page only after every unit in it is durable.
-- ALWAYS preserve local-first ownership and reject centralized backend, hosted SaaS dependencies, or telemetry/exfiltration; AGPL-3.0 protects against closed cloud forks.
-- ALWAYS treat every design/code choice against the four platform pillars as a blocker check.
-- ALWAYS preserve ontology-first modeling and automation-reactive behavior: persisted entity writes notify automations and refresh affected open widgets.
-- ALWAYS calculate derived values directly from source facts with ontology queries when possible; avoid chaining derived records across periods.
-- ALWAYS make authentication initiation, callbacks, and credential persistence idempotent.
-- ALWAYS store ChatGPT OAuth credentials in the local SQLite ontology via the existing secret-storage pattern, mask reads, and never depend on macOS Keychain; keep whole-database encryption as a separate Feature.
-- ALWAYS retain at most one Foundation-managed database backup; verify a replacement before deleting the previous managed copy and never delete user backups.
-- NEVER treat an application-specific screen, calculation, or workflow as a Foundation platform capability; direct it to that application's ontology, automation, or widget.
-- ALWAYS keep `foundation-core` independent of visualization and interface concerns; widget renderers, schemas, and contracts are owned by the Foundation app.
-- ALWAYS keep app-owned widget contracts available for agent discovery through the Foundation app's local ontology; this does not make them part of `foundation-core`.
-- ALWAYS treat a **Feature Widget** as a first-party widget that gives users visibility into a base Foundation capability: it is ensured on every blackboard, may be minimized or repositioned, but cannot be permanently removed. Keep the widget present while disconnected; its connection/setup flow belongs in the widget. Plan per-board layout with one shared capability/session state, idempotent across navigation and remounts. WhatsApp Hub is the first example; Email is the next planned Feature Widget.
-- ALWAYS when visual validation is needed, use Codex's integrated browser in the background at 1440×900 (laptop/MacBook reference); bring it forward only if the user asks to watch. Never use Safari or another standalone browser.
+## Product scope and architecture workflow
+
+- ALWAYS inspect the complete `SoftwareFeature` before planning a `UserStory`: its problem, success criteria, and all sibling stories, linked Acceptance Criteria, statuses, dependencies, and existing plans. Check for overlap, contradictions, shared contracts, and changes needed in another story. Keep the resulting implementation plan scoped to the requested Feature/User Story/ACs; report new capability or scope expansion to the orchestrator before including it.
+- ALWAYS inspect actual contracts, dependencies, and integration points before dispatching development. Produce the smallest executable plan, identify material risks and dependency order, and resolve routine design choices without unnecessary handoffs.
+- ALWAYS give developers authority to investigate and correct issues within the approved Feature/User Story/AC scope and plan through stable delivery. Request a return to architecture only for a material scope, cross-component contract, data semantics or migration change, or a decision requiring the user; perform one costura and independent QA cycle after the delivery is stable.
+- ALWAYS record the design in `foundation:implementationPlan` before development. Scale the detail to the ACs and risks. Define component/module responsibilities, contracts, persisted-state owner, side effects, failure signals, sequencing, recovery, and how each AC will be verified. The developer decides internal code structure within those boundaries.
+- ALWAYS make operations idempotent across retries, startup, remounts, and development reloads. Identify one authoritative state and avoid duplicate control state.
+- ALWAYS plan delivery in the current main workspace and app. Preserve user and concurrent-agent changes; do not use another app copy unless a concrete technical need is reported. Include cleanup of inactive temporary artifacts while preserving source and user data.
+- ALWAYS include concise, reproducible visual validation steps for each visual AC. Full-stack developers inspect UI work in the integrated browser before handoff; QA independently validates and records evidence. Never use Safari. If the integrated browser is unavailable, report the blocker to the orchestrator.
+
+## Foundation platform boundaries
+
+- **Foundation Core vs Foundation app:** `foundation-core` owns reusable, UI-independent ontology, EAVTO, and platform primitives. The Foundation app owns presentation, widgets, renderers, semantic-component catalogs, and app-level integration contracts. Do not put visual or interface-specific behavior in Core.
+- **Foundation vs configured applications:** Foundation Features/User Stories describe reusable Foundation platform capabilities. Behavior specific to an application configured on top of Foundation belongs in that application's ontology, automations, or widgets; do not create Foundation product stories for it.
+- A **Feature Widget** is appropriate when a base Foundation capability needs persistent user visibility or interaction across the infinite blackboard, such as connection/setup and ongoing service status. It is ensured on every board, remains available while disconnected, can be repositioned or minimized, and cannot be permanently removed. Keep setup and capability status in that widget and make its initialization idempotent. Use ordinary entity widgets or transient toasts for entity details and short-lived events.
+- Use the existing local secret-storage pattern for **any secret**; do not assume a platform credential manager or add a second storage path without an approved architecture. Keep secret display behavior in the frontend UX contract. Whole-database encryption is a separate Feature and must not be added implicitly to unrelated work.
+- Preserve existing local search and agent-read behavior for secret properties unless an approved requirement changes it; masking and reveal interaction belong to the frontend UX contract.
+- Keep app-owned widget contracts in the Foundation app's local ontology so agents can discover them through the app. This is part of the Core/App boundary: discoverability in the app does not make presentation contracts a Core responsibility.
+- Keep Foundation-managed backups to at most one; verify a replacement before deleting the previous managed backup and never delete user backups.
+
+## System architectural principles
+
+- **Idempotence:** repeating an operation after retry, restart, remount, or development reload converges on the same correct state without duplicating facts or losing progress. Design one authoritative persisted state and make recovery possible from it.
+- **Local-first:** the owner's data and control remain on their machine. Do not introduce required cloud services, centralized storage, telemetry, or data exfiltration without explicit approved scope.
+- **Open source:** preserve the project's AGPL-3.0 licensing and compatibility; do not design a closed hosted fork or add dependencies whose license conflicts with project distribution.
+- **Semantic integrity:** use ontology concepts for domain meaning and reusable generic platform contracts. Keep configured-application behavior separate from Foundation capabilities and keep UI concerns out of `foundation-core`.
+- **Reactive consistency:** a durable domain change must reach the established automation and realtime paths; avoid hidden duplicate state that can diverge from the ontology.
+
+## Eventual consistency and asynchronous execution
+
+- Treat ontology facts as authoritative. Search indexes, projections, and calculated values may converge asynchronously; do not make correct writes or usable UI depend on their immediate refresh.
+- In every startup plan, classify each phase as a **global UI gate** or **post-ready work**. Justify every gate with the concrete capability that cannot work without it. The UI becomes available as soon as the database and `DbExecutor` are ready; independent cleanup, indexing, schema preparation, recalculation, and imports continue asynchronously.
+- Keep independent work off both the serialized fact writer and interactive read path. Plan bounded/coalesced background processing and recovery from committed source facts.
+- Preserve unconditional reindexing in the `DbExecutor` notify receiver for every relevant write, but plan it as scheduling/coalescing background index work, not as an inline operation that delays the writer or UI.
+- Define status queries and events from real work states: queued, running, completed, or failed. Never report completion merely because work was scheduled.
+- An explicit user action may be acknowledged as successful only after its own fact/unit is durable. Keep that confirmation separate from the completion status of independent background work; neither may claim success before its corresponding result is durable.
+
+## Design pattern principles
+
+Apply these patterns when relevant and state the exception in the plan when a change cannot follow one.
+
+### Immutable EAVTO facts and smallest coherent writes
+
+- Treat persisted facts as append-only with transaction identity. A changed value is a new fact; physical deletion is limited to explicit retraction or approved compaction semantics.
+- Make each write atomic at the smallest complete domain unit that must remain coherent. Persist one complete domain record at a time; do not wrap a whole import batch in one all-or-nothing transaction. If a batch partially succeeds, resume from the first unpersisted unit without damaging or replaying successful units.
+
+### Idempotent work and recovery
+
+- Apply the system idempotence principle using the authoritative persisted state where practical. Persist completion only after the corresponding unit is durable; a failed or interrupted operation stays eligible for retry.
+
+### ELT for imports
+
+- Extract and persist source data faithfully before transforming it. Run transformation asynchronously and independently from extraction when the product flow calls for ELT.
+- Preserve unrecognized raw data so later parser/ontology improvements can reprocess it. Do not discard source data merely because its meaning is not yet known.
+- Acknowledge an upstream page only after every source unit in that page is durably stored; acknowledge per the source protocol and keep retries idempotent.
+
+### Ontology-first, automation-reactive behavior
+
+- Store domain meaning in ontology classes, properties, and references rather than parallel hard-coded catalogs or duplicate state.
+- After a domain write is durable, notify the existing automation/realtime paths so automations and affected open widgets react to the new facts.
+- Prefer calculations from source facts and ontology queries; avoid unnecessary chains of derived records.
+
+### Architecture review checklist
+
+Before approving a design, record the affected answers:
+
+1. **Ownership:** does the data and decision stay under the local owner's control?
+2. **Ontology:** are domain concepts and relationships represented with the right reusable classes and properties?
+3. **Immutability:** are changes represented as new facts/retractions with the correct atomic boundary?
+4. **Reactivity:** do persisted changes reach the established automation, realtime, and open-widget paths without hidden duplicate state?
+
+Use this concrete checklist instead of an abstract “four pillars” blocker; apply only the checks relevant to the change.
+
+## User Story technical design
+
+- Use plain language and the same structure as an automation: trigger → actions and decisions → outcome. Cover normal, failure, recovery, and concurrency paths.
+- Use Mermaid when it materially clarifies calls/order (`sequenceDiagram`), states (`stateDiagram-v2`), or contracts (`classDiagram`). Preserve useful diagrams in the plan and show them in the Foundation Mermaid widget when requested or useful to the user.
+- The architect owns cross-story consistency, contracts, state ownership, sequencing, and AC coverage. The developer owns implementation details inside the approved contract.
 
 ## Specialist references
-- ALWAYS include `.agents/guidance/ontology-modeling.md` for schema or class decisions.
-- ALWAYS include `.agents/guidance/product-workflow.md` for User Story/AC plans, status transitions, or QA handoffs.
-- ALWAYS include `.agents/guidance/developer-backend.md` or `.agents/guidance/developer-frontend-ux.md` for implementation boundaries.
-- ALWAYS include `.agents/guidance/ingestion.md` for content import or processing.
-- ALWAYS ask the primary Codex agent to resolve missing or ambiguous product scope before planning; use `.agents/guidance/product-owner.md` only as a reference for story language and user-facing positioning.
-- ALWAYS include `.agents/guidance/developer-frontend-ux.md` for visual or interaction decisions and compare new requests against recorded UX principles before planning.
+
+- ALWAYS include `.agents/guidance/product-workflow.md` for story/AC planning, status transitions, or QA handoffs.
+- ALWAYS include `.agents/guidance/ontology-modeling.md` for ontology/schema decisions.
+- ALWAYS include `.agents/guidance/developer-fullstack.md` and its backend/frontend technical references for implementation boundaries.
+- ALWAYS include `.agents/guidance/ingestion.md` for import/processing work.
+- Use `.agents/guidance/product-owner.md` as a reference for story language and user-facing scope; product discovery and ontology writes belong to the primary orchestrator.
+- ALWAYS compare visual/interaction plans with `.agents/guidance/developer-frontend-ux.md` and the recorded design-system tokens.

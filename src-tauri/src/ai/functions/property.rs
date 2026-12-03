@@ -17,6 +17,7 @@ pub fn define_property(
 }
 
 fn define_property_one(conn: &mut Connection, args: &Value) -> ToolResult {
+    if let Some(result) = super::individual::reserved_mutation(args) { return result; }
     let iri = match args.get("iri").and_then(|v| v.as_str()) {
         Some(iri) => iri,
         None => {
@@ -319,6 +320,7 @@ pub fn retract_property(
     app: Option<&tauri::AppHandle>,
 ) -> ToolResult {
     super::batch::run_atomic(conn, args, app, |conn, op| {
+        if let Some(result) = super::individual::reserved_mutation(op) { return result; }
         let iri = match op.get("iri").and_then(|v| v.as_str()) {
             Some(iri) => iri,
             None => {

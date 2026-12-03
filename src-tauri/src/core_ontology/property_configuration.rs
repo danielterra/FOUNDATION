@@ -19,20 +19,25 @@ pub fn property_presentation(
 
 pub const SECRET_MASK: &str = "••••••••";
 
-const ALWAYS_SECRET: &[&str] = &["foundation:credentialValue"];
+const ALWAYS_SECRET: &[&str] = &["foundation:credentialValue", "foundation:fileProtectionCursor"];
 
 pub fn secret_property_iris(conn: &Connection) -> owl::Result<HashSet<String>> {
     let mut properties: HashSet<String> = ALWAYS_SECRET.iter().map(|iri| iri.to_string()).collect();
     for property_iri in owl::find_entities_with_predicate(conn, "foundation:isSecret")? {
-        let is_secret = owl::get_all_current_triples(conn, &property_iri)?
+        let values = owl::get_all_current_triples(conn, &property_iri)?
             .into_iter()
-            .find(|triple| triple.predicate == "foundation:isSecret")
-            .map(|triple| match triple.object {
-                Object::Boolean(value) => value,
-                Object::Literal { value, .. } => value == "true" || value == "1",
-                _ => false,
-            })
-            .unwrap_or(false);
+            .filter(|triple| triple.predicate == "foundation:isSecret")
+            .collect::<Vec<_>>();
+        let is_secret = match values.as_slice() {
+            [] => continue,
+            [triple] => match &triple.object {
+                Object::Boolean(value) => *value,
+                Object::Literal { value, .. } if value == "true" || value == "1" => true,
+                Object::Literal { value, .. } if value == "false" || value == "0" => false,
+                _ => return Err(owl::OwlError::InvalidOperation("Invalid secret property configuration".to_string())),
+            },
+            _ => return Err(owl::OwlError::InvalidOperation("Invalid secret property configuration".to_string())),
+        };
         if is_secret {
             properties.insert(property_iri);
         }

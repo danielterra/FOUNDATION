@@ -36,6 +36,36 @@ mod transaction_tests {
             .unwrap();
         assert_eq!(transaction_count, 0);
     }
+
+    #[test]
+    fn literal_subjects_page_preserves_snapshot_and_reports_global_type_conflicts() {
+        use crate::eavto::{store, Object, Triple};
+        let mut conn = setup_test_db();
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_cur_pos ON triples(predicate,object,object_value) WHERE is_current=1 AND retracted=0; CREATE INDEX IF NOT EXISTS idx_pos ON triples(predicate,object,object_value,subject,tx,origin_id)").unwrap();
+        let lit = |value: &str, datatype: &str| Object::Literal { value: value.into(), datatype: Some(datatype.into()), language: None };
+        store::assert_triples(&mut conn, &[
+            Triple::new("test:a", "test:key", lit("shared", "xsd:string")),
+            Triple::new("test:b", "test:key", lit("shared", "xsd:string")),
+            Triple::new("test:c", "test:key", lit("shared", "xsd:string")),
+            Triple::new("test:z", "test:key", lit("shared", "test:other")),
+        ], "test").unwrap();
+        let snapshot = super::current_snapshot_tx(&conn).unwrap();
+        assert!(super::literal_subjects_page_as_of(&conn, "test:key", "xsd:string", "shared", snapshot, None, 2).is_err());
+        conn.execute_batch("BEGIN").unwrap();
+        let first = super::literal_subjects_page_as_of(&conn, "test:key", "xsd:string", "shared", snapshot, None, 2).unwrap();
+        assert_eq!(first.subjects, vec!["test:a", "test:b"]);
+        assert!(first.has_more && first.has_incompatible_datatype);
+        let second = super::literal_subjects_page_as_of(&conn, "test:key", "xsd:string", "shared", snapshot, Some("test:b"), 2).unwrap();
+        assert_eq!(second.subjects, vec!["test:c"]);
+        assert!(!second.has_more && second.has_incompatible_datatype);
+        assert!(super::literal_subjects_page_as_of(&conn, "test:key", "xsd:string", "shared", snapshot, None, 0).is_err());
+        conn.execute_batch("ROLLBACK").unwrap();
+        store::retract_triples(&mut conn, &[Triple::new("test:c", "test:key", lit("shared", "xsd:string"))], "test").unwrap();
+        conn.execute_batch("BEGIN").unwrap();
+        let historical = super::literal_subjects_page_as_of(&conn, "test:key", "xsd:string", "shared", snapshot, Some("test:b"), 2).unwrap();
+        assert_eq!(historical.subjects, vec!["test:c"]);
+        conn.execute_batch("ROLLBACK").unwrap();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -135,6 +165,7 @@ pub fn get_property_values_page(
     let items =
         rows.into_iter()
             .map(|row| {
+                let value_tx = row.value_tx;
                 let object = match row.object_type.as_str() {
                     "iri" => Object::Iri(row.object.ok_or_else(|| {
                         "Property value row is missing its IRI object".to_string()
@@ -155,7 +186,9 @@ pub fn get_property_values_page(
                         ))
                     }
                 };
-                Ok(Triple::new(subject, predicate, object))
+                let mut triple = Triple::new(subject, predicate, object);
+                triple.tx = value_tx;
+                Ok(triple)
             })
             .collect::<std::result::Result<Vec<_>, String>>()?;
 
@@ -524,9 +557,15 @@ pub fn initialize_with_progress(
     let emit_fn = move |event: &str, payload: serde_json::Value| {
         let _ = app_clone.emit(event, payload);
     };
-    let conn =
-        foundation_core::eavto::connection::initialize_db_with_emit(&db_path, Some(emit_fn))?;
+    let conn = foundation_core::eavto::connection::initialize_db_with_emit_deferred(
+        &db_path,
+        Some(emit_fn),
+    )?;
     Ok((conn, db_path))
+}
+
+pub fn start_background_search_init_after_ui(db_path: &std::path::Path) {
+    foundation_core::eavto::connection::start_background_search_init(db_path)
 }
 
 #[cfg(test)]
@@ -555,6 +594,7 @@ mod property_value_page_tests {
             get_property_values_page(&conn, "ex:entity", "ex:property", 3, snapshot_tx, None)
                 .unwrap();
         assert!(first.has_more);
+        assert!(first.items.iter().all(|triple| triple.tx == snapshot_tx), "property values must retain their actual transaction");
         let cursor = first.next_cursor.unwrap();
         assert_eq!(cursor.entity_iri, "ex:entity");
         assert_eq!(cursor.predicate, "ex:property");

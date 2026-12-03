@@ -79,7 +79,7 @@ impl SignalSessionMigration {
     }
 }
 
-fn decode_sender_key_distribution(
+pub(crate) fn decode_sender_key_distribution(
     bytes: &[u8],
 ) -> Result<SenderKeyDistributionMessage, SignalError> {
     match SenderKeyDistributionMessage::try_from(bytes) {
@@ -182,6 +182,7 @@ impl<'a> Signal<'a> {
         let address = jid.to_protocol_address();
         let lock = self.client.session_lock_for(address.as_str()).await;
         let _guard = lock.lock().await;
+        let _signal_cycle = self.client.signal_cache.lock_signal_cycle().await;
         let mut adapter = self.client.signal_adapter().await;
         Ok(message_encrypt(
             plaintext,
@@ -200,6 +201,7 @@ impl<'a> Signal<'a> {
         let address = jid.to_protocol_address();
         let lock = self.client.session_lock_for(address.as_str()).await;
         let _guard = lock.lock().await;
+        let _signal_cycle = self.client.signal_cache.lock_signal_cycle().await;
         let mut adapter = self.client.signal_adapter().await;
         let mut rng = rand::make_rng::<rand::rngs::StdRng>();
         let decrypted = message_decrypt(
@@ -230,6 +232,7 @@ impl<'a> Signal<'a> {
         let address = jid.to_protocol_address();
         let lock = self.client.session_lock_for(address.as_str()).await;
         let _guard = lock.lock().await;
+        let _signal_cycle = self.client.signal_cache.lock_signal_cycle().await;
         self.client.signal_cache.delete_session(&address).await;
         self.client.signal_cache.delete_identity(&address).await;
     }
@@ -279,9 +282,11 @@ impl<'a> Signal<'a> {
         let mut store = self.client.sender_key_adapter().await;
         let chain_lock = store.sender_key_lock(&sender_key_name).await;
         let chain_guard = chain_lock.lock().await;
+        let signal_cycle = self.client.signal_cache.lock_signal_cycle().await;
 
         process_sender_key_distribution_message(&sender_key_name, &distribution, &mut store)
             .await?;
+        drop(signal_cycle);
         drop(chain_guard);
         Ok(())
     }
@@ -297,11 +302,13 @@ impl<'a> Signal<'a> {
         let mut store = self.client.sender_key_adapter().await;
         let chain_lock = store.sender_key_lock(&sender_key_name).await;
         let chain_guard = chain_lock.lock().await;
+        let signal_cycle = self.client.signal_cache.lock_signal_cycle().await;
         let distribution = wacore::send::create_sender_key_distribution_message_for_group(
             &mut store,
             &sender_key_name,
         )
         .await?;
+        drop(signal_cycle);
         drop(chain_guard);
         self.client.persist_signal_state_pre_wire().await?;
         Ok(distribution)
@@ -502,6 +509,7 @@ impl<'a> Signal<'a> {
             .sender_key_lock(&sender_key_name)
             .await;
         let _chain_guard = chain_lock.lock().await;
+        let signal_cycle = self.client.signal_cache.lock_signal_cycle().await;
 
         // Only create SKDM when no sender key exists (matches WA Web behavior)
         let device_snapshot = self.client.persistence_manager.get_device_snapshot();
@@ -546,6 +554,7 @@ impl<'a> Signal<'a> {
 
         // The durability gate can need the processing permit, whose holder may
         // need this chain lock.
+        drop(signal_cycle);
         drop(_chain_guard);
         self.client.persist_signal_state_pre_wire().await?;
 
@@ -577,11 +586,13 @@ impl<'a> Signal<'a> {
         let mut store = self.client.sender_key_adapter().await;
         let chain_lock = store.sender_key_lock(&sender_key_name).await;
         let _chain_guard = chain_lock.lock().await;
+        let signal_cycle = self.client.signal_cache.lock_signal_cycle().await;
 
         let plaintext =
             wacore::libsignal::protocol::group_decrypt(ciphertext, &mut store, &sender_key_name)
                 .await?;
 
+        drop(signal_cycle);
         drop(_chain_guard);
         self.client.flush_signal_cache_batch_safe().await?;
 

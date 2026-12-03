@@ -32,7 +32,17 @@ impl Client {
     /// a genuine duplicate (no buffered copy). A read failure fails closed
     /// (no ack) so a transient storage error cannot drop a message that still
     /// needs its hook to commit.
+    #[cfg(test)]
     pub(crate) async fn ack_or_replay_to_hook(self: &Arc<Self>, info: &Arc<MessageInfo>) {
+        self.ack_or_replay_to_hook_with_gate(info, None).await;
+    }
+
+    pub(crate) async fn ack_or_replay_to_hook_with_gate(self: &Arc<Self>, info: &Arc<MessageInfo>, gate: Option<Arc<stanza_ack::StanzaAckGate>>) {
+        if self.failed_history_notifications.lock().unwrap_or_else(|error| error.into_inner()).contains(&Self::history_notification_identity(info)) {
+            log::warn!("Suppressing duplicate ack after history notification persistence failure");
+            if let Some(gate) = &gate { gate.fail(); }
+            return;
+        }
         if self.inbound_durability_hook().is_some() {
             let backend = self.persistence_manager.backend();
             let chat = info.source.chat.to_string();
@@ -40,12 +50,13 @@ impl Client {
             match backend.get_pending_inbound(&chat, &sender, &info.id).await {
                 Ok(Some(bytes)) => match waproto::codec::message_decode(&bytes) {
                     Ok(msg) => {
-                        self.commit_or_batch_inbound(
+                        self.commit_or_batch_inbound_with_gate(
                             InboundMessage::builder()
                                 .message(Arc::new(msg))
                                 .info(Arc::clone(info))
                                 .build(),
                             false,
+                            gate.clone(),
                         )
                         .await;
                     }
@@ -59,11 +70,11 @@ impl Client {
                         let _ = backend
                             .delete_pending_inbound(&chat, &sender, &info.id)
                             .await;
-                        self.ack_received_message(info);
+                        if let Some(gate) = &gate { gate.request_ack(); } else { self.ack_received_message(info); }
                     }
                 },
                 // Genuine duplicate (never buffered, or already committed): ack it.
-                Ok(None) => self.ack_received_message(info),
+                Ok(None) => if let Some(gate) = &gate { gate.request_ack(); } else { self.ack_received_message(info); },
                 // Fail closed: a transient read error must not ack a message whose
                 // hook may not have committed. Leave it unacked for the next replay.
                 Err(e) => log::warn!(
@@ -72,7 +83,7 @@ impl Client {
                 ),
             }
         } else {
-            self.ack_received_message(info);
+            if let Some(gate) = &gate { gate.request_ack(); } else { self.ack_received_message(info); }
         }
     }
 }

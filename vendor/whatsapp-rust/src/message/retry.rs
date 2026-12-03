@@ -113,11 +113,20 @@ impl Client {
     ///
     /// Returns `true` to be assigned to `dispatched_undecryptable` flag.
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.decrypt_failure", level = "debug", skip_all, fields(chat = %info.source.chat.observe(), sender = %info.source.sender.observe(), msg_id = %info.id, reason = ?reason)))]
+    #[cfg(test)]
     pub(crate) async fn handle_decrypt_failure(
         self: &Arc<Self>,
         info: &Arc<MessageInfo>,
         reason: RetryReason,
         decrypt_fail_mode: crate::types::events::DecryptFailMode,
+    ) -> bool {
+        self.handle_decrypt_failure_with_gate(info, reason, decrypt_fail_mode, None).await
+    }
+
+    pub(crate) async fn handle_decrypt_failure_with_gate(
+        self: &Arc<Self>, info: &Arc<MessageInfo>, reason: RetryReason,
+        decrypt_fail_mode: crate::types::events::DecryptFailMode,
+        gate: Option<&Arc<stanza_ack::StanzaAckGate>>,
     ) -> bool {
         self.dispatch_undecryptable_event(
             Arc::clone(info),
@@ -126,6 +135,11 @@ impl Client {
             decrypt_fail_mode,
         )
         .await;
+        if let Some(gate) = gate { gate.request_retry(reason); } else { self.spawn_decrypt_retry(info, reason); }
+        true
+    }
+
+    pub(crate) fn spawn_decrypt_retry(self: &Arc<Self>, info: &Arc<MessageInfo>, reason: RetryReason) {
         let client = Arc::clone(self);
         let info = Arc::clone(info);
         self.outbound_flush.spawn(&*self.runtime, async move {
@@ -150,7 +164,14 @@ impl Client {
                 client.send_transport_ack(&info).await;
             }
         });
-        true
+    }
+
+    pub(crate) fn spawn_decrypt_retry_without_ack(self: &Arc<Self>, info: &Arc<MessageInfo>, reason: RetryReason) {
+        let client = Arc::clone(self);
+        let info = Arc::clone(info);
+        self.outbound_flush.spawn(&*self.runtime, async move {
+            let _ = client.run_retry_receipt(&info, reason).await;
+        });
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.plaintext_failure", level = "debug", skip_all, fields(chat = %info.source.chat.observe(), msg_id = %info.id)))]
@@ -158,6 +179,7 @@ impl Client {
         self: &Arc<Self>,
         info: &Arc<MessageInfo>,
         decrypt_fail_mode: crate::types::events::DecryptFailMode,
+        gate: Option<&Arc<stanza_ack::StanzaAckGate>>,
     ) -> bool {
         let dispatched = self
             .dispatch_undecryptable_event(
@@ -167,7 +189,7 @@ impl Client {
                 decrypt_fail_mode,
             )
             .await;
-        self.spawn_nack(info, NackReason::InvalidProtobuf, None);
+        if let Some(gate) = gate { gate.request_nack(NackReason::InvalidProtobuf, None); } else { self.spawn_nack(info, NackReason::InvalidProtobuf, None); }
         dispatched
     }
 

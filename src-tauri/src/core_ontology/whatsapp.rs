@@ -4,6 +4,628 @@ pub const SESSION_IRI: &str = "foundation:WhatsAppSession_local";
 
 const ORIGIN: &str = "core_ontology_sync";
 
+fn sync_import_scope_schema(conn: &mut Connection) -> Result<(), String> {
+    const CLASS: &str = "foundation:WhatsAppImportScope";
+    const PARENT: &str = "foundation:AbstractContinuant";
+    const KIND: &str = "foundation:whatsappImportScopeKind";
+    crate::owl::with_transaction(conn, |conn| {
+        if Class::exists(conn, CLASS) {
+            let class = Class::get(conn, CLASS).map_err(|e| e.to_string())?.ok_or("Import scope class unavailable")?;
+            if !class.super_classes.iter().any(|parent| parent.iri == PARENT) { return Err("Incompatible import scope class".into()); }
+        } else {
+            Class::new(CLASS).assert(conn, ClassType::OwlClass, "WhatsApp Import Scope", "lock", Some(PARENT), ORIGIN).map_err(|e| e.to_string())?;
+        }
+        if let Some(existing) = Property::get(conn, KIND).map_err(|e| e.to_string())? {
+            if existing.property_type != PropertyType::DatatypeProperty || existing.domains != [CLASS] || existing.ranges != ["xsd:string"] || existing.unit.is_some() { return Err("Incompatible import scope kind".into()); }
+        } else {
+            Property::new(KIND).assert(conn, PropertyType::DatatypeProperty, KIND, None, &[CLASS], Some("xsd:string"), None, ORIGIN).map_err(|e| e.to_string())?;
+        }
+        for property in [KIND] {
+            owl::cardinality::add_class_min_cardinality(conn, CLASS, property, 1, ORIGIN).map_err(|e| e.to_string())?;
+            owl::cardinality::add_class_max_cardinality(conn, CLASS, property, 1, ORIGIN).map_err(|e| e.to_string())?;
+        }
+        let mut statuses = owl::get_all_iri_properties(conn, CLASS, "foundation:allowedStatus").map_err(|e| e.to_string())?;
+        if !statuses.iter().any(|status| status == "foundation:Pending") {
+            statuses.push("foundation:Pending".into());
+            let refs: Vec<&str> = statuses.iter().map(String::as_str).collect();
+            owl::replace_all_property_iris(conn, CLASS, "foundation:allowedStatus", &refs, ORIGIN).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+}
+
+fn sync_raw_event_schema(conn: &mut Connection) -> Result<(), String> {
+    const CLASS: &str = "foundation:WhatsAppRawEvent";
+    const PARENT: &str = "foundation:RawDataRecord";
+    crate::owl::with_transaction(conn, |conn| {
+        if Class::exists(conn, CLASS) {
+            let class = Class::get(conn, CLASS).map_err(|e| e.to_string())?.ok_or("RAW event class unavailable")?;
+            if !class.super_classes.iter().any(|parent| parent.iri == PARENT) { return Err("Incompatible RAW event class".into()); }
+        } else {
+            Class::new(CLASS).assert(conn, ClassType::OwlClass, "WhatsApp Raw Event", "data_object", Some(PARENT), ORIGIN).map_err(|e| e.to_string())?;
+        }
+        let mut statuses = owl::get_all_iri_properties(conn, CLASS, "foundation:allowedStatus").map_err(|e| e.to_string())?;
+        let mut changed = false;
+        for status in ["foundation:Pending", "foundation:Status_1781300928585", "foundation:Status_1781300928559", "foundation:Status_1781300928612"] {
+            if !statuses.iter().any(|value| value == status) { statuses.push(status.to_string()); changed = true; }
+        }
+        if changed {
+            let refs: Vec<&str> = statuses.iter().map(String::as_str).collect();
+            owl::replace_all_property_iris(conn, CLASS, "foundation:allowedStatus", &refs, ORIGIN).map_err(|e| e.to_string())?;
+        }
+        for (iri, range, kind, required) in [
+            ("foundation:whatsappRawEventSourceRecord", PARENT, PropertyType::ObjectProperty, true),
+            ("foundation:whatsappRawEventPath", "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappRawEventLocatorVersion", "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappRawEventKind", "xsd:string", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappRawEventSession", "foundation:WhatsAppSession", PropertyType::ObjectProperty, true),
+            ("foundation:whatsappRawEventScope", "foundation:WhatsAppImportScope", PropertyType::ObjectProperty, true),
+            ("foundation:whatsappRawEventInboundJob", "foundation:WhatsAppInboundEnvelopeJob", PropertyType::ObjectProperty, false),
+            ("foundation:whatsappRawEventInboundOutput", "foundation:WhatsAppInboundStanzaOutput", PropertyType::ObjectProperty, false),
+            ("foundation:whatsappRawEventChatKey", "xsd:string", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappRawEventMessageId", "xsd:string", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappRawEventFromMe", "xsd:boolean", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappRawEventTimestampMs", "xsd:integer", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappRawEventParticipant", "xsd:string", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappRawEventSecretValidUntil", "xsd:dateTime", PropertyType::DatatypeProperty, false),
+        ] {
+            let unit = (iri == "foundation:whatsappRawEventTimestampMs").then_some("unit:MilliSEC");
+            if let Some(existing) = Property::get(conn, iri).map_err(|e| e.to_string())? {
+                if existing.property_type != kind || existing.domains != [CLASS] || existing.ranges != [range] || existing.unit.as_deref() != unit { return Err(format!("Incompatible RAW event property: {iri}")); }
+            } else {
+                Property::new(iri).assert(conn, kind, iri, None, &[CLASS], Some(range), unit, ORIGIN).map_err(|e| e.to_string())?;
+            }
+            owl::cardinality::add_class_max_cardinality(conn, CLASS, iri, 1, ORIGIN).map_err(|e| e.to_string())?;
+            if required { owl::cardinality::add_class_min_cardinality(conn, CLASS, iri, 1, ORIGIN).map_err(|e| e.to_string())?; }
+        }
+        Ok(())
+    })
+}
+
+fn sync_raw_recovery_schema(conn: &mut Connection) -> Result<(), String> {
+    const CLASS: &str = "foundation:WhatsAppRawHistoryRecovery";
+    const PARENT: &str = "foundation:AbstractContinuant";
+    const REQUEST: &str = "foundation:WhatsAppRawHistoryRecoveryRequest";
+    const ATTEMPT: &str = "foundation:WhatsAppRawHistoryRecoveryAttempt";
+    const DELIVERY: &str = "foundation:WhatsAppRawRecoveryDelivery";
+    const SLOT: &str = "foundation:WhatsAppRawTransportSlot";
+    crate::owl::with_transaction(conn, |conn| {
+        if Class::exists(conn, CLASS) {
+            let class = Class::get(conn, CLASS).map_err(|e| e.to_string())?.ok_or("RAW recovery class unavailable")?;
+            if !class.super_classes.iter().any(|parent| parent.iri == PARENT) { return Err("Incompatible RAW recovery class".into()); }
+        } else {
+            Class::new(CLASS).assert(conn, ClassType::OwlClass, "WhatsApp Raw History Recovery", "history", Some(PARENT), ORIGIN).map_err(|e| e.to_string())?;
+        }
+        for class in [REQUEST, ATTEMPT, DELIVERY, SLOT] {
+            if Class::exists(conn, class) {
+                let existing = Class::get(conn, class).map_err(|e| e.to_string())?.ok_or("RAW recovery transport class unavailable")?;
+                if !existing.super_classes.iter().any(|parent| parent.iri == PARENT) { return Err("Incompatible RAW recovery transport class".into()); }
+            } else {
+                Class::new(class).assert(conn, ClassType::OwlClass, class, "history", Some(PARENT), ORIGIN).map_err(|e| e.to_string())?;
+            }
+            let mut statuses = owl::get_all_iri_properties(conn, class, "foundation:allowedStatus").map_err(|e| e.to_string())?;
+            if !statuses.iter().any(|status| status == "foundation:Pending") {
+                statuses.push("foundation:Pending".into());
+                let refs: Vec<&str> = statuses.iter().map(String::as_str).collect();
+                owl::replace_all_property_iris(conn, class, "foundation:allowedStatus", &refs, ORIGIN).map_err(|e| e.to_string())?;
+            }
+        }
+        let mut statuses = owl::get_all_iri_properties(conn, CLASS, "foundation:allowedStatus").map_err(|e| e.to_string())?;
+        if !statuses.iter().any(|status| status == "foundation:Pending") {
+            statuses.push("foundation:Pending".into());
+            let refs: Vec<&str> = statuses.iter().map(String::as_str).collect();
+            owl::replace_all_property_iris(conn, CLASS, "foundation:allowedStatus", &refs, ORIGIN).map_err(|e| e.to_string())?;
+        }
+        for (iri, domain, range, kind, required) in [
+            ("foundation:whatsappRawRecoverySession", CLASS, "foundation:WhatsAppSession", PropertyType::ObjectProperty, true),
+            ("foundation:whatsappRawRecoveryScope", CLASS, "foundation:WhatsAppImportScope", PropertyType::ObjectProperty, true),
+            ("foundation:whatsappRawRecoveryChatKey", CLASS, "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappRawRecoveryAnchor", CLASS, "foundation:WhatsAppRawEvent", PropertyType::ObjectProperty, false),
+            ("foundation:whatsappRawRecoveryState", CLASS, "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappRawRecoveryCurrentRequest", CLASS, REQUEST, PropertyType::ObjectProperty, false),
+            ("foundation:whatsappRawRequestTarget", REQUEST, CLASS, PropertyType::ObjectProperty, true),
+            ("foundation:whatsappRawRequestId", REQUEST, "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappRawRequestState", REQUEST, "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappRawRequestAnchor", REQUEST, "foundation:WhatsAppRawEvent", PropertyType::ObjectProperty, true),
+            ("foundation:whatsappRawRequestLastAttempt", REQUEST, ATTEMPT, PropertyType::ObjectProperty, false),
+            ("foundation:whatsappRawAttemptRequest", ATTEMPT, REQUEST, PropertyType::ObjectProperty, true),
+            ("foundation:whatsappRawAttemptId", ATTEMPT, "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappRawAttemptState", ATTEMPT, "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappRawAttemptOrdinal", ATTEMPT, "xsd:integer", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappRawAttemptNotBefore", ATTEMPT, "xsd:dateTime", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappRawAttemptResponseWaitUntil", ATTEMPT, "xsd:dateTime", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappRawDeliveryAttempt", DELIVERY, ATTEMPT, PropertyType::ObjectProperty, true),
+            ("foundation:whatsappRawDeliveryRecord", DELIVERY, "foundation:RawDataRecord", PropertyType::ObjectProperty, true),
+            ("foundation:whatsappRawDeliveryNotification", DELIVERY, "foundation:WhatsAppInboundEnvelopeJob", PropertyType::ObjectProperty, true),
+            ("foundation:whatsappRawTransportSlotSession", SLOT, "foundation:WhatsAppSession", PropertyType::ObjectProperty, true),
+            ("foundation:whatsappRawTransportSlotOrdinal", SLOT, "xsd:integer", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappRawTransportSlotAttempt", SLOT, ATTEMPT, PropertyType::ObjectProperty, false),
+        ] {
+            let unit = matches!(iri, "foundation:whatsappRawAttemptOrdinal" | "foundation:whatsappRawTransportSlotOrdinal").then_some("unit:UNITLESS");
+            if let Some(existing) = Property::get(conn, iri).map_err(|e| e.to_string())? {
+                if existing.property_type != kind || existing.domains != [domain] || existing.ranges != [range] || existing.unit.as_deref() != unit { return Err(format!("Incompatible RAW recovery property: {iri}")); }
+            } else {
+                Property::new(iri).assert(conn, kind, iri, None, &[domain], Some(range), unit, ORIGIN).map_err(|e| e.to_string())?;
+            }
+            owl::cardinality::add_class_max_cardinality(conn, domain, iri, 1, ORIGIN).map_err(|e| e.to_string())?;
+            if required { owl::cardinality::add_class_min_cardinality(conn, domain, iri, 1, ORIGIN).map_err(|e| e.to_string())?; }
+        }
+        for (iri, range) in [("foundation:whatsappRawPageInboundJob", "foundation:WhatsAppInboundEnvelopeJob"), ("foundation:whatsappRawPageNotification", "foundation:WhatsAppHistoryNotificationJob")] {
+            if let Some(existing) = Property::get(conn, iri).map_err(|e| e.to_string())? {
+                if existing.property_type != PropertyType::ObjectProperty || existing.domains != ["foundation:RawDataRecord"] || existing.ranges != [range] || existing.unit.is_some() { return Err(format!("Incompatible RAW page provenance property: {iri}")); }
+            } else {
+                Property::new(iri).assert(conn, PropertyType::ObjectProperty, iri, None, &["foundation:RawDataRecord"], Some(range), None, ORIGIN).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn sync_message_context_schema(conn: &mut Connection) -> Result<(), String> {
+    const CLASS: &str = "foundation:WhatsAppMessage";
+    crate::owl::with_transaction(conn, |conn| {
+        for (iri, range, unit, multiple) in [
+            ("foundation:whatsappQuotedMessage", "foundation:WhatsAppMessage", None, false),
+            ("foundation:whatsappQuotedMessageKey", "xsd:string", None, false),
+            ("foundation:whatsappQuotedParticipantKey", "xsd:string", None, false),
+            ("foundation:whatsappQuotedConversationKey", "xsd:string", None, false),
+            ("foundation:whatsappQuotedParticipant", "foundation:Person", None, false),
+            ("foundation:whatsappQuotedSnapshot", "foundation:RawDataRecord", None, false),
+            ("foundation:whatsappMentionedPerson", "foundation:Person", None, true),
+            ("foundation:whatsappMentionedParticipantKey", "xsd:string", None, true),
+            ("foundation:whatsappForwarded", "xsd:boolean", None, false),
+            ("foundation:whatsappForwardingScore", "xsd:nonNegativeInteger", None, false),
+            ("foundation:whatsappExpirationSeconds", "xsd:nonNegativeInteger", None, false),
+            ("foundation:whatsappEphemeralSettingTimestamp", "xsd:integer", Some("unit:SEC"), false),
+            ("foundation:whatsappEphemeral", "xsd:boolean", None, false),
+            ("foundation:whatsappViewOnce", "xsd:boolean", None, false),
+            ("foundation:whatsappDeviceDestinationKey", "xsd:string", None, false),
+            ("foundation:whatsappDevicePhash", "xsd:string", None, false),
+        ] {
+            let kind = if range.starts_with("xsd:") { PropertyType::DatatypeProperty } else { PropertyType::ObjectProperty };
+            if let Some(existing) = Property::get(conn, iri).map_err(|e| e.to_string())? {
+                if existing.property_type != kind || existing.domains != [CLASS] || existing.ranges != [range] || existing.unit.as_deref() != unit { return Err(format!("Incompatible WhatsApp context property: {iri}")); }
+            } else {
+                Property::new(iri).assert(conn, kind, iri, None, &[CLASS], Some(range), unit, ORIGIN).map_err(|e| e.to_string())?;
+            }
+            if !multiple { owl::cardinality::add_class_max_cardinality(conn, CLASS, iri, 1, ORIGIN).map_err(|e| e.to_string())?; }
+        }
+        Ok(())
+    })
+}
+
+fn sync_structured_message_schema(conn: &mut Connection) -> Result<(), String> {
+    const PARENT: &str = "foundation:AbstractContinuant";
+    crate::owl::with_transaction(conn, |conn| {
+        for (class, label) in [("foundation:WhatsAppLocationObservation", "WhatsApp Location Observation"), ("foundation:WhatsAppPoll", "WhatsApp Poll"), ("foundation:WhatsAppPollOption", "WhatsApp Poll Option")] {
+            if Class::exists(conn, class) {
+                let existing = Class::get(conn, class).map_err(|e| e.to_string())?.ok_or("Structured WhatsApp class missing")?;
+                if !existing.super_classes.iter().any(|value| value.iri == PARENT) { return Err(format!("Incompatible structured WhatsApp class: {class}")); }
+            } else {
+                Class::new(class).assert(conn, ClassType::OwlClass, label, "article", Some(PARENT), ORIGIN).map_err(|e| e.to_string())?;
+            }
+        }
+        let location = "foundation:WhatsAppLocationObservation";
+        let poll = "foundation:WhatsAppPoll";
+        let option = "foundation:WhatsAppPollOption";
+        for (iri, domain, range, unit, required) in [
+            ("foundation:whatsappLocationMessage", location, "foundation:WhatsAppMessage", None, true),
+            ("foundation:whatsappLocationPoint", location, "foundation:GeographicLocation", None, false),
+            ("foundation:whatsappLocationAddress", location, "foundation:Address", None, false),
+            ("foundation:whatsappLocationThumbnail", location, "foundation:File", None, false),
+            ("foundation:whatsappLocationName", location, "xsd:string", None, false),
+            ("foundation:whatsappLocationUrl", location, "xsd:string", None, false),
+            ("foundation:whatsappLocationComment", location, "xsd:string", None, false),
+            ("foundation:whatsappLocationCaption", location, "xsd:string", None, false),
+            ("foundation:whatsappLocationTimeOffsetRaw", location, "xsd:string", None, false),
+            ("foundation:whatsappLocationIsLive", location, "xsd:boolean", None, false),
+            ("foundation:whatsappLocationAccuracy", location, "xsd:decimal", Some("unit:M"), false),
+            ("foundation:whatsappLocationSpeed", location, "xsd:decimal", Some("unit:M-PER-SEC"), false),
+            ("foundation:whatsappLocationBearing", location, "xsd:decimal", Some("unit:DEG"), false),
+            ("foundation:whatsappLocationSequence", location, "xsd:integer", Some("unit:UNITLESS"), false),
+            ("foundation:whatsappPollMessage", poll, "foundation:WhatsAppMessage", None, true),
+            ("foundation:whatsappPollCorrectOption", poll, "foundation:WhatsAppPollOption", None, false),
+            ("foundation:whatsappPollName", poll, "xsd:string", None, false),
+            ("foundation:whatsappPollContentType", poll, "xsd:string", None, false),
+            ("foundation:whatsappPollType", poll, "xsd:string", None, false),
+            ("foundation:whatsappPollEndTimeRaw", poll, "xsd:string", None, false),
+            ("foundation:whatsappPollSelectableCount", poll, "xsd:integer", Some("unit:UNITLESS"), false),
+            ("foundation:whatsappPollHideParticipantName", poll, "xsd:boolean", None, false),
+            ("foundation:whatsappPollAllowAddOption", poll, "xsd:boolean", None, false),
+            ("foundation:whatsappPollOptionPoll", option, "foundation:WhatsAppPoll", None, true),
+            ("foundation:whatsappPollOptionOrdinal", option, "xsd:integer", Some("unit:UNITLESS"), true),
+            ("foundation:whatsappPollOptionName", option, "xsd:string", None, false),
+            ("foundation:whatsappPollOptionHash", option, "xsd:string", None, false),
+        ] {
+            let kind = if range.starts_with("xsd:") { PropertyType::DatatypeProperty } else { PropertyType::ObjectProperty };
+            if let Some(existing) = Property::get(conn, iri).map_err(|e| e.to_string())? {
+                if existing.property_type != kind || existing.domains != [domain] || existing.ranges != [range] || existing.unit.as_deref() != unit { return Err(format!("Incompatible structured WhatsApp property: {iri}")); }
+            } else {
+                Property::new(iri).assert(conn, kind, iri, None, &[domain], Some(range), unit, ORIGIN).map_err(|e| e.to_string())?;
+            }
+            owl::cardinality::add_class_max_cardinality(conn, domain, iri, 1, ORIGIN).map_err(|e| e.to_string())?;
+            if required { owl::cardinality::add_class_min_cardinality(conn, domain, iri, 1, ORIGIN).map_err(|e| e.to_string())?; }
+        }
+        Ok(())
+    })
+}
+
+fn sync_media_part_schema(conn: &mut Connection) -> Result<(), String> {
+    const CLASS: &str = "foundation:WhatsAppMediaPart";
+    const PARENT: &str = "foundation:AbstractContinuant";
+    crate::owl::with_transaction(conn, |conn| {
+        if Class::exists(conn, CLASS) {
+            let class = Class::get(conn, CLASS).map_err(|error| error.to_string())?.ok_or("WhatsApp media part class unavailable")?;
+            if !class.super_classes.iter().any(|parent| parent.iri == PARENT) {
+                return Err("Incompatible WhatsApp media part class".into());
+            }
+        } else {
+            Class::new(CLASS).assert(conn, ClassType::OwlClass, "WhatsApp Media Part", "attach_file", Some(PARENT), ORIGIN).map_err(|error| error.to_string())?;
+        }
+        for (iri, label, range, kind, required) in [
+            ("foundation:whatsappMediaPartMessage", "WhatsApp media part message", "foundation:WhatsAppMessage", PropertyType::ObjectProperty, true),
+            ("foundation:whatsappMediaPartRole", "WhatsApp media part role", "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappMediaPartStatus", "WhatsApp media part status", "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappMediaPartRetryAttempts", "WhatsApp media part retry attempts", "xsd:integer", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappMediaPartRetryAfter", "WhatsApp media part retry after", "xsd:dateTime", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappMediaPartFile", "WhatsApp media part file", "foundation:File", PropertyType::ObjectProperty, false),
+        ] {
+            if let Some(existing) = Property::get(conn, iri).map_err(|error| error.to_string())? {
+                if existing.property_type != kind || existing.domains != [CLASS] || existing.ranges != [range] || (range == "xsd:integer" && existing.unit.as_deref() != Some("unit:UNITLESS")) {
+                    return Err(format!("Incompatible WhatsApp media part property: {iri}"));
+                }
+            } else {
+                Property::new(iri).assert(conn, kind, label, None, &[CLASS], Some(range), (range == "xsd:integer").then_some("unit:UNITLESS"), ORIGIN).map_err(|error| error.to_string())?;
+            }
+            owl::cardinality::add_class_max_cardinality(conn, CLASS, iri, 1, ORIGIN).map_err(|error| error.to_string())?;
+            if required {
+                owl::cardinality::add_class_min_cardinality(conn, CLASS, iri, 1, ORIGIN).map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn sync_history_notification_schema(conn: &mut Connection) -> Result<(), String> {
+    const CLASS: &str = "foundation:WhatsAppHistoryNotificationJob";
+    const PARENT: &str = "foundation:AbstractContinuant";
+    crate::owl::with_transaction(conn, |conn| {
+        if Class::exists(conn, CLASS) {
+            let class = Class::get(conn, CLASS).map_err(|e| e.to_string())?.ok_or("History notification class unavailable")?;
+            if !class.super_classes.iter().any(|value| value.iri == PARENT) {
+                return Err("Incompatible history notification class".into());
+            }
+        } else {
+            Class::new(CLASS).assert(conn, ClassType::OwlClass, "WhatsApp History Notification Job", "history", Some(PARENT), ORIGIN).map_err(|e| e.to_string())?;
+        }
+        for (iri, label, range, kind, required) in [
+            ("foundation:whatsappHistoryNotificationSession", "History notification session", "foundation:WhatsAppSession", PropertyType::ObjectProperty, true),
+            ("foundation:whatsappHistoryNotificationMessageKey", "History notification message key", "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappHistoryNotificationRawRecord", "History notification raw record", "foundation:RawDataRecord", PropertyType::ObjectProperty, true),
+            ("foundation:whatsappHistoryNotificationVersion", "History notification version", "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappHistoryNotificationState", "History notification state", "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappHistoryNotificationBlock", "History notification block", "foundation:RawDataRecord", PropertyType::ObjectProperty, false),
+            ("foundation:whatsappHistoryNotificationReplayCount", "History notification replay count", "xsd:nonNegativeInteger", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappHistoryNotificationReplayNotBefore", "History notification replay not before", "xsd:dateTime", PropertyType::DatatypeProperty, false),
+        ] {
+            if let Some(existing) = Property::get(conn, iri).map_err(|e| e.to_string())? {
+                if existing.property_type != kind || existing.domains != [CLASS] || existing.ranges != [range] || existing.unit.is_some() {
+                    return Err(format!("Incompatible history notification property: {iri}"));
+                }
+            } else {
+                Property::new(iri).assert(conn, kind, label, None, &[CLASS], Some(range), None, ORIGIN).map_err(|e| e.to_string())?;
+            }
+            owl::cardinality::add_class_max_cardinality(conn, CLASS, iri, 1, ORIGIN).map_err(|e| e.to_string())?;
+            if required { owl::cardinality::add_class_min_cardinality(conn, CLASS, iri, 1, ORIGIN).map_err(|e| e.to_string())?; }
+        }
+        Ok(())
+    })
+}
+
+fn sync_inbound_envelope_schema(conn: &mut Connection) -> Result<(), String> {
+    const CLASS: &str = "foundation:WhatsAppInboundEnvelopeJob";
+    const PARENT: &str = "foundation:AbstractContinuant";
+    crate::owl::with_transaction(conn, |conn| {
+        if Class::exists(conn, CLASS) {
+            let class = Class::get(conn, CLASS).map_err(|error| error.to_string())?.ok_or("Inbound envelope class unavailable")?;
+            if !class.super_classes.iter().any(|parent| parent.iri == PARENT) { return Err("Incompatible inbound envelope class".into()); }
+        } else {
+            Class::new(CLASS).assert(conn, ClassType::OwlClass, "WhatsApp Inbound Envelope Job", "mail", Some(PARENT), ORIGIN).map_err(|error| error.to_string())?;
+        }
+        for (iri, label, range, kind) in [
+            ("foundation:inboundJobSession", "Inbound job session", "foundation:WhatsAppSession", PropertyType::ObjectProperty),
+            ("foundation:inboundJobStanzaKey", "Inbound job stanza key", "xsd:string", PropertyType::DatatypeProperty),
+            ("foundation:inboundJobOrdinal", "Inbound job ordinal", "xsd:nonNegativeInteger", PropertyType::DatatypeProperty),
+            ("foundation:inboundJobKind", "Inbound job kind", "xsd:string", PropertyType::DatatypeProperty),
+            ("foundation:inboundJobPlaintextRecord", "Inbound job plaintext record", "foundation:RawDataRecord", PropertyType::ObjectProperty),
+            ("foundation:inboundJobEnvelopeRecord", "Inbound job envelope record", "foundation:RawDataRecord", PropertyType::ObjectProperty),
+            ("foundation:inboundJobPaddingVersion", "Inbound job padding version", "xsd:nonNegativeInteger", PropertyType::DatatypeProperty),
+            ("foundation:inboundJobState", "Inbound job state", "xsd:string", PropertyType::DatatypeProperty),
+            ("foundation:inboundJobVersion", "Inbound job version", "xsd:string", PropertyType::DatatypeProperty),
+        ] {
+            if let Some(existing) = Property::get(conn, iri).map_err(|error| error.to_string())? {
+                if existing.property_type != kind || existing.domains != [CLASS] || existing.ranges != [range] || existing.unit.is_some() { return Err(format!("Incompatible inbound envelope property: {iri}")); }
+            } else {
+                Property::new(iri).assert(conn, kind, label, None, &[CLASS], Some(range), None, ORIGIN).map_err(|error| error.to_string())?;
+            }
+            owl::cardinality::add_class_max_cardinality(conn, CLASS, iri, 1, ORIGIN).map_err(|error| error.to_string())?;
+            owl::cardinality::add_class_min_cardinality(conn, CLASS, iri, 1, ORIGIN).map_err(|error| error.to_string())?;
+        }
+        let scope = "foundation:whatsappInboundJobScope";
+        if let Some(existing) = Property::get(conn, scope).map_err(|e| e.to_string())? {
+            if existing.property_type != PropertyType::ObjectProperty || existing.domains != [CLASS] || existing.ranges != ["foundation:WhatsAppImportScope"] || existing.unit.is_some() { return Err("Incompatible inbound job scope".into()); }
+        } else {
+            Property::new(scope).assert(conn, PropertyType::ObjectProperty, "WhatsApp Inbound Job Scope", None, &[CLASS], Some("foundation:WhatsAppImportScope"), None, ORIGIN).map_err(|e| e.to_string())?;
+        }
+        owl::cardinality::add_class_max_cardinality(conn, CLASS, scope, 1, ORIGIN).map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}
+
+fn sync_inbound_stanza_output_schema(conn: &mut Connection) -> Result<(), String> {
+    const CLASS: &str = "foundation:WhatsAppInboundStanzaOutput";
+    const STANZA: &str = "foundation:WhatsAppInboundStanzaRecord";
+    const PARENT: &str = "foundation:AbstractContinuant";
+    crate::owl::with_transaction(conn, |conn| {
+        if Class::exists(conn, CLASS) {
+            let class = Class::get(conn, CLASS).map_err(|e| e.to_string())?.ok_or("Inbound output class unavailable")?;
+            if !class.super_classes.iter().any(|parent| parent.iri == PARENT) { return Err("Incompatible inbound output class".into()); }
+        } else {
+            Class::new(CLASS).assert(conn, ClassType::OwlClass, "WhatsApp Inbound Stanza Output", "mail", Some(PARENT), ORIGIN).map_err(|e| e.to_string())?;
+        }
+        for (iri, domain, range, kind, required) in [
+            ("foundation:inboundOutputStanza", CLASS, STANZA, PropertyType::ObjectProperty, true),
+            ("foundation:inboundOutputPath", CLASS, "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:inboundOutputOrdinal", CLASS, "xsd:nonNegativeInteger", PropertyType::DatatypeProperty, true),
+            ("foundation:inboundOutputSignalJob", CLASS, "foundation:WhatsAppInboundEnvelopeJob", PropertyType::ObjectProperty, false),
+            ("foundation:inboundOutputKind", CLASS, "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:inboundOutputState", CLASS, "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:inboundOutputProof", CLASS, "owl:Thing", PropertyType::ObjectProperty, false),
+            ("foundation:inboundOutputProofTx", CLASS, "xsd:nonNegativeInteger", PropertyType::DatatypeProperty, false),
+            ("foundation:inboundOutputReplicaOf", CLASS, CLASS, PropertyType::ObjectProperty, false),
+            ("foundation:inboundOutputRuleVersion", CLASS, "xsd:string", PropertyType::DatatypeProperty, false),
+            ("foundation:inboundStanzaManifestVersion", STANZA, "xsd:string", PropertyType::DatatypeProperty, false),
+            ("foundation:inboundStanzaManifestDigest", STANZA, "xsd:string", PropertyType::DatatypeProperty, false),
+            ("foundation:inboundStanzaManifestState", STANZA, "xsd:string", PropertyType::DatatypeProperty, false),
+            ("foundation:inboundStanzaManifestCount", STANZA, "xsd:nonNegativeInteger", PropertyType::DatatypeProperty, false),
+            ("foundation:inboundStanzaManifestGeneration", STANZA, "xsd:nonNegativeInteger", PropertyType::DatatypeProperty, false),
+            ("foundation:inboundStanzaCompletedCount", STANZA, "xsd:nonNegativeInteger", PropertyType::DatatypeProperty, false),
+        ] {
+            if let Some(existing) = Property::get(conn, iri).map_err(|e| e.to_string())? {
+                if existing.property_type != kind || existing.domains != [domain] || existing.ranges != [range] || existing.unit.is_some() { return Err(format!("Incompatible inbound output property: {iri}")); }
+            } else {
+                Property::new(iri).assert(conn, kind, iri, None, &[domain], Some(range), None, ORIGIN).map_err(|e| e.to_string())?;
+            }
+            owl::cardinality::add_class_max_cardinality(conn, domain, iri, 1, ORIGIN).map_err(|e| e.to_string())?;
+            if required { owl::cardinality::add_class_min_cardinality(conn, domain, iri, 1, ORIGIN).map_err(|e| e.to_string())?; }
+        }
+        Ok(())
+    })
+}
+
+fn sync_history_occurrence_schema(conn: &mut Connection) -> Result<(), String> {
+    const CLASS: &str = "foundation:WhatsAppHistoryMessageOccurrence";
+    const PARENT: &str = "foundation:AbstractContinuant";
+    crate::owl::with_transaction(conn, |conn| {
+        if Class::exists(conn, CLASS) {
+            let class = Class::get(conn, CLASS).map_err(|e| e.to_string())?.ok_or("History occurrence class unavailable")?;
+            if !class.super_classes.iter().any(|parent| parent.iri == PARENT) { return Err("Incompatible history occurrence class".into()); }
+        } else {
+            Class::new(CLASS).assert(conn, ClassType::OwlClass, "WhatsApp History Message Occurrence", "history", Some(PARENT), ORIGIN).map_err(|e| e.to_string())?;
+        }
+        for (iri, domain, range, kind, required) in [
+            ("foundation:whatsappOccurrenceSource", CLASS, "foundation:RawDataRecord", PropertyType::ObjectProperty, true),
+            ("foundation:whatsappOccurrenceSession", CLASS, "foundation:WhatsAppSession", PropertyType::ObjectProperty, true),
+            ("foundation:whatsappOccurrencePath", CLASS, "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappOccurrenceParserVersion", CLASS, "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappOccurrenceProofPolicyVersion", CLASS, "xsd:string", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappOccurrenceState", CLASS, "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappOccurrenceMessage", CLASS, "foundation:WhatsAppMessage", PropertyType::ObjectProperty, false),
+            ("foundation:whatsappOccurrenceStatus", CLASS, "foundation:WhatsAppStatus", PropertyType::ObjectProperty, false),
+            ("foundation:whatsappMessageProvenanceBaseline", "foundation:WhatsAppMessage", CLASS, PropertyType::ObjectProperty, false),
+            ("foundation:whatsappStatusProvenanceBaseline", "foundation:WhatsAppStatus", CLASS, PropertyType::ObjectProperty, false),
+            ("foundation:whatsappMessageInboundBaseline", "foundation:WhatsAppMessage", "foundation:WhatsAppInboundEnvelopeJob", PropertyType::ObjectProperty, false),
+            ("foundation:whatsappStatusInboundBaseline", "foundation:WhatsAppStatus", "foundation:WhatsAppInboundEnvelopeJob", PropertyType::ObjectProperty, false),
+            ("foundation:whatsappMessageBotInboundBaseline", "foundation:WhatsAppMessage", "foundation:WhatsAppInboundStanzaRecord", PropertyType::ObjectProperty, false),
+            ("foundation:whatsappStatusBotInboundBaseline", "foundation:WhatsAppStatus", "foundation:WhatsAppInboundStanzaRecord", PropertyType::ObjectProperty, false),
+            ("foundation:whatsappProvenanceCheckpointVersion", "foundation:RawDataRecord", "xsd:string", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappProvenanceCheckpointCursor", "foundation:RawDataRecord", "xsd:string", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappProvenanceCheckpointState", "foundation:RawDataRecord", "xsd:string", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappRawPageExtractionState", "foundation:RawDataRecord", "xsd:string", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappRawPageScope", "foundation:RawDataRecord", "foundation:WhatsAppImportScope", PropertyType::ObjectProperty, false),
+            ("foundation:whatsappRawPageExtractionVersion", "foundation:RawDataRecord", "xsd:string", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappRawPageManifest", "foundation:RawDataRecord", "xsd:string", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappRawPageManifestDigest", "foundation:RawDataRecord", "xsd:string", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappRawPageOccurrenceCount", "foundation:RawDataRecord", "xsd:integer", PropertyType::DatatypeProperty, false),
+        ] {
+            let unit = (iri == "foundation:whatsappRawPageOccurrenceCount").then_some("unit:UNITLESS");
+            if let Some(existing) = Property::get(conn, iri).map_err(|e| e.to_string())? {
+                if existing.property_type != kind || existing.domains != [domain] || existing.ranges != [range] || existing.unit.as_deref() != unit { return Err(format!("Incompatible history occurrence property: {iri}")); }
+            } else {
+                Property::new(iri).assert(conn, kind, iri, None, &[domain], Some(range), unit, ORIGIN).map_err(|e| e.to_string())?;
+            }
+            owl::cardinality::add_class_max_cardinality(conn, domain, iri, 1, ORIGIN).map_err(|e| e.to_string())?;
+            if required { owl::cardinality::add_class_min_cardinality(conn, domain, iri, 1, ORIGIN).map_err(|e| e.to_string())?; }
+        }
+        Ok(())
+    })
+}
+
+fn sync_inbound_stanza_schema(conn: &mut Connection) -> Result<(), String> {
+    const CLASS: &str = "foundation:WhatsAppInboundStanzaRecord";
+    const PARENT: &str = "foundation:AbstractContinuant";
+    crate::owl::with_transaction(conn, |conn| {
+        if Class::exists(conn, CLASS) {
+            let class = Class::get(conn, CLASS).map_err(|error| error.to_string())?.ok_or("Inbound stanza class unavailable")?;
+            if !class.super_classes.iter().any(|parent| parent.iri == PARENT) { return Err("Incompatible inbound stanza class".into()); }
+        } else {
+            Class::new(CLASS).assert(conn, ClassType::OwlClass, "WhatsApp Inbound Stanza Record", "mail", Some(PARENT), ORIGIN).map_err(|error| error.to_string())?;
+        }
+        for (iri, label, range, kind) in [
+            ("foundation:inboundStanzaSession", "Inbound stanza session", "foundation:WhatsAppSession", PropertyType::ObjectProperty),
+            ("foundation:inboundStanzaKey", "Inbound stanza key", "xsd:string", PropertyType::DatatypeProperty),
+            ("foundation:inboundStanzaRawRecord", "Inbound stanza raw record", "foundation:RawDataRecord", PropertyType::ObjectProperty),
+            ("foundation:inboundStanzaState", "Inbound stanza state", "xsd:string", PropertyType::DatatypeProperty),
+            ("foundation:inboundStanzaVersion", "Inbound stanza version", "xsd:string", PropertyType::DatatypeProperty),
+        ] {
+            if let Some(existing) = Property::get(conn, iri).map_err(|error| error.to_string())? {
+                if existing.property_type != kind || existing.domains != [CLASS] || existing.ranges != [range] || existing.unit.is_some() { return Err(format!("Incompatible inbound stanza property: {iri}")); }
+            } else {
+                Property::new(iri).assert(conn, kind, label, None, &[CLASS], Some(range), None, ORIGIN).map_err(|error| error.to_string())?;
+            }
+            owl::cardinality::add_class_max_cardinality(conn, CLASS, iri, 1, ORIGIN).map_err(|error| error.to_string())?;
+            owl::cardinality::add_class_min_cardinality(conn, CLASS, iri, 1, ORIGIN).map_err(|error| error.to_string())?;
+        }
+        for (iri, range, kind, multiple) in [
+            ("foundation:inboundStanzaCipherFingerprint", "xsd:string", PropertyType::DatatypeProperty, false),
+            ("foundation:inboundStanzaLogicalKey", "xsd:string", PropertyType::DatatypeProperty, false),
+            ("foundation:inboundStanzaJob", "foundation:WhatsAppInboundEnvelopeJob", PropertyType::ObjectProperty, true),
+            ("foundation:whatsappRawStanzaScope", "foundation:WhatsAppImportScope", PropertyType::ObjectProperty, false),
+            ("foundation:whatsappRawStanzaManifest", "xsd:string", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappRawStanzaManifestDigest", "xsd:string", PropertyType::DatatypeProperty, false),
+        ] {
+            if let Some(existing) = Property::get(conn, iri).map_err(|e| e.to_string())? {
+                if existing.property_type != kind || existing.domains != [CLASS] || existing.ranges != [range] || existing.unit.is_some() { return Err(format!("Incompatible inbound stanza attempt property: {iri}")); }
+            } else {
+                Property::new(iri).assert(conn, kind, iri, None, &[CLASS], Some(range), None, ORIGIN).map_err(|e| e.to_string())?;
+            }
+            if !multiple { owl::cardinality::add_class_max_cardinality(conn, CLASS, iri, 1, ORIGIN).map_err(|e| e.to_string())?; }
+        }
+        Ok(())
+    })
+}
+
+fn sync_history_event_schema(conn: &mut Connection) -> Result<(), String> {
+    crate::owl::with_transaction(conn, |conn| {
+        for (iri, label, parent) in [
+            ("foundation:WhatsAppHistoryEventObservation", "WhatsApp History Event Observation", "foundation:AbstractContinuant"),
+            ("foundation:WhatsAppReactionObservation", "WhatsApp Reaction Observation", "foundation:WhatsAppHistoryEventObservation"),
+            ("foundation:WhatsAppReceiptObservation", "WhatsApp Receipt Observation", "foundation:WhatsAppHistoryEventObservation"),
+            ("foundation:WhatsAppCallLogObservation", "WhatsApp Call Log Observation", "foundation:WhatsAppHistoryEventObservation"),
+            ("foundation:WhatsAppCallParticipantObservation", "WhatsApp Call Participant Observation", "foundation:AbstractContinuant"),
+            ("foundation:WhatsAppReceiptDeviceObservation", "WhatsApp Receipt Device Observation", "foundation:AbstractContinuant"),
+        ] {
+            if Class::exists(conn, iri) {
+                let class = Class::get(conn, iri).map_err(|e| e.to_string())?.ok_or("History event class unavailable")?;
+                if !class.super_classes.iter().any(|value| value.iri == parent) { return Err(format!("Incompatible history event class: {iri}")); }
+            } else {
+                Class::new(iri).assert(conn, ClassType::OwlClass, label, "history", Some(parent), ORIGIN).map_err(|e| e.to_string())?;
+            }
+        }
+        for (iri, label, domain, range, kind, unit, required) in [
+            ("foundation:whatsappHistorySyncType", "WhatsApp History Sync Type", "foundation:RawDataRecord", "xsd:integer", PropertyType::DatatypeProperty, Some("unit:ONE"), false),
+            ("foundation:whatsappHistoryChunkOrder", "WhatsApp History Chunk Order", "foundation:RawDataRecord", "xsd:integer", PropertyType::DatatypeProperty, Some("unit:ONE"), false),
+            ("foundation:whatsappHistoryProgress", "WhatsApp History Progress", "foundation:RawDataRecord", "xsd:integer", PropertyType::DatatypeProperty, Some("unit:ONE"), false),
+            ("foundation:whatsappHistoryEventEnvelopeFromMe", "whatsapp History Event Envelope From Me", "foundation:WhatsAppHistoryEventObservation", "xsd:boolean", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappHistoryEventEnvelopeParticipant", "whatsapp History Event Envelope Participant", "foundation:WhatsAppHistoryEventObservation", "xsd:string", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappHistoryEventEnvelopeMessageId", "whatsapp History Event Envelope Message Id", "foundation:WhatsAppHistoryEventObservation", "xsd:string", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappHistoryEventEnvelopeRemoteJid", "whatsapp History Event Envelope Remote Jid", "foundation:WhatsAppHistoryEventObservation", "xsd:string", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappHistoryEventEnvelopeKeyPresent", "whatsapp History Event Envelope Key Present", "foundation:WhatsAppHistoryEventObservation", "xsd:boolean", PropertyType::DatatypeProperty, None, true),
+            ("foundation:whatsappHistoryEventSchemaVersion", "whatsapp History Event Schema Version", "foundation:WhatsAppHistoryEventObservation", "xsd:string", PropertyType::DatatypeProperty, None, true),
+            ("foundation:whatsappHistoryEventOccurrencePath", "whatsapp History Event Occurrence Path", "foundation:WhatsAppHistoryEventObservation", "xsd:string", PropertyType::DatatypeProperty, None, true),
+            ("foundation:whatsappHistoryEventKind", "whatsapp History Event Kind", "foundation:WhatsAppHistoryEventObservation", "xsd:string", PropertyType::DatatypeProperty, None, true),
+            ("foundation:whatsappHistoryEventRawRecord", "whatsapp History Event Raw Record", "foundation:WhatsAppHistoryEventObservation", "foundation:RawDataRecord", PropertyType::ObjectProperty, None, true),
+            ("foundation:whatsappHistoryEventSession", "whatsapp History Event Session", "foundation:WhatsAppHistoryEventObservation", "foundation:WhatsAppSession", PropertyType::ObjectProperty, None, true),
+            ("foundation:whatsappReactionUnread", "whatsapp Reaction Unread", "foundation:WhatsAppReactionObservation", "xsd:boolean", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappReactionSenderTimestampMs", "whatsapp Reaction Sender Timestamp Ms", "foundation:WhatsAppReactionObservation", "xsd:long", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappReactionGroupingKey", "whatsapp Reaction Grouping Key", "foundation:WhatsAppReactionObservation", "xsd:string", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappReactionText", "whatsapp Reaction Text", "foundation:WhatsAppReactionObservation", "xsd:string", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappReactionKeyParticipant", "whatsapp Reaction Key Participant", "foundation:WhatsAppReactionObservation", "xsd:string", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappReactionKeyId", "whatsapp Reaction Key Id", "foundation:WhatsAppReactionObservation", "xsd:string", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappReactionKeyFromMe", "whatsapp Reaction Key From Me", "foundation:WhatsAppReactionObservation", "xsd:boolean", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappReactionKeyRemoteJid", "whatsapp Reaction Key Remote Jid", "foundation:WhatsAppReactionObservation", "xsd:string", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappReactionKeyPresent", "whatsapp Reaction Key Present", "foundation:WhatsAppReactionObservation", "xsd:boolean", PropertyType::DatatypeProperty, None, true),
+            ("foundation:whatsappReceiptPlayedTimestamp", "whatsapp Receipt Played Timestamp", "foundation:WhatsAppReceiptObservation", "xsd:long", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappReceiptReadTimestamp", "whatsapp Receipt Read Timestamp", "foundation:WhatsAppReceiptObservation", "xsd:long", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappReceiptTimestamp", "whatsapp Receipt Timestamp", "foundation:WhatsAppReceiptObservation", "xsd:long", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappReceiptUserJid", "whatsapp Receipt User Jid", "foundation:WhatsAppReceiptObservation", "xsd:string", PropertyType::DatatypeProperty, None, true),
+            ("foundation:whatsappCallDurationSeconds", "whatsapp Call Duration Seconds", "foundation:WhatsAppCallLogObservation", "xsd:long", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappCallType", "whatsapp Call Type", "foundation:WhatsAppCallLogObservation", "xsd:integer", PropertyType::DatatypeProperty, Some("unit:ONE"), false),
+            ("foundation:whatsappCallOutcome", "whatsapp Call Outcome", "foundation:WhatsAppCallLogObservation", "xsd:integer", PropertyType::DatatypeProperty, Some("unit:ONE"), false),
+            ("foundation:whatsappCallIsVideo", "whatsapp Call Is Video", "foundation:WhatsAppCallLogObservation", "xsd:boolean", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappCallParticipantOutcome", "whatsapp Call Participant Outcome", "foundation:WhatsAppCallParticipantObservation", "xsd:integer", PropertyType::DatatypeProperty, Some("unit:ONE"), false),
+            ("foundation:whatsappCallParticipantJid", "whatsapp Call Participant Jid", "foundation:WhatsAppCallParticipantObservation", "xsd:string", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappCallParticipantPosition", "whatsapp Call Participant Position", "foundation:WhatsAppCallParticipantObservation", "xsd:nonNegativeInteger", PropertyType::DatatypeProperty, None, true),
+            ("foundation:whatsappCallParticipantCall", "whatsapp Call Participant Call", "foundation:WhatsAppCallParticipantObservation", "foundation:WhatsAppCallLogObservation", PropertyType::ObjectProperty, None, true),
+            ("foundation:whatsappReceiptDeviceValue", "whatsapp Receipt Device Value", "foundation:WhatsAppReceiptDeviceObservation", "xsd:string", PropertyType::DatatypeProperty, None, true),
+            ("foundation:whatsappReceiptDevicePosition", "whatsapp Receipt Device Position", "foundation:WhatsAppReceiptDeviceObservation", "xsd:nonNegativeInteger", PropertyType::DatatypeProperty, None, true),
+            ("foundation:whatsappReceiptDeviceListKind", "whatsapp Receipt Device List Kind", "foundation:WhatsAppReceiptDeviceObservation", "xsd:string", PropertyType::DatatypeProperty, None, true),
+            ("foundation:whatsappReceiptDeviceReceipt", "whatsapp Receipt Device Receipt", "foundation:WhatsAppReceiptDeviceObservation", "foundation:WhatsAppReceiptObservation", PropertyType::ObjectProperty, None, true),
+        ] {
+            if let Some(existing) = Property::get(conn, iri).map_err(|e| e.to_string())? {
+                if existing.property_type != kind || existing.domains != [domain] || existing.ranges != [range] || existing.unit.as_deref() != unit { return Err(format!("Incompatible history event property: {iri}")); }
+            } else {
+                Property::new(iri).assert(conn, kind, label, None, &[domain], Some(range), unit, ORIGIN).map_err(|e| e.to_string())?;
+            }
+            owl::cardinality::add_class_max_cardinality(conn, domain, iri, 1, ORIGIN).map_err(|e| e.to_string())?;
+            if required { owl::cardinality::add_class_min_cardinality(conn, domain, iri, 1, ORIGIN).map_err(|e| e.to_string())?; }
+        }
+        Ok(())
+    })
+}
+
+
+fn sync_contact_identity_schema(conn: &mut Connection) -> Result<(), String> {
+    const IDENTITY: &str = "foundation:WhatsAppContactIdentity";
+    const CONVERSATION: &str = "foundation:WhatsAppConversation";
+    crate::owl::with_transaction(conn, |conn| {
+        let member_observation = "foundation:WhatsAppGroupMemberLabelObservation";
+        if !Class::exists(conn, member_observation) {
+            Class::new(member_observation).assert(conn, ClassType::OwlClass, "WhatsApp Group Member Label Observation", "badge", Some("foundation:AbstractContinuant"), ORIGIN).map_err(|e| e.to_string())?;
+        }
+        for (iri, label, domain, range, kind, max_one) in [
+            ("foundation:whatsappMessageDirectionState", "WhatsApp Message Direction State", "foundation:WhatsAppMessage", "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappConversationContactIdentity", "Conversation contact identity", CONVERSATION, IDENTITY, PropertyType::ObjectProperty, true),
+            ("foundation:whatsappConversationDisplayName", "Conversation display name", CONVERSATION, "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappConversationDisplayNameObservedAt", "Conversation display name observed at", CONVERSATION, "xsd:dateTime", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappIdentitySession", "Identity session", IDENTITY, "foundation:WhatsAppSession", PropertyType::ObjectProperty, true),
+            ("foundation:whatsappIdentityKey", "Identity key", IDENTITY, "xsd:string", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappIdentityPerson", "Identity person", IDENTITY, "foundation:Person", PropertyType::ObjectProperty, true),
+            ("foundation:whatsappContactFullName", "Contact full name", IDENTITY, "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappContactFirstName", "Contact first name", IDENTITY, "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappProfilePushName", "Profile push name", IDENTITY, "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappContactFullNameObservedAt", "Contact full name observed at", IDENTITY, "xsd:dateTime", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappContactFirstNameObservedAt", "Contact first name observed at", IDENTITY, "xsd:dateTime", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappProfilePushNameObservedAt", "Profile push name observed at", IDENTITY, "xsd:dateTime", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappNameObservationIdentity", "Name observation identity", "foundation:WhatsAppIdentityNameObservation", IDENTITY, PropertyType::ObjectProperty, true),
+            ("foundation:whatsappNameObservationConversation", "Name observation conversation", "foundation:WhatsAppIdentityNameObservation", CONVERSATION, PropertyType::ObjectProperty, true),
+            ("foundation:whatsappNameObservationSession", "Name observation session", "foundation:WhatsAppIdentityNameObservation", "foundation:WhatsAppSession", PropertyType::ObjectProperty, true),
+            ("foundation:whatsappNameObservationSourceKey", "Name observation source key", "foundation:WhatsAppIdentityNameObservation", "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappNameObservationSource", "Name observation source", "foundation:WhatsAppIdentityNameObservation", "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappNameObservationValue", "Name observation value", "foundation:WhatsAppIdentityNameObservation", "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappNameObservationTimestamp", "Name observation timestamp", "foundation:WhatsAppIdentityNameObservation", "xsd:integer", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappAliasObservationSession", "Alias observation session", "foundation:WhatsAppIdentityAliasObservation", "foundation:WhatsAppSession", PropertyType::ObjectProperty, true),
+            ("foundation:whatsappAliasObservationEventKey", "Alias observation event key", "foundation:WhatsAppIdentityAliasObservation", "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappAliasObservationSource", "Alias observation source", "foundation:WhatsAppIdentityAliasObservation", "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappAliasObservationPnKey", "Alias observation PN key", "foundation:WhatsAppIdentityAliasObservation", "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappAliasObservationLidKey", "Alias observation LID key", "foundation:WhatsAppIdentityAliasObservation", "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappMemberLabelObservationMembership", "Member label observation membership", "foundation:WhatsAppGroupMemberLabelObservation", "foundation:WhatsAppGroupMembership", PropertyType::ObjectProperty, true),
+            ("foundation:whatsappMemberLabelObservationSource", "Member label observation source", "foundation:WhatsAppGroupMemberLabelObservation", "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappMemberLabelObservationAction", "Member label observation action", "foundation:WhatsAppGroupMemberLabelObservation", "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappMemberLabelObservationValue", "Member label observation value", "foundation:WhatsAppGroupMemberLabelObservation", "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappMemberLabelObservationTimestamp", "Member label observation timestamp", "foundation:WhatsAppGroupMemberLabelObservation", "xsd:integer", PropertyType::DatatypeProperty, true),
+        ] {
+            let unit = matches!(iri, "foundation:whatsappNameObservationTimestamp" | "foundation:whatsappMemberLabelObservationTimestamp").then_some("unit:MilliSEC");
+            if let Some(existing) = Property::get(conn, iri).map_err(|e| e.to_string())? {
+                if existing.property_type != kind || existing.domains != [domain] || existing.ranges != [range] || unit.is_some_and(|unit| existing.unit.as_deref() != Some(unit)) {
+                    return Err(format!("Incompatible WhatsApp identity property: {iri}"));
+                }
+            } else {
+                Property::new(iri).assert(conn, kind, label, None, &[domain], Some(range), unit, ORIGIN)
+                    .map_err(|e| e.to_string())?;
+            }
+            if max_one {
+                owl::cardinality::add_class_max_cardinality(conn, domain, iri, 1, ORIGIN)
+                    .map_err(|e| e.to_string())?;
+            }
+            if matches!(iri, "foundation:whatsappMemberLabelObservationMembership" | "foundation:whatsappMemberLabelObservationSource" | "foundation:whatsappMemberLabelObservationAction") {
+                owl::cardinality::add_class_min_cardinality(conn, domain, iri, 1, ORIGIN).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    })
+}
+
 fn sync_recovery_checkpoint_schema(conn: &mut Connection) -> Result<(), String> {
     crate::owl::with_transaction(conn, |conn| {
         for (iri, label, range, unit) in [
@@ -22,6 +644,72 @@ fn sync_recovery_checkpoint_schema(conn: &mut Connection) -> Result<(), String> 
             }
             owl::cardinality::add_class_max_cardinality(conn, "foundation:WhatsAppConversation", iri, 1, ORIGIN)
                 .map_err(|e| e.to_string())?;
+        }
+        let cursor = "foundation:whatsappRecoveryFairnessCursor";
+        if let Some(existing) = Property::get(conn, cursor).map_err(|e| e.to_string())? {
+            if existing.property_type != PropertyType::DatatypeProperty || existing.domains != ["foundation:WhatsAppSession"] || existing.ranges != ["xsd:string"] { return Err("Incompatible recovery fairness cursor property".into()); }
+        } else {
+            Property::new(cursor).assert(conn, PropertyType::DatatypeProperty, "WhatsApp Recovery Fairness Cursor", None, &["foundation:WhatsAppSession"], Some("xsd:string"), None, ORIGIN).map_err(|e| e.to_string())?;
+        }
+        owl::cardinality::add_class_max_cardinality(conn, "foundation:WhatsAppSession", cursor, 1, ORIGIN).map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}
+
+fn sync_recovery_request_schema(conn: &mut Connection) -> Result<(), String> {
+    crate::owl::with_transaction(conn, |conn| {
+        let class = "foundation:WhatsAppHistoryRecoveryRequest";
+        if !Class::exists(conn, class) {
+            Class::new(class).assert(conn, ClassType::OwlClass, "WhatsApp History Recovery Request", "history", Some("foundation:AbstractContinuant"), ORIGIN).map_err(|e| e.to_string())?;
+        }
+        for (iri, label, range, kind, unit) in [
+            ("foundation:whatsappRecoveryRequestConversation", "Recovery request conversation", "foundation:WhatsAppConversation", PropertyType::ObjectProperty, None),
+            ("foundation:whatsappRecoveryRequestState", "Recovery request state", "xsd:string", PropertyType::DatatypeProperty, None),
+            ("foundation:whatsappRecoveryRequestAnchorId", "Recovery request anchor ID", "xsd:string", PropertyType::DatatypeProperty, None),
+            ("foundation:whatsappRecoveryRequestAnchorTimestamp", "Recovery request anchor timestamp", "xsd:integer", PropertyType::DatatypeProperty, Some("unit:MilliSEC")),
+            ("foundation:whatsappRecoveryRequestAnchorFromMe", "Recovery request anchor from me", "xsd:boolean", PropertyType::DatatypeProperty, None),
+            ("foundation:whatsappRecoveryRequestId", "Recovery request ID", "xsd:string", PropertyType::DatatypeProperty, None),
+        ] {
+            if let Some(existing) = Property::get(conn, iri).map_err(|e| e.to_string())? {
+                if existing.property_type != kind || existing.domains != [class] || existing.ranges != [range] || unit.is_some_and(|unit| existing.unit.as_deref() != Some(unit)) { return Err(format!("Incompatible recovery request property: {iri}")); }
+            } else {
+                Property::new(iri).assert(conn, kind, label, None, &[class], Some(range), unit, ORIGIN).map_err(|e| e.to_string())?;
+            }
+            owl::cardinality::add_class_max_cardinality(conn, class, iri, 1, ORIGIN).map_err(|e| e.to_string())?;
+            owl::cardinality::add_class_min_cardinality(conn, class, iri, 1, ORIGIN).map_err(|e| e.to_string())?;
+        }
+        let wait_until = "foundation:whatsappRecoveryRequestResponseWaitUntil";
+        if let Some(existing) = Property::get(conn, wait_until).map_err(|e| e.to_string())? {
+            if existing.property_type != PropertyType::DatatypeProperty || existing.domains != [class] || existing.ranges != ["xsd:dateTime"] { return Err("Incompatible history request response deadline".into()); }
+        } else {
+            Property::new(wait_until).assert(conn, PropertyType::DatatypeProperty, "Recovery Request Response Wait Until", None, &[class], Some("xsd:dateTime"), None, ORIGIN).map_err(|e| e.to_string())?;
+        }
+        owl::cardinality::add_class_max_cardinality(conn, class, wait_until, 1, ORIGIN).map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}
+
+fn sync_recovery_attempt_schema(conn: &mut Connection) -> Result<(), String> {
+    crate::owl::with_transaction(conn, |conn| {
+        let class = "foundation:WhatsAppHistoryRecoveryAttempt";
+        if !Class::exists(conn, class) {
+            Class::new(class).assert(conn, ClassType::OwlClass, "WhatsApp History Recovery Attempt", "history", Some("foundation:AbstractContinuant"), ORIGIN).map_err(|e| e.to_string())?;
+        }
+        for (iri, label, range, kind, required) in [
+            ("foundation:whatsappRecoveryAttemptRequest", "Recovery Attempt Request", "foundation:WhatsAppHistoryRecoveryRequest", PropertyType::ObjectProperty, true),
+            ("foundation:whatsappRecoveryAttemptId", "Recovery Attempt ID", "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappRecoveryAttemptState", "Recovery Attempt State", "xsd:string", PropertyType::DatatypeProperty, true),
+            ("foundation:whatsappRecoveryAttemptSentAt", "Recovery Attempt Sent At", "xsd:dateTime", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappRecoveryAttemptNotBefore", "Recovery Attempt Not Before", "xsd:dateTime", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappRecoveryAttemptResponseWaitUntil", "Recovery Attempt Response Wait Until", "xsd:dateTime", PropertyType::DatatypeProperty, false),
+        ] {
+            if let Some(existing) = Property::get(conn, iri).map_err(|e| e.to_string())? {
+                if existing.property_type != kind || existing.domains != [class] || existing.ranges != [range] { return Err(format!("Incompatible recovery attempt property: {iri}")); }
+            } else {
+                Property::new(iri).assert(conn, kind, label, None, &[class], Some(range), None, ORIGIN).map_err(|e| e.to_string())?;
+            }
+            owl::cardinality::add_class_max_cardinality(conn, class, iri, 1, ORIGIN).map_err(|e| e.to_string())?;
+            if required { owl::cardinality::add_class_min_cardinality(conn, class, iri, 1, ORIGIN).map_err(|e| e.to_string())?; }
         }
         Ok(())
     })
@@ -65,6 +753,9 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
             "lock",
             "Opaque local protocol state required to restore the WhatsApp Web session.",
         ),
+        ("foundation:WhatsAppContactIdentity", "WhatsApp Contact Identity", "contacts", "Contact identity scoped to a WhatsApp session."),
+        ("foundation:WhatsAppIdentityNameObservation", "WhatsApp Identity Name Observation", "badge", "Name observation from WhatsApp."),
+        ("foundation:WhatsAppIdentityAliasObservation", "WhatsApp Identity Alias Observation", "badge", "Alias association observation from WhatsApp."),
     ] {
         if !Class::exists(conn, iri) {
             Class::new(iri)
@@ -81,7 +772,22 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
         }
     }
 
+    sync_import_scope_schema(conn)?;
+    sync_raw_event_schema(conn)?;
     sync_recovery_checkpoint_schema(conn)?;
+    sync_recovery_request_schema(conn)?;
+    sync_recovery_attempt_schema(conn)?;
+    sync_contact_identity_schema(conn)?;
+    sync_history_notification_schema(conn)?;
+    sync_inbound_envelope_schema(conn)?;
+    sync_raw_recovery_schema(conn)?;
+    sync_inbound_stanza_schema(conn)?;
+    sync_inbound_stanza_output_schema(conn)?;
+    sync_history_occurrence_schema(conn)?;
+    sync_structured_message_schema(conn)?;
+    sync_message_context_schema(conn)?;
+    sync_history_event_schema(conn)?;
+    sync_media_part_schema(conn)?;
     let mut migrate_message_relationships = false;
     for (iri, label, comment, domain, range, kind) in [
         ("foundation:whatsappSessionState", "WhatsApp Session State", "Current lifecycle state of the local WhatsApp connection.", "foundation:WhatsAppSession", "xsd:string", PropertyType::DatatypeProperty),
@@ -828,6 +1534,186 @@ mod tests {
     use super::*;
 
     #[test]
+    fn structured_message_schema_is_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut conn = foundation_core::eavto::initialize_db(&directory.path().join("structured-schema.sqlite")).unwrap();
+        sync_structured_message_schema(&mut conn).unwrap();
+        let classes = ["foundation:WhatsAppLocationObservation", "foundation:WhatsAppPoll", "foundation:WhatsAppPollOption"];
+        let before = classes.map(|class| owl::cardinality::get_class_cardinality_restrictions(&conn, class).unwrap().len());
+        sync_structured_message_schema(&mut conn).unwrap();
+        let after = classes.map(|class| owl::cardinality::get_class_cardinality_restrictions(&conn, class).unwrap().len());
+        assert_eq!(before, after);
+        assert_eq!(Property::get(&conn, "foundation:whatsappLocationAccuracy").unwrap().unwrap().unit.as_deref(), Some("unit:M"));
+        assert_eq!(Property::get(&conn, "foundation:whatsappPollOptionOrdinal").unwrap().unwrap().unit.as_deref(), Some("unit:UNITLESS"));
+    }
+
+    #[test]
+    fn message_context_schema_is_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut conn = foundation_core::eavto::initialize_db(&directory.path().join("context-schema.sqlite")).unwrap();
+        sync_schema(&mut conn).unwrap();
+        let before = owl::cardinality::get_class_cardinality_restrictions(&conn, "foundation:WhatsAppMessage").unwrap();
+        sync_message_context_schema(&mut conn).unwrap();
+        let after = owl::cardinality::get_class_cardinality_restrictions(&conn, "foundation:WhatsAppMessage").unwrap();
+        assert_eq!(before.len(), after.len());
+        assert_eq!(Property::get(&conn, "foundation:whatsappEphemeralSettingTimestamp").unwrap().unwrap().unit.as_deref(), Some("unit:SEC"));
+    }
+
+    #[test]
+    fn inbound_stanza_output_schema_is_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut conn = foundation_core::eavto::initialize_db(&directory.path().join("inbound-output-schema.sqlite")).unwrap();
+        crate::owl::Individual::new("foundation:TestActiveStatus").assert_without_icon(&mut conn, "foundation:Status", "Ativo", "test").unwrap();
+        sync_schema(&mut conn).unwrap();
+        let class = "foundation:WhatsAppInboundStanzaOutput";
+        let before = owl::cardinality::get_class_cardinality_restrictions(&conn, class).unwrap();
+        sync_inbound_stanza_output_schema(&mut conn).unwrap();
+        let after = owl::cardinality::get_class_cardinality_restrictions(&conn, class).unwrap();
+        assert_eq!(before.len(), after.len());
+        for iri in ["foundation:inboundOutputStanza", "foundation:inboundOutputPath", "foundation:inboundOutputOrdinal", "foundation:inboundOutputSignalJob", "foundation:inboundOutputKind", "foundation:inboundOutputState", "foundation:inboundOutputProof", "foundation:inboundOutputProofTx", "foundation:inboundOutputReplicaOf", "foundation:inboundOutputRuleVersion", "foundation:inboundStanzaManifestVersion", "foundation:inboundStanzaManifestDigest", "foundation:inboundStanzaManifestState", "foundation:inboundStanzaManifestCount", "foundation:inboundStanzaManifestGeneration", "foundation:inboundStanzaCompletedCount"] { assert!(Property::get(&conn, iri).unwrap().is_some()); }
+    }
+
+    #[test]
+    fn inbound_envelope_schema_is_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut conn = foundation_core::eavto::initialize_db(&directory.path().join("inbound-envelope-schema.sqlite")).unwrap();
+        crate::owl::Individual::new("foundation:TestActiveStatus").assert_without_icon(&mut conn, "foundation:Status", "Ativo", "test").unwrap();
+        sync_schema(&mut conn).unwrap();
+        let class = "foundation:WhatsAppInboundEnvelopeJob";
+        let before = owl::cardinality::get_class_cardinality_restrictions(&conn, class).unwrap();
+        sync_inbound_envelope_schema(&mut conn).unwrap();
+        let after = owl::cardinality::get_class_cardinality_restrictions(&conn, class).unwrap();
+        assert_eq!(before.len(), after.len());
+        for iri in ["foundation:inboundJobSession", "foundation:inboundJobStanzaKey", "foundation:inboundJobOrdinal", "foundation:inboundJobKind", "foundation:inboundJobPlaintextRecord", "foundation:inboundJobEnvelopeRecord", "foundation:inboundJobPaddingVersion", "foundation:inboundJobState", "foundation:inboundJobVersion"] { assert!(Property::get(&conn, iri).unwrap().is_some()); }
+    }
+
+    #[test]
+    fn history_notification_schema_is_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut conn = foundation_core::eavto::initialize_db(&directory.path().join("history-notification-schema.sqlite")).unwrap();
+        crate::owl::Individual::new("foundation:TestActiveStatus").assert_without_icon(&mut conn, "foundation:Status", "Ativo", "test").unwrap();
+        sync_schema(&mut conn).unwrap();
+        let class = "foundation:WhatsAppHistoryNotificationJob";
+        let before = owl::cardinality::get_class_cardinality_restrictions(&conn, class).unwrap();
+        sync_history_notification_schema(&mut conn).unwrap();
+        let after = owl::cardinality::get_class_cardinality_restrictions(&conn, class).unwrap();
+        assert_eq!(before.len(), after.len());
+        assert!(Property::get(&conn, "foundation:whatsappHistoryNotificationRawRecord").unwrap().is_some());
+    }
+
+    #[test]
+    fn history_event_schema_is_additive_and_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut conn = foundation_core::eavto::initialize_db(&directory.path().join("history-event-schema.sqlite")).unwrap();
+        crate::owl::Individual::new("foundation:TestActiveStatus").assert_without_icon(&mut conn, "foundation:Status", "Ativo", "test").unwrap();
+        sync_schema(&mut conn).unwrap();
+        for class in ["foundation:WhatsAppHistoryEventObservation", "foundation:WhatsAppReactionObservation", "foundation:WhatsAppReceiptObservation", "foundation:WhatsAppCallLogObservation", "foundation:WhatsAppCallParticipantObservation", "foundation:WhatsAppReceiptDeviceObservation"] {
+            assert!(Class::exists(&conn, class));
+            let before = owl::cardinality::get_class_cardinality_restrictions(&conn, class).unwrap();
+            sync_history_event_schema(&mut conn).unwrap();
+            let after = owl::cardinality::get_class_cardinality_restrictions(&conn, class).unwrap();
+            assert_eq!(before.len(), after.len(), "{class}");
+        }
+        let restrictions = owl::cardinality::get_class_cardinality_restrictions(&conn, "foundation:WhatsAppReceiptDeviceObservation").unwrap();
+        for property in ["foundation:whatsappReceiptDeviceReceipt", "foundation:whatsappReceiptDeviceListKind", "foundation:whatsappReceiptDevicePosition", "foundation:whatsappReceiptDeviceValue"] {
+            assert!(restrictions.iter().any(|r| r.property_iri == property && r.min == Some(1)));
+            assert!(restrictions.iter().any(|r| r.property_iri == property && r.max == Some(1)));
+        }
+        let raw_restrictions = owl::cardinality::get_class_cardinality_restrictions(&conn, "foundation:RawDataRecord").unwrap();
+        assert!(raw_restrictions.iter().any(|r| r.property_iri == "foundation:whatsappHistorySyncType" && r.max == Some(1)));
+        assert!(!raw_restrictions.iter().any(|r| r.property_iri == "foundation:whatsappHistorySyncType" && r.min.is_some()));
+        let sync_type = Property::get(&conn, "foundation:whatsappHistorySyncType").unwrap().unwrap();
+        assert_eq!(sync_type.domains, ["foundation:RawDataRecord"]);
+        assert_eq!(sync_type.ranges, ["xsd:integer"]);
+        assert_eq!(sync_type.unit.as_deref(), Some("unit:ONE"));
+    }
+
+    #[test]
+    fn history_event_schema_rolls_back_on_incompatible_property() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut conn = foundation_core::eavto::initialize_db(&directory.path().join("history-event-conflict.sqlite")).unwrap();
+        let base = "foundation:WhatsAppHistoryEventObservation";
+        Class::new(base).assert(&mut conn, ClassType::OwlClass, "History event", "history", Some("foundation:AbstractContinuant"), "test").unwrap();
+        Property::new("foundation:whatsappHistoryEventEnvelopeFromMe").assert(&mut conn, PropertyType::DatatypeProperty, "Invalid field", None, &[base], Some("xsd:string"), None, "test").unwrap();
+        assert!(sync_history_event_schema(&mut conn).is_err());
+        assert!(!Class::exists(&conn, "foundation:WhatsAppReactionObservation"));
+        let property = Property::get(&conn, "foundation:whatsappHistoryEventEnvelopeFromMe").unwrap().unwrap();
+        assert_eq!(property.ranges, vec!["xsd:string".to_string()]);
+    }
+
+    #[test]
+    fn history_attempt_schema_is_additive_and_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut conn = foundation_core::eavto::initialize_db(&directory.path().join("attempt-schema.sqlite")).unwrap();
+        crate::owl::Individual::new("foundation:TestActiveStatus").assert_without_icon(&mut conn, "foundation:Status", "Ativo", "test").unwrap();
+        sync_schema(&mut conn).unwrap();
+        let class = "foundation:WhatsAppHistoryRecoveryAttempt";
+        let before = owl::cardinality::get_class_cardinality_restrictions(&conn, class).unwrap();
+        sync_schema(&mut conn).unwrap();
+        let after = owl::cardinality::get_class_cardinality_restrictions(&conn, class).unwrap();
+        assert_eq!(before.len(), after.len());
+        for iri in ["foundation:whatsappRecoveryAttemptRequest", "foundation:whatsappRecoveryAttemptId", "foundation:whatsappRecoveryAttemptState", "foundation:whatsappRecoveryAttemptSentAt", "foundation:whatsappRecoveryAttemptNotBefore", "foundation:whatsappRecoveryAttemptResponseWaitUntil"] {
+            assert!(after.iter().any(|r| r.property_iri == iri && r.max == Some(1)), "{iri}");
+        }
+        for iri in ["foundation:whatsappRecoveryAttemptRequest", "foundation:whatsappRecoveryAttemptId", "foundation:whatsappRecoveryAttemptState"] {
+            assert!(after.iter().any(|r| r.property_iri == iri && r.min == Some(1)), "{iri}");
+        }
+        assert!(!after.iter().any(|r| r.property_iri == "foundation:whatsappRecoveryAttemptSentAt" && r.min.is_some_and(|n| n > 0)));
+        assert!(!after.iter().any(|r| r.property_iri == "foundation:whatsappRecoveryAttemptNotBefore" && r.min.is_some_and(|n| n > 0)));
+        assert!(!after.iter().any(|r| r.property_iri == "foundation:whatsappRecoveryAttemptResponseWaitUntil" && r.min.is_some_and(|n| n > 0)));
+    }
+
+    #[test]
+    fn member_label_observation_schema_sync_is_additive_and_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut conn = foundation_core::eavto::initialize_db(&directory.path().join("member-schema.sqlite")).unwrap();
+        crate::owl::Individual::new("foundation:TestActiveStatus").assert_without_icon(&mut conn, "foundation:Status", "Ativo", "whatsapp-test").unwrap();
+        sync_schema(&mut conn).unwrap();
+        let class = "foundation:WhatsAppGroupMemberLabelObservation";
+        let before = owl::cardinality::get_class_cardinality_restrictions(&conn, class).unwrap();
+        sync_schema(&mut conn).unwrap();
+        let after = owl::cardinality::get_class_cardinality_restrictions(&conn, class).unwrap();
+        assert_eq!(before.len(), after.len());
+        for iri in ["foundation:whatsappMemberLabelObservationMembership", "foundation:whatsappMemberLabelObservationSource", "foundation:whatsappMemberLabelObservationAction", "foundation:whatsappMemberLabelObservationValue", "foundation:whatsappMemberLabelObservationTimestamp"] {
+            assert!(after.iter().any(|r| r.property_iri == iri && r.max == Some(1)), "{iri}");
+        }
+        for iri in ["foundation:whatsappMemberLabelObservationMembership", "foundation:whatsappMemberLabelObservationSource", "foundation:whatsappMemberLabelObservationAction"] {
+            assert!(after.iter().any(|r| r.property_iri == iri && r.min == Some(1)), "{iri}");
+        }
+        for iri in ["foundation:whatsappMemberLabelObservationValue", "foundation:whatsappMemberLabelObservationTimestamp"] {
+            assert!(!after.iter().any(|r| r.property_iri == iri && r.min.is_some_and(|value| value > 0)), "{iri}");
+        }
+    }
+
+    #[test]
+    fn member_observation_schema_rolls_back_class_when_property_conflicts() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut conn = foundation_core::eavto::initialize_db(&directory.path().join("member-schema-fail.sqlite")).unwrap();
+        crate::owl::Individual::new("foundation:TestActiveStatus").assert_without_icon(&mut conn, "foundation:Status", "Ativo", "whatsapp-test").unwrap();
+        crate::owl::assert_raw_triples_with_tx(&mut conn, &[
+            Triple::new("foundation:whatsappConversationContactIdentity", "rdf:type", Object::Iri("owl:DatatypeProperty".into())),
+        ], "test").unwrap();
+        assert!(sync_contact_identity_schema(&mut conn).is_err());
+        assert!(!Class::exists(&conn, "foundation:WhatsAppGroupMemberLabelObservation"));
+        assert!(Property::get(&conn, "foundation:whatsappMemberLabelObservationAction").unwrap().is_none());
+    }
+
+    #[test]
+    fn contact_name_schema_installs_and_upgrades_idempotently() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut conn = foundation_core::eavto::initialize_db(&directory.path().join("name-schema.sqlite")).unwrap();
+        crate::owl::Individual::new("foundation:TestActiveStatus").assert_without_icon(&mut conn, "foundation:Status", "Ativo", "whatsapp-test").unwrap();
+        sync_schema(&mut conn).unwrap();
+        let before = owl::cardinality::get_class_cardinality_restrictions(&conn, "foundation:WhatsAppIdentityNameObservation").unwrap();
+        sync_schema(&mut conn).unwrap();
+        let after = owl::cardinality::get_class_cardinality_restrictions(&conn, "foundation:WhatsAppIdentityNameObservation").unwrap();
+        assert_eq!(before.len(), after.len());
+        for iri in ["foundation:whatsappNameObservationIdentity", "foundation:whatsappNameObservationConversation", "foundation:whatsappNameObservationSession", "foundation:whatsappNameObservationSourceKey", "foundation:whatsappNameObservationSource", "foundation:whatsappNameObservationValue", "foundation:whatsappNameObservationTimestamp"] {
+            assert!(after.iter().any(|r| r.property_iri == iri && r.max == Some(1)), "{iri}");
+        }
+    }
+
+    #[test]
     fn checkpoint_schema_sync_preserves_other_restrictions_and_is_idempotent() {
         let directory = tempfile::tempdir().unwrap();
         let mut conn = foundation_core::eavto::initialize_db(&directory.path().join("schema.sqlite")).unwrap();
@@ -923,6 +1809,12 @@ mod tests {
 
         sync_schema(&mut conn).expect("install WhatsApp schema");
         sync_schema(&mut conn).expect("repeat WhatsApp schema sync");
+
+        let direction = Property::get(&conn, "foundation:whatsappMessageDirectionState").unwrap().unwrap();
+        assert_eq!(direction.domains, ["foundation:WhatsAppMessage"]);
+        assert_eq!(direction.ranges, ["xsd:string"]);
+        let restrictions = owl::cardinality::get_class_cardinality_restrictions(&conn, "foundation:WhatsAppMessage").unwrap();
+        assert_eq!(restrictions.iter().filter(|r| r.property_iri == "foundation:whatsappMessageDirectionState" && r.max == Some(1)).count(), 1);
 
         let secret_properties =
             crate::core_ontology::property_configuration::secret_property_iris(&conn)

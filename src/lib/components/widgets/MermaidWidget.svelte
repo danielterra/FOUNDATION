@@ -1,5 +1,5 @@
 <script>
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, tick } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
   import { createEntitySubscription } from '#lib/realtime/subscriptions';
@@ -8,14 +8,9 @@
   import { Button } from '#lib/components/ui/button';
   import { Textarea } from '#lib/components/ui/textarea';
 
-  let { widgetId, entityId = '', conversationIri = null, windowState = 'normal', onWindowStateChange } = $props();
+  let { widgetId, entityId = '', viewportHeight = 500, conversationIri = null, windowState = 'normal', onWindowStateChange } = $props();
 
-  const DEFAULT_DIAGRAM = `graph TD
-    A[Start] --> B{Decision}
-    B -->|Yes| C[Result A]
-    B -->|No| D[Result B]`;
-
-  let content = $state(DEFAULT_DIAGRAM);
+  let content = $state('');
   let entityLabel = $state('');
   let entityLoading = $state(true);
   let editMode = $state(false);
@@ -25,6 +20,11 @@
   let renderError = $state(null);
   let diagramWidth = $state(0);
   let diagramHeight = $state(0);
+  let viewportWidth = $state(0);
+  let fittedScale = $state(1);
+  let renderGeneration = 0;
+  let resizeObserver;
+  let themeObserver;
   let scale = $state(1);
   let translateX = $state(0);
   let translateY = $state(0);
@@ -38,10 +38,10 @@
       const resultStr = await invoke('inspector__get_entity', { entityId });
       const data = JSON.parse(resultStr);
       const source = data?.properties?.find(p => p.property === 'foundation:diagramSource')?.value;
-      if (source && source !== content) {
-        content = source;
-        draftContent = source;
-        await renderDiagram();
+      if (source !== content) {
+        content = source ?? '';
+        draftContent = content;
+        await renderDiagram(true);
       }
     } catch {
       // ignore
@@ -49,27 +49,67 @@
   });
   let renderCount = 0;
 
-  mermaid.initialize({
+  function resolveThemeVariables() {
+    const probe = document.createElement('span');
+    probe.style.position = 'absolute';
+    probe.style.visibility = 'hidden';
+    probe.style.pointerEvents = 'none';
+    document.documentElement.append(probe);
+
+    const colorToken = (name) => {
+      probe.style.color = `var(${name})`;
+      const resolved = getComputedStyle(probe).color;
+      const srgbChannels = resolved.match(/^color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)/i);
+      const rgbChannels = resolved.match(/^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i);
+      const channels = srgbChannels
+        ? srgbChannels.slice(1).map((channel) => Number(channel) * 255)
+        : rgbChannels?.slice(1).map(Number);
+      if (!channels || channels.length !== 3) {
+        throw new Error(`Unsupported computed color format for ${name}: ${resolved}`);
+      }
+      return `#${channels.map((channel) => Math.round(Math.min(255, Math.max(0, channel))).toString(16).padStart(2, '0')).join('')}`;
+    };
+    const fontFamily = getComputedStyle(document.documentElement)
+      .getPropertyValue('--font-family-app').trim();
+    const colors = {
+      surface1: colorToken('--color-surface-1'),
+      surface2: colorToken('--color-surface-2'),
+      surface3: colorToken('--color-surface-3'),
+      text: colorToken('--color-white'),
+      interactive: colorToken('--color-interactive'),
+      neutral: colorToken('--color-neutral-secondary'),
+    };
+    probe.remove();
+
+    return {
+      background: colors.surface1,
+      mainBkg: colors.surface2,
+      primaryColor: colors.surface3,
+      primaryTextColor: colors.text,
+      primaryBorderColor: colors.interactive,
+      lineColor: colors.neutral,
+      secondaryColor: colors.surface2,
+      tertiaryColor: colors.surface1,
+      nodeBorder: colors.interactive,
+      nodeBkg: colors.surface2,
+      textColor: colors.text,
+      classText: colors.text,
+      clusterBkg: colors.surface2,
+      clusterBorder: colors.neutral,
+      titleColor: colors.text,
+      edgeLabelBackground: colors.surface1,
+      nodeTextColor: colors.text,
+      fontFamily,
+    };
+  }
+
+  function initializeMermaidTheme() {
+    mermaid.initialize({
     startOnLoad: false,
-    theme: 'dark',
-    themeVariables: {
-      background: 'transparent',
-      mainBkg: '#1e293b',
-      primaryColor: '#2563eb',
-      primaryTextColor: '#f8fafc',
-      primaryBorderColor: '#60a5fa',
-      lineColor: '#94a3b8',
-      secondaryColor: '#1e3a5f',
-      tertiaryColor: '#0f2027',
-      nodeBorder: '#60a5fa',
-      clusterBkg: '#1e293b',
-      clusterBorder: '#475569',
-      titleColor: '#f1f5f9',
-      edgeLabelBackground: '#1e293b',
-      nodeTextColor: '#f8fafc',
-      fontFamily: 'Monaspace Krypton',
-    },
-  });
+    theme: 'base',
+    themeVariables: resolveThemeVariables(),
+    });
+  }
 
   function fixSvgForWebkit(container) {
     const svgEl = container?.querySelector('svg');
@@ -108,24 +148,44 @@
     }
   }
 
-  async function renderDiagram() {
+  async function renderDiagram(refit = false) {
     if (!renderContainer) return;
+    const generation = ++renderGeneration;
+    if (!content.trim()) {
+      renderError = null;
+      renderContainer.innerHTML = '';
+      diagramWidth = diagramHeight = 0;
+      return;
+    }
     renderError = null;
     try {
+      initializeMermaidTheme();
       const id = `mermaid-${widgetId.replace(/[^a-zA-Z0-9]/g, '_')}_${++renderCount}`;
       const { svg } = await mermaid.render(id, content);
+      if (generation !== renderGeneration) return;
       renderContainer.innerHTML = svg;
       fixSvgForWebkit(renderContainer);
+      await tick();
+      if (refit || fittedScale === 1) fitDiagram();
     } catch (err) {
+      if (generation !== renderGeneration) return;
       renderError = err?.message ?? String(err);
       renderContainer.innerHTML = '';
     }
   }
 
   function resetView() {
-    scale = 1;
-    translateX = 0;
-    translateY = 0;
+    fitDiagram();
+  }
+
+  function fitDiagram() {
+    const width = viewportWidth;
+    const height = Math.max(0, viewportHeight);
+    if (!diagramWidth || !diagramHeight || !width || !height) return;
+    fittedScale = Math.min(1, width / diagramWidth, height / diagramHeight);
+    scale = fittedScale;
+    translateX = (width - diagramWidth * scale) / 2;
+    translateY = (height - diagramHeight * scale) / 2;
   }
 
   function zoomIn() {
@@ -133,7 +193,7 @@
   }
 
   function zoomOut() {
-    scale = Math.max(0.1, scale / 1.2);
+    scale = Math.max(0.05, scale / 1.2);
   }
 
   function handleKeydown(e) {
@@ -141,12 +201,19 @@
     else if (e.key === 'ArrowRight') translateX -= 20;
     else if (e.key === 'ArrowUp') translateY += 20;
     else if (e.key === 'ArrowDown') translateY -= 20;
-    else if (e.key === '+' || e.key === '=') scale = Math.min(50, scale * 1.1);
-    else if (e.key === '-') scale = Math.max(0.1, scale * 0.9);
+    else if (e.key === '+' || e.key === '=') zoomIn();
+    else if (e.key === '-') zoomOut();
     else if (e.key === '0') resetView();
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
   }
 
   function handleMouseDown(e) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
     isDragging = true;
     dragMoved = false;
     dragStart = { x: e.clientX - translateX, y: e.clientY - translateY };
@@ -161,7 +228,8 @@
     translateY = newY;
   }
 
-  function handleMouseUp() {
+  function handleMouseUp(e) {
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
     isDragging = false;
   }
 
@@ -185,12 +253,29 @@
     }
   }
 
+  function attachDiagramInteractions(node) {
+    const handlers = {
+      pointerdown: handleMouseDown,
+      pointermove: handleMouseMove,
+      pointerup: handleMouseUp,
+      pointercancel: handleMouseUp,
+      click: handleCanvasClick,
+      keydown: handleKeydown,
+    };
+    for (const [event, handler] of Object.entries(handlers)) node.addEventListener(event, handler);
+    return {
+      destroy() {
+        for (const [event, handler] of Object.entries(handlers)) node.removeEventListener(event, handler);
+      }
+    };
+  }
+
   async function saveContent() {
     try {
       await invoke('widget_blackboard__update_widget_content', { widgetId, content: draftContent });
       content = draftContent;
       editMode = false;
-      await renderDiagram();
+      await renderDiagram(true);
     } catch (err) {
       console.error('Failed to save mermaid content:', err);
     }
@@ -222,10 +307,8 @@
         const data = JSON.parse(resultStr);
         entityLabel = data?.label ?? '';
         const source = data?.properties?.find(p => p.property === 'foundation:diagramSource')?.value;
-        if (source) {
-          content = source;
-          draftContent = source;
-        }
+      content = source ?? '';
+      draftContent = content;
       } catch {
         // keep defaults
       }
@@ -233,13 +316,26 @@
     entityLoading = false;
 
     unlistenContentUpdated = await listen('widget-content-updated', (event) => {
-      if (event.payload === widgetId) renderDiagram();
+      if (event.payload === widgetId) renderDiagram(true);
     });
+
+    await tick();
+    if (renderContainer) {
+      resizeObserver = new ResizeObserver((entries) => {
+        viewportWidth = entries[0]?.contentRect.width ?? 0;
+        fitDiagram();
+      });
+      resizeObserver.observe(renderContainer.parentElement);
+    }
+    themeObserver = new MutationObserver(() => { void renderDiagram(true); });
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style'] });
 
   });
 
   onDestroy(() => {
     if (unlistenContentUpdated) unlistenContentUpdated();
+    resizeObserver?.disconnect();
+    themeObserver?.disconnect();
     entitySub.destroy();
   });
 
@@ -256,8 +352,8 @@
 {#snippet normalActions()}
   <Button variant="ghost" size="icon" onclick={zoomOut} title="Diminuir diagrama" aria-label="Diminuir diagrama"><span class="material-symbols-outlined">remove</span></Button>
   <Button variant="ghost" size="icon" onclick={zoomIn} title="Ampliar diagrama" aria-label="Ampliar diagrama"><span class="material-symbols-outlined">add</span></Button>
-  <Button variant="ghost" size="icon" onclick={resetView} title="Reset view"><span class="material-symbols-outlined">center_focus_strong</span></Button>
-  <Button variant="ghost" size="icon" onclick={() => { draftContent = content; editMode = true; }} title="Edit diagram"><span class="material-symbols-outlined">edit</span></Button>
+  <Button variant="ghost" size="icon" onclick={resetView} title="Ajustar diagrama" aria-label="Ajustar diagrama"><span class="material-symbols-outlined">center_focus_strong</span></Button>
+  <Button variant="ghost" size="icon" onclick={() => { draftContent = content; editMode = true; }} title="Editar diagrama" aria-label="Editar diagrama"><span class="material-symbols-outlined">edit</span></Button>
 {/snippet}
 
 <WidgetContainer
@@ -289,25 +385,22 @@
           <p>Diagram error: {renderError}</p>
         </div>
       {/if}
-      <div
+      {#if !content.trim() && !renderError}
+        <div class="empty-state">Sem conteúdo de diagrama.</div>
+      {/if}
+      <button
         class="diagram-canvas"
-        role="button"
-        tabindex="0"
-        aria-label="Diagrama Mermaid. Use os controles para ampliar ou reduzir; arraste para mover."
-        onmousedown={handleMouseDown}
-        onmousemove={handleMouseMove}
-        onmouseup={handleMouseUp}
-        onmouseleave={handleMouseUp}
-        onclick={handleCanvasClick}
-        onkeydown={handleKeydown}
-        style="cursor: {isDragging ? 'grabbing' : 'grab'};"
+        type="button"
+        aria-label="Diagrama Mermaid. Use setas para mover, mais e menos para ampliar ou reduzir e zero para ajustar. Arraste para mover o diagrama."
+        use:attachDiagramInteractions
+        style="height: {viewportHeight}px; cursor: {isDragging ? 'grabbing' : 'grab'};"
       >
         <div
           class="diagram-container"
-          style="width: {diagramWidth * scale}px; transform: translate({translateX}px, {translateY}px);"
+          style="width: {diagramWidth}px; height: {diagramHeight}px; transform: translate({translateX}px, {translateY}px) scale({scale}); transform-origin: top left;"
           bind:this={renderContainer}
         ></div>
-      </div>
+      </button>
     </div>
   {/if}
 </WidgetContainer>
@@ -364,15 +457,27 @@
   }
 
   .diagram-view {
+    position: relative;
     width: 100%;
     min-width: 0;
+    overflow: hidden;
   }
 
   .diagram-canvas {
     position: relative;
     display: flex;
     align-items: flex-start;
-    justify-content: center;
+    justify-content: flex-start;
+    width: 100%;
+    overflow: hidden;
+    touch-action: none;
+    outline: none;
+    padding: 0;
+    border: 0;
+    color: inherit;
+    background: transparent;
+    font: inherit;
+    text-align: inherit;
     background: none;
     border: none;
     padding: 0;
@@ -382,11 +487,11 @@
     position: relative;
     top: auto;
     left: auto;
-    display: flex;
+    display: block;
     align-items: center;
     justify-content: center;
     flex: 0 0 auto;
-    margin-inline: auto;
+    transform-origin: top left;
   }
 
   .diagram-container :global(svg) {
@@ -423,6 +528,20 @@
     color: var(--color-error);
     font-size: 12px;
     z-index: 1;
+  }
+
+  .empty-state {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    color: var(--text-secondary);
+    pointer-events: none;
+  }
+
+  .diagram-canvas:focus-visible {
+    outline: var(--size-hud-frame-line) solid var(--color-action);
+    outline-offset: -2px;
   }
 
   .render-error .material-symbols-outlined {

@@ -256,6 +256,25 @@ impl FormulaWorker {
         correlations: Vec<MaterializationCorrelation>,
         barrier_ids: Vec<u64>,
     ) -> Result<(), String> {
+        self.enqueue_with_permit(job, correlations, barrier_ids, None)
+    }
+
+    async fn enqueue_waiting_for_capacity(
+        &self,
+        job: NewFormulaRecalcJob,
+        barrier_ids: Vec<u64>,
+    ) -> Result<(), String> {
+        let permit = self.sender.reserve().await.map_err(|error| error.to_string())?;
+        self.enqueue_with_permit(job, vec![], barrier_ids, Some(permit))
+    }
+
+    fn enqueue_with_permit(
+        &self,
+        job: NewFormulaRecalcJob,
+        correlations: Vec<MaterializationCorrelation>,
+        barrier_ids: Vec<u64>,
+        permit: Option<mpsc::Permit<'_, WorkerCommand>>,
+    ) -> Result<(), String> {
         let generation = *self
             .property_generations
             .lock()
@@ -304,7 +323,11 @@ impl FormulaWorker {
                 generation,
             }
         };
-        if let Err(error) = self.sender.try_send(command) {
+        let result = match permit {
+            Some(permit) => { permit.send(command); Ok(()) },
+            None => self.sender.try_send(command),
+        };
+        if let Err(error) = result {
             self.scheduled_jobs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1377,7 +1400,10 @@ async fn create_clock_dependent_recalc_jobs(
 pub async fn create_startup_recalc_jobs(
     executor: &crate::owl::DbExecutor,
 ) -> Result<Vec<NewFormulaRecalcJob>, String> {
-    executor
+    let trace_id = uuid::Uuid::new_v4();
+    let started = std::time::Instant::now();
+    crate::diagnostics::log_backend("info", &startup_recalc_log(&trace_id.to_string(), "start", None, None));
+    let result = executor
         .read(move |conn| {
             let instances = crate::owl::query_by_predicate(conn, "rdf:type")
                 .map_err(|error| error.to_string())?
@@ -1434,7 +1460,15 @@ pub async fn create_startup_recalc_jobs(
             }
             Ok(jobs.into_values().collect())
         })
-        .await
+        .await;
+    let count = result.as_ref().ok().map(Vec::len);
+    let outcome = if result.is_ok() { "completed" } else { "failed" };
+    crate::diagnostics::log_backend("info", &startup_recalc_log(&trace_id.to_string(), outcome, Some(started.elapsed().as_millis()), count));
+    result
+}
+
+fn startup_recalc_log(trace_id: &str, phase: &str, duration_ms: Option<u128>, jobs: Option<usize>) -> String {
+    format!("[formula-startup-scan] {}", serde_json::json!({"pid": std::process::id(), "trace_id": trace_id, "phase": phase, "duration_ms": duration_ms, "jobs": jobs}))
 }
 
 pub fn spawn_startup_recovery<R: Runtime + 'static>(
@@ -1442,6 +1476,9 @@ pub fn spawn_startup_recovery<R: Runtime + 'static>(
     executor: crate::owl::DbExecutor,
 ) {
     tauri::async_runtime::spawn(async move {
+        let maintenance_status = app
+            .try_state::<super::StartupMaintenanceState>()
+            .map(|state| state.inner().clone());
         let jobs = match create_startup_recalc_jobs(&executor).await {
             Ok(jobs) => jobs,
             Err(error) => {
@@ -1449,22 +1486,125 @@ pub fn spawn_startup_recovery<R: Runtime + 'static>(
                     "error",
                     &format!("[FORMULA_WORKER] startup recovery scan failed: {}", error),
                 );
-                app.emit("formula-recalc-error", serde_json::json!({"error": error}))
+                app.emit("formula-recalc-error", serde_json::json!({"error": error.clone()}))
                     .ok();
+                if let Some(status) = &maintenance_status {
+                    status.publish(
+                        &app,
+                        "failed",
+                        "recalculating_formulas",
+                        Some(error),
+                    );
+                }
                 return;
             }
         };
-        if let Some(worker) = app.try_state::<FormulaWorker>() {
-            for job in jobs {
-                if let Err(error) = worker.enqueue(job, vec![], vec![]) {
-                    crate::diagnostics::log_backend(
-                        "error",
-                        &format!(
-                            "[FORMULA_WORKER] startup recovery enqueue failed: {}",
-                            error
-                        ),
+        let jobs_count = jobs.len();
+        if jobs_count == 0 {
+            if let Some(status) = &maintenance_status {
+                status.publish(&app, "complete", "recalculation_not_needed", None);
+            }
+            return;
+        }
+
+        let Some(worker) = app.try_state::<FormulaWorker>() else {
+            let error = "formula worker is unavailable during startup recovery".to_string();
+            if let Some(status) = &maintenance_status {
+                status.publish(
+                    &app,
+                    "failed",
+                    "recalculating_formulas",
+                    Some(error),
+                );
+            }
+            return;
+        };
+
+        let (completed_tx, completed_rx) = oneshot::channel();
+        let barrier_id = worker.next_barrier_id.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut waiters) = worker.waiters.lock() {
+            waiters.insert(barrier_id, completed_tx);
+        } else {
+            let error = "formula startup recovery waiters are unavailable".to_string();
+            if let Some(status) = &maintenance_status {
+                status.publish(
+                    &app,
+                    "failed",
+                    "recalculating_formulas",
+                    Some(error),
+                );
+            }
+            return;
+        }
+        if let Ok(mut remaining) = worker.remaining_jobs.lock() {
+            remaining.insert(barrier_id, jobs_count);
+        } else {
+            if let Ok(mut waiters) = worker.waiters.lock() {
+                waiters.remove(&barrier_id);
+            }
+            let error = "formula startup recovery progress is unavailable".to_string();
+            if let Some(status) = &maintenance_status {
+                status.publish(
+                    &app,
+                    "failed",
+                    "recalculating_formulas",
+                    Some(error),
+                );
+            }
+            return;
+        }
+
+        if let Some(status) = &maintenance_status {
+            status.publish(&app, "running", "recalculating_formulas", None);
+        }
+        for job in jobs {
+            if let Err(error) = worker.enqueue_waiting_for_capacity(job, vec![barrier_id]).await {
+                crate::diagnostics::log_backend(
+                    "error",
+                    &format!("[FORMULA_WORKER] startup recovery enqueue failed: {error}"),
+                );
+                fail_barriers(
+                    &app,
+                    &[barrier_id],
+                    MaterializationTerminal::Failed(error.clone()),
+                );
+                if let Some(status) = &maintenance_status {
+                    status.publish(
+                        &app,
+                        "failed",
+                        "recalculating_formulas",
+                        Some(error),
                     );
-                    break;
+                }
+                return;
+            }
+        }
+
+        match completed_rx.await {
+            Ok(Ok(())) => {
+                if let Some(status) = &maintenance_status {
+                    status.publish(&app, "complete", "recalculation_complete", None);
+                }
+            }
+            Ok(Err(terminal)) => {
+                let error = format!("Startup formula recalculation failed: {terminal:?}");
+                if let Some(status) = &maintenance_status {
+                    status.publish(
+                        &app,
+                        "failed",
+                        "recalculating_formulas",
+                        Some(error),
+                    );
+                }
+            }
+            Err(error) => {
+                if let Some(status) = &maintenance_status {
+                    status.publish(
+                        &app,
+                        "failed",
+                        "recalculating_formulas",
+                        Some(error.to_string()),
+                    );
                 }
             }
         }
@@ -1473,6 +1613,19 @@ pub fn spawn_startup_recovery<R: Runtime + 'static>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn startup_recalc_log_contains_only_aggregate_metadata() {
+        let trace_id = uuid::Uuid::new_v4().to_string();
+        for (phase, duration, count) in [("start", None, None), ("completed", Some(42), Some(3)), ("failed", Some(7), None)] {
+            let log = super::startup_recalc_log(&trace_id, phase, duration, count);
+            let value: serde_json::Value = serde_json::from_str(log.strip_prefix("[formula-startup-scan] ").unwrap()).unwrap();
+            assert_eq!(value.as_object().unwrap().len(), 5);
+            assert_eq!(value["trace_id"], trace_id);
+            assert_eq!(value["phase"], phase);
+            assert!(!log.contains("foundation:"));
+            assert!(!log.contains("/Users/"));
+        }
+    }
     use super::*;
 
     fn setup_test_db() -> Connection {
@@ -1625,6 +1778,42 @@ mod tests {
         let scheduled = worker.scheduled_jobs.lock().unwrap();
         let subscribers = scheduled.get(&key).unwrap();
         assert_eq!(subscribers.barrier_ids, HashSet::from([1, 2]));
+    }
+
+    #[tokio::test]
+    async fn startup_enqueue_waits_for_capacity_and_coalesces_duplicates() {
+        let (sender, mut receiver) = mpsc::channel(1024);
+        let worker = FormulaWorker {
+            sender,
+            waiters: Mutex::new(HashMap::new()),
+            remaining_jobs: Mutex::new(HashMap::new()),
+            next_barrier_id: AtomicU64::new(1),
+            active_jobs: Mutex::new(HashSet::new()),
+            property_generations: Mutex::new(HashMap::new()),
+            formula_errors: Mutex::new(HashMap::new()),
+            scheduled_jobs: Mutex::new(HashMap::new()),
+        };
+        let make_job = |index: usize| NewFormulaRecalcJob {
+            id: format!("job-{index}"),
+            property_iri: format!("test:property-{index}"),
+            property_label: None,
+            class_iri: "test:Class".into(),
+            class_label: None,
+            instance_iri: None,
+        };
+        for index in 0..1024 {
+            worker.enqueue_waiting_for_capacity(make_job(index), vec![1]).await.unwrap();
+        }
+        let pending = worker.enqueue_waiting_for_capacity(make_job(1024), vec![1]);
+        tokio::pin!(pending);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), &mut pending).await.is_err());
+        receiver.recv().await.unwrap();
+        pending.await.unwrap();
+        receiver.recv().await.unwrap();
+        worker.enqueue_waiting_for_capacity(make_job(1024), vec![2]).await.unwrap();
+        let key = ("test:property-1024".to_string(), None, 0);
+        assert_eq!(worker.scheduled_jobs.lock().unwrap()[&key].barrier_ids, HashSet::from([1, 2]));
+        assert_eq!(receiver.len(), 1023);
     }
 
     #[test]

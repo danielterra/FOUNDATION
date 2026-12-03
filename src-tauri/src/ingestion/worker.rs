@@ -6,7 +6,7 @@ use crate::process_automation::tool_loop::{
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Listener, Manager};
 
 const AGENT_IRI: &str = "foundation:SoftwareAgent_1773313705318";
 const QUIET_WINDOW_MS: i64 = 3_000;
@@ -22,6 +22,23 @@ const MAX_CONCURRENT_SESSIONS: usize = 1;
 const RETRY_BACKOFF_BASE_SECS: u64 = 2;
 const RETRY_BACKOFF_MAX_SECS: u64 = 300;
 static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+static ADMITTED_SCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ADMITTED_RECOVERIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn worker_transition_record(worker_id: &str, phase: &'static str, reason: &'static str) -> serde_json::Value {
+    serde_json::json!({"pid": std::process::id(), "worker_id": worker_id, "phase": phase, "reason": reason, "timestamp": chrono::Utc::now().to_rfc3339(), "test": cfg!(test), "admitted_scans": ADMITTED_SCANS.load(Ordering::Relaxed), "admitted_recoveries": ADMITTED_RECOVERIES.load(Ordering::Relaxed)})
+}
+
+fn worker_transition(worker_id: &str, phase: &'static str, reason: &'static str) {
+    let record = worker_transition_record(worker_id, phase, reason);
+    crate::commands::log_backend("info", &format!("[ingestion-worker-transition] {record}"));
+}
+#[cfg(test)]
+static TEST_SCAN_ADMISSION: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> = Mutex::new(None);
+#[cfg(test)]
+static TEST_RECOVERY_FAILURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static TEST_PROVIDER_FAILURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Batch {
@@ -59,8 +76,45 @@ struct NoFactReason {
 }
 
 enum RetryDisposition {
+    Deferred,
     RetryAt { attempt: u32, at: String },
     Terminal { attempt: u32 },
+}
+#[derive(Debug, PartialEq, Eq)]
+enum ProcessingOutcome { Completed, Deferred(ProviderAdmission) }
+#[derive(Debug, PartialEq, Eq)]
+enum ProviderAdmission { Allowed, Paused, Transient, Invalid }
+enum ProviderResult<T> { Started(T), Deferred(ProviderAdmission) }
+
+fn admit_recovery(needs_recovery: &std::sync::atomic::AtomicBool, active: bool) -> bool {
+    !active && needs_recovery.swap(false, Ordering::AcqRel)
+}
+
+enum RecoveryAttempt { Busy, NoRequest, Paused, Recovered(Vec<String>), Failed(String) }
+
+async fn wait_for_health_retry(signal: &tokio::sync::Notify, retries: &mut u32, worker_id: &str) {
+    if *retries >= 5 {
+        worker_transition(worker_id, "waiting", "health_retry_exhausted");
+        signal.notified().await;
+        *retries = 0;
+        return;
+    }
+    let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0]);
+    let delay = std::time::Duration::from_millis((250u64 << *retries) + jitter);
+    *retries += 1;
+    tokio::select! { _ = signal.notified() => { *retries = 0; }, _ = tokio::time::sleep(delay) => {} }
+}
+
+async fn attempt_recovery(executor: &DbExecutor, needs_recovery: &std::sync::atomic::AtomicBool, running: &Mutex<HashSet<String>>) -> RecoveryAttempt {
+    let active = running.lock().map(|set| !set.is_empty()).unwrap_or(true);
+    if !admit_recovery(needs_recovery, active) {
+        return if active { RecoveryAttempt::Busy } else { RecoveryAttempt::NoRequest };
+    }
+    match recover_processing_sessions(executor).await {
+        Ok(Some(sessions)) => RecoveryAttempt::Recovered(sessions),
+        Ok(None) => { needs_recovery.store(true, Ordering::Release); RecoveryAttempt::Paused },
+        Err(error) => { needs_recovery.store(true, Ordering::Release); RecoveryAttempt::Failed(error) },
+    }
 }
 
 pub fn start(app: AppHandle) {
@@ -68,51 +122,76 @@ pub fn start(app: AppHandle) {
         crate::commands::log_backend("warn", "[ingestion] duplicate worker start ignored");
         return;
     }
+    let control_changed = Arc::new(tokio::sync::Notify::new());
+    let worker_id = uuid::Uuid::new_v4().to_string();
+    worker_transition(&worker_id, "started", "startup");
+    let tracked_controls = Arc::new(Mutex::new(HashSet::<String>::new()));
+    install_control_listener(&app, control_changed.clone(), tracked_controls.clone());
     tauri::async_runtime::spawn(async move {
         loop {
-            let task = tauri::async_runtime::spawn(run(app.clone()));
+            let task = tauri::async_runtime::spawn(run(app.clone(), control_changed.clone(), tracked_controls.clone(), worker_id.clone()));
             match task.await {
-                Ok(()) => crate::commands::log_backend(
-                    "error",
-                    "[ingestion] worker loop exited unexpectedly; restarting supervisor",
-                ),
-                Err(error) => crate::commands::log_backend(
-                    "error",
-                    &format!(
-                        "[ingestion] worker loop terminated unexpectedly: {error}; restarting"
-                    ),
-                ),
+                Ok(()) => crate::commands::log_backend("error", "[ingestion] worker loop exited unexpectedly; restarting supervisor"),
+                Err(error) => crate::commands::log_backend("error", &format!("[ingestion] worker loop terminated unexpectedly: {error}; restarting")),
             }
             tokio::time::sleep(SCAN_INTERVAL).await;
         }
     });
 }
 
-async fn run(app: AppHandle) {
+fn install_control_listener<R: tauri::Runtime>(app: &AppHandle<R>, signal: Arc<tokio::sync::Notify>, tracked: Arc<Mutex<HashSet<String>>>) {
+    app.listen("entity-changed-internal", move |event| {
+        let Ok(payload) = serde_json::from_str::<serde_json::Value>(event.payload()) else { signal.notify_one(); return };
+        let iri = payload.get("entityId").and_then(|v| v.as_str()).unwrap_or("");
+        let changed = payload.get("writtenPredicates").and_then(|v| v.as_array()).is_some_and(|values| values.iter().any(|v| v.as_str() == Some(crate::core_ontology::ingestion::CONTROL_PAUSED)));
+        let watched = tracked.lock().map(|items| items.contains(iri)).unwrap_or(true);
+        if changed || watched || iri == crate::core_ontology::ingestion::CONTROL_CLASS || iri == crate::core_ontology::ingestion::CONTROL_PAUSED || iri == crate::core_ontology::ingestion::CONTROL_IRI { signal.notify_one(); }
+    });
+}
+
+async fn run(app: AppHandle, control_changed: Arc<tokio::sync::Notify>, tracked_controls: Arc<Mutex<HashSet<String>>>, worker_id: String) {
     let executor = app.state::<DbExecutor>().inner().clone();
-    match recover_processing_sessions(&executor).await {
-        Ok(recovered_sessions) => {
-            for session_iri in recovered_sessions {
-                emit_session_progress(
-                    &app,
-                    &session_iri,
-                    "recovered",
-                    "retrying",
-                    "Interrupted processing was recovered; the frozen batch will resume",
-                    None,
-                    None,
-                    None,
-                );
-            }
-        }
-        Err(error) => {
-            crate::commands::log_backend("error", &format!("[ingestion] recovery failed: {error}"));
-        }
-    }
+    let needs_recovery = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let running = Arc::new(Mutex::new(HashSet::<String>::new()));
     let session_finished = Arc::new(tokio::sync::Notify::new());
     let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SESSIONS));
+    let mut awaiting_resume = false;
+    let health_retries = Arc::new(tokio::sync::Mutex::new(0u32));
+    let provider_wait = Arc::new(Mutex::new(None::<ProviderAdmission>));
     loop {
+        let deferred = provider_wait.lock().ok().and_then(|mut reason| reason.take());
+        if let Some(reason) = deferred {
+            match reason {
+                ProviderAdmission::Transient => { worker_transition(&worker_id, "waiting", "database_unavailable"); wait_for_health_retry(&control_changed, &mut *health_retries.lock().await, &worker_id).await; },
+                ProviderAdmission::Paused | ProviderAdmission::Invalid => { *health_retries.lock().await = 0; },
+                ProviderAdmission::Allowed => unreachable!(),
+            }
+        }
+        let tracked = tracked_controls.clone();
+        let allowed = executor.read(move |conn| {
+            let controls = crate::owl::Class::get_instances(conn, crate::core_ontology::ingestion::CONTROL_CLASS).map_err(|e| e.to_string())?;
+            if let Ok(mut watched) = tracked.lock() { *watched = controls.into_iter().collect(); }
+            Ok(crate::core_ontology::ingestion::ingestion_control_state(conn))
+        }).await;
+        match allowed {
+            Ok(Ok(false)) => { if awaiting_resume { worker_transition(&worker_id, "resumed", "control_allowed"); awaiting_resume = false; } },
+            Ok(Ok(true)) => { *health_retries.lock().await = 0; awaiting_resume = true; worker_transition(&worker_id, "waiting", "pause_confirmed"); control_changed.notified().await; worker_transition(&worker_id, "awakened", "control_changed"); continue; },
+            Ok(Err(crate::core_ontology::ingestion::ControlStateError::Invalid)) => { *health_retries.lock().await = 0; awaiting_resume = true; worker_transition(&worker_id, "waiting", "control_invalid"); control_changed.notified().await; worker_transition(&worker_id, "awakened", "control_changed"); continue; },
+            Ok(Err(crate::core_ontology::ingestion::ControlStateError::Storage)) => { awaiting_resume = true; worker_transition(&worker_id, "waiting", "database_unavailable"); wait_for_health_retry(&control_changed, &mut *health_retries.lock().await, &worker_id).await; continue; },
+            Err(error) => { awaiting_resume = true; if crate::core_ontology::ingestion::transient_control_database_error(&error) { worker_transition(&worker_id, "waiting", "database_unavailable"); wait_for_health_retry(&control_changed, &mut *health_retries.lock().await, &worker_id).await; } else { worker_transition(&worker_id, "waiting", "control_unavailable"); control_changed.notified().await; } continue; },
+        }
+        if needs_recovery.load(Ordering::Acquire) {
+            match attempt_recovery(&executor, &needs_recovery, &running).await {
+                RecoveryAttempt::Busy => { session_finished.notified().await; continue; },
+                RecoveryAttempt::NoRequest => continue,
+                RecoveryAttempt::Recovered(recovered_sessions) => { for session_iri in recovered_sessions {
+                    emit_session_progress(&app, &session_iri, "recovered", "retrying", "Interrupted processing was recovered; the frozen batch will resume", None, None, None);
+                } },
+                RecoveryAttempt::Paused => continue,
+                RecoveryAttempt::Failed(error) => { awaiting_resume = true; crate::commands::log_backend("error", &format!("[ingestion] recovery failed: {error}")); worker_transition(&worker_id, "waiting", "recovery_failed"); if crate::core_ontology::ingestion::transient_control_database_error(&error) { wait_for_health_retry(&control_changed, &mut *health_retries.lock().await, &worker_id).await; } else { control_changed.notified().await; } continue; },
+            }
+            continue;
+        }
         let sessions = match pending_sessions(&executor).await {
             Ok(sessions) => sessions,
             Err(error) => {
@@ -145,6 +224,9 @@ async fn run(app: AppHandle) {
             let app = app.clone();
             let running = running.clone();
             let session_finished = session_finished.clone();
+            let needs_recovery = needs_recovery.clone();
+            let health_retries = health_retries.clone();
+            let provider_wait = provider_wait.clone();
             tauri::async_runtime::spawn(async move {
                 let _permit = permit;
                 let session_task = session_iri.clone();
@@ -154,15 +236,21 @@ async fn run(app: AppHandle) {
                     process_session(&app, &session_executor, &session_task).await
                 });
                 match task.await {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(ProcessingOutcome::Completed)) => { *health_retries.lock().await = 0; }
+                    Ok(Ok(ProcessingOutcome::Deferred(reason))) => {
+                        needs_recovery.store(true, Ordering::Release);
+                        if let Ok(mut deferred) = provider_wait.lock() { *deferred = Some(reason); }
+                    }
                     Ok(Err(error)) => {
                         match mark_session_failed(&executor, &session_iri, &error).await {
+                            Ok(RetryDisposition::Deferred) => { needs_recovery.store(true, Ordering::Release); }
                             Ok(retry) => {
                                 crate::commands::log_backend(
                                     "error",
                                     &format!("[ingestion] session {session_iri} failed: {error}"),
                                 );
                                 let (stage, detail, status, attempt) = match retry {
+                                    RetryDisposition::Deferred => unreachable!(),
                                     RetryDisposition::RetryAt { attempt, at } => (
                                         "retry_scheduled",
                                         format!("Retrying after an explicit processing failure at {at}"),
@@ -187,21 +275,20 @@ async fn run(app: AppHandle) {
                                     Some(&error),
                                 );
                             }
-                            Err(persist_error) => crate::commands::log_backend(
+                            Err(persist_error) => { needs_recovery.store(true, Ordering::Release); crate::commands::log_backend(
                                 "error",
                                 &format!("[ingestion] failed to persist error for {session_iri}: {persist_error}"),
-                            ),
+                            ); },
                         }
                     }
                     Err(tauri::Error::JoinError(error)) if error.is_cancelled() => {
-                        if let Err(persist_error) =
-                            mark_session_cancelled(&executor, &session_iri).await
-                        {
-                            crate::commands::log_backend(
+                        match mark_session_cancelled(&executor, &session_iri).await {
+                        Err(persist_error) => { needs_recovery.store(true, Ordering::Release); crate::commands::log_backend(
                                 "error",
                                 &format!("[ingestion] failed to persist cancellation for {session_iri}: {persist_error}"),
-                            );
-                        } else {
+                            ); },
+                        Ok(false) => { needs_recovery.store(true, Ordering::Release); },
+                        Ok(true) => {
                             emit_session_progress(
                                 &session_app,
                                 &session_iri,
@@ -212,13 +299,15 @@ async fn run(app: AppHandle) {
                                 None,
                                 None,
                             );
-                        }
+                        }}
                     }
                     Err(error) => {
                         let detail = format!("Ingestion worker task ended unexpectedly: {error}");
                         match mark_session_failed(&executor, &session_iri, &detail).await {
+                            Ok(RetryDisposition::Deferred) => { needs_recovery.store(true, Ordering::Release); }
                             Ok(retry) => {
                                 let (stage, message, status, attempt) = match retry {
+                                    RetryDisposition::Deferred => unreachable!(),
                                     RetryDisposition::RetryAt { attempt, at } => (
                                         "retry_scheduled",
                                         format!("Retrying after an explicit worker failure at {at}"),
@@ -243,10 +332,10 @@ async fn run(app: AppHandle) {
                                     Some(&detail),
                                 );
                             }
-                            Err(persist_error) => crate::commands::log_backend(
+                            Err(persist_error) => { needs_recovery.store(true, Ordering::Release); crate::commands::log_backend(
                                 "error",
                                 &format!("[ingestion] failed to persist task failure for {session_iri}: {persist_error}"),
-                            ),
+                            ); },
                         }
                     }
                 }
@@ -268,9 +357,13 @@ async fn run(app: AppHandle) {
     }
 }
 
-async fn recover_processing_sessions(executor: &DbExecutor) -> Result<Vec<String>, String> {
+async fn recover_processing_sessions(executor: &DbExecutor) -> Result<Option<Vec<String>>, String> {
     executor
         .write(|conn| {
+            if crate::core_ontology::ingestion::ingestion_globally_paused(conn).unwrap_or(true) { return Ok("null".into()); }
+            ADMITTED_RECOVERIES.fetch_add(1, Ordering::Relaxed);
+            #[cfg(test)]
+            if TEST_RECOVERY_FAILURE.swap(false, Ordering::AcqRel) { return Err("injected recovery failure".into()); }
             let mut recovered_sessions = Individual::find_by_class_and_properties(
                 conn,
                 "foundation:IngestionSession",
@@ -498,7 +591,7 @@ async fn recover_processing_sessions(executor: &DbExecutor) -> Result<Vec<String
             }
             recovered_sessions.sort();
             recovered_sessions.dedup();
-            Ok(serde_json::to_string(&recovered_sessions).map_err(|error| error.to_string())?)
+            Ok(serde_json::to_string(&Some(recovered_sessions)).map_err(|error| error.to_string())?)
         })
         .await
         .and_then(|sessions| serde_json::from_str(&sessions).map_err(|error| error.to_string()))
@@ -508,6 +601,11 @@ async fn pending_sessions(executor: &DbExecutor) -> Result<Vec<String>, String> 
     let started_at = std::time::Instant::now();
     let ready = executor
         .read(|conn| {
+            crate::owl::with_read_snapshot(conn, |conn, _snapshot_tx| {
+            if crate::core_ontology::ingestion::ingestion_globally_paused(conn).unwrap_or(true) { return Ok(Vec::new()); }
+            ADMITTED_SCANS.fetch_add(1, Ordering::Relaxed);
+            #[cfg(test)]
+            if let Some((entered, release)) = TEST_SCAN_ADMISSION.lock().unwrap().take() { entered.send(()).unwrap(); release.recv().unwrap(); }
             let now = chrono::Utc::now();
             let mut ready_sessions = HashSet::new();
             for status in ["Pending", "RetryPending"] {
@@ -711,6 +809,7 @@ async fn pending_sessions(executor: &DbExecutor) -> Result<Vec<String>, String> 
                 .map(|(_, _, session_iri)| session_iri)
                 .collect::<Vec<_>>();
             Ok(ready)
+            })
         })
         .await?;
     let elapsed = started_at.elapsed();
@@ -731,11 +830,12 @@ async fn process_session(
     app: &AppHandle,
     executor: &DbExecutor,
     session_iri: &str,
-) -> Result<(), String> {
+) -> Result<ProcessingOutcome, String> {
     // Once the globally newest conversation is selected, drain its frozen batches
     // before selecting another conversation. This preserves conversation context
     // and avoids interleaving unrelated threads between chunks of the same backlog.
     loop {
+        if executor.read(|conn| crate::core_ontology::ingestion::ingestion_globally_paused(conn)).await.unwrap_or(true) { return Ok(ProcessingOutcome::Completed); }
         let recovery_active_at_start = app
             .try_state::<crate::commands::WhatsAppService>()
             .is_some_and(|service| service.history_recovery_is_active());
@@ -747,11 +847,11 @@ async fn process_session(
         let source_token_budget = ingestion_batch_source_token_budget(&config);
         let Some(batch) = freeze_ready_batch(executor, session_iri, source_token_budget).await?
         else {
-            return Ok(());
+            return Ok(ProcessingOutcome::Completed);
         };
         let batch_started = std::time::Instant::now();
         let batch_iri = batch.batch_iri.clone();
-        process_frozen_batch(Some(app), executor, batch, config).await?;
+        if let ProcessingOutcome::Deferred(reason) = process_frozen_batch(Some(app), executor, batch, config).await? { return Ok(ProcessingOutcome::Deferred(reason)); }
         let recovery_active = recovery_active_at_start
             || app
                 .try_state::<crate::commands::WhatsAppService>()
@@ -768,10 +868,11 @@ async fn process_session(
                 ),
             );
             tokio::time::sleep(RECOVERY_BATCH_YIELD).await;
-            return Ok(());
+            return Ok(ProcessingOutcome::Completed);
         }
     }
 }
+
 
 #[cfg(test)]
 async fn process_session_with_config(
@@ -779,10 +880,10 @@ async fn process_session_with_config(
     executor: &DbExecutor,
     session_iri: &str,
     config: crate::process_automation::agent_runner::AgentConfig,
-) -> Result<(), String> {
+) -> Result<ProcessingOutcome, String> {
     let source_token_budget = ingestion_batch_source_token_budget(&config);
     let Some(batch) = freeze_ready_batch(executor, session_iri, source_token_budget).await? else {
-        return Ok(());
+        return Ok(ProcessingOutcome::Completed);
     };
     process_frozen_batch(app, executor, batch, config).await
 }
@@ -792,7 +893,7 @@ async fn process_frozen_batch(
     executor: &DbExecutor,
     batch: Batch,
     config: crate::process_automation::agent_runner::AgentConfig,
-) -> Result<(), String> {
+) -> Result<ProcessingOutcome, String> {
     if let Some(app) = app {
         emit_session_progress(
             app,
@@ -824,14 +925,14 @@ async fn process_frozen_batch(
             message
         })
         .collect();
-    let mut output = run_tool_loop(
+    let output = run_if_provider_admitted(executor, run_tool_loop(
         executor,
         app,
         &config.provider,
         messages,
         ingestion_tool_loop_config(&batch, &conv_iri, &config),
-    )
-    .await?;
+    )).await?;
+    let mut output = match output { ProviderResult::Started(output) => output, ProviderResult::Deferred(reason) => return Ok(ProcessingOutcome::Deferred(reason)) };
     if output.completion.is_none() {
         crate::commands::log_backend(
             "warn",
@@ -886,7 +987,32 @@ async fn process_frozen_batch(
             None,
         );
     }
-    Ok(())
+    Ok(ProcessingOutcome::Completed)
+}
+
+async fn admit_provider(executor: &DbExecutor) -> ProviderAdmission {
+    let result = executor.write(|conn| {
+        #[cfg(test)]
+        if TEST_PROVIDER_FAILURE.swap(false, Ordering::AcqRel) { return Err("database is busy".into()); }
+        Ok(match crate::core_ontology::ingestion::ingestion_control_state(conn) {
+            Ok(false) => "allowed", Ok(true) => "paused", Err(crate::core_ontology::ingestion::ControlStateError::Storage) => "transient", Err(crate::core_ontology::ingestion::ControlStateError::Invalid) => "invalid",
+        }.to_string())
+    }).await;
+    match result {
+        Ok(result) if result == "allowed" => ProviderAdmission::Allowed,
+        Ok(result) if result == "paused" => ProviderAdmission::Paused,
+        Ok(result) if result == "transient" => ProviderAdmission::Transient,
+        Err(error) if crate::core_ontology::ingestion::transient_control_database_error(&error) => ProviderAdmission::Transient,
+        _ => ProviderAdmission::Invalid,
+    }
+}
+
+async fn run_if_provider_admitted<T, F>(executor: &DbExecutor, future: F) -> Result<ProviderResult<T>, String>
+where F: std::future::Future<Output = Result<T, String>> {
+    match admit_provider(executor).await {
+        ProviderAdmission::Allowed => future.await.map(ProviderResult::Started),
+        other => Ok(ProviderResult::Deferred(other)),
+    }
 }
 
 fn ingestion_tool_loop_config(
@@ -1002,6 +1128,11 @@ async fn freeze_ready_batch(
 ) -> Result<Option<Batch>, String> {
     let session = session_iri.to_string();
     let frozen = executor.write(move |conn| {
+        match crate::core_ontology::ingestion::ingestion_globally_paused(conn) {
+            Ok(false) => {},
+            Ok(true) => return Ok("null".to_string()),
+            Err(error) => { crate::commands::log_backend("warn", &format!("[ingestion] batch admission denied; global control unavailable: {error}")); return Ok("null".to_string()); }
+        }
         let session_obj = get_ingestion_individual(conn, &session)?
             .ok_or_else(|| format!("Ingestion session {session} not found"))?;
         let cursor = value_literal(&session_obj, "foundation:ingestionCursor")
@@ -1981,6 +2112,7 @@ async fn mark_session_failed(
     let terminal = is_terminal_configuration_error(&detail);
     let state = executor
         .write(move |conn| {
+            if crate::core_ontology::ingestion::ingestion_globally_paused(conn).unwrap_or(true) { return Ok("null".into()); }
             let now = chrono::Utc::now();
             let mut attempt = 0;
             let mut retry_at = None;
@@ -2171,6 +2303,7 @@ async fn mark_session_failed(
             serde_json::to_string(&(attempt, retry_at)).map_err(|error| error.to_string())
         })
         .await?;
+    if state == "null" { return Ok(RetryDisposition::Deferred); }
     let (attempt, retry_at): (u32, Option<String>) =
         serde_json::from_str(&state).map_err(|error| error.to_string())?;
     Ok(match (terminal, retry_at) {
@@ -2180,10 +2313,11 @@ async fn mark_session_failed(
     })
 }
 
-async fn mark_session_cancelled(executor: &DbExecutor, session_iri: &str) -> Result<(), String> {
+async fn mark_session_cancelled(executor: &DbExecutor, session_iri: &str) -> Result<bool, String> {
     let session = session_iri.to_string();
-    executor
+    let state = executor
         .write(move |conn| {
+            if crate::core_ontology::ingestion::ingestion_globally_paused(conn).unwrap_or(true) { return Ok("deferred".into()); }
             let now = date_time_literal(chrono::Utc::now());
             let items = Individual::find_by_class_and_properties(
                 conn,
@@ -2299,7 +2433,7 @@ async fn mark_session_cancelled(executor: &DbExecutor, session_iri: &str) -> Res
             Ok(String::new())
         })
         .await?;
-    Ok(())
+    Ok(state != "deferred")
 }
 
 fn emit_session_progress(
@@ -2605,6 +2739,56 @@ fn stable_iri(kind: &str, source: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn health_retry_is_bounded_and_wakes_on_control_event() {
+        let signal = tokio::sync::Notify::new();
+        let mut retries = 5;
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(30), super::wait_for_health_retry(&signal, &mut retries, "test-worker")).await.is_err());
+        assert_eq!(retries, 5);
+        signal.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(1), super::wait_for_health_retry(&signal, &mut retries, "test-worker")).await.unwrap();
+        assert_eq!(retries, 0);
+        signal.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(1), super::wait_for_health_retry(&signal, &mut retries, "test-worker")).await.unwrap();
+        assert_eq!(retries, 0);
+    }
+    #[test]
+    fn worker_transition_contains_only_aggregate_fields() {
+        let id = uuid::Uuid::new_v4().to_string();
+        for (phase, reason) in [("started", "startup"), ("waiting", "pause_confirmed"), ("waiting", "control_unavailable"), ("waiting", "recovery_failed"), ("awakened", "control_changed"), ("resumed", "control_allowed")] {
+            let value = super::worker_transition_record(&id, phase, reason);
+            let object = value.as_object().unwrap();
+            assert_eq!(object.len(), 8);
+            assert_eq!(object["worker_id"], id);
+            assert_eq!(object["phase"], phase);
+            assert_eq!(object["reason"], reason);
+            assert_eq!(object["test"], true);
+            assert!(!value.to_string().contains("foundation:"));
+        }
+    }
+    #[test]
+    fn recovery_waits_for_active_work_and_keeps_concurrent_request() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let request = AtomicBool::new(true);
+        assert!(!super::admit_recovery(&request, true));
+        assert!(request.load(Ordering::Acquire));
+        assert!(super::admit_recovery(&request, false));
+        std::thread::scope(|scope| {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let request = &request;
+            scope.spawn(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                request.store(true, Ordering::Release);
+            });
+            entered_rx.recv().unwrap();
+            release_tx.send(()).unwrap();
+        });
+        assert!(request.load(Ordering::Acquire));
+        assert!(!super::admit_recovery(&request, true));
+        assert!(super::admit_recovery(&request, false));
+    }
     use super::{
         batch_chunk_ranges, completion_tool, ingestion_tool_definitions,
         is_expired_bearer_token_error, is_terminal_configuration_error,
@@ -2613,6 +2797,20 @@ mod tests {
     };
     use crate::core_ontology::ingestion::individuals_of_class;
     use crate::owl::{DbExecutor, Individual, Object};
+
+    #[tokio::test]
+    async fn global_pause_listener_preserves_early_wake_and_ignores_unrelated_entities() {
+        let app = tauri::test::mock_app();
+        let signal = std::sync::Arc::new(tokio::sync::Notify::new());
+        let tracked = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::from(["test:duplicate".to_string()])));
+        super::install_control_listener(app.handle(), signal.clone(), tracked);
+        crate::realtime::emit_entity_changed_internal(app.handle(), "test:unrelated", &["rdf:type".into()], 1);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(40), signal.notified()).await.is_err());
+        crate::realtime::emit_entity_changed_internal(app.handle(), "test:duplicate", &["rdf:type".into()], 2);
+        tokio::time::timeout(std::time::Duration::from_secs(1), signal.notified()).await.unwrap();
+        crate::realtime::emit_entity_changed_internal(app.handle(), "test:control", &[crate::core_ontology::ingestion::CONTROL_PAUSED.into()], 3);
+        tokio::time::timeout(std::time::Duration::from_secs(1), signal.notified()).await.unwrap();
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn import_remains_durable_during_real_ingestion_writes() {
@@ -2790,7 +2988,7 @@ mod tests {
                     sender: "15551234567@s.whatsapp.net".into(),
                     sender_identity: "15551234567@s.whatsapp.net".into(),
                     sender_name: Some("Fixture".into()),
-                    sender_is_self: false,
+                    sender_is_self: false, direction_observed: Some(false),
                     recipient_identity: "self".into(),
                     recipient_name: None,
                     recipient_is_self: true,
@@ -3256,6 +3454,65 @@ mod tests {
         let sessions: Vec<String> = serde_json::from_str(&sessions_json).unwrap();
         let (status_session, email_session) = (&sessions[0], &sessions[1]);
         assert!(!status_session.is_empty() && !email_session.is_empty());
+        let (resolve_entered_tx, resolve_entered_rx) = std::sync::mpsc::channel();
+        let (resolve_release_tx, resolve_release_rx) = std::sync::mpsc::channel();
+        *crate::process_automation::agent_runner::TEST_RESOLUTION_BARRIER.lock().unwrap() = Some((resolve_entered_tx, resolve_release_rx));
+        let resolve_executor = executor.clone();
+        let resolution = tokio::spawn(async move { crate::process_automation::agent_runner::resolve_agent_config_without_request_deadline(&resolve_executor, "test:agent-without-configuration").await });
+        tokio::task::spawn_blocking(move || resolve_entered_rx.recv().unwrap()).await.unwrap();
+        let (scan_entered_tx, scan_entered_rx) = std::sync::mpsc::channel();
+        let (scan_release_tx, scan_release_rx) = std::sync::mpsc::channel();
+        *super::TEST_SCAN_ADMISSION.lock().unwrap() = Some((scan_entered_tx, scan_release_rx));
+        let scan_executor = executor.clone();
+        let admitted_scan = tokio::spawn(async move { super::pending_sessions(&scan_executor).await });
+        tokio::task::spawn_blocking(move || scan_entered_rx.recv().unwrap()).await.unwrap();
+        executor.write(|conn| {
+            Individual::new(crate::core_ontology::ingestion::CONTROL_IRI).add_property(conn, crate::core_ontology::ingestion::CONTROL_PAUSED, vec![Object::Boolean(true)], "test").map_err(|e| e.to_string())?;
+            Ok(String::new())
+        }).await.unwrap();
+        resolve_release_tx.send(()).unwrap();
+        assert!(resolution.await.unwrap().is_err());
+        assert!(matches!(super::mark_session_failed(&executor, email_session, "config resolution failed").await.unwrap(), super::RetryDisposition::Deferred));
+        scan_release_tx.send(()).unwrap();
+        assert!(admitted_scan.await.unwrap().unwrap().contains(email_session));
+        assert!(super::freeze_ready_batch(&executor, email_session, usize::MAX).await.unwrap().is_none());
+        executor.write(|conn| {
+            Individual::new(crate::core_ontology::ingestion::CONTROL_IRI).add_property(conn, crate::core_ontology::ingestion::CONTROL_PAUSED, vec![Object::Boolean(false)], "test").map_err(|e| e.to_string())?;
+            Ok(String::new())
+        }).await.unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let pause_executor = executor.clone();
+        let pause = tokio::spawn(async move { pause_executor.write(move |conn| {
+            entered_tx.send(()).unwrap(); release_rx.recv().unwrap();
+            Individual::new(crate::core_ontology::ingestion::CONTROL_IRI).add_property(conn, crate::core_ontology::ingestion::CONTROL_PAUSED, vec![Object::Boolean(true)], "test").map_err(|e| e.to_string())?;
+            Ok(String::new())
+        }).await });
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap()).await.unwrap();
+        let competing_executor = executor.clone(); let competing_session = email_session.clone();
+        let competing = tokio::spawn(async move { super::freeze_ready_batch(&competing_executor, &competing_session, usize::MAX).await });
+        release_tx.send(()).unwrap();
+        pause.await.unwrap().unwrap();
+        assert!(competing.await.unwrap().unwrap().is_none());
+        assert!(super::pending_sessions(&executor).await.unwrap().is_empty());
+        assert!(super::recover_processing_sessions(&executor).await.unwrap().is_none());
+        assert!(matches!(super::mark_session_failed(&executor, email_session, "config failure").await.unwrap(), super::RetryDisposition::Deferred));
+        assert!(!super::mark_session_cancelled(&executor, email_session).await.unwrap());
+        let consumed_event = tokio::sync::Notify::new();
+        consumed_event.notify_one();
+        consumed_event.notified().await;
+        executor.write(|conn| { Individual::new(crate::core_ontology::ingestion::CONTROL_IRI).add_property(conn, crate::core_ontology::ingestion::CONTROL_PAUSED, vec![Object::Boolean(false)], "test").map_err(|e| e.to_string())?; Ok(String::new()) }).await.unwrap();
+        assert_eq!(super::admit_provider(&executor).await, super::ProviderAdmission::Allowed);
+        executor.write(|conn| { Individual::new(crate::core_ontology::ingestion::CONTROL_IRI).add_property(conn, crate::core_ontology::ingestion::CONTROL_PAUSED, vec![Object::Boolean(true)], "test").map_err(|e| e.to_string())?; Ok(String::new()) }).await.unwrap();
+        consumed_event.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(1), consumed_event.notified()).await.unwrap();
+        for session in [&session_iri, status_session, email_session] {
+            assert!(super::freeze_ready_batch(&executor, session, usize::MAX).await.unwrap().is_none());
+        }
+        executor.write(|conn| {
+            Individual::new(crate::core_ontology::ingestion::CONTROL_IRI).add_property(conn, crate::core_ontology::ingestion::CONTROL_PAUSED, vec![Object::Boolean(false)], "test").map_err(|e| e.to_string())?;
+            Ok(String::new())
+        }).await.unwrap();
         let ready = super::pending_sessions(&executor).await.unwrap();
         assert!(ready.contains(email_session));
         assert!(!ready.contains(status_session));
@@ -3269,7 +3526,73 @@ mod tests {
             .await
             .unwrap()
             .expect("email remains eligible during WhatsApp pause");
-        super::complete_batch(&executor, &email_batch)
+        assert_eq!(super::admit_provider(&executor).await, super::ProviderAdmission::Allowed);
+        executor.write(|conn| {
+            Individual::new(crate::core_ontology::ingestion::CONTROL_IRI).add_property(conn, crate::core_ontology::ingestion::CONTROL_PAUSED, vec![Object::Boolean(true)], "test").map_err(|e| e.to_string())?;
+            Ok(String::new())
+        }).await.unwrap();
+        assert_eq!(super::admit_provider(&executor).await, super::ProviderAdmission::Paused);
+        assert!(matches!(super::mark_session_failed(&executor, email_session, "batch failure").await.unwrap(), super::RetryDisposition::Deferred));
+        assert!(!super::mark_session_cancelled(&executor, email_session).await.unwrap());
+        let provider = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider_address = provider.local_addr().unwrap();
+        let blocked = super::run_if_provider_admitted(&executor, async move { tokio::net::TcpStream::connect(provider_address).await.map(|_| ()).map_err(|e| e.to_string()) }).await.unwrap();
+        assert!(matches!(blocked, super::ProviderResult::Deferred(super::ProviderAdmission::Paused)));
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(30), provider.accept()).await.is_err());
+        executor.write(|conn| {
+            Individual::new(crate::core_ontology::ingestion::CONTROL_IRI).add_property(conn, crate::core_ontology::ingestion::CONTROL_PAUSED, vec![Object::Boolean(false)], "test").map_err(|e| e.to_string())?;
+            Ok(String::new())
+        }).await.unwrap();
+        super::TEST_PROVIDER_FAILURE.store(true, std::sync::atomic::Ordering::Release);
+        let failed = super::run_if_provider_admitted(&executor, async move { tokio::net::TcpStream::connect(provider_address).await.map(|_| ()).map_err(|e| e.to_string()) }).await.unwrap();
+        assert!(matches!(failed, super::ProviderResult::Deferred(super::ProviderAdmission::Transient)));
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(30), provider.accept()).await.is_err());
+        let retry_signal = tokio::sync::Notify::new();
+        let mut retries = 0;
+        let scans_before = super::ADMITTED_SCANS.load(std::sync::atomic::Ordering::Relaxed);
+        let recoveries_before = super::ADMITTED_RECOVERIES.load(std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..5 {
+            super::TEST_PROVIDER_FAILURE.store(true, std::sync::atomic::Ordering::Release);
+            let denied = super::run_if_provider_admitted(&executor, async move { tokio::net::TcpStream::connect(provider_address).await.map(|_| ()).map_err(|e| e.to_string()) }).await.unwrap();
+            assert!(matches!(denied, super::ProviderResult::Deferred(super::ProviderAdmission::Transient)));
+            super::wait_for_health_retry(&retry_signal, &mut retries, "test-worker").await;
+            super::recover_processing_sessions(&executor).await.unwrap().unwrap();
+            assert!(super::pending_sessions(&executor).await.unwrap().contains(email_session));
+            let retried = super::freeze_ready_batch(&executor, email_session, usize::MAX).await.unwrap().unwrap();
+            assert_eq!(retried.batch_iri, email_batch.batch_iri);
+        }
+        assert_eq!(retries, 5);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(30), super::wait_for_health_retry(&retry_signal, &mut retries, "test-worker")).await.is_err());
+        assert_eq!(super::ADMITTED_SCANS.load(std::sync::atomic::Ordering::Relaxed) - scans_before, 5);
+        assert_eq!(super::ADMITTED_RECOVERIES.load(std::sync::atomic::Ordering::Relaxed) - recoveries_before, 5);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(30), provider.accept()).await.is_err());
+        retry_signal.notify_one();
+        super::wait_for_health_retry(&retry_signal, &mut retries, "test-worker").await;
+        assert_eq!(retries, 0);
+        let (provider_admitted_tx, provider_admitted_rx) = tokio::sync::oneshot::channel();
+        let (provider_release_tx, provider_release_rx) = tokio::sync::oneshot::channel();
+        let provider_executor = executor.clone();
+        let admitted = tokio::spawn(async move { super::run_if_provider_admitted(&provider_executor, async move { provider_admitted_tx.send(()).unwrap(); provider_release_rx.await.unwrap(); tokio::net::TcpStream::connect(provider_address).await.map(|_| ()).map_err(|e| e.to_string()) }).await });
+        provider_admitted_rx.await.unwrap();
+        executor.write(|conn| { Individual::new(crate::core_ontology::ingestion::CONTROL_IRI).add_property(conn, crate::core_ontology::ingestion::CONTROL_PAUSED, vec![Object::Boolean(true)], "test").map_err(|e| e.to_string())?; Ok(String::new()) }).await.unwrap();
+        provider_release_tx.send(()).unwrap();
+        assert!(matches!(admitted.await.unwrap().unwrap(), super::ProviderResult::Started(())));
+        tokio::time::timeout(std::time::Duration::from_secs(1), provider.accept()).await.unwrap().unwrap();
+        executor.write(|conn| { Individual::new(crate::core_ontology::ingestion::CONTROL_IRI).add_property(conn, crate::core_ontology::ingestion::CONTROL_PAUSED, vec![Object::Boolean(false)], "test").map_err(|e| e.to_string())?; Ok(String::new()) }).await.unwrap();
+        let pending_recovery = std::sync::atomic::AtomicBool::new(true);
+        let running = std::sync::Mutex::new(std::collections::HashSet::from(["task-a".to_string(), "task-b".to_string()]));
+        assert!(matches!(super::attempt_recovery(&executor, &pending_recovery, &running).await, super::RecoveryAttempt::Busy));
+        running.lock().unwrap().remove("task-a");
+        assert!(matches!(super::attempt_recovery(&executor, &pending_recovery, &running).await, super::RecoveryAttempt::Busy));
+        running.lock().unwrap().remove("task-b");
+        super::TEST_RECOVERY_FAILURE.store(true, std::sync::atomic::Ordering::Release);
+        assert!(matches!(super::attempt_recovery(&executor, &pending_recovery, &running).await, super::RecoveryAttempt::Failed(_)));
+        assert!(pending_recovery.load(std::sync::atomic::Ordering::Acquire));
+        let recovered = match super::attempt_recovery(&executor, &pending_recovery, &running).await { super::RecoveryAttempt::Recovered(sessions) => sessions, _ => panic!("recovery should run after all tasks drain") };
+        assert!(recovered.contains(email_session));
+        let resumed_batch = super::freeze_ready_batch(&executor, email_session, usize::MAX).await.unwrap().expect("frozen batch resumes");
+        assert_eq!(email_batch.batch_iri, resumed_batch.batch_iri);
+        super::complete_batch(&executor, &resumed_batch)
             .await
             .unwrap();
         let status_to_complete = status_session.clone();

@@ -12,6 +12,10 @@ pub struct IdentityTags {
 }
 
 impl Client {
+    pub fn msg_secret_policy(&self) -> crate::cache_config::MsgSecretPolicy {
+        self.cache_config.msg_secret_policy
+    }
+
     pub(crate) async fn get_group_cache(&self) -> Arc<GroupCache> {
         let mut guard = self.group_cache.lock().await;
         if let Some(cache) = guard.as_ref() {

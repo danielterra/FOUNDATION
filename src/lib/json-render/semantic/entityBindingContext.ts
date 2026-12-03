@@ -80,6 +80,8 @@ export type SemanticEntityAvatarState = {
   fileIri?: string;
 };
 
+export type ContextualGroupMemberName = { state: 'resolved' | 'absent' | 'ambiguous' | 'error'; label: string | null; readTx: number };
+
 export type EntityBindingContext = {
   get(propertyIri: string): BoundPropertyState | undefined;
   loadMore(propertyIri: string): void;
@@ -92,6 +94,10 @@ export type EntityBindingContext = {
   loadFileAsset(entityIri: string): void;
   getEntityAvatar(entityIri: string): SemanticEntityAvatarState | undefined;
   loadEntityAvatar(entityIri: string): void;
+  getGroupConversationIri?(): string;
+  getGroupMemberRevision?(): number;
+  getGroupMemberName?(personIri: string): ContextualGroupMemberName | undefined;
+  observeGroupMember?(personIri: string): () => void;
 };
 
 export const ENTITY_BINDING_CONTEXT = Symbol.for('foundation.semantic-entity-bindings');

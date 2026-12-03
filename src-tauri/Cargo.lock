@@ -11,12 +11,14 @@ dependencies = [
  "axum",
  "axum-server",
  "base64 0.23.1",
+ "buffa-descriptor",
  "bytes",
  "chrono",
  "cron",
  "dirs 7.0.0",
  "dom_query 0.30.0",
  "encoding_rs",
+ "flate2",
  "foundation-core",
  "futures-util",
  "handlebars",
@@ -56,6 +58,7 @@ dependencies = [
  "unicode-normalization",
  "url",
  "uuid",
+ "waproto",
  "whatsapp-rust",
  "zip",
 ]
@@ -2314,6 +2317,7 @@ dependencies = [
 [[package]]
 name = "foundation-core"
 version = "0.1.0"
+source = "git+https://github.com/danielterra/foundation-core.git?rev=b994f8a3e8e096ed60e4fc9782ac4daa464a8286#b994f8a3e8e096ed60e4fc9782ac4daa464a8286"
 dependencies = [
  "chrono",
  "dirs 5.0.1",
@@ -8287,8 +8291,6 @@ dependencies = [
 [[package]]
 name = "wacore"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6139a98fece24956f1d6bf164c82c5daefb43834813d96a879b41e010707c2c2"
 dependencies = [
  "aes 0.9.4",
  "anyhow",
@@ -8357,8 +8359,6 @@ dependencies = [
 [[package]]
 name = "wacore-binary"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e56452f93ac1e6167a6ebafec23971fe1ca9332b27cc887520f4a6753956fde"
 dependencies = [
  "bytes",
  "compact_str",
@@ -8456,8 +8456,6 @@ dependencies = [
 [[package]]
 name = "waproto"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd19a927d4781e92382a478d234f74baeacb4822ceeb45c665bb9cb321622c35"
 dependencies = [
  "buffa",
  "buffa-build",

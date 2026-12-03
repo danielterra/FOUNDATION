@@ -642,6 +642,15 @@ fn finalize_app_state_key_request_peers(
 }
 
 impl Client {
+    fn observe_critical_sync_stage(&self, scope: SyncScope, stage: crate::types::events::CriticalSyncStage, iteration: usize) {
+        if !scope.is_bootstrap() { return; }
+        self.core.event_bus.dispatch(Event::CriticalSyncProgress(crate::types::events::CriticalSyncProgress {
+            lifecycle_sequence: self.lifecycle_event_sequence.fetch_add(1, Ordering::SeqCst) + 1,
+            generation: scope.generation,
+            stage,
+            iteration,
+        }));
+    }
     pub(crate) async fn get_app_state_processor(&self) -> Arc<AppStateProcessor> {
         let mut guard = self.app_state_processor.lock().await;
         if let Some(proc) = guard.as_ref() {
@@ -791,8 +800,11 @@ impl Client {
                 message_id,
                 notification,
                 mut tracker,
+                job,
+                lease,
             } => {
-                self.process_history_sync_task_tracked(message_id, *notification, &mut tracker)
+                let _lease = lease;
+                self.process_history_sync_task_tracked(message_id, *notification, &mut tracker, job)
                     .await;
             }
             MajorSyncTask::AppStateSync { name, full_sync } => {
@@ -1522,6 +1534,7 @@ impl Client {
                 outcome.retryable.push(name);
                 continue;
             }
+            self.observe_critical_sync_stage(scope, crate::types::events::CriticalSyncStage::ReserveCollection, 0);
             match self.reserve_for_sync(name, wait, scope).await {
                 Ok(guard) => {
                     guards.push(guard);
@@ -1614,6 +1627,7 @@ impl Client {
             let mut collection_nodes = Vec::with_capacity(pending.len());
             let mut was_snapshot = HashSet::new();
             for &name in &pending {
+                self.observe_critical_sync_stage(scope, crate::types::events::CriticalSyncStage::LoadVersion, iteration);
                 let state = backend.get_version(name.as_str()).await?;
                 let want_snapshot = state.version == 0;
                 if want_snapshot {
@@ -1646,6 +1660,7 @@ impl Client {
             // and an IQ that errors or times out spent one just as much as one
             // that answered.
             outcome.note_reached_server();
+            self.observe_critical_sync_stage(scope, crate::types::events::CriticalSyncStage::SendIq, iteration);
             let resp = self.send_iq(iq).await?;
 
             // The IQ can outrun the scope, so the round is re-admitted before
@@ -1661,6 +1676,7 @@ impl Client {
 
             // Parse the response once here for pre-download; the same parsed
             // lists are handed to the processor below (no second parse).
+            self.observe_critical_sync_stage(scope, crate::types::events::CriticalSyncStage::DecodeResponse, iteration);
             let mut patch_lists =
                 wacore::appstate::patch_decode::parse_patch_lists_ref(resp.get())?;
 
@@ -1701,6 +1717,7 @@ impl Client {
             let proc = self.get_app_state_processor().await;
             // Pre-download all external blobs for all collections in the response,
             // concurrently (independent CDN GETs, keyed by directPath).
+            self.observe_critical_sync_stage(scope, crate::types::events::CriticalSyncStage::DownloadBlobs, iteration);
             let pre_downloaded = self.pre_download_external_blobs(&patch_lists).await;
 
             let download = |ext: &wa::ExternalBlobReference| -> Result<Vec<u8>> {
@@ -1725,6 +1742,7 @@ impl Client {
             // this batch instead of aborting; it re-syncs on a later cycle once the key
             // arrives (process_patch_lists is all-or-nothing on a missing key anyway).
             let mut missing_all: Vec<Vec<u8>> = Vec::new();
+            self.observe_critical_sync_stage(scope, crate::types::events::CriticalSyncStage::FindKeys, iteration);
             for pl in &mut patch_lists {
                 if let Ok(m) = proc.missing_key_ids_after_inline(pl, &download).await {
                     missing_all.extend(m);
@@ -1734,7 +1752,10 @@ impl Client {
             // (initial bootstrap), so a late/never-auto-shared key still recovers via
             // the explicit request on this connection; otherwise a fixed short wait.
             let key_wait = scope.remaining().unwrap_or(APP_STATE_KEY_REQUEST_TIMEOUT);
-            if !missing_all.is_empty() && !self.request_keys_and_wait(missing_all, key_wait).await {
+            if !missing_all.is_empty() {
+                self.observe_critical_sync_stage(scope, crate::types::events::CriticalSyncStage::WaitKeys, iteration);
+            }
+            if !missing_all.is_empty() && !self.request_keys_and_wait(missing_all, key_wait, Some((scope, iteration))).await {
                 // The re-shared key didn't land in time. Nothing in this round can
                 // be decoded, so report every collection still pending as
                 // retryable rather than as synced: they re-sync on a later cycle
@@ -1776,6 +1797,7 @@ impl Client {
                     );
                     break;
                 }
+                self.observe_critical_sync_stage(scope, crate::types::events::CriticalSyncStage::ProcessCollection, iteration);
                 results.push(proc.process_one_patch_list(pl, &download, true).await?);
             }
 
@@ -1859,6 +1881,7 @@ impl Client {
                 }
 
                 // Save version
+                self.observe_critical_sync_stage(scope, crate::types::events::CriticalSyncStage::PersistVersion, iteration);
                 backend
                     .set_version(name.as_str(), new_state.clone())
                     .await?;
@@ -1906,6 +1929,7 @@ impl Client {
             outcome.retryable.extend(pending);
         }
 
+        self.observe_critical_sync_stage(scope, crate::types::events::CriticalSyncStage::Complete, iteration);
         Ok(())
     }
 
@@ -2042,7 +2066,7 @@ impl Client {
                 .unwrap_or_default();
             if !missing.is_empty()
                 && !self
-                    .request_keys_and_wait(missing, APP_STATE_KEY_REQUEST_TIMEOUT)
+                    .request_keys_and_wait(missing, APP_STATE_KEY_REQUEST_TIMEOUT, None)
                     .await
             {
                 // Report failure (not a partial success) so the caller retries instead of
@@ -2098,7 +2122,7 @@ impl Client {
     /// deduped request means an earlier one is still in flight, so the key may yet land
     /// here, and a re-verify that fails can't be masked by treating "request sent" as
     /// success or by a wake from an unrelated key share.
-    async fn request_keys_and_wait(&self, mut missing: Vec<Vec<u8>>, timeout: Duration) -> bool {
+    async fn request_keys_and_wait(&self, mut missing: Vec<Vec<u8>>, timeout: Duration, observation: Option<(SyncScope, usize)>) -> bool {
         if missing.is_empty() {
             return true;
         }
@@ -2109,18 +2133,21 @@ impl Client {
             let listener = self.initial_keys_synced_notifier.listen();
             remove_available_app_state_keys(&*backend, &mut missing).await;
             if missing.is_empty() {
+                if let Some((scope, iteration)) = observation { self.observe_critical_sync_stage(scope, crate::types::events::CriticalSyncStage::KeysReceived, iteration); }
                 return true;
             }
 
+            if let Some((scope, iteration)) = observation { self.observe_critical_sync_stage(scope, crate::types::events::CriticalSyncStage::KeyRequestStarted, iteration); }
             let request = self.request_missing_keys_with_dedup(&missing, retry_after);
             let schedule = match self
                 .await_app_state_key_request(&*backend, &missing, deadline, listener, request)
                 .await
             {
                 AppStateKeyRequestProgress::Scheduled(schedule) => schedule,
-                AppStateKeyRequestProgress::KeysReady => return true,
-                AppStateKeyRequestProgress::TimedOut => return false,
+                AppStateKeyRequestProgress::KeysReady => { if let Some((scope, iteration)) = observation { self.observe_critical_sync_stage(scope, crate::types::events::CriticalSyncStage::KeysReceived, iteration); } return true; },
+                AppStateKeyRequestProgress::TimedOut => { if let Some((scope, iteration)) = observation { self.observe_critical_sync_stage(scope, crate::types::events::CriticalSyncStage::KeyWaitExpired, iteration); } return false; },
             };
+            if let Some((scope, iteration)) = observation { self.observe_critical_sync_stage(scope, if schedule.sent { crate::types::events::CriticalSyncStage::KeyRequestSent } else { crate::types::events::CriticalSyncStage::KeyRequestNotSent }, iteration); }
             if schedule.sent {
                 debug!(target: "Client/AppState", "Requested {} missing app-state key(s); retrying after {retry_after:?} if no share arrives", missing.len());
                 retry_after = retry_after.saturating_mul(2).min(APP_STATE_KEY_RETRY_MAX);
@@ -2129,11 +2156,13 @@ impl Client {
             let listener = self.initial_keys_synced_notifier.listen();
             remove_available_app_state_keys(&*backend, &mut missing).await;
             if missing.is_empty() {
+                if let Some((scope, iteration)) = observation { self.observe_critical_sync_stage(scope, crate::types::events::CriticalSyncStage::KeysReceived, iteration); }
                 return true;
             }
 
             let remaining = deadline.saturating_duration_since(wacore::time::Instant::now());
             if remaining.is_zero() {
+                if let Some((scope, iteration)) = observation { self.observe_critical_sync_stage(scope, crate::types::events::CriticalSyncStage::KeyWaitExpired, iteration); }
                 return false;
             }
 

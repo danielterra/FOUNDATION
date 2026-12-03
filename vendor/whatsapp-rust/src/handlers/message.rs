@@ -24,6 +24,7 @@ impl MessageHandler {
         client: Arc<Client>,
         node: Arc<wacore_binary::OwnedNodeRef>,
         cancelled: &mut bool,
+        deferred_status_ack: bool,
     ) -> bool {
         let chat_jid = match node.attrs().optional_jid("from") {
             // Normalize AD metadata so the same chat always maps to one lane
@@ -45,7 +46,7 @@ impl MessageHandler {
         // Lock serializes enqueue order for this chat
         let _guard = lane.enqueue_lock.lock().await;
 
-        if let Err(e) = lane.try_enqueue(node) {
+        if let Err(e) = lane.try_enqueue(node, deferred_status_ack) {
             warn!("Failed to enqueue message for processing: {e}");
             // Cancel ack so server redelivers
             *cancelled = true;
@@ -68,7 +69,7 @@ impl StanzaHandler for MessageHandler {
         node: Arc<wacore_binary::OwnedNodeRef>,
         cancelled: &mut bool,
     ) -> bool {
-        Self::handle_inline(client, node, cancelled).await
+        Self::handle_inline(client, node, cancelled, false).await
     }
 }
 
@@ -87,6 +88,7 @@ fn create_chat_lane(client: &Arc<Client>) -> ChatLane {
         .spawn(Box::pin(async move {
             while let Ok(QueuedChatMessage {
                 node: msg_node,
+                deferred_status_ack,
                 lane_liveness, // Prevents capacity eviction until processing finishes.
             }) = rx.recv().await
             {
@@ -107,7 +109,7 @@ fn create_chat_lane(client: &Arc<Client>) -> ChatLane {
                 // once-per-chat worker task instead of a fresh ~31 KB heap box
                 // per message, which dominated per-message allocation churn.
                 client
-                    .handle_incoming_message_scoped(msg_node, spawn_generation)
+                    .handle_incoming_message_scoped(msg_node, spawn_generation, deferred_status_ack)
                     .await;
                 let elapsed = start.elapsed();
                 if elapsed.as_millis() as u64 > MAX_MESSAGE_DELAY_MS {

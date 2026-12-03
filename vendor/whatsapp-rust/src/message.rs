@@ -21,6 +21,9 @@ use wacore_binary::node::ValueRef;
 use wacore_binary::{NodeRef, OwnedNodeRef};
 use waproto::whatsapp::{self as wa};
 
+mod stanza_ack;
+pub mod isolated_decrypt;
+
 use wacore::protocol::retry::MAX_RETRY_COUNT as MAX_DECRYPT_RETRIES;
 
 #[inline]

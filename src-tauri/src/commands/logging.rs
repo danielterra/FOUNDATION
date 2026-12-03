@@ -2,14 +2,6 @@ use chrono::Utc;
 use std::fs::OpenOptions;
 use std::io::Write;
 
-#[allow(dead_code)]
-#[derive(Debug, serde::Deserialize)]
-pub struct LogEntry {
-    level: String,
-    message: String,
-    timestamp: String,
-}
-
 pub use crate::diagnostics::log_backend;
 
 fn write_frontend_log(level: &str, message: &str) -> Result<(), String> {

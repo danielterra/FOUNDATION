@@ -6,6 +6,7 @@ const WIDGET_CLASS: &str = "foundation:Widget";
 const WIDGET_ICON: &str = "widgets";
 const BLACKBOARD_CLASS: &str = "foundation:Blackboard";
 const BLACKBOARD_ICON: &str = "dashboard";
+const PRED_SYSTEM_MANAGED: &str = "foundation:widgetSystemManaged";
 const PRED_WIDGET_TYPE: &str = "foundation:widgetType";
 const PRED_ENTITY_ID: &str = "foundation:widgetEntityId";
 const PRED_POSITION_X: &str = "foundation:widgetPositionX";
@@ -37,6 +38,7 @@ pub struct Widget {
     pub entity_id: String,
     pub position: Position,
     pub width: f64,
+    pub height: f64,
     pub window_state: WindowState,
     pub blackboard_iri: String,
     #[serde(default)]
@@ -59,6 +61,7 @@ pub struct WidgetType {
     /// Class IRI this widget is designed for. `"owl:Thing"` means any entity.
     pub supported_class: String,
     pub default_width: f64,
+    pub default_height: f64,
     pub icon: String,
     /// If set, this widget is AI-creatable and this text is shown to the AI in the system prompt.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -71,6 +74,7 @@ pub struct WidgetDefinitionInfo {
     pub description: String,
     pub icon: String,
     pub default_width: f64,
+    pub default_height: f64,
 }
 
 fn str_obj(value: impl Into<String>) -> Object {
@@ -153,15 +157,15 @@ pub fn resolve_widget_spec_template(
 
 fn individual_to_widget(
     ind: Individual,
-    type_widths: &std::collections::HashMap<String, f64>,
+    type_dimensions: &std::collections::HashMap<String, (f64, f64)>,
 ) -> Option<Widget> {
     let widget_type = prop_str(&ind, PRED_WIDGET_TYPE)?;
     let entity_id = prop_str(&ind, PRED_ENTITY_ID)?;
     let x = prop_f64(&ind, PRED_POSITION_X)?;
     let y = prop_f64(&ind, PRED_POSITION_Y)?;
-    let width = *type_widths.get(&widget_type)?;
+    let (width, height) = *type_dimensions.get(&widget_type)?;
     let blackboard_iri = prop_iri(&ind, PRED_BLACKBOARD)?;
-    let system_managed = prop_bool(&ind, "foundation:widgetSystemManaged");
+    let system_managed = prop_bool(&ind, PRED_SYSTEM_MANAGED);
 
     let window_state = prop_str(&ind, PRED_WINDOW_STATE)
         .and_then(|s| match s.as_str() {
@@ -176,6 +180,7 @@ fn individual_to_widget(
         entity_id,
         position: Position { x, y },
         width,
+        height,
         window_state,
         blackboard_iri,
         system_managed,
@@ -302,7 +307,37 @@ async fn resolve_blackboard_async(
     Ok(blackboard_iri)
 }
 
+fn ensure_widget_system_managed_property(conn: &mut Connection) -> Result<(), String> {
+    use crate::owl::{Property, PropertyType};
+
+    match Property::get(conn, PRED_SYSTEM_MANAGED).map_err(|error| error.to_string())? {
+        Some(existing)
+            if existing.property_type == PropertyType::DatatypeProperty
+                && existing.domains.iter().any(|domain| domain == WIDGET_CLASS)
+                && existing.ranges == ["xsd:boolean"] =>
+        {
+            Ok(())
+        }
+        Some(_) => Err("Incompatible widget system managed property".into()),
+        None => Property::new(PRED_SYSTEM_MANAGED)
+            .assert(
+                conn,
+                PropertyType::DatatypeProperty,
+                "Widget System Managed",
+                None,
+                &[WIDGET_CLASS],
+                Some("xsd:boolean"),
+                None,
+                WIDGET_ORIGIN,
+            )
+            .map_err(|error| error.to_string()),
+    }
+}
+
 pub fn owl_insert_widget(conn: &mut Connection, widget: &Widget) -> Result<(), String> {
+    if widget.system_managed {
+        ensure_widget_system_managed_property(conn)?;
+    }
     let ind = Individual::new(&widget.id);
     ind.assert(
         conn,
@@ -361,7 +396,7 @@ pub fn owl_insert_widget(conn: &mut Connection, widget: &Widget) -> Result<(), S
     if widget.system_managed {
         ind.add_property(
             conn,
-            "foundation:widgetSystemManaged",
+            PRED_SYSTEM_MANAGED,
             vec![Object::Boolean(true)],
             WIDGET_ORIGIN,
         )
@@ -398,9 +433,9 @@ pub fn owl_get_widgets_for_blackboard_bounded(
     let mut widgets = Vec::new();
     let mut type_widths = blackboard__list_widget_types(conn)
         .into_iter()
-        .map(|widget_type| (widget_type.id, widget_type.default_width))
+        .map(|widget_type| (widget_type.id, (widget_type.default_width, widget_type.default_height)))
         .collect::<std::collections::HashMap<_, _>>();
-    type_widths.insert("whatsapp_hub".into(), 1200.0);
+    type_widths.insert("whatsapp_hub".into(), (1200.0, 600.0));
 
     for iri in widget_iris {
         if let Ok(Some(ind)) = Individual::get(conn, &iri) {
@@ -437,7 +472,7 @@ pub fn owl_delete_widget(conn: &mut Connection, widget_id: &str) -> Result<(), S
     let widget = Individual::get(conn, widget_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Widget not found: {}", widget_id))?;
-    if prop_bool(&widget, "foundation:widgetSystemManaged")
+    if prop_bool(&widget, PRED_SYSTEM_MANAGED)
         || prop_str(&widget, PRED_WIDGET_TYPE).as_deref() == Some("whatsapp_hub")
     {
         return Err("This system-managed widget cannot be removed".into());
@@ -464,6 +499,7 @@ fn ensure_whatsapp_hub_widget_in_transaction(conn: &mut Connection, blackboard_i
         entity_id: crate::core_ontology::whatsapp::SESSION_IRI.into(),
         position: Position { x: 24.0, y: 24.0 },
         width: 1200.0,
+        height: 600.0,
         window_state: WindowState::Normal,
         blackboard_iri: blackboard_iri.into(),
         system_managed: true,
@@ -590,9 +626,82 @@ mod tests {
         foundation_core::owl::seed_icon_library(conn);
         Individual::new("foundation:TestActiveStatus").assert_without_icon(conn, "foundation:Status", "Ativo", WIDGET_ORIGIN).unwrap();
         crate::core_ontology::whatsapp::sync_schema(conn).unwrap();
-        if crate::owl::Property::get(conn, "foundation:widgetSystemManaged").unwrap().is_none() {
-            crate::owl::Property::new("foundation:widgetSystemManaged").assert(conn, crate::owl::PropertyType::DatatypeProperty, "Widget System Managed", None, &[WIDGET_CLASS], Some("xsd:boolean"), None, WIDGET_ORIGIN).unwrap();
-        }
+    }
+
+    #[test]
+    fn system_managed_schema_is_created_once_and_preserves_compatible_existing_property() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn =
+            foundation_core::eavto::initialize_db(&dir.path().join("schema.sqlite")).unwrap();
+        prepare_hub_fixture(&mut conn);
+        let iri = PRED_SYSTEM_MANAGED;
+        assert!(crate::owl::Property::get(&conn, iri).unwrap().is_none());
+        ensure_widget_system_managed_property(&mut conn).unwrap();
+        let before = crate::owl::Property::get(&conn, iri).unwrap().unwrap();
+        assert_eq!(
+            before.property_type,
+            crate::owl::PropertyType::DatatypeProperty
+        );
+        assert_eq!(before.domains, [WIDGET_CLASS]);
+        assert_eq!(before.ranges, ["xsd:boolean"]);
+        ensure_widget_system_managed_property(&mut conn).unwrap();
+        let after = crate::owl::Property::get(&conn, iri).unwrap().unwrap();
+        assert_eq!(after.domains, before.domains);
+        assert_eq!(after.ranges, before.ranges);
+        assert_eq!(after.property_type, before.property_type);
+    }
+
+    #[test]
+    fn system_managed_schema_preserves_compatible_multiple_domains() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn =
+            foundation_core::eavto::initialize_db(&dir.path().join("multiple.sqlite")).unwrap();
+        prepare_hub_fixture(&mut conn);
+        crate::owl::Property::new(PRED_SYSTEM_MANAGED)
+            .assert(
+                &mut conn,
+                crate::owl::PropertyType::DatatypeProperty,
+                "Original",
+                None,
+                &[WIDGET_CLASS, BLACKBOARD_CLASS],
+                Some("xsd:boolean"),
+                None,
+                WIDGET_ORIGIN,
+            )
+            .unwrap();
+        let before = crate::owl::Property::get(&conn, PRED_SYSTEM_MANAGED)
+            .unwrap()
+            .unwrap();
+        ensure_widget_system_managed_property(&mut conn).unwrap();
+        let after = crate::owl::Property::get(&conn, PRED_SYSTEM_MANAGED)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.domains, before.domains);
+        assert_eq!(after.ranges, before.ranges);
+    }
+
+    #[test]
+    fn system_managed_schema_refuses_incompatible_existing_property_without_replacing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn =
+            foundation_core::eavto::initialize_db(&dir.path().join("incompatible.sqlite")).unwrap();
+        prepare_hub_fixture(&mut conn);
+        let iri = PRED_SYSTEM_MANAGED;
+        crate::owl::Property::new(iri)
+            .assert(
+                &mut conn,
+                crate::owl::PropertyType::DatatypeProperty,
+                "Original",
+                None,
+                &[WIDGET_CLASS],
+                Some("xsd:string"),
+                None,
+                WIDGET_ORIGIN,
+            )
+            .unwrap();
+        assert!(ensure_widget_system_managed_property(&mut conn).is_err());
+        let original = crate::owl::Property::get(&conn, iri).unwrap().unwrap();
+        assert_eq!(original.ranges, ["xsd:string"]);
     }
 
     #[test]
@@ -629,7 +738,7 @@ mod tests {
         let widget = Widget {
             id: legacy.clone(), widget_type: "whatsapp_hub".into(),
             entity_id: crate::core_ontology::whatsapp::SESSION_IRI.into(),
-            position: Position { x: 731.0, y: 89.0 }, width: 1200.0,
+            position: Position { x: 731.0, y: 89.0 }, width: 1200.0, height: 600.0,
             window_state: WindowState::Minimized, blackboard_iri: board_a.into(),
             system_managed: true, spec_template_iri: None,
         };
@@ -678,7 +787,7 @@ mod tests {
         let existing = Widget {
             id: "foundation:customHub".into(), widget_type: "whatsapp_hub".into(),
             entity_id: crate::core_ontology::whatsapp::SESSION_IRI.into(),
-            position: Position { x: 81.0, y: 19.0 }, width: 1200.0,
+            position: Position { x: 81.0, y: 19.0 }, width: 1200.0, height: 600.0,
             window_state: WindowState::Normal, blackboard_iri: board.into(),
             system_managed: true, spec_template_iri: None,
         };
@@ -736,6 +845,7 @@ mod tests {
             description: String::new(),
             supported_class: "foundation:JsonRenderSpec".to_string(),
             default_width: 700.0,
+            default_height: 500.0,
             icon: String::new(),
             usage_note: usage_note.map(str::to_string),
         }
@@ -752,6 +862,22 @@ mod tests {
 
         assert!(context.contains("semantic_json_render"));
         assert!(!context.contains("- **json_render** —"));
+    }
+
+    #[test]
+    fn widget_definition_serializes_default_dimensions() {
+        let definition = WidgetDefinitionInfo {
+            widget_type: "mermaid".into(),
+            description: "Mermaid diagram".into(),
+            icon: "account_tree".into(),
+            default_width: 700.0,
+            default_height: 500.0,
+        };
+
+        let serialized = serde_json::to_value(definition).unwrap();
+
+        assert_eq!(serialized["default_width"], 700.0);
+        assert_eq!(serialized["default_height"], 500.0);
     }
 
     #[test]
@@ -813,6 +939,10 @@ pub fn blackboard__list_widget_types(conn: &Connection) -> Vec<WidgetType> {
                 Some(w) => w,
                 None => continue,
             };
+            let height = match prop_f64(&ind, "foundation:widgetDefaultHeight") {
+                Some(h) => h,
+                None => continue,
+            };
             let icon = ind.icon.clone().unwrap_or_default();
             let usage_note = prop_str(&ind, "foundation:widgetUsageNote");
             types.push(WidgetType {
@@ -821,6 +951,7 @@ pub fn blackboard__list_widget_types(conn: &Connection) -> Vec<WidgetType> {
                 description,
                 supported_class,
                 default_width: width,
+                default_height: height,
                 icon,
                 usage_note,
             });
@@ -1025,17 +1156,17 @@ pub async fn widget_blackboard__add_widget(
 ) -> Result<Widget, String> {
     let widget_type_check = widget_type.clone();
     let entity_id_check = entity_id.clone();
-    let (resolved_type, default_width, spec_template_iri) = executor
+    let (resolved_type, default_width, default_height, spec_template_iri) = executor
         .read(move |conn| {
             let resolved = resolve_widget_type(conn, &entity_id_check, &widget_type_check);
             let valid_types = blackboard__list_widget_types(conn);
-            let width = valid_types
+            let dimensions = valid_types
                 .into_iter()
                 .find(|t| t.id == resolved)
-                .map(|t| t.default_width)
+                .map(|t| (t.default_width, t.default_height))
                 .ok_or_else(|| format!("Invalid widget type: {}", resolved.clone()))?;
             let template = resolve_widget_spec_template(conn, &entity_id_check, &resolved);
-            Ok((resolved, width, template))
+            Ok((resolved, dimensions.0, dimensions.1, template))
         })
         .await?;
 
@@ -1056,6 +1187,7 @@ pub async fn widget_blackboard__add_widget(
             y: DEFAULT_POS_Y,
         }),
         width: default_width,
+        height: default_height,
         window_state: WindowState::Normal,
         blackboard_iri: bb_iri,
         system_managed: false,
@@ -1176,6 +1308,7 @@ pub async fn widget_blackboard__list_widget_definitions(
                     description: t.description,
                     icon: t.icon,
                     default_width: t.default_width,
+                    default_height: t.default_height,
                 })
                 .collect();
 

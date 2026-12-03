@@ -7,7 +7,7 @@ description: "Use when modifying an existing Foundation widget — updating its 
 
 ## Specialist guidance
 
-Include `.agents/guidance/developer-frontend-ux.md` in component briefs; include `developer-backend.md` and `ontology-modeling.md` for ontology or Rust work, and `ingestion.md` for conversation/import widgets.
+Include `.agents/guidance/developer-fullstack.md` and its frontend technical reference in component briefs; include its backend technical reference and `ontology-modeling.md` for ontology or Rust work, and `ingestion.md` for conversation/import widgets.
 
 ## Common change targets
 - WidgetType metadata (icon, default size, supported class, usage note) → ontology change.

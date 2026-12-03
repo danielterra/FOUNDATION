@@ -1,11 +1,105 @@
 use super::ToolResult;
 use rusqlite::Connection;
 use serde_json::Value;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 
 const DEFAULT_MAX_LINE_CHARS: usize = 4096;
 
-fn resolve_file_path(conn: &Connection, file_iri: &str) -> Result<String, ToolResult> {
+fn unavailable_file() -> ToolResult {
+    ToolResult { success: false, result: None, error: Some("File is unavailable".to_string()), concept: None }
+}
+
+fn is_internal_file(conn: &Connection, file_iri: &str, path: &std::path::Path) -> Result<bool, ()> {
+    if crate::core_ontology::file_protection::has_internal_identity(conn, file_iri).map_err(|_| ())? {
+        return Ok(true);
+    }
+    for predicate in ["foundation:whatsappMessageRawPayload", "foundation:whatsappStatusRawPayload"] {
+        if !crate::owl::query_by_predicate_object(conn, predicate, file_iri)
+            .map_err(|_| ())?.triples.is_empty() {
+            return Ok(true);
+        }
+    }
+    let raw_links = crate::owl::query_by_predicate_object(conn, "foundation:rawFile", file_iri)
+        .map_err(|_| ())?;
+    for link in raw_links.triples {
+        let external_id = crate::owl::get_literal_property(conn, &link.subject, "foundation:externalId")
+            .map_err(|_| ())?;
+        let source = crate::owl::get_literal_property(conn, &link.subject, "foundation:rawSourceRef")
+            .map_err(|_| ())?;
+        if source.as_deref() == Some("foundation:WhatsAppSession_local")
+            && !external_id.as_deref().is_some_and(|id| id.starts_with("location-thumbnail-v1:")) {
+            return Ok(true);
+        }
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|_| ())?;
+    let search_dir = dirs::data_local_dir()
+        .map(|dir| dir.join(foundation_core::paths::app_namespace()).join("search"))
+        .unwrap_or_else(|| std::path::PathBuf::from("search"));
+    if std::fs::canonicalize(search_dir).is_ok_and(|dir| canonical.starts_with(dir)) {
+        return Ok(true);
+    }
+    let db = crate::paths::foundation_dir().join(foundation_core::paths::db_filename());
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut name = db.as_os_str().to_os_string();
+        name.push(suffix);
+        if std::fs::canonicalize(name).is_ok_and(|candidate| candidate == canonical) {
+            return Ok(true);
+        }
+    }
+    let internal_dir = canonical.components().any(|component| {
+        matches!(component.as_os_str().to_str(), Some("whatsapp_history_raw" | "whatsapp_history_notifications" | "whatsapp_inbound_envelopes" | "whatsapp_quoted_snapshots"))
+    });
+    let internal_name = canonical.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+        name.ends_with(".pb") && (name.starts_with("whatsapp_message_") || name.starts_with("whatsapp_status_"))
+    });
+    Ok(internal_dir || internal_name)
+}
+
+fn open_checked_path(conn: &Connection, file_iri: &str, path: &std::path::Path) -> Result<(String, std::fs::File, crate::core_ontology::file_protection::FileReadLease), ToolResult> {
+    let epoch = crate::core_ontology::file_protection::read_epoch().map_err(|_| unavailable_file())?;
+    let file = std::fs::File::open(path).map_err(|_| unavailable_file())?;
+    let identity = crate::core_ontology::file_protection::physical_identity(&file).map_err(|_| unavailable_file())?;
+    let own_transaction = conn.is_autocommit();
+    if own_transaction { conn.execute_batch("BEGIN").map_err(|_| unavailable_file())?; }
+    let identity_check = (|| {
+        let snapshot = crate::owl::current_snapshot_tx(conn).map_err(|_| ())?;
+        let page = crate::owl::literal_subjects_page_as_of(conn, crate::core_ontology::file_protection::IDENTITY_PROPERTY, "xsd:string", &identity, snapshot, None, 1).map_err(|_| ())?;
+        Ok::<_, ()>(page.has_incompatible_datatype || !page.subjects.is_empty())
+    })();
+    if own_transaction { conn.execute_batch("ROLLBACK").map_err(|_| unavailable_file())?; }
+    if identity_check.map_err(|_| unavailable_file())? { return Err(unavailable_file()); }
+    if is_internal_file(conn, file_iri, path).map_err(|_| unavailable_file())? {
+        return Err(unavailable_file());
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|_| unavailable_file())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened = file.metadata().map_err(|_| unavailable_file())?;
+        let current = std::fs::metadata(&canonical).map_err(|_| unavailable_file())?;
+        if opened.dev() != current.dev() || opened.ino() != current.ino() {
+            return Err(unavailable_file());
+        }
+    }
+    #[cfg(windows)]
+    {
+        let current = std::fs::File::open(&canonical).map_err(|_| unavailable_file())?;
+        let current_identity = crate::core_ontology::file_protection::physical_identity(&current)
+            .map_err(|_| unavailable_file())?;
+        if identity != current_identity {
+            return Err(unavailable_file());
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    return Err(unavailable_file());
+    #[cfg(any(unix, windows))]
+    {
+        let lease = crate::core_ontology::file_protection::begin_file_read(&file, epoch).map_err(|_| unavailable_file())?;
+        Ok((canonical.to_string_lossy().into_owned(), file, lease))
+    }
+}
+
+fn resolve_file_path(conn: &Connection, file_iri: &str) -> Result<(String, std::fs::File, crate::core_ontology::file_protection::FileReadLease), ToolResult> {
     let stored = match crate::owl::get_literal_property(conn, file_iri, "foundation:filePath") {
         Ok(Some(p)) => p,
         Ok(None) => {
@@ -30,18 +124,7 @@ fn resolve_file_path(conn: &Connection, file_iri: &str) -> Result<String, ToolRe
     };
     // Accept both portable (relative to foundation_dir), legacy `file://` URIs,
     // and bare absolute paths. See `paths::resolve_path` for the rules.
-    Ok(crate::paths::resolve_path(&stored)
-        .to_string_lossy()
-        .into_owned())
-}
-
-fn open_text_file(path: &str) -> Result<std::fs::File, ToolResult> {
-    std::fs::File::open(path).map_err(|e| ToolResult {
-        success: false,
-        result: None,
-        error: Some(format!("Failed to open file '{}': {}", path, e)),
-        concept: None,
-    })
+    open_checked_path(conn, file_iri, &crate::paths::resolve_path(&stored))
 }
 
 /// Slice a line's content to [start_char-1 .. end_char] (1-based, inclusive).
@@ -91,22 +174,13 @@ pub fn read_binary_file(conn: &Connection, args: &Value) -> ToolResult {
         }
     };
 
-    let file_path = match resolve_file_path(conn, file_iri) {
+    let (_file_path, mut file, _lease) = match resolve_file_path(conn, file_iri) {
         Ok(p) => p,
         Err(e) => return e,
     };
 
-    let raw = match std::fs::read(&file_path) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            return ToolResult {
-                success: false,
-                result: None,
-                error: Some(format!("Failed to read file '{}': {}", file_path, e)),
-                concept: None,
-            }
-        }
-    };
+    let mut raw = Vec::new();
+    if file.read_to_end(&mut raw).is_err() { return unavailable_file(); }
 
     let media_type = detect_mime_type(&raw);
 
@@ -166,12 +240,12 @@ pub fn read_pdf_page(conn: &Connection, args: &Value) -> ToolResult {
         },
     };
 
-    let file_path = match resolve_file_path(conn, file_iri) {
+    let (file_path, file, _lease) = match resolve_file_path(conn, file_iri) {
         Ok(p) => p,
         Err(e) => return e,
     };
 
-    let mut doc = match lopdf::Document::load(&file_path) {
+    let mut doc = match lopdf::Document::load_from(file) {
         Ok(d) => d,
         Err(e) => {
             return ToolResult {
@@ -275,12 +349,8 @@ pub fn head_text_file(conn: &Connection, args: &Value) -> ToolResult {
         .map(|v| v as usize)
         .unwrap_or(start_char + DEFAULT_MAX_LINE_CHARS - 1);
 
-    let file_path = match resolve_file_path(conn, file_iri) {
+    let (file_path, file, _lease) = match resolve_file_path(conn, file_iri) {
         Ok(p) => p,
-        Err(e) => return e,
-    };
-    let file = match open_text_file(&file_path) {
-        Ok(f) => f,
         Err(e) => return e,
     };
 
@@ -386,12 +456,8 @@ pub fn read_text_lines(conn: &Connection, args: &Value) -> ToolResult {
         .map(|v| v as usize)
         .unwrap_or(start_char + DEFAULT_MAX_LINE_CHARS - 1);
 
-    let file_path = match resolve_file_path(conn, file_iri) {
+    let (file_path, file, _lease) = match resolve_file_path(conn, file_iri) {
         Ok(p) => p,
-        Err(e) => return e,
-    };
-    let file = match open_text_file(&file_path) {
-        Ok(f) => f,
         Err(e) => return e,
     };
 
@@ -484,12 +550,8 @@ pub fn unzip_file(conn: &Connection, args: &Value) -> ToolResult {
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty());
 
-    let file_path = match resolve_file_path(conn, file_iri) {
+    let (file_path, file, _lease) = match resolve_file_path(conn, file_iri) {
         Ok(p) => p,
-        Err(e) => return e,
-    };
-    let file = match open_text_file(&file_path) {
-        Ok(f) => f,
         Err(e) => return e,
     };
 
@@ -663,10 +725,10 @@ fn target_individual_exists(conn: &Connection, target_iri: &str) -> Result<bool,
         .map_err(|e| format!("Failed to look up target IRI '{}': {}", target_iri, e))
 }
 
-fn log_step(stage: &str, file_name: &str, detail: &str) {
+fn log_step(stage: &str, _file_name: &str, detail: &str) {
     crate::commands::log_backend(
         "info",
-        &format!("[MCP attach_file] {} | {} | {}", stage, file_name, detail),
+        &format!("[MCP attach_file] {} | {}", stage, detail),
     );
 }
 
@@ -703,15 +765,17 @@ pub fn attach_file_to_individual(conn: &mut Connection, args: &Value) -> ToolRes
     let (source_path_opt, raw, file_name) = match (file_path_arg, file_data_b64) {
         (Some(path), _) => {
             let src = std::path::PathBuf::from(path);
+            let (_, mut source_file, _lease) = match open_checked_path(conn, "", &src) {
+                Ok(result) => result,
+                Err(error) => return error,
+            };
             let derived_name = file_name_arg
                 .map(String::from)
                 .or_else(|| src.file_name().and_then(|n| n.to_str()).map(String::from))
                 .unwrap_or_else(|| "unnamed".to_string());
-            log_step("read", &derived_name, &format!("source={}", path));
-            let bytes = match std::fs::read(&src) {
-                Ok(b) => b,
-                Err(e) => return err(format!("Failed to read file '{}': {}", path, e)),
-            };
+            log_step("read", &derived_name, "source=file");
+            let mut bytes = Vec::new();
+            if source_file.read_to_end(&mut bytes).is_err() { return unavailable_file(); }
             (Some(src), bytes, derived_name)
         }
         (None, Some(b64)) => {
@@ -763,7 +827,7 @@ pub fn attach_file_to_individual(conn: &mut Connection, args: &Value) -> ToolRes
     log_step(
         "store",
         &file_name,
-        &format!("dest={}", permanent_path.display()),
+        "stored",
     );
 
     let stored_path = crate::paths::to_portable_path(&permanent_path);
@@ -810,11 +874,11 @@ pub fn attach_file_to_individual(conn: &mut Connection, args: &Value) -> ToolRes
     );
 
     if let Some(src) = &source_path_opt {
-        if let Err(e) = std::fs::remove_file(src) {
+        if std::fs::remove_file(src).is_err() {
             log_step(
                 "cleanup",
                 &file_name,
-                &format!("failed to remove source {}: {}", src.display(), e),
+                "source cleanup failed",
             );
         }
     }
@@ -898,6 +962,74 @@ mod tests {
             "test",
         )
         .expect("add filePath");
+    }
+
+    #[test]
+    fn internal_whatsapp_files_are_denied_by_every_generic_reader() {
+        let mut conn = setup_test_db();
+        conn.execute_batch("CREATE INDEX idx_cur_pos ON triples(predicate, object, object_value) WHERE is_current = 1 AND retracted = 0; CREATE INDEX idx_pos ON triples(predicate, object, object_value)").unwrap();
+        setup_file_ontology(&mut conn);
+        let dir = tempfile::tempdir().unwrap();
+        let internal = dir.path().join("whatsapp_inbound_envelopes");
+        std::fs::create_dir(&internal).unwrap();
+        let path = internal.join("secret.bin");
+        std::fs::write(&path, b"synthetic-private-fixture").unwrap();
+        register_file(&mut conn, "foundation:InternalFileFixture", path.to_str().unwrap());
+        let args = serde_json::json!({"file_iri":"foundation:InternalFileFixture", "page":1,"start_line":1,"end_line":1});
+        for result in [read_binary_file(&conn, &args), read_pdf_page(&conn, &args), head_text_file(&conn, &args), read_text_lines(&conn, &args), unzip_file(&conn, &args)] {
+            assert!(!result.success);
+            assert_eq!(result.error.as_deref(), Some("File is unavailable"));
+            assert!(result.result.is_none());
+        }
+        let copied = attach_file_to_individual(&mut conn, &serde_json::json!({
+            "target_iri": "foundation:OrdinaryTargetFixture", "file_path": path.to_str().unwrap()
+        }));
+        assert!(!copied.success);
+        assert_eq!(copied.error.as_deref(), Some("File is unavailable"));
+        let ordinary = dir.path().join("ordinary.txt");
+        std::fs::write(&ordinary, b"ordinary").unwrap();
+        register_file(&mut conn, "foundation:OrdinaryFileFixture", ordinary.to_str().unwrap());
+        assert!(read_binary_file(&conn, &serde_json::json!({"file_iri":"foundation:OrdinaryFileFixture"})).success);
+        #[cfg(any(unix, windows))] {
+            crate::owl::Property::new(crate::core_ontology::file_protection::IDENTITY_PROPERTY)
+                .assert(&mut conn, crate::owl::PropertyType::DatatypeProperty, "Internal identity", None, &["foundation:File"], Some("xsd:string"), None, "test").unwrap();
+            let internal_identity = crate::core_ontology::file_protection::physical_identity(&std::fs::File::open(&path).unwrap()).unwrap();
+            Individual::new("foundation:InternalFileFixture").add_property(
+                &mut conn,
+                crate::core_ontology::file_protection::IDENTITY_PROPERTY,
+                vec![Object::Literal { value: internal_identity, datatype: Some("xsd:string".into()), language: None }],
+                "test",
+            ).unwrap();
+            #[cfg(unix)] {
+                let symlink = dir.path().join("alias.txt");
+                std::os::unix::fs::symlink(&path, &symlink).unwrap();
+                register_file(&mut conn, "foundation:SymlinkFileFixture", symlink.to_str().unwrap());
+                assert!(!read_binary_file(&conn, &serde_json::json!({"file_iri":"foundation:SymlinkFileFixture"})).success);
+            }
+            let hardlink = dir.path().join("hardlink.txt");
+            std::fs::hard_link(&path, &hardlink).unwrap();
+            register_file(&mut conn, "foundation:HardlinkFileFixture", hardlink.to_str().unwrap());
+            assert!(!read_binary_file(&conn, &serde_json::json!({"file_iri":"foundation:HardlinkFileFixture"})).success);
+            let ordinary_hardlink = dir.path().join("ordinary-hardlink.txt");
+            std::fs::hard_link(&ordinary, &ordinary_hardlink).unwrap();
+            register_file(&mut conn, "foundation:OrdinaryHardlinkFixture", ordinary_hardlink.to_str().unwrap());
+            assert!(read_binary_file(&conn, &serde_json::json!({"file_iri":"foundation:OrdinaryHardlinkFixture"})).success);
+
+            let protected = dir.path().join("before-move.bin");
+            let moved = dir.path().join("after-move.bin");
+            std::fs::write(&protected, b"protected by physical identity").unwrap();
+            let opened = std::fs::File::open(&protected).unwrap();
+            let identity = crate::core_ontology::file_protection::physical_identity(&opened).unwrap();
+            Individual::new("foundation:InternalFileFixture").add_property(
+                &mut conn,
+                crate::core_ontology::file_protection::IDENTITY_PROPERTY,
+                vec![Object::Literal { value: identity, datatype: Some("xsd:string".into()), language: None }],
+                "test",
+            ).unwrap();
+            std::fs::rename(&protected, &moved).unwrap();
+            register_file(&mut conn, "foundation:MovedFileFixture", moved.to_str().unwrap());
+            assert!(!read_binary_file(&conn, &serde_json::json!({"file_iri":"foundation:MovedFileFixture"})).success);
+        }
     }
 
     // ── detect_mime_type ─────────────────────────────────────────────────────

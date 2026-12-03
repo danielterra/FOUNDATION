@@ -21,6 +21,13 @@ impl Client {
         info: &Arc<MessageInfo>,
         track_commit: bool,
     ) -> InboundCommitState {
+        self.dispatch_parsed_message_with_gate(msg, info, track_commit, None).await
+    }
+
+    pub(crate) async fn dispatch_parsed_message_with_gate(
+        self: &Arc<Self>, msg: wa::Message, info: &Arc<MessageInfo>, track_commit: bool,
+        gate: Option<Arc<stanza_ack::StanzaAckGate>>,
+    ) -> InboundCommitState {
         use wacore::proto_helpers::MessageExt;
         wacore::telemetry::recv("decrypted");
         self.stats.record_message_received();
@@ -74,12 +81,13 @@ impl Client {
         // offline drain the message joins the accumulating commit batch and
         // the event/ack fire only after its batch commits. Either way the
         // hook (when registered) gates everything observable.
-        self.commit_or_batch_inbound(
+        self.commit_or_batch_inbound_with_gate(
             wacore::types::events::InboundMessage::builder()
                 .message(dispatch_msg)
                 .info(info)
                 .build(),
             track_commit,
+            gate,
         )
         .await
     }

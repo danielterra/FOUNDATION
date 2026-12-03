@@ -11,6 +11,8 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
   import { validateSemanticSpec } from '#lib/json-render/semantic/spec';
   import type { SemanticBindingRequest } from '#lib/json-render/semantic/runtimeSpec';
   import { onDevInvokeReady } from '#lib/devInvokeReadiness';
+  import { createWhatsAppIdentityLoader, identityLabel, type WhatsAppConversationIdentity } from '#lib/whatsappConversationIdentities';
+  import { createWhatsAppGroupMemberLoader, type WhatsAppGroupMemberName } from '#lib/whatsappGroupMemberNames';
   import {
     ENTITY_BINDING_CONTEXT,
     type BoundPropertyItem,
@@ -93,6 +95,46 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
   } = $props();
 
   let label = $state('Interface semântica');
+  let conversationIdentity = $state<WhatsAppConversationIdentity | undefined>();
+  let conversationIdentityError = $state(false);
+  let groupMemberNames = $state<Record<string, WhatsAppGroupMemberName>>({});
+  let groupMemberRevision = $state(0);
+  let groupContextIri = $state('');
+  let groupGeneration = 0;
+  const observedMembers = new Map<string, number>();
+  let memberRefreshQueued = false;
+  let groupMemberLoaderClosed = false;
+  const groupMemberLoader = createWhatsAppGroupMemberLoader((values) => { groupMemberNames = values; groupMemberRevision++; });
+
+  function refreshObservedMembers() {
+    if (memberRefreshQueued || groupMemberLoaderClosed) return;
+    memberRefreshQueued = true;
+    queueMicrotask(() => {
+      memberRefreshQueued = false;
+      if (!groupMemberLoaderClosed) groupMemberLoader.setTargets(groupContextIri, [...observedMembers.keys()]);
+    });
+  }
+
+  function observeGroupMember(personIri: string): () => void {
+    if (!groupContextIri || !personIri) return () => {};
+    const generation = groupGeneration;
+    observedMembers.set(personIri, (observedMembers.get(personIri) ?? 0) + 1);
+    refreshObservedMembers();
+    let released = false;
+    return () => {
+      if (released || generation !== groupGeneration) return;
+      released = true;
+      const count = observedMembers.get(personIri) ?? 0;
+      if (count <= 1) observedMembers.delete(personIri);
+      else observedMembers.set(personIri, count - 1);
+      refreshObservedMembers();
+    };
+  }
+  let identityTargetIri = '';
+  const conversationIdentityLoader = createWhatsAppIdentityLoader((values, error) => {
+    conversationIdentity = values[identityTargetIri];
+    conversationIdentityError = error;
+  });
   let spec = $state<RuntimeSpec | null>(null);
   let loading = $state(true);
   let errorMessage = $state('');
@@ -150,6 +192,10 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
     },
     getFileAsset: (entityIri) => fileAssetStates[entityIri],
     loadFileAsset: (entityIri) => { void loadFileAsset(entityIri); },
+    getGroupConversationIri: () => groupContextIri,
+    getGroupMemberRevision: () => groupMemberRevision,
+    getGroupMemberName: (personIri) => groupMemberNames[personIri],
+    observeGroupMember,
     getEntityAvatar: (entityIri) => entityAvatarStates[entityIri],
     loadEntityAvatar: (entityIri) => { void loadEntityAvatar(entityIri); },
   };
@@ -709,6 +755,23 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
         return;
       }
       label = (specTemplateIri ? targetEntity.label : templateEntity.label) || 'Interface semântica';
+      const isWhatsAppConversation = jsonProperties(targetEntity).some((property) => property.property === 'foundation:whatsappConversationKey');
+      const conversationKey = jsonProperties(targetEntity).find((property) => property.property === 'foundation:whatsappConversationKey')?.value ?? '';
+      const nextGroupContext = isWhatsAppConversation && conversationKey.endsWith('@g.us') ? targetEntityIri : '';
+      if (nextGroupContext !== groupContextIri) {
+        groupGeneration++;
+        groupContextIri = nextGroupContext;
+        observedMembers.clear();
+        groupMemberNames = {};
+        refreshObservedMembers();
+      }
+      const nextIdentityTarget = isWhatsAppConversation ? targetEntityIri : '';
+      if (nextIdentityTarget !== identityTargetIri) {
+        identityTargetIri = nextIdentityTarget;
+        conversationIdentity = undefined;
+        conversationIdentityError = false;
+        conversationIdentityLoader.setTargets(identityTargetIri ? [identityTargetIri] : []);
+      }
       sourceSnapshotTx = targetEntity.snapshotTx ?? 0;
       const source = response.specSource;
       if (!source) {
@@ -855,11 +918,15 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
   onDestroy(() => {
     specLoadController.dispose();
     entitySubscription.destroy();
+    conversationIdentityLoader.destroy();
+    groupMemberLoaderClosed = true;
+    groupMemberLoader.destroy();
   });
 </script>
 
-<WidgetContainer icon="schema" title={label} {windowState} {onWindowStateChange} onClose={closeWidget} {entityId} {conversationIri}>
+<WidgetContainer icon="schema" title={conversationIdentity ? identityLabel(conversationIdentity) : label} {windowState} {onWindowStateChange} onClose={closeWidget} {entityId} {conversationIri}>
   <section class="semantic-render-body" aria-busy={loading}>
+    {#if conversationIdentityError}<div role="alert">Não foi possível atualizar a identificação da conversa. <Button variant="outline" size="sm" onclick={() => void conversationIdentityLoader.refresh()}>Tentar novamente</Button></div>{/if}
     {#if loading}
       <div class="state-message" role="status" aria-live="polite"><span class="material-symbols-outlined" aria-hidden="true">progress_activity</span><span>Carregando interface…</span></div>
       {:else if compatibility.blocked.length > 0}

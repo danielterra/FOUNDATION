@@ -248,3 +248,61 @@ pub fn search(
     );
     result
 }
+
+#[cfg(test)]
+mod secret_index_tests {
+    #[test]
+    fn search_matches_secret_literals_without_echoing_them() {
+        const CHILD: &str = "FOUNDATION_SECRET_INDEX_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", concat!(module_path!(), "::search_matches_secret_literals_without_echoing_them")
+                    .split_once("::").unwrap().1, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        use crate::eavto::{store, test_helpers::setup_test_db, Object, Triple};
+        let mut conn = setup_test_db();
+        let literal = |value: &str| Object::Literal { value: value.into(), datatype: None, language: None };
+        store::assert_triples(&mut conn, &[
+            Triple::new("test:private", "foundation:isSecret", Object::Boolean(true)),
+            Triple::new("test:item", "rdfs:label", literal("ordinary label")),
+            Triple::new("test:item", "test:private", literal("sensitiveuniqueword")),
+            Triple::new("test:item", "foundation:credentialValue", literal("credentialuniqueword")),
+            Triple::new("test:item", "foundation:fileProtectionCursor", literal("privatecursoruniqueword")),
+        ], "test").unwrap();
+
+        let assert_search_results = || {
+            for (predicate, term) in [
+                ("test:private", "sensitiveuniqueword"),
+                ("foundation:credentialValue", "credentialuniqueword"),
+                ("foundation:fileProtectionCursor", "privatecursoruniqueword"),
+            ] {
+                let tokens = [term.to_string()];
+                let filters = [(predicate.to_string(), term.to_string(), "=".to_string())];
+                let (global, _) = super::search(&conn, &tokens, None, None, None, false, 10, 0).unwrap();
+                let (structured, _) = super::search(&conn, &tokens, None, None, Some(&filters), false, 10, 0).unwrap();
+                let local = super::search_instances(&conn, term, 10).unwrap();
+                for results in [global, structured, local] {
+                    assert_eq!(results.len(), 1);
+                    assert_eq!(results[0].id, "test:item");
+                    assert_eq!(results[0].label, "ordinary label");
+                    assert!(results[0].matched_properties.contains(&serde_json::json!({"detail_iri": predicate})));
+                    assert!(!serde_json::to_string(&results).unwrap().contains(term));
+                }
+            }
+        };
+
+        assert!(!foundation_core::search::is_initialized());
+        assert_search_results();
+
+        let directory = tempfile::tempdir().unwrap();
+        foundation_core::search::init(directory.path(), &conn);
+        assert!(foundation_core::search::is_initialized());
+        assert_eq!(foundation_core::search::search("credentialuniqueword", None, 10), vec!["test:item"]);
+        assert_search_results();
+    }
+}

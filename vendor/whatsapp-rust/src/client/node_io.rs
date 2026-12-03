@@ -9,7 +9,10 @@ use wacore::net::DisconnectReason;
 /// `err(...)` capture, error trackers) only fire for genuine failures.
 pub(crate) enum ReadLoopExit {
     /// Shutdown signal or an expected disconnect.
-    Expected,
+    ExpectedShutdownSignal,
+    ExpectedAfterFrame,
+    ExpectedTransportClose,
+    ExpectedTransportChannelClosed,
     /// Server ended the stream cleanly (the routine WhatsApp reconnect path).
     ServerRecycle(DisconnectReason),
 }
@@ -179,7 +182,7 @@ impl Client {
             futures::select_biased! {
                     _ = shutdown_fut => {
                         debug!("Shutdown signaled in message loop. Exiting message loop.");
-                        return Ok(ReadLoopExit::Expected);
+                        return Ok(ReadLoopExit::ExpectedShutdownSignal);
                     },
                     event_result = transport_events.recv().fuse() => {
                         match event_result {
@@ -221,7 +224,7 @@ impl Client {
                                         // increment is below) must not vanish from the
                                         // wire counters on this exit path.
                                         self.stats.record_recv_batch(wire_bytes, frames_in_batch + 1);
-                                        return Ok(ReadLoopExit::Expected);
+                                        return Ok(ReadLoopExit::ExpectedAfterFrame);
                                     }
 
                                     // Cooperative yield — frequency and behavior are runtime-defined.
@@ -253,7 +256,7 @@ impl Client {
                                     return Err(ReadLoopError::Transport(reason));
                                 } else {
                                     debug!("Transport disconnected as expected: {reason}");
-                                    return Ok(ReadLoopExit::Expected);
+                                    return Ok(ReadLoopExit::ExpectedTransportClose);
                                 }
                             }
                             // Event channel closed (no DisconnectReason available) — the
@@ -265,7 +268,7 @@ impl Client {
                                     warn!("Transport event channel closed; reconnecting.");
                                     return Err(ReadLoopError::ChannelClosed);
                                 } else {
-                                    return Ok(ReadLoopExit::Expected);
+                                    return Ok(ReadLoopExit::ExpectedTransportChannelClosed);
                                 }
                             }
                             Ok(crate::transport::TransportEvent::Connected) => {
@@ -507,7 +510,22 @@ impl Client {
         // and status messages keep the extra owner until their deferred ack is
         // encoded, preserving the existing acknowledgement semantics.
         let should_ack = self.should_ack(nr);
-        let deferred_ack_node = should_ack.then(|| Arc::clone(&node));
+        let is_status = matches!(nr.tag.as_ref(), "message" | "status")
+            && is_status_broadcast_stanza(nr);
+        let deferred_status_ack = if is_status && self.history_notification_hook.get().is_some() {
+            let known_identity = match nr.attrs().optional_jid("participant") {
+                Some(jid) if jid.is_pn() => self.pn().is_some(),
+                Some(jid) if jid.is_lid() => self.lid().is_some(),
+                _ => false,
+            };
+            !known_identity || match self.parse_message_info(nr).await {
+                Ok(info) => info.source.is_from_me,
+                Err(_) => true,
+            }
+        } else {
+            false
+        };
+        let deferred_ack_node = (should_ack && !deferred_status_ack).then(|| Arc::clone(&node));
 
         // Bypass async_trait's boxed future for the hot built-in handlers while
         // retaining router registration for direct router callers.
@@ -523,6 +541,7 @@ impl Client {
                     self.clone(),
                     node,
                     &mut cancelled,
+                    deferred_status_ack,
                 )
                 .await;
             }
@@ -533,6 +552,7 @@ impl Client {
                     self.clone(),
                     node,
                     &mut cancelled,
+                    deferred_status_ack,
                 )
                 .await;
             }
@@ -1274,6 +1294,8 @@ impl Client {
                 // 180s critical-data deadline. Armed before the wait so every step below
                 // is bounded by the same clock.
                 const CRITICAL_SYNC_TIMEOUT_SECS: u64 = 180;
+                let critical_started_ms = wacore::time::now_millis();
+                let critical_batch_started = Arc::new(AtomicBool::new(false));
                 let critical_deadline = wacore::time::Instant::now()
                     + Duration::from_secs(CRITICAL_SYNC_TIMEOUT_SECS);
                 // Explicit "critical sync completed" signal for the watchdog. A push_name
@@ -1286,6 +1308,7 @@ impl Client {
                 let timeout_generation = task_generation;
                 let timeout_rt = client_clone.runtime.clone();
                 let timeout_done = critical_sync_done.clone();
+                let timeout_batch_started = critical_batch_started.clone();
                 let critical_sync_timeout_handle = timeout_rt.spawn(Box::pin(async move {
                     timeout_client.runtime.sleep(Duration::from_secs(CRITICAL_SYNC_TIMEOUT_SECS)).await;
                     // Check generation — if connection was replaced, this timeout is stale
@@ -1300,6 +1323,19 @@ impl Client {
                             "Critical sync timeout fired but critical sync already completed"
                         );
                     } else {
+                        timeout_client.core.event_bus.dispatch(Event::LifecycleWatchdog(
+                            crate::types::events::LifecycleWatchdog {
+                                lifecycle_sequence: timeout_client.lifecycle_event_sequence.fetch_add(1, Ordering::SeqCst) + 1,
+                                source: crate::types::events::LifecycleWatchdogSource::CriticalAppStateSyncDeadline,
+                                generation: timeout_generation,
+                                elapsed_ms: wacore::time::now_millis().saturating_sub(critical_started_ms).max(0) as u64,
+                                initial_full_sync: Some(flag_set),
+                                push_name_missing: Some(needs_pushname_from_sync),
+                                phase: Some(if timeout_batch_started.load(Ordering::SeqCst) {
+                                    crate::types::events::CriticalSyncPhase::CriticalCollectionsBatch
+                                } else { crate::types::events::CriticalSyncPhase::KeyShareGrace }),
+                            },
+                        ));
                         warn!(
                             target: "Client/AppState",
                             "Critical app state sync did not complete within {CRITICAL_SYNC_TIMEOUT_SECS}s. \
@@ -1358,6 +1394,7 @@ impl Client {
                 // finished.
                 let mut critical_refused = false;
                 let critical_scope = client_clone.sync_scope(Some(critical_deadline));
+                critical_batch_started.store(true, Ordering::SeqCst);
                 match client_clone
                     .sync_collections_batched(
                         vec![WAPatchName::CriticalBlock, WAPatchName::CriticalUnblockLow],

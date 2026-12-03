@@ -15,6 +15,222 @@ use wacore_binary::{Jid, JidExt as _};
 
 use crate::client::Client;
 
+/// Persists the original decrypted envelope before a history notification is queued.
+#[async_trait::async_trait]
+pub trait HistoryNotificationHook: Send + Sync {
+    async fn persist(&self, message_id: &str, chat: &str, sender: &str, padding_version: u8, plaintext: &[u8]) -> Result<String, String>;
+    async fn preserve_downloaded_blob(&self, _job: &str, _blob: &Bytes) -> Result<(), String> { Ok(()) }
+    /// Load the exact protected blob previously committed for this job and
+    /// authenticated account. `None` means no association was ever committed;
+    /// missing, corrupt or mismatched associated data must return `Err`, not
+    /// `None`, so a replay cannot silently replace durable evidence from the
+    /// network or confirm a delivery whose bytes are unavailable.
+    async fn load_preserved_history_blob(&self, _client: &Arc<Client>, _job: &str) -> Result<Option<Bytes>, String> {
+        Ok(None)
+    }
+    /// Opt in to acknowledging the original blob before interpreting it.
+    /// `Durable` requires a recoverable, account-scoped association between
+    /// this exact job and blob, committed before the method returns. The job
+    /// must remain replayable until subsequent protocol processing succeeds.
+    async fn accept_raw_history_sync(&self, _client: &Arc<Client>, _job: &str, _blob: &Bytes) -> Result<RawHistorySyncDisposition, String> {
+        Ok(RawHistorySyncDisposition::Deferred)
+    }
+    async fn settled(&self, job: &str) -> Result<(), String>;
+    /// Keep durable history notifications pending without download or receipt.
+    fn history_processing_paused(&self) -> bool { false }
+    fn claim(&self, _job: &str) -> bool { true }
+    fn release(&self, _job: &str) {}
+}
+
+/// The integration holds any file/record leases required to prevent the
+/// committed raw evidence changing while the receipt is in flight.
+#[async_trait::async_trait]
+pub trait RawHistoryReceiptGuard: Send + Sync {
+    /// Revalidate the evidence at the final receipt boundary. Implementations
+    /// must retain exclusion through Drop, not merely return open file handles.
+    async fn validate(&self) -> Result<(), String>;
+}
+
+pub enum RawHistorySyncDisposition {
+    /// Keep the delivery pending until durable evidence is available.
+    Deferred,
+    /// The integration guarantees the raw delivery is durably replayable and
+    /// supplies a guard kept alive through the transport receipt attempt.
+    Durable(Box<dyn RawHistoryReceiptGuard>),
+}
+
+pub(crate) async fn send_guarded_raw_history_receipt(
+    guard: Box<dyn RawHistoryReceiptGuard>,
+    receipt: impl Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    guard.validate().await?;
+    let result = receipt.await;
+    // Keep exclusion until the receipt future has resolved, on both paths.
+    drop(guard);
+    result
+}
+
+async fn confirm_raw_history_delivery(
+    disposition: RawHistorySyncDisposition,
+    receipt: impl Future<Output = Result<(), String>>,
+) -> Result<bool, String> {
+    match disposition {
+        RawHistorySyncDisposition::Deferred => Ok(false),
+        RawHistorySyncDisposition::Durable(guard) => {
+            send_guarded_raw_history_receipt(guard, receipt).await?;
+            Ok(true)
+        }
+    }
+}
+
+/// Test-only seam for an integration fixture to supply a fake transport while
+/// exercising the exact guard/receipt boundary used by RAW ingress.
+#[cfg(feature = "test-helpers")]
+pub async fn test_guarded_raw_receipt<F>(
+    guard: Box<dyn RawHistoryReceiptGuard>,
+    receipt: F,
+) -> Result<(), String>
+where
+    F: Future<Output = Result<(), String>>,
+{
+    send_guarded_raw_history_receipt(guard, receipt).await
+}
+
+pub struct HistoryNotificationLease {
+    hook: Arc<dyn HistoryNotificationHook>,
+    job: String,
+}
+
+impl std::fmt::Debug for HistoryNotificationLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HistoryNotificationLease").finish_non_exhaustive()
+    }
+}
+
+impl HistoryNotificationLease {
+    fn acquire(hook: Arc<dyn HistoryNotificationHook>, job: String) -> Option<Self> {
+        if hook.claim(&job) { Some(Self { hook, job }) } else { None }
+    }
+}
+
+impl Drop for HistoryNotificationLease {
+    fn drop(&mut self) { self.hook.release(&self.job); }
+}
+
+#[derive(Debug)]
+pub(crate) struct HistoryNotificationPersistenceFailure;
+
+impl std::fmt::Display for HistoryNotificationPersistenceFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("History notification persistence failed")
+    }
+}
+impl std::error::Error for HistoryNotificationPersistenceFailure {}
+
+impl Client {
+    pub(crate) fn history_notification_identity(info: &crate::types::message::MessageInfo) -> String {
+        format!("{}\0{}\0{}", info.source.chat, info.source.sender, info.id)
+    }
+    pub fn set_history_notification_hook(&self, hook: Arc<dyn HistoryNotificationHook>) -> Result<(), &'static str> {
+        self.history_notification_hook.set(hook).map_err(|_| "History notification hook already installed")
+    }
+
+    /// Install the experimental atomic ingress backend. It must only be used
+    /// after all Signal writers have been verified to share the cycle barrier.
+    pub fn set_atomic_signal_store(&self, store: Arc<dyn crate::store::signal_overlay::SignalAtomicStore>) -> Result<(), &'static str> {
+        if self.history_notification_hook.get().is_none() { return Err("history notification hook is required") }
+        self.atomic_signal_store.set(store).map_err(|_| "atomic Signal store already installed")
+    }
+
+    pub fn history_processing_paused(&self) -> bool {
+        self.history_notification_hook.get().is_some_and(|hook| hook.history_processing_paused())
+    }
+
+    pub fn reserve_history_notification(&self, job: String) -> Option<HistoryNotificationLease> {
+        HistoryNotificationLease::acquire(self.history_notification_hook.get()?.clone(), job)
+    }
+
+    /// Replay every job from a proven stanza commit. Failure leaves the caller
+    /// responsible for withholding the stanza acknowledgement.
+    pub async fn replay_signal_stanza_jobs(
+        self: &Arc<Self>,
+        store: &dyn crate::store::signal_overlay::SignalAtomicStore,
+        jobs: &[String],
+    ) -> Result<(), String> {
+        for job in jobs {
+            let envelope = store.load_signal_notification(job).await?;
+            if envelope.notification.kind == crate::store::signal_overlay::SignalEnvelopeKind::Unknown {
+                return Err("unknown Signal output must remain pending for interpretation".into());
+            }
+            if envelope.notification.kind == crate::store::signal_overlay::SignalEnvelopeKind::Message {
+                self.replay_stored_inbound_message(store, job).await?;
+                continue;
+            }
+            self.validate_stored_inbound(&envelope).await?;
+            let node = wacore_binary::OwnedNodeRef::new(envelope.node_bytes).map_err(|e| e.to_string())?;
+            let message_id = node.get().attrs().optional_string("id").ok_or("stanza id missing")?.into_owned();
+            let lease = self.reserve_history_notification(job.clone()).ok_or_else(|| "history notification is already being processed or hook is unavailable".to_string())?;
+            self.replay_reserved_history_notification(message_id, job.clone(), envelope.notification.plaintext.to_vec(), envelope.notification.padding_version, lease).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn replay_history_notification(self: &Arc<Self>, message_id: String, job: String, plaintext: Vec<u8>, padding_version: u8) -> Result<(), String> {
+        if self.skip_history_sync_enabled() { return Err("history sync is configured to skip".into()); }
+        let (_, notification) = wacore::messages::decode_plaintext_detached_history_sync(plaintext, padding_version).map_err(|e| e.to_string())?;
+        let notification = notification.ok_or("Stored envelope has no history notification")?;
+        self.handle_history_sync_with_lease(message_id, notification, Some(job), None).await
+    }
+
+    /// Recover the downloaded RAW blob for a durable history-notification job
+    /// without running the history parser or semantic consumer. The caller must
+    /// hold the job's recovery lease and provide the original authenticated
+    /// notification plaintext. `Ok(false)` means the integration declined
+    /// early receipt; the job remains pending for a later retry.
+    pub async fn replay_raw_history_notification(
+        self: &Arc<Self>, message_id: String, job: String, plaintext: Vec<u8>, padding_version: u8,
+    ) -> Result<bool, String> {
+        if self.history_processing_paused() { return Err("history processing is paused".into()); }
+        if self.is_shutting_down() || self.skip_history_sync_enabled() {
+            return Err("RAW history replay unavailable".into());
+        }
+        let hook = self.history_notification_hook.get().ok_or("history notification hook unavailable")?;
+        let (_, notification) = wacore::messages::decode_plaintext_detached_history_sync(plaintext, padding_version)
+            .map_err(|error| error.to_string())?;
+        let notification = notification.ok_or("stored job has no history notification")?;
+        let blob = match hook.load_preserved_history_blob(self, &job).await? {
+            Some(blob) => blob,
+            None => match notification.inline_payload {
+                Some(bytes) => bytes,
+                None => {
+                    if !self.is_connected() { return Err("client disconnected before history download".into()); }
+                    Bytes::from(self.download(&notification.notification).await.map_err(|error| error.to_string())?)
+                }
+            },
+        };
+        hook.preserve_downloaded_blob(&job, &blob).await?;
+        match hook.accept_raw_history_sync(self, &job, &blob).await? {
+            RawHistorySyncDisposition::Deferred => Ok(false),
+            RawHistorySyncDisposition::Durable(guard) => {
+                send_guarded_raw_history_receipt(guard, self.send_protocol_receipt(
+                    message_id, crate::types::presence::ReceiptType::HistorySync,
+                )).await?;
+                // Do not settle the Signal job: protocol metadata processing
+                // and any future interpretation remain separately recoverable.
+                Ok(true)
+            }
+        }
+    }
+
+    pub async fn replay_reserved_history_notification(self: &Arc<Self>, message_id: String, job: String, plaintext: Vec<u8>, padding_version: u8, lease: HistoryNotificationLease) -> Result<(), String> {
+        if self.skip_history_sync_enabled() { return Err("history sync is configured to skip".into()); }
+        if lease.job != job || !self.history_notification_hook.get().is_some_and(|hook| Arc::ptr_eq(hook, &lease.hook)) { return Err("History notification reservation does not match".into()); }
+        let (_, notification) = wacore::messages::decode_plaintext_detached_history_sync(plaintext, padding_version).map_err(|e| e.to_string())?;
+        let notification = notification.ok_or("Stored envelope has no history notification")?;
+        self.handle_history_sync_with_lease(message_id, notification, Some(job), Some(lease)).await
+    }
+}
+
 const HISTORY_MSG_SECRET_SIZE: usize = wacore::reporting_token::MESSAGE_SECRET_SIZE;
 
 pub(crate) struct HistorySyncDecision {
@@ -40,7 +256,27 @@ pub struct HistorySyncDeliveryToken(u64);
 pub struct HistorySyncDelivery {
     token: HistorySyncDeliveryToken,
     payload: LazyHistorySync,
+    notification_job: Option<String>,
     decision: oneshot::Sender<HistorySyncDecision>,
+}
+
+#[cfg(feature = "test-helpers")]
+pub struct TestHistoryReceipt(oneshot::Receiver<HistorySyncDecision>);
+
+#[cfg(feature = "test-helpers")]
+impl TestHistoryReceipt {
+    pub async fn complete(self, result: Result<(), String>) -> Result<bool, String> {
+        let decision = self.0.await.map_err(|_| "delivery dropped".to_string())?;
+        let accepted = decision.accepted;
+        decision.completion.send(result).map_err(|_| "receiver dropped".to_string())?;
+        Ok(accepted)
+    }
+}
+
+#[cfg(feature = "test-helpers")]
+pub fn test_history_delivery(payload: LazyHistorySync, token: u64) -> (HistorySyncDelivery, TestHistoryReceipt) {
+    let (decision, receiver) = oneshot::channel();
+    (HistorySyncDelivery { token: HistorySyncDeliveryToken(token), payload, notification_job: None, decision }, TestHistoryReceipt(receiver))
 }
 
 impl HistorySyncDelivery {
@@ -49,6 +285,10 @@ impl HistorySyncDelivery {
     }
     pub fn payload(&self) -> &LazyHistorySync {
         &self.payload
+    }
+    /// Durable source notification job, if the integration persisted one.
+    pub fn notification_job(&self) -> Option<&str> {
+        self.notification_job.as_deref()
     }
     pub async fn acknowledge(self) -> Result<(), String> {
         self.settle(true).await
@@ -99,7 +339,7 @@ async fn complete_history_sync_decision(
     decision: HistorySyncDecision,
     receipt: impl Future<Output = Result<(), String>>,
     shutdown: impl Future<Output = ()>,
-) {
+) -> bool {
     use futures::future::{Either, select};
     let result = if decision.accepted {
         match select(Box::pin(shutdown), Box::pin(receipt)).await {
@@ -111,7 +351,16 @@ async fn complete_history_sync_decision(
     } else {
         Ok(())
     };
+    let accepted = decision.accepted && result.is_ok();
     let _ = decision.completion.send(result);
+    accepted
+}
+
+async fn history_receipt_if_needed(
+    already_sent: bool,
+    receipt: impl Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    if already_sent { Ok(()) } else { receipt.await }
 }
 
 impl Client {
@@ -325,14 +574,23 @@ impl Client {
         self: &Arc<Self>,
         message_id: String,
         notification: DetachedHistorySyncNotification,
+        job: Option<String>,
     ) {
+        let _ = self.handle_history_sync_with_lease(message_id, notification, job, None).await;
+    }
+
+    async fn handle_history_sync_with_lease(
+        self: &Arc<Self>, message_id: String, notification: DetachedHistorySyncNotification,
+        job: Option<String>, reserved: Option<HistoryNotificationLease>,
+    ) -> Result<(), String> {
+        if self.history_processing_paused() { return Err("history processing is paused".into()); }
         if self.is_shutting_down() {
             log::debug!(
                 "Dropping history sync {} during shutdown (Type: {:?})",
                 message_id,
                 notification.notification.sync_type
             );
-            return;
+            return Err("history sync unavailable during shutdown".into());
         }
 
         if self.skip_history_sync_enabled() {
@@ -348,8 +606,19 @@ impl Client {
             {
                 log::warn!("Failed to send skipped history receipt: {error}");
             }
-            return;
+            return Err("history sync is configured to skip".into());
         }
+
+        let lease = match (reserved, job.as_ref(), self.history_notification_hook.get()) {
+            (Some(lease), _, _) => Some(lease),
+            (None, Some(job), Some(hook)) => match HistoryNotificationLease::acquire(hook.clone(), job.clone()) {
+                Some(lease) => Some(lease),
+                // A concurrent holder is already responsible for this durable
+                // notification. Do not create a duplicate task.
+                None => return Ok(()),
+            },
+            _ => None,
+        };
 
         // Enqueue a MajorSyncTask for the dedicated sync worker to consume.
         let payload_bytes = notification.inline_payload.as_ref().map_or(0, Bytes::len);
@@ -358,6 +627,8 @@ impl Client {
             message_id,
             notification: Box::new(notification),
             tracker,
+            job,
+            lease,
         };
         if let Err(e) = self.major_sync_task_sender.send(task).await {
             if self.is_shutting_down() {
@@ -365,7 +636,9 @@ impl Client {
             } else {
                 log::error!("Failed to enqueue history sync task: {e}");
             }
+            return Err("history sync queue unavailable".into());
         }
+        Ok(())
     }
 
     /// Extract internal history metadata, then deliver the lazy payload to the
@@ -378,7 +651,7 @@ impl Client {
     ) {
         let payload_bytes = notification.inline_payload.as_ref().map_or(0, Bytes::len);
         let mut tracker = self.begin_history_sync_task(payload_bytes);
-        self.process_history_sync_task_tracked(message_id, notification, &mut tracker)
+        self.process_history_sync_task_tracked(message_id, notification, &mut tracker, None)
             .await;
     }
 
@@ -388,7 +661,9 @@ impl Client {
         message_id: String,
         notification: DetachedHistorySyncNotification,
         tracker: &mut crate::sync_task::HistorySyncTaskTracker,
+        job: Option<String>,
     ) {
+        if self.history_processing_paused() { return; }
         if self.is_shutting_down() {
             log::debug!("Aborting history sync {} before processing", message_id);
             return;
@@ -406,8 +681,23 @@ impl Client {
             notification.sync_type
         );
 
+        // Prefer already-preserved bytes on replay: the media URL may expire
+        // after the receipt. An invalid association is not a cache miss.
+        let preserved = match (job.as_deref(), self.history_notification_hook.get()) {
+            (Some(job), Some(hook)) => match hook.load_preserved_history_blob(self, job).await {
+                Ok(value) => value,
+                Err(error) => {
+                    log::warn!("History sync preserved blob is unavailable or invalid: {error}");
+                    return;
+                }
+            },
+            _ => None,
+        };
         // Use take() to avoid cloning large payloads - moves ownership instead
-        let (compressed_data, payload_bytes) = if let Some(inline_payload) = inline_payload {
+        let (compressed_data, payload_bytes) = if let Some(blob) = preserved {
+            let payload_bytes = blob.len();
+            (blob, payload_bytes)
+        } else if let Some(inline_payload) = inline_payload {
             log::info!(
                 "Found inline history sync payload ({} bytes). Using directly.",
                 inline_payload.len()
@@ -450,6 +740,37 @@ impl Client {
             }
         };
         tracker.set_payload_bytes(payload_bytes);
+
+        let mut raw_receipt_sent = false;
+        if let Some(hook) = self.history_notification_hook.get() {
+            let Some(job) = job.as_deref() else {
+                log::warn!("History sync has no durable notification; leaving delivery unacknowledged");
+                return;
+            };
+            if hook.preserve_downloaded_blob(job, &compressed_data).await.is_err() {
+                log::warn!("History sync blob could not be preserved; leaving delivery unacknowledged");
+                return;
+            }
+            match hook.accept_raw_history_sync(self, job, &compressed_data).await {
+                Ok(disposition) => match confirm_raw_history_delivery(disposition, self.send_protocol_receipt(
+                    message_id.clone(), crate::types::presence::ReceiptType::HistorySync,
+                )).await {
+                    Ok(true) => raw_receipt_sent = true,
+                    Ok(false) => {
+                        log::warn!("History sync durability is unconfirmed; leaving delivery unacknowledged");
+                        return;
+                    }
+                    Err(error) => {
+                        log::warn!("Failed to confirm durable history sync: {error}");
+                        return;
+                    }
+                },
+                Err(error) => {
+                    log::warn!("History sync durability check failed: {error}");
+                    return;
+                }
+            }
+        }
 
         let device_snapshot = self.persistence_manager.get_device_snapshot();
         let own_pn = device_snapshot.pn.as_ref().map(|jid| jid.to_non_ad());
@@ -592,6 +913,7 @@ impl Client {
                     let delivery = HistorySyncDelivery {
                         token,
                         payload: lazy_hs,
+                        notification_job: job.clone(),
                         decision: decision_tx,
                     };
                     use futures::future::{Either, select};
@@ -624,15 +946,14 @@ impl Client {
                                     message_id
                                 );
                             }
-                            complete_history_sync_decision(
+                            let completed = complete_history_sync_decision(
                                 decision,
-                                async {
+                                history_receipt_if_needed(raw_receipt_sent, async {
                                     self.send_protocol_receipt(
                                         message_id.clone(),
                                         crate::types::presence::ReceiptType::HistorySync,
-                                    )
-                                    .await
-                                },
+                                    ).await
+                                }),
                                 async {
                                     let _ = select(
                                         Box::pin(sender.closed()),
@@ -642,6 +963,13 @@ impl Client {
                                 },
                             )
                             .await;
+                            if completed {
+                                if let (Some(job), Some(hook)) = (job.as_deref(), self.history_notification_hook.get()) {
+                                    if hook.settled(job).await.is_err() {
+                                        log::warn!("Failed to settle durable history notification job");
+                                    }
+                                }
+                            }
                         }
                         HistorySyncAckOutcome::ConsumerDropped => {
                             log::warn!(
@@ -857,6 +1185,68 @@ mod tests {
     use waproto::whatsapp as wa;
     use waproto::whatsapp::message::HistorySyncNotification;
 
+    struct LeaseTestHook(Arc<std::sync::Mutex<std::collections::HashSet<String>>>);
+
+    #[async_trait::async_trait]
+    impl HistoryNotificationHook for LeaseTestHook {
+        async fn persist(&self, _: &str, _: &str, _: &str, _: u8, _: &[u8]) -> Result<String, String> { unreachable!() }
+        async fn settled(&self, _: &str) -> Result<(), String> { unreachable!() }
+        fn claim(&self, job: &str) -> bool { self.0.lock().unwrap().insert(job.to_string()) }
+        fn release(&self, job: &str) { self.0.lock().unwrap().remove(job); }
+    }
+
+    struct PausedHistoryHook(Arc<std::sync::Mutex<std::collections::HashSet<String>>>);
+    #[async_trait::async_trait]
+    impl HistoryNotificationHook for PausedHistoryHook {
+        async fn persist(&self, _: &str, _: &str, _: &str, _: u8, _: &[u8]) -> Result<String, String> { panic!("gate must not persist") }
+        async fn settled(&self, _: &str) -> Result<(), String> { panic!("gate must not settle") }
+        fn history_processing_paused(&self) -> bool { true }
+        fn claim(&self, job: &str) -> bool { self.0.lock().unwrap().insert(job.to_owned()) }
+        fn release(&self, job: &str) { self.0.lock().unwrap().remove(job); }
+    }
+
+    #[tokio::test]
+    async fn paused_history_blocks_direct_reserved_and_raw_replay_before_io() {
+        let client = crate::test_utils::create_test_client_with_name("paused_history_gate").await;
+        let active = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        client.set_history_notification_hook(Arc::new(PausedHistoryHook(active.clone()))).unwrap();
+        let notification = HistorySyncNotification::default();
+        assert_eq!(client.handle_history_sync_with_lease("direct".into(), notification.clone().into(), None, None).await.unwrap_err(), "history processing is paused");
+        let lease = client.reserve_history_notification("job".into()).unwrap();
+        assert!(active.lock().unwrap().contains("job"));
+        assert_eq!(client.handle_history_sync_with_lease("reserved".into(), notification.into(), Some("job".into()), Some(lease)).await.unwrap_err(), "history processing is paused");
+        assert!(!active.lock().unwrap().contains("job"));
+        assert_eq!(client.replay_raw_history_notification("raw".into(), "job".into(), vec![], 0).await.unwrap_err(), "history processing is paused");
+        let jid: Jid = "15551234567@s.whatsapp.net".parse().unwrap();
+        assert_eq!(client.fetch_message_history_with_id(&jid, "anchor", false, 1, 10, "request").await.unwrap_err().to_string(), "history processing is paused");
+    }
+
+    #[test]
+    fn atomic_raw_ingress_requires_explicit_opt_in() {
+        use crate::types::durability_hook::{InboundDurabilityError, InboundDurabilityHook, InboundMessage};
+        struct DefaultHook;
+        #[async_trait::async_trait]
+        impl InboundDurabilityHook for DefaultHook {
+            async fn on_messages(&self, _: Arc<Client>, _: &[InboundMessage]) -> Result<(), InboundDurabilityError> {
+                Ok(())
+            }
+        }
+        assert!(!DefaultHook.atomic_raw_ingress_enabled());
+    }
+
+    #[test]
+    fn history_notification_lease_is_singleton_across_reconnect_and_released_on_drop() {
+        let active = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let first: Arc<dyn HistoryNotificationHook> = Arc::new(LeaseTestHook(active.clone()));
+        let reconnect: Arc<dyn HistoryNotificationHook> = Arc::new(LeaseTestHook(active));
+        let lease = HistoryNotificationLease::acquire(first, "job".into()).unwrap();
+        assert!(HistoryNotificationLease::acquire(reconnect.clone(), "job".into()).is_none());
+        drop(lease);
+        assert!(HistoryNotificationLease::acquire(reconnect, "job".into()).is_some());
+        let restarted: Arc<dyn HistoryNotificationHook> = Arc::new(LeaseTestHook(Arc::default()));
+        assert!(HistoryNotificationLease::acquire(restarted, "job".into()).is_some());
+    }
+
     async fn finish_test_history_sync(
         client: &Arc<Client>,
         id: &str,
@@ -884,10 +1274,91 @@ mod tests {
             HistorySyncDelivery {
                 token: HistorySyncDeliveryToken(token),
                 payload: LazyHistorySync::new(Bytes::from_static(b"payload"), 7, 1, None, None),
+                notification_job: None,
                 decision,
             },
             receiver,
         )
+    }
+
+    #[tokio::test]
+    async fn raw_history_receipt_requires_commit_before_parser() {
+        use std::sync::Mutex;
+        struct Guard;
+        #[async_trait::async_trait]
+        impl RawHistoryReceiptGuard for Guard {
+            async fn validate(&self) -> Result<(), String> { Ok(()) }
+        }
+        let events = Mutex::new(Vec::new());
+        let ready = confirm_raw_history_delivery(RawHistorySyncDisposition::Deferred, async {
+            events.lock().unwrap().push("receipt");
+            Ok(())
+        }).await.unwrap();
+        if ready { events.lock().unwrap().push("parser"); }
+        assert!(events.lock().unwrap().is_empty());
+
+        events.lock().unwrap().push("commit");
+        let ready = confirm_raw_history_delivery(RawHistorySyncDisposition::Durable(Box::new(Guard)), async {
+            events.lock().unwrap().push("receipt");
+            Ok(())
+        }).await.unwrap();
+        if ready { events.lock().unwrap().push("parser"); }
+        assert_eq!(*events.lock().unwrap(), vec!["commit", "receipt", "parser"]);
+    }
+
+    #[tokio::test]
+    async fn raw_receipt_guard_survives_transport_and_invalid_proof_fails_closed() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Guard { held: Arc<AtomicBool>, valid: bool }
+        impl Drop for Guard {
+            fn drop(&mut self) { self.held.store(false, Ordering::SeqCst); }
+        }
+        #[async_trait::async_trait]
+        impl RawHistoryReceiptGuard for Guard {
+            async fn validate(&self) -> Result<(), String> {
+                if self.valid { Ok(()) } else { Err("stale proof".into()) }
+            }
+        }
+        let held = Arc::new(AtomicBool::new(true));
+        let (tx, rx) = oneshot::channel::<Result<(), String>>();
+        let mut pending = Box::pin(send_guarded_raw_history_receipt(
+            Box::new(Guard { held: held.clone(), valid: true }),
+            async { rx.await.unwrap() },
+        ));
+        assert!(pending.as_mut().now_or_never().is_none());
+        assert!(held.load(Ordering::SeqCst));
+        tx.send(Err("transport failed".into())).unwrap();
+        assert_eq!(pending.await.unwrap_err(), "transport failed");
+        assert!(!held.load(Ordering::SeqCst));
+
+        held.store(true, Ordering::SeqCst);
+        let sent = AtomicBool::new(false);
+        let result = send_guarded_raw_history_receipt(
+            Box::new(Guard { held: held.clone(), valid: false }),
+            async { sent.store(true, Ordering::SeqCst); Ok(()) },
+        ).await;
+        assert_eq!(result.unwrap_err(), "stale proof");
+        assert!(!sent.load(Ordering::SeqCst));
+        assert!(!held.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn durable_raw_receipt_is_not_sent_twice_and_legacy_errors_propagate() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let result = history_receipt_if_needed(true, async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }).await;
+        assert!(result.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let result = history_receipt_if_needed(false, async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err("transport failed".to_string())
+        }).await;
+        assert_eq!(result.unwrap_err(), "transport failed");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -1104,7 +1575,7 @@ mod tests {
         client.set_skip_history_sync(true);
         let notification = HistorySyncNotification::default();
         client
-            .handle_history_sync("fixture".into(), notification.into())
+            .handle_history_sync("fixture".into(), notification.into(), None)
             .await;
         assert_eq!(transport.sent().len(), 1);
         let node = crate::test_utils::decode_sent_iq(&transport, 0).await;

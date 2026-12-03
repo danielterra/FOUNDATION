@@ -1633,11 +1633,13 @@ impl Client {
                 use wacore::libsignal::store::sender_key_name::SenderKeyName;
                 use wacore::types::jid::JidExt;
                 let snapshot = self.persistence_manager.get_device_snapshot();
+                let signal_cycle = self.signal_cache.lock_signal_cycle().await;
                 for own in snapshot.lid.iter().chain(snapshot.pn.iter()) {
                     let sk =
                         SenderKeyName::from_parts(&jid_str, own.to_protocol_address().as_str());
                     self.signal_cache.delete_sender_key(sk.cache_key()).await;
                 }
+                drop(signal_cycle);
                 flush_fallback = true;
             }
             drop(distribution_guard);
@@ -1908,6 +1910,7 @@ impl Client {
 
             let session_mutex = self.session_lock_for(signal_addr.as_str()).await;
             let _session_guard = session_mutex.lock().await;
+            let _signal_cycle = self.signal_cache.lock_signal_cycle().await;
 
             let mut store_adapter = self.signal_adapter().await;
 
@@ -2058,6 +2061,7 @@ impl Client {
                         "Periodic sender-key rotation for {} (chain iteration >= {SENDER_KEY_ROTATION_THRESHOLD})",
                         to.observe()
                     );
+                    let _signal_cycle = self.signal_cache.lock_signal_cycle().await;
                     self.signal_cache
                         .delete_sender_key(sender_key_name.cache_key())
                         .await;

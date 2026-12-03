@@ -2,7 +2,7 @@
   import { convertFileSrc } from '@tauri-apps/api/core';
   import { openPath } from '@tauri-apps/plugin-opener';
   import { getBoundProp, type BaseComponentProps } from '@json-render/svelte';
-  import { getContext } from 'svelte';
+  import { getContext, tick } from 'svelte';
   import { Button } from '#lib/components/ui/button';
   import * as Tooltip from '#lib/components/ui/tooltip';
   import { resolveDecisionPresentation } from './decisionPresentation';
@@ -17,7 +17,8 @@
   import { areComparisonUnitsCompatible, calculateComparison, canCalculateComparison, formatComparisonMonth, formatSemanticAmount, formatSemanticPercent, isComparisonPeriodClosed, previousComparisonMonth } from './comparison';
   import { aggregateDistribution, resolveDistributionCoverage } from './distribution';
   import { formatLocalizedDate, formatLocalizedDateTime, formatRelativeCalendarDate, formatRelativeTime } from '#lib/utils/dateFormatters';
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
+  import { createVisibleMemberObserver } from './visibleMemberObserver';
   import { legacyWhatsAppPlaceholderMediaType, transcriptionAvatarInitials, transcriptionExtractionStatusMessage, transcriptionIngestionPresentation, transcriptionMediaPresentation, transcriptionMediaStatusMessage, transcriptionPayloadHasMedia, transcriptionPayloadPresentation } from './transcriptionPresentation';
 
   type Candidate = { value: string; title: string; description?: string; disabled?: boolean; comparison?: Record<string, string> };
@@ -100,6 +101,29 @@
   let transcriptionScrollContainer = $state<HTMLDivElement | undefined>(undefined);
   let initialTranscriptionPositioned = false;
   let pendingTranscriptionAnchor: { entityIri: string; offset: number; scrollTop: number; scrollHeight: number; rowCount: number } | null = null;
+  const visibleMemberObserver = createVisibleMemberObserver((iri) => entityBindingContext?.observeGroupMember?.(iri));
+  const observeTranscriptionMember = visibleMemberObserver.observe;
+  onDestroy(() => { visibleMemberObserver.destroy(); });
+  let memberScrollGeneration = 0;
+  $effect.pre(() => {
+    entityBindingContext?.getGroupMemberRevision?.();
+    const container = transcriptionScrollContainer;
+    if (componentType !== 'Transcription' || !container || !initialTranscriptionPositioned) return;
+    const scrollTop = container.scrollTop;
+    const atBottom = container.scrollHeight - container.clientHeight - scrollTop <= 4;
+    const containerTop = container.getBoundingClientRect().top;
+    const anchor = Array.from(container.querySelectorAll<HTMLElement>('[data-message-iri]'))
+      .find((node) => node.getBoundingClientRect().bottom > containerTop);
+    const offset = anchor ? anchor.getBoundingClientRect().top - containerTop : 0;
+    const generation = ++memberScrollGeneration;
+    void tick().then(() => {
+      if (generation !== memberScrollGeneration || !container.isConnected || container.scrollTop !== scrollTop) return;
+      if (atBottom) container.scrollTop = container.scrollHeight;
+      else if (anchor?.isConnected) container.scrollTop += anchor.getBoundingClientRect().top - container.getBoundingClientRect().top - offset;
+    });
+  });
+
+
   function isThisUserSender(sender: BoundPropertyItem | undefined) {
     if (!sender?.isObjectProperty) return false;
     return sender.value === 'foundation:ThisUser' || /(?:\/|#)ThisUser$/.test(sender.value);
@@ -873,7 +897,8 @@
           {@const mediaStatus = transcriptionMediaStatusColumn ? row.values[transcriptionMediaStatusColumn]?.[0]?.value : undefined}
           {@const extractionStatus = transcriptionExtractionStatusColumn ? row.values[transcriptionExtractionStatusColumn]?.[0]?.value : undefined}
           {@const payloadType = transcriptionPayloadTypeColumn ? row.values[transcriptionPayloadTypeColumn]?.[0]?.value : undefined}
-          {@const senderName = sender?.valueLabel ?? sender?.value ?? 'Remetente não identificado'}
+          {@const groupMember = sender?.isObjectProperty ? entityBindingContext?.getGroupMemberName?.(sender.value) : undefined}
+          {@const senderName = groupMember?.state === 'resolved' && groupMember.label ? groupMember.label : sender?.valueLabel ?? (sender?.isObjectProperty ? 'Remetente não identificado' : sender?.value) ?? 'Remetente não identificado'}
           {@const senderAvatarState = sender?.isObjectProperty ? entityBindingContext?.getEntityAvatar(sender.value) : undefined}
           {@const senderAvatarFile = senderAvatarState?.fileIri ? entityBindingContext?.getFileAsset(senderAvatarState.fileIri) : undefined}
           {@const senderAvatarUrl = senderAvatarFile?.status === 'ready' && senderAvatarFile.filePath ? convertFileSrc(senderAvatarFile.filePath) : ''}
@@ -891,14 +916,14 @@
           {@const displayPresentation = explicitMediaPresentation ?? payloadPresentation}
           {@const extractionMessage = transcriptionExtractionStatusMessage(extractionStatus)}
           {@const mediaStatusMessage = transcriptionMediaStatusMessage(mediaStatus, displayPresentation?.label ?? 'mídia')}
-          <li class="transcription-message-row" class:outgoing={isOutgoing} class:grouped={groupedWithPrevious} data-message-iri={row.entityIri}>
+          <li use:observeTranscriptionMember={{ iri: sender?.isObjectProperty && !isOutgoing ? sender.value : '', groupIri: entityBindingContext?.getGroupConversationIri?.() ?? '' }} class="transcription-message-row" class:outgoing={isOutgoing} class:grouped={groupedWithPrevious} data-message-iri={row.entityIri}>
             <div class="transcription-avatar" role="img" aria-label={`Foto de perfil de ${senderName}`} title={senderName}>
               {#if senderAvatarUrl}<img src={senderAvatarUrl} alt={senderName} />
               {:else if senderAvatarInitials}<span aria-hidden="true">{senderAvatarInitials}</span>
               {:else}<span class="material-symbols-outlined" aria-hidden="true">person</span>{/if}
             </div>
             <article class="transcription-message" class:outgoing={isOutgoing} aria-label={isOutgoing ? 'Mensagem enviada' : `Mensagem de ${senderName}`}>
-              {#if !isOutgoing && !groupedWithPrevious}<span class="transcription-sender">{senderName}</span>{/if}
+              {#if !isOutgoing && !groupedWithPrevious}<span class="transcription-sender">{senderName}{#if groupMember?.state === 'ambiguous'} <span class="semantic-metadata">NOME NO GRUPO AMBÍGUO</span>{:else if groupMember?.state === 'error'} <span class="semantic-metadata">NOME NO GRUPO INDISPONÍVEL</span>{/if}</span>{/if}
               {#if contentText && !contentIsPlaceholder}<p class="transcription-content">{contentText}</p>{/if}
               {#each mediaItems as media, mediaIndex (`${media.value}:${mediaIndex}`)}
                 {#if media.isObjectProperty}

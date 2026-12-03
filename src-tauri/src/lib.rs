@@ -30,101 +30,9 @@ mod mcp;
 pub mod process_automation;
 pub mod realtime;
 pub mod whatsapp_store;
+pub mod whatsapp_raw_recovery;
+pub mod whatsapp_wire_validator;
 pub mod write_priority;
-
-#[derive(serde::Serialize)]
-pub struct TripleData {
-    subject: String,
-    predicate: String,
-    object: Option<String>, // IRI or blank node (if object_type = 'iri' or 'blank')
-    object_value: Option<String>, // Literal value (if object_type = 'literal')
-    object_type: String,    // 'iri', 'literal', or 'blank'
-    object_datatype: Option<String>, // Datatype IRI for literals
-    tx: i64,
-    origin_id: i64,
-    retracted: bool,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct DisplayTriple {
-    a: String,                    // attribute (predicate)
-    v: String,                    // value (object or object_value)
-    v_type: String,               // value type: 'ref' for IRIs, 'literal' for literals
-    v_label: Option<String>,      // optional label for the value (when v_type is 'ref')
-    v_icon: Option<String>,       // optional icon for the value (when v_type is 'ref')
-    a_comment: Option<String>,    // optional comment for the predicate
-    domain: Option<String>,       // optional domain class IRI for the predicate
-    domain_label: Option<String>, // optional label for the domain class
-    domain_icon: Option<String>,  // optional icon for the domain class
-}
-
-#[derive(serde::Serialize)]
-pub struct GraphNode {
-    id: String,
-    label: String,
-    group: i32,           // 1=Class, 6=Instance
-    icon: Option<String>, // Material Symbols icon name
-}
-
-#[derive(serde::Serialize)]
-pub struct GraphLink {
-    source: String,
-    target: String,
-    label: String,
-}
-
-#[derive(serde::Serialize)]
-pub struct GraphData {
-    nodes: Vec<GraphNode>,
-    links: Vec<GraphLink>,
-    central_node_id: String,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct SearchResult {
-    id: String,
-    label: String,
-    definition: Option<String>,
-    group: i32,
-    score: f32,
-}
-
-#[derive(serde::Serialize)]
-pub struct NodeStatistics {
-    children_count: i64,
-    backlinks_count: i64,
-    synonyms_count: i64,
-    related_count: i64,
-    examples_count: i64,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct SetupData {
-    person_name: String,
-    person_email: Option<String>,
-    computer_name: String,
-    computer_processor: Option<String>,
-    computer_memory: Option<i32>,
-}
-
-#[derive(serde::Serialize)]
-pub struct SystemInfo {
-    hostname: String,
-    os_name: String,
-    os_version: String,
-    cpu_brand: String,
-    cpu_cores: usize,
-    total_memory_gb: f64,
-}
-
-#[derive(Clone, serde::Serialize)]
-pub struct ImportProgress {
-    pub stage: String,        // "core", "dtype", "foundation"
-    pub current_file: String, // Name of the file being imported
-    pub current: u32,         // Current file (1-based)
-    pub total: u32,           // Total number of files
-    pub triples: u64,         // Total triples imported so far
-}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -172,7 +80,9 @@ pub fn run() {
         .manage(commands::ConversationProcessingState::new())
         .manage(commands::LocalModelDownloadState::default())
         .manage(commands::SetupEmailVerificationState::default())
-        .manage(commands::WhatsAppService::default())
+        .manage(commands::StartupMaintenanceState::default())
+        .manage(commands::StartupTasksState::default())
+        .manage(commands::WhatsAppService::restoring())
         .manage(crate::ai::chatgpt_auth::ChatGptAuthState::default())
         .manage(realtime::SubscriptionRegistry::default())
         .setup(|app| {
@@ -230,9 +140,13 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::initialize_app,
             commands::whatsapp__get_status,
+            commands::whatsapp__get_connection_snapshot,
+            commands::whatsapp__retry_restore,
             commands::whatsapp__get_hub_snapshot,
             commands::whatsapp__get_hub_conversations_page,
             commands::whatsapp__get_hub_profile_images,
+            commands::whatsapp__get_conversation_identities,
+            commands::whatsapp__get_group_member_names,
             commands::whatsapp__get_hub_statuses_page,
             commands::whatsapp__set_ingestion_paused,
             commands::whatsapp__reimport_message,
@@ -242,7 +156,10 @@ pub fn run() {
             commands::whatsapp__repair_profile_images,
             commands::whatsapp__regenerate_qr,
             commands::whatsapp__disconnect,
+            commands::whatsapp__cancel_connect_attempt,
             commands::setup__check,
+            commands::setup__get_startup_maintenance_status,
+            commands::setup__start_startup_tasks,
             commands::setup__reset,
             commands::setup__init,
             commands::setup__list_ai_services,
@@ -382,6 +299,10 @@ pub fn run() {
             commands::datasync__retry_raw,
             realtime::events__set_subscriptions,
             realtime::events__set_subscriptions_v2,
+            realtime::events__set_predicate_subscriptions,
+            realtime::events__open_predicate_subscription,
+            realtime::events__close_predicate_subscription,
+            realtime::events__replay_predicate_changes,
             realtime::events__replay_since
         ])
         .build(tauri::generate_context!())

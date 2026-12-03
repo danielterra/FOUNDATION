@@ -1,93 +1,122 @@
-# Backend Developer Guidance
+# Full Stack Developer — Backend Technical Reference
 
-Read before changing Rust/Tauri, ontology commands, storage, or platform integration. Read `ontology-modeling.md` for ontology schemas, `ingestion.md` for ingestion-specific tasks, and `runtime-agents.md` for agent prompts/tools.
-- ALWAYS allow closures until the planned closures-to-named-functions refactor is complete; reintroduce the named-functions-only rule only after that refactor.
-## Repository and backend architecture
-- ALWAYS treat the backend as Rust + Tauri under `src-tauri/`.
-- ALWAYS treat `foundation-core` as the separate public repo that owns the ontology engine (EAVTO, OWL, base ontology, and `foundation:*` vocabulary); it is infrastructure-agnostic and installable in other projects. Its `assets/ontology.sql` is embedded through `include_str!()` in its EAVTO connection module.
-- NEVER add new direct `rusqlite` dependencies, `rusqlite::Connection` access, or raw SQL access in the Foundation app. Existing app/runtime uses are legacy tracked for the planned v0.23 migration to foundation-core APIs.
-- ALWAYS keep renderer UI, semantic component manifests, `JsonRenderSpec`, and visual component contracts app-owned in Foundation. `foundation-core` owns generic ontology primitives only and must not package renderer/UI/catalog schemas or contracts in base Turtle or `assets/ontology.sql`; Foundation installs its schema and contracts locally through `core_ontology::semantic_catalog::sync_schema` before agent or widget creation.
-- ALWAYS treat the sibling `foundation-core` repository as an integral part of FOUNDATION work: review and update it when needed, test against its latest intended revision, commit its changes separately, then update and verify the app's pinned git revision.
-- ALWAYS upgrade and validate sibling `foundation-core` before aligning/updating its dependency in FOUNDATION; only then validate the app. Keep shared native-link crates (for example `rusqlite`/`libsqlite3-sys`) on compatible versions to avoid Cargo `links` conflicts.
-- ALWAYS consume `foundation-core` as a git dependency declared in `src-tauri/Cargo.toml`.
-- ALWAYS keep the COMMITTED `src-tauri/Cargo.toml` AND `Cargo.lock` clean (git-dep + rev pin, NO `[patch]`) — CI/fresh clones fetch the core from GitHub. NEVER add a `[patch]` block to the committed Cargo.toml for local dev — once the file is tracked the local edit cannot be gitignored and clutters the working tree forever (`.gitignore` only affects untracked files).
-- ALWAYS do local fluid dev via a Cargo **paths override** placed OUTSIDE any repo, in `C:\GIT\.cargo\config.toml`: `paths = ["C:/GIT/foundation-core"]`. Cargo reads it walking up the tree from `src-tauri`; it is applied at build time and NOT recorded in `Cargo.lock`, so the working tree stays clean (verify with `cargo metadata --locked` → exit 0 and foundation-core `source = null`).
-- ALWAYS clone the core as a SIBLING at `../foundation-core` (= `C:\GIT\foundation-core`, what the paths override points at) so the override and the ontology scripts resolve. Edit core code there; the app rebuilds against it via the override.
-- ALWAYS verify `foundation-core`'s effective `manifest_path` and revision with `cargo metadata --locked` before diagnosing build errors; if the local paths override selects an incompatible checkout, run validation from `/tmp` with a temporary CLI `--config 'paths=["<pinned-checkout>"]'` override and NEVER modify or replace a dirty sibling checkout to make the build pass.
-- ALWAYS use `dump-ontology`/`verify-ontology` to read the live DB and write/verify `../foundation-core/assets/ontology.sql`; regenerate and commit in the core repo, then bump the app's `Cargo.lock` revision.
-- ALWAYS enforce the layer order `Frontend → Commands → Core-Ontology → OWL → EAVTO → SQLite`.
-- ALWAYS keep **EAVTO** generic: only triple storage, parameterized queries, and caller-supplied predicates. NEVER hardcode Foundation or Anthropic IRIs there.
-- ALWAYS keep **OWL** generic: ontology primitives (classes, individuals, properties, cardinality, inheritance) with caller-supplied domain IRIs. NEVER reference `foundation:*` or `anthropic:*` classes/properties there.
-- ALWAYS keep **Core-Ontology** Foundation-specific and importing only from `owl/`; NEVER import from `eavto/` directly.
-- ALWAYS keep **Commands** in `src-tauri/src/commands/` and importing from `core_ontology/` and `owl/`; NEVER import from `eavto/` directly.
-- ALWAYS validate Rust with `cargo check` or `cargo build --manifest-path src-tauri/Cargo.toml`.
-- ALWAYS run `cargo test` or `cargo check --tests` when changing code with a `#[cfg(test)]` module; `cargo check` alone skips test code.
-- ALWAYS use `cargo build` (not `check`) before user runs `tauri dev` if you touched `Cargo.toml`/profile/features/deps — otherwise codegen runs twice.
-- ALWAYS warn before profile/feature changes that invalidate the build cache; use `cargo check` only when the user is not about to run `tauri dev`.
-- ALWAYS treat the frontend as Svelte + TypeScript under `src/`.
-- ALWAYS emit backend entity events via `crate::realtime::emit_entity_updated_with_tx` / `emit_entity_updated_with` / `emit_entity_referenced_with_tx` / `emit_entity_deleted` (batch path: `emit_queued`). They consult the registry. NEVER call `app.emit("entity-updated"/"entity-referenced"/"entity-deleted", …)` directly — it bypasses the subscription filter.
-- ALWAYS consume frontend entity events via `createEntitySubscription` (`$lib/realtime/subscriptions`); call `setIris` (exact IRIs), `setPatterns` (collection views), `setCreationQueries` and `setSinceTx`/`replayMissed` — typically from a `$effect` — and `destroy()` in `onDestroy`. NEVER attach a raw `listen('entity-updated'/…)` in a component.
+Read before changing Rust/Tauri, ontology commands, storage, or platform integration. Also read `ontology-modeling.md` for ontology schemas, `ingestion.md` for ingestion work, and `runtime-agents.md` for agent prompts/tools.
 
-- NEVER put application-specific domain rules, calculations, or presentation behavior in Foundation backend code; model them in the ontology and semantic widget. Backend changes for widgets MUST provide generic, cross-domain capabilities reusable by different applications, and the plan must state why existing generic APIs are insufficient.
-- ALWAYS protect a **Feature Widget** from permanent removal and ensure it idempotently on every blackboard; minimizing/repositioning is per-board presentation state, while its underlying Foundation capability/session remains shared. Keep this as Foundation-app behavior and do not move widget concepts into `foundation-core`.
+## Product scope and delivery
 
-- ALWAYS inject storage identity at app boot via `foundation_core::paths::configure("Foundation","FOUNDATION.db","org.w3id.foundation")` (defaults Foundation) — `src-tauri/src/lib.rs` `.setup()`.
-- ALWAYS enforce: each layer imports ONLY from the layer directly below it. Skipping layers is a blocker.
-- ALWAYS keep the search reindex in the notify receiver UNCONDITIONAL — never gate it on subscriptions.
+### Scope and status
+- Implement the approved Feature/User Story/AC scope and plan end to end. Investigate and fix defects or integration issues encountered within that scope, make routine implementation choices, and complete the assigned checks before handoff. Do not return to the architect for each detail.
+- Escalate to the orchestrator only when a decision materially changes approved scope, a cross-component contract, data semantics or migration, or requires a user decision; report the evidence and continue any independent approved work.
+- For each assigned AC, set `foundation:Status_1796152263544` (Em Desenvolvimento) when work starts and `foundation:Status_1796152263613` (Implementado) only after code and required developer checks pass. Add concise evidence and read the status back immediately.
+- Never change parent Feature/UserStory status or set QA/final outcomes.
 
-## Triple storage and immutability
-- ALWAYS use a transaction for the smallest complete domain unit that must be consistent: write all EAVTO facts for that unit atomically, commit, then yield the writer queue before the next unit. For bulk imports, split work at complete-unit boundaries (for example, one complete WhatsApp message), rather than wrapping a page or large batch in one transaction. Advance progress only after commit; acknowledge the source page only after all its units are durable. A failed unit rolls back without undoing earlier committed units, and replay must remain idempotent.
-- ALWAYS enforce **IMMUTABLE STORE** — Datomic-style append-only triples with monotonic `tx`; write a new triple with higher tx to update a value; NEVER `UPDATE` rows; `retracted=1` only to permanently delete a fact.
-- ALWAYS read literal lexical values from `object_value` when `object_type = 'literal'`.
-- ALWAYS interpret `object_datatype` as the literal datatype, such as `xsd:string`, `xsd:integer`, or `xsd:dateTime`.
-- ALWAYS use `COALESCE(object, object_value)` when object type is unknown.
-- ALWAYS treat the largest `tx` as truth — NOT the `retracted` field.
-- NEVER rely solely on `WHERE retracted = 0` — that returns items from all historical TXs, including removed ones.
-- ALWAYS treat the full latest TX set as truth for multi-valued properties; `TX1=(A,B,C)` followed by `TX2=(A,B)` removes C without retraction.
-- ALWAYS read `foundation:AIConversationMessage` role/content from `object_value`, sentAt as Unix milliseconds from `object_datetime`, and partOfConversation/sender/receiver as IRIs from `object`.
-- ALWAYS interpret `object` as the value for IRIs/blank nodes (`object_type = 'iri'` or `'blank'`).
+### Ownership
+- The full stack developer owns the assigned end-to-end slice across Rust/Tauri in `src-tauri/` and Svelte/TypeScript in `src/`.
+- Keep application-specific domain rules, calculations, and presentation in the ontology and semantic widgets, not Foundation backend code. Backend work for widgets must provide a generic, cross-domain capability; explain why existing APIs are insufficient.
+- Keep a **Feature Widget** in the Foundation app: protect it from permanent removal and ensure it idempotently on every blackboard. Position/minimize is per-board; the underlying capability/session is shared. Never move widget concepts into `foundation-core`.
 
-- ALWAYS filter `AND tx = (SELECT MAX(tx) FROM triples WHERE subject = ? AND predicate = ?)` for current values.
+## Repository and dependency boundaries
 
-## Database access and safety
-- NEVER delete the database.
-- ALWAYS create a consistent backup before user-authorized local diagnostic mutations when the user accepts test-data risk; mark test data uniquely and clean up only those test-created individuals via MCP after evidence is recorded.
-- NEVER run INSERT/UPDATE/DELETE/DROP/TRUNCATE without explicit user confirmation — SELECT only.
-- ALWAYS use MCP tools for ALL DB access (reads and writes) — never raw SQL.
+### Core vs app
+- `foundation-core` is a separate public, infrastructure-agnostic repository for EAVTO, OWL, the base ontology, and generic `foundation:*` vocabulary. Its `assets/ontology.sql` is embedded through `include_str!()` in its EAVTO connection module.
+- Foundation owns renderer UI, semantic manifests, `JsonRenderSpec`, visual component contracts, and local schema/catalog synchronization. Core must not package renderer/UI/catalog schemas or contracts.
+- Treat sibling `../foundation-core` as part of Foundation work: review and update it when necessary, preserve its dirty work, test and commit Core changes separately, then update and verify the app's pinned git revision.
+- Upgrade and validate Core before aligning its dependency in Foundation. Keep native-link crates (for example `rusqlite` and `libsqlite3-sys`) on compatible versions.
 
-- NEVER route read-only lookups through the serialized SQLite writer; resolve existing entities through the read pool and defer lazy creation to an asynchronous write.
-- ALWAYS locate the local database at `~/Documents/Foundation/FOUNDATION.db`.
+### Cargo integration
+- Consume Core as a git dependency in `src-tauri/Cargo.toml`. Keep committed `Cargo.toml` and `Cargo.lock` clean: git dependency plus revision pin, no committed `[patch]`.
+- For local sibling development, use a platform-appropriate Cargo `paths` override outside the repositories. Verify the effective manifest with `cargo metadata --locked`; do not assume a Windows or macOS path.
+- Before diagnosing a build, verify Core's effective `manifest_path` and revision. If the local override selects an incompatible checkout, validate from `/tmp` with a temporary CLI `--config 'paths=["<pinned-checkout>"]'` override. Never reset or replace a dirty sibling checkout to make a build pass.
+- Use the project's `dump-ontology`/`verify-ontology` workflow for the live DB and `../foundation-core/assets/ontology.sql`; regenerate and commit in Core, then bump the app's pinned revision.
 
-## Realtime event architecture
-- ALWAYS Model: the frontend declares which entity IRIs it shows; the backend emits `entity-updated`/`entity-referenced`/`entity-deleted` ONLY for subscribed entities. Closing a widget drops its IRIs and stops its events.
-- ALWAYS Registry: `crate::realtime::SubscriptionRegistry` (managed state). Frontend pushes the full displayed set via `events__set_subscriptions` (IRIs+patterns) or `events__set_subscriptions_v2` (IRIs+patterns+creation_queries) — wholesale replace, so a webview reload self-heals.
-- ALWAYS Creation-queries: the frontend registers `(classIri, predicate, objectValue)` tuples via `events__set_subscriptions_v2`. The backend matches new triples against registered queries IN MEMORY (no DB query per emit) and emits `entity-joined-set` with the new entityId, classIri, predicate, objectValue and tx. IRIs of domain classes come from the frontend; the realtime layer stays generic.
-- ALWAYS Cursor / replay: `entity-updated`/`entity-referenced`/`entity-joined-set` events carry a `tx` field. At snapshot time, the frontend calls `chat__get_conversation_snapshot_tx` (or equivalent) to get max(tx)=T, sets `setSinceTx(T)` on the subscription handle, and calls `replayMissed()` after the subscription is active — invoking `events__replay_since` to recover events in the assinar-depois-do-evento window. Ring in memory (1024 entries); falls back to triples table for older cursors.
-- ALWAYS DbExecutor write path: EVERY `DbExecutor::write()` accumulates `WRITTEN_SUBJECT_PREDICATES`/`WRITTEN_IRI_OBJECTS`/`WRITTEN_TRIPLES` (type `WrittenTriple`) → `notify_tx` → receiver (`setup.rs`) emits via the helpers above and matches creation-queries. No manual emit after a write.
-- ALWAYS Backend readevopsrs (task execution/recurrence/scheduler) MUST listen to `entity-changed-internal` — a NON-gated signal the notify receiver emits via `crate::realtime::emit_entity_changed_internal` for EVERY written subject — NOT `entity-updated`/`entity-created` (subscription-gated, would skip entities the UI is not showing). The frontend NEVER listens to `entity-changed-internal`. Server-side automation runs regardless of what the UI displays.
-- ALWAYS The pagination `snapshot_tx` and the realtime-replay `setSinceTx` share the value `MAX(tx)` but are DISTINCT in purpose (frozen past vs live future) — complementary, they converge in the UI. Do NOT conflate them.
+### Layering
+- Follow `Frontend → Commands → Core-Ontology → OWL → EAVTO → SQLite`; each layer imports only from the layer directly below it.
+- EAVTO stays generic: triple storage, parameterized queries, and caller-supplied predicates; never hardcode Foundation or Anthropic IRIs there.
+- OWL stays generic: ontology primitives with caller-supplied domain IRIs; never reference `foundation:*` or `anthropic:*` classes/properties there.
+- Core-Ontology is Foundation-specific and imports only from `owl/`, never directly from `eavto/`.
+- Commands live in `src-tauri/src/commands/` and import from `core_ontology/` and `owl/`, never directly from `eavto/`.
+- Do not add new direct `rusqlite` dependencies, `rusqlite::Connection` access, or raw SQL access in the Foundation app. Existing uses are legacy tracked for the planned v0.23 migration to Core APIs.
+- Inject storage identity at app boot through `foundation_core::paths::configure("Foundation","FOUNDATION.db","org.w3id.foundation")` in `src-tauri/src/lib.rs` setup.
 
-## Code quality, API contracts, and pagination
-- ALWAYS use the semantic `Records` component when a widget presents a collection for inspection; declare live entity sources, projected fields, and relevant filter/sort options, and make total count and pagination state visible so results are never silently hidden.
-- ALWAYS model a user's intent to find matching items as `Search`; treat query, filters, ranking, sorting, pagination, result count, and opening a result as context for that intent, not as an `ExploreCollection` intent.
-- ALWAYS make pagination explicit to the user: show that more results exist, how many are available when known, and a clear next/load-more control or page indicator; APIs must expose `has_more` and a continuation cursor. NEVER silently truncate a list/property/relation or present a partial page as complete.
-- ALWAYS paginate collections with a pinned `snapshot_tx`, domain-key ordering, and a cursor/offset evaluated inside that snapshot. Freeze both membership and ordering-key values, return `items`, `next_cursor`, `has_more`, and `snapshot_tx`, and NEVER load all results then slice or return an unbounded list.
-- ALWAYS Bounded low-cardinality single-page lists (AI services/models pickers, agents, IMAP accounts, applicable properties) MAY freeze membership-as-of only and accept the current ordering key — there is no page 2 where instability shows. If such a list ever grows to real pagination, promote it to true snapshot. Apply the bound in SQL (`LIMIT`), NEVER load-all-then-slice.
-- ALWAYS write scripts in Rust — never Node, Python, or shell.
+## Storage and data invariants
 
-- ALWAYS `tx` is the ordering key ONLY for create-immutable entities whose natural order IS creation-recency (`RawDataRecord`, `AIAPICall`, IMAP sync log): there `ORDER BY creation_tx DESC` is the domain key and keyset-by-creation_tx is correct. NEVER use `tx` as the ordering key for lists ordered by a mutable/domain key (AI models by default/alpha, conversations by activity).
-- ALWAYS declare `snapshot_tx` (echoed) and the page parameter in each MCP code `ToolTemplate` (`ai/functions/definitions.rs`); the AI MUST echo the returned `snapshot_tx` (and `next_cursor` where keyset) to keep the dataset frozen across pages. The MCP-exposed `inputSchema` is built from the code `ToolTemplate` (`mcp/mod.rs::to_mcp_tool`), NOT from the `foundation:MCPTool` individual (whose `foundation:inputSchema` is documentation-only and is NEVER read at runtime); after changing a tool's params the MCP CLIENT must re-list tools (reconnect) before sending the new arg.
+### Atomic writes and EAVTO
+- Use a transaction for the smallest complete domain unit that must remain coherent. Persist all facts for that unit atomically, commit, then yield the writer queue. Bulk imports commit one complete unit at a time, not one whole page/batch.
+- Advance progress after each commit; acknowledge a source page only after all units are durable. A failed unit must not undo prior committed units; retries/replay remain idempotent.
+- EAVTO is an immutable append-only store with monotonic `tx`: represent a changed value with a newer fact, never `UPDATE` rows. `retracted=1` is for permanently retracting a fact under the approved semantics.
+- The largest `tx` is truth, not `retracted` alone. For current values, select the maximum `tx` per subject/predicate. For a multivalued property, the complete latest TX set is authoritative: `TX1=(A,B,C)`, then `TX2=(A,B)`, removes C without retraction. Never rely only on `WHERE retracted = 0` across history.
+- Read literals from `object_value` when `object_type='literal'`; interpret `object_datatype` as the literal datatype. Use `COALESCE(object, object_value)` when type is unknown. IRIs/blank nodes use `object` when `object_type` is `iri` or `blank`.
+- For `foundation:AIConversationMessage`, role/content come from `object_value`, `sentAt` is Unix milliseconds in `object_datetime`, and conversation/sender/receiver are IRIs in `object`.
 
-- ALWAYS preserve these documented exceptions to snapshot pagination; a new exception requires PO sign-off and an ADR note: (1) relevance-ranked search (`search` / `owl__search_entities` / `describe_property` query mode) — bounded top-N, re-ranked per query, NO cursor; bound applied in SQL. (2) graph/BFS traversals (`class_graph`) — bounded by `max_depth`, no linear cursor. (3) `chat__get_recent_messages` scroll-back stays offset — realtime replay-since-tx already covers incremental advance.
-- ALWAYS write project scripts in Rust; NEVER use Node, Python, or shell scripts for product code.
+### Live database safety
+- Use Foundation MCP tools for all live database reads/writes; never inspect or mutate the live DB through raw SQLite or SQL commands.
+- Never delete the database. Never run live `INSERT/UPDATE/DELETE/DROP/TRUNCATE` without explicit user confirmation.
+- For user-authorized diagnostic mutations with accepted test-data risk, create a consistent backup, uniquely mark fixtures, and remove only those test-created individuals through MCP after evidence is recorded.
+- Store secrets locally using the existing secret-storage pattern. Never add application-managed encryption for local Foundation data unless a separate approved Feature authorizes it.
+- Route read-only lookups through the read pool, not the serialized writer. Defer lazy creation to an asynchronous write.
+- The local DB is `~/Documents/Foundation/FOUNDATION.db`.
 
-## Implementation gotchas
-- ALWAYS make startup/recovery worker dispatch idempotent across frontend remounts and development reloads; serialize initialization and set the completed guard only after successful setup so failures remain retryable.
-- ALWAYS IMAP: use `BODY.PEEK[]` on fetch and `uid_store(+FLAGS \Seen)` ONLY after the email is persisted (commit); a persistence failure must leave the email unread.
-- ALWAYS set `foundation:hasStatus` on every individual at creation time — even drafts. NEVER assert without status.
-- ALWAYS `run_automation(dry_run:true)` mocks ONLY script-level writes (the Rhai `mcp()`/`owl_set_property` bridge). The engine STILL creates and PERSISTS control instances (and loop iteration instances + `iterationOf` links), and AgentTask STILL calls the AI. NOT side-effect-free — clean orphan control instances after a dry run; expect AI cost/latency.
-- ALWAYS `hasStatus` is DERIVED from properties (startedAt/result/scheduledAt), NEVER a control gate — recurrence/scheduler/engine mechanisms must not depend on hasStatus to decide whether to run.
-- ALWAYS `run_automation(dry_run:true)` only mocks script-level writes; the engine still persists execution-control/iteration entities and AgentTask still calls the AI. Treat it as side-effecting, expect AI latency/cost, and clean up test-created controls.
-- ALWAYS Automation diagram nodes: characteristics / metadata / extra info render as a PILL (rounded chip, `border-radius:999px`), NEVER loose text — consistent with the progress badge. Static characteristic = neutral/subtle pill; dynamic state = colored pill.
-- ALWAYS Agent CONFIGURES/queries via ontology (sources, mappings, MCP tools); the MOTOR (workers/engine) EXECUTES; widgets are ontology views for end-user personas. Model accordingly.
+## Runtime and events
+
+### Eventual consistency and asynchronous work
+- Treat committed ontology facts as authoritative. Indexes, projections, and recalculated values are derived views and may lag; their refresh must not delay fact persistence or make interactive reads wait for the writer.
+- Keep cleanup, reindexing, projections, recalculation, imports, and other independent work asynchronous. Bound/coalesce background work and yield between the smallest coherent write units so interactive writes can proceed; never hold the writer across a background batch or block UI-facing reads.
+- Preserve unconditional search reindex scheduling in the `DbExecutor` notify receiver for every relevant write; do not gate it on UI subscriptions. The receiver must enqueue/coalesce index work rather than perform a long reindex inline with fact notification or hold the fact writer until indexing finishes.
+- Release the UI as soon as the database and `DbExecutor` are ready. Only a concrete dependency required for the board/widgets to function can be a global startup gate. Report startup/maintenance status from the phase actually running; queued work is not active, and scheduling is not completion.
+- A user-triggered write confirms success only after the smallest complete fact unit commits durably. Keep this confirmation separate from downstream background completion; never show a saved/success state while the fact is only queued or partially persisted.
+
+### Database initialization and workers
+- Make every operation idempotent across retry, restart, and partial success. Use one authoritative state where practical; preserve progress and leave failures eligible for recovery.
+- Guard startup/recovery dispatch across WebView remounts and development reloads. Serialize initialization; mark it complete only after successful setup.
+- Read-only lookups must not block behind the serialized writer.
+
+### Realtime events
+- Emit entity events only through `crate::realtime::emit_entity_updated_with_tx`, `emit_entity_updated_with`, `emit_entity_referenced_with_tx`, `emit_entity_deleted`, or the batch path `emit_queued`. Never call `app.emit("entity-updated"/"entity-referenced"/"entity-deleted", …)` directly; that bypasses subscription filtering.
+- The frontend declares the entity IRIs it displays. The backend emits subscribed entity events only; closing a widget removes its IRIs and stops those events.
+- Use `crate::realtime::SubscriptionRegistry`. The frontend replaces the displayed set with `events__set_subscriptions` or `events__set_subscriptions_v2`; a WebView reload must self-heal by sending the full set.
+- Creation queries are registered as `(classIri, predicate, objectValue)` tuples. Match new triples in memory, without a DB query per emit, then emit `entity-joined-set` with entity ID, class, predicate, value, and tx.
+- Every `DbExecutor::write()` contributes written subjects/IRIs/triples to `notify_tx`; its setup receiver emits through the helpers and matches creation queries. Do not manually emit another entity event after a write.
+- Backend task execution, recurrence, and scheduler workers listen to the non-gated `entity-changed-internal` signal emitted for every written subject. They must not depend on subscription-gated UI events. The frontend never listens to `entity-changed-internal`.
+- Realtime entity events carry `tx`. At snapshot time, obtain `MAX(tx)=T`, set `setSinceTx(T)`, activate the subscription, then call `replayMissed()`/`events__replay_since` to recover the subscribe-after-event window. The in-memory ring is 1024 entries and older cursors fall back to triples.
+- Pagination's `snapshot_tx` and realtime `setSinceTx` may use `MAX(tx)`, but serve different purposes: frozen past vs live future. Keep them distinct.
+
+## Query and API contracts
+
+### Collection semantics
+- Use semantic `Records` for widget collections; declare live sources, projected fields, and relevant filtering/sorting.
+- Model a user's intent to find matching items as `Search`; query, ranking, filters, sorting, pagination, result count, and opening a result belong to that intent.
+- Make pagination explicit. APIs expose `has_more` and a continuation cursor; UI shows when more results exist and the next/load-more or page control. Never silently present a partial page as complete.
+- Paginate with a pinned `snapshot_tx`, domain-key ordering, and a cursor/offset evaluated within that snapshot. Freeze membership and ordering-key values; return `items`, `next_cursor`, `has_more`, and `snapshot_tx`. Never load everything then slice or return an unbounded list.
+- Bounded, low-cardinality single-page lists (AI services/models, agents, IMAP accounts, applicable properties) may freeze membership only when there is no page 2; apply `LIMIT` in SQL. Promote to full snapshot pagination if they grow.
+- Use `tx` as an ordering key only for create-immutable entities whose natural order is creation recency (such as `RawDataRecord`, `AIAPICall`, IMAP sync logs). Do not use it for mutable/domain ordering such as models or active conversations.
+- Preserve documented snapshot-pagination exceptions; any new exception needs PO approval and an ADR: (1) relevance-ranked search uses bounded top-N with no cursor; (2) graph/BFS traversal uses `max_depth`; (3) `chat__get_recent_messages` scroll-back stays offset because realtime replay covers incremental advance.
+
+### MCP tools
+- Declare `snapshot_tx` and page parameters in each MCP code `ToolTemplate` in `ai/functions/definitions.rs`. The AI must echo the returned snapshot and `next_cursor` where applicable.
+- Runtime input schema comes from the code `ToolTemplate` via `mcp/mod.rs::to_mcp_tool`; ontology `foundation:MCPTool.foundation:inputSchema` is documentation-only. After changing tool parameters, the MCP client must re-list tools/reconnect before using the new argument.
+
+## Integrations and automation
+
+### Import protocols
+- IMAP fetches must use `BODY.PEEK[]`; call `uid_store(+FLAGS \\Seen)` only after the email is persisted/committed. Persistence failure leaves it unread.
+- For imports, keep extraction, persistence, and transformation aligned to the approved ELT flow; preserve source data and use idempotent retry per complete source unit.
+
+### Automation and agents
+- Every individual must receive `foundation:hasStatus` at creation, including drafts.
+- `hasStatus` is derived from properties such as startedAt/result/scheduledAt, never a control gate for recurrence, scheduling, or execution.
+- `run_automation(dry_run:true)` mocks only script-level writes through the Rhai `mcp()`/`owl_set_property` bridge. The engine still persists execution-control and iteration instances, and AgentTask still calls the AI. It is side-effecting and can incur cost/latency; clean up test-created controls after a dry run.
+- Agents configure/query through ontology (sources, mappings, MCP tools); the motor/worker executes; widgets present ontology data to end-user personas.
+- Automation diagrams render characteristics/metadata/extra info as rounded pills (`border-radius:999px`), not loose text. Static characteristics use neutral styling; dynamic state uses semantic color.
+
+## Build and validation
+
+### Current code-style exception
+- Allow closures until the planned closures-to-named-functions refactor is complete; reintroduce a named-functions-only rule only after that refactor.
+
+### Checks and coordination
+- Coordinate one build/test owner with the orchestrator. Batch related edits, avoid competing Cargo jobs, reuse built test binaries when applicable, and rerun only checks invalidated by later edits. Preserve required tests and QA evidence.
+- Run `cargo check` or `cargo build --manifest-path src-tauri/Cargo.toml` for Rust changes.
+- If changing a `#[cfg(test)]` module, run `cargo test` or `cargo check --tests`; `cargo check` alone skips test code.
+- If Cargo.toml, profiles, features, or dependencies change, use `cargo build` before the user runs `tauri dev` to avoid duplicate codegen. Warn before profile/feature changes that invalidate build cache.
+- Write project scripts in Rust; do not use Node, Python, or shell for product scripts.
 

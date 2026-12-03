@@ -1012,6 +1012,7 @@ impl Client {
                 let pn_g = pn_lock.lock_arc().await;
                 (lid_g, pn_g)
             };
+            let _signal_cycle = self.signal_cache.lock_signal_cycle().await;
 
             // PN wins on conflict — mirrors whatsmeow's `MigratePNToLID`
             // (`ON CONFLICT DO UPDATE SET session=excluded.session`).

@@ -10,6 +10,10 @@ use wacore_binary::Jid;
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl SendContextResolver for Client {
+    fn signal_cycle_cache(&self) -> Option<&wacore::store::signal_cache::SignalStoreCache> {
+        Some(self.signal_cache.as_ref())
+    }
+
     async fn resolve_devices(&self, jids: &[Jid]) -> Result<Vec<Jid>, anyhow::Error> {
         self.get_user_devices(jids).await
     }

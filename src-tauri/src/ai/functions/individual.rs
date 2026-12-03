@@ -597,39 +597,19 @@ fn describe_individual_property_page(conn: &Connection, args: &Value) -> ToolRes
         Some(&after),
     ) {
         Ok(page) => {
-            let secret_props =
-                match crate::core_ontology::property_configuration::secret_property_iris(conn) {
-                    Ok(properties) => properties,
-                    Err(error) => {
-                        return ToolResult {
-                            success: false,
-                            result: None,
-                            error: Some(error.to_string()),
-                            concept: None,
-                        }
-                    }
-                };
-            let is_secret = secret_props.contains(property_iri);
-            let values = if is_secret {
-                vec![serde_json::json!(
-                    crate::core_ontology::property_configuration::SECRET_MASK
-                )]
-            } else {
-                page.items
-                    .iter()
-                    .map(|triple| describe_object_value(&triple.object))
-                    .collect::<Vec<_>>()
-            };
+            let is_secret =
+                crate::core_ontology::property_configuration::secret_property_iris(conn)
+                    .is_ok_and(|properties| properties.contains(property_iri));
             let result = serde_json::json!({
                 "individual_iri": individual_iri,
                 "property": property_iri,
-                "values": values,
+                "values": page.items.iter().map(|triple| describe_object_value(&triple.object)).collect::<Vec<_>>(),
                 "pagination": {
-                    "total": if is_secret { Some(1) } else { None::<usize> },
-                    "loaded": if is_secret { 1 } else { page.items.len() },
-                    "has_more": if is_secret { false } else { page.has_more },
+                    "total": Option::<usize>::None,
+                    "loaded": page.items.len(),
+                    "has_more": page.has_more,
                     "snapshot_tx": page.snapshot_tx,
-                    "cursor": if is_secret { None } else { page.next_cursor.as_ref().map(|cursor| describe_property_cursor(cursor, individual_iri, property_iri)) },
+                    "cursor": page.next_cursor.as_ref().map(|cursor| describe_property_cursor(cursor, individual_iri, property_iri)),
                 },
                 "isSecret": is_secret,
             });
@@ -853,25 +833,17 @@ fn describe_individual_one(conn: &Connection, args: &Value) -> ToolResult {
             }
         }
 
-        // Secrets are replaced before anything else looks at the value: an agent
-        // reading an entity must never receive a credential, and the value would
-        // otherwise land in its transcript.
-        let secret_props =
-            crate::core_ontology::property_configuration::secret_property_iris(conn)?;
-        for prop in &mut properties {
-            let is_secret = prop
-                .get("property")
-                .and_then(Value::as_str)
-                .map(|predicate| secret_props.contains(predicate))
-                .unwrap_or(false);
-            if is_secret {
-                prop["values"] =
-                    serde_json::json!([crate::core_ontology::property_configuration::SECRET_MASK]);
-                prop["isSecret"] = serde_json::json!(true);
-                prop["pagination"]["total"] = serde_json::json!(1);
-                prop["pagination"]["loaded"] = serde_json::json!(1);
-                prop["pagination"]["has_more"] = serde_json::json!(false);
-                prop["pagination"]["cursor"] = Value::Null;
+        if let Ok(secret_props) =
+            crate::core_ontology::property_configuration::secret_property_iris(conn)
+        {
+            for prop in &mut properties {
+                if prop
+                    .get("property")
+                    .and_then(Value::as_str)
+                    .is_some_and(|predicate| secret_props.contains(predicate))
+                {
+                    prop["isSecret"] = serde_json::json!(true);
+                }
             }
         }
 
@@ -967,7 +939,26 @@ pub fn assert_individual(
     super::batch::run_atomic(conn, args, app, assert_individual_one)
 }
 
+pub(super) fn reserved_mutation(args: &Value) -> Option<ToolResult> {
+    crate::core_ontology::file_protection::references_reserved_mutation(args).then(|| ToolResult {
+        success: false,
+        result: None,
+        error: Some("System file protection metadata cannot be changed by this tool".into()),
+        concept: None,
+    })
+}
+
+fn reserved_individual_mutation(conn: &Connection, args: &Value) -> Option<ToolResult> {
+    if let Some(result) = reserved_mutation(args) { return Some(result); }
+    let iri = args.get("iri").and_then(Value::as_str)?;
+    match crate::core_ontology::file_protection::has_internal_identity(conn, iri) {
+        Ok(false) => None,
+        _ => Some(ToolResult { success: false, result: None, error: Some("System file protection metadata cannot be changed by this tool".into()), concept: None }),
+    }
+}
+
 pub(crate) fn assert_individual_one(conn: &mut Connection, args: &Value) -> ToolResult {
+    if let Some(result) = reserved_mutation(args) { return result; }
     let class_iri = match args.get("class_iri").and_then(|v| v.as_str()) {
         Some(class_iri) => class_iri,
         None => {
@@ -1164,6 +1155,7 @@ pub fn add_property_values(
 }
 
 fn add_property_values_one(conn: &mut Connection, args: &Value) -> ToolResult {
+    if let Some(result) = reserved_individual_mutation(conn, args) { return result; }
     let iri = match args.get("iri").and_then(|v| v.as_str()) {
         Some(iri) => iri,
         None => {
@@ -1269,6 +1261,7 @@ pub fn replace_property_values(
 }
 
 fn replace_property_values_one(conn: &mut Connection, args: &Value) -> ToolResult {
+    if let Some(result) = reserved_individual_mutation(conn, args) { return result; }
     let iri = match args.get("iri").and_then(|v| v.as_str()) {
         Some(iri) => iri,
         None => {
@@ -1378,6 +1371,7 @@ pub fn remove_property_values(
 }
 
 fn remove_property_values_one(conn: &mut Connection, args: &Value) -> ToolResult {
+    if let Some(result) = reserved_individual_mutation(conn, args) { return result; }
     let iri = match args.get("iri").and_then(|v| v.as_str()) {
         Some(iri) => iri,
         None => {
@@ -1485,6 +1479,7 @@ pub fn clear_property(
 }
 
 fn clear_property_one(conn: &mut Connection, args: &Value) -> ToolResult {
+    if let Some(result) = reserved_individual_mutation(conn, args) { return result; }
     let iri = match args.get("iri").and_then(|v| v.as_str()) {
         Some(iri) => iri,
         None => {
@@ -1539,6 +1534,7 @@ pub fn retract_individual(
 }
 
 fn retract_individual_one(conn: &mut Connection, args: &Value) -> ToolResult {
+    if let Some(result) = reserved_individual_mutation(conn, args) { return result; }
     let iri = match args.get("iri").and_then(|v| v.as_str()) {
         Some(iri) => iri,
         None => {
@@ -1598,6 +1594,7 @@ pub fn restore_individual(
 }
 
 fn restore_individual_one(conn: &mut Connection, args: &Value) -> ToolResult {
+    if let Some(result) = reserved_individual_mutation(conn, args) { return result; }
     let iri = match args.get("iri").and_then(|v| v.as_str()) {
         Some(iri) => iri,
         None => {
@@ -1640,6 +1637,7 @@ pub fn restore_class(
 }
 
 fn restore_class_one(conn: &mut Connection, args: &Value) -> ToolResult {
+    if let Some(result) = reserved_mutation(args) { return result; }
     let iri = match args.get("iri").and_then(|v| v.as_str()) {
         Some(iri) => iri,
         None => {
@@ -1682,6 +1680,7 @@ pub fn restore_property(
 }
 
 fn restore_property_one(conn: &mut Connection, args: &Value) -> ToolResult {
+    if let Some(result) = reserved_mutation(args) { return result; }
     let iri = match args.get("iri").and_then(|v| v.as_str()) {
         Some(iri) => iri,
         None => {
@@ -2011,7 +2010,7 @@ mod property_page_tests {
     }
 
     #[test]
-    fn secret_property_has_same_mask_shape_on_initial_and_continuation_pages() {
+    fn secret_property_uses_standard_agent_reads_and_search() {
         const SECRET_SUBJECT: &str = "foundation:PaginationSecretTestEntity";
         const SECRET_PROPERTY: &str = "foundation:paginationSecretTestValue";
         let mut conn = setup_test_db();
@@ -2035,6 +2034,15 @@ mod property_page_tests {
                 "foundation:isSecret",
                 Object::Boolean(true),
             ),
+            Triple::new(
+                SECRET_SUBJECT,
+                "foundation:credentialValue",
+                Object::Literal {
+                    value: "synthetic-credential-value".to_string(),
+                    datatype: Some("xsd:string".to_string()),
+                    language: None,
+                },
+            ),
         ];
         triples.extend((0..7).map(|index| {
             Triple::new(
@@ -2051,40 +2059,76 @@ mod property_page_tests {
 
         let initial = describe_individual(&conn, &serde_json::json!({ "iris": [SECRET_SUBJECT] }));
         assert!(initial.success, "{:?}", initial.error);
-        let initial_values = property(&initial, SECRET_PROPERTY)["values"].clone();
-        assert_eq!(
-            initial_values,
-            serde_json::json!([crate::core_ontology::property_configuration::SECRET_MASK])
-        );
-
-        let page = crate::owl::get_property_values_page(
-            &conn,
-            SECRET_SUBJECT,
-            SECRET_PROPERTY,
-            5,
-            property(&initial, SECRET_PROPERTY)["pagination"]["snapshot_tx"]
-                .as_i64()
-                .unwrap(),
-            None,
-        )
-        .unwrap();
-        let cursor = describe_property_cursor(
-            page.next_cursor.as_ref().unwrap(),
-            SECRET_SUBJECT,
-            SECRET_PROPERTY,
-        );
+        let initial_property = property(&initial, SECRET_PROPERTY);
+        assert_eq!(initial_property["isSecret"], true);
+        assert_eq!(initial_property["values"][0]["value"], "secret-value-0");
+        let pagination = &initial_property["pagination"];
+        assert_eq!(pagination["loaded"], 5);
+        assert_eq!(pagination["has_more"], true);
         let continuation = describe_individual(
             &conn,
             &serde_json::json!({
                 "individual_iri": SECRET_SUBJECT,
                 "property_iri": SECRET_PROPERTY,
-                "snapshot_tx": page.snapshot_tx,
-                "cursor": cursor,
+                "snapshot_tx": pagination["snapshot_tx"],
+                "cursor": pagination["cursor"],
             }),
         );
         assert!(continuation.success, "{:?}", continuation.error);
-        let continuation_result = continuation.result.unwrap();
-        assert_eq!(continuation_result["values"], initial_values);
+        let continuation = continuation.result.unwrap();
+        assert_eq!(continuation["isSecret"], true);
+        assert_eq!(continuation["values"][0]["value"], "secret-value-5");
+        assert_eq!(continuation["values"][1]["value"], "secret-value-6");
+        assert_eq!(continuation["pagination"]["loaded"], 2);
+        assert_eq!(continuation["pagination"]["has_more"], false);
+        let result = read_property_page(
+            &conn,
+            &serde_json::json!({
+                "individual_iri": SECRET_SUBJECT,
+                "property_iri": SECRET_PROPERTY,
+                "page": 2,
+                "page_size": 6,
+            }),
+        );
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(result.result.unwrap()["value"], "-value");
+        let always_secret = read_property_page(&conn, &serde_json::json!({
+            "individual_iri": SECRET_SUBJECT,
+            "property_iri": "foundation:credentialValue",
+        }));
+        assert!(always_secret.success, "{:?}", always_secret.error);
+        assert_eq!(always_secret.result.unwrap()["value"], "synthetic-credential-value");
+        store::assert_triples(&mut conn, &[Triple::new(
+            SECRET_SUBJECT,
+            crate::core_ontology::file_protection::IDENTITY_PROPERTY,
+            Object::Iri("test:malformed-identity".into()),
+        )], "pagination-secret-test").unwrap();
+        let denied_change = add_property_values(&mut conn, &serde_json::json!({
+            "iri": SECRET_SUBJECT, "property_iri": "rdfs:label", "values": ["new label"]
+        }), None);
+        assert!(!denied_change.success);
+        let filtered = search(&conn, &serde_json::json!({
+            "filters": [{"detail": SECRET_PROPERTY, "operator": "=", "value": "secret-value-0"}]
+        }));
+        assert!(filtered.success, "{:?}", filtered.error);
+        assert_eq!(filtered.result.unwrap()["entities"][0]["id"], SECRET_SUBJECT);
+        let found = search(&conn, &serde_json::json!({"query":"secret-value-0", "class_iri":"owl:Thing"}));
+        assert!(found.success, "{:?}", found.error);
+        assert_eq!(found.result.unwrap()["entities"][0]["id"], SECRET_SUBJECT);
+        store::assert_triples(&mut conn, &[Triple::new(
+            "foundation:malformedSecretFixture",
+            "foundation:isSecret",
+            Object::Literal { value: "invalid".into(), datatype: Some("xsd:string".into()), language: None },
+        )], "pagination-secret-test").unwrap();
+        let credential = read_property_page(&conn, &serde_json::json!({
+            "individual_iri": SECRET_SUBJECT,
+            "property_iri": "foundation:credentialValue",
+        }));
+        assert!(credential.success, "{:?}", credential.error);
+        assert_eq!(
+            credential.result.unwrap()["value"],
+            "synthetic-credential-value"
+        );
     }
 }
 

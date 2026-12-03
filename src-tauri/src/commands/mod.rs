@@ -23,6 +23,7 @@ mod setup_ai;
 mod setup_system_info;
 pub mod task;
 pub mod whatsapp;
+pub mod whatsapp_group_labels;
 pub mod widget;
 
 pub use ai::*;
@@ -45,4 +46,5 @@ pub use setup::*;
 pub use setup_ai::*;
 pub use task::*;
 pub use whatsapp::*;
+pub use whatsapp_group_labels::*;
 pub use widget::*;

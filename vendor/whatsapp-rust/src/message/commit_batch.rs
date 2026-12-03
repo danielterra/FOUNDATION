@@ -28,6 +28,7 @@ const FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 #[derive(Default)]
 struct BatchState {
     entries: Vec<InboundMessage>,
+    gates: Vec<Option<Arc<stanza_ack::StanzaAckGate>>>,
     /// A dropped request must not outlive the reconnect that discarded it.
     commit_ticket: Option<InboundCommitTicket>,
     /// Sum of `message_encoded_len` of the entries, for the byte cap.
@@ -37,6 +38,7 @@ struct BatchState {
 
 struct PendingInboundBatch {
     entries: Vec<InboundMessage>,
+    gates: Vec<Option<Arc<stanza_ack::StanzaAckGate>>>,
     commit_ticket: Option<InboundCommitTicket>,
 }
 
@@ -121,6 +123,7 @@ impl InboundCommitBatcher {
         state.timer_armed = false;
         PendingInboundBatch {
             entries: std::mem::take(&mut state.entries),
+            gates: std::mem::take(&mut state.gates),
             commit_ticket: state.commit_ticket.take(),
         }
     }
@@ -215,12 +218,14 @@ impl Client {
 struct ReinsertGuard<'a> {
     batcher: &'a InboundCommitBatcher,
     items: Option<Arc<[InboundMessage]>>,
+    gates: Option<Vec<Option<Arc<stanza_ack::StanzaAckGate>>>>,
     commit_ticket: Option<InboundCommitTicket>,
 }
 
 impl ReinsertGuard<'_> {
     fn mark_durable(&mut self) {
         self.items = None;
+        self.gates = None;
         if let Some(ticket) = self.commit_ticket.take() {
             ticket.mark_durable();
         }
@@ -234,6 +239,8 @@ impl Drop for ReinsertGuard<'_> {
         };
         let mut state = self.batcher.lock();
         let mut restored: Vec<InboundMessage> = items.iter().cloned().collect();
+        let mut gates = self.gates.take().unwrap_or_else(|| vec![None; restored.len()]);
+        gates.append(&mut state.gates);
         // Nothing newer can normally exist (the permit serializes drain
         // flushes), but keep arrival order if it ever does.
         restored.append(&mut state.entries);
@@ -246,6 +253,7 @@ impl Drop for ReinsertGuard<'_> {
         // flushes cover the gap regardless.
         state.timer_armed = false;
         state.entries = restored;
+        state.gates = gates;
         if let Some(ticket) = self.commit_ticket.take() {
             if state.commit_ticket.is_some() {
                 ticket.mark_dropped();
@@ -264,12 +272,14 @@ impl Client {
     fn enqueue_inbound_commit(
         &self,
         item: InboundMessage,
+        gate: Option<Arc<stanza_ack::StanzaAckGate>>,
         track_commit: bool,
     ) -> (Option<u64>, Option<InboundCommitTicket>) {
         let batcher = &self.inbound_commit_batch;
         let mut state = batcher.lock();
         state.bytes += waproto::codec::message_encoded_len(&item.message);
         state.entries.push(item);
+        state.gates.push(gate);
         let ticket = track_commit.then(|| {
             state
                 .commit_ticket
@@ -287,25 +297,35 @@ impl Client {
 
     /// Batch a message decrypted while the offline drain is active, or commit
     /// immediately (batch of one) on the live path.
+    #[cfg(test)]
     pub(crate) async fn commit_or_batch_inbound(
         self: &Arc<Self>,
         item: InboundMessage,
         track_commit: bool,
     ) -> InboundCommitState {
+        self.commit_or_batch_inbound_with_gate(item, track_commit, None).await
+    }
+
+    pub(crate) async fn commit_or_batch_inbound_with_gate(
+        self: &Arc<Self>, item: InboundMessage, track_commit: bool,
+        gate: Option<Arc<stanza_ack::StanzaAckGate>>,
+    ) -> InboundCommitState {
+        if let Some(gate) = &gate { gate.begin_commit(); }
         if !self.inbound_commit_batch.is_active() {
             // Arc::from([item]) builds the event/hook slice in one allocation;
             // a Vec would add an alloc+dealloc per live message (measured
             // ~18ns and 2x the allocations of this step).
             return if self
-                .commit_inbound_batch(Arc::from([item]), BatchOrigin::Live, None)
+                .commit_inbound_batch_with_gates(Arc::from([item]), BatchOrigin::Live, None, vec![gate.clone()])
                 .await
             {
                 InboundCommitState::Durable
             } else {
+                if let Some(gate) = gate { gate.fail(); }
                 InboundCommitState::Failed
             };
         }
-        let (timer_epoch, ticket) = self.enqueue_inbound_commit(item, track_commit);
+        let (timer_epoch, ticket) = self.enqueue_inbound_commit(item, gate, track_commit);
         if let Some(epoch) = timer_epoch {
             // Weak: a sleeper must not keep the whole Client graph alive for
             // up to 3s after the app drops its handle.
@@ -341,10 +361,11 @@ impl Client {
         if over {
             let PendingInboundBatch {
                 entries,
+                gates,
                 commit_ticket,
             } = self.inbound_commit_batch.take();
             let durable = self
-                .commit_inbound_batch(entries.into(), BatchOrigin::OfflineDrain, commit_ticket)
+                .commit_inbound_batch_with_gates(entries.into(), BatchOrigin::OfflineDrain, commit_ticket, gates)
                 .await;
             // A durable commit may be the retry that clears a deferred
             // drain→live transition (failed end-of-drain tail).
@@ -413,10 +434,11 @@ impl Client {
             // flushed". Idempotent and cheap when the cache is already clean.
             self.drain_signal_flush_reporting().await
         } else {
-            self.commit_inbound_batch(
+            self.commit_inbound_batch_with_gates(
                 batch.entries.into(),
                 BatchOrigin::OfflineDrain,
                 batch.commit_ticket,
+                batch.gates,
             )
             .await
         };
@@ -528,10 +550,11 @@ impl Client {
             let durable = if batch.is_empty() {
                 true
             } else {
-                self.commit_inbound_batch(
+                self.commit_inbound_batch_with_gates(
                     batch.entries.into(),
                     BatchOrigin::OfflineDrain,
                     batch.commit_ticket,
+                    batch.gates,
                 )
                 .await
             };
@@ -666,10 +689,11 @@ impl Client {
         // stanza — widening to 64 permits first would let new workers be
         // mid-decrypt under it. The deferred-retry loop completes the
         // transition moments later, outside any raw-flush window.
-        self.commit_inbound_batch(
+        self.commit_inbound_batch_with_gates(
             batch.entries.into(),
             BatchOrigin::OfflineDrain,
             batch.commit_ticket,
+            batch.gates,
         )
         .await
     }
@@ -695,12 +719,23 @@ impl Client {
     /// failure still returns `true`: its rows are durable and the replay path
     /// retries it, so already-buffered receipts of other messages stay safe.
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.commit_batch", level = "debug", skip_all, fields(count = items.len())))]
+    #[cfg(test)]
     pub(crate) async fn commit_inbound_batch(
         self: &Arc<Self>,
         items: Arc<[InboundMessage]>,
         origin: BatchOrigin,
         commit_ticket: Option<InboundCommitTicket>,
     ) -> bool {
+        let gates = vec![None; items.len()];
+        self.commit_inbound_batch_with_gates(items, origin, commit_ticket, gates).await
+    }
+
+    async fn commit_inbound_batch_with_gates(
+        self: &Arc<Self>, items: Arc<[InboundMessage]>, origin: BatchOrigin,
+        commit_ticket: Option<InboundCommitTicket>,
+        gates: Vec<Option<Arc<stanza_ack::StanzaAckGate>>>,
+    ) -> bool {
+        if gates.len() != items.len() { return false; }
         let is_drain = matches!(origin, BatchOrigin::OfflineDrain);
         debug_assert!(is_drain || commit_ticket.is_none());
         if items.is_empty() {
@@ -710,6 +745,7 @@ impl Client {
         let mut reinsert = ReinsertGuard {
             batcher: &self.inbound_commit_batch,
             items: is_drain.then(|| Arc::clone(&items)),
+            gates: is_drain.then(|| gates.clone()),
             commit_ticket,
         };
         #[cfg(test)]
@@ -806,6 +842,7 @@ impl Client {
                     "Inbound durability hook failed for batch of {}; suppressing acks for redelivery: {e:?}",
                     items.len()
                 );
+                for gate in gates.iter().flatten() { gate.fail(); }
                 return true;
             }
             hook_committed = true;
@@ -840,8 +877,8 @@ impl Client {
         // synchronously, so a handler that panics or blocks must not be able
         // to suppress acks for messages the consumer already owns — the
         // pre-batch at-most-once path acked before dispatching too.
-        for item in items.iter() {
-            self.ack_received_message(&item.info);
+        for (item, gate) in items.iter().zip(&gates) {
+            if let Some(gate) = gate { gate.commit(); } else { self.ack_received_message(&item.info); }
         }
         // WA Web `createSnapshot` sends `sendAggregateOfflineReceipts` per
         // snapshot, not once at drain end. Flush the receipts this batch's acks

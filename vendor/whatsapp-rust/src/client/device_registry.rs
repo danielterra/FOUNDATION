@@ -1040,6 +1040,9 @@ impl Client {
                 let mut jid = Jid::new(key, server);
                 jid.device = device_id;
                 let addr = wacore::types::jid::JidExt::to_protocol_address(&jid);
+                let lock = self.session_lock_for(addr.as_str()).await;
+                let _guard = lock.lock().await;
+                let _signal_cycle = self.signal_cache.lock_signal_cycle().await;
                 self.signal_cache.delete_session(&addr).await;
             }
         }
@@ -2166,6 +2169,21 @@ mod tests {
                 address.as_str()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn device_session_delete_waits_for_address_owner() {
+        use wacore::types::jid::JidExt;
+        let client = create_test_client().await;
+        let user = "15551234567";
+        let address = Jid::new(user, Server::Pn).with_device(5).to_protocol_address();
+        let lock = client.session_lock_for(address.as_str()).await;
+        let guard = lock.lock().await;
+        let worker = client.clone();
+        let mut task = tokio::spawn(async move { worker.delete_sessions_for_devices(user, &[5]).await });
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(100), &mut task).await.is_err());
+        drop(guard);
+        tokio::time::timeout(std::time::Duration::from_secs(5), task).await.unwrap().unwrap();
     }
 
     #[tokio::test]

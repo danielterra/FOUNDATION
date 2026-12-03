@@ -1,13 +1,13 @@
 ---
 name: bug-fix
-description: "Use when the user asks to fix a Foundation bug by IRI. Orchestrates the full pipeline through support, architect, backend/frontend developers, and QA; the bug is never closed without QA validation. Always invoke this skill when the user mentions a bug IRI."
+description: "Use when the user asks to fix a Foundation bug by IRI. Orchestrates the full pipeline through support, architect, a full-stack developer, and QA; the bug is never closed without QA validation. Always invoke this skill when the user mentions a bug IRI."
 ---
 
 # Bug Fix
 
 ## Specialist guidance
 
-Include `.agents/guidance/architect.md`, `developer-backend.md`, `developer-frontend-ux.md`, and `qa.md` in their matching specialist briefs. Give `support` `.agents/guidance/product-workflow.md`, adding `ontology-modeling.md` for graph evidence or `ingestion.md` for import/message/WhatsApp/media bugs. Include `product-workflow.md` in architect/QA briefs, `ontology-modeling.md` for ontology semantics, `ingestion.md` for ingestion-related fixes, and `runtime-agents.md` for prompt or tool behavior.
+Include `.agents/guidance/architect.md`, `developer-fullstack.md`, and `qa.md` in their matching specialist briefs. Give `support` `.agents/guidance/product-workflow.md`, adding `ontology-modeling.md` for graph evidence or `ingestion.md` for import/message/WhatsApp/media bugs. Include `product-workflow.md` in architect/QA briefs, `ontology-modeling.md` for ontology semantics, `ingestion.md` for ingestion-related fixes, and `runtime-agents.md` for prompt or tool behavior.
 
 ## Escopo antes da triagem
 - **Classifique o escopo antes de encaminhar ao Support:** Bug de capacidade reutilizável do Foundation segue este fluxo; falha confinada à configuração de uma aplicação sobre Foundation deve ser corrigida diretamente nos dados, automações ou widgets dessa aplicação e **não** vira `foundation:Bug`.
@@ -61,9 +61,9 @@ Bug: <IRI>
 
 Tarefa: executar o Modo 3a (Briefing) do Modo Triagem conforme a sua persona:
 - Ler o dossiê do `support` (causeAnalysis + stepsToReproduce + expectedBehavior + camadas afetadas).
-- Decidir a fatia (developer-backend / developer-frontend / ambos).
+- Identificar as camadas e atribuir a correção inteira ao developer-fullstack.
 - Mover o bug para `foundation:InProgress` via `replace_property_values`.
-- Produzir um briefing PRONTO PARA EU DISPARAR a cada dev envolvido.
+- Produzir um único briefing PRONTO PARA EU DISPARAR ao developer-fullstack.
 
 NÃO invoque os devs — eu (esta skill) faço isso. Devolva os briefings; eu disparo e reinvoco você em Modo 3b com os retornos.
 
@@ -76,11 +76,7 @@ Se o `architect` reportar que o dossiê está incompleto, retorne ao Passo 1.
 
 ### Passo 3 — Disparar os devs com os briefings
 
-O `architect` devolve os briefings + a fatia (BE / FE / ambos). Aplique:
-
-- **Apenas BE** → invoque `developer-backend` com o briefing.
-- **Apenas FE** → invoque `developer-frontend` com o briefing.
-- **Ambos** → invoque `developer-backend` e `developer-frontend` no MESMO bloco de tool calls (paralelo), cada um com o seu briefing.
+O `architect` devolve um briefing end-to-end; invoque um único `developer-fullstack` para todas as camadas afetadas, com os guias e o dossiê completos. Ele organiza a sequência interna e preserva o trabalho concorrente.
 
 Cada dev retorna o pacote no formato da sua persona (resumo do fix, arquivos `path:linha`, build verde, seção `## Como testar` da fatia).
 
@@ -138,7 +134,7 @@ Repasse o veredito do QA ao usuário com convite explícito ao próximo passo:
 ## Regras
 
 - **NEVER** invoque o `architect` na esperança de que ele dispare os devs — o `architect` é sub-agente e NÃO pode invocar outros sub-agentes. Quem dispara é esta skill.
-- **NEVER** invoque `developer-backend`, `developer-frontend` ou `support` fora da ordem prescrita — `support` antes, `architect` (Briefing) depois, devs, `architect` (Costura), `qa` por último.
+- **NEVER** invoque `developer-fullstack` ou `support` fora da ordem prescrita — `support` antes, `architect` (Briefing) depois, devs, `architect` (Costura), `qa` por último.
 - **NEVER** feche o bug aqui — Concluído é responsabilidade exclusiva do `qa` após validação.
 - **NEVER** pule o `support` mesmo que o bug pareça "óbvio" — o dossiê é o input do Arquiteto, não uma formalidade.
 - **NEVER** pule o `qa` mesmo que o fix pareça trivial — todo bug (e toda US) passa pelo QA antes de fechar.

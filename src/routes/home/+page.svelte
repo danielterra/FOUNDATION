@@ -1,6 +1,7 @@
 <script>
   import { invoke } from '@tauri-apps/api/core';
   import { onMount } from 'svelte';
+  import { tick } from 'svelte';
   import { goto } from '$app/navigation';
   import ChatWindow from '#lib/components/ChatWindow.svelte';
   import WidgetManager from '#lib/components/widgets/WidgetManager.svelte';
@@ -37,6 +38,7 @@
   let conversationsLoadId = 0;
   const conversationsSub = createEntitySubscription(handleConversationEvent);
   let showSettings = $state(false);
+  let startupTasksStartRequested = false;
 
   async function resolveBlackboard(conversationIri) {
     const resolutionId = ++blackboardResolutionId;
@@ -68,9 +70,6 @@
     try {
       await invoke('initialize_app');
       appState.databaseReadyForCurrentWebview = true;
-
-      const setupDone = await invoke('setup__check');
-      if (!setupDone) { goto('/'); return; }
     } catch {
       goto('/');
       return;
@@ -79,7 +78,36 @@
     // The default blackboard must not wait for AI preferences or full chat history.
     // Those are secondary state and can hydrate after the canvas is already usable.
     homeInitialized = true;
+    void checkSetupAfterBoardRelease();
     void hydrateHomeState();
+  }
+
+  async function checkSetupAfterBoardRelease() {
+    try {
+      const setupDone = await invoke('setup__check');
+      appState.setupStatus = setupDone;
+      appState.setupCheckError = null;
+      if (setupDone) {
+        void startStartupTasksAfterBoardRelease();
+      } else {
+        await goto('/');
+      }
+    } catch (error) {
+      appState.setupCheckError = String(error);
+      await goto('/');
+    }
+  }
+
+  async function startStartupTasksAfterBoardRelease() {
+    if (startupTasksStartRequested) return;
+    startupTasksStartRequested = true;
+    await tick();
+    await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+    try {
+      await invoke('setup__start_startup_tasks');
+    } catch (error) {
+      console.error('[home] Failed to start deferred startup tasks:', error);
+    }
   }
 
   async function hydrateHomeState() {

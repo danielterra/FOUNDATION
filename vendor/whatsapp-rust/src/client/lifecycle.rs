@@ -2,6 +2,33 @@
 
 use super::*;
 
+fn connect_observation_category(error: &ConnectError) -> crate::types::events::LifecycleObservationCategory {
+    use crate::types::events::LifecycleObservationCategory as Category;
+    match error {
+        ConnectError::AlreadyConnected => Category::AlreadyConnected,
+        ConnectError::NotActivated => Category::NotActivated,
+        ConnectError::Timeout { .. } => Category::Timeout,
+        ConnectError::Version(_) => Category::Version,
+        ConnectError::Transport(_) => Category::Transport,
+        ConnectError::Handshake(error) if error.is_transient() => Category::HandshakeTransient,
+        ConnectError::Handshake(_) => Category::HandshakeOther,
+    }
+}
+
+fn read_observation_category(result: &Result<node_io::ReadLoopExit, node_io::ReadLoopError>) -> crate::types::events::LifecycleObservationCategory {
+    use crate::types::events::LifecycleObservationCategory as Category;
+    match result {
+        Ok(node_io::ReadLoopExit::ExpectedShutdownSignal) => Category::ExpectedShutdownSignal,
+        Ok(node_io::ReadLoopExit::ExpectedAfterFrame) => Category::ExpectedAfterFrame,
+        Ok(node_io::ReadLoopExit::ExpectedTransportClose) => Category::ExpectedTransportClose,
+        Ok(node_io::ReadLoopExit::ExpectedTransportChannelClosed) => Category::ExpectedTransportChannelClosed,
+        Ok(node_io::ReadLoopExit::ServerRecycle(_)) => Category::ServerRecycle,
+        Err(node_io::ReadLoopError::NotStarted(_)) => Category::ReadNotStarted,
+        Err(node_io::ReadLoopError::Transport(_)) => Category::ReadTransport,
+        Err(node_io::ReadLoopError::ChannelClosed) => Category::ReadChannelClosed,
+    }
+}
+
 /// Max groups with a cached resolved-device snapshot. LRU eviction covers
 /// accounts in more groups; an evicted entry just recomputes on next send.
 const GROUP_DEVICES_MEMO_CAPACITY: u64 = 64;
@@ -228,7 +255,7 @@ impl Client {
         self.is_ready.store(true, Ordering::Relaxed);
         wacore::telemetry::set_connected(true);
         self.core.event_bus.dispatch(Event::Connected(
-            crate::types::events::Connected::builder().build(),
+            crate::types::events::Connected::builder().lifecycle_sequence(self.lifecycle_event_sequence.fetch_add(1, Ordering::SeqCst) + 1).build(),
         ));
         self.connected_notifier.notify(usize::MAX);
     }
@@ -383,6 +410,7 @@ impl Client {
             expected_disconnect: Arc::new(AtomicBool::new(false)),
             intentional_reconnect: AtomicBool::new(false),
             connection_generation: Arc::new(AtomicU64::new(0)),
+            lifecycle_event_sequence: AtomicU64::new(0),
 
             recent_messages: cache_config.recent_messages.build_with_ttl(),
 
@@ -463,6 +491,10 @@ impl Client {
             app_state_key_share_prepare_test_failures: AtomicU32::new(0),
             custom_enc_handlers: std::sync::OnceLock::new(),
             inbound_durability_hook: std::sync::OnceLock::new(),
+            isolated_replay_hook: std::sync::OnceLock::new(),
+            history_notification_hook: std::sync::OnceLock::new(),
+            atomic_signal_store: std::sync::OnceLock::new(),
+            failed_history_notifications: std::sync::Mutex::new(HashSet::new()),
             retry_admission: std::sync::OnceLock::new(),
             chatstate_handlers: Arc::new(RwLock::new(Vec::new())),
             pdo_pending_requests: cache_config.pdo_pending_requests.build_with_ttl(),
@@ -569,14 +601,40 @@ impl Client {
         // below would also count a final pass that never reconnects (a user
         // disconnect() flips is_running while the branch runs).
         let mut first_connect = true;
+        let mut reconnect_attempt = 0u32;
         while self.is_running.load(Ordering::Relaxed) {
             if !first_connect {
+                reconnect_attempt = reconnect_attempt.saturating_add(1);
+                self.core.event_bus.dispatch(Event::ReconnectProgress(
+                    crate::types::events::ReconnectProgress {
+                        lifecycle_sequence: self.lifecycle_event_sequence.fetch_add(1, Ordering::SeqCst) + 1,
+                        attempt: reconnect_attempt,
+                        stage: crate::types::events::ReconnectStage::Connecting,
+                        retry_in_ms: None,
+                    },
+                ));
                 self.stats.record_reconnect();
             }
             first_connect = false;
             self.expected_disconnect.store(false, Ordering::Relaxed);
 
+            let connect_started_ms = wacore::time::now_millis();
+
             if let Err(connect_err) = self.connect().await {
+                self.core.event_bus.dispatch(Event::LifecycleObservation(
+                    crate::types::events::LifecycleObservation {
+                        lifecycle_sequence: self.lifecycle_event_sequence.fetch_add(1, Ordering::SeqCst) + 1,
+                        attempt: reconnect_attempt,
+                        phase: crate::types::events::LifecycleObservationPhase::Connect,
+                        category: connect_observation_category(&connect_err),
+                        elapsed_ms: wacore::time::now_millis().saturating_sub(connect_started_ms).max(0) as u64,
+                        retry_in_ms: None,
+                        expected_disconnect: self.expected_disconnect.load(Ordering::Relaxed),
+                        intentional_reconnect: self.intentional_reconnect.load(Ordering::Relaxed),
+                        auto_reconnect_enabled: self.enable_auto_reconnect.load(Ordering::Relaxed),
+                        supervisor_running: self.is_running.load(Ordering::Relaxed),
+                    },
+                ));
                 wacore::telemetry::connect("fail");
                 let is_transient = matches!(
                     &connect_err,
@@ -589,7 +647,22 @@ impl Client {
                 }
             } else {
                 wacore::telemetry::connect("ok");
+                let read_started_ms = wacore::time::now_millis();
                 let loop_result = self.read_messages_loop().await;
+                self.core.event_bus.dispatch(Event::LifecycleObservation(
+                    crate::types::events::LifecycleObservation {
+                        lifecycle_sequence: self.lifecycle_event_sequence.fetch_add(1, Ordering::SeqCst) + 1,
+                        attempt: reconnect_attempt,
+                        phase: crate::types::events::LifecycleObservationPhase::ReadLoop,
+                        category: read_observation_category(&loop_result),
+                        elapsed_ms: wacore::time::now_millis().saturating_sub(read_started_ms).max(0) as u64,
+                        retry_in_ms: None,
+                        expected_disconnect: self.expected_disconnect.load(Ordering::Relaxed),
+                        intentional_reconnect: self.intentional_reconnect.load(Ordering::Relaxed),
+                        auto_reconnect_enabled: self.enable_auto_reconnect.load(Ordering::Relaxed),
+                        supervisor_running: self.is_running.load(Ordering::Relaxed),
+                    },
+                ));
                 // Consume intentional_reconnect on EVERY exit, reading it AFTER the loop
                 // ends (reconnect() sets it while the loop runs, then tears down via the
                 // shutdown signal — the Expected path). Consuming it only on some paths
@@ -600,7 +673,7 @@ impl Client {
                 // reason distinguishes a routine server recycle from a real failure so
                 // consumers don't have to.
                 let unexpected_disconnect = match loop_result {
-                    Ok(node_io::ReadLoopExit::Expected) => {
+                    Ok(node_io::ReadLoopExit::ExpectedShutdownSignal | node_io::ReadLoopExit::ExpectedAfterFrame | node_io::ReadLoopExit::ExpectedTransportClose | node_io::ReadLoopExit::ExpectedTransportChannelClosed) => {
                         debug!("Message loop exited gracefully (expected disconnect).");
                         None
                     }
@@ -633,6 +706,7 @@ impl Client {
                 if let Some(reason) = unexpected_disconnect {
                     self.core.event_bus.dispatch(Event::Disconnected(
                         crate::types::events::Disconnected::builder()
+                            .lifecycle_sequence(self.lifecycle_event_sequence.fetch_add(1, Ordering::SeqCst) + 1)
                             .reason(reason)
                             .build(),
                     ));
@@ -669,6 +743,14 @@ impl Client {
             // algo: { type: "fibonacci", first: 1000, second: 1000 }
             // jitter: 0.1, max: 9e5
             let delay = fibonacci_backoff(error_count);
+            self.core.event_bus.dispatch(Event::ReconnectProgress(
+                crate::types::events::ReconnectProgress {
+                    lifecycle_sequence: self.lifecycle_event_sequence.fetch_add(1, Ordering::SeqCst) + 1,
+                    attempt: reconnect_attempt.saturating_add(1),
+                    stage: crate::types::events::ReconnectStage::WaitingBackoff,
+                    retry_in_ms: Some(delay.as_millis().min(u64::MAX as u128) as u64),
+                },
+            ));
             info!(
                 "Will attempt to reconnect in {:?} (attempt {})",
                 delay,
@@ -1397,6 +1479,52 @@ impl Client {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn watchdog_markers_serialize_only_allowlisted_diagnostics() {
+        use crate::types::events::{CriticalSyncPhase, LifecycleWatchdog, LifecycleWatchdogSource};
+        let marker = LifecycleWatchdog { lifecycle_sequence: 1, source: LifecycleWatchdogSource::CriticalAppStateSyncDeadline, generation: 2, elapsed_ms: 180_000, initial_full_sync: Some(true), push_name_missing: Some(false), phase: Some(CriticalSyncPhase::KeyShareGrace) };
+        let value = serde_json::to_value(&marker).unwrap();
+        assert_eq!(value["source"], "critical_app_state_sync_deadline");
+        assert_eq!(value["phase"], "key_share_grace");
+        assert_eq!(value.as_object().unwrap().len(), 7);
+        assert_eq!(serde_json::to_value(CriticalSyncPhase::CriticalCollectionsBatch).unwrap(), "critical_collections_batch");
+        assert_eq!(serde_json::to_value(LifecycleWatchdogSource::KeepaliveDeadSocket).unwrap(), "keepalive_dead_socket");
+    }
+
+    #[test]
+    fn lifecycle_observation_categories_are_allowlisted() {
+        use crate::types::events::LifecycleObservationCategory as C;
+        assert_eq!(connect_observation_category(&ConnectError::AlreadyConnected), C::AlreadyConnected);
+        assert_eq!(connect_observation_category(&ConnectError::Transport(anyhow::anyhow!("secret"))), C::Transport);
+        assert_eq!(read_observation_category(&Err(node_io::ReadLoopError::NotStarted("secret"))), C::ReadNotStarted);
+        assert_eq!(read_observation_category(&Err(node_io::ReadLoopError::ChannelClosed)), C::ReadChannelClosed);
+        let event = crate::types::events::LifecycleObservation {
+            lifecycle_sequence: 2, attempt: 1,
+            phase: crate::types::events::LifecycleObservationPhase::Connect,
+            category: C::Transport, elapsed_ms: 5, retry_in_ms: None,
+            expected_disconnect: false, intentional_reconnect: false,
+            auto_reconnect_enabled: true, supervisor_running: true,
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(json.contains("transport"));
+        assert!(!json.contains("secret"));
+    }
+
+    #[test]
+    fn expected_read_loop_exits_remain_distinct_and_safe_to_serialize() {
+        use crate::types::events::LifecycleObservationCategory as C;
+        for (exit, expected, label) in [
+            (node_io::ReadLoopExit::ExpectedShutdownSignal, C::ExpectedShutdownSignal, "expected_shutdown_signal"),
+            (node_io::ReadLoopExit::ExpectedAfterFrame, C::ExpectedAfterFrame, "expected_after_frame"),
+            (node_io::ReadLoopExit::ExpectedTransportClose, C::ExpectedTransportClose, "expected_transport_close"),
+            (node_io::ReadLoopExit::ExpectedTransportChannelClosed, C::ExpectedTransportChannelClosed, "expected_transport_channel_closed"),
+        ] {
+            let category = read_observation_category(&Ok(exit));
+            assert_eq!(category, expected);
+            assert_eq!(serde_json::to_string(&category).unwrap(), format!("\"{label}\""));
+        }
+    }
 
     #[tokio::test]
     async fn wait_for_socket_resolves_immediately_once_connected() {

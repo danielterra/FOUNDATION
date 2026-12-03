@@ -8,11 +8,15 @@
   import WidgetContainer from './WidgetContainer.svelte';
   import { invokeHubRead } from '#lib/ontologyReadRequests';
   import { whatsappStatusPresentation } from '#lib/whatsappStatusPresentation';
+  import { createWhatsAppIdentityLoader, identityLabel, type WhatsAppConversationIdentity } from '#lib/whatsappConversationIdentities';
+  import { mergeWhatsAppImportProgress, whatsappImportPresentation } from '#lib/whatsappImportPresentation';
 
   type SessionSnapshot = {
     state?: string;
     qrCode?: string | null;
     qrExpiresAt?: string | null;
+    phoneNumber?: string | null;
+    phoneNumberAvailability?: string;
     historySync?: Record<string, unknown>;
   };
 
@@ -38,6 +42,7 @@
     rateStatus?: string;
     rateWindowSeconds?: number;
     activeConversationLabel?: string | null;
+    activeConversationCount?: number;
     activeConversationDiscoveredCount?: number | null;
     mediaFailures?: number;
     snapshotTx?: number;
@@ -81,9 +86,17 @@
 
   const PAGE_SIZE = 20;
   let hub = $state<HubSnapshot>({});
-  let session = $state<SessionSnapshot>({ state: 'disconnected' });
+  let session = $state<SessionSnapshot>({});
   let conversations = $state<ConversationSummary[]>([]);
   let profileImages = $state<Record<string, ProfileImage>>({});
+  let conversationIdentities = $state<Record<string, WhatsAppConversationIdentity>>({});
+  let identityLoadError = $state(false);
+  let identityRealtimeDegraded = $state(false);
+  const identityLoader = createWhatsAppIdentityLoader((values, error, degraded) => {
+    conversationIdentities = values;
+    identityLoadError = error;
+    identityRealtimeDegraded = degraded;
+  });
   let statuses = $state<StatusSummary[]>([]);
   let failedStatusImages = $state<Record<string, boolean>>({});
   let collectionSnapshotTx = $state<number | null>(null);
@@ -92,6 +105,10 @@
   let conversationHasMore = $state(false);
   let statusHasMore = $state(false);
   let qrImage = $state('');
+  let connectionSnapshotLoaded = $state(false);
+  let connectionSnapshotLoading = $state(true);
+  let connectionSnapshotError = $state('');
+  let connectionSnapshotRequestId = 0;
   let loading = $state(true);
   let loadingMoreConversations = $state(false);
   let loadingMoreStatuses = $state(false);
@@ -99,11 +116,12 @@
   let loadingStatuses = $state(false);
   let conversationLoadError = $state(false);
   let statusLoadError = $state(false);
+  let hubLoadError = $state(false);
   let conversationPageError = $state(false);
   let statusPageError = $state(false);
   let busy = $state(false);
   let errorMessage = $state('');
-  let errorAction = $state<'refresh' | 'connect' | 'regenerate_qr' | 'disconnect'>('refresh');
+  let errorAction = $state<'refresh' | 'connect' | 'regenerate_qr' | 'disconnect' | 'cancel'>('refresh');
   let snapshotLoaded = $state(false);
   let currentTime = $state(Date.now());
   let unlisteners: UnlistenFn[] = [];
@@ -111,16 +129,46 @@
   let clockTimer: ReturnType<typeof setInterval> | undefined;
   let mounted = false;
   let generation = 0;
+  let hubSnapshotRevision = 0;
+  let sessionStateRevision = 0;
+  let connectionAction = $state<'connect' | 'cancel' | 'disconnect' | null>(null);
+  let connectionActionRevision = 0;
   let refreshInFlight: Promise<void> | null = null;
   let refreshRequested = false;
   const INITIAL_LOAD_TIMEOUT_MS = 15_000;
 
-  const connectionState = $derived(hub.connectionState ?? session.state ?? 'disconnected');
+  const connectionState = $derived(session.state ?? 'unknown');
+  const visibleConnectionState = $derived(
+    connectionAction === 'cancel'
+      ? 'canceling'
+      : connectionAction === 'disconnect'
+        ? 'disconnecting'
+        : connectionAction === 'connect' && connectionState === 'disconnected'
+        ? 'connecting'
+        : connectionState
+  );
+  const connectionAttemptActive = $derived(
+    visibleConnectionState === 'connecting' || visibleConnectionState === 'reconnecting' || visibleConnectionState === 'restoring' ||
+    visibleConnectionState === 'canceling' || visibleConnectionState === 'disconnecting'
+  );
+  const connectedPhoneLabel = $derived.by(() => {
+    const hasConnectionIdentity = session.phoneNumberAvailability !== undefined;
+    const phoneNumber = hasConnectionIdentity ? session.phoneNumber : hub.phoneNumber;
+    const availability = hasConnectionIdentity ? session.phoneNumberAvailability : hub.phoneNumberAvailability;
+    if (availability === 'available' && phoneNumber && /^\+[1-9]\d{1,14}$/.test(phoneNumber)) {
+      return phoneNumber;
+    }
+    return null;
+  });
+  const headerAccountLabel = $derived(
+    connectionState === 'connected' && connectedPhoneLabel ? connectedPhoneLabel : 'WhatsApp'
+  );
   const qrExpired = $derived(
     connectionState === 'awaiting_qr' && Boolean(session.qrExpiresAt) &&
     Date.parse(session.qrExpiresAt as string) <= currentTime
   );
   const importedCount = $derived(hub.importedMessageCount ?? 0);
+  const importPresentation = $derived(whatsappImportPresentation(hub.importState, hub.importPhase, hub.activeConversationCount));
 
   function parseResult<T>(value: unknown): T {
     return (typeof value === 'string' ? JSON.parse(value) : value) as T;
@@ -140,34 +188,71 @@
     }
   }
 
-  async function applySession(next: SessionSnapshot) {
-    session = next;
+  async function applySession(next: SessionSnapshot, expectedRevision?: number) {
+    if (expectedRevision !== undefined && expectedRevision !== sessionStateRevision) return;
+    sessionStateRevision += 1;
+    const revision = sessionStateRevision;
+    const confirmedState = isConfirmedConnectionState(next.state) ? next.state : session.state;
+    session = next.phoneNumberAvailability === undefined
+      ? { ...session, ...next, state: confirmedState, phoneNumber: session.phoneNumber, phoneNumberAvailability: session.phoneNumberAvailability }
+      : { ...session, ...next, state: confirmedState };
+    connectionSnapshotLoaded = isConfirmedConnectionState(confirmedState);
+    connectionSnapshotError = '';
     if (!next.qrCode) {
       qrImage = '';
       return;
     }
     try {
-      qrImage = await QRCode.toDataURL(next.qrCode, { errorCorrectionLevel: 'M', margin: 2, width: 280 });
+      const image = await QRCode.toDataURL(next.qrCode, { errorCorrectionLevel: 'M', margin: 2, width: 280 });
+      if (revision === sessionStateRevision) qrImage = image;
     } catch {
-      qrImage = '';
-      errorMessage = 'Não foi possível exibir o QR code. Tente gerar outro.';
+      if (revision === sessionStateRevision) {
+        qrImage = '';
+        errorMessage = 'Não foi possível exibir o QR code. Tente gerar outro.';
+      }
+    }
+  }
+
+  async function refreshConnectionSnapshot() {
+    const requestId = ++connectionSnapshotRequestId;
+    const sessionRevisionAtStart = sessionStateRevision;
+    connectionSnapshotLoading = !connectionSnapshotLoaded;
+    connectionSnapshotError = '';
+    try {
+      const value = await withRequestTimeout(invoke<unknown>('whatsapp__get_connection_snapshot'));
+      if (!mounted || requestId !== connectionSnapshotRequestId) return;
+      await applySession(parseResult<SessionSnapshot>(value), sessionRevisionAtStart);
+      if (mounted && requestId === connectionSnapshotRequestId && !connectionSnapshotLoaded) {
+        connectionSnapshotError = 'O estado da conexão ainda não foi confirmado.';
+      }
+    } catch (error) {
+      if (!mounted || requestId !== connectionSnapshotRequestId) return;
+      console.error('Failed to load WhatsApp connection snapshot', error);
+      connectionSnapshotError = error instanceof Error && error.message === 'timeout'
+        ? 'A conexão do WhatsApp demorou para responder.'
+        : 'Não foi possível verificar a conexão do WhatsApp.';
+    } finally {
+      if (mounted && requestId === connectionSnapshotRequestId) connectionSnapshotLoading = false;
     }
   }
 
   async function loadFirstPages(requestGeneration = ++generation) {
     errorMessage = '';
-    const [snapshotValue, sessionValue] = await Promise.all([
-      withRequestTimeout(invokeHubRead<unknown>('whatsapp__get_hub_snapshot')),
-      withRequestTimeout(invokeHubRead<unknown>('whatsapp__get_status')),
-    ]);
+    hubLoadError = false;
+    loadingConversations = true;
+    loadingStatuses = true;
+    const hubRevisionAtStart = hubSnapshotRevision;
+    const snapshotValue = await withRequestTimeout(invokeHubRead<unknown>('whatsapp__get_hub_snapshot'));
     if (!mounted || requestGeneration !== generation) return;
-    hub = parseResult<HubSnapshot>(snapshotValue);
-    await applySession(parseResult<SessionSnapshot>(sessionValue));
+    if (hubRevisionAtStart === hubSnapshotRevision) {
+      hub = parseResult<HubSnapshot>(snapshotValue);
+    }
     snapshotLoaded = true;
 
-    const confirmedConnectionState = hub.connectionState ?? session.state ?? 'disconnected';
+    const confirmedConnectionState = session.state ?? 'unknown';
     if (confirmedConnectionState !== 'connected') {
       conversations = [];
+      identityLoader.setTargets([]);
       statuses = [];
       conversationCursor = null;
       statusCursor = null;
@@ -200,6 +285,7 @@
       ));
       if (!mounted || requestGeneration !== generation) return;
       conversations = page.items ?? [];
+      identityLoader.setTargets(conversations.map(item => item.iri));
       profileImages = {};
       void loadProfileImages(conversations, requestGeneration);
       conversationCursor = page.nextCursor ?? null;
@@ -269,13 +355,26 @@
     errorAction = 'refresh';
     const request = (async () => {
       try {
-        await loadFirstPages(requestGeneration);
+        await refreshConnectionSnapshot();
+        if (!mounted || requestGeneration !== generation) return;
+        if (connectionState === 'connected') {
+          await loadFirstPages(requestGeneration);
+        } else {
+          snapshotLoaded = true;
+          hubLoadError = false;
+          loadingConversations = false;
+          loadingStatuses = false;
+          conversations = [];
+          statuses = [];
+        }
       } catch (error) {
         if (mounted && requestGeneration === generation) {
           console.error('Failed to load WhatsApp hub snapshot', error);
-          errorMessage = error instanceof Error && error.message === 'timeout'
-            ? 'O painel do WhatsApp demorou para responder.'
-            : 'Não foi possível carregar os dados do WhatsApp.';
+          hubLoadError = true;
+          loadingConversations = false;
+          loadingStatuses = false;
+          conversationLoadError = true;
+          statusLoadError = true;
         }
       } finally {
         if (mounted && requestGeneration === generation) loading = false;
@@ -295,7 +394,8 @@
   }
 
   async function retryConversations() {
-    if (loadingConversations || !hub.snapshotTx) return;
+    if (loadingConversations) return;
+    if (!hub.snapshotTx) { void refresh(); return; }
     loadingConversations = true;
     conversationLoadError = false;
     conversationPageError = false;
@@ -304,7 +404,8 @@
   }
 
   async function retryStatuses() {
-    if (loadingStatuses || !hub.snapshotTx) return;
+    if (loadingStatuses) return;
+    if (!hub.snapshotTx) { void refresh(); return; }
     loadingStatuses = true;
     statusLoadError = false;
     statusPageError = false;
@@ -333,6 +434,7 @@
       const existing = new Set(conversations.map(item => item.iri));
       const added = (page.items ?? []).filter(item => !existing.has(item.iri));
       conversations = [...conversations, ...added];
+      identityLoader.setTargets(conversations.map(item => item.iri));
       void loadProfileImages(added, generation);
       conversationCursor = page.nextCursor ?? null;
       conversationHasMore = Boolean(page.hasMore);
@@ -369,47 +471,105 @@
   }
 
   async function connect() {
+    const actionRevision = ++connectionActionRevision;
+    const sessionRevisionAtStart = sessionStateRevision;
+    connectionAction = 'connect';
     busy = true;
     errorMessage = '';
     try {
-      await applySession(parseResult<SessionSnapshot>(await invoke<unknown>('whatsapp__connect')));
+      const result = await invoke<unknown>('whatsapp__connect');
+      if (actionRevision !== connectionActionRevision) return;
+      await applySession(parseResult<SessionSnapshot>(result), sessionRevisionAtStart);
       scheduleRefresh();
     } catch (error) {
+      if (actionRevision !== connectionActionRevision) return;
       console.error('Failed to start WhatsApp connection', error);
       errorMessage = 'Não foi possível iniciar a conexão. Tente novamente.';
       errorAction = 'connect';
-      session = { state: 'error' };
+      await applySession({ state: 'error' }, sessionRevisionAtStart);
     } finally {
-      busy = false;
+      if (actionRevision === connectionActionRevision) {
+        busy = false;
+        connectionAction = null;
+      }
+    }
+  }
+
+  async function retryRestore() {
+    const actionRevision = ++connectionActionRevision;
+    const sessionRevisionAtStart = sessionStateRevision;
+    busy = true;
+    errorMessage = '';
+    try {
+      const result = await invoke<unknown>('whatsapp__retry_restore');
+      if (actionRevision === connectionActionRevision) await applySession(parseResult<SessionSnapshot>(result), sessionRevisionAtStart);
+    } catch (error) {
+      console.error('Failed to retry WhatsApp session verification', error);
+      if (actionRevision === connectionActionRevision) await refreshConnectionSnapshot();
+    } finally {
+      if (actionRevision === connectionActionRevision) busy = false;
+    }
+  }
+
+  async function cancelConnectAttempt() {
+    if (!['connecting', 'reconnecting', 'awaiting_qr', 'cancel_failed'].includes(connectionState) || connectionAction === 'cancel' || connectionAction === 'disconnect') return;
+    const actionRevision = ++connectionActionRevision;
+    const sessionRevisionAtStart = sessionStateRevision;
+    connectionAction = 'cancel';
+    busy = true;
+    errorMessage = '';
+    try {
+      await applySession(parseResult<SessionSnapshot>(await invoke<unknown>('whatsapp__cancel_connect_attempt')), sessionRevisionAtStart);
+      scheduleRefresh();
+    } catch (error) {
+      console.error('Failed to cancel WhatsApp connection attempt', error);
+      errorMessage = 'Não foi possível cancelar a tentativa. Tente novamente.';
+      errorAction = 'cancel';
+    } finally {
+      if (actionRevision === connectionActionRevision) {
+        busy = false;
+        connectionAction = null;
+      }
     }
   }
 
   async function regenerateQr() {
+    const actionRevision = ++connectionActionRevision;
+    const sessionRevisionAtStart = sessionStateRevision;
     busy = true;
     errorMessage = '';
     try {
-      await applySession(parseResult<SessionSnapshot>(await invoke<unknown>('whatsapp__regenerate_qr')));
+      const result = await invoke<unknown>('whatsapp__regenerate_qr');
+      if (actionRevision !== connectionActionRevision) return;
+      await applySession(parseResult<SessionSnapshot>(result), sessionRevisionAtStart);
     } catch (error) {
+      if (actionRevision !== connectionActionRevision) return;
       console.error('Failed to regenerate WhatsApp QR code', error);
       errorMessage = 'Não foi possível gerar outro QR code. Tente novamente.';
       errorAction = 'regenerate_qr';
     } finally {
-      busy = false;
+      if (actionRevision === connectionActionRevision) busy = false;
     }
   }
 
   async function disconnect() {
+    if (connectionAction === 'disconnect') return;
+    const actionRevision = ++connectionActionRevision;
+    const sessionRevisionAtStart = sessionStateRevision;
+    connectionAction = 'disconnect';
     busy = true;
     errorMessage = '';
     try {
-      await applySession(parseResult<SessionSnapshot>(await invoke<unknown>('whatsapp__disconnect')));
+      await applySession(parseResult<SessionSnapshot>(await invoke<unknown>('whatsapp__disconnect')), sessionRevisionAtStart);
       scheduleRefresh();
     } catch (error) {
       console.error('Failed to disconnect WhatsApp', error);
-      errorMessage = 'Não foi possível desconectar. Tente novamente.';
+      errorMessage = 'Não foi possível concluir a desconexão. Tente novamente.';
       errorAction = 'disconnect';
+      await applySession({ state: 'disconnect_failed' }, sessionRevisionAtStart);
     } finally {
       busy = false;
+      if (actionRevision === connectionActionRevision) connectionAction = null;
     }
   }
 
@@ -420,30 +580,15 @@
 
   function stateLabel(state: string | undefined) {
     const labels: Record<string, string> = {
-      disconnected: 'Desconectado', connecting: 'Iniciando conexão', awaiting_qr: 'Aguardando leitura do QR',
-      connected: 'Conectado', reconnecting: 'Reconectando', revoked: 'Acesso revogado', error: 'Falha na conexão',
+      disconnected: 'Desconectado', connecting: 'Iniciando conexão', canceling: 'Cancelando conexão', cancel_failed: 'Falha ao cancelar',
+      disconnecting: 'Desconectando', disconnect_failed: 'Falha ao desconectar', awaiting_qr: 'Aguardando leitura do QR', connected: 'Conectado',
+      reconnecting: 'Reconectando', restoring: 'Inicializando', restore_failed: 'Falha ao verificar conexão', revoked: 'Acesso revogado', error: 'Falha na conexão',
     };
     return labels[state ?? ''] ?? 'Estado indisponível';
   }
 
-  function importLabel(state: string | undefined) {
-    const labels: Record<string, string> = {
-      idle: 'Importação em espera', processing: 'Importando mensagens', importing: 'Importando mensagens',
-      interrupted: 'Importação interrompida', completed: 'Histórico disponível sincronizado',
-      incomplete: 'Histórico ainda em descoberta', failed: 'Falha na importação',
-    };
-    return labels[state ?? ''] ?? 'Importação em espera';
-  }
-
-  function importPhaseLabel(phase: string | undefined) {
-    const labels: Record<string, string> = {
-      discovering_conversations: 'Descobrindo conversas',
-      discovering_history: 'Descobrindo histórico',
-      importing_messages: 'Importando mensagens',
-      idle: 'Sem atividade',
-      waiting: 'Aguardando novas mensagens',
-    };
-    return labels[phase ?? ''] ?? '';
+  function isConfirmedConnectionState(state: string | undefined): state is string {
+    return ['disconnected', 'connecting', 'canceling', 'cancel_failed', 'disconnecting', 'disconnect_failed', 'awaiting_qr', 'connected', 'reconnecting', 'restoring', 'restore_failed', 'revoked', 'error'].includes(state ?? '');
   }
 
   function coverageLabel(state: string | null | undefined) {
@@ -462,7 +607,6 @@
   onMount(() => {
     mounted = true;
     clockTimer = setInterval(() => { currentTime = Date.now(); }, 1000);
-    void refresh();
     const setup = async () => {
       const listeners = await Promise.allSettled([
         listen<unknown>('whatsapp:status', event => {
@@ -472,15 +616,14 @@
         listen<unknown>('whatsapp:qr', event => void applySession(parseResult<SessionSnapshot>(event.payload))),
         listen<unknown>('whatsapp:history-sync', event => {
           const progress = parseResult<Record<string, unknown>>(event.payload);
-          hub = {
-            ...hub,
-            importState: String(progress.state ?? hub.importState),
-            importedMessageCount: Number(progress.importedMessageCount ?? hub.importedMessageCount ?? 0),
-            pendingMessageCount: Number(progress.pendingMessageCount ?? hub.pendingMessageCount ?? 0),
-          };
+          hubSnapshotRevision += 1;
+          hub = mergeWhatsAppImportProgress(hub, progress);
           scheduleRefresh();
         }),
-        listen('whatsapp:messages-imported', scheduleRefresh),
+        listen('whatsapp:messages-imported', () => {
+          hubSnapshotRevision += 1;
+          scheduleRefresh();
+        }),
       ]);
       const activeListeners = listeners.flatMap(result => result.status === 'fulfilled' ? [result.value] : []);
       if (mounted) unlisteners = activeListeners;
@@ -488,6 +631,7 @@
       for (const result of listeners) {
         if (result.status === 'rejected') console.error('Failed to subscribe to WhatsApp updates', result.reason);
       }
+      if (mounted) void refresh();
     };
     void setup().catch(error => {
       console.error('Failed to subscribe to WhatsApp updates', error);
@@ -501,57 +645,103 @@
     if (clockTimer) clearInterval(clockTimer);
     unlisteners.forEach(unlisten => unlisten());
     unlisteners = [];
+    identityLoader.destroy();
   });
 </script>
 
 <div class="whatsapp-hub-widget">
 <WidgetContainer
   iconSrc={`data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#${siWhatsapp.hex}" d="${siWhatsapp.path}"/></svg>`)}`}
-  title="WhatsApp"
-  showTitle={false}
+  title={headerAccountLabel}
   {windowState}
   {onWindowStateChange}
   canOpenInspector={false}
   canCopyId={false}
   canClose={false}
 >
-  {#snippet headerExtra()}
-    {#if snapshotLoaded}
-      <!-- svelte-ignore a11y_no_noninteractive_tabindex: a região rolável precisa receber foco para navegação pelo teclado. -->
-      <div class="connection-header" role="region" aria-label="Estado da conexão do WhatsApp" tabindex="0">
-        <div class="connection-state">
-          {#if connectionState === 'connected'}<span class="phone-number">{hub.phoneNumber || (hub.phoneNumberAvailability === 'unavailable' ? 'Número indisponível nesta conexão' : 'Número não informado')}</span>{/if}
-          <span class="state-dot" class:connected={connectionState === 'connected'} class:failed={connectionState === 'error' || connectionState === 'revoked'} aria-hidden="true"></span><span>{stateLabel(connectionState)}</span>
-          {#if connectionState === 'connected'}
-            <Button variant="ghost" size="icon-touch" title="Desconectar WhatsApp" aria-label="Desconectar WhatsApp" onclick={disconnect} disabled={busy}><span class="material-symbols-outlined" aria-hidden="true">link_off</span></Button>
-          {/if}
-        </div>
-        {#if connectionState === 'connected'}
-          <span class="semantic-metadata">{importedCount.toLocaleString()} mensagens</span>
+  <div class="hub-content" aria-busy={loading || connectionSnapshotLoading}>
+    {#if !connectionSnapshotLoaded}
+      <section class="connection-section" aria-label="Conexão do WhatsApp">
+        {#if connectionSnapshotError}
+          <div class="load-error" role="alert"><span>{connectionSnapshotError}</span><Button variant="outline" onclick={refresh} disabled={loading}><span class="material-symbols-outlined" aria-hidden="true">refresh</span>Tentar novamente</Button></div>
+        {:else}
+          <p class="state-message" role="status"><span class="material-symbols-outlined loading-icon" aria-hidden="true">progress_activity</span>Verificando a conexão do WhatsApp…</p>
         {/if}
-      </div>
-    {/if}
-  {/snippet}
-  <div class="hub-content" aria-busy={loading}>
-    {#if !snapshotLoaded && loading}
-      <p class="state-message" role="status"><span class="material-symbols-outlined loading-icon" aria-hidden="true">progress_activity</span>Carregando estado e histórico do WhatsApp…</p>
-    {:else if !snapshotLoaded}
-      <div class="load-error" role="alert"><span>{errorMessage || 'Não foi possível verificar a conexão do WhatsApp.'}</span><Button variant="outline" onclick={refresh} disabled={loading}><span class="material-symbols-outlined" aria-hidden="true">refresh</span>Tentar novamente</Button></div>
+      </section>
     {:else}
-      <section class="connection-section" aria-label="Conexão e importação do WhatsApp">
+      <section class="connection-section" aria-label="Conexão do WhatsApp">
+        <div class="connection-status-row hud-corners">
+          <span class="connection-state-status" role="status" aria-live="polite" aria-atomic="true" aria-busy={connectionAttemptActive}>
+            {#if connectionAttemptActive}
+              <span class="material-symbols-outlined loading-icon" aria-hidden="true">progress_activity</span>
+            {:else}
+              <span class="state-dot" class:connected={connectionState === 'connected'} class:failed={connectionState === 'error' || connectionState === 'revoked' || connectionState === 'disconnect_failed' || connectionState === 'restore_failed'} aria-hidden="true"></span>
+            {/if}
+            <span>{stateLabel(visibleConnectionState)}</span>
+          </span>
+          <div class="connection-actions">
+            {#if visibleConnectionState === 'canceling' || visibleConnectionState === 'disconnecting'}
+              <!-- Wait for the service before enabling another action. -->
+            {:else if connectionState === 'cancel_failed'}
+              <Button variant="outline" onclick={cancelConnectAttempt} disabled={connectionAction === 'cancel' || connectionAction === 'disconnect'}>
+                <span class="material-symbols-outlined" aria-hidden="true">refresh</span>Tentar cancelar novamente
+              </Button>
+            {:else if connectionState === 'disconnect_failed'}
+              <Button variant="outline" onclick={disconnect} disabled={busy}>
+                <span class="material-symbols-outlined" aria-hidden="true">refresh</span>Tentar desconectar novamente
+              </Button>
+            {:else if connectionState === 'connected'}
+              <Button variant="outline" onclick={disconnect} disabled={busy}>
+                <span class="material-symbols-outlined" aria-hidden="true">link_off</span>Desconectar
+              </Button>
+            {:else if visibleConnectionState === 'awaiting_qr'}
+              <Button variant="outline" onclick={regenerateQr} disabled={busy}>
+                <span class="material-symbols-outlined" aria-hidden="true">refresh</span>Gerar novo QR
+              </Button>
+              <Button variant="outline" onclick={cancelConnectAttempt} disabled={connectionAction === 'cancel' || connectionAction === 'disconnect'}>
+                <span class="material-symbols-outlined" aria-hidden="true">close</span>Cancelar
+              </Button>
+            {:else if visibleConnectionState === 'connecting' || visibleConnectionState === 'reconnecting'}
+              <Button variant="outline" onclick={cancelConnectAttempt} disabled={!['connecting', 'reconnecting'].includes(connectionState) || connectionAction === 'cancel' || connectionAction === 'disconnect'}>
+                <span class="material-symbols-outlined" aria-hidden="true">close</span>Cancelar
+              </Button>
+            {:else if connectionState === 'restore_failed'}
+              <Button variant="outline" onclick={retryRestore} disabled={busy}><span class="material-symbols-outlined" aria-hidden="true">refresh</span>Verificar novamente</Button>
+            {:else if connectionState === 'error' || connectionState === 'revoked'}
+              <Button onclick={connect} disabled={busy || loading}>
+                <span class="material-symbols-outlined" aria-hidden="true">refresh</span>Tentar novamente
+              </Button>
+            {:else if connectionState === 'disconnected'}
+              <Button onclick={connect} disabled={busy || loading}>
+                <span class="material-symbols-outlined" aria-hidden="true">qr_code_2</span>Conectar WhatsApp
+              </Button>
+            {/if}
+          </div>
+        </div>
+        {#if connectionSnapshotError}<div class="load-error" role="alert"><span>{connectionSnapshotError}</span><Button variant="outline" onclick={refresh} disabled={loading}><span class="material-symbols-outlined" aria-hidden="true">refresh</span>Atualizar</Button></div>{/if}
         {#if connectionState === 'connected'}
-          <section class="import-summary hud-corners" aria-label="Importação do WhatsApp">
-            <span class="material-symbols-outlined" class:loading-icon={hub.importState === 'processing' || hub.importState === 'importing'} aria-hidden="true">sync</span>
-            <div class="import-details">
-              <div>{importLabel(hub.importState)}{#if hub.importState === 'processing' || hub.importState === 'importing'} <span class="import-rate">({hub.rateStatus === 'calculating' || hub.messagesPerMinute == null ? 'calculando velocidade' : `${Math.round(hub.messagesPerMinute).toLocaleString()}/min`})</span>{/if}</div>
-              {#if importPhaseLabel(hub.importPhase)}<span class="semantic-metadata">{importPhaseLabel(hub.importPhase)}</span>{/if}
-              <span class="import-pending">{(hub.pendingMessageCount ?? 0).toLocaleString()} mensagens pendentes</span>
-              {#if hub.activeConversationLabel}<span>Conversa em importação: {hub.activeConversationLabel}{#if hub.activeConversationDiscoveredCount != null} · {hub.activeConversationDiscoveredCount.toLocaleString()} mensagens encontradas{/if}</span>{/if}
-            </div>
-          </section>
+          {#if !snapshotLoaded}
+            <section class="import-summary hud-corners" aria-label="Importação do WhatsApp" aria-busy={!hubLoadError}>
+              <span class="material-symbols-outlined loading-icon" aria-hidden="true">{hubLoadError ? 'error' : 'progress_activity'}</span>
+              <div class="import-details">
+                <div>{hubLoadError ? 'Não foi possível carregar o resumo da importação.' : 'Carregando resumo da importação…'}</div>
+                {#if hubLoadError}<Button variant="outline" size="sm" onclick={refresh} disabled={loading}><span class="material-symbols-outlined" aria-hidden="true">refresh</span>Tentar novamente</Button>{/if}
+              </div>
+            </section>
+          {:else}
+            <section class="import-summary hud-corners" aria-label="Importação do WhatsApp">
+              <span class="material-symbols-outlined" class:loading-icon={importPresentation.active} aria-hidden="true">{importPresentation.icon}</span>
+              <div class="import-details">
+                <div>{importPresentation.label}{#if importPresentation.active} <span class="import-rate">({hub.rateStatus === 'calculating' || hub.messagesPerMinute == null ? 'calculando velocidade' : `${Math.round(hub.messagesPerMinute).toLocaleString()}/min`})</span>{/if}</div>
+                {#if importPresentation.phaseLabel}<span class="semantic-metadata">{importPresentation.phaseLabel}</span>{/if}
+                <span class="import-pending">{(hub.pendingMessageCount ?? 0).toLocaleString()} mensagens pendentes</span>
+                {#if importPresentation.showConversation && hub.activeConversationLabel}<span>Conversa em importação: {hub.activeConversationLabel}{#if hub.activeConversationDiscoveredCount != null} · {hub.activeConversationDiscoveredCount.toLocaleString()} mensagens encontradas{/if}</span>{/if}
+              </div>
+            </section>
+          {/if}
         {/if}
 
-        {#if connectionState === 'awaiting_qr' && qrImage && !qrExpired}
+        {#if visibleConnectionState === 'awaiting_qr' && qrImage && !qrExpired}
           <div class="qr-panel hud-corners">
             <div>
               <h3>Leia o QR code com o WhatsApp</h3>
@@ -560,23 +750,13 @@
             </div>
             <img class="qr-image" src={qrImage} alt="QR code para conectar o WhatsApp Web" />
           </div>
-        {:else if connectionState === 'awaiting_qr' && qrExpired}
+        {:else if visibleConnectionState === 'awaiting_qr' && qrExpired}
           <p class="state-message" role="status">O QR code expirou. Gere outro para continuar.</p>
-        {:else if connectionState === 'awaiting_qr'}
+        {:else if visibleConnectionState === 'awaiting_qr'}
           <p class="state-message" role="status"><span class="material-symbols-outlined" aria-hidden="true">progress_activity</span>Preparando o QR code…</p>
         {/if}
 
         {#if errorMessage}<div class="load-error" role="alert"><span>{errorMessage}</span>{#if errorAction === 'refresh'}<Button variant="outline" onclick={refresh} disabled={loading}><span class="material-symbols-outlined" aria-hidden="true">refresh</span>Tentar novamente</Button>{/if}</div>{/if}
-        {#if connectionState !== 'connected'}
-        <div class="connection-actions">
-          {#if connectionState === 'awaiting_qr'}
-            <Button variant="outline" onclick={regenerateQr} disabled={busy}><span class="material-symbols-outlined" aria-hidden="true">refresh</span>Gerar novo QR</Button>
-            <Button variant="outline" onclick={disconnect} disabled={busy}><span class="material-symbols-outlined" aria-hidden="true">close</span>Cancelar</Button>
-          {:else}
-            <Button onclick={connect} disabled={busy || loading}><span class="material-symbols-outlined" aria-hidden="true">{connectionState === 'error' || connectionState === 'revoked' ? 'refresh' : 'qr_code_2'}</span>{busy || connectionState === 'connecting' ? 'Conectando…' : connectionState === 'error' || connectionState === 'revoked' ? 'Tentar conexão novamente' : 'Conectar WhatsApp'}</Button>
-          {/if}
-        </div>
-        {/if}
       </section>
 
         {#if connectionState === 'connected'}
@@ -596,7 +776,8 @@
                         {/if}
                       </span>
                       <span class="conversation-main">
-                        <strong>{conversation.label}</strong>
+                        <strong title={conversationIdentities[conversation.iri] ? identityLabel(conversationIdentities[conversation.iri]) : conversation.label}>{conversationIdentities[conversation.iri] ? identityLabel(conversationIdentities[conversation.iri]) : conversation.label}</strong>
+                        {#if conversationIdentities[conversation.iri]?.state === 'pending'}<span class="semantic-metadata">IDENTIFICAÇÃO PENDENTE</span>{:else if conversationIdentities[conversation.iri]?.state === 'ambiguous'}<span class="semantic-metadata">IDENTIFICAÇÃO AMBÍGUA</span>{:else if conversationIdentities[conversation.iri]?.state === 'error'}<span class="semantic-metadata">IDENTIFICAÇÃO INDISPONÍVEL</span>{/if}
                         {#if conversation.latestMessage}
                           <span class="latest-message"><b>{conversation.latestMessage.senderLabel ?? 'Remetente não identificado'}:</b> {conversation.latestMessage.preview ?? 'Mensagem sem texto'}</span>
                         {:else}
@@ -610,6 +791,8 @@
                 {/each}
               </ol>
               {#if loadingConversations}<p class="state-message" role="status"><span class="material-symbols-outlined loading-icon" aria-hidden="true">progress_activity</span>Atualizando conversas…</p>{/if}
+              {#if identityRealtimeDegraded && !identityLoadError}<p class="semantic-metadata" role="status">Atualização das identificações limitada</p>{/if}
+              {#if identityLoadError}<div class="collection-error" role="alert"><span>Não foi possível atualizar a identificação das conversas.</span><Button variant="outline" size="sm" onclick={() => void identityLoader.refresh()}><span class="material-symbols-outlined" aria-hidden="true">refresh</span>Tentar novamente</Button></div>{/if}
               {#if conversationLoadError}<div class="collection-error" role="alert"><span>Não foi possível atualizar as conversas.</span><Button variant="outline" size="sm" onclick={retryConversations}><span class="material-symbols-outlined" aria-hidden="true">refresh</span>Tentar novamente</Button></div>{/if}
             {:else if loadingConversations}
               <p class="state-message" role="status"><span class="material-symbols-outlined loading-icon" aria-hidden="true">progress_activity</span>Carregando conversas…</p>
@@ -670,13 +853,10 @@
     height: var(--type-display);
   }
   .whatsapp-hub-widget :global(.header-left) { flex: none; }
-  .whatsapp-hub-widget :global(.header-extra) { flex: 1 1 auto; min-width: 0; overflow: hidden; }
   .hub-content { display: grid; gap: var(--spacing-field-group); padding: var(--spacing-field-group); color: var(--text-primary); }
   .connection-section { display: grid; gap: var(--spacing-inline-related); }
-  .connection-header { display: flex; flex: 1 1 auto; flex-wrap: nowrap; align-items: center; gap: var(--spacing-section); min-width: 0; overflow-x: auto; white-space: nowrap; }
-  .connection-header > * { flex-shrink: 0; }
-  .connection-state { display: flex; flex-wrap: nowrap; align-items: center; gap: var(--spacing-inline-related); }
-  .phone-number { color: var(--text-primary); }
+  .connection-status-row { display: flex; flex-wrap: wrap; justify-content: flex-start; align-items: center; gap: var(--spacing-field-group); padding: var(--spacing-field-group); background: var(--color-information-group-surface); }
+  .connection-state-status { display: inline-flex; align-items: center; gap: var(--spacing-inline-related); }
   .state-dot { width: var(--type-icon-small); height: var(--type-icon-small); border-radius: 50%; background: var(--color-neutral-secondary); }
   .state-dot.connected { background: var(--color-success); }
   .state-dot.failed { background: var(--color-danger); }
@@ -717,6 +897,9 @@
   .loading-icon { color: var(--color-transition); animation: whatsapp-hub-spin 1.2s linear infinite; }
   :global([data-slot="button"].load-more) { min-height: var(--size-touch-target); }
   @keyframes whatsapp-hub-spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) {
+    .loading-icon { animation: none; }
+  }
   @media (max-width: 850px) {
     .collections { grid-template-columns: minmax(0, 1fr); }
   }

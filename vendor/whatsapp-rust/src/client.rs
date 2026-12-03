@@ -215,9 +215,11 @@ impl ChatLane {
     pub(crate) fn try_enqueue(
         &self,
         node: Arc<wacore_binary::OwnedNodeRef>,
+        deferred_status_ack: bool,
     ) -> Result<(), async_channel::TrySendError<QueuedChatMessage>> {
         self.queue_tx.try_send(QueuedChatMessage {
             node,
+            deferred_status_ack,
             lane_liveness: Arc::clone(&self.enqueue_lock),
         })
     }
@@ -225,6 +227,7 @@ impl ChatLane {
 
 pub(crate) struct QueuedChatMessage {
     pub node: Arc<wacore_binary::OwnedNodeRef>,
+    pub deferred_status_ack: bool,
     pub lane_liveness: Arc<Mutex<()>>,
 }
 
@@ -768,6 +771,9 @@ pub(crate) struct PhashWaiter {
 struct ResponseWaiterEntry {
     generation: NonZeroU64,
     waiter: ResponseWaiter,
+    iq_kind: u16,
+    iq_started: Option<wacore::time::Instant>,
+    iq_sent: bool,
 }
 
 /// Map of pending IQ/ack response waiters, keyed by request id.
@@ -784,6 +790,18 @@ pub(crate) struct ResponseWaiterMap {
 }
 
 impl ResponseWaiterMap {
+    pub(crate) fn pending_kinds(&self) -> (usize, usize, u16, u8, u64) {
+        self.entries.values().fold((0, 0, 0, 0, 0), |(iq, phash, kinds, phases, oldest), entry| match &entry.waiter {
+            ResponseWaiter::Iq(_) => (iq + 1, phash, kinds | entry.iq_kind, phases | if entry.iq_sent { 2 } else { 1 }, oldest.max(entry.iq_started.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0))),
+            ResponseWaiter::Phash(_) => (iq, phash + 1, kinds, phases, oldest),
+        })
+    }
+    pub(crate) fn set_iq_kind(&mut self, request_id: &str, kind: u16) {
+        if let Some(entry) = self.entries.get_mut(request_id) { entry.iq_kind = kind; }
+    }
+    pub(crate) fn mark_iq_sent(&mut self, request_id: &str) {
+        if let Some(entry) = self.entries.get_mut(request_id) { entry.iq_sent = true; }
+    }
     fn next_generation(&mut self) -> NonZeroU64 {
         loop {
             self.last_generation = self.last_generation.wrapping_add(1);
@@ -803,7 +821,8 @@ impl ResponseWaiterMap {
         let generation = self.next_generation();
         match self.entries.entry(request_id) {
             Entry::Vacant(entry) => {
-                entry.insert(ResponseWaiterEntry { generation, waiter });
+                let iq_started = matches!(&waiter, ResponseWaiter::Iq(_)).then(wacore::time::Instant::now);
+                entry.insert(ResponseWaiterEntry { generation, waiter, iq_kind: 16, iq_started, iq_sent: false });
                 Some(generation)
             }
             Entry::Occupied(_) => None,
@@ -816,8 +835,9 @@ impl ResponseWaiterMap {
         waiter: ResponseWaiter,
     ) -> Option<ResponseWaiter> {
         let generation = self.next_generation();
+        let iq_started = matches!(&waiter, ResponseWaiter::Iq(_)).then(wacore::time::Instant::now);
         self.entries
-            .insert(request_id, ResponseWaiterEntry { generation, waiter })
+            .insert(request_id, ResponseWaiterEntry { generation, waiter, iq_kind: 256, iq_started, iq_sent: true })
             .map(|entry| entry.waiter)
     }
 
@@ -1037,6 +1057,7 @@ pub struct Client {
     /// Connection generation counter - incremented on each new connection.
     /// Used to detect stale post-login tasks from previous connections.
     pub(crate) connection_generation: Arc<AtomicU64>,
+    pub(crate) lifecycle_event_sequence: AtomicU64,
 
     /// Cache for recent messages (serialized bytes) for retry functionality.
     /// Uses an in-process cache with TTL and max capacity for automatic eviction.
@@ -1235,6 +1256,14 @@ pub struct Client {
     /// at-most-once behavior with zero overhead.
     pub(crate) inbound_durability_hook:
         std::sync::OnceLock<Arc<dyn crate::types::durability_hook::InboundDurabilityHook>>,
+    pub(crate) isolated_replay_hook:
+        std::sync::OnceLock<Arc<dyn crate::types::durability_hook::InboundDurabilityHook>>,
+
+    pub(crate) history_notification_hook:
+        std::sync::OnceLock<Arc<dyn crate::history_sync::HistoryNotificationHook>>,
+    pub(crate) atomic_signal_store:
+        std::sync::OnceLock<Arc<dyn crate::store::signal_overlay::SignalAtomicStore>>,
+    pub(crate) failed_history_notifications: std::sync::Mutex<HashSet<String>>,
 
     /// Optional retry-receipt admission policy (see
     /// [`crate::types::retry_admission::RetryAdmission`]): an operator opt-in to

@@ -16,7 +16,7 @@ mod presence;
 mod profile;
 mod reaction;
 mod rotate_key;
-mod signal;
+pub(crate) mod signal;
 mod stanza;
 pub(crate) mod status;
 mod tctoken;

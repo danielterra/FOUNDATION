@@ -120,6 +120,19 @@
         folderConfigured = false;
       } else {
         folderConfigured = true;
+        if (appState.setupStatus === false) {
+          setupComplete = false;
+          return;
+        }
+        if (appState.setupCheckError) {
+          startupFailure = { kind: 'setup-check', message: appState.setupCheckError };
+          return;
+        }
+        if (appState.setupStatus === true) {
+          setupComplete = true;
+          await goto('/home');
+          return;
+        }
         await initializeApp();
       }
     } catch (error) {
@@ -177,20 +190,9 @@
       return;
     }
 
-    startupStage = 'Verificando configuração';
-    try {
-      const isSetupDone = await invoke('setup__check');
-      stopStartupTracking();
-      if (isSetupDone) {
-        setupComplete = true;
-        await goto('/home');
-      } else {
-        setupComplete = false;
-      }
-    } catch (error) {
-      stopStartupTracking();
-      startupFailure = { kind: 'setup-check', message: String(error) };
-    }
+    stopStartupTracking();
+    setupComplete = true;
+    await goto('/home');
   }
 
   function isCorruptionError(msg) {
@@ -243,6 +245,8 @@
     const retrySettings = startupFailure?.kind === 'settings' || folderConfigured === null;
     initError = null;
     startupFailure = null;
+    appState.setupCheckError = null;
+    appState.setupStatus = null;
     if (retrySettings) {
       await loadStartupConfiguration();
     } else {
@@ -350,6 +354,8 @@
 
   function handleSetupComplete(event) {
     setupComplete = true;
+    appState.setupStatus = true;
+    appState.setupCheckError = null;
     goto("/home");
   }
 </script>

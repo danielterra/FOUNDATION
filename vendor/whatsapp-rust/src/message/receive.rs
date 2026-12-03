@@ -43,15 +43,25 @@ async fn decrypt_session_message(
     adapter: &mut crate::store::signal_adapter::SignalProtocolStoreAdapter,
     rng: &mut rand::rngs::StdRng,
 ) -> Result<DecryptionResult, SignalProtocolError> {
+    let mut stores = adapter.as_signal_stores();
+    decrypt_session_message_from_stores(message, signal_address, &mut stores, rng).await
+}
+
+async fn decrypt_session_message_from_stores(
+    message: &mut ParsedSessionMessage,
+    signal_address: &wacore::libsignal::protocol::ProtocolAddress,
+    stores: &mut wacore::send::SignalStores<'_>,
+    rng: &mut rand::rngs::StdRng,
+) -> Result<DecryptionResult, SignalProtocolError> {
     match message {
         ParsedSessionMessage::Retained(message) => {
             message_decrypt(
                 message,
                 signal_address,
-                &mut adapter.session_store,
-                &mut adapter.identity_store,
-                &mut adapter.pre_key_store,
-                &adapter.signed_pre_key_store,
+                stores.session_store,
+                stores.identity_store,
+                stores.prekey_store,
+                stores.signed_prekey_store,
                 rng,
                 UsePQRatchet::No,
             )
@@ -61,10 +71,10 @@ async fn decrypt_session_message(
             message_decrypt_owned(
                 message,
                 signal_address,
-                &mut adapter.session_store,
-                &mut adapter.identity_store,
-                &mut adapter.pre_key_store,
-                &adapter.signed_pre_key_store,
+                stores.session_store,
+                stores.identity_store,
+                stores.prekey_store,
+                stores.signed_prekey_store,
                 rng,
                 UsePQRatchet::No,
             )
@@ -73,14 +83,89 @@ async fn decrypt_session_message(
     }
 }
 
+/// Keep local decrypt and consumed-prekey staging in one Signal cycle. Network
+/// recovery, retry callbacks and durability gates run after this guard drops.
+async fn decrypt_session_message_guarded(
+    client: &Client,
+    message: &mut ParsedSessionMessage,
+    signal_address: &wacore::libsignal::protocol::ProtocolAddress,
+    adapter: &mut crate::store::signal_adapter::SignalProtocolStoreAdapter,
+    rng: &mut rand::rngs::StdRng,
+) -> Result<DecryptionResult, SignalProtocolError> {
+    let _signal_cycle = client.signal_cache.lock_signal_cycle().await;
+    let result = decrypt_session_message(message, signal_address, adapter, rng).await?;
+    if let Some(prekey_id) = result.consumed_prekey_id {
+        adapter.pre_key_store.buffer_consumed_prekey(prekey_id, signal_address).await;
+    }
+    Ok(result)
+}
+
 impl Client {
+    /// Send the RAW stanza receipt while the persistence guard remains held.
+    pub(super) async fn send_guarded_raw_stanza_ack(
+        &self,
+        node: &OwnedNodeRef,
+        info: &MessageInfo,
+        deferred_status_ack: bool,
+        guard: Box<dyn crate::history_sync::RawHistoryReceiptGuard>,
+        after_attempt: impl FnOnce(),
+    ) -> Result<(), String> {
+        crate::history_sync::send_guarded_raw_history_receipt(guard, async {
+            let mut attempted = false;
+            let result = async {
+            if info.id.is_empty() || info.source.chat.is_newsletter() {
+                return Err("RAW ingress cannot acknowledge this stanza type".into());
+            }
+            let mut stanza_ack_sent = false;
+            if info.source.is_bot_authored_non_bot_chat() {
+                attempted = true;
+                self.acknowledge_stanza(node.get()).await.map_err(|error| error.to_string())?;
+                stanza_ack_sent = true;
+            } else if Self::should_send_delivery_receipt(info) {
+                let frame = self.prepare_delivery_receipt(info).ok_or("RAW ingress cannot prepare receipt")?;
+                attempted = true;
+                self.send_raw_bytes(frame).await.map_err(|error| error.to_string())?;
+            } else if !info.source.chat.is_status_broadcast() {
+                attempted = true;
+                self.acknowledge_stanza(node.get()).await.map_err(|error| error.to_string())?;
+                stanza_ack_sent = true;
+            } else if !deferred_status_ack {
+                return Err("RAW ingress status ACK route unavailable".into());
+            }
+            if deferred_status_ack && !stanza_ack_sent {
+                attempted = true;
+                self.acknowledge_stanza(node.get()).await.map_err(|error| error.to_string())?;
+            }
+            Ok(())
+            }.await;
+            if attempted { after_attempt(); }
+            result
+        }).await
+    }
+
+    async fn preserve_uninterpreted_stanza(
+        &self,
+        node: &OwnedNodeRef,
+        info: &MessageInfo,
+    ) -> Result<(), String> {
+        let store = self.atomic_signal_store.get().ok_or("atomic store unavailable")?;
+        store.persist_uninterpreted_stanza(crate::store::signal_overlay::SignalStanzaEnvelope {
+            identity: crate::store::signal_overlay::SignalStanzaIdentity {
+                message_id: info.id.to_string(),
+                chat: info.source.chat.to_string(),
+                sender: info.source.sender.to_string(),
+            },
+            node_bytes: isolated_decrypt::encode_stanza_tree(node)?,
+        }).await
+    }
+
     /// Test convenience: scope to the current generation. Production inbound
     /// traffic always goes through the chat-lane worker, which passes its own
     /// spawn generation.
     #[cfg(test)]
     pub(crate) async fn handle_incoming_message(self: Arc<Self>, node: Arc<OwnedNodeRef>) {
         let generation = self.connection_generation.load(Ordering::Acquire);
-        self.handle_incoming_message_scoped(node, generation).await
+        self.handle_incoming_message_scoped(node, generation, false).await
     }
 
     /// `lane_generation` is the generation the CALLER validated (the chat-lane
@@ -95,6 +180,7 @@ impl Client {
         self: Arc<Self>,
         node: Arc<OwnedNodeRef>,
         lane_generation: u64,
+        deferred_status_ack: bool,
     ) {
         // Classification is not side-effect-free (newsletter dispatch,
         // unavailable-only acks, PDO scheduling), so a stale stanza must be
@@ -106,16 +192,55 @@ impl Client {
             );
             return;
         }
+
+        // Opt-in only: keep the legacy path unchanged until an integration can
+        // prove crash-safe RAW persistence for every output in the stanza.
+        // Never fall back after starting this path: a failed proof must leave
+        // the stanza unacknowledged rather than running legacy side effects.
+        if let Some(hook) = self.isolated_replay_hook.get().cloned()
+            && hook.atomic_raw_ingress_enabled()
+        {
+            let info = match self.parse_message_info(node.get()).await {
+                Ok(info) => Arc::new(info),
+                Err(error) => {
+                    log::warn!("RAW ingress cannot parse stanza metadata: {error}");
+                    return;
+                }
+            };
+            let Some(store) = self.atomic_signal_store.get().cloned() else {
+                log::warn!("RAW ingress requires the atomic Signal store");
+                return;
+            };
+            let stanza = crate::store::signal_overlay::SignalStanzaEnvelope {
+                identity: crate::store::signal_overlay::SignalStanzaIdentity {
+                    message_id: info.id.to_string(), chat: info.source.chat.to_string(), sender: info.source.sender.to_string(),
+                },
+                node_bytes: node.original_bytes(),
+            };
+            let Some(account) = self.pn() else { log::warn!("RAW ingress account unavailable"); return; };
+            let guard = match store.persist_uninterpreted_for_ack(stanza.clone(), account.clone()).await {
+                Ok(guard) => guard,
+                Err(_) => { log::warn!("RAW ingress durability proof unavailable"); return; }
+            };
+            if self.connection_generation.load(Ordering::Acquire) != lane_generation {
+                return;
+            }
+            if let Err(error) = self.send_guarded_raw_stanza_ack(&node, &info, deferred_status_ack, guard, || hook.wake_pending_raw(&stanza, &account)).await {
+                log::warn!("RAW ingress acknowledgement failed: {error}");
+            }
+            return;
+        }
+
         // Phase 1: classify borrows the node tree, extracts owned payloads, returns quickly.
         // Phase 2: process_classified_message holds no node borrows across heavy .await points,
         // keeping the async state machine small.
-        let classified = match self.classify_incoming_message(&node).await {
+        let classified = match self.classify_incoming_message_inner(&node, deferred_status_ack).await {
             Some(c) => c,
             None => return,
         };
         // node is no longer borrowed here -- drop it before the heavy phase
-        drop(node);
-        self.process_classified_message(classified, lane_generation)
+        let status_node = deferred_status_ack.then_some(node);
+        self.process_classified_message_inner(classified, lane_generation, status_node)
             .await;
     }
 
@@ -123,9 +248,18 @@ impl Client {
         feature = "tracing",
         tracing::instrument(name = "wa.recv.classify", level = "debug", skip_all)
     )]
+    #[cfg(test)]
     pub(crate) async fn classify_incoming_message(
         self: &Arc<Self>,
         node: &OwnedNodeRef,
+    ) -> Option<ClassifiedMessage> {
+        self.classify_incoming_message_inner(node, false).await
+    }
+
+    async fn classify_incoming_message_inner(
+        self: &Arc<Self>,
+        node: &OwnedNodeRef,
+        deferred_status_ack: bool,
     ) -> Option<ClassifiedMessage> {
         let nr = node.get();
         let info = match self.parse_message_info(nr).await {
@@ -134,7 +268,7 @@ impl Client {
                 let id = nr.get_attr("id").map(|v| v.as_str());
                 let from = nr.get_attr("from").map(|v| v.as_str());
                 log::warn!("Failed to parse message info (id={id:?}, from={from:?}): {e:?}");
-                self.spawn_stanza_nack(nr, NackReason::ParsingError, None);
+                if !deferred_status_ack { self.spawn_stanza_nack(nr, NackReason::ParsingError, None); }
                 return None;
             }
         };
@@ -244,6 +378,7 @@ impl Client {
         let mut has_hide_fail = false;
         let mut had_unknown_enc = false;
         let mut had_custom_handler = false;
+        let mut deferred_handlers = Vec::new();
 
         // Custom enc handlers are set once at Bot::build and immutable after, so
         // read the map lock-free once instead of acquiring an async RwLock guard
@@ -281,8 +416,7 @@ impl Client {
                 let enc_node_owned = (*enc_node).to_owned();
                 let enc_type_owned = enc_type.to_string();
 
-                self.runtime
-                    .spawn(Box::pin(async move {
+                deferred_handlers.push(async move {
                         if let Err(e) = handler_clone
                             .handle(client_clone, &enc_node_owned, &info_arc)
                             .await
@@ -292,8 +426,7 @@ impl Client {
                                 enc_type_owned
                             );
                         }
-                    }))
-                    .detach();
+                    });
                 had_custom_handler = true;
                 continue;
             }
@@ -326,6 +459,46 @@ impl Client {
             push_enc_payload(bucket, all_enc_nodes.len(), payload);
         }
 
+        if had_unknown_enc || (deferred_status_ack && had_custom_handler) {
+            if had_unknown_enc {
+                if let Err(error) = self.preserve_uninterpreted_stanza(node, &info).await {
+                    log::error!("[msg:{}] Failed to preserve unsupported stanza: {error}", info.id);
+                }
+                log::warn!("[msg:{}] Unsupported encrypted content; leaving stanza unacknowledged", info.id);
+            }
+            return None;
+        }
+
+        if !bot_payloads.is_empty() {
+            let Some(store) = self.atomic_signal_store.get().cloned() else {
+                log::error!("[msg:{}] Cannot reserve bot stanza: atomic store unavailable", info.id);
+                return None;
+            };
+            let node_bytes = match isolated_decrypt::encode_stanza_tree(node) {
+                Ok(bytes) => bytes,
+                Err(error) => { log::error!("[msg:{}] Cannot encode bot stanza: {error}", info.id); return None; }
+            };
+            let stanza = crate::store::signal_overlay::SignalStanzaEnvelope {
+                identity: crate::store::signal_overlay::SignalStanzaIdentity {
+                    message_id: info.id.to_string(), chat: info.source.chat.to_string(), sender: info.source.sender.to_string(),
+                }, node_bytes,
+            };
+            let Some(lease) = crate::store::signal_overlay::UninterpretedStanzaLease::acquire(store, stanza) else {
+                log::debug!("[msg:{}] Bot stanza already being processed", info.id);
+                return None;
+            };
+            if let Err(error) = self.preserve_uninterpreted_stanza(node, &info).await {
+                log::error!("[msg:{}] Failed to preserve bot stanza: {error}", info.id);
+                return None;
+            }
+            drop(lease);
+            return None;
+        }
+
+        for handler in deferred_handlers {
+            self.runtime.spawn(Box::pin(handler)).detach();
+        }
+
         // WA Web diagnostic: validate skmsg is not first in multi-enc messages.
         if !session_payloads.is_empty()
             && !group_payloads.is_empty()
@@ -341,27 +514,6 @@ impl Client {
                 info.id,
                 info.source.sender.observe()
             );
-        }
-
-        // Unknown-only stanzas would loop in the offline queue until
-        // <stream:error>. Custom handlers ack on their own; status is covered
-        // by should_ack. Ack from `nr` so `recipient` survives. Skip when any
-        // bucket has usable payloads (including msmsg) so the regular dispatch
-        // path runs and the valid enc still decrypts.
-        if session_payloads.is_empty()
-            && group_payloads.is_empty()
-            && bot_payloads.is_empty()
-            && had_unknown_enc
-            && !had_custom_handler
-        {
-            log::info!(
-                "[msg:{}] All enc payloads unrecognized; transport-acking to drop from offline queue",
-                info.id
-            );
-            if !info.source.chat.is_status_broadcast() {
-                self.spawn_node_transport_ack(nr).await;
-            }
-            return None;
         }
 
         Some(ClassifiedMessage {
@@ -384,10 +536,20 @@ impl Client {
         feature = "tracing",
         tracing::instrument(name = "wa.recv.process", level = "debug", skip_all)
     )]
+    #[cfg(test)]
     pub(crate) async fn process_classified_message(
         self: Arc<Self>,
         msg: ClassifiedMessage,
         lane_generation: u64,
+    ) {
+        self.process_classified_message_inner(msg, lane_generation, None).await
+    }
+
+    pub(super) async fn process_classified_message_inner(
+        self: Arc<Self>,
+        msg: ClassifiedMessage,
+        lane_generation: u64,
+        status_node: Option<Arc<OwnedNodeRef>>,
     ) {
         let ClassifiedMessage {
             info,
@@ -431,6 +593,10 @@ impl Client {
             return;
         }
 
+        let ack_gate = if !bot_payloads.is_empty() || (info.source.is_from_me && self.history_notification_hook.get().is_some()) {
+            Some(stanza_ack::StanzaAckGate::new_with_status(&self, &info, status_node))
+        } else { None };
+        let ack_scope = ack_gate.clone().map(stanza_ack::StanzaAckScope::new);
         log::debug!(
             "Starting PASS 1: Processing {} session establishment messages (pkmsg/msg)",
             session_payloads.len()
@@ -445,11 +611,12 @@ impl Client {
 
         let session_outcome = if !is_group_sender && !session_payloads_empty {
             self.clone()
-                .process_session_enc_batch(
+                .process_session_enc_batch_with_gate(
                     session_payloads,
                     &info,
                     &sender_encryption_jid,
                     decrypt_fail_mode,
+                    ack_gate.clone(),
                 )
                 .await
         } else {
@@ -492,6 +659,7 @@ impl Client {
                         &info,
                         &sender_encryption_jid,
                         decrypt_fail_mode,
+                        ack_gate.clone(),
                     )
                     .await
                 {
@@ -508,6 +676,7 @@ impl Client {
                     }
                 }
             } else {
+                if let Some(gate) = &ack_gate { gate.fail_with_unacknowledged_retry(); }
                 // Only show warning if session messages actually FAILED (not duplicates)
                 if !session_had_duplicates {
                     if info.is_expired_status() {
@@ -581,21 +750,21 @@ impl Client {
             // (a status SKDM pkmsg can reach here), so skip it to avoid a
             // redundant receipt. With a durability hook, a buffered copy here
             // means the original commit never acked, so replay it instead.
-            self.ack_or_replay_to_hook(&info).await;
+            self.ack_or_replay_to_hook_with_gate(&info, ack_gate.clone()).await;
         } else if should_ack_skdm_only_session_fallback(session_outcome, bot_payloads.is_empty()) {
             // SKDM-only session decrypts skip dispatch, so this stanza would
             // otherwise stay queued. WA Web and whatsmeow ack every decrypted
             // message; the ack shape still comes from the message source.
             // Status is intentionally not filtered here, so its success receipt
             // still follows the normal WA Web path.
-            self.ack_received_message(&info);
+            if let Some(gate) = &ack_gate { gate.request_ack(); } else { self.ack_received_message(&info); }
         }
 
         // Bot-secret (msmsg) payloads run inline here so they're serialised
         // with the session/group decrypt batches under the same global
         // permit + per-chat enqueue lock acquired upstream.
         for payload in bot_payloads {
-            self.handle_msmsg_payload(&info, payload).await;
+            self.handle_msmsg_payload_with_gate(&info, payload, ack_gate.clone()).await;
         }
 
         // Live: coalesce the receive-side flush. A lost advance re-derives
@@ -607,15 +776,25 @@ impl Client {
         } else {
             self.schedule_signal_flush(lane_generation);
         }
+        if let Some(scope) = ack_scope { scope.finish(); }
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.session_decrypt", level = "debug", skip_all, fields(chat = %info.source.chat.observe(), sender = %sender_encryption_jid.observe(), msg_id = %info.id)))]
+    #[cfg(test)]
     pub(crate) async fn process_session_enc_batch(
         self: Arc<Self>,
         payloads: Vec<EncPayload>,
         info: &Arc<MessageInfo>,
         sender_encryption_jid: &Jid,
         decrypt_fail_mode: crate::types::events::DecryptFailMode,
+    ) -> SessionBatchOutcome {
+        self.process_session_enc_batch_with_gate(payloads, info, sender_encryption_jid, decrypt_fail_mode, None).await
+    }
+
+    async fn process_session_enc_batch_with_gate(
+        self: Arc<Self>, payloads: Vec<EncPayload>, info: &Arc<MessageInfo>,
+        sender_encryption_jid: &Jid, decrypt_fail_mode: crate::types::events::DecryptFailMode,
+        ack_gate: Option<Arc<stanza_ack::StanzaAckGate>>,
     ) -> SessionBatchOutcome {
         if payloads.is_empty() {
             return SessionBatchOutcome::default();
@@ -726,7 +905,7 @@ impl Client {
                             decrypt_fail_mode,
                         )
                         .await;
-                    self.spawn_nack(info, NackReason::ParsingError, None);
+                    if let Some(gate) = &ack_gate { gate.request_nack(NackReason::ParsingError, None); } else { self.spawn_nack(info, NackReason::ParsingError, None); }
                     continue;
                 }
             };
@@ -734,7 +913,8 @@ impl Client {
             // Shadow with wire string for all downstream usage (logging, handlers)
             let enc_type = enc_type_str;
 
-            let decrypt_res = decrypt_session_message(
+            let decrypt_res = decrypt_session_message_guarded(
+                &self,
                 &mut parsed_message,
                 &signal_address,
                 &mut adapter,
@@ -753,16 +933,6 @@ impl Client {
 
             match decrypt_res {
                 Ok(decrypted) => {
-                    // Buffer the prekey this pkmsg consumed: message_decrypt promoted
-                    // the session into the (volatile) cache but no longer deletes the
-                    // prekey itself. The post-loop flush deletes it only once that
-                    // session is durable, keeping a crash from orphaning the prekey.
-                    if let Some(prekey_id) = decrypted.consumed_prekey_id {
-                        adapter
-                            .pre_key_store
-                            .buffer_consumed_prekey(prekey_id, &signal_address)
-                            .await;
-                    }
                     if decrypted.identity_change == IdentityChange::ReplacedExisting
                         && !local_identity_reacted
                     {
@@ -808,7 +978,10 @@ impl Client {
                         // NOTE: We intentionally do NOT delete the session here. The session will be
                         // archived (not deleted) when the new PreKeySignalMessage is processed,
                         // allowing decryption of any in-flight messages encrypted with the old session.
-                        self.signal_cache.delete_identity(address).await;
+                        {
+                            let _signal_cycle = self.signal_cache.lock_signal_cycle().await;
+                            self.signal_cache.delete_identity(address).await;
+                        }
                         // This stanza's processing permit is held here, and the
                         // full-cache flush below would otherwise persist ratchet
                         // advances for accumulated drain entries that have no
@@ -848,7 +1021,8 @@ impl Client {
                             address
                         );
 
-                        let retry_decrypt_res = decrypt_session_message(
+                        let retry_decrypt_res = decrypt_session_message_guarded(
+                            &self,
                             &mut parsed_message,
                             &signal_address,
                             &mut adapter,
@@ -863,12 +1037,6 @@ impl Client {
                                     info.id,
                                     address
                                 );
-                                if let Some(prekey_id) = decrypted.consumed_prekey_id {
-                                    adapter
-                                        .pre_key_store
-                                        .buffer_consumed_prekey(prekey_id, &signal_address)
-                                        .await;
-                                }
                                 // Normally NewOrUnchanged here (the untrusted
                                 // identity was deleted+flushed before the retry),
                                 // but mirror the main-decode gate so a concurrent
@@ -938,10 +1106,11 @@ impl Client {
                                             );
                                             outcome.had_failure = true;
                                             outcome.undecryptable |= self
-                                                .handle_decrypt_failure(
+                                                .handle_decrypt_failure_with_gate(
                                                     info,
                                                     RetryReason::InvalidKeyId,
                                                     decrypt_fail_mode,
+                                                    ack_gate.as_ref(),
                                                 )
                                                 .await;
                                         }
@@ -957,10 +1126,11 @@ impl Client {
                                     // to establish a new session with the new identity
                                     outcome.had_failure = true;
                                     outcome.undecryptable |= self
-                                        .handle_decrypt_failure(
+                                        .handle_decrypt_failure_with_gate(
                                             info,
                                             RetryReason::InvalidKey,
                                             decrypt_fail_mode,
+                                            ack_gate.as_ref(),
                                         )
                                         .await;
                                 }
@@ -1025,7 +1195,7 @@ impl Client {
                         );
                         outcome.had_failure = true;
                         outcome.undecryptable |= self
-                            .handle_decrypt_failure(info, RetryReason::NoSession, decrypt_fail_mode)
+                            .handle_decrypt_failure_with_gate(info, RetryReason::NoSession, decrypt_fail_mode, ack_gate.as_ref())
                             .await;
                         continue;
                     } else if matches!(
@@ -1079,7 +1249,7 @@ impl Client {
 
                         outcome.had_failure = true;
                         outcome.undecryptable |= self
-                            .handle_decrypt_failure(info, reason, decrypt_fail_mode)
+                            .handle_decrypt_failure_with_gate(info, reason, decrypt_fail_mode, ack_gate.as_ref())
                             .await;
                         continue;
                     } else if matches!(e, SignalProtocolError::InvalidPreKeyId) {
@@ -1126,10 +1296,11 @@ impl Client {
                         // Send retry receipt with fresh prekeys
                         outcome.had_failure = true;
                         outcome.undecryptable |= self
-                            .handle_decrypt_failure(
+                            .handle_decrypt_failure_with_gate(
                                 info,
                                 RetryReason::InvalidKeyId,
                                 decrypt_fail_mode,
+                                ack_gate.as_ref(),
                             )
                             .await;
                         continue;
@@ -1147,10 +1318,11 @@ impl Client {
 
                         outcome.had_failure = true;
                         outcome.undecryptable |= self
-                            .handle_decrypt_failure(
+                            .handle_decrypt_failure_with_gate(
                                 info,
                                 RetryReason::InvalidKeyId,
                                 decrypt_fail_mode,
+                                ack_gate.as_ref(),
                             )
                             .await;
                         continue;
@@ -1172,7 +1344,7 @@ impl Client {
                                 decrypt_fail_mode,
                             )
                             .await;
-                        self.spawn_nack(info, NackReason::UnhandledError, None);
+                        if let Some(gate) = &ack_gate { gate.request_nack(NackReason::UnhandledError, None); } else { self.spawn_nack(info, NackReason::UnhandledError, None); }
                         continue;
                     }
                 }
@@ -1187,14 +1359,42 @@ impl Client {
         // serial chat-lane worker, not this guard. Matches whatsmeow.
         drop(session_guard);
 
-        for DeferredPlaintext {
+        // A stanza can contain multiple session payloads. Make every history
+        // notification durable before dispatching any of them, because dispatch
+        // may acknowledge the whole stanza.
+        let mut precommitted = Vec::with_capacity(deferred.len());
+        for item in &deferred {
+            let mut job = None;
+            if info.source.is_from_me {
+                if let Some(hook) = self.history_notification_hook.get() {
+                    if let Ok((_, Some(_))) = wacore::messages::decode_plaintext_detached_history_sync(item.plaintext.clone(), item.padding_version) {
+                        let identity = Self::history_notification_identity(info);
+                        match hook.persist(&info.id, &info.source.chat.to_string(), &info.source.sender.to_string(), item.padding_version, &item.plaintext).await {
+                            Ok(value) => {
+                                self.failed_history_notifications.lock().unwrap_or_else(|error| error.into_inner()).remove(&identity);
+                                job = Some(value);
+                            }
+                            Err(_) => {
+                                self.failed_history_notifications.lock().unwrap_or_else(|error| error.into_inner()).insert(identity);
+                                outcome.plaintext_failed = true;
+                                outcome.had_failure = true;
+                                if let Some(gate) = &ack_gate { gate.fail(); }
+                                return outcome;
+                            }
+                        }
+                    }
+                }
+            }
+            precommitted.push(job);
+        }
+        for (DeferredPlaintext {
             enc_type,
             plaintext,
             padding_version,
-        } in deferred
+        }, job) in deferred.into_iter().zip(precommitted)
         {
             match self
-                .handle_decrypted_plaintext(enc_type, plaintext, padding_version, info)
+                .handle_decrypted_plaintext_inner(enc_type, plaintext, padding_version, info, Some(job), ack_gate.clone())
                 .await
             {
                 Ok(plaintext_outcome) => {
@@ -1209,8 +1409,12 @@ impl Client {
                     );
                     outcome.plaintext_failed = true;
                     outcome.had_failure = true;
+                    if e.is::<crate::history_sync::HistoryNotificationPersistenceFailure>() {
+                        if let Some(gate) = &ack_gate { gate.fail(); }
+                        break;
+                    }
                     outcome.undecryptable |=
-                        self.handle_plaintext_failure(info, decrypt_fail_mode).await;
+                        self.handle_plaintext_failure(info, decrypt_fail_mode, ack_gate.as_ref()).await;
                 }
             }
         }
@@ -1225,6 +1429,7 @@ impl Client {
         info: &Arc<MessageInfo>,
         _sender_encryption_jid: &Jid,
         decrypt_fail_mode: crate::types::events::DecryptFailMode,
+        ack_gate: Option<Arc<stanza_ack::StanzaAckGate>>,
     ) -> Result<(), DecryptionError> {
         if payloads.is_empty() {
             return Ok(());
@@ -1261,6 +1466,7 @@ impl Client {
 
             let decrypt_result = {
                 let _chain_guard = chain_lock.lock().await;
+                let _signal_cycle = self.signal_cache.lock_signal_cycle().await;
                 group_decrypt(ciphertext, &mut adapter.sender_key_store, &sender_key_name).await
             };
 
@@ -1280,14 +1486,19 @@ impl Client {
                     }
 
                     if let Err(e) = self
-                        .handle_decrypted_plaintext(
+                        .handle_decrypted_plaintext_inner(
                             "skmsg",
                             padded_plaintext,
                             padding_version,
                             info,
+                            None,
+                            ack_gate.clone(),
                         )
                         .await
                     {
+                        if e.is::<crate::history_sync::HistoryNotificationPersistenceFailure>() {
+                            if let Some(gate) = &ack_gate { gate.fail(); }
+                        }
                         log::warn!("Failed processing group plaintext (batch): {e:?}");
                     }
                 }
@@ -1304,7 +1515,7 @@ impl Client {
                     // so skip it to avoid a redundant receipt. With a durability hook,
                     // a buffered copy means the original commit never acked: replay it.
                     if !info.source.chat.is_status_broadcast() {
-                        self.ack_or_replay_to_hook(info).await;
+                        self.ack_or_replay_to_hook_with_gate(info, ack_gate.clone()).await;
                     }
                 }
                 Err(SignalProtocolError::NoSenderKeyState(msg)) => {
@@ -1335,7 +1546,7 @@ impl Client {
                         self.handle_unknown_device_sync(info).await;
                     }
 
-                    self.handle_decrypt_failure(info, retry_reason, decrypt_fail_mode)
+                    self.handle_decrypt_failure_with_gate(info, retry_reason, decrypt_fail_mode, ack_gate.as_ref())
                         .await;
                 }
                 Err(e) => {
@@ -1360,7 +1571,7 @@ impl Client {
                             sender_key_name.sender_id(),
                             e
                         );
-                        self.handle_decrypt_failure(info, reason, decrypt_fail_mode)
+                        self.handle_decrypt_failure_with_gate(info, reason, decrypt_fail_mode, ack_gate.as_ref())
                             .await;
                         continue;
                     }
@@ -1384,7 +1595,7 @@ impl Client {
                     )
                     .await;
                     if !info.source.chat.is_status_broadcast() {
-                        self.spawn_nack(info, NackReason::UnhandledError, None);
+                        if let Some(gate) = &ack_gate { gate.request_nack(NackReason::UnhandledError, None); } else { self.spawn_nack(info, NackReason::UnhandledError, None); }
                     }
                 }
             }
@@ -1437,6 +1648,7 @@ impl Client {
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.handle_plaintext", level = "debug", skip_all, fields(chat = %info.source.chat.observe(), sender = %info.source.sender.observe(), msg_id = %info.id, enc_type = %enc_type), err(Debug)))]
+    #[cfg(test)]
     pub(crate) async fn handle_decrypted_plaintext(
         self: &Arc<Self>,
         enc_type: &str,
@@ -1444,11 +1656,44 @@ impl Client {
         padding_version: u8,
         info: &Arc<MessageInfo>,
     ) -> Result<PlaintextHandleOutcome, anyhow::Error> {
+        self.handle_decrypted_plaintext_inner(enc_type, padded_plaintext, padding_version, info, None, None).await
+    }
+
+    async fn handle_decrypted_plaintext_inner(
+        self: &Arc<Self>,
+        enc_type: &str,
+        padded_plaintext: Vec<u8>,
+        padding_version: u8,
+        info: &Arc<MessageInfo>,
+        precommitted: Option<Option<String>>,
+        ack_gate: Option<Arc<stanza_ack::StanzaAckGate>>,
+    ) -> Result<PlaintextHandleOutcome, anyhow::Error> {
+        let original_plaintext = if precommitted.is_none() && info.source.is_from_me && self.history_notification_hook.get().is_some() {
+            Some(padded_plaintext.clone())
+        } else {
+            None
+        };
         let (original_msg, history_sync_taken) =
             wacore::messages::decode_plaintext_detached_history_sync(
                 padded_plaintext,
                 padding_version,
             )?;
+        let mut history_job = precommitted.clone().flatten();
+        if precommitted.is_none() && history_sync_taken.is_some() && info.source.is_from_me {
+            if let (Some(hook), Some(plaintext)) = (self.history_notification_hook.get(), original_plaintext.as_deref()) {
+                let identity = Self::history_notification_identity(info);
+                match hook.persist(&info.id, &info.source.chat.to_string(), &info.source.sender.to_string(), padding_version, plaintext).await {
+                    Ok(job) => {
+                        self.failed_history_notifications.lock().unwrap_or_else(|error| error.into_inner()).remove(&identity);
+                        history_job = Some(job);
+                    }
+                    Err(_) => {
+                        self.failed_history_notifications.lock().unwrap_or_else(|error| error.into_inner()).insert(identity);
+                        return Err(crate::history_sync::HistoryNotificationPersistenceFailure.into());
+                    }
+                }
+            }
+        }
         log::debug!(
             "[msg:{}] Successfully decrypted message from {}: type={} [batch path]",
             info.id,
@@ -1506,7 +1751,7 @@ impl Client {
             && let Some(keys) = protocol_msg.app_state_sync_key_share.as_option()
         {
             if info.source.is_from_me {
-                self.handle_app_state_sync_key_share(keys).await;
+                let _ = self.handle_app_state_sync_key_share(keys).await;
             } else {
                 warn!(
                     "[msg:{}] Dropping app_state_sync_key_share from non-self sender {}",
@@ -1565,7 +1810,7 @@ impl Client {
         // `WAWebHandleHistorySyncNotification` gates on `isMePrimaryNonLid`.
         if let Some(history_sync) = history_sync_taken {
             if info.source.is_from_me {
-                self.handle_history_sync(info.id.clone(), history_sync)
+                self.handle_history_sync(info.id.clone(), history_sync, history_job)
                     .await;
             } else {
                 warn!(
@@ -1591,7 +1836,7 @@ impl Client {
             })
         } else {
             let commit_state = self
-                .dispatch_parsed_message(msg, info, app_state_key_share_job.is_some())
+                .dispatch_parsed_message_with_gate(msg, info, app_state_key_share_job.is_some(), ack_gate)
                 .await;
             if let Some((requester, request)) = app_state_key_share_job {
                 match commit_state {
@@ -1674,7 +1919,7 @@ impl Client {
             return MigrationDecryptResult::NotDecrypted;
         }
 
-        match decrypt_session_message(parsed_message, signal_address, adapter, rng).await {
+        match decrypt_session_message_guarded(self, parsed_message, signal_address, adapter, rng).await {
             // PN→LID migration re-addresses an existing peer; the LID address gets
             // the identity for the first time (NewOrUnchanged), so no local
             // identity-change reaction is warranted here.
@@ -1684,12 +1929,6 @@ impl Client {
                     info.id,
                     info.source.sender.observe()
                 );
-                if let Some(prekey_id) = decrypted.consumed_prekey_id {
-                    adapter
-                        .pre_key_store
-                        .buffer_consumed_prekey(prekey_id, signal_address)
-                        .await;
-                }
                 // Buffer for post-lock handling, keeping the same ordering as the
                 // batch's main path.
                 deferred.push(DeferredPlaintext {

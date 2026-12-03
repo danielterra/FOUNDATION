@@ -28,7 +28,7 @@ A skill recebe a IRI da User Story como argumento (ex. `foundation:UserStory_177
 
 ## Gate obrigatório — requisito registrado antes do plano
 
-Antes de planejar, exija a IRI explícita da Feature ou US; se não foi fornecida, peça-a e não tente adivinhar. Confirme no grafo atual Feature → US → AC que o comportamento solicitado já está descrito e vinculado à US correta. Se o pedido acrescenta ou muda comportamento, o agente principal, como PO, atualiza a Feature/US/AC existente (ou cria o artefato estritamente necessário), lê de volta conteúdo, vínculos e status e só então prossegue. AC novo ou alterado permanece Pendente até QA provar o resultado. Mudança posterior a QA/Conclusão exige a US em Mudança Pendente antes do replanejamento. Não despache arquitetura ou desenvolvimento enquanto registro, vínculo ou status estiverem incertos.
+Before planning, resolve the Feature or User Story in Foundation MCP using the product workflow guide. Verify that the current Feature → User Story → linked criteria cover the requested behavior. For new or changed behavior, the primary agent resolves the product scope as PO and reads back the saved text, links, and status. New or changed criteria stay Pending until QA verifies them. A story already in QA or Completed must return to Pending Change before replanning. Dispatch architecture or development only after confirming the record, links, and status.
 
 Este gate não cria trabalho de produto para comportamento exclusivo de uma aplicação configurada sobre o Foundation; nesse caso, siga a regra de escopo abaixo e altere apenas a ontologia/automação/widget daquela aplicação.
 
@@ -122,7 +122,7 @@ Se o `architect` retornar dizendo "preciso da seção UX/UI" (heurística desta 
 
 Repasse o relatório final do `architect` ao usuário tal qual, e acrescente um convite explícito:
 
-> "Plano gravado. Quando quiser executar, peça `$userstory-implement <IRI>`."
+> "Plano gravado. Quando quiser executar, peça para implementar esta história."
 
 ---
 
@@ -130,7 +130,7 @@ Repasse o relatório final do `architect` ao usuário tal qual, e acrescente um 
 
 - **NEVER** plan or create a Foundation UserStory for an application configured on top of Foundation; apply that application's ontology, automation, or widget spec directly. Plan only reusable Foundation platform behavior.
 - **ALWAYS** verify the story delivers a reusable Foundation capability before UX or architecture planning; stop if it only describes one configured application's behavior.
-- **NEVER** invoque `developer-backend` ou `developer-frontend` daqui — eles só entram em Execução (`$userstory-implement`).
+- **NEVER** invoque `developer-fullstack` daqui — eles só entram em Execução (`$userstory-implement`).
 - **NEVER** invoque o `architect` antes de resolver a heurística de UX (Passo 1) — economiza um round-trip.
 - **NEVER** persista plano nem mude status aqui — isso é responsabilidade do `architect` na sua chamada final.
 - **NEVER** invente IRIs de status — o architect usa `foundation:Status_1772596341042` (Planejado).

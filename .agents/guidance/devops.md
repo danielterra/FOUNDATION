@@ -3,7 +3,10 @@
 Read before managing the local app, logs, branch/release delivery, or CI configuration. The orchestrator must include this guide in DevOps briefs.
 
 ## Managed development server
-- ALWAYS when a task needs browser UI inspection, use Codex's integrated browser in the background at 1440×900 (laptop/MacBook reference); bring it forward only if the user asks to watch. Never use Safari or another standalone browser.
+- ALWAYS choose the shortest practical path that preserves required checks for this local, single-user app. Reuse existing builds and test binaries when they still apply. Present the fastest viable option first when offering choices.
+- ALWAYS develop in the main workspace and running app; avoid separate copies unless a concrete technical necessity requires one. After work, remove its inactive, reproducible temporary build artifacts after verifying they are not in use; preserve source, user data, and others' changes.
+- ALWAYS designate one build coordinator per active delivery. Batch edits before compilation, inspect the managed rebuild and active Cargo jobs, then sequence the necessary build and tests to avoid lock contention and redundant recompilation. Let independent, non-conflicting work proceed; rerun checks only when relevant changes invalidate their evidence. Record real failures and preserve required validation.
+- For visual Acceptance Criteria, ensure the developer inspects the locally built app and QA validates independently using the integrated browser, never Safari. Report unavailable browser access and exact validation steps to the primary agent.
 - ALWAYS let Codex manage `foundation-dev` through PM2 and `.agents/skills/server-start`, `server-stop`, or `server-restart`; NEVER launch `npm run tauri dev` directly or run `pm2 restart`.
 - ALWAYS inspect recent logs and process state before restarting; restart only when evidence shows the server is failed, stuck, or unable to serve local app/MCP work.
 - ALWAYS kill processes only through managed skills and targeted orphan cleanup of `FOUNDATION.exe`; NEVER kill unrelated node or cargo processes.
@@ -12,6 +15,7 @@ Read before managing the local app, logs, branch/release delivery, or CI configu
 - ALWAYS check process health when Foundation MCP is unavailable; if down, use `server-start`, and if running, wait 60–180 seconds before retrying a transient drop. NEVER fall back to curl/SQLite or ask the user to reconnect; return missing ontology operations to a MCP-capable agent.
 - ALWAYS use the managed cache-clean restart for a Vite SSR zombie or stalled startup evidenced by `vite:invoke fetchModule` timeouts or missing `[STARTUP]`/`[FRONTEND]` logs.
 - ALWAYS rely on automatic rebuild after Rust source changes; restart only when required by the observed failure.
+- ALWAYS expect the Tauri backend rebuild after Rust changes to interrupt Foundation MCP temporarily; inspect logs, wait 1–3 minutes from rebuild start before retrying MCP, avoid frequent polling, and never restart an otherwise healthy app for that transient interruption.
 - ALWAYS start the desktop app maximized to the available display bounds.
 
 ## Release and delivery

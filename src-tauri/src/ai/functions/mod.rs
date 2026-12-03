@@ -840,8 +840,8 @@ fn add_widget_to_blackboard_tool(
         crate::commands::widget::resolve_widget_spec_template(conn, &entity_iri, &widget_type);
 
     let valid_types = blackboard__list_widget_types(conn);
-    let default_width = match valid_types.into_iter().find(|t| t.id == widget_type) {
-        Some(t) => t.default_width,
+    let (default_width, default_height) = match valid_types.into_iter().find(|t| t.id == widget_type) {
+        Some(t) => (t.default_width, t.default_height),
         None => {
             return ToolResult {
                 success: false,
@@ -860,6 +860,7 @@ fn add_widget_to_blackboard_tool(
         entity_id: entity_iri.clone(),
         position: Position { x: 100.0, y: 100.0 },
         width: default_width,
+        height: default_height,
         window_state: WindowState::Normal,
         blackboard_iri: bb_iri,
         system_managed: false,

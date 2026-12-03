@@ -709,38 +709,6 @@ impl ClaudeProvider {
     }
 }
 
-#[allow(dead_code)]
-pub struct OpenAIProvider {
-    api_key: String,
-    client: reqwest::Client,
-}
-
-impl OpenAIProvider {
-    #[allow(dead_code)]
-    pub fn new(api_key: String) -> Self {
-        Self {
-            api_key,
-            client: reqwest::Client::new(),
-        }
-    }
-}
-
-#[allow(dead_code)]
-pub struct GeminiProvider {
-    api_key: String,
-    client: reqwest::Client,
-}
-
-impl GeminiProvider {
-    #[allow(dead_code)]
-    pub fn new(api_key: String) -> Self {
-        Self {
-            api_key,
-            client: reqwest::Client::new(),
-        }
-    }
-}
-
 // ── OpenRouter provider ────────────────────────────────────────────────────────
 // Uses the OpenAI-compatible Chat Completions API exposed by OpenRouter,
 // keeping Foundation's internal GenerateRequest/GenerateResponse interface intact.

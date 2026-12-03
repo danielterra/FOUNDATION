@@ -257,6 +257,7 @@ pub(crate) async fn handle_identity_change(client: &Arc<Client>, node: &NodeRef<
             // Signal::delete_sessions). One lock at a time, so no lock-ordering risk.
             let lock = client.session_lock_for(cand.as_str()).await;
             let _guard = lock.lock().await;
+            let _signal_cycle = client.signal_cache.lock_signal_cycle().await;
             client.signal_cache.delete_session(cand).await;
             client.signal_cache.delete_identity(cand).await;
         }
@@ -264,6 +265,7 @@ pub(crate) async fn handle_identity_change(client: &Arc<Client>, node: &NodeRef<
         let status_jid = Jid::status_broadcast();
         let distribution_guard = client.group_distribution_lock(&status_jid).await;
         let status_group = "status@broadcast";
+        let signal_cycle = client.signal_cache.lock_signal_cycle().await;
         for own_jid in device_snapshot.pn.iter().chain(device_snapshot.lid.iter()) {
             let sk_name =
                 SenderKeyName::from_parts(status_group, own_jid.to_protocol_address().as_str());
@@ -272,6 +274,7 @@ pub(crate) async fn handle_identity_change(client: &Arc<Client>, node: &NodeRef<
                 .delete_sender_key(sk_name.cache_key())
                 .await;
         }
+        drop(signal_cycle);
         drop(distribution_guard);
 
         client

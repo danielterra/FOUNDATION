@@ -11,10 +11,14 @@ use wacore::protocol::keepalive::{
     is_dead_socket_at, ms_since, ms_since_at,
 };
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum KeepaliveResult {
     /// Server responded to the ping.
     Ok,
+    /// No ping was sent because another IQ is outstanding.
+    SkippedPendingIq(u16, u8, u64),
+    SkippedPendingPhash,
+    SkippedPendingMixed(u16, u8, u64),
     /// Ping failed but the connection may recover (e.g. timeout, server error).
     TransientFailure,
     /// Connection is dead — loop should exit immediately.
@@ -78,10 +82,14 @@ impl Client {
 
         // WA Web: skip ping if there are pending IQs
         // (`activePing || ackHandlers.length || pendingIqs.size`)
-        let has_pending = !self.response_waiters_guard().is_empty();
-        if has_pending {
+        let (iq, phash, kinds, phases, oldest_ms) = self.response_waiters_guard().pending_kinds();
+        if iq != 0 || phash != 0 {
             debug!(target: "Client/Keepalive", "Skipping ping: IQ responses pending");
-            return KeepaliveResult::Ok;
+            return match (iq > 0, phash > 0) {
+                (true, true) => KeepaliveResult::SkippedPendingMixed(kinds, phases, oldest_ms),
+                (true, false) => KeepaliveResult::SkippedPendingIq(kinds, phases, oldest_ms),
+                _ => KeepaliveResult::SkippedPendingPhash,
+            };
         }
 
         debug!(target: "Client/Keepalive", "Sending keepalive ping");
@@ -193,8 +201,65 @@ impl Client {
                     // connection.  WA Web uses a separate 20 s timer that is
                     // cancelled on any receive; our periodic loop needs to send the
                     // ping first to give the server a chance to prove it is alive.
-                    match self.send_keepalive().await {
-                        KeepaliveResult::Ok => {
+                    let probe_started = wacore::time::Instant::now();
+                    let probe = self.send_keepalive().await;
+                    let category = match probe {
+                        KeepaliveResult::Ok => crate::types::events::LifecycleObservationCategory::KeepalivePong,
+                        KeepaliveResult::SkippedPendingIq(..) => crate::types::events::LifecycleObservationCategory::KeepaliveSkippedPendingIq,
+                        KeepaliveResult::SkippedPendingPhash => crate::types::events::LifecycleObservationCategory::KeepaliveSkippedPendingPhash,
+                        KeepaliveResult::SkippedPendingMixed(..) => crate::types::events::LifecycleObservationCategory::KeepaliveSkippedPendingMixed,
+                        KeepaliveResult::TransientFailure => crate::types::events::LifecycleObservationCategory::KeepaliveTransient,
+                        KeepaliveResult::FatalFailure => crate::types::events::LifecycleObservationCategory::KeepaliveFatal,
+                    };
+                    self.core.event_bus.dispatch(crate::types::events::Event::LifecycleObservation(
+                        crate::types::events::LifecycleObservation {
+                            lifecycle_sequence: self.lifecycle_event_sequence.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
+                            attempt: 0,
+                            phase: crate::types::events::LifecycleObservationPhase::Keepalive,
+                            category,
+                            elapsed_ms: probe_started.elapsed().as_millis() as u64,
+                            retry_in_ms: None,
+                            expected_disconnect: self.expected_disconnect.load(std::sync::atomic::Ordering::Relaxed),
+                            intentional_reconnect: self.intentional_reconnect.load(std::sync::atomic::Ordering::Relaxed),
+                            auto_reconnect_enabled: self.enable_auto_reconnect.load(std::sync::atomic::Ordering::Relaxed),
+                            supervisor_running: self.is_running.load(std::sync::atomic::Ordering::Relaxed),
+                        },
+                    ));
+                    if let KeepaliveResult::SkippedPendingIq(kind, phases, oldest_ms) | KeepaliveResult::SkippedPendingMixed(kind, phases, oldest_ms) = probe {
+                        use crate::types::events::LifecycleObservationCategory as C;
+                        let category = match kind { 1 => C::KeepalivePendingAppState, 2 => C::KeepalivePendingDeviceSync, 4 => C::KeepalivePendingEncryption, 8 => C::KeepalivePendingPing, 16 => C::KeepalivePendingOther, 32 => C::KeepalivePendingMedia, 64 => C::KeepalivePendingMetadata, 128 => C::KeepalivePendingSession, 256 => C::KeepalivePendingServerAck, 512 => C::KeepalivePendingProfilePicture, _ => C::KeepalivePendingMultiple };
+                        self.core.event_bus.dispatch(crate::types::events::Event::LifecycleObservation(
+                            crate::types::events::LifecycleObservation {
+                                lifecycle_sequence: self.lifecycle_event_sequence.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
+                                attempt: 0,
+                                phase: crate::types::events::LifecycleObservationPhase::Keepalive,
+                                category,
+                                elapsed_ms: probe_started.elapsed().as_millis() as u64,
+                                retry_in_ms: None,
+                                expected_disconnect: self.expected_disconnect.load(std::sync::atomic::Ordering::Relaxed),
+                                intentional_reconnect: self.intentional_reconnect.load(std::sync::atomic::Ordering::Relaxed),
+                                auto_reconnect_enabled: self.enable_auto_reconnect.load(std::sync::atomic::Ordering::Relaxed),
+                                supervisor_running: self.is_running.load(std::sync::atomic::Ordering::Relaxed),
+                            },
+                        ));
+                        let category = match phases { 1 => C::KeepalivePendingSend, 2 => C::KeepalivePendingResponse, _ => C::KeepalivePendingBoth };
+                        self.core.event_bus.dispatch(crate::types::events::Event::LifecycleObservation(
+                            crate::types::events::LifecycleObservation {
+                                lifecycle_sequence: self.lifecycle_event_sequence.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
+                                attempt: 0,
+                                phase: crate::types::events::LifecycleObservationPhase::Keepalive,
+                                category,
+                                elapsed_ms: oldest_ms,
+                                retry_in_ms: None,
+                                expected_disconnect: self.expected_disconnect.load(std::sync::atomic::Ordering::Relaxed),
+                                intentional_reconnect: self.intentional_reconnect.load(std::sync::atomic::Ordering::Relaxed),
+                                auto_reconnect_enabled: self.enable_auto_reconnect.load(std::sync::atomic::Ordering::Relaxed),
+                                supervisor_running: self.is_running.load(std::sync::atomic::Ordering::Relaxed),
+                            },
+                        ));
+                    }
+                    match probe {
+                        KeepaliveResult::Ok | KeepaliveResult::SkippedPendingIq(..) | KeepaliveResult::SkippedPendingPhash | KeepaliveResult::SkippedPendingMixed(..) => {
                             if error_count > 0 {
                                 debug!(target: "Client/Keepalive", "Keepalive restored after {error_count} failure(s).");
                             }
@@ -222,6 +287,33 @@ impl Client {
                     let now = wacore::protocol::keepalive::now_ms();
                     if is_dead_socket_at(first_send, last_recv, now) {
                         let elapsed = ms_since_at(first_send, now).unwrap_or(0);
+                        if let Some(idle) = ms_since_at(last_recv, now) {
+                            self.core.event_bus.dispatch(crate::types::events::Event::LifecycleObservation(
+                                crate::types::events::LifecycleObservation {
+                                    lifecycle_sequence: self.lifecycle_event_sequence.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
+                                    attempt: 0,
+                                    phase: crate::types::events::LifecycleObservationPhase::Keepalive,
+                                    category: crate::types::events::LifecycleObservationCategory::KeepaliveReceiveIdle,
+                                    elapsed_ms: idle.max(0) as u64,
+                                    retry_in_ms: None,
+                                    expected_disconnect: self.expected_disconnect.load(std::sync::atomic::Ordering::Relaxed),
+                                    intentional_reconnect: self.intentional_reconnect.load(std::sync::atomic::Ordering::Relaxed),
+                                    auto_reconnect_enabled: self.enable_auto_reconnect.load(std::sync::atomic::Ordering::Relaxed),
+                                    supervisor_running: self.is_running.load(std::sync::atomic::Ordering::Relaxed),
+                                },
+                            ));
+                        }
+                        self.core.event_bus.dispatch(crate::types::events::Event::LifecycleWatchdog(
+                            crate::types::events::LifecycleWatchdog {
+                                lifecycle_sequence: self.lifecycle_event_sequence.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
+                                source: crate::types::events::LifecycleWatchdogSource::KeepaliveDeadSocket,
+                                generation: self.connection_generation.load(std::sync::atomic::Ordering::SeqCst),
+                                elapsed_ms: elapsed.max(0) as u64,
+                                initial_full_sync: None,
+                                push_name_missing: None,
+                                phase: None,
+                            },
+                        ));
                         warn!(
                             target: "Client/Keepalive",
                             "No data received for {:.1}s after send (dead socket), forcing reconnect.",
