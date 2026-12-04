@@ -702,23 +702,23 @@
     });
   }
 
-  async function loadMoreBacklinks(predicate, sourceClassIri, cursor) {
+  async function loadMoreBacklinks(predicate, sourceClassIri, cursor, pageSnapshotTx) {
     const raw = await invoke('inspector__get_backlink_page', {
       entityIri: entityId,
       predicate,
       sourceClass: sourceClassIri,
       afterTx: cursor?.lastTx ?? undefined,
       afterSubject: cursor?.subject ?? undefined,
-      snapshotTx,
+      snapshotTx: pageSnapshotTx,
     });
     return JSON.parse(raw);
   }
 
-  async function loadMoreProperty(predicate, cursor) {
+  async function loadMoreProperty(predicate, cursor, pageSnapshotTx) {
     const raw = await invoke('inspector__get_property_value_page', {
       entityIri: entityId,
       predicate,
-      snapshotTx,
+      snapshotTx: pageSnapshotTx,
       cursor: cursor ?? null,
     });
     return JSON.parse(raw);
@@ -1139,6 +1139,7 @@
         />
 
         <PropertyList
+          paginationSnapshotTx={entityData.snapshotTx}
           properties={entityData.isClass
             ? (entityData.properties ?? []).filter(
                 p => p.property !== 'rdf:type' && p.property !== 'rdfs:subClassOf')

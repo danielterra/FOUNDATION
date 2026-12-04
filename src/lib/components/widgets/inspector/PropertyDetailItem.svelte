@@ -23,6 +23,7 @@
     isClass = false,
     now,
     entityId = null,
+    paginationSnapshotTx = null,
     openEntityInspector,
     onSave = null,
     editMode = false,
@@ -93,49 +94,70 @@
   let editingRefKey = $state(null);
   let savingRef = $state(false);
   let editingCardinalityKey = $state(null);
-  let extraValues = $state([]);
+  let loadedValues = $state([]);
   let loadingMore = $state(false);
   let loadingAllForEdit = $state(false);
   let nextCursor = $state(null);
   let pageHasMore = $state(false);
+  let pageError = $state(null);
+  let loadedPageKey = $state.raw(null);
+  let loadedScopeKey = null;
+  let pageGeneration = 0;
+  let pageSnapshotTx = null;
 
-  let _lastGroupKey = $state.raw(null);
-  let _lastEntityId = $state.raw(null);
+  const isBacklink = $derived(detailGroup.sourceClassIri != null);
+  const initialCursor = $derived(isBacklink ? detailGroup.backlinkNextCursor : detailGroup.propertyNextCursor);
+  const scopeKey = $derived(JSON.stringify([entityId, detailGroup._groupKey]));
+  // An unrelated transaction can refresh the Inspector without changing this property's value set.
+  const paginationKey = $derived(JSON.stringify([
+    scopeKey, detailGroup.groupTotal,
+    initialCursor != null,
+    isBacklink ? initialCursor?.lastTx : initialCursor?.valueTx,
+    isBacklink ? initialCursor?.subject : initialCursor?.valueKey,
+    detailGroup.values.map(({ value, datatype, language }) => [value, datatype, language]),
+  ]));
+  const pageIsCurrent = $derived(loadedPageKey === paginationKey);
+  const extraValues = $derived(pageIsCurrent ? loadedValues : []);
+  const hasMore = $derived(pageIsCurrent ? pageHasMore : initialCursor != null);
 
   $effect(() => {
-    const groupKey = detailGroup._groupKey;
-    const currentEntityId = entityId;
-    if (groupKey !== _lastGroupKey || currentEntityId !== _lastEntityId) {
-      _lastGroupKey = groupKey;
-      _lastEntityId = currentEntityId;
-      extraValues = [];
-      const isBacklink = detailGroup.sourceClassIri != null;
-      nextCursor = isBacklink
-        ? (detailGroup.backlinkNextCursor ?? null)
-        : (detailGroup.propertyNextCursor ?? null);
-      pageHasMore = nextCursor != null;
+    if (!pageIsCurrent) {
+      if (loadedScopeKey !== scopeKey) {
+        loadedScopeKey = scopeKey;
+        isPreviewExpanded = false;
+        hasPreviewOverflow = false;
+      }
+      loadedPageKey = paginationKey;
+      pageGeneration += 1;
+      loadedValues = [];
+      nextCursor = initialCursor ?? null;
+      pageSnapshotTx = initialCursor?.snapshotTx ?? paginationSnapshotTx;
+      pageHasMore = initialCursor != null;
+      pageError = null;
+      loadingMore = false;
+      loadingAllForEdit = false;
     }
   });
 
-  const hasMore = $derived(pageHasMore);
-
   async function loadMore() {
-    if (loadingMore) return;
+    if (!pageIsCurrent || loadingMore || !nextCursor) return false;
+    const generation = pageGeneration;
+    const cursor = nextCursor;
+    const { property, sourceClassIri } = detailGroup;
+    const backlink = sourceClassIri != null;
+    const loadPage = backlink ? onLoadMoreBacklinks : onLoadMoreProperty;
+    if (!loadPage) return false;
     loadingMore = true;
+    pageError = null;
     try {
-      const isBacklink = detailGroup.sourceClassIri != null;
-      if (isBacklink && onLoadMoreBacklinks) {
-        const result = await onLoadMoreBacklinks(
-          detailGroup.property,
-          detailGroup.sourceClassIri,
-          nextCursor
-        );
-        extraValues = [...extraValues, ...result.items];
-        nextCursor = result.next_cursor;
-        pageHasMore = result.has_more;
-      } else if (!isBacklink && onLoadMoreProperty) {
-        const result = await onLoadMoreProperty(detailGroup.property, nextCursor);
-        const mapped = result.items.map(item => ({
+      const result = backlink
+        ? await loadPage(property, sourceClassIri, cursor, pageSnapshotTx)
+        : await loadPage(property, cursor, pageSnapshotTx);
+      if (generation !== pageGeneration || !pageIsCurrent) return false;
+      if (result.has_more && (!result.next_cursor || JSON.stringify(result.next_cursor) === JSON.stringify(cursor))) {
+        throw new Error('Property pagination did not advance');
+      }
+      const items = backlink ? result.items : result.items.map(item => ({
           value: item.value,
           valueLabel: item.valueLabel ?? null,
           valueIcon: item.valueIcon ?? null,
@@ -147,23 +169,31 @@
           unitLabel: null,
           formulaError: null,
           fileInfo: null,
-        }));
-        extraValues = [...extraValues, ...mapped];
-        nextCursor = result.next_cursor;
-        pageHasMore = result.has_more;
+      }));
+      loadedValues = [...loadedValues, ...items];
+      nextCursor = result.next_cursor;
+      pageHasMore = result.has_more;
+      return true;
+    } catch {
+      if (generation === pageGeneration && pageIsCurrent) {
+        pageError = 'Não foi possível carregar mais valores. Tente novamente.';
       }
+      return false;
     } finally {
-      loadingMore = false;
+      if (generation === pageGeneration && pageIsCurrent) loadingMore = false;
     }
   }
 
   async function loadAllValuesForEdit() {
-    if (loadingAllForEdit) return;
+    if (!pageIsCurrent || loadingAllForEdit || loadingMore) return;
+    const generation = pageGeneration;
     loadingAllForEdit = true;
     try {
-      while (pageHasMore) await loadMore();
+      while (generation === pageGeneration && pageHasMore) {
+        if (!await loadMore()) break;
+      }
     } finally {
-      loadingAllForEdit = false;
+      if (generation === pageGeneration && pageIsCurrent) loadingAllForEdit = false;
     }
   }
   let cardinalityDraftMin = $state('');
@@ -189,15 +219,6 @@
     value,
   })));
   const semanticSummary = $derived(semanticReadValues.join(' · ').slice(0, 240));
-
-  $effect(() => {
-    const groupKey = detailGroup._groupKey;
-    const currentEntityId = entityId;
-    if (groupKey !== _lastGroupKey || currentEntityId !== _lastEntityId) {
-      isPreviewExpanded = false;
-      hasPreviewOverflow = false;
-    }
-  });
 
   $effect(() => {
     const element = previewElement;
@@ -1014,6 +1035,12 @@
   {/if}
   {/if}
   </div>
+  {#if pageIsCurrent && pageError}
+    <div class="save-error" role="alert">
+      <span class="material-symbols-outlined save-error-icon" aria-hidden="true">error</span>
+      <span class="save-error-text">{pageError}</span>
+    </div>
+  {/if}
   {#if isReadOnlyPreview && hasPreviewOverflow}
     <div class="preview-toggle-container">
       <Button

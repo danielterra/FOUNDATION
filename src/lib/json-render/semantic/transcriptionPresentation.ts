@@ -20,6 +20,7 @@ export function transcriptionIngestionPresentation(value: string | undefined): T
 const mediaPresentation: Record<string, TranscriptionMediaPresentation> = {
   image: { label: 'Imagem', icon: 'image' },
   sticker: { label: 'Figurinha', icon: 'emoji_emotions' },
+  audio_sticker: { label: 'Figurinha com áudio', icon: 'emoji_emotions' },
   gif: { label: 'GIF', icon: 'gif' },
   audio: { label: 'Áudio', icon: 'audio_file' },
   video: { label: 'Vídeo', icon: 'movie' },
@@ -29,6 +30,7 @@ const mediaPresentation: Record<string, TranscriptionMediaPresentation> = {
 const payloadPresentation: Record<string, TranscriptionMediaPresentation> = {
   imageMessage: mediaPresentation.image,
   stickerMessage: mediaPresentation.sticker,
+  audioStickerMessage: mediaPresentation.audio_sticker,
   lottieStickerMessage: mediaPresentation.sticker,
   videoMessage: mediaPresentation.video,
   audioMessage: mediaPresentation.audio,
@@ -47,12 +49,28 @@ const payloadPresentation: Record<string, TranscriptionMediaPresentation> = {
   pollUpdateMessage: { label: 'Atualização de enquete', icon: 'poll' },
   pollResultSnapshotMessage: { label: 'Resultado da enquete', icon: 'poll' },
   pollResultSnapshotMessageV3: { label: 'Resultado da enquete', icon: 'poll' },
+  buttonsResponseMessage: { label: 'Resposta de botão', icon: 'touch_app' },
+  templateButtonReplyMessage: { label: 'Resposta de botão', icon: 'touch_app' },
+  listResponseMessage: { label: 'Resposta de lista', icon: 'list' },
+  interactiveResponseMessage: { label: 'Resposta interativa', icon: 'touch_app' },
+  groupInviteMessage: { label: 'Convite de grupo', icon: 'group_add' },
+  eventMessage: { label: 'Evento', icon: 'event' },
+  productMessage: { label: 'Produto', icon: 'inventory_2' },
+  orderMessage: { label: 'Pedido', icon: 'receipt_long' },
+  requestPaymentMessage: { label: 'Solicitação de pagamento', icon: 'payments' },
+  sendPaymentMessage: { label: 'Mensagem de pagamento', icon: 'payments' },
+  cancelPaymentRequestMessage: { label: 'Solicitação de pagamento cancelada', icon: 'payments' },
+  declinePaymentRequestMessage: { label: 'Solicitação de pagamento recusada', icon: 'payments' },
+  paymentInviteMessage: { label: 'Convite para pagamento', icon: 'payments' },
+  albumMessage: { label: 'Álbum', icon: 'photo_library' },
+  viewOnceMessage: { label: 'Visualização única', icon: 'visibility_off' },
+  ephemeralMessage: { label: 'Mensagem temporária', icon: 'timer' },
   reactionMessage: { label: 'Reação', icon: 'mood' },
   call: { label: 'Chamada', icon: 'call' },
   callLogMesssage: { label: 'Chamada', icon: 'call' },
 };
 const mediaPayloadTypes = new Set([
-  'imageMessage', 'stickerMessage', 'lottieStickerMessage', 'videoMessage', 'audioMessage',
+  'imageMessage', 'stickerMessage', 'audioStickerMessage', 'lottieStickerMessage', 'videoMessage', 'audioMessage',
   'documentMessage', 'documentWithCaptionMessage',
 ]);
 
@@ -72,6 +90,7 @@ export function transcriptionExtractionStatusMessage(value: string | undefined):
   switch (value) {
     case 'pending_extraction': return 'Interpretando conteúdo…';
     case 'reimport_pending': return 'Aguardando reimportação do conteúdo';
+    case 'restricted': return 'Acesso restrito pelo WhatsApp';
     case 'unavailable':
     case 'reimport_unavailable': return 'Conteúdo indisponível';
     case 'unsupported': return 'Tipo de mensagem incompatível';
@@ -85,12 +104,15 @@ export function transcriptionMediaStatusMessage(status: string | undefined, medi
   const label = mediaLabel.toLocaleLowerCase();
   switch (status) {
     case 'pending_download': return `Baixando ${label}…`;
+    case 'media_attempting': return `Baixando ${label}…`;
+    case 'retry_pending_download':
+    case 'retry_pending_persistence': return `Nova tentativa de baixar ${label} pendente`;
     case 'retry_pending':
     case 'retry_pending_http_403': return `O WhatsApp recusou temporariamente o download de ${label}; vamos tentar novamente.`;
     case 'retrying': return `Tentando baixar ${label} novamente…`;
     case 'download_failed': return `Não foi possível baixar ${label}`;
     case 'persistence_failed': return `Não foi possível salvar ${label}`;
-    default: return 'Estado da mídia indisponível';
+    default: return status.startsWith('unavailable_') ? `${mediaLabel} indisponível` : 'Estado da mídia indisponível';
   }
 }
 

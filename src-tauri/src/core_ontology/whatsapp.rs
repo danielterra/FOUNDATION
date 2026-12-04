@@ -201,10 +201,102 @@ fn sync_message_context_schema(conn: &mut Connection) -> Result<(), String> {
     })
 }
 
+fn sync_extended_message_schema(conn: &mut Connection) -> Result<(), String> {
+    const MESSAGE: &str = "foundation:WhatsAppMessage";
+    crate::owl::with_transaction(conn, |conn| {
+        for (iri, label, range, unit) in [
+            ("foundation:whatsappInteractionSelectionId", "Opção selecionada", "xsd:string", None),
+            ("foundation:whatsappInteractionDisplayText", "Resposta selecionada", "xsd:string", None),
+            ("foundation:whatsappInteractionDescription", "Descrição da resposta", "xsd:string", None),
+            ("foundation:whatsappInteractionFlowName", "Tipo de resposta", "xsd:string", None),
+            ("foundation:whatsappInviteGroupKey", "Identificador do grupo convidado", "xsd:string", None),
+            ("foundation:whatsappInviteGroupName", "Grupo convidado", "xsd:string", None),
+            ("foundation:whatsappInviteCaption", "Mensagem do convite", "xsd:string", None),
+            ("foundation:whatsappInviteGroupType", "Tipo de grupo convidado", "xsd:string", None),
+            ("foundation:whatsappEventName", "Nome do evento", "xsd:string", None),
+            ("foundation:whatsappEventDescription", "Descrição do evento", "xsd:string", None),
+            ("foundation:whatsappEventLocationName", "Local do evento", "xsd:string", None),
+            ("foundation:whatsappEventLocationAddress", "Endereço do evento", "xsd:string", None),
+            ("foundation:whatsappCommerceItemId", "Identificador do item", "xsd:string", None),
+            ("foundation:whatsappCommerceRetailerId", "Identificador no catálogo", "xsd:string", None),
+            ("foundation:whatsappCommerceTitle", "Título", "xsd:string", None),
+            ("foundation:whatsappCommerceDescription", "Descrição", "xsd:string", None),
+            ("foundation:whatsappCommerceMerchantKey", "Identificador do comerciante", "xsd:string", None),
+            ("foundation:whatsappCommerceCurrency", "Moeda", "xsd:string", None),
+            ("foundation:whatsappCommerceState", "Estado do pedido informado pelo WhatsApp", "xsd:string", None),
+            ("foundation:whatsappCommerceSurface", "Origem do pedido", "xsd:string", None),
+            ("foundation:whatsappCommerceCatalogName", "Nome do catálogo", "xsd:string", None),
+            ("foundation:whatsappCommerceCatalogDescription", "Descrição do catálogo", "xsd:string", None),
+            ("foundation:whatsappCommerceCatalogType", "Tipo de catálogo", "xsd:string", None),
+            ("foundation:whatsappCommerceRequestKey", "Identificador do pedido relacionado", "xsd:string", None),
+            ("foundation:whatsappPaymentCurrency", "Moeda", "xsd:string", None),
+            ("foundation:whatsappPaymentRequestKey", "Identificador da solicitação relacionada", "xsd:string", None),
+            ("foundation:whatsappPaymentRequestFrom", "Identificador de quem deve pagar", "xsd:string", None),
+            ("foundation:whatsappPaymentNote", "Nota de pagamento", "xsd:string", None),
+            ("foundation:whatsappPaymentService", "Serviço de pagamento", "xsd:string", None),
+            ("foundation:whatsappPaymentInviteType", "Tipo de convite para pagamento", "xsd:string", None),
+            ("foundation:whatsappAlbumParentKey", "Identificador do álbum", "xsd:string", None),
+            ("foundation:whatsappAlbumParentParticipant", "Identificador do autor do álbum", "xsd:string", None),
+            ("foundation:whatsappInteractionIndex", "Posição da opção", "xsd:integer", Some("unit:ONE")),
+            ("foundation:whatsappInteractionCardIndex", "Posição do cartão", "xsd:integer", Some("unit:ONE")),
+            ("foundation:whatsappInteractionVersion", "Versão da resposta", "xsd:integer", Some("unit:ONE")),
+            ("foundation:whatsappCommercePriceMilliunits", "Preço em milésimos da moeda", "xsd:integer", Some("unit:ONE")),
+            ("foundation:whatsappCommerceSalePriceMilliunits", "Preço promocional em milésimos da moeda", "xsd:integer", Some("unit:ONE")),
+            ("foundation:whatsappCommerceItemCount", "Itens informados", "xsd:integer", Some("unit:ONE")),
+            ("foundation:whatsappCommerceImageCount", "Imagens informadas", "xsd:integer", Some("unit:ONE")),
+            ("foundation:whatsappPaymentAmountMilliunits", "Valor em milésimos da moeda", "xsd:integer", Some("unit:ONE")),
+            ("foundation:whatsappPaymentMoneyValue", "Valor bruto informado", "xsd:integer", Some("unit:ONE")),
+            ("foundation:whatsappPaymentMoneyOffset", "Escala bruta informada", "xsd:integer", Some("unit:ONE")),
+            ("foundation:whatsappAlbumImageCount", "Imagens esperadas", "xsd:integer", Some("unit:ONE")),
+            ("foundation:whatsappAlbumVideoCount", "Vídeos esperados", "xsd:integer", Some("unit:ONE")),
+            ("foundation:whatsappAlbumChildIndex", "Posição da mídia", "xsd:integer", Some("unit:ONE")),
+            ("foundation:whatsappEventReminderOffset", "Antecedência do lembrete", "xsd:integer", Some("unit:SEC")),
+            ("foundation:whatsappEventCanceled", "Evento cancelado", "xsd:boolean", None),
+            ("foundation:whatsappEventExtraGuestsAllowed", "Convidados adicionais permitidos", "xsd:boolean", None),
+            ("foundation:whatsappEventScheduledCall", "Chamada agendada", "xsd:boolean", None),
+            ("foundation:whatsappEventHasReminder", "Tem lembrete", "xsd:boolean", None),
+            ("foundation:whatsappPaymentIncentiveEligible", "Incentivo disponível", "xsd:boolean", None),
+            ("foundation:whatsappAlbumParentFromMe", "Álbum enviado por mim", "xsd:boolean", None),
+            ("foundation:whatsappInviteExpiresAt", "Validade do convite", "xsd:dateTime", None),
+            ("foundation:whatsappEventStartsAt", "Início do evento", "xsd:dateTime", None),
+            ("foundation:whatsappEventEndsAt", "Fim do evento", "xsd:dateTime", None),
+            ("foundation:whatsappPaymentExpiresAt", "Validade do pagamento", "xsd:dateTime", None),
+            ("foundation:whatsappAlbumParent", "Álbum", "foundation:WhatsAppMessage", None),
+            ("foundation:whatsappInvitedGroup", "Grupo convidado", "foundation:WhatsAppConversation", None),
+        ] {
+            let kind = if range.starts_with("xsd:") {
+                PropertyType::DatatypeProperty
+            } else {
+                PropertyType::ObjectProperty
+            };
+            if let Some(existing) = Property::get(conn, iri).map_err(|error| error.to_string())? {
+                if existing.property_type != kind || existing.domains != [MESSAGE]
+                    || existing.ranges != [range] || existing.unit.as_deref() != unit
+                {
+                    return Err(format!("Incompatible WhatsApp message property: {iri}"));
+                }
+            } else {
+                Property::new(iri).assert(conn, kind, label, None, &[MESSAGE], Some(range), unit, ORIGIN)
+                    .map_err(|error| error.to_string())?;
+            }
+            owl::cardinality::add_class_max_cardinality(conn, MESSAGE, iri, 1, ORIGIN)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    })
+}
+
 fn sync_structured_message_schema(conn: &mut Connection) -> Result<(), String> {
     const PARENT: &str = "foundation:AbstractContinuant";
     crate::owl::with_transaction(conn, |conn| {
-        for (class, label) in [("foundation:WhatsAppLocationObservation", "WhatsApp Location Observation"), ("foundation:WhatsAppPoll", "WhatsApp Poll"), ("foundation:WhatsAppPollOption", "WhatsApp Poll Option")] {
+        for (class, label) in [
+            ("foundation:WhatsAppLocationObservation", "WhatsApp Location Observation"),
+            ("foundation:WhatsAppContactObservation", "Cartão de contato do WhatsApp"),
+            ("foundation:WhatsAppPoll", "WhatsApp Poll"),
+            ("foundation:WhatsAppPollOption", "WhatsApp Poll Option"),
+            ("foundation:WhatsAppPollVote", "Resposta de enquete do WhatsApp"),
+            ("foundation:WhatsAppEventResponseObservation", "Resposta a evento do WhatsApp"),
+        ] {
             if Class::exists(conn, class) {
                 let existing = Class::get(conn, class).map_err(|e| e.to_string())?.ok_or("Structured WhatsApp class missing")?;
                 if !existing.super_classes.iter().any(|value| value.iri == PARENT) { return Err(format!("Incompatible structured WhatsApp class: {class}")); }
@@ -215,6 +307,9 @@ fn sync_structured_message_schema(conn: &mut Connection) -> Result<(), String> {
         let location = "foundation:WhatsAppLocationObservation";
         let poll = "foundation:WhatsAppPoll";
         let option = "foundation:WhatsAppPollOption";
+        let contact = "foundation:WhatsAppContactObservation";
+        let vote = "foundation:WhatsAppPollVote";
+        let response = "foundation:WhatsAppEventResponseObservation";
         for (iri, domain, range, unit, required) in [
             ("foundation:whatsappLocationMessage", location, "foundation:WhatsAppMessage", None, true),
             ("foundation:whatsappLocationPoint", location, "foundation:GeographicLocation", None, false),
@@ -243,6 +338,21 @@ fn sync_structured_message_schema(conn: &mut Connection) -> Result<(), String> {
             ("foundation:whatsappPollOptionOrdinal", option, "xsd:integer", Some("unit:UNITLESS"), true),
             ("foundation:whatsappPollOptionName", option, "xsd:string", None, false),
             ("foundation:whatsappPollOptionHash", option, "xsd:string", None, false),
+            ("foundation:whatsappContactMessage", contact, "foundation:WhatsAppMessage", None, true),
+            ("foundation:whatsappContactOrdinal", contact, "xsd:integer", Some("unit:UNITLESS"), true),
+            ("foundation:whatsappContactDisplayName", contact, "xsd:string", None, false),
+            ("foundation:whatsappContactFormattedName", contact, "xsd:string", None, false),
+            ("foundation:whatsappContactVCard", contact, "xsd:string", None, false),
+            ("foundation:whatsappContactIsSelf", contact, "xsd:boolean", None, false),
+            ("foundation:whatsappContactSharedTitle", contact, "xsd:string", None, false),
+            ("foundation:whatsappEventResponseEvent", response, "foundation:WhatsAppMessage", None, true),
+            ("foundation:whatsappEventResponseAuthor", response, "foundation:Person", None, true),
+            ("foundation:whatsappEventResponseAnswer", response, "xsd:string", None, false),
+            ("foundation:whatsappEventResponseSentAt", response, "xsd:dateTime", None, false),
+            ("foundation:whatsappEventResponseGuests", response, "xsd:integer", Some("unit:ONE"), false),
+            ("foundation:whatsappPollVotePoll", vote, poll, None, true),
+            ("foundation:whatsappPollVoteAuthor", vote, "foundation:Person", None, true),
+            ("foundation:whatsappPollVoteSentAt", vote, "xsd:dateTime", None, false),
         ] {
             let kind = if range.starts_with("xsd:") { PropertyType::DatatypeProperty } else { PropertyType::ObjectProperty };
             if let Some(existing) = Property::get(conn, iri).map_err(|e| e.to_string())? {
@@ -252,6 +362,18 @@ fn sync_structured_message_schema(conn: &mut Connection) -> Result<(), String> {
             }
             owl::cardinality::add_class_max_cardinality(conn, domain, iri, 1, ORIGIN).map_err(|e| e.to_string())?;
             if required { owl::cardinality::add_class_min_cardinality(conn, domain, iri, 1, ORIGIN).map_err(|e| e.to_string())?; }
+        }
+        for (iri, class, range, kind) in [
+            ("foundation:whatsappContactTelephone", contact, "xsd:string", PropertyType::DatatypeProperty),
+            ("foundation:whatsappContactEmail", contact, "xsd:string", PropertyType::DatatypeProperty),
+            ("foundation:whatsappContactOrganization", contact, "xsd:string", PropertyType::DatatypeProperty),
+            ("foundation:whatsappContactUrl", contact, "xsd:string", PropertyType::DatatypeProperty),
+            ("foundation:whatsappPollVoteOption", vote, option, PropertyType::ObjectProperty),
+        ] {
+            if Property::get(conn, iri).map_err(|error| error.to_string())?.is_none() {
+                Property::new(iri).assert(conn, kind, iri, None, &[class], Some(range), None, ORIGIN)
+                    .map_err(|error| error.to_string())?;
+            }
         }
         Ok(())
     })
@@ -472,6 +594,7 @@ fn sync_history_occurrence_schema(conn: &mut Connection) -> Result<(), String> {
             ("foundation:whatsappRawPageManifest", "foundation:RawDataRecord", "xsd:string", PropertyType::DatatypeProperty, false),
             ("foundation:whatsappRawPageManifestDigest", "foundation:RawDataRecord", "xsd:string", PropertyType::DatatypeProperty, false),
             ("foundation:whatsappRawPageOccurrenceCount", "foundation:RawDataRecord", "xsd:integer", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappRawCallExtractionVersion", "foundation:RawDataRecord", "xsd:string", PropertyType::DatatypeProperty, false),
         ] {
             let unit = (iri == "foundation:whatsappRawPageOccurrenceCount").then_some("unit:UNITLESS");
             if let Some(existing) = Property::get(conn, iri).map_err(|e| e.to_string())? {
@@ -563,6 +686,7 @@ fn sync_history_event_schema(conn: &mut Connection) -> Result<(), String> {
             ("foundation:whatsappHistoryEventKind", "whatsapp History Event Kind", "foundation:WhatsAppHistoryEventObservation", "xsd:string", PropertyType::DatatypeProperty, None, true),
             ("foundation:whatsappHistoryEventRawRecord", "whatsapp History Event Raw Record", "foundation:WhatsAppHistoryEventObservation", "foundation:RawDataRecord", PropertyType::ObjectProperty, None, true),
             ("foundation:whatsappHistoryEventSession", "whatsapp History Event Session", "foundation:WhatsAppHistoryEventObservation", "foundation:WhatsAppSession", PropertyType::ObjectProperty, None, true),
+            ("foundation:whatsappReactionTargetMessage", "Mensagem da reação", "foundation:WhatsAppReactionObservation", "foundation:WhatsAppMessage", PropertyType::ObjectProperty, None, false),
             ("foundation:whatsappReactionUnread", "whatsapp Reaction Unread", "foundation:WhatsAppReactionObservation", "xsd:boolean", PropertyType::DatatypeProperty, None, false),
             ("foundation:whatsappReactionSenderTimestampMs", "whatsapp Reaction Sender Timestamp Ms", "foundation:WhatsAppReactionObservation", "xsd:long", PropertyType::DatatypeProperty, None, false),
             ("foundation:whatsappReactionGroupingKey", "whatsapp Reaction Grouping Key", "foundation:WhatsAppReactionObservation", "xsd:string", PropertyType::DatatypeProperty, None, false),
@@ -580,6 +704,16 @@ fn sync_history_event_schema(conn: &mut Connection) -> Result<(), String> {
             ("foundation:whatsappCallType", "whatsapp Call Type", "foundation:WhatsAppCallLogObservation", "xsd:integer", PropertyType::DatatypeProperty, Some("unit:ONE"), false),
             ("foundation:whatsappCallOutcome", "whatsapp Call Outcome", "foundation:WhatsAppCallLogObservation", "xsd:integer", PropertyType::DatatypeProperty, Some("unit:ONE"), false),
             ("foundation:whatsappCallIsVideo", "whatsapp Call Is Video", "foundation:WhatsAppCallLogObservation", "xsd:boolean", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappCallRecordId", "Identificador da chamada", "foundation:WhatsAppCallLogObservation", "xsd:string", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappCallRecordCreator", "Identificador do autor da chamada", "foundation:WhatsAppCallLogObservation", "xsd:string", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappCallRecordGroup", "Identificador do grupo da chamada", "foundation:WhatsAppCallLogObservation", "xsd:string", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappCallRecordResult", "Resultado informado da chamada", "foundation:WhatsAppCallLogObservation", "xsd:string", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappCallRecordStartedTimestamp", "Horário bruto da chamada", "foundation:WhatsAppCallLogObservation", "xsd:long", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappCallRecordIncoming", "Chamada recebida", "foundation:WhatsAppCallLogObservation", "xsd:boolean", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappCallRecordUsesLink", "Chamada por convite", "foundation:WhatsAppCallLogObservation", "xsd:boolean", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappCallRecordDndMode", "Modo não perturbe", "foundation:WhatsAppCallLogObservation", "xsd:boolean", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappCallRecordSilenceReason", "Motivo informado para silenciar", "foundation:WhatsAppCallLogObservation", "xsd:string", PropertyType::DatatypeProperty, None, false),
+            ("foundation:whatsappCallRecordParticipantResult", "Resultado informado do participante", "foundation:WhatsAppCallParticipantObservation", "xsd:string", PropertyType::DatatypeProperty, None, false),
             ("foundation:whatsappCallParticipantOutcome", "whatsapp Call Participant Outcome", "foundation:WhatsAppCallParticipantObservation", "xsd:integer", PropertyType::DatatypeProperty, Some("unit:ONE"), false),
             ("foundation:whatsappCallParticipantJid", "whatsapp Call Participant Jid", "foundation:WhatsAppCallParticipantObservation", "xsd:string", PropertyType::DatatypeProperty, None, false),
             ("foundation:whatsappCallParticipantPosition", "whatsapp Call Participant Position", "foundation:WhatsAppCallParticipantObservation", "xsd:nonNegativeInteger", PropertyType::DatatypeProperty, None, true),
@@ -823,6 +957,7 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
     sync_inbound_stanza_output_schema(conn)?;
     sync_history_occurrence_schema(conn)?;
     sync_structured_message_schema(conn)?;
+    sync_extended_message_schema(conn)?;
     sync_message_context_schema(conn)?;
     sync_history_event_schema(conn)?;
     sync_media_part_schema(conn)?;
@@ -858,6 +993,13 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
         ("foundation:whatsappMessageTimestamp", "WhatsApp Message Timestamp", "Message event time reported by WhatsApp.", "foundation:WhatsAppMessage", "xsd:dateTime", PropertyType::DatatypeProperty),
         ("foundation:whatsappMessageMediaType", "WhatsApp Message Media Type", "Kind of media referenced by the received message, without persisting transport credentials.", "foundation:WhatsAppMessage", "xsd:string", PropertyType::DatatypeProperty),
         ("foundation:whatsappMessageMediaStatus", "WhatsApp Message Media Status", "Download lifecycle for the original media attached to a WhatsApp message.", "foundation:WhatsAppMessage", "xsd:string", PropertyType::DatatypeProperty),
+        ("foundation:whatsappMediaDeclaredMimeType", "Tipo do arquivo", "MIME type declared by the source when present.", "foundation:WhatsAppMessage|foundation:WhatsAppStatus", "xsd:string", PropertyType::DatatypeProperty),
+        ("foundation:whatsappMediaDeclaredName", "Nome do arquivo", "Original filename declared by the source when present.", "foundation:WhatsAppMessage|foundation:WhatsAppStatus", "xsd:string", PropertyType::DatatypeProperty),
+        ("foundation:whatsappMediaDeclaredSize", "Tamanho", "Length in bytes declared by the source.", "foundation:WhatsAppMessage|foundation:WhatsAppStatus", "xsd:integer", PropertyType::DatatypeProperty),
+        ("foundation:whatsappMediaDuration", "Duração", "Playback duration declared by the source.", "foundation:WhatsAppMessage|foundation:WhatsAppStatus", "xsd:integer", PropertyType::DatatypeProperty),
+        ("foundation:whatsappMediaPixelWidth", "Largura", "Width in pixels declared by the source.", "foundation:WhatsAppMessage|foundation:WhatsAppStatus", "xsd:integer", PropertyType::DatatypeProperty),
+        ("foundation:whatsappMediaPixelHeight", "Altura", "Height in pixels declared by the source.", "foundation:WhatsAppMessage|foundation:WhatsAppStatus", "xsd:integer", PropertyType::DatatypeProperty),
+        ("foundation:whatsappMediaIsVoiceNote", "Mensagem de voz", "Indicates whether audio was sent as a voice note when specified.", "foundation:WhatsAppMessage|foundation:WhatsAppStatus", "xsd:boolean", PropertyType::DatatypeProperty),
         ("foundation:whatsappMessageMediaRetryAttempts", "WhatsApp Message Media Retry Attempts", "Number of durable media download attempts made for this message.", "foundation:WhatsAppMessage", "xsd:integer", PropertyType::DatatypeProperty),
         ("foundation:whatsappMessageMediaRetryAfter", "WhatsApp Message Media Retry After", "Earliest time at which a retryable media download may be attempted again.", "foundation:WhatsAppMessage", "xsd:dateTime", PropertyType::DatatypeProperty),
         ("foundation:whatsappMessagePayloadType", "WhatsApp Message Payload Type", "Top-level WhatsApp protobuf payload variant as received; distinct from media type.", "foundation:WhatsAppMessage", "xsd:string", PropertyType::DatatypeProperty),
@@ -914,6 +1056,13 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
         let needs_assert = Property::get(conn, iri)
             .map_err(|error| error.to_string())?
             .is_none();
+        let unit = match iri {
+            "foundation:whatsappMediaDeclaredSize" => Some("unit:BYTE"),
+            "foundation:whatsappMediaDuration" => Some("unit:SEC"),
+            "foundation:whatsappMediaPixelWidth" | "foundation:whatsappMediaPixelHeight" => Some("unit:PIXEL"),
+            _ if range == "xsd:integer" => Some("unit:Count"),
+            _ => None,
+        };
         if needs_assert {
             let domains = domain.split('|').collect::<Vec<_>>();
             Property::new(iri).assert(
@@ -923,7 +1072,7 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
                 Some(comment),
                 &domains,
                 Some(range),
-                (range == "xsd:integer").then_some("unit:Count"),
+                unit,
                 ORIGIN,
             )
                 .map_err(|error| error.to_string())?;
@@ -934,7 +1083,7 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
         {
             owl::assert_raw_triples_with_tx(
                 conn,
-                &[Triple::new(iri, "qudt:unit", Object::Iri("unit:Count".into()))],
+                &[Triple::new(iri, "qudt:unit", Object::Iri(unit.unwrap_or("unit:Count").into()))],
                 ORIGIN,
             )
             .map_err(|error| error.to_string())?;

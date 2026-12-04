@@ -1073,8 +1073,8 @@
     },
     {
       "id": "Transcription",
-      "contractVersion": 5,
-      "description": "Apresenta mensagens como uma conversa cronológica, com remetente, horário, conteúdo e mídia vinculados ao vivo à ontologia; em grupos, cada mensagem identifica quem a enviou. Por padrão abre na janela das mensagens mais recentes; páginas anteriores são inseridas antes mantendo a ordem cronológica.",
+      "contractVersion": 7,
+      "description": "Apresenta mensagens como uma conversa cronológica, com remetente, horário, conteúdo, citação, agrupamento e mídia vinculados ao vivo à ontologia; em grupos, cada mensagem identifica quem a enviou. Por padrão abre na janela das mensagens mais recentes; páginas anteriores são inseridas antes mantendo a ordem cronológica.",
       "propsSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -1177,6 +1177,12 @@
           "contentColumn": {
             "type": "string",
             "minLength": 1
+          },
+          "quoteColumn": {
+            "type": "string"
+          },
+          "groupColumn": {
+            "type": "string"
           },
           "mediaColumn": {
             "type": "string"

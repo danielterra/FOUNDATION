@@ -30,6 +30,9 @@ use std::time::Instant;
 use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
 
+pub(crate) mod history_transform;
+pub(crate) mod live_transform;
+
 #[derive(Clone)]
 struct HistoryNotificationPersistence {
     executor: DbExecutor,
@@ -241,6 +244,7 @@ impl whatsapp_rust::types::durability_hook::InboundDurabilityHook for WhatsAppIn
             enqueue_protocol_attention(&self.service, record);
         }
         self.service.raw_wake.notify_one();
+        self.service.raw_transform_wake.notify_one();
     }
 
     async fn on_atomic_raw_bot_stanza(&self, client: Arc<whatsapp_rust::Client>, lease: &whatsapp_rust::store::signal_overlay::UninterpretedStanzaLease, jobs: &[String], evidence: &whatsapp_rust::types::durability_hook::AtomicRawStanzaEvidence, bot_outputs: &[whatsapp_rust::types::durability_hook::AtomicRawBotOutput]) -> Result<Box<dyn whatsapp_rust::history_sync::RawHistoryReceiptGuard>, whatsapp_rust::types::durability_hook::InboundDurabilityError> {
@@ -580,6 +584,7 @@ fn spawn_raw_history_recovery(
     client: Arc<whatsapp_rust::Client>,
     mut finished: tokio::sync::watch::Receiver<bool>,
     running: Arc<AtomicBool>,
+    transform_wake: Arc<tokio::sync::Notify>,
 ) {
     tauri::async_runtime::spawn(async move {
         use whatsapp_rust::store::signal_overlay::{SignalAtomicStore, SignalEnvelopeKind, SignalStanzaEnvelope, UninterpretedStanzaLease};
@@ -614,7 +619,11 @@ fn spawn_raw_history_recovery(
                     crate::whatsapp_raw_recovery::record_correlated_arrival(&derive_executor, scope.clone(), job.clone(), proof.clone()).await?;
                     derive_stage = "headers";
                     let result_class = match crate::whatsapp_store::raw_history_extraction_decision(&derive_executor, proof.clone(), scope.clone()).await? {
-                        crate::whatsapp_store::RawHistoryExtractionDecision::Process => { index_saved_raw_history(&derive_executor, proof.clone(), raw, account.clone(), scope.clone()).await?; "derived" },
+                        crate::whatsapp_store::RawHistoryExtractionDecision::Process => {
+                            index_saved_raw_history(&derive_executor, proof.clone(), raw, account.clone(), scope.clone()).await?;
+                            transform_wake.notify_one();
+                            "derived"
+                        },
                         crate::whatsapp_store::RawHistoryExtractionDecision::Complete => "cache_complete",
                         crate::whatsapp_store::RawHistoryExtractionDecision::Inconclusive => return Ok("cache_inconclusive"),
                     };
@@ -4324,6 +4333,8 @@ pub struct WhatsAppService {
     notification_revalidator_running: Arc<AtomicBool>,
     inbound_recovery_running: Arc<AtomicBool>,
     raw_history_recovery_running: Arc<AtomicBool>,
+    raw_transform_running: Arc<AtomicBool>,
+    raw_transform_wake: Arc<tokio::sync::Notify>,
     hub_conversation_reads: Arc<HubConversationReads>,
     group_titles_syncing: Arc<AtomicBool>,
     group_titles_sync_requested: Arc<AtomicBool>,
@@ -5383,7 +5394,14 @@ impl WhatsAppService {
         let receiver_events = history_sync_events.clone();
         let (finished_tx, finished_rx) = tokio::sync::watch::channel(false);
         spawn_protocol_key_recovery(executor.clone(), backend.clone(), history_client.clone(), raw_wake, finished_rx.clone(), self.inbound_recovery_running.clone(), self.clone());
-        spawn_raw_history_recovery(executor.clone(), backend.clone(), history_client.clone(), finished_rx.clone(), self.raw_history_recovery_running.clone());
+        spawn_raw_history_recovery(
+            executor.clone(), backend.clone(), history_client.clone(), finished_rx.clone(),
+            self.raw_history_recovery_running.clone(), self.raw_transform_wake.clone(),
+        );
+        history_transform::spawn(
+            executor.clone(), backend.clone(), history_client.clone(), finished_rx.clone(),
+            self.raw_transform_running.clone(), self.raw_transform_wake.clone(),
+        );
         spawn_scoped_raw_history_scheduler(self.clone(), executor.clone(), history_client.clone(), history_sync_events.clone(), finished_rx.clone());
         let mut receiver_finished = finished_rx.clone();
         let (receiver_done_tx, receiver_done_rx) = tokio::sync::watch::channel(false);
@@ -7601,6 +7619,20 @@ pub async fn whatsapp__reimport_message(
 }
 
 #[tauri::command]
+pub async fn whatsapp__get_temporary_message_preview(
+    service: State<'_, WhatsAppService>,
+    executor: State<'_, DbExecutor>,
+    message_iri: String,
+) -> Result<Option<history_transform::TemporaryWhatsAppPreview>, String> {
+    let active = || service.connected_client().and_then(|client| client.pn()).and_then(normalized_phone_from_pn_jid);
+    let Some(account) = active() else { return Ok(None); };
+    let scope = crate::whatsapp_store::stable_iri("WhatsAppImportScope", &format!("account-v1\0{account}"));
+    let preview = history_transform::read_temporary_history_preview(&executor, message_iri, scope, &account).await?;
+    if active().as_deref() != Some(account.as_str()) { return Ok(None); }
+    Ok(preview)
+}
+
+#[tauri::command]
 pub async fn whatsapp__get_saved_message_count(
     executor: State<'_, DbExecutor>,
 ) -> Result<usize, String> {
@@ -8259,7 +8291,10 @@ fn audio_sticker_parts(
     message: &whatsapp_rust::waproto::whatsapp::Message,
 ) -> Option<(&whatsapp_rust::waproto::whatsapp::message::StickerMessage, &whatsapp_rust::waproto::whatsapp::message::AudioMessage)> {
     use whatsapp_rust::waproto::whatsapp::message::sticker_message::Audio;
-    let sticker = message.audio_sticker_message.as_option()?.message.as_option()?.sticker_message.as_option()?;
+    let sticker = message.audio_sticker_message.as_option()
+        .and_then(|wrapper| wrapper.message.as_option())
+        .and_then(|inner| inner.sticker_message.as_option())
+        .or_else(|| message.sticker_message.as_option())?;
     let Audio::AudioMessage(audio) = sticker.audio.as_ref()?;
     Some((sticker, audio.as_ref()))
 }
@@ -8649,7 +8684,7 @@ async fn download_audio_sticker_parts(
         };
         match download_media_with_reupload(client, message, &media).await {
             Ok(bytes) => {
-                if let Err(error) = persist_whatsapp_audio_sticker_part(executor, message, &media, bytes, role).await {
+                if let Err(error) = persist_whatsapp_audio_sticker_part(executor, message_iri, message, &media, bytes, role).await {
                     set_whatsapp_audio_sticker_part_failure(executor, message_iri.to_owned(), role, "retry_pending_persistence").await?;
                     crate::commands::log_backend("warn", &format!("[whatsapp] audio sticker media persistence failed: {error}"));
                 }
@@ -8698,7 +8733,7 @@ async fn retry_stored_whatsapp_media(
     }
     match download_media_with_reupload(client, &message, &media).await {
         Ok(bytes) => {
-            persist_whatsapp_media_attachment(executor, &message, &media, bytes).await?;
+            crate::whatsapp_store::persist_whatsapp_retried_media_attachment(executor, &message_iri, &message, &media, bytes).await?;
         }
         Err(error) => {
             let status = whatsapp_media_failure_status(&error);
@@ -9423,6 +9458,19 @@ fn is_audio_sticker_mime(mime_type: &str) -> bool {
         .is_some_and(|mime| mime.trim().to_ascii_lowercase().starts_with("audio/"))
 }
 
+pub(crate) fn group_invite_caption(
+    invite: &whatsapp_rust::waproto::whatsapp::message::GroupInviteMessage,
+) -> Option<String> {
+    let caption = invite.caption.as_ref()?;
+    let mut words = caption.split_whitespace().filter(|word| {
+        !word.to_ascii_lowercase().contains("chat.whatsapp.com/")
+    }).collect::<Vec<_>>().join(" ");
+    if let Some(code) = invite.invite_code.as_ref().filter(|code| !code.is_empty()) {
+        words = words.replace(code, "");
+    }
+    (!words.trim().is_empty()).then(|| words.trim().to_owned())
+}
+
 fn structured_message_text(message: &whatsapp_rust::waproto::whatsapp::Message) -> String {
     if let Some(location) = message.location_message.as_option() {
         let name = location.name.as_deref().unwrap_or_default();
@@ -9445,6 +9493,34 @@ fn structured_message_text(message: &whatsapp_rust::waproto::whatsapp::Message) 
             .clone()
             .or_else(|| contact.vcard.clone())
             .unwrap_or_default();
+    }
+    if let Some(invite) = message.group_invite_message.as_option() {
+        return group_invite_caption(invite).or_else(|| invite.group_name.clone()).unwrap_or_default();
+    }
+    if let Some(event) = message.event_message.as_option() {
+        return event.name.clone().unwrap_or_default();
+    }
+    if let Some(product) = message.product_message.as_option() {
+        return product.product.as_option().and_then(|product| product.title.clone())
+            .or_else(|| product.body.clone()).unwrap_or_default();
+    }
+    if let Some(order) = message.order_message.as_option() {
+        return order.order_title.clone().or_else(|| order.message.clone()).unwrap_or_default();
+    }
+    if let Some(response) = message.template_button_reply_message.as_option() {
+        return response.selected_display_text.clone().unwrap_or_default();
+    }
+    if let Some(response) = message.list_response_message.as_option() {
+        return response.title.clone().unwrap_or_default();
+    }
+    if let Some(response) = message.interactive_response_message.as_option() {
+        return response.body.as_option().and_then(|body| body.text.clone()).unwrap_or_default();
+    }
+    if let Some(response) = message.buttons_response_message.as_option() {
+        return match response.response.as_ref() {
+            Some(whatsapp_rust::waproto::whatsapp::message::buttons_response_message::Response::SelectedDisplayText(text)) => text.clone(),
+            _ => String::new(),
+        };
     }
     if let Some(reaction) = message.reaction_message.as_option() {
         return reaction.text.clone().unwrap_or_default();

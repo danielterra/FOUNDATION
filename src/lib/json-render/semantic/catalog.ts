@@ -197,7 +197,7 @@ export const semanticCatalog = defineCatalog(schema, {
       description: 'Permite inspecionar uma coleção estruturada, comparar seus campos e refinar o conjunto com filtros, ordenação e paginação, sem ocultar registros.',
     },
     Transcription: {
-      contractVersion: 5,
+      contractVersion: 7,
       props: z.object({
         title: text,
         columns: z.array(recordsColumn).min(2),
@@ -206,6 +206,8 @@ export const semanticCatalog = defineCatalog(schema, {
         senderColumn: text.min(1),
         timestampColumn: text.min(1),
         contentColumn: text.min(1),
+        quoteColumn: optionalText,
+        groupColumn: optionalText,
         mediaColumn: optionalText,
         mediaTypeColumn: optionalText,
         mediaStatusColumn: optionalText,
@@ -216,7 +218,7 @@ export const semanticCatalog = defineCatalog(schema, {
         emptyMessage: optionalText,
       }).strict(),
       slots: [],
-      description: 'Apresenta mensagens como uma conversa cronológica, com remetente, horário, conteúdo e mídia vinculados ao vivo à ontologia; em grupos, cada mensagem identifica quem a enviou. Por padrão abre na janela das mensagens mais recentes; páginas anteriores são inseridas antes mantendo a ordem cronológica.',
+      description: 'Apresenta mensagens como uma conversa cronológica, com remetente, horário, conteúdo, citação, agrupamento e mídia vinculados ao vivo à ontologia; em grupos, cada mensagem identifica quem a enviou. Por padrão abre na janela das mensagens mais recentes; páginas anteriores são inseridas antes mantendo a ordem cronológica.',
     },
   },
   actions: {

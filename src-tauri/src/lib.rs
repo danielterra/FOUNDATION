@@ -152,6 +152,7 @@ pub fn run() {
             commands::whatsapp__reimport_message,
             commands::ingestion__get_active_progress,
             commands::whatsapp__get_saved_message_count,
+            commands::whatsapp__get_temporary_message_preview,
             commands::whatsapp__connect,
             commands::whatsapp__repair_profile_images,
             commands::whatsapp__regenerate_qr,

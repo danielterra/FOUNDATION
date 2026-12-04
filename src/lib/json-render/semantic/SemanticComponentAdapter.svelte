@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { convertFileSrc } from '@tauri-apps/api/core';
+  import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+  import { listen } from '@tauri-apps/api/event';
   import { openPath } from '@tauri-apps/plugin-opener';
   import { getBoundProp, type BaseComponentProps } from '@json-render/svelte';
   import { getContext, tick } from 'svelte';
@@ -88,6 +89,9 @@
   let transcriptionSenderColumn = $derived(String(props.senderColumn ?? ''));
   let transcriptionTimestampColumn = $derived(String(props.timestampColumn ?? ''));
   let transcriptionContentColumn = $derived(String(props.contentColumn ?? ''));
+  let transcriptionQuoteColumn = $derived(String(props.quoteColumn ?? ''));
+  let transcriptionGroupColumn = $derived(String(props.groupColumn ?? ''));
+  let transcriptionGroupLabel = $derived(recordsColumns.find(column => column.id === transcriptionGroupColumn)?.label ?? 'Grupo de mensagens');
   let transcriptionMediaColumn = $derived(String(props.mediaColumn ?? ''));
   let transcriptionMediaTypeColumn = $derived(String(props.mediaTypeColumn ?? ''));
   let transcriptionMediaStatusColumn = $derived(String(props.mediaStatusColumn ?? ''));
@@ -103,7 +107,55 @@
   let pendingTranscriptionAnchor: { entityIri: string; offset: number; scrollTop: number; scrollHeight: number; rowCount: number } | null = null;
   const visibleMemberObserver = createVisibleMemberObserver((iri) => entityBindingContext?.observeGroupMember?.(iri));
   const observeTranscriptionMember = visibleMemberObserver.observe;
-  onDestroy(() => { visibleMemberObserver.destroy(); });
+  type TemporaryPreview = { text: string; expiresAtMs: number };
+  type TemporaryPreviewState =
+    | { iri: string; state: 'loading' | 'unavailable' }
+    | { iri: string; state: 'available'; text: string };
+  let temporaryPreview = $state<TemporaryPreviewState | null>(null);
+  let temporaryPreviewTimer: ReturnType<typeof setTimeout> | undefined;
+  let temporaryPreviewRequest = 0;
+
+  function clearTemporaryPreview() {
+    temporaryPreviewRequest += 1;
+    clearTimeout(temporaryPreviewTimer);
+    temporaryPreview = null;
+  }
+
+  async function openTemporaryPreview(iri: string) {
+    clearTemporaryPreview();
+    const request = temporaryPreviewRequest;
+    temporaryPreview = { iri, state: 'loading' };
+    try {
+      const result = await invoke<TemporaryPreview | null>('whatsapp__get_temporary_message_preview', { messageIri: iri });
+      if (request !== temporaryPreviewRequest) return;
+      const remaining = result ? result.expiresAtMs - Date.now() : 0;
+      if (!result || remaining <= 0) {
+        temporaryPreview = { iri, state: 'unavailable' };
+        return;
+      }
+      temporaryPreview = { iri, state: 'available', text: result.text };
+      temporaryPreviewTimer = setTimeout(clearTemporaryPreview, Math.min(remaining, 2_147_483_647));
+    } catch {
+      if (request === temporaryPreviewRequest) temporaryPreview = { iri, state: 'unavailable' };
+    }
+  }
+
+  $effect(() => {
+    if (!temporaryPreview) return;
+    if (!recordsPage?.rows.some(row => row.entityIri === temporaryPreview?.iri)) clearTemporaryPreview();
+  });
+
+  onMount(() => {
+    if (componentType !== 'Transcription') return;
+    const stopped = listen('whatsapp:status', clearTemporaryPreview);
+    void stopped.catch(() => {});
+    return () => { void stopped.then(unlisten => unlisten()).catch(() => {}); };
+  });
+
+  onDestroy(() => {
+    visibleMemberObserver.destroy();
+    clearTemporaryPreview();
+  });
   let memberScrollGeneration = 0;
   $effect.pre(() => {
     entityBindingContext?.getGroupMemberRevision?.();
@@ -892,6 +944,10 @@
           {@const previousSender = index > 0 ? recordsPage.rows[index - 1].values[transcriptionSenderColumn]?.[0] : undefined}
           {@const timestamp = row.values[transcriptionTimestampColumn]?.[0]}
           {@const content = row.values[transcriptionContentColumn]?.[0]}
+          {@const quote = transcriptionQuoteColumn ? row.values[transcriptionQuoteColumn]?.[0] : undefined}
+          {@const group = transcriptionGroupColumn ? row.values[transcriptionGroupColumn]?.[0] : undefined}
+          {@const previousGroup = transcriptionGroupColumn && index > 0 ? recordsPage.rows[index - 1].values[transcriptionGroupColumn]?.[0] : undefined}
+          {@const inSameGroup = Boolean(group?.isObjectProperty && previousGroup?.isObjectProperty && group.value === previousGroup.value)}
           {@const mediaItems = transcriptionMediaColumn ? row.values[transcriptionMediaColumn] ?? [] : []}
           {@const mediaTypeValue = transcriptionMediaTypeColumn ? row.values[transcriptionMediaTypeColumn]?.[0]?.value : undefined}
           {@const mediaStatus = transcriptionMediaStatusColumn ? row.values[transcriptionMediaStatusColumn]?.[0]?.value : undefined}
@@ -913,10 +969,12 @@
           {@const explicitMediaPresentation = transcriptionMediaPresentation(mediaTypeValue) ?? transcriptionMediaPresentation(legacyMediaType ?? undefined)}
           {@const payloadPresentation = transcriptionPayloadPresentation(payloadType)}
           {@const isMediaPayload = Boolean(explicitMediaPresentation || transcriptionPayloadHasMedia(payloadType))}
+          {@const isPairedSticker = mediaTypeValue === 'audio_sticker' || payloadType === 'audioStickerMessage'}
           {@const displayPresentation = explicitMediaPresentation ?? payloadPresentation}
-          {@const extractionMessage = transcriptionExtractionStatusMessage(extractionStatus)}
+          {@const temporaryState = temporaryPreview?.iri === row.entityIri ? temporaryPreview.state : null}
+          {@const extractionMessage = temporaryState === 'available' || temporaryState === 'unavailable' ? null : transcriptionExtractionStatusMessage(extractionStatus)}
           {@const mediaStatusMessage = transcriptionMediaStatusMessage(mediaStatus, displayPresentation?.label ?? 'mídia')}
-          <li use:observeTranscriptionMember={{ iri: sender?.isObjectProperty && !isOutgoing ? sender.value : '', groupIri: entityBindingContext?.getGroupConversationIri?.() ?? '' }} class="transcription-message-row" class:outgoing={isOutgoing} class:grouped={groupedWithPrevious} data-message-iri={row.entityIri}>
+          <li use:observeTranscriptionMember={{ iri: sender?.isObjectProperty && !isOutgoing ? sender.value : '', groupIri: entityBindingContext?.getGroupConversationIri?.() ?? '' }} class="transcription-message-row" class:outgoing={isOutgoing} class:grouped={groupedWithPrevious || inSameGroup} data-message-iri={row.entityIri}>
             <div class="transcription-avatar" role="img" aria-label={`Foto de perfil de ${senderName}`} title={senderName}>
               {#if senderAvatarUrl}<img src={senderAvatarUrl} alt={senderName} />
               {:else if senderAvatarInitials}<span aria-hidden="true">{senderAvatarInitials}</span>
@@ -924,11 +982,34 @@
             </div>
             <article class="transcription-message" class:outgoing={isOutgoing} aria-label={isOutgoing ? 'Mensagem enviada' : `Mensagem de ${senderName}`}>
               {#if !isOutgoing && !groupedWithPrevious}<span class="transcription-sender">{senderName}{#if groupMember?.state === 'ambiguous'} <span class="semantic-metadata">NOME NO GRUPO AMBÍGUO</span>{:else if groupMember?.state === 'error'} <span class="semantic-metadata">NOME NO GRUPO INDISPONÍVEL</span>{/if}</span>{/if}
+              {#if group?.isObjectProperty && !inSameGroup}
+                <div class="transcription-quote">
+                  <OntologyEntityReferenceChip kind={group.valueEntityKind ?? 'individual'} label={transcriptionGroupLabel} icon={group.valueIcon ?? 'collections'} entityIri={group.value} onopen={(iri) => entityBindingContext?.openEntity(iri)} />
+                </div>
+              {/if}
+              {#if quote?.isObjectProperty}
+                <div class="transcription-quote">
+                  <OntologyEntityReferenceChip kind={quote.valueEntityKind ?? 'individual'} label={quote.valueLabel ?? 'Mensagem citada'} icon={quote.valueIcon ?? 'format_quote'} entityIri={quote.value} onopen={(iri) => entityBindingContext?.openEntity(iri)} />
+                </div>
+              {/if}
               {#if contentText && !contentIsPlaceholder}<p class="transcription-content">{contentText}</p>{/if}
+              {#if payloadType === 'ephemeralMessage' && extractionStatus === 'restricted'}
+                {#if temporaryPreview?.iri === row.entityIri && temporaryPreview.state === 'available'}
+                  <p class="transcription-content">{temporaryPreview.text}</p>
+                  <Button variant="ghost" size="sm" onclick={clearTemporaryPreview}>Ocultar</Button>
+                {:else if temporaryPreview?.iri === row.entityIri && temporaryPreview.state === 'unavailable'}
+                  <p class="transcription-message-state" role="status">Conteúdo temporário indisponível</p>
+                {:else}
+                  {@const loadingPreview = temporaryPreview?.iri === row.entityIri && temporaryPreview.state === 'loading'}
+                  <Button variant="ghost" size="sm" disabled={loadingPreview} onclick={() => openTemporaryPreview(row.entityIri)}>
+                    {loadingPreview ? 'Consultando disponibilidade…' : 'Ver conteúdo temporário'}
+                  </Button>
+                {/if}
+              {/if}
               {#each mediaItems as media, mediaIndex (`${media.value}:${mediaIndex}`)}
                 {#if media.isObjectProperty}
                   {@const asset = entityBindingContext?.getFileAsset(media.value)}
-                  {@const mediaReady = asset?.status === 'ready' && Boolean(asset.filePath) && (!mediaStatus || mediaStatus === 'downloaded')}
+                  {@const mediaReady = asset?.status === 'ready' && Boolean(asset.filePath) && (isPairedSticker || !mediaStatus || mediaStatus === 'downloaded')}
                   {@const assetUrl = mediaReady ? convertFileSrc(asset.filePath!) : ''}
                   {@const isImageAsset = mediaReady && asset.mimeType?.startsWith('image/')}
                   {@const isAudioAsset = mediaReady && (asset.mimeType?.startsWith('audio/') || mediaTypeValue === 'audio')}
@@ -973,7 +1054,9 @@
               {/each}
               {#if isMediaPayload && !mediaItems.length}
                 <p class="transcription-message-state" role="status"><span class="material-symbols-outlined" aria-hidden="true">{mediaStatus === 'pending_download' || extractionStatus === 'pending_extraction' || extractionStatus === 'reimport_pending' ? 'progress_activity' : displayPresentation?.icon ?? 'attach_file'}</span>{mediaStatusMessage ?? extractionMessage ?? `Arquivo de ${(displayPresentation?.label ?? 'mídia').toLocaleLowerCase()} indisponível`}</p>
-              {:else if extractionMessage && (contentIsPlaceholder || !contentText || extractionStatus !== 'available')}
+              {:else if isPairedSticker && mediaStatusMessage}
+                <p class="transcription-message-state" role="status">{mediaStatusMessage}</p>
+              {:else if extractionMessage && !isMediaPayload && (contentIsPlaceholder || !contentText || extractionStatus !== 'available')}
                 <p class="transcription-message-state" role="status"><span class="material-symbols-outlined" aria-hidden="true">{extractionStatus === 'pending_extraction' || extractionStatus === 'reimport_pending' ? 'progress_activity' : displayPresentation?.icon ?? 'info'}</span>{displayPresentation && !isMediaPayload ? `${displayPresentation.label} · ` : ''}{extractionMessage}</p>
               {:else if contentIsPlaceholder && !mediaItems.length}
                 <p class="transcription-message-state" role="status"><span class="material-symbols-outlined" aria-hidden="true">{displayPresentation?.icon ?? 'info'}</span>{displayPresentation ? `${displayPresentation.label} indisponível` : 'Conteúdo indisponível'}</p>
@@ -1176,6 +1259,7 @@
   .transcription-content { color: var(--text-primary); white-space: pre-wrap; overflow-wrap: anywhere; }
   .transcription-attachment { display: flex; align-items: center; gap: var(--spacing-control-internal); width: 100%; min-width: 0; padding: var(--spacing-control-internal); color: var(--text-primary); text-align: start; overflow-wrap: anywhere; background: var(--color-surface-2); border: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); }
   .transcription-attachment-type { flex: 0 0 auto; }
+  .transcription-quote { min-width: 0; max-width: 100%; margin-block-end: var(--spacing-label-to-value); }
   .transcription-attachment .material-symbols-outlined { color: var(--color-interactive); font-size: var(--type-icon-small); }
   .transcription-media-preview { display: grid; gap: var(--spacing-inline); width: min(var(--size-transcription-media-max-width), 100%); max-width: 100%; margin: 0; }
   .transcription-image, .transcription-media-preview video { display: block; width: 100%; max-width: 100%; max-height: var(--size-transcription-media-max-height); aspect-ratio: 4 / 3; object-fit: contain; }

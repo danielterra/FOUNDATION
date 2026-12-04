@@ -230,7 +230,7 @@ test('ontology-published component contract versions match the frontend declarat
   assert.equal(semanticCatalogManifest.version, 2, 'component contract updates must not bump the global manifest version');
   assert.deepEqual(
     { ValueEntry: versions.ValueEntry, Information: versions.Information, Details: versions.Details, Comparison: versions.Comparison, Distribution: versions.Distribution, Records: versions.Records, Transcription: versions.Transcription },
-    { ValueEntry: 2, Information: 1, Details: 2, Comparison: 3, Distribution: 2, Records: 3, Transcription: 5 },
+    { ValueEntry: 2, Information: 1, Details: 2, Comparison: 3, Distribution: 2, Records: 3, Transcription: 7 },
   );
 });
 
@@ -367,6 +367,21 @@ test('the WhatsApp conversation spec lays out chat and facts and binds related i
   assert.deepEqual(runtime.spec.elements['conversation-overview'].props.layout, { columns: 4, childSpans: [3, 1] });
   assert.equal(semanticCatalog.data.components.Information.slots.includes('default'), true);
   assert.ok(semanticCatalog.data.components.Transcription);
+
+  const transcript = persistedSpec.elements.transcript;
+  Object.assign(transcript.props, { quoteColumn: 'quote' });
+  Object.assign(transcript.bindings.messages.sources[0].fields, { quote: 'foundation:whatsappQuotedMessage' });
+  assert.equal(validateSemanticSpec(persistedSpec).success, false, 'the projected quote must have a declared column');
+  transcript.props.columns.push({ id: 'quote', label: 'Mensagem citada', valueType: 'text' });
+  assert.equal(validateSemanticSpec(persistedSpec).success, false, 'a quote needs an entity reference');
+  transcript.props.columns.at(-1)!.valueType = 'reference';
+  assert.equal(validateSemanticSpec(persistedSpec).success, true);
+  assert.equal(buildRuntimeSemanticSpec(persistedSpec, []).spec.elements.transcript.props.quoteColumn, 'quote');
+  Object.assign(transcript.props, { groupColumn: 'album' });
+  Object.assign(transcript.bindings.messages.sources[0].fields, { album: 'foundation:whatsappAlbumParent' });
+  transcript.props.columns.push({ id: 'album', label: 'Álbum', valueType: 'reference' });
+  assert.equal(validateSemanticSpec(persistedSpec).success, true);
+  assert.equal(buildRuntimeSemanticSpec(persistedSpec, []).spec.elements.transcript.props.groupColumn, 'album');
 });
 
 test('Comparison requires live current and reference entity bindings', () => {

@@ -10,6 +10,7 @@
     properties, requiredFields = [], isClass = false,
     classLabel = null, classIcon = null,
     entityId = null,
+    paginationSnapshotTx = null,
     openEntityInspector, onSave, onSaveReference,
     editMode = false, drafts = {}, fieldErrors = {}, onDraftChange = null,
     onClearProperty = null,
@@ -131,7 +132,7 @@
       // the backend attaches it only to the first item of the group (group_cursor.remove()),
       // so it cannot be part of the discriminator or the group key.
       const isBacklink = prop.sourceClass != null;
-      const key = isBacklink ? `${prop.property}__backlink` : prop.property;
+      const key = isBacklink ? `${prop.property}__backlink__${prop.sourceClass}` : prop.property;
       if (!acc[key]) {
         acc[key] = {
           _groupKey: key,
@@ -265,6 +266,7 @@
     {isClass}
     {now}
     {entityId}
+    {paginationSnapshotTx}
     {openEntityInspector}
     {onSave}
     {editMode}

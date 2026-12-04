@@ -273,15 +273,21 @@ export function validateSemanticSpec(input: unknown): SemanticSpecValidation {
     }
     if (type === 'Transcription') {
       const messageBinding = propertyBindings.messages as RecordsBinding | undefined;
-      const columns = Array.isArray(props.columns) ? props.columns as Array<{ id: string }> : [];
+      const columns = Array.isArray(props.columns) ? props.columns as Array<{ id: string; valueType?: string }> : [];
       const columnIds = new Set(columns.map(({ id }) => id));
       if (!messageBinding || !Array.isArray(messageBinding.sources) || !messageBinding.sources.length) {
         return { success: false, message: 'A intenção Transcription precisa vincular as mensagens à entidade.' };
       }
-      if (![props.senderColumn, props.timestampColumn, props.contentColumn, props.mediaColumn, props.mediaTypeColumn, props.mediaStatusColumn, props.extractionStatusColumn, props.payloadTypeColumn]
+      if (![props.senderColumn, props.timestampColumn, props.contentColumn, props.quoteColumn, props.groupColumn, props.mediaColumn, props.mediaTypeColumn, props.mediaStatusColumn, props.extractionStatusColumn, props.payloadTypeColumn]
         .filter((value) => typeof value === 'string' && value.length > 0)
         .every((value) => columnIds.has(String(value)))) {
         return { success: false, message: 'Transcription precisa apontar remetente, horário e conteúdo para campos projetados.' };
+      }
+      if (props.quoteColumn && !columns.some(({ id, valueType }) => id === props.quoteColumn && valueType === 'reference')) {
+        return { success: false, message: 'A citação precisa apontar para uma coluna de referência.' };
+      }
+      if (props.groupColumn && !columns.some(({ id, valueType }) => id === props.groupColumn && valueType === 'reference')) {
+        return { success: false, message: 'O agrupamento precisa apontar para uma coluna de referência.' };
       }
       if (messageBinding.sources.some((source) => !Object.keys(source.fields ?? {}).length
         || Object.keys(source.fields ?? {}).some((columnId) => !columnIds.has(columnId)))) {
