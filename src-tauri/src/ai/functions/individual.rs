@@ -1,4 +1,5 @@
 use super::ToolResult;
+use crate::core_ontology::whatsapp::is_internal_payload_property;
 use crate::eavto::Connection;
 use crate::owl::{Individual, Object, Property, PropertyType, PropertyValueCursor};
 use serde_json::Value;
@@ -295,6 +296,10 @@ pub fn read_property_page(conn: &Connection, args: &Value) -> ToolResult {
             }
         }
     };
+    if is_internal_payload_property(property_iri) {
+        return internal_property_unavailable();
+    }
+
     let page = args
         .get("page")
         .and_then(|v| v.as_u64())
@@ -345,6 +350,7 @@ pub fn read_property_page(conn: &Connection, args: &Value) -> ToolResult {
             Object::DateTime(s) => s.clone(),
         })
         .collect();
+
 
     let text = match values.into_iter().next() {
         Some(v) => v,
@@ -522,6 +528,9 @@ fn describe_individual_property_page(conn: &Connection, args: &Value) -> ToolRes
             concept: None,
         };
     };
+    if is_internal_payload_property(property_iri) {
+        return internal_property_unavailable();
+    }
     if args.get("iris").is_some_and(|value| !value.is_null()) {
         return ToolResult {
             success: false,
@@ -634,6 +643,15 @@ fn invalid_property_cursor() -> ToolResult {
         success: false,
         result: None,
         error: Some("cursor must contain individual_iri, property_iri, snapshot_tx, value_key, value_tx, datatype, language, and object_type from the previous property page".to_string()),
+        concept: None,
+    }
+}
+
+fn internal_property_unavailable() -> ToolResult {
+    ToolResult {
+        success: false,
+        result: None,
+        error: Some("Internal property is unavailable through this tool".into()),
         concept: None,
     }
 }
@@ -774,6 +792,7 @@ fn describe_individual_one(conn: &Connection, args: &Value) -> ToolResult {
         let mut property_iris: Vec<String> = individual
             .properties
             .iter()
+            .filter(|(predicate, _)| !is_internal_payload_property(predicate))
             .map(|(predicate, _)| predicate.clone())
             .collect();
         property_iris.sort();
@@ -817,7 +836,10 @@ fn describe_individual_one(conn: &Connection, args: &Value) -> ToolResult {
 
         if include_retracted {
             let retracted_triples = Individual::get_retracted_properties(conn, iri)?;
-            for triple in &retracted_triples {
+            for triple in retracted_triples
+                .iter()
+                .filter(|triple| !is_internal_payload_property(&triple.predicate))
+            {
                 properties.push(serde_json::json!({
                     "property": triple.predicate,
                     "values": [describe_object_value(&triple.object)],
@@ -2007,6 +2029,59 @@ mod property_page_tests {
             .iter()
             .any(|name| name == "value_tx"));
         assert_eq!(cursor_schema["properties"]["value_tx"]["type"], "integer");
+    }
+
+    #[test]
+    fn internal_whatsapp_payload_is_unavailable_through_agent_reads() {
+        use crate::core_ontology::whatsapp::PROTOCOL_PAYLOAD_PROPERTY;
+
+        const RECORD: &str = "test:ProtocolRecord";
+        const PAYLOAD: &str = "synthetic-protocol-record";
+        let mut conn = setup_test_db();
+        let payload = Triple::new(RECORD, PROTOCOL_PAYLOAD_PROPERTY, Object::Literal {
+            value: PAYLOAD.into(),
+            datatype: Some("xsd:string".into()),
+            language: None,
+        });
+        store::assert_triples(&mut conn, &[
+            Triple::new(RECORD, "rdf:type", Object::Iri("owl:Thing".into())),
+            Triple::new(RECORD, "rdfs:label", Object::Literal {
+                value: "Protocol record fixture".into(),
+                datatype: Some("xsd:string".into()),
+                language: None,
+            }),
+            payload.clone(),
+        ], "test").unwrap();
+
+        let initial = describe_individual(&conn, &serde_json::json!({ "iris": [RECORD] }));
+        assert!(initial.success, "{:?}", initial.error);
+        let properties = &initial.result.as_ref().unwrap()["individuals"][0]["properties"];
+        assert!(!properties.as_array().unwrap().iter().any(|entry| entry["property"] == PROTOCOL_PAYLOAD_PROPERTY));
+
+        let snapshot_tx = crate::owl::current_snapshot_tx(&conn).unwrap();
+        let continuation = describe_individual(&conn, &serde_json::json!({
+            "individual_iri": RECORD,
+            "property_iri": PROTOCOL_PAYLOAD_PROPERTY,
+            "snapshot_tx": snapshot_tx,
+            "cursor": {
+                "individual_iri": RECORD, "property_iri": PROTOCOL_PAYLOAD_PROPERTY,
+                "snapshot_tx": snapshot_tx, "value_key": "", "value_tx": 0,
+                "datatype": "xsd:string", "language": null, "object_type": "literal",
+            },
+        }));
+        assert!(!continuation.success && continuation.result.is_none());
+        let text_page = read_property_page(&conn, &serde_json::json!({
+            "individual_iri": RECORD, "property_iri": PROTOCOL_PAYLOAD_PROPERTY,
+        }));
+        assert!(!text_page.success && text_page.result.is_none());
+        assert_eq!(crate::owl::get_literal_property(&conn, RECORD, PROTOCOL_PAYLOAD_PROPERTY).unwrap().as_deref(), Some(PAYLOAD));
+
+        store::retract_triples(&mut conn, &[payload], "test").unwrap();
+        let history = describe_individual_one(&conn, &serde_json::json!({
+            "iri": RECORD, "include_retracted": true,
+        }));
+        assert!(history.success, "{:?}", history.error);
+        assert!(!serde_json::to_string(&history.result).unwrap().contains(PAYLOAD));
     }
 
     #[test]

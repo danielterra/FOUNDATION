@@ -131,7 +131,7 @@ Se o `architect` em Modo 2b sinalizar blocker (build vermelho persistente, cober
 
 Repasse o relatório final do QA ao usuário, incluindo o status lido de volta da US e de cada AC. Se concluído, confirme que a US e todos os ACs estão Concluídos. Se bloqueado, informe a condição externa concreta e a ação necessária para retomar.
 
-Não faça commit nem push — `$code-commit` é skill separada e o usuário decide quando consolidar.
+After implementation and QA, continue with `$code-deliver` when the user requested delivery.
 
 ---
 

@@ -338,6 +338,7 @@ fn fetch_property_hits(conn: &Connection, iri: &str, query_terms: &[String]) -> 
     let matched: Vec<PropertyHit> = current_triples
         .into_iter()
         .filter(|t| !EXCLUDED_PREDICATES.contains(&t.predicate.as_str()))
+        .filter(|t| !crate::core_ontology::whatsapp::is_internal_payload_property(&t.predicate))
         .filter_map(|t| {
             let prop_iri = t.predicate.clone();
             let prop_label = predicate_label(conn, &prop_iri);
@@ -393,6 +394,9 @@ fn enrich(
 ) -> Option<SubconsciousEntity> {
     let all_type_iris =
         crate::owl::get_all_iri_properties(conn, iri, "rdf:type").unwrap_or_default();
+    if all_type_iris.iter().any(|iri| iri == crate::core_ontology::whatsapp::PROTOCOL_RECORD_CLASS) {
+        return None;
+    }
 
     let instance_type = all_type_iris
         .iter()
@@ -524,6 +528,30 @@ mod tests {
         any_term_matches, derive_query_terms, extract_chunk_query, format_context,
         normalize_for_match, split_into_chunks, PropertyHit, SubconsciousEntity,
     };
+
+    #[test]
+    fn automatic_context_skips_internal_whatsapp_protocol_data() {
+        use crate::core_ontology::whatsapp::{PROTOCOL_PAYLOAD_PROPERTY, PROTOCOL_RECORD_CLASS};
+        use crate::eavto::{store, test_helpers::setup_test_db, Object, Triple};
+
+        let mut conn = setup_test_db();
+        let literal = |value: &str| Object::Literal {
+            value: value.into(),
+            datatype: Some("xsd:string".into()),
+            language: None,
+        };
+        store::assert_triples(&mut conn, &[
+            Triple::new("ex:protocol", "rdf:type", Object::Iri(PROTOCOL_RECORD_CLASS.into())),
+            Triple::new("ex:protocol", "rdfs:label", literal("Protocol record fixture")),
+            Triple::new("ex:protocol", PROTOCOL_PAYLOAD_PROPERTY, literal("synthetic protocol data")),
+            Triple::new("ex:ordinary", "rdfs:comment", literal("synthetic ordinary data")),
+        ], "test").unwrap();
+
+        let terms = ["synthetic".into()];
+        assert!(super::fetch_property_hits(&conn, "ex:protocol", &terms).is_empty());
+        assert!(super::enrich(&conn, "ex:protocol", 1.0, &terms).is_none());
+        assert_eq!(super::fetch_property_hits(&conn, "ex:ordinary", &terms).len(), 1);
+    }
 
     #[test]
     fn test_split_into_chunks_sentence_boundaries() {

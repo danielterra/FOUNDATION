@@ -1,6 +1,12 @@
 use crate::owl::{self, Class, ClassType, Connection, Object, Property, PropertyType, Triple};
 
 pub const SESSION_IRI: &str = "foundation:WhatsAppSession_local";
+pub(crate) const PROTOCOL_RECORD_CLASS: &str = "foundation:WhatsAppStorageRecord";
+pub(crate) const PROTOCOL_PAYLOAD_PROPERTY: &str = "foundation:whatsappStoragePayload";
+
+pub(crate) fn is_internal_payload_property(iri: &str) -> bool {
+    iri == PROTOCOL_PAYLOAD_PROPERTY
+}
 
 const ORIGIN: &str = "core_ontology_sync";
 
@@ -62,6 +68,7 @@ fn sync_raw_event_schema(conn: &mut Connection) -> Result<(), String> {
             ("foundation:whatsappRawEventScope", "foundation:WhatsAppImportScope", PropertyType::ObjectProperty, true),
             ("foundation:whatsappRawEventInboundJob", "foundation:WhatsAppInboundEnvelopeJob", PropertyType::ObjectProperty, false),
             ("foundation:whatsappRawEventInboundOutput", "foundation:WhatsAppInboundStanzaOutput", PropertyType::ObjectProperty, false),
+            ("foundation:whatsappRawEventAuthenticatedStanza", "foundation:WhatsAppInboundStanzaRecord", PropertyType::ObjectProperty, false),
             ("foundation:whatsappRawEventChatKey", "xsd:string", PropertyType::DatatypeProperty, false),
             ("foundation:whatsappRawEventMessageId", "xsd:string", PropertyType::DatatypeProperty, false),
             ("foundation:whatsappRawEventFromMe", "xsd:boolean", PropertyType::DatatypeProperty, false),
@@ -362,6 +369,34 @@ fn sync_inbound_envelope_schema(conn: &mut Connection) -> Result<(), String> {
     })
 }
 
+fn sync_local_sensitive_window_schema(conn: &mut Connection) -> Result<(), String> {
+    let raw = "foundation:RawDataRecord";
+    let job = "foundation:WhatsAppInboundEnvelopeJob";
+    crate::owl::with_transaction(conn, |conn| {
+        for (iri, label, domains) in [
+            ("foundation:whatsappScopedReceivedAt", "First authenticated scoped RAW receipt", vec![job]),
+            ("foundation:whatsappLocalSensitiveProcessingUntil", "Local 24-hour processing deadline for sensitive material, if present", vec![raw, job]),
+        ] {
+            if let Some(existing) = Property::get(conn, iri).map_err(|e| e.to_string())? {
+                let mut actual = existing.domains.clone();
+                let mut expected = domains.iter().map(|value| value.to_string()).collect::<Vec<_>>();
+                actual.sort(); expected.sort();
+                if existing.property_type != PropertyType::DatatypeProperty || actual != expected || existing.ranges != ["xsd:dateTime"] || existing.unit.is_some() {
+                    return Err(format!("Incompatible local RAW processing window property: {iri}"));
+                }
+                if iri == "foundation:whatsappLocalSensitiveProcessingUntil" && existing.label.as_deref() == Some("Local 24-hour processing deadline for sensitive material, if present") {
+                    owl::Individual::new(iri).replace_property_literals(conn, "rdfs:label", vec![Object::Literal { value: "Historical initial local processing deadline".into(), datatype: Some("xsd:string".into()), language: None }], ORIGIN).map_err(|e| e.to_string())?;
+                }
+            } else {
+                let label = if iri == "foundation:whatsappLocalSensitiveProcessingUntil" { "Historical initial local processing deadline" } else { label };
+                Property::new(iri).assert(conn, PropertyType::DatatypeProperty, label, None, &domains, Some("xsd:dateTime"), None, ORIGIN).map_err(|e| e.to_string())?;
+            }
+            for class in domains { owl::cardinality::add_class_max_cardinality(conn, class, iri, 1, ORIGIN).map_err(|e| e.to_string())?; }
+        }
+        Ok(())
+    })
+}
+
 fn sync_inbound_stanza_output_schema(conn: &mut Connection) -> Result<(), String> {
     const CLASS: &str = "foundation:WhatsAppInboundStanzaOutput";
     const STANZA: &str = "foundation:WhatsAppInboundStanzaRecord";
@@ -483,6 +518,8 @@ fn sync_inbound_stanza_schema(conn: &mut Connection) -> Result<(), String> {
             ("foundation:whatsappRawStanzaScope", "foundation:WhatsAppImportScope", PropertyType::ObjectProperty, false),
             ("foundation:whatsappRawStanzaManifest", "xsd:string", PropertyType::DatatypeProperty, false),
             ("foundation:whatsappRawStanzaManifestDigest", "xsd:string", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappLastAuthenticatedNetworkReceiptAt", "xsd:dateTime", PropertyType::DatatypeProperty, false),
+            ("foundation:whatsappEffectiveLocalSensitiveProcessingUntil", "xsd:dateTime", PropertyType::DatatypeProperty, false),
         ] {
             if let Some(existing) = Property::get(conn, iri).map_err(|e| e.to_string())? {
                 if existing.property_type != kind || existing.domains != [CLASS] || existing.ranges != [range] || existing.unit.is_some() { return Err(format!("Incompatible inbound stanza attempt property: {iri}")); }
@@ -780,6 +817,7 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
     sync_contact_identity_schema(conn)?;
     sync_history_notification_schema(conn)?;
     sync_inbound_envelope_schema(conn)?;
+    sync_local_sensitive_window_schema(conn)?;
     sync_raw_recovery_schema(conn)?;
     sync_inbound_stanza_schema(conn)?;
     sync_inbound_stanza_output_schema(conn)?;
@@ -845,7 +883,7 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
         ("foundation:whatsappGroupMembershipPerson", "Pessoa", "Person who participates in the group.", "foundation:WhatsAppGroupMembership", "foundation:Person", PropertyType::ObjectProperty),
         ("foundation:whatsappGroupMembershipDisplayName", "Nome exibido no grupo", "WhatsApp member label scoped to this group; it does not replace the person's global name.", "foundation:WhatsAppGroupMembership", "xsd:string", PropertyType::DatatypeProperty),
         ("foundation:whatsappGroupMembershipLabelUpdatedAt", "Nome do membro atualizado em", "Source timestamp used to ignore stale replays of WhatsApp group member label changes.", "foundation:WhatsAppGroupMembership", "xsd:dateTime", PropertyType::DatatypeProperty),
-        ("foundation:whatsappStoragePayload", "WhatsApp Protocol Payload", "Serialized protocol state stored locally for session restoration.", "foundation:WhatsAppStorageRecord", "xsd:string", PropertyType::DatatypeProperty),
+        (PROTOCOL_PAYLOAD_PROPERTY, "WhatsApp Protocol Payload", "Serialized protocol state stored locally for session restoration.", PROTOCOL_RECORD_CLASS, "xsd:string", PropertyType::DatatypeProperty),
     ] {
         let existing = Property::get(conn, iri).map_err(|error| error.to_string())?;
         if iri == "foundation:whatsappMessageSender"
@@ -1016,10 +1054,10 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
         set_schema_version(conn, 16)?;
     }
 
-    // Protocol credentials are opaque session secrets. Mark the ontology
-    // property so Inspector and AI-facing entity reads mask its value.
+    // The Inspector uses this marker for masking. Agent reads separately omit
+    // the protocol payload and do not depend on the marker being present.
     let secret_marker_exists =
-        owl::get_all_current_triples(conn, "foundation:whatsappStoragePayload")
+        owl::get_all_current_triples(conn, PROTOCOL_PAYLOAD_PROPERTY)
             .map_err(|error| error.to_string())?
             .iter()
             .any(|triple| {
@@ -1030,7 +1068,7 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
         owl::assert_raw_triples_with_tx(
             conn,
             &[Triple::new(
-                "foundation:whatsappStoragePayload",
+                PROTOCOL_PAYLOAD_PROPERTY,
                 "foundation:isSecret",
                 Object::Boolean(true),
             )],

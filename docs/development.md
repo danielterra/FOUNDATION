@@ -65,7 +65,7 @@ Repetitive workflows (creating widgets, MCP tools, releases, code review) are en
 | Widgets | [widget-create](../.claude/skills/widget-create/SKILL.md) | [widget-change](../.claude/skills/widget-change/SKILL.md) | [widget-remove](../.claude/skills/widget-remove/SKILL.md) |
 | MCP tools | [mcp-create](../.claude/skills/mcp-create/SKILL.md) | [mcp-change](../.claude/skills/mcp-change/SKILL.md) | [mcp-remove](../.claude/skills/mcp-remove/SKILL.md) |
 | Releases | [release-create](../.claude/skills/release-create/SKILL.md) | — | — |
-| Code review / commit | — | [code-review](../.claude/skills/code-review/SKILL.md), [code-commit](../.claude/skills/code-commit/SKILL.md) | — |
+| Code delivery | — | [code-deliver](../.agents/skills/code-deliver/SKILL.md) | — |
 
 ## Product status integrity
 

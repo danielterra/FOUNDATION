@@ -31,7 +31,7 @@ path = "src/bin/purge_retracted.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-foundation-core = { git = "https://github.com/danielterra/foundation-core.git", rev = "b994f8a3e8e096ed60e4fc9782ac4daa464a8286" }
+foundation-core = { git = "https://github.com/danielterra/foundation-core.git", rev = "5cf6cba8555c0331bf00d2ee7d765a5bbdae096c" }
 tauri = { version = "2", features = ["protocol-asset", "test", "devtools"] }
 tauri-plugin-opener = "2"
 tauri-plugin-fs = "2"
@@ -93,10 +93,10 @@ llama-cpp-2 = { version = "0.1.143", features = ["sampler"] }
 [dev-dependencies]
 whatsapp-rust = { path = "../vendor/whatsapp-rust", version = "=0.7.0", default-features = false, features = ["test-helpers"] }
 tempfile = "3.8"  # Temporary files for tests
-foundation-core = { git = "https://github.com/danielterra/foundation-core.git", rev = "b994f8a3e8e096ed60e4fc9782ac4daa464a8286", features = ["test-helpers"] }
+foundation-core = { git = "https://github.com/danielterra/foundation-core.git", rev = "5cf6cba8555c0331bf00d2ee7d765a5bbdae096c", features = ["test-helpers"] }
 
 [profile.dev]
-incremental = false
+incremental = true
 debug = "line-tables-only"
 split-debuginfo = "unpacked"
 

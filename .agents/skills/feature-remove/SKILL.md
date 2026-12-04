@@ -92,7 +92,7 @@ Mostre ao usuário, em até 8 linhas:
 - Backlinks remanescentes que **não** foram tocados (Persona, Screen, etc.) e a recomendação para cada.
 - Se a Feature foi retraída com sucesso ou se está pendente por backlinks.
 
-Não faça commit nem push automático — `$code-commit` é skill separada.
+Route an authorized commit or push through `$code-deliver` after recording the removal outcome.
 
 ---
 

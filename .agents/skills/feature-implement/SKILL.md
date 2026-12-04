@@ -112,7 +112,7 @@ Mostre ao usuário, em até 10 linhas:
 - Lista das US entregues (IRI + label) com link para validação.
 - **Convite explícito** para validar: QA valida cada US e é o único papel que pode movê-la para `foundation:Completed`; só depois de todas as US explicitamente no escopo estarem Concluídas, o chamador pode atualizar a Feature. Registre a conferência de escopo e os resultados QA no changelog da Feature.
 
-Não faça commit nem push automático — `$code-commit` é skill separada.
+After implementation and QA, continue with `$code-deliver` when the user requested delivery.
 
 ---
 

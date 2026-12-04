@@ -215,6 +215,16 @@ pub fn search(
     limit: usize,
     offset: usize,
 ) -> Result<(Vec<SearchResult>, usize)> {
+    if filters.is_some_and(|filters| {
+        filters.iter().any(|(predicate, _, _)| {
+            super::whatsapp::is_internal_payload_property(predicate)
+        })
+    }) {
+        return Err(crate::owl::OwlError::InvalidOperation(
+            "Internal property is unavailable as a search filter".into(),
+        ));
+    }
+
     let t0 = std::time::Instant::now();
     let path = if filters.is_some() || include_retracted || class_iri.is_some() {
         "structured"
@@ -264,6 +274,7 @@ mod secret_index_tests {
             assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             return;
         }
+        use crate::core_ontology::whatsapp::PROTOCOL_PAYLOAD_PROPERTY;
         use crate::eavto::{store, test_helpers::setup_test_db, Object, Triple};
         let mut conn = setup_test_db();
         let literal = |value: &str| Object::Literal { value: value.into(), datatype: None, language: None };
@@ -273,9 +284,16 @@ mod secret_index_tests {
             Triple::new("test:item", "test:private", literal("sensitiveuniqueword")),
             Triple::new("test:item", "foundation:credentialValue", literal("credentialuniqueword")),
             Triple::new("test:item", "foundation:fileProtectionCursor", literal("privatecursoruniqueword")),
+            Triple::new("test:item", PROTOCOL_PAYLOAD_PROPERTY, literal("protocoluniqueword")),
         ], "test").unwrap();
 
         let assert_search_results = || {
+            let internal_tokens = ["protocoluniqueword".into()];
+            let internal_filter = [(PROTOCOL_PAYLOAD_PROPERTY.into(), "protocoluniqueword".into(), "=".into())];
+            let (global, total) = super::search(&conn, &internal_tokens, None, None, None, false, 10, 0).unwrap();
+            assert!(global.is_empty());
+            assert_eq!(total, 0);
+            assert!(super::search(&conn, &[], None, None, Some(&internal_filter), false, 10, 0).is_err());
             for (predicate, term) in [
                 ("test:private", "sensitiveuniqueword"),
                 ("foundation:credentialValue", "credentialuniqueword"),

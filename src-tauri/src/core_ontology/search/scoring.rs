@@ -1,3 +1,5 @@
+use crate::core_ontology::whatsapp::is_internal_payload_property;
+
 pub(super) fn score_entity_against_tokens(
     iri: &str,
     triples: &[crate::eavto::Triple],
@@ -44,6 +46,7 @@ pub(super) fn score_entity_against_tokens(
                     t.predicate != "rdfs:label"
                         && t.predicate != "rdfs:comment"
                         && t.predicate != "foundation:hasIcon"
+                        && !is_internal_payload_property(&t.predicate)
                         && t.object
                             .as_literal()
                             .map(|v| v.to_lowercase().contains(&token_lower))
@@ -93,6 +96,7 @@ pub(super) fn matched_properties_for_tokens(
         let prop_match = triples.iter().find(|t| {
             t.predicate != "rdfs:label"
                 && t.predicate != "foundation:hasIcon"
+                && !is_internal_payload_property(&t.predicate)
                 && t.object
                     .as_literal()
                     .map(|v| v.to_lowercase().contains(&tok))

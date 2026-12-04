@@ -38,6 +38,8 @@ pub trait HistoryNotificationHook: Send + Sync {
     async fn settled(&self, job: &str) -> Result<(), String>;
     /// Keep durable history notifications pending without download or receipt.
     fn history_processing_paused(&self) -> bool { false }
+    /// Preserve and acknowledge history without decoding its contents.
+    fn raw_history_only(&self) -> bool { false }
     fn claim(&self, _job: &str) -> bool { true }
     fn release(&self, _job: &str) {}
 }
@@ -63,8 +65,12 @@ pub(crate) async fn send_guarded_raw_history_receipt(
     guard: Box<dyn RawHistoryReceiptGuard>,
     receipt: impl Future<Output = Result<(), String>>,
 ) -> Result<(), String> {
-    guard.validate().await?;
+    if let Err(error) = guard.validate().await {
+        log::warn!("RAW history recovery stage=proof class=failed");
+        return Err(error);
+    }
     let result = receipt.await;
+    if result.is_err() { log::warn!("RAW history recovery stage=receipt class=failed"); }
     // Keep exclusion until the receipt future has resolved, on both paths.
     drop(guard);
     result
@@ -196,7 +202,7 @@ impl Client {
         }
         let hook = self.history_notification_hook.get().ok_or("history notification hook unavailable")?;
         let (_, notification) = wacore::messages::decode_plaintext_detached_history_sync(plaintext, padding_version)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| { log::warn!("RAW history recovery stage=decode class=failed"); error.to_string() })?;
         let notification = notification.ok_or("stored job has no history notification")?;
         let blob = match hook.load_preserved_history_blob(self, &job).await? {
             Some(blob) => blob,
@@ -204,17 +210,18 @@ impl Client {
                 Some(bytes) => bytes,
                 None => {
                     if !self.is_connected() { return Err("client disconnected before history download".into()); }
-                    Bytes::from(self.download(&notification.notification).await.map_err(|error| error.to_string())?)
+                    Bytes::from(self.download(&notification.notification).await.map_err(|error| { log::warn!("RAW history recovery stage=download class=failed"); error.to_string() })?)
                 }
             },
         };
-        hook.preserve_downloaded_blob(&job, &blob).await?;
-        match hook.accept_raw_history_sync(self, &job, &blob).await? {
-            RawHistorySyncDisposition::Deferred => Ok(false),
+        hook.preserve_downloaded_blob(&job, &blob).await.map_err(|error| { log::warn!("RAW history recovery stage=persist class=failed"); error })?;
+        match hook.accept_raw_history_sync(self, &job, &blob).await.map_err(|error| { log::warn!("RAW history recovery stage=proof class=failed"); error })? {
+            RawHistorySyncDisposition::Deferred => { log::warn!("RAW history recovery stage=proof class=deferred"); Ok(false) },
             RawHistorySyncDisposition::Durable(guard) => {
                 send_guarded_raw_history_receipt(guard, self.send_protocol_receipt(
                     message_id, crate::types::presence::ReceiptType::HistorySync,
                 )).await?;
+                log::info!("RAW history recovery stage=receipt class=confirmed");
                 // Do not settle the Signal job: protocol metadata processing
                 // and any future interpretation remain separately recoverable.
                 Ok(true)
@@ -770,6 +777,10 @@ impl Client {
                     return;
                 }
             }
+        }
+
+        if raw_receipt_sent && self.history_notification_hook.get().is_some_and(|hook| hook.raw_history_only()) {
+            return;
         }
 
         let device_snapshot = self.persistence_manager.get_device_snapshot();
