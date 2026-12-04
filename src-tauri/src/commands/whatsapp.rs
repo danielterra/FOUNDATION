@@ -22,10 +22,10 @@ use crate::whatsapp_store::{
 };
 use serde::Serialize;
 use futures_util::StreamExt;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
@@ -852,6 +852,8 @@ fn spawn_protocol_key_recovery(
                         recent_snapshot = None;
                     }
                     if scan_recent {
+                        executor.yield_to_wal_maintenance().await;
+                        if *finished.borrow() { return; }
                         match store.recent_protocol_stanzas(scope.clone(), recent_snapshot, recent_cursor.take()).await {
                             Ok((records, snapshot, next)) => {
                                 progressed = true;
@@ -1164,11 +1166,37 @@ fn start_history_notification_revalidator(service: WhatsAppService, executor: Db
     });
 }
 
-#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WhatsAppHubCursor {
     sort_value: String,
     subject: String,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct HubConversationReadKey {
+    snapshot_tx: i64,
+    after: Option<WhatsAppHubCursor>,
+    limit: Option<usize>,
+}
+
+type HubConversationRead = tokio::sync::OnceCell<Result<String, String>>;
+
+#[derive(Default)]
+struct HubConversationReads(Mutex<HashMap<HubConversationReadKey, Weak<HubConversationRead>>>);
+
+impl HubConversationReads {
+    fn share(&self, key: HubConversationReadKey) -> Result<(Arc<HubConversationRead>, bool), String> {
+        let mut reads = self.0.lock().map_err(|error| error.to_string())?;
+        reads.retain(|_, read| read.strong_count() != 0);
+        if let Some(existing) = reads.get(&key).and_then(Weak::upgrade) {
+            return Ok((existing, true));
+        }
+        // Only overlapping requests hold a result; a later read uses the database again.
+        let read = Arc::new(HubConversationRead::new());
+        reads.insert(key, Arc::downgrade(&read));
+        Ok((read, false))
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2552,7 +2580,10 @@ pub(crate) fn whatsapp_hub_conversations_page_read(
     limit: Option<usize>,
     request_id_for_read: &str,
 ) -> Result<String, String> {
-    let snapshot_tx = snapshot_tx.unwrap_or(whatsapp_hub_snapshot_tx(conn)?);
+    let snapshot_tx = match snapshot_tx {
+        Some(snapshot_tx) => snapshot_tx,
+        None => whatsapp_hub_snapshot_tx(conn)?,
+    };
     let conversation_projection_started = Instant::now();
     let session_page = whatsapp_hub_relation_page(
         conn,
@@ -2717,30 +2748,164 @@ pub async fn whatsapp__get_hub_conversations_page(
     after: Option<WhatsAppHubCursor>,
     limit: Option<usize>,
     executor: State<'_, DbExecutor>,
+    service: State<'_, WhatsAppService>,
 ) -> Result<String, String> {
     let request_id = Uuid::new_v4().to_string();
     let request_id_for_read = request_id.clone();
     let command_started = Instant::now();
-    let result = executor
-        .read(move |conn| {
-            whatsapp_hub_conversations_page_read(
-                conn,
-                snapshot_tx,
-                after,
-                limit,
-                &request_id_for_read,
-            )
+    let read_key = snapshot_tx.map(|snapshot_tx| HubConversationReadKey {
+        snapshot_tx,
+        after: after.clone(),
+        limit,
+    });
+    let read = || {
+        executor.read(move |conn| {
+            crate::owl::with_read_snapshot(conn, |conn, current_tx| {
+                whatsapp_hub_conversations_page_read(
+                    conn,
+                    Some(snapshot_tx.unwrap_or(current_tx)),
+                    after,
+                    limit,
+                    &request_id_for_read,
+                )
+            })
         })
-        .await;
+    };
+    let (result, shared) = if let Some(key) = read_key {
+        let (pending, shared) = service.hub_conversation_reads.share(key)?;
+        (pending.get_or_init(read).await.clone(), shared)
+    } else {
+        (read().await, false)
+    };
     crate::diagnostics::log_backend(
         "info",
         &format!(
-            "[WHATSAPP_HUB] conversations request_id={} total_command_ms={}",
+            "[WHATSAPP_HUB] conversations request_id={} total_command_ms={} shared={shared}",
             request_id,
             command_started.elapsed().as_millis()
         ),
     );
     result
+}
+
+fn whatsapp_hub_statuses_page_read(
+    conn: &crate::owl::Connection,
+    snapshot_tx: i64,
+    after: Option<WhatsAppHubCursor>,
+    limit: Option<usize>,
+    request_id_for_read: &str,
+) -> Result<String, String> {
+    let query_started = Instant::now();
+    let status_projection_started = Instant::now();
+    let status_page = whatsapp_hub_relation_page(
+        conn,
+        "foundation:whatsappStatusSession",
+        "foundation:WhatsAppStatus",
+        "foundation:whatsappStatusPublishedAt",
+        snapshot_tx,
+        after,
+        limit,
+        &[
+            crate::owl::RelatedCollectionField {
+                key: "label".into(),
+                predicate: "rdfs:label".into(),
+                kind: crate::owl::RelatedCollectionFieldKind::Literal,
+            },
+            crate::owl::RelatedCollectionField {
+                key: "publishedAt".into(),
+                predicate: "foundation:whatsappStatusPublishedAt".into(),
+                kind: crate::owl::RelatedCollectionFieldKind::Literal,
+            },
+            crate::owl::RelatedCollectionField {
+                key: "content".into(),
+                predicate: "foundation:whatsappStatusContent".into(),
+                kind: crate::owl::RelatedCollectionFieldKind::Literal,
+            },
+        ],
+    )?;
+    let status_projection_ms = status_projection_started.elapsed().as_millis();
+    let status_iris = status_page
+        .items
+        .iter()
+        .map(|item| item.related_entity_iri.clone())
+        .collect::<Vec<_>>();
+    let authors_projection_started = Instant::now();
+    let authors = if status_iris.is_empty() {
+        Vec::new()
+    } else {
+        crate::owl::get_related_collection_pages(
+            conn,
+            &status_iris,
+            "foundation:whatsappStatusAuthor",
+            "outgoing",
+            "foundation:Person",
+            "rdfs:label",
+            "asc",
+            &[],
+            &[crate::owl::RelatedCollectionField {
+                key: "label".into(),
+                predicate: "rdfs:label".into(),
+                kind: crate::owl::RelatedCollectionFieldKind::Literal,
+            }],
+            1,
+            snapshot_tx,
+        )?
+    };
+    let authors_projection_ms = authors_projection_started.elapsed().as_millis();
+    // Attachments may arrive after the frozen status page while media retries run.
+    // Read these as live enrichment, independently of snapshot membership and ordering.
+    let images_projection_started = Instant::now();
+    let images = whatsapp_hub_status_images(conn, &status_iris)?;
+    let images_projection_ms = images_projection_started.elapsed().as_millis();
+    let query_ms = query_started.elapsed().as_millis();
+    let assembly_started = Instant::now();
+    let items = status_page
+        .items
+        .iter()
+        .map(|status| {
+            let author_label = authors
+                .iter()
+                .find(|page| page.parent_iri == status.related_entity_iri)
+                .and_then(|page| page.items.first())
+                .and_then(|person| related_literal(person, "label"));
+            WhatsAppHubStatus {
+                iri: status.related_entity_iri.clone(),
+                label: related_literal(status, "label")
+                    .unwrap_or_else(|| "Status do WhatsApp".into()),
+                published_at: related_literal(status, "publishedAt"),
+                author_label,
+                content: related_literal(status, "content"),
+                image_path: images.get(&status.related_entity_iri).cloned(),
+            }
+        })
+        .collect::<Vec<_>>();
+    let assembly_ms = assembly_started.elapsed().as_millis();
+    let response = WhatsAppHubPage {
+        next_cursor: whatsapp_hub_next_projected_cursor(&status_page),
+        items,
+        has_more: status_page.has_more,
+        total_count: status_page.total_count,
+        snapshot_tx,
+    };
+    let serialization_started = Instant::now();
+    let serialized = serde_json::to_string(&response).map_err(|error| error.to_string())?;
+    crate::diagnostics::log_backend(
+        "info",
+        &format!(
+            "[WHATSAPP_HUB] statuses request_id={} snapshot_tx={} grouped_query_ms={} status_projection_ms={} authors_projection_ms={} images_projection_ms={} assembly_ms={} serialization_ms={} status_rows={} result_bytes={}",
+            request_id_for_read,
+            snapshot_tx,
+            query_ms,
+            status_projection_ms,
+            authors_projection_ms,
+            images_projection_ms,
+            assembly_ms,
+            serialization_started.elapsed().as_millis(),
+            response.items.len(),
+            serialized.len()
+        ),
+    );
+    Ok(serialized)
 }
 
 #[tauri::command]
@@ -2756,118 +2921,11 @@ pub async fn whatsapp__get_hub_statuses_page(
     let command_started = Instant::now();
     let result = executor
         .read(move |conn| {
-            let snapshot_tx = snapshot_tx.unwrap_or(whatsapp_hub_snapshot_tx(conn)?);
-            let query_started = Instant::now();
-            let status_projection_started = Instant::now();
-            let status_page = whatsapp_hub_relation_page(
-                conn,
-                "foundation:whatsappStatusSession",
-                "foundation:WhatsAppStatus",
-                "foundation:whatsappStatusPublishedAt",
-                snapshot_tx,
-                after,
-                limit,
-                &[
-                    crate::owl::RelatedCollectionField {
-                        key: "label".into(),
-                        predicate: "rdfs:label".into(),
-                        kind: crate::owl::RelatedCollectionFieldKind::Literal,
-                    },
-                    crate::owl::RelatedCollectionField {
-                        key: "publishedAt".into(),
-                        predicate: "foundation:whatsappStatusPublishedAt".into(),
-                        kind: crate::owl::RelatedCollectionFieldKind::Literal,
-                    },
-                    crate::owl::RelatedCollectionField {
-                        key: "content".into(),
-                        predicate: "foundation:whatsappStatusContent".into(),
-                        kind: crate::owl::RelatedCollectionFieldKind::Literal,
-                    },
-                ],
-            )?;
-            let status_projection_ms = status_projection_started.elapsed().as_millis();
-            let status_iris = status_page
-                .items
-                .iter()
-                .map(|item| item.related_entity_iri.clone())
-                .collect::<Vec<_>>();
-            let authors_projection_started = Instant::now();
-            let authors = if status_iris.is_empty() {
-                Vec::new()
-            } else {
-                crate::owl::get_related_collection_pages(
-                    conn,
-                    &status_iris,
-                    "foundation:whatsappStatusAuthor",
-                    "outgoing",
-                    "foundation:Person",
-                    "rdfs:label",
-                    "asc",
-                    &[],
-                    &[crate::owl::RelatedCollectionField {
-                        key: "label".into(),
-                        predicate: "rdfs:label".into(),
-                        kind: crate::owl::RelatedCollectionFieldKind::Literal,
-                    }],
-                    1,
-                    snapshot_tx,
-                )?
+            let snapshot_tx = match snapshot_tx {
+                Some(snapshot_tx) => snapshot_tx,
+                None => whatsapp_hub_snapshot_tx(conn)?,
             };
-            let authors_projection_ms = authors_projection_started.elapsed().as_millis();
-            // Attachments may arrive after the frozen status page while media retries run.
-            // Read these as live enrichment, independently of snapshot membership and ordering.
-            let images_projection_started = Instant::now();
-            let images = whatsapp_hub_status_images(conn, &status_iris)?;
-            let images_projection_ms = images_projection_started.elapsed().as_millis();
-            let query_ms = query_started.elapsed().as_millis();
-            let assembly_started = Instant::now();
-            let items = status_page
-                .items
-                .iter()
-                .map(|status| {
-                    let author_label = authors
-                        .iter()
-                        .find(|page| page.parent_iri == status.related_entity_iri)
-                        .and_then(|page| page.items.first())
-                        .and_then(|person| related_literal(person, "label"));
-                    WhatsAppHubStatus {
-                        iri: status.related_entity_iri.clone(),
-                        label: related_literal(status, "label")
-                            .unwrap_or_else(|| "Status do WhatsApp".into()),
-                        published_at: related_literal(status, "publishedAt"),
-                        author_label,
-                        content: related_literal(status, "content"),
-                        image_path: images.get(&status.related_entity_iri).cloned(),
-                    }
-                })
-                .collect::<Vec<_>>();
-            let assembly_ms = assembly_started.elapsed().as_millis();
-            let response = WhatsAppHubPage {
-                next_cursor: whatsapp_hub_next_projected_cursor(&status_page),
-                items,
-                has_more: status_page.has_more,
-                total_count: status_page.total_count,
-                snapshot_tx,
-            };
-            let serialization_started = Instant::now();
-            let serialized = serde_json::to_string(&response).map_err(|error| error.to_string())?;
-            crate::diagnostics::log_backend(
-                "info",
-                &format!(
-                    "[WHATSAPP_HUB] statuses request_id={} snapshot_tx={} grouped_query_ms={} status_projection_ms={} authors_projection_ms={} images_projection_ms={} assembly_ms={} serialization_ms={} status_rows={} result_bytes={}",
-                    request_id_for_read,
-                    snapshot_tx,
-                    query_ms,
-                    status_projection_ms,
-                    authors_projection_ms,
-                    images_projection_ms,
-                    assembly_ms,
-                    serialization_started.elapsed().as_millis(),
-                    response.items.len(),
-                    serialized.len()
-                ),
-            );
-            Ok(serialized)
+            whatsapp_hub_statuses_page_read(conn, snapshot_tx, after, limit, &request_id_for_read)
         })
         .await;
     crate::diagnostics::log_backend(
@@ -2881,13 +2939,30 @@ pub async fn whatsapp__get_hub_statuses_page(
     result
 }
 
+#[derive(Serialize)]
+struct WhatsAppHubFirstPages {
+    conversations: Result<String, String>,
+    statuses: Result<String, String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WhatsAppHubSnapshotRead {
+    #[serde(flatten)]
+    snapshot: WhatsAppHubSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_pages: Option<WhatsAppHubFirstPages>,
+}
+
 #[tauri::command]
 pub async fn whatsapp__get_hub_snapshot(
+    first_pages_limit: Option<usize>,
     service: State<'_, WhatsAppService>,
     executor: State<'_, DbExecutor>,
 ) -> Result<String, String> {
     let request_id = Uuid::new_v4().to_string();
     let request_id_for_read = request_id.clone();
+    let page_request_id = request_id.clone();
     let command_started = Instant::now();
     let read_started = Instant::now();
     service.refresh_history_rate();
@@ -2904,73 +2979,83 @@ pub async fn whatsapp__get_hub_snapshot(
             let closure_started = Instant::now();
             let executor_wait_us = read_started.elapsed().as_micros();
 
-            let phase_started = Instant::now();
-            let imported_count_result = crate::owl::get_literal_property(
-                conn,
-                crate::core_ontology::whatsapp::SESSION_IRI,
-                "foundation:whatsappSessionImportedMessageCount",
-            );
-            let imported_count_query_us = phase_started.elapsed().as_micros();
-            let imported_message_count = imported_count_result
-                .map_err(|error| error.to_string())?
-                .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or_default();
+            let snapshot_started = Instant::now();
+            crate::owl::with_read_snapshot(conn, |conn, snapshot_tx| {
+                let snapshot_query_us = snapshot_started.elapsed().as_micros();
+                let phase_started = Instant::now();
+                let imported_message_count = crate::owl::get_literal_property_as_of(
+                    conn,
+                    crate::core_ontology::whatsapp::SESSION_IRI,
+                    "foundation:whatsappSessionImportedMessageCount",
+                    snapshot_tx,
+                )?.and_then(|value| value.parse::<usize>().ok()).unwrap_or_default();
+                let imported_count_query_us = phase_started.elapsed().as_micros();
 
-            let phase_started = Instant::now();
-            let snapshot_tx = whatsapp_hub_snapshot_tx(conn)?;
-            let snapshot_query_us = phase_started.elapsed().as_micros();
+                let phase_started = Instant::now();
+                let oldest_imported_message_at = crate::owl::get_literal_property_as_of(
+                    conn,
+                    crate::core_ontology::whatsapp::SESSION_IRI,
+                    "foundation:whatsappOldestImportedMessageAt",
+                    snapshot_tx,
+                )?;
+                let oldest_imported_query_us = phase_started.elapsed().as_micros();
 
-            let phase_started = Instant::now();
-            let oldest_imported_result = crate::owl::get_literal_property(
-                conn,
-                crate::core_ontology::whatsapp::SESSION_IRI,
-                "foundation:whatsappOldestImportedMessageAt",
-            );
-            let oldest_imported_query_us = phase_started.elapsed().as_micros();
-            let oldest_imported_message_at =
-                oldest_imported_result.map_err(|error| error.to_string())?;
+                let phase_started = Instant::now();
+                let ingestion_paused_result =
+                    crate::core_ontology::whatsapp::whatsapp_ingestion_paused(conn);
+                let ingestion_paused_query_us = phase_started.elapsed().as_micros();
+                let ingestion_paused = ingestion_paused_result.map_err(|error| error.to_string())?;
 
-            let phase_started = Instant::now();
-            let ingestion_paused_result =
-                crate::core_ontology::whatsapp::whatsapp_ingestion_paused(conn);
-            let ingestion_paused_query_us = phase_started.elapsed().as_micros();
-            let ingestion_paused = ingestion_paused_result.map_err(|error| error.to_string())?;
-
-            let assembly_started = Instant::now();
-            let snapshot = WhatsAppHubSnapshot {
-                snapshot_tx,
-                session_iri: crate::core_ontology::whatsapp::SESSION_IRI,
-                connection_state: service_snapshot.state,
-                phone_number,
-                phone_number_availability,
-                import_state: service_snapshot.history_sync.state,
-                import_phase: service_snapshot.history_sync.phase,
-                imported_message_count,
-                oldest_imported_message_at,
-                pending_message_count: service_snapshot.history_sync.pending_count,
-                active_conversation_label: service_snapshot.history_sync.active_conversation_label,
-                active_conversation_discovered_count: service_snapshot
-                    .history_sync
-                    .active_conversation_discovered_count,
-                messages_per_minute: service_snapshot.history_sync.messages_per_minute,
-                rate_status: service_snapshot.history_sync.rate_status,
-                media_failures: service_snapshot.history_sync.media_failures,
-                ingestion_paused,
-            };
-            let assembly_us = assembly_started.elapsed().as_micros();
-            let closure_us = closure_started.elapsed().as_micros();
-            Ok((
-                snapshot,
-                WhatsAppHubSnapshotTimings {
-                    executor_wait_us,
-                    imported_count_query_us,
-                    snapshot_query_us,
-                    oldest_imported_query_us,
-                    ingestion_paused_query_us,
-                    assembly_us,
-                    closure_us,
-                },
-            ))
+                let assembly_started = Instant::now();
+                let snapshot = WhatsAppHubSnapshot {
+                    snapshot_tx,
+                    session_iri: crate::core_ontology::whatsapp::SESSION_IRI,
+                    connection_state: service_snapshot.state,
+                    phone_number,
+                    phone_number_availability,
+                    import_state: service_snapshot.history_sync.state,
+                    import_phase: service_snapshot.history_sync.phase,
+                    imported_message_count,
+                    oldest_imported_message_at,
+                    pending_message_count: service_snapshot.history_sync.pending_count,
+                    active_conversation_label: service_snapshot.history_sync.active_conversation_label,
+                    active_conversation_discovered_count: service_snapshot
+                        .history_sync
+                        .active_conversation_discovered_count,
+                    messages_per_minute: service_snapshot.history_sync.messages_per_minute,
+                    rate_status: service_snapshot.history_sync.rate_status,
+                    media_failures: service_snapshot.history_sync.media_failures,
+                    ingestion_paused,
+                };
+                let assembly_us = assembly_started.elapsed().as_micros();
+                // Introductory pages and counts share one WAL snapshot during live imports.
+                let first_pages = first_pages_limit
+                    .filter(|_| {
+                        snapshot.connection_state == "connected"
+                            && crate::owl::current_relationship_projections_ready(conn)
+                    })
+                    .map(|limit| WhatsAppHubFirstPages {
+                        conversations: whatsapp_hub_conversations_page_read(
+                            conn, Some(snapshot_tx), None, Some(limit), &page_request_id,
+                        ),
+                        statuses: whatsapp_hub_statuses_page_read(
+                            conn, snapshot_tx, None, Some(limit), &page_request_id,
+                        ),
+                    });
+                let closure_us = closure_started.elapsed().as_micros();
+                Ok((
+                    WhatsAppHubSnapshotRead { snapshot, first_pages },
+                    WhatsAppHubSnapshotTimings {
+                        executor_wait_us,
+                        imported_count_query_us,
+                        snapshot_query_us,
+                        oldest_imported_query_us,
+                        ingestion_paused_query_us,
+                        assembly_us,
+                        closure_us,
+                    },
+                ))
+            })
         })
         .await?;
     let serialization_started = Instant::now();
@@ -2980,7 +3065,7 @@ pub async fn whatsapp__get_hub_snapshot(
         &format!(
             "[WHATSAPP_HUB] snapshot request_id={} snapshot_tx={} executor_wait_us={} imported_count_query_us={} snapshot_query_us={} oldest_imported_query_us={} ingestion_paused_query_us={} assembly_us={} closure_us={} serialization_us={} result_bytes={} total_command_us={}",
             request_id_for_read,
-            snapshot.snapshot_tx,
+            snapshot.snapshot.snapshot_tx,
             timings.executor_wait_us,
             timings.imported_count_query_us,
             timings.snapshot_query_us,
@@ -4239,6 +4324,7 @@ pub struct WhatsAppService {
     notification_revalidator_running: Arc<AtomicBool>,
     inbound_recovery_running: Arc<AtomicBool>,
     raw_history_recovery_running: Arc<AtomicBool>,
+    hub_conversation_reads: Arc<HubConversationReads>,
     group_titles_syncing: Arc<AtomicBool>,
     group_titles_sync_requested: Arc<AtomicBool>,
     bot: Arc<Mutex<Option<ActiveBot>>>,
@@ -6076,6 +6162,8 @@ async fn run_raw_history_recovery(
     let mut cursor = None;
     let mut snapshot = None;
     loop {
+        // The previous history scan has already released its SQLite snapshot.
+        executor.yield_to_wal_maintenance().await;
         let page = crate::whatsapp_raw_recovery::recovery_page(executor, scope.clone(), snapshot, cursor).await?;
         if !page.points.is_empty() || page.inconclusive_count > 0 { break; }
         snapshot = Some(page.snapshot_tx);
@@ -6095,6 +6183,7 @@ async fn run_raw_history_recovery(
         let (mut sent, mut pending) = (0usize, 0usize);
         let retry_due = tokio::time::Instant::now() >= next_retry_at;
         if retry_due && retry_first {
+            executor.yield_to_wal_maintenance().await;
             let retry = crate::whatsapp_raw_recovery::retry_backlog_page(executor, client, scope.clone(), retry_snapshot, retry_cursor).await?;
             sent += retry.sent;
             pending += retry.waiting_or_inconclusive;
@@ -6102,6 +6191,7 @@ async fn run_raw_history_recovery(
             retry_snapshot = retry_cursor.as_ref().map(|_| retry.snapshot_tx);
         }
         loop {
+            executor.yield_to_wal_maintenance().await;
             let fresh = crate::whatsapp_raw_recovery::schedule_page(executor, client, scope.clone(), fresh_snapshot, fresh_cursor).await?;
             sent += fresh.sent;
             pending += fresh.waiting_or_inconclusive;
@@ -6111,6 +6201,7 @@ async fn run_raw_history_recovery(
             tokio::task::yield_now().await;
         }
         if retry_due && !retry_first {
+            executor.yield_to_wal_maintenance().await;
             let retry = crate::whatsapp_raw_recovery::retry_backlog_page(executor, client, scope.clone(), retry_snapshot, retry_cursor).await?;
             sent += retry.sent;
             pending += retry.waiting_or_inconclusive;
@@ -9417,6 +9508,39 @@ fn message_extraction_status(
 #[cfg(test)]
 mod tests {
     #[tokio::test]
+    async fn hub_shares_only_overlapping_reads_at_the_same_snapshot() {
+        let reads = super::HubConversationReads::default();
+        let key = |snapshot_tx, after| super::HubConversationReadKey {
+            snapshot_tx,
+            after,
+            limit: Some(20),
+        };
+        let (first, shared) = reads.share(key(10, None)).unwrap();
+        assert!(!shared);
+        let (same, shared) = reads.share(key(10, None)).unwrap();
+        assert!(shared);
+        assert!(std::sync::Arc::ptr_eq(&first, &same));
+        let (_, shared) = reads.share(key(11, None)).unwrap();
+        assert!(!shared);
+        let after = super::WhatsAppHubCursor {
+            sort_value: "2026-01-01".into(),
+            subject: "foundation:ExampleConversation".into(),
+        };
+        let (_, shared) = reads.share(key(10, Some(after))).unwrap();
+        assert!(!shared);
+
+        first
+            .get_or_init(|| async { Ok("result".into()) })
+            .await;
+        assert_eq!(same.get(), first.get());
+        drop(first);
+        drop(same);
+        let (next, shared) = reads.share(key(10, None)).unwrap();
+        assert!(!shared);
+        assert!(next.get().is_none());
+    }
+
+    #[tokio::test]
     async fn raw_derivation_full_queue_and_transient_failure_keep_acknowledgement() {
         let states = std::sync::Mutex::new(std::collections::HashMap::new());
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
@@ -10766,10 +10890,14 @@ mod tests {
             ingestion_paused: true,
         };
 
-        let value = serde_json::to_value(snapshot).expect("serialize hub snapshot");
+        let value = serde_json::to_value(super::WhatsAppHubSnapshotRead {
+            snapshot,
+            first_pages: None,
+        }).expect("serialize hub snapshot");
         assert_eq!(value["snapshotTx"], 42);
         assert_eq!(value["phoneNumber"], "+5511999999999");
         assert_eq!(value["phoneNumberAvailability"], "available");
+        assert!(value.get("firstPages").is_none());
     }
 
     #[test]

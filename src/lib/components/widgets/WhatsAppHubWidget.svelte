@@ -167,6 +167,14 @@
     connectionState === 'awaiting_qr' && Boolean(session.qrExpiresAt) &&
     Date.parse(session.qrExpiresAt as string) <= currentTime
   );
+  const initialContent = $derived(
+    connectionSnapshotError || ['restore_failed', 'revoked', 'error'].includes(connectionState) ||
+      hubLoadError || conversationLoadError || statusLoadError ? 'error'
+      : !connectionSnapshotLoaded ? 'loading'
+      : connectionState === 'connected' && (loading || !snapshotLoaded || loadingConversations || loadingStatuses) ? 'loading'
+      : connectionState === 'awaiting_qr' && !qrImage && !qrExpired ? 'loading'
+      : 'ready'
+  );
   const importedCount = $derived(hub.importedMessageCount ?? 0);
   const importPresentation = $derived(whatsappImportPresentation(hub.importState, hub.importPhase, hub.activeConversationCount));
 
@@ -236,16 +244,28 @@
     }
   }
 
+  type BundledPage = { Ok: string } | { Err: string };
+
+  function unpackPage<T>(page: BundledPage): Page<T> {
+    if ('Err' in page) throw new Error(page.Err);
+    return parseResult<Page<T>>(page.Ok);
+  }
+
   async function loadFirstPages(requestGeneration = ++generation) {
     errorMessage = '';
     hubLoadError = false;
     loadingConversations = true;
     loadingStatuses = true;
     const hubRevisionAtStart = hubSnapshotRevision;
-    const snapshotValue = await withRequestTimeout(invokeHubRead<unknown>('whatsapp__get_hub_snapshot'));
+    const snapshotValue = await withRequestTimeout(invokeHubRead<unknown>(
+      'whatsapp__get_hub_snapshot', { firstPagesLimit: PAGE_SIZE }
+    ));
     if (!mounted || requestGeneration !== generation) return;
+    const { firstPages, ...snapshot } = parseResult<HubSnapshot & {
+      firstPages?: { conversations: BundledPage; statuses: BundledPage };
+    }>(snapshotValue);
     if (hubRevisionAtStart === hubSnapshotRevision) {
-      hub = parseResult<HubSnapshot>(snapshotValue);
+      hub = snapshot;
     }
     snapshotLoaded = true;
 
@@ -265,7 +285,7 @@
       return;
     }
 
-    const snapshotTx = hub.snapshotTx ?? null;
+    const snapshotTx = snapshot.snapshotTx ?? null;
     collectionSnapshotTx = snapshotTx;
     loadingConversations = true;
     loadingStatuses = true;
@@ -273,16 +293,18 @@
     statusLoadError = false;
 
     await Promise.all([
-      loadFirstConversationPage(requestGeneration, snapshotTx),
-      loadFirstStatusPage(requestGeneration, snapshotTx),
+      loadFirstConversationPage(requestGeneration, snapshotTx, firstPages?.conversations),
+      loadFirstStatusPage(requestGeneration, snapshotTx, firstPages?.statuses),
     ]);
   }
 
-  async function loadFirstConversationPage(requestGeneration: number, snapshotTx: number | null) {
+  async function loadFirstConversationPage(requestGeneration: number, snapshotTx: number | null, bundled?: BundledPage) {
     try {
-      const page = parseResult<Page<ConversationSummary>>(await invokeHubRead<unknown>(
-        'whatsapp__get_hub_conversations_page', { limit: PAGE_SIZE, snapshotTx }, snapshotTx != null
-      ));
+      const page = bundled
+        ? unpackPage<ConversationSummary>(bundled)
+        : parseResult<Page<ConversationSummary>>(await invokeHubRead<unknown>(
+          'whatsapp__get_hub_conversations_page', { limit: PAGE_SIZE, snapshotTx }, snapshotTx != null
+        ));
       if (!mounted || requestGeneration !== generation) return;
       conversations = page.items ?? [];
       identityLoader.setTargets(conversations.map(item => item.iri));
@@ -323,11 +345,13 @@
     if (image) profileImages = { ...profileImages, [iri]: { ...image, status: 'error' } };
   }
 
-  async function loadFirstStatusPage(requestGeneration: number, snapshotTx: number | null) {
+  async function loadFirstStatusPage(requestGeneration: number, snapshotTx: number | null, bundled?: BundledPage) {
     try {
-      const page = parseResult<Page<StatusSummary>>(await withRequestTimeout(invokeHubRead<unknown>(
-        'whatsapp__get_hub_statuses_page', { limit: PAGE_SIZE, snapshotTx }, snapshotTx != null
-      )));
+      const page = bundled
+        ? unpackPage<StatusSummary>(bundled)
+        : parseResult<Page<StatusSummary>>(await withRequestTimeout(invokeHubRead<unknown>(
+          'whatsapp__get_hub_statuses_page', { limit: PAGE_SIZE, snapshotTx }, snapshotTx != null
+        )));
       if (!mounted || requestGeneration !== generation) return;
       statuses = page.items ?? [];
       statusCursor = page.nextCursor ?? null;
@@ -395,22 +419,24 @@
 
   async function retryConversations() {
     if (loadingConversations) return;
-    if (!hub.snapshotTx) { void refresh(); return; }
+    const snapshotTx = collectionSnapshotTx ?? hub.snapshotTx;
+    if (snapshotTx == null) { void refresh(); return; }
     loadingConversations = true;
     conversationLoadError = false;
     conversationPageError = false;
     const requestGeneration = generation;
-    await loadFirstConversationPage(requestGeneration, collectionSnapshotTx ?? hub.snapshotTx);
+    await loadFirstConversationPage(requestGeneration, snapshotTx);
   }
 
   async function retryStatuses() {
     if (loadingStatuses) return;
-    if (!hub.snapshotTx) { void refresh(); return; }
+    const snapshotTx = collectionSnapshotTx ?? hub.snapshotTx;
+    if (snapshotTx == null) { void refresh(); return; }
     loadingStatuses = true;
     statusLoadError = false;
     statusPageError = false;
     const requestGeneration = generation;
-    await loadFirstStatusPage(requestGeneration, collectionSnapshotTx ?? hub.snapshotTx);
+    await loadFirstStatusPage(requestGeneration, snapshotTx);
   }
 
 
@@ -650,7 +676,7 @@
 </script>
 
 <div class="whatsapp-hub-widget">
-<WidgetContainer
+<WidgetContainer initialContent={initialContent}
   iconSrc={`data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#${siWhatsapp.hex}" d="${siWhatsapp.path}"/></svg>`)}`}
   title={headerAccountLabel}
   {windowState}

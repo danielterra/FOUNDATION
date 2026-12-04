@@ -266,7 +266,7 @@
   });
 </script>
 
-<WidgetContainer
+<WidgetContainer initialContent={loading ? 'loading' : loadError ? 'error' : 'ready'}
   icon="manage_search"
   title="Registros Brutos"
   {windowState}

@@ -2,7 +2,7 @@ use super::{
     resolve_entity_status, resolve_unit_label, BacklinkCursor, EntityData, FileInfo, GraphLink,
     GraphNode, PropertyValue, StatusInfo,
 };
-use crate::owl::{self, Class, Connection, Individual, Property, PropertyValueCursor};
+use crate::owl::{self, Class, Connection, Individual, Property};
 use std::collections::HashMap;
 
 pub(super) fn get_individual_data(
@@ -99,30 +99,19 @@ pub(super) fn get_individual_data(
         ),
     );
 
-    let property_iris: std::collections::HashSet<String> = individual
-        .properties
-        .iter()
-        .map(|(property_iri, _)| property_iri.clone())
-        .collect();
     let mut stable_properties = Vec::new();
-    let mut fwd_cursors: HashMap<String, Option<PropertyValueCursor>> = HashMap::new();
-    for property_iri in property_iris {
-        let page = owl::get_property_values_page(
-            conn,
-            individual_id,
-            &property_iri,
-            5,
-            snapshot_tx,
-            None,
-        )?;
-        if page.has_more {
-            fwd_cursors.insert(property_iri.clone(), page.next_cursor);
+    let mut fwd_cursors = HashMap::new();
+    for page in owl::get_initial_property_pages(
+        conn,
+        individual_id,
+        snapshot_tx,
+        5,
+        &["rdfs:label", "rdfs:comment", "foundation:hasIcon", "rdf:type"],
+    )? {
+        if let Some(cursor) = page.next_cursor {
+            fwd_cursors.insert(cursor.predicate.clone(), cursor);
         }
-        stable_properties.extend(
-            page.items
-                .into_iter()
-                .map(|triple| (property_iri.clone(), triple.object)),
-        );
+        stable_properties.extend(page.items.into_iter().map(|triple| (triple.predicate, triple.object)));
     }
 
     // Pre-fetch Thing metadata for all range/source class IRIs in one batch.
@@ -421,7 +410,7 @@ pub(super) fn get_individual_data(
 
         let formula_error: Option<String> = None;
 
-        let property_next_cursor = fwd_cursors.remove(property_iri.as_str()).flatten();
+        let property_next_cursor = fwd_cursors.remove(property_iri.as_str());
         let value_entity_kind = if is_object_property {
             object_value_kinds.get(&value).copied()
         } else {
@@ -769,9 +758,11 @@ pub(super) fn get_individual_data(
     };
 
     let source_things = crate::owl::Thing::get_batch(conn, &backlink_source_iris);
+    let t_backlink_things = std::time::Instant::now();
     let backlink_entity_kinds =
         crate::core_ontology::entity_kind::resolve_entity_kinds(conn, &backlink_source_iris)
             .map_err(|e| e.to_string())?;
+    let t_backlink_kinds = std::time::Instant::now();
 
     let unique_class_iris: Vec<String> = individual
         .backlinks
@@ -781,6 +772,7 @@ pub(super) fn get_individual_data(
         .into_iter()
         .collect();
     let class_things = crate::owl::Thing::get_batch(conn, &unique_class_iris);
+    let t_backlink_classes = std::time::Instant::now();
 
     let mut prop_cache: HashMap<String, (String, Option<String>, Vec<crate::owl::DomainLabel>)> =
         HashMap::new();
@@ -804,6 +796,7 @@ pub(super) fn get_individual_data(
             prop_cache.insert(prop_iri, (label, comment, domain_labels));
         }
     }
+    let t_backlink_predicates = std::time::Instant::now();
 
     let source_status_iris = crate::owl::get_first_iri_property_batch(
         conn,
@@ -818,6 +811,7 @@ pub(super) fn get_individual_data(
         .collect::<std::collections::HashSet<_>>()
         .into_iter()
         .collect();
+    let backlink_statuses = unique_status_iris.len();
     let mut status_cache: HashMap<String, StatusInfo> = HashMap::new();
     for status_iri in unique_status_iris {
         if owl::is_instance_of(conn, &status_iri, "foundation:Status") {
@@ -835,6 +829,7 @@ pub(super) fn get_individual_data(
             );
         }
     }
+    let t_backlink_statuses = std::time::Instant::now();
 
     for b in &individual.backlinks {
         if !added_node_ids.contains(&b.subject) {
@@ -1016,6 +1011,18 @@ pub(super) fn get_individual_data(
     }
 
     let t_backlinks = std::time::Instant::now();
+    if t_backlinks.duration_since(t_graph_nodes).as_millis() >= 100 {
+        crate::commands::logging::log_backend("debug", &format!(
+            "[INSPECTOR] {individual_id}: backlink_metadata sources={} classes={} predicates={} statuses={backlink_statuses} things_ms={} kinds_ms={} classes_ms={} predicates_ms={} statuses_ms={} assembly_ms={}",
+            backlink_source_iris.len(), unique_class_iris.len(), prop_cache.len(),
+            t_backlink_things.duration_since(t_graph_nodes).as_millis(),
+            t_backlink_kinds.duration_since(t_backlink_things).as_millis(),
+            t_backlink_classes.duration_since(t_backlink_kinds).as_millis(),
+            t_backlink_predicates.duration_since(t_backlink_classes).as_millis(),
+            t_backlink_statuses.duration_since(t_backlink_predicates).as_millis(),
+            t_backlinks.duration_since(t_backlink_statuses).as_millis(),
+        ));
+    }
     crate::commands::logging::log_backend(
         "debug",
         &format!(

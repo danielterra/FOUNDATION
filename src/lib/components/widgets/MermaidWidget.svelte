@@ -13,6 +13,8 @@
   let content = $state('');
   let entityLabel = $state('');
   let entityLoading = $state(true);
+  let entityLoadFailed = $state(false);
+  let diagramRendered = $state(false);
   let editMode = $state(false);
   let draftContent = $state('');
   $effect(() => { if (!editMode) draftContent = content; });
@@ -151,6 +153,7 @@
   async function renderDiagram(refit = false) {
     if (!renderContainer) return;
     const generation = ++renderGeneration;
+    diagramRendered = false;
     if (!content.trim()) {
       renderError = null;
       renderContainer.innerHTML = '';
@@ -166,7 +169,9 @@
       renderContainer.innerHTML = svg;
       fixSvgForWebkit(renderContainer);
       await tick();
+      if (generation !== renderGeneration) return;
       if (refit || fittedScale === 1) fitDiagram();
+      diagramRendered = true;
     } catch (err) {
       if (generation !== renderGeneration) return;
       renderError = err?.message ?? String(err);
@@ -310,7 +315,7 @@
       content = source ?? '';
       draftContent = content;
       } catch {
-        // keep defaults
+        entityLoadFailed = true;
       }
     }
     entityLoading = false;
@@ -356,7 +361,7 @@
   <Button variant="ghost" size="icon" onclick={() => { draftContent = content; editMode = true; }} title="Editar diagrama" aria-label="Editar diagrama"><span class="material-symbols-outlined">edit</span></Button>
 {/snippet}
 
-<WidgetContainer
+<WidgetContainer initialContent={entityLoading ? 'loading' : entityLoadFailed || renderError ? 'error' : diagramRendered || !content.trim() ? 'ready' : 'loading'}
   icon="account_tree"
   title={entityLabel || 'Mermaid Diagram'}
   {windowState}

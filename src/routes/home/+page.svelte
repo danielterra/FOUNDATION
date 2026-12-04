@@ -32,6 +32,8 @@
     providerState === 'configured' && chatVisibilityReady && isChatOpen ? activeConversationIri : null
   );
   let activeBlackboardIri = $state(null);
+  let boardOpening = $state(null);
+  let homeOpenStartedAt = null;
   let blackboardResolutionId = 0;
   let chatVisibilityRequestId = 0;
   let conversationsSnapshotTx = 0;
@@ -42,16 +44,23 @@
 
   async function resolveBlackboard(conversationIri) {
     const resolutionId = ++blackboardResolutionId;
+    const resolveStartedAt = performance.now();
+    const startedAt = homeOpenStartedAt ?? performance.now();
+    const trigger = homeOpenStartedAt === null ? 'navigation' : 'home';
+    homeOpenStartedAt = null;
     activeBlackboardIri = null;
+    boardOpening = { generation: resolutionId, startedAt, trigger };
     try {
       const blackboardIri = await invoke('widget_blackboard__resolve_blackboard', {
         conversationId: conversationIri ?? null
       });
       if (resolutionId !== blackboardResolutionId) return;
+      boardOpening = { generation: resolutionId, startedAt, trigger, resolveMs: Math.round(performance.now() - resolveStartedAt) };
       activeBlackboardIri = blackboardIri;
     } catch (e) {
       if (resolutionId !== blackboardResolutionId) return;
       console.error('Failed to resolve blackboard:', e);
+      console.info('[BLACKBOARD_OPEN]', { generation: resolutionId, trigger, outcome: 'resolve_error', elapsedMs: Math.round(performance.now() - startedAt) });
       activeBlackboardIri = null;
     }
   }
@@ -67,6 +76,10 @@
   });
 
   async function initializeHome() {
+    const navigation = performance.getEntriesByType('navigation')[0];
+    homeOpenStartedAt = navigation && new URL(navigation.name).pathname === '/home'
+      ? navigation.startTime
+      : performance.now();
     try {
       await invoke('initialize_app');
       appState.databaseReadyForCurrentWebview = true;
@@ -376,7 +389,7 @@
       {/if}
       <div class="canvas-area">
         {#if homeInitialized}
-          <WidgetManager {activeBlackboardIri} activeConversationIri={activeBoardConversationIri} />
+          <WidgetManager {activeBlackboardIri} {boardOpening} activeConversationIri={activeBoardConversationIri} />
         {:else}
           <div class="home-initializing" role="status" aria-live="polite">
             <span class="material-symbols-outlined" aria-hidden="true">progress_activity</span>

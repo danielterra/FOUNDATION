@@ -102,7 +102,7 @@
 </script>
 
 <div class="email-viewer-wrapper">
-  <WidgetContainer
+  <WidgetContainer initialContent={loading ? 'loading' : error ? 'error' : 'ready'}
     icon="mail"
     title={emailData?.subject ?? 'Email'}
     {windowState}

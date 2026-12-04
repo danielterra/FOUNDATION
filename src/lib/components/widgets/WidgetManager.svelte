@@ -25,9 +25,10 @@
   import { openEntity, registerActiveBlackboardEntityOpener } from '#lib/blackboard';
   import { getDevInvokeConnectionGeneration, isDevInvokeConnected, onDevInvokeReady } from '#lib/devInvokeReadiness';
   import { restoreRemovedWidget } from '#lib/widgetRemoval';
+  import { observeBlackboardOpening } from '#lib/blackboardReadiness';
   import { resolveEntityIris, watchEntityResolutions } from '#lib/ontologyReadRequests';
 
-  let { activeBlackboardIri = null, activeConversationIri = null } = $props();
+  let { activeBlackboardIri = null, activeConversationIri = null, boardOpening = null } = $props();
 
   // Mirrors --z-widget-min and --z-widget-max from app.css
   const BASE_WIDGET_Z_INDEX = 100;
@@ -48,6 +49,9 @@
   let waitingForWidgetListeners = false;
   let widgetListenerRetryGeneration = -1;
   let widgetListenerRegistration = null;
+  let stopOpeningObservation = null;
+  let observedOpeningGeneration = null;
+  let loadedOpeningGeneration = $state(null);
   const widgetLoadRetryGenerationByBoard = new Map();
 
   function retryWidgetLoadAfterBridgeReadiness(blackboardIri) {
@@ -137,6 +141,8 @@
   async function loadWidgets(blackboardIri, afterDevInvokeReady = false) {
     const requestId = ++widgetLoadRequestId;
     if (!blackboardIri) {
+      stopOpeningObservation?.();
+      loadedOpeningGeneration = null;
       widgets = [];
       waitingForWidgetLoad = false;
       return;
@@ -145,7 +151,9 @@
       if (afterDevInvokeReady) {
         console.info('Reloading blackboard widgets after the dev bridge connected:', { blackboardIri, requestId });
       }
+      const requestStartedAt = performance.now();
       const result = await invoke('widget_blackboard__get_widgets', { blackboardId: blackboardIri });
+      const widgetRequestMs = Math.round(performance.now() - requestStartedAt);
       if (requestId !== widgetLoadRequestId || blackboardIri !== activeBlackboardIri) return;
       waitingForWidgetLoad = false;
       widgetLoadRetryGenerationByBoard.delete(blackboardIri);
@@ -159,11 +167,22 @@
         console.info('Blackboard widgets reloaded after the dev bridge connected:', { blackboardIri, count: widgets.length });
       }
       topZIndex = Math.max(BASE_WIDGET_Z_INDEX, ...widgets.map(w => w.zIndex));
+      const opening = boardOpening;
+      loadedOpeningGeneration = opening?.generation ?? null;
+      if (canvasElement && opening && observedOpeningGeneration !== opening.generation) {
+        stopOpeningObservation?.();
+        observedOpeningGeneration = opening.generation;
+        stopOpeningObservation = observeBlackboardOpening(canvasElement, opening, widgetRequestMs, widgets, () =>
+          blackboardIri === activeBlackboardIri && opening.generation === boardOpening?.generation);
+      }
 
     } catch (error) {
       if (requestId !== widgetLoadRequestId || blackboardIri !== activeBlackboardIri) return;
       waitingForWidgetLoad = true;
       console.error('Failed to load widgets:', error);
+      if (boardOpening) {
+        console.info('[BLACKBOARD_OPEN]', { generation: boardOpening.generation, trigger: boardOpening.trigger, outcome: 'layout_error', elapsedMs: Math.round(performance.now() - boardOpening.startedAt) });
+      }
       retryWidgetLoadAfterBridgeReadiness(blackboardIri);
     }
   }
@@ -718,6 +737,9 @@
     motionPreference = window.matchMedia('(prefers-reduced-motion: reduce)');
     updateMotionPreference();
     motionPreference.addEventListener('change', updateMotionPreference);
+    document.addEventListener('mousemove', onDrag);
+    document.addEventListener('mouseup', stopDrag);
+    canvasElement?.addEventListener('wheel', onCanvasWheel, { passive: false });
 
     unlistenDevInvokeReady = onDevInvokeReady(() => {
       retryWidgetListenersAfterBridgeReadiness();
@@ -729,16 +751,11 @@
     retryWidgetListenersAfterBridgeReadiness();
     retryWidgetLoadAfterBridgeReadiness(activeBlackboardIri);
     await loadWidgetDefinitions();
-
-    if (managerDestroyed) return;
-
-    document.addEventListener('mousemove', onDrag);
-    document.addEventListener('mouseup', stopDrag);
-    canvasElement?.addEventListener('wheel', onCanvasWheel, { passive: false });
   }
 
   function cleanupWidgetManager() {
     managerDestroyed = true;
+    stopOpeningObservation?.();
     motionPreference?.removeEventListener('change', updateMotionPreference);
     removeListeners(unlisteners);
     unlistenDevInvokeReady?.();
@@ -795,6 +812,7 @@
   <div
     class="widget-container"
     data-widget-id={widget.id}
+    data-board-generation={loadedOpeningGeneration}
     use:alignWidgetHeight={widget.position.y}
     class:dragging={draggedWidget?.id === widget.id}
     class:is-front={widget.zIndex === topZIndex}

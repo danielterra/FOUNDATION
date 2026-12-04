@@ -30,6 +30,9 @@
   let loadPending = false;
   let reloadWhenDone = false;
   let loadDebounceTimer = null;
+  let initialEntityId = null;
+  let entityLoadGeneration = 0;
+  let destroyed = false;
   let deleteCloseTimer = null;
   let widgetDefinitions = $state([]);
   // Snapshot tx cursor: max(tx) at the last successful loadEntity call.
@@ -157,6 +160,7 @@
   }
 
   function scheduleLoad() {
+    if (destroyed) return;
     if (loadDebounceTimer !== null) clearTimeout(loadDebounceTimer);
     loadDebounceTimer = setTimeout(() => {
       loadDebounceTimer = null;
@@ -165,18 +169,23 @@
   }
 
   async function loadEntity() {
+    if (destroyed || !entityId) return;
     if (loadPending) {
       reloadWhenDone = true;
       console.debug(`[INSPECTOR] ${entityId} queued (loadPending=true)`);
       return;
     }
+    const requestedEntityId = entityId;
+    const requestedGeneration = entityLoadGeneration;
+    const isCurrent = () => !destroyed && entityId === requestedEntityId && entityLoadGeneration === requestedGeneration;
     loadPending = true;
     loading = true;
     error = null;
 
     try {
       const t0 = performance.now();
-      const resultStr = await invoke('inspector__get_entity', { entityId });
+      const resultStr = await invoke('inspector__get_entity', { entityId: requestedEntityId });
+      if (!isCurrent()) return;
       const t1 = performance.now();
       entityData = JSON.parse(resultStr);
       if (entityData?.isClass && !orderingProperties) {
@@ -216,6 +225,7 @@
           ? invoke('automation__find_for_types', { typeIris })
           : Promise.resolve('[]'),
       ]);
+      if (!isCurrent()) return;
 
       const t3 = performance.now();
       console.debug(`[INSPECTOR] ${entityId} defs+automations=${Math.round(t3 - t2)}ms total=${Math.round(t3 - t0)}ms`);
@@ -228,15 +238,18 @@
         ? JSON.parse(automationsResult.value)
         : [];
     } catch (err) {
-      error = `Failed to load entity: ${entityId}`;
-      console.error('Failed to load entity:', err);
+      if (isCurrent()) {
+        error = `Failed to load entity: ${requestedEntityId}`;
+        console.error('Failed to load entity:', err);
+      }
     } finally {
       loadPending = false;
-      loading = false;
-      if (reloadWhenDone) {
+      if (isCurrent()) loading = false;
+      if (reloadWhenDone && !destroyed) {
         reloadWhenDone = false;
         console.debug(`[INSPECTOR] ${entityId} reloadWhenDone → scheduling next`);
-        scheduleLoad();
+        if (isCurrent()) scheduleLoad();
+        else void loadEntity();
       }
     }
   }
@@ -831,8 +844,26 @@
   }
 
   $effect(() => {
+    const nextEntityId = entityId;
     refreshKey;
-    untrack(() => scheduleLoad());
+    untrack(() => {
+      if (initialEntityId === nextEntityId) {
+        if (nextEntityId) scheduleLoad();
+        return;
+      }
+      initialEntityId = nextEntityId;
+      entityLoadGeneration += 1;
+      if (loadDebounceTimer !== null) {
+        clearTimeout(loadDebounceTimer);
+        loadDebounceTimer = null;
+      }
+      entityData = null;
+      widgetDefinitions = [];
+      applicableAutomations = [];
+      error = null;
+      loading = true;
+      if (nextEntityId) void loadEntity();
+    });
   });
 
   // When entityId changes (widget navigates to another entity), reset the subscription.
@@ -843,6 +874,8 @@
   });
 
   function cleanupInspector() {
+    destroyed = true;
+    if (loadDebounceTimer !== null) clearTimeout(loadDebounceTimer);
     entitySub.destroy();
     if (deleteCloseTimer !== null) clearTimeout(deleteCloseTimer);
   }
@@ -851,7 +884,7 @@
 </script>
 
 <div class="inspector-wrapper" class:editing={editingProperties} class:class-entity={entityData?.isClass}>
-  <WidgetContainer
+  <WidgetContainer initialContent={entityData ? 'ready' : error ? 'error' : 'loading'}
     icon={entityData?.icon && !isIconUrl(entityData.icon) ? entityData.icon : 'info'}
     iconSrc={entityData?.icon && isIconUrl(entityData.icon) ? getIconSrc(entityData.icon) : null}
     title={entityData?.label ?? 'Inspector'}

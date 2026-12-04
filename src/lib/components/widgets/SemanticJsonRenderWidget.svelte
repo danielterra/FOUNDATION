@@ -144,6 +144,9 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
   let compatibility = $derived(partitionSemanticComponentCompatibility(componentCompatibility));
   let bindingStates = $state<Record<string, BoundPropertyState>>({});
   let recordsStates = $state<Record<string, SemanticRecordsPageState>>({});
+  const boundContent = $derived([...Object.values(bindingStates), ...Object.values(recordsStates)]);
+  const initialBindingsLoading = $derived(boundContent.some((state) => state.loading));
+  const initialBindingsFailed = $derived(boundContent.some((state) => Boolean(state.error)));
   let fileAssetStates = $state<Record<string, SemanticFileAssetState>>({});
   let entityAvatarStates = $state<Record<string, SemanticEntityAvatarState>>({});
   const recordsRequestGeneration: Record<string, number> = {};
@@ -742,14 +745,13 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
       const declaredTargetIri = response.rendersEntity ?? '';
       const resolvedSource = resolveSemanticWidgetSource({ entityId, specTemplateIri, templateSourceEntityIri: declaredTargetIri });
       const targetEntityIri = resolvedSource.targetEntityIri;
-      const templateEntity = await readLoadData<EntityData>(generation, 'inspector__get_entity', { entityId: templateEntityIri }, 'template-entity');
-      if (!specLoadController.isCurrent(generation)) {
-        console.info('[SemanticJsonRenderWidget] Stale template entity result ignored:', { generation, currentGeneration: specLoadController.generation });
-        return;
-      }
-      const targetEntity = targetEntityIri && targetEntityIri !== templateEntityIri
-        ? await readLoadData<EntityData>(generation, 'inspector__get_entity', { entityId: targetEntityIri }, 'target-entity')
-        : templateEntity;
+      const templateRead = readLoadData<EntityData>(generation, 'inspector__get_entity', { entityId: templateEntityIri }, 'template-entity');
+      const [templateEntity, targetEntity] = await Promise.all([
+        templateRead,
+        targetEntityIri && targetEntityIri !== templateEntityIri
+          ? readLoadData<EntityData>(generation, 'inspector__get_entity', { entityId: targetEntityIri }, 'target-entity')
+          : templateRead,
+      ]);
       if (!specLoadController.isCurrent(generation)) {
         console.info('[SemanticJsonRenderWidget] Stale target entity result ignored:', { generation, currentGeneration: specLoadController.generation });
         return;
@@ -924,7 +926,7 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
   });
 </script>
 
-<WidgetContainer icon="schema" title={conversationIdentity ? identityLabel(conversationIdentity) : label} {windowState} {onWindowStateChange} onClose={closeWidget} {entityId} {conversationIri}>
+<WidgetContainer initialContent={loading || initialBindingsLoading ? 'loading' : compatibility.blocked.length || errorMessage || initialBindingsFailed ? 'error' : 'ready'} icon="schema" title={conversationIdentity ? identityLabel(conversationIdentity) : label} {windowState} {onWindowStateChange} onClose={closeWidget} {entityId} {conversationIri}>
   <section class="semantic-render-body" aria-busy={loading}>
     {#if conversationIdentityError}<div role="alert">Não foi possível atualizar a identificação da conversa. <Button variant="outline" size="sm" onclick={() => void conversationIdentityLoader.refresh()}>Tentar novamente</Button></div>{/if}
     {#if loading}

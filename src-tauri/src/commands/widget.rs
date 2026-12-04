@@ -247,9 +247,7 @@ pub fn resolve_blackboard_iri(
         None => (blackboard_iri_for(None), "Default Blackboard".to_string()),
     };
 
-    let exists = Individual::get(conn, &bb_iri)
-        .map_err(|e| e.to_string())?
-        .is_some();
+    let exists = Individual::exists(conn, &bb_iri).map_err(|e| e.to_string())?;
 
     if !exists {
         let bb = Individual::new(&bb_iri);
@@ -283,9 +281,7 @@ async fn resolve_blackboard_async(
     let candidate = blackboard_iri.clone();
     let exists = executor
         .read(move |conn| {
-            Individual::get(conn, &candidate)
-                .map(|individual| individual.is_some())
-                .map_err(|error| error.to_string())
+            Individual::exists(conn, &candidate).map_err(|error| error.to_string())
         })
         .await?;
 

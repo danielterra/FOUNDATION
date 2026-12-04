@@ -9,6 +9,7 @@
 
   let label = $state('');
   let graphData = $state(null);
+  let initialLoadFailed = $state(false);
   let graphComponent = $state();
   // Snapshot tx cursor: max(tx) at the last loadGraph call.
   let snapshotTx = 0;
@@ -70,6 +71,7 @@
       entitySub.setSinceTx(snapshotTx);
       entitySub.replayMissed();
     } catch (err) {
+      initialLoadFailed = true;
       console.error('Failed to load graph data:', err);
     }
   }
@@ -103,7 +105,7 @@
   });
 </script>
 
-<WidgetContainer
+<WidgetContainer initialContent={graphData ? 'ready' : initialLoadFailed ? 'error' : 'loading'}
   icon="account_tree"
   title={label || entityId}
   {windowState}

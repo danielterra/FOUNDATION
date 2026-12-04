@@ -952,13 +952,13 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn real_tantivy_lock_does_not_block_agent_writes() {
+    fn real_tantivy_writer_lock_does_not_block_agent_search_or_writes() {
         const CHILD: &str = "FOUNDATION_TANTIVY_LOCK_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "process_automation::tool_loop::tests::real_tantivy_lock_does_not_block_agent_writes",
+                    "process_automation::tool_loop::tests::real_tantivy_writer_lock_does_not_block_agent_search_or_writes",
                     "--nocapture",
                 ])
                 .env(CHILD, "1")
@@ -981,13 +981,28 @@ mod tests {
             .block_on(async {
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().join("tantivy-lock.sqlite");
-                let conn = foundation_core::eavto::initialize_db(&path).unwrap();
+                let mut conn = foundation_core::eavto::initialize_db(&path).unwrap();
+                crate::owl::assert_raw_triples_with_tx(
+                    &mut conn,
+                    &[crate::owl::Triple::new(
+                        "test:published-result",
+                        "rdfs:label",
+                        crate::owl::Object::Literal {
+                            value: "saffron".into(),
+                            datatype: Some("xsd:string".into()),
+                            language: None,
+                        },
+                    )],
+                    "tantivy-lock-test",
+                ).unwrap();
+                foundation_core::search::init(&dir.path().join("index"), &conn);
+                assert_eq!(foundation_core::search::search("saffron", None, 5), ["test:published-result"]);
                 let executor = DbExecutor::new(conn, path);
                 let guard = foundation_core::search::test_helpers::lock_search_index();
-                let before = foundation_core::search::test_helpers::initialization_lock_attempts();
+                let before = foundation_core::search::test_helpers::published_view_checks();
                 let search = FunctionToolCall {
                     name: "search".to_string(),
-                    arguments: serde_json::json!({"query": "isolated-needle", "limit": 5}),
+                    arguments: serde_json::json!({"query": "saffron", "limit": 5}),
                 };
                 let read_call = search.clone();
                 let reader_executor = executor.clone();
@@ -1005,18 +1020,20 @@ mod tests {
                 });
 
                 tokio::time::timeout(std::time::Duration::from_secs(15), async {
-                    while foundation_core::search::test_helpers::initialization_lock_attempts()
+                    while foundation_core::search::test_helpers::published_view_checks()
                         == before
                     {
                         tokio::task::yield_now().await;
                     }
                 })
                 .await
-                .expect("search did not reach the Tantivy mutex");
-                assert!(
-                    !reader.is_finished(),
-                    "search unexpectedly passed the held mutex"
-                );
+                .expect("search did not check for a published view");
+                let result = tokio::time::timeout(std::time::Duration::from_secs(15), reader)
+                    .await
+                    .expect("search waited for the Tantivy writer lock")
+                    .unwrap()
+                    .unwrap();
+                assert!(result.contains("test:published-result"));
 
                 for (priority, iri) in [
                     (crate::write_priority::USER_ACTION, "test:priority-zero"),
@@ -1042,16 +1059,7 @@ mod tests {
                     .expect("write waited for the Tantivy mutex")
                     .unwrap();
                 }
-                assert!(
-                    !reader.is_finished(),
-                    "search should remain blocked until release"
-                );
                 drop(guard);
-                let result = tokio::time::timeout(std::time::Duration::from_secs(15), reader)
-                    .await
-                    .expect("search did not finish after release")
-                    .unwrap()
-                    .unwrap();
                 let expected = executor
                     .read(move |conn| {
                         serde_json::to_string(&execute_read_only_tool(conn, &search))
@@ -1060,7 +1068,7 @@ mod tests {
                     .await
                     .unwrap();
                 let result: serde_json::Value = serde_json::from_str(&result).unwrap();
-                assert_eq!(result["success"], true, "search must succeed after release");
+                assert_eq!(result["success"], true, "search must succeed before writer lock release");
                 assert_eq!(
                     result,
                     serde_json::from_str::<serde_json::Value>(&expected).unwrap()

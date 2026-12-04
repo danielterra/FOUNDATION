@@ -10244,10 +10244,7 @@ pub async fn resolve_whatsapp_profile_targets(
                     stable_iri("WhatsAppPerson", source_key),
                 ];
                 let mut person_iri = candidates.into_iter().find(|candidate| {
-                    crate::owl::Individual::get(conn, candidate)
-                        .ok()
-                        .flatten()
-                        .is_some()
+                    crate::owl::Individual::exists(conn, candidate).unwrap_or(false)
                 });
                 if person_iri.is_none() {
                     if let Some(phone) = whatsapp_phone_digits(&participant_key) {
@@ -18863,7 +18860,7 @@ mod tests {
                 })
                 .await
                 .expect("index initialization did not start");
-                let attempts = foundation_core::search::test_helpers::initialization_lock_attempts();
+                let attempts = foundation_core::search::test_helpers::published_view_checks();
                 let search_executor = executor.clone();
                 let call = crate::ai::functions::ToolCall {
                     name: "search".into(),
@@ -18883,13 +18880,18 @@ mod tests {
                     ).await
                 });
                 tokio::time::timeout(Duration::from_secs(60), async {
-                    while foundation_core::search::test_helpers::initialization_lock_attempts() == attempts {
+                    while foundation_core::search::test_helpers::published_view_checks() == attempts {
                         tokio::task::yield_now().await;
                     }
                 })
                 .await
-                .expect("search did not reach index mutex");
-                assert!(!probe.is_finished() && !rebuild.is_finished(), "rebuild completed before the workload");
+                .expect("search did not check the published view");
+                let search_json = tokio::time::timeout(Duration::from_secs(60), probe)
+                    .await
+                    .expect("search waited for the index rebuild")
+                    .unwrap()
+                    .expect("search call");
+                assert!(!rebuild.is_finished(), "rebuild completed before the workload");
 
                 let import_executor = executor.clone();
                 let import_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -19006,14 +19008,13 @@ mod tests {
                     assert!(writes_during_rebuild > 0, "no write completed during index rebuild");
                 }
                 rebuild.await.unwrap().expect("index task");
-                let search_json = probe.await.unwrap().expect("search call");
                 assert!(
                     foundation_core::search::is_initialized(),
                     "Tantivy index failed to initialize"
                 );
                 let search_result: crate::ai::functions::ToolResult =
                     serde_json::from_str(&search_json).expect("search result JSON");
-                assert!(search_result.success, "search failed after rebuild");
+                assert!(search_result.success, "search failed during rebuild");
                 let replayed = persist_received_messages(&executor, messages("run", IMPORT_COUNT))
                     .await
                     .expect("replay synthetic messages");

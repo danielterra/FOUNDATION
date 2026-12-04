@@ -42,6 +42,13 @@ struct TimerDef {
 }
 
 fn collect_timer_definitions(conn: &rusqlite::Connection) -> Result<Vec<TimerDef>, String> {
+    crate::owl::with_read_snapshot(conn, collect_timer_definitions_at)
+}
+
+fn collect_timer_definitions_at(
+    conn: &rusqlite::Connection,
+    snapshot_tx: i64,
+) -> Result<Vec<TimerDef>, String> {
     let start_event_iris = crate::owl::find_entities_with_property(
         conn,
         "rdf:type",
@@ -51,30 +58,36 @@ fn collect_timer_definitions(conn: &rusqlite::Connection) -> Result<Vec<TimerDef
 
     let mut timers: Vec<TimerDef> = Vec::new();
     for start_event_iri in &start_event_iris {
-        let start_event =
-            match Individual::get(conn, start_event_iri.as_str()).map_err(|e| e.to_string())? {
-                Some(i) => i,
-                None => continue,
+        const PROCESS: &str = "foundation:partOfProcess";
+        const DEFINITION: &str = "foundation:eventDefinition";
+        let process = crate::owl::get_property_values_page(
+            conn, start_event_iri, PROCESS, 1, snapshot_tx, None,
+        )?;
+        let definition = crate::owl::get_property_values_page(
+            conn, start_event_iri, DEFINITION, 1, snapshot_tx, None,
+        )?;
+
+        let (process_iri, timer_def_iri) = if process.has_more || definition.has_more {
+            // Legacy data with multiple values keeps the original grouped ordering,
+            // including ties between an IRI and a non-reference with the same text.
+            let Some(event) = Individual::get(conn, start_event_iri.as_str()).map_err(|e| e.to_string())? else {
+                continue;
             };
-
-        let process_iri = match start_event
-            .properties
-            .iter()
-            .find(|(p, _)| p == "foundation:partOfProcess")
-            .and_then(|(_, v)| v.as_iri())
-        {
-            Some(iri) => iri.to_string(),
-            None => continue,
+            let reference = |predicate| {
+                event.properties.iter()
+                    .find(|(property, _)| property == predicate)
+                    .and_then(|(_, value)| value.as_iri())
+                    .map(str::to_owned)
+            };
+            (reference(PROCESS), reference(DEFINITION))
+        } else {
+            let reference = |page: crate::owl::PropertyValuePage| {
+                page.items.first().and_then(|item| item.object.as_iri()).map(str::to_owned)
+            };
+            (reference(process), reference(definition))
         };
-
-        let timer_def_iri = match start_event
-            .properties
-            .iter()
-            .find(|(p, _)| p == "foundation:eventDefinition")
-            .and_then(|(_, v)| v.as_iri())
-        {
-            Some(iri) => iri.to_string(),
-            None => continue,
+        let (Some(process_iri), Some(timer_def_iri)) = (process_iri, timer_def_iri) else {
+            continue;
         };
 
         let timer_def =
@@ -482,6 +495,30 @@ mod scheduler_tests {
         let conn = setup_test_db();
         let timers = collect_timer_definitions(&conn).unwrap();
         assert!(timers.is_empty());
+    }
+
+    #[test]
+    fn test_collect_timer_definitions_preserves_legacy_reference_selection() {
+        let mut conn = setup_test_db();
+        let mut facts = timer_start_event_triples("test:Ambiguous", "test:TimerA", "test:ProcessA", Some("0 * * * * *"), false);
+        facts.extend(timer_start_event_triples("test:Invalid", "test:TimerB", "test:ProcessB", Some("0 * * * * *"), false));
+        facts.retain(|fact| fact.subject != "test:Invalid" || fact.predicate != "foundation:partOfProcess");
+        facts.push(Triple::new("test:Invalid", "foundation:partOfProcess", Object::Literal {
+            value: "test:ProcessB".into(), datatype: Some("xsd:string".into()), language: None,
+        }));
+        facts.push(Triple::new("test:Ambiguous", "foundation:partOfProcess", Object::Literal {
+            value: "test:ProcessA".into(), datatype: Some("xsd:string".into()), language: None,
+        }));
+        insert_triples(&mut conn, &facts);
+
+        let legacy = crate::owl::Individual::get(&conn, "test:Ambiguous").unwrap().unwrap();
+        assert_eq!(legacy.properties.iter().filter(|(predicate, _)| predicate == "foundation:partOfProcess").count(), 2);
+        let expected = legacy.properties.iter()
+            .find(|(predicate, _)| predicate == "foundation:partOfProcess")
+            .and_then(|(_, value)| value.as_iri());
+        let timers = collect_timer_definitions(&conn).unwrap();
+        assert!(!timers.iter().any(|timer| timer.start_event_iri == "test:Invalid"));
+        assert_eq!(timers.first().map(|timer| timer.process_iri.as_str()), expected);
     }
 
     #[test]

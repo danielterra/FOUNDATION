@@ -185,9 +185,19 @@ async fn handle_mcp(State(state): State<McpState>, Json(req): Json<Value>) -> Re
                     }
                 }
             } else if is_read_only_tool(&call.name) {
+                let candidates = if call.name == "search" {
+                    crate::ai::functions::individual::prepare_search_candidates(&call.arguments).await
+                } else {
+                    None
+                };
                 match executor
                     .read(move |conn| -> Result<String, String> {
-                        let result = execute_read_only_tool(conn, &call);
+                        let result = match candidates {
+                            Some(candidates) => crate::ai::functions::individual::search_with_candidates(
+                                conn, &call.arguments, Some(candidates),
+                            ),
+                            None => execute_read_only_tool(conn, &call),
+                        };
                         serde_json::to_string(&result).map_err(|e| e.to_string())
                     })
                     .await

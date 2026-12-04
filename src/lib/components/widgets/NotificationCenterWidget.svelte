@@ -394,7 +394,7 @@
   });
 </script>
 
-<WidgetContainer
+<WidgetContainer initialContent={loading ? 'loading' : error ? 'error' : 'ready'}
   icon="notifications"
   title="Notification Center"
   {windowState}

@@ -4,6 +4,29 @@ mod scoring;
 use crate::owl::{icon_iri_to_display, vocabulary, Connection, Object, Result, Thing};
 use engine::{enrich_from_triples, search_global, search_structured};
 
+pub(crate) struct GlobalTextCandidates(Option<Vec<String>>);
+
+fn search_tokens(query: &str) -> Vec<String> {
+    query.split_whitespace().map(|token| token.to_lowercase()).collect()
+}
+
+pub(crate) async fn prepare_global_text_candidates(
+    query: &str,
+    limit: usize,
+    offset: usize,
+) -> Option<GlobalTextCandidates> {
+    let tokens = search_tokens(query);
+    if tokens.is_empty() {
+        return None;
+    }
+    tokio::task::spawn_blocking(move || {
+        GlobalTextCandidates(crate::search::search_published(
+            &tokens.join(" "),
+            engine::text_candidate_limit(limit, offset),
+        ))
+    }).await.ok()
+}
+
 /// Rich search result for instances, including matched properties, concept type and status.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,11 +73,20 @@ pub fn try_iri_direct_lookup(conn: &Connection, query: &str) -> Option<SearchRes
 }
 
 pub fn search_instances(conn: &Connection, query: &str, limit: usize) -> Result<Vec<SearchResult>> {
+    search_instances_with_candidates(conn, query, limit, None)
+}
+
+pub(crate) fn search_instances_with_candidates(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+    candidates: Option<GlobalTextCandidates>,
+) -> Result<Vec<SearchResult>> {
     let iri_hit = try_iri_direct_lookup(conn, query);
 
-    let tokens: Vec<String> = query.split_whitespace().map(|s| s.to_lowercase()).collect();
+    let tokens = search_tokens(query);
 
-    let (mut results, _total) = search(conn, &tokens, None, None, None, false, limit, 0)?;
+    let (mut results, _total) = search_with_candidates(conn, &tokens, None, None, None, false, limit, 0, candidates)?;
 
     if let Some(hit) = iri_hit {
         results.retain(|r| r.id != hit.id);
@@ -215,6 +247,20 @@ pub fn search(
     limit: usize,
     offset: usize,
 ) -> Result<(Vec<SearchResult>, usize)> {
+    search_with_candidates(conn, tokens, entity_type_filter, class_iri, filters, include_retracted, limit, offset, None)
+}
+
+pub(crate) fn search_with_candidates(
+    conn: &Connection,
+    tokens: &[String],
+    entity_type_filter: Option<&str>,
+    class_iri: Option<&str>,
+    filters: Option<&[(String, String, String)]>,
+    include_retracted: bool,
+    limit: usize,
+    offset: usize,
+    candidates: Option<GlobalTextCandidates>,
+) -> Result<(Vec<SearchResult>, usize)> {
     if filters.is_some_and(|filters| {
         filters.iter().any(|(predicate, _, _)| {
             super::whatsapp::is_internal_payload_property(predicate)
@@ -243,7 +289,7 @@ pub fn search(
             offset,
         )
     } else {
-        search_global(conn, tokens, entity_type_filter, class_iri, limit, offset)
+        search_global(conn, tokens, entity_type_filter, class_iri, limit, offset, candidates)
     };
     let elapsed = t0.elapsed().as_millis();
     crate::commands::log_backend(
@@ -287,6 +333,7 @@ mod secret_index_tests {
             Triple::new("test:item", PROTOCOL_PAYLOAD_PROPERTY, literal("protocoluniqueword")),
         ], "test").unwrap();
 
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let assert_search_results = || {
             let internal_tokens = ["protocoluniqueword".into()];
             let internal_filter = [(PROTOCOL_PAYLOAD_PROPERTY.into(), "protocoluniqueword".into(), "=".into())];
@@ -304,6 +351,12 @@ mod secret_index_tests {
                 let (global, _) = super::search(&conn, &tokens, None, None, None, false, 10, 0).unwrap();
                 let (structured, _) = super::search(&conn, &tokens, None, None, Some(&filters), false, 10, 0).unwrap();
                 let local = super::search_instances(&conn, term, 10).unwrap();
+                let tool = crate::ai::functions::individual::search;
+                let args = serde_json::json!({"query": term, "limit": 10});
+                let prepared = runtime.block_on(crate::ai::functions::individual::prepare_search_candidates(&args));
+                assert!(prepared.is_some());
+                let scheduled = crate::ai::functions::individual::search_with_candidates(&conn, &args, prepared);
+                assert_eq!(serde_json::to_value(scheduled).unwrap(), serde_json::to_value(tool(&conn, &args)).unwrap());
                 for results in [global, structured, local] {
                     assert_eq!(results.len(), 1);
                     assert_eq!(results[0].id, "test:item");

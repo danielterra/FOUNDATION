@@ -8,6 +8,7 @@
   let { widgetId, entityId = '', conversationIri = null, windowState = 'normal', onWindowStateChange } = $props();
 
   let connectorLabel = $state('');
+  let initialContent = $state('loading');
   let exporting = $state(false);
   let importing = $state(false);
   let exportJson = $state(null);
@@ -16,13 +17,18 @@
   let message = $state(null);
 
   async function loadConnector() {
-    if (!entityId) return;
+    if (!entityId) {
+      initialContent = 'error';
+      return;
+    }
     try {
       const resultStr = await invoke('inspector__get_entity', { entityId });
       const data = JSON.parse(resultStr);
       connectorLabel = data?.label ?? entityId;
+      initialContent = data ? 'ready' : 'error';
     } catch {
       connectorLabel = entityId;
+      initialContent = 'error';
     }
   }
 
@@ -93,7 +99,7 @@
   });
 </script>
 
-<WidgetContainer
+<WidgetContainer initialContent={initialContent}
   icon="package_2"
   title={connectorLabel || 'Connector Manager'}
   {windowState}

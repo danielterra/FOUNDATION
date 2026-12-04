@@ -59,16 +59,16 @@ Read before changing Rust/Tauri, ontology commands, storage, or platform integra
 ## Runtime and events
 
 ### Eventual consistency and asynchronous work
-- Treat committed ontology facts as authoritative. Indexes, projections, and recalculated values are derived views and may lag; their refresh must not delay fact persistence or make interactive reads wait for the writer.
-- Keep cleanup, reindexing, projections, recalculation, imports, and other independent work asynchronous. Bound/coalesce background work and yield between the smallest coherent write units so interactive writes can proceed; never hold the writer across a background batch or block UI-facing reads.
-- Preserve unconditional search reindex scheduling in the `DbExecutor` notify receiver for every relevant write; do not gate it on UI subscriptions. The receiver must enqueue/coalesce index work rather than perform a long reindex inline with fact notification or hold the fact writer until indexing finishes.
+- Serve snapshot reads from the read pool, serialize durable fact writes, and serve search from the latest published index generation while refresh runs asynchronously. Keep admission, worker capacity, and lock lifetimes independent so reads, writes, and search can progress without waiting for the other paths.
+- Treat committed facts as authoritative. Preserve unconditional reindex scheduling for every relevant committed write in the `DbExecutor` notify receiver, independent of UI subscriptions. Enqueue and coalesce work with bounded background capacity. Recover from committed facts after interruption and publish the refreshed index when ready.
+- Bound cleanup, index refresh, projections, recalculation, imports, and other background work so they leave capacity for interactive reads and writes. Yield the writer between the smallest coherent write units.
+- Verify the required user-facing latency while reads, writes, searches, and reindexing overlap. Record queue and lock waits separately from execution time and contention for shared CPU or disk.
 - Release the UI as soon as the database and `DbExecutor` are ready. Only a concrete dependency required for the board/widgets to function can be a global startup gate. Report startup/maintenance status from the phase actually running; queued work is not active, and scheduling is not completion.
 - A user-triggered write confirms success only after the smallest complete fact unit commits durably. Keep this confirmation separate from downstream background completion; never show a saved/success state while the fact is only queued or partially persisted.
 
 ### Database initialization and workers
 - Make every operation idempotent across retry, restart, and partial success. Use one authoritative state where practical; preserve progress and leave failures eligible for recovery.
 - Guard startup/recovery dispatch across WebView remounts and development reloads. Serialize initialization; mark it complete only after successful setup.
-- Read-only lookups must not block behind the serialized writer.
 
 ### Realtime events
 - Emit entity events only through `crate::realtime::emit_entity_updated_with_tx`, `emit_entity_updated_with`, `emit_entity_referenced_with_tx`, `emit_entity_deleted`, or the batch path `emit_queued`. Never call `app.emit("entity-updated"/"entity-referenced"/"entity-deleted", …)` directly; that bypasses subscription filtering.

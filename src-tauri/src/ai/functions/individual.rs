@@ -165,15 +165,44 @@ fn sync_spec_contract_bindings(
 }
 
 pub fn search(conn: &Connection, args: &Value) -> ToolResult {
-    let query_str = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-    let entity_type_filter = args.get("type").and_then(|v| v.as_str());
-    let class_iri = args.get("class_iri").and_then(|v| v.as_str());
-    let include_retracted = args
-        .get("include_retracted")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
-    let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    search_with_candidates(conn, args, None)
+}
+
+struct SearchParameters<'a> {
+    query: &'a str,
+    class_iri: Option<&'a str>,
+    include_retracted: bool,
+    limit: usize,
+    offset: usize,
+}
+
+impl<'a> From<&'a Value> for SearchParameters<'a> {
+    fn from(args: &'a Value) -> Self {
+        Self {
+            query: args.get("query").and_then(Value::as_str).unwrap_or(""),
+            class_iri: args.get("class_iri").and_then(Value::as_str),
+            include_retracted: args.get("include_retracted").and_then(Value::as_bool).unwrap_or(false),
+            limit: args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize,
+            offset: args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
+        }
+    }
+}
+
+pub(crate) async fn prepare_search_candidates(args: &Value) -> Option<crate::core_ontology::search::GlobalTextCandidates> {
+    let params = SearchParameters::from(args);
+    if params.class_iri.is_some() || params.include_retracted || args.get("filters").is_some_and(Value::is_array) {
+        return None;
+    }
+    crate::core_ontology::search::prepare_global_text_candidates(params.query, params.limit, params.offset).await
+}
+
+pub(crate) fn search_with_candidates(
+    conn: &Connection,
+    args: &Value,
+    candidates: Option<crate::core_ontology::search::GlobalTextCandidates>,
+) -> ToolResult {
+    let SearchParameters { query: query_str, class_iri, include_retracted, limit, offset } = args.into();
+    let entity_type_filter = args.get("type").and_then(Value::as_str);
 
     let filters_owned: Option<Vec<(String, String, String)>> =
         args.get("filters").and_then(|v| v.as_array()).map(|arr| {
@@ -217,7 +246,7 @@ pub fn search(conn: &Connection, args: &Value) -> ToolResult {
 
     let filters_ref: Option<&[(String, String, String)]> = filters_owned.as_deref();
 
-    match crate::core_ontology::search::search(
+    match crate::core_ontology::search::search_with_candidates(
         conn,
         &tokens,
         entity_type_filter,
@@ -226,6 +255,7 @@ pub fn search(conn: &Connection, args: &Value) -> ToolResult {
         include_retracted,
         limit,
         offset,
+        candidates,
     ) {
         Ok((mut results, mut total)) => {
             if let Some(hit) = iri_hit {

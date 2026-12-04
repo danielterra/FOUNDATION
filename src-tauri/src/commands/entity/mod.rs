@@ -113,6 +113,7 @@ pub struct BacklinkCursor {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(Default))]
 #[serde(rename_all = "camelCase")]
 pub struct PropertyValue {
     pub property: String,
@@ -200,9 +201,14 @@ pub async fn owl__search_entities(
     type_iri: Option<String>,
     executor: State<'_, DbExecutor>,
 ) -> Result<String, String> {
+    let limit = limit.unwrap_or(100);
+    let candidates = if type_iri.is_none() {
+        crate::core_ontology::search::prepare_global_text_candidates(&query, limit, 0).await
+    } else {
+        None
+    };
     executor
         .read(move |conn| {
-            let limit = limit.unwrap_or(100);
             let results = if type_iri.as_deref() == Some("owl:Class") {
                 crate::core_ontology::search::search_classes(conn, &query, limit)
                     .map_err(|e| e.to_string())?
@@ -233,8 +239,13 @@ pub async fn owl__search_entities(
                 .map_err(|e| e.to_string())?;
                 results
             } else {
-                crate::core_ontology::search::search_instances(conn, &query, limit)
-                    .map_err(|e| e.to_string())?
+                let search = match candidates {
+                    Some(candidates) => crate::core_ontology::search::search_instances_with_candidates(
+                        conn, &query, limit, Some(candidates),
+                    ),
+                    None => crate::core_ontology::search::search_instances(conn, &query, limit),
+                };
+                search.map_err(|e| e.to_string())?
             };
             serde_json::to_string(&results).map_err(|e| e.to_string())
         })
@@ -677,6 +688,29 @@ pub async fn inspector__get_applicable_properties(
         .await
 }
 
+fn apply_property_presentations(
+    conn: &Connection,
+    properties: &mut [PropertyValue],
+    backlinks: &mut [PropertyValue],
+) -> owl::Result<usize> {
+    use crate::core_ontology::property_configuration::property_presentation;
+    use std::collections::hash_map::Entry;
+
+    // The same predicate can appear in many rows of a single snapshot.
+    let mut presentations = HashMap::new();
+    for value in properties.iter_mut().chain(backlinks) {
+        let presentation = match presentations.entry(value.property.as_str()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                entry.insert(property_presentation(conn, value.property.as_str())?)
+            }
+        };
+        value.presentation.clone_from(&presentation.mode);
+        value.language.clone_from(&presentation.language);
+    }
+    Ok(presentations.len())
+}
+
 /// Get entity data with its complete neighborhood for visualization
 #[tauri::command]
 #[allow(non_snake_case)]
@@ -695,114 +729,105 @@ pub async fn inspector__get_entity(
     // batches both the persisted counter and the corresponding Tantivy refresh.
     crate::search::track_access(&entity_id);
 
-    let snapshot_tx = executor.current_snapshot_tx().await?;
     let entity_id_for_read = entity_id.clone();
     let result = executor
         .read(move |conn| {
             let t_read = std::time::Instant::now();
+            owl::with_read_snapshot(conn, |conn, snapshot_tx| {
 
-            let groups = owl::load_graph_node_groups(conn);
-            let t2 = std::time::Instant::now();
+                let groups = owl::load_graph_node_groups(conn);
+                let t2 = std::time::Instant::now();
 
-            let mut data = if let Some(class) =
-                Class::get(conn, &entity_id_for_read).map_err(|e| e.to_string())?
-            {
-                get_class_data(conn, &entity_id_for_read, groups, class)?
-            } else if let Some(individual) =
-                Individual::get(conn, &entity_id_for_read).map_err(|e| e.to_string())?
-            {
-                individual::get_individual_data(
-                    conn,
-                    &entity_id_for_read,
-                    groups,
-                    individual,
-                    snapshot_tx,
-                )?
-            } else {
-                return Err(format!(
-                    "Entity {} not found or unknown type",
-                    entity_id_for_read
-                ));
-            };
-            if data.is_class {
-                let order = crate::core_ontology::inspector_property_order::for_class(
-                    conn,
-                    &entity_id_for_read,
-                )?;
-                let class_order = order.property_iris;
-                data.inspector_property_order = Some(class_order.clone());
-                data.property_order_fingerprint = Some(order.schema_fingerprint);
-                let positions: HashMap<&str, usize> = class_order
-                    .iter()
-                    .enumerate()
-                    .map(|(index, property)| (property.as_str(), index))
-                    .collect();
-                data.properties.sort_by_key(|property| {
-                    positions
-                        .get(property.property.as_str())
-                        .copied()
-                        .unwrap_or(usize::MAX)
-                });
-            } else {
-                let property_order = crate::core_ontology::inspector_property_order::for_types(
-                    conn,
-                    &data
-                        .types
+                let mut data = if let Some(class) =
+                    Class::get(conn, &entity_id_for_read).map_err(|e| e.to_string())?
+                {
+                    get_class_data(conn, &entity_id_for_read, groups, class)?
+                } else if let Some(individual) =
+                    Individual::get(conn, &entity_id_for_read).map_err(|e| e.to_string())?
+                {
+                    individual::get_individual_data(
+                        conn,
+                        &entity_id_for_read,
+                        groups,
+                        individual,
+                        snapshot_tx,
+                    )?
+                } else {
+                    return Err(format!(
+                        "Entity {} not found or unknown type",
+                        entity_id_for_read
+                    ));
+                };
+                let entity_loaded = std::time::Instant::now();
+                if data.is_class {
+                    let order = crate::core_ontology::inspector_property_order::for_class(
+                        conn,
+                        &entity_id_for_read,
+                    )?;
+                    let class_order = order.property_iris;
+                    data.inspector_property_order = Some(class_order.clone());
+                    data.property_order_fingerprint = Some(order.schema_fingerprint);
+                    let positions: HashMap<&str, usize> = class_order
                         .iter()
-                        .map(|type_info| type_info.iri.clone())
-                        .collect::<Vec<_>>(),
-                )?
-                .into_iter()
-                .enumerate()
-                .map(|(index, property)| (property, index))
-                .collect::<HashMap<_, _>>();
-                data.properties.sort_by_key(|property| {
-                    property_order
-                        .get(&property.property)
-                        .copied()
-                        .unwrap_or(usize::MAX)
-                });
-            }
-            for property_value in &mut data.properties {
-                let presentation =
-                    crate::core_ontology::property_configuration::property_presentation(
+                        .enumerate()
+                        .map(|(index, property)| (property.as_str(), index))
+                        .collect();
+                    data.properties.sort_by_key(|property| {
+                        positions
+                            .get(property.property.as_str())
+                            .copied()
+                            .unwrap_or(usize::MAX)
+                    });
+                } else {
+                    let property_order = crate::core_ontology::inspector_property_order::for_types(
                         conn,
-                        &property_value.property,
-                    )
-                    .map_err(|error| error.to_string())?;
-                property_value.presentation = presentation.mode;
-                property_value.language = presentation.language;
-            }
-            for property_value in &mut data.backlinks {
-                let presentation =
-                    crate::core_ontology::property_configuration::property_presentation(
-                        conn,
-                        &property_value.property,
-                    )
-                    .map_err(|error| error.to_string())?;
-                property_value.presentation = presentation.mode;
-                property_value.language = presentation.language;
-            }
-            data.snapshot_tx = snapshot_tx;
-            let t3 = std::time::Instant::now();
+                        &data
+                            .types
+                            .iter()
+                            .map(|type_info| type_info.iri.clone())
+                            .collect::<Vec<_>>(),
+                    )?
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, property)| (property, index))
+                    .collect::<HashMap<_, _>>();
+                    data.properties.sort_by_key(|property| {
+                        property_order
+                            .get(&property.property)
+                            .copied()
+                            .unwrap_or(usize::MAX)
+                    });
+                }
+                let property_order_finished = std::time::Instant::now();
+                let presentation_rows = data.properties.len() + data.backlinks.len();
+                let presentation_predicates =
+                    apply_property_presentations(conn, &mut data.properties, &mut data.backlinks)
+                        .map_err(|error| error.to_string())?;
+                data.snapshot_tx = snapshot_tx;
+                let t3 = std::time::Instant::now();
 
-            let json = serde_json::to_string(&data).map_err(|e| e.to_string());
-            let t4 = std::time::Instant::now();
+                let json = serde_json::to_string(&data).map_err(|e| e.to_string());
+                let t4 = std::time::Instant::now();
 
-            crate::commands::logging::log_backend(
-                "DEBUG",
-                &format!(
-                    "[INSPECTOR] get_entity({entity_id_for_read}) \
-            read_wait={}ms groups={}ms data={}ms serialize={}ms total={}ms",
-                    t_read.duration_since(t0).as_millis(),
-                    t2.duration_since(t_read).as_millis(),
-                    t3.duration_since(t2).as_millis(),
-                    t4.duration_since(t3).as_millis(),
-                    t4.duration_since(t0).as_millis(),
-                ),
-            );
+                crate::commands::logging::log_backend(
+                    "DEBUG",
+                    &format!(
+                        "[INSPECTOR] get_entity({entity_id_for_read}) \
+                read_wait={}ms groups={}ms data={}ms serialize={}ms total={}ms \
+                entity_load={}ms property_order={}ms presentation={}ms presentation_rows={presentation_rows} presentation_predicates={presentation_predicates}",
+                        t_read.duration_since(t0).as_millis(),
+                        t2.duration_since(t_read).as_millis(),
+                        t3.duration_since(t2).as_millis(),
+                        t4.duration_since(t3).as_millis(),
+                        t4.duration_since(t0).as_millis(),
+                        entity_loaded.duration_since(t2).as_millis(),
+                        property_order_finished.duration_since(entity_loaded).as_millis(),
+                        t3.duration_since(property_order_finished).as_millis(),
+                    ),
+                );
 
-            json
+                json
+            })
         })
         .await;
     crate::commands::logging::log_backend(
@@ -2387,5 +2412,119 @@ mod resolve_iris_tests {
         let entry = result.get("foundation:Known_123").unwrap();
         assert_eq!(entry.label, "Known Entity");
         assert_eq!(entry.icon.as_deref(), Some("star"));
+    }
+}
+
+#[cfg(test)]
+mod property_presentation_tests {
+    use super::*;
+
+    #[test]
+    fn inspector_reuses_presentations_within_each_snapshot() {
+        let mut conn = crate::eavto::test_helpers::setup_test_db();
+        let literal = |value: &str| Object::Literal {
+            value: value.to_string(),
+            datatype: Some("xsd:string".to_string()),
+            language: None,
+        };
+        let facts = [
+            owl::Triple::new(
+                "test:full",
+                "foundation:propertyPresentation",
+                literal("code"),
+            ),
+            owl::Triple::new("test:full", "foundation:propertyLanguage", literal("rust")),
+            owl::Triple::new(
+                "test:mode",
+                "foundation:propertyPresentation",
+                literal("markdown"),
+            ),
+            owl::Triple::new(
+                "test:language",
+                "foundation:propertyLanguage",
+                literal("pt-BR"),
+            ),
+        ];
+        owl::assert_raw_triples(&mut conn, &facts, "test").unwrap();
+
+        let make_rows = |predicates: &[&str], count: usize| {
+            (0..count)
+                .map(|index| PropertyValue {
+                    property: predicates[index % predicates.len()].to_string(),
+                    value: format!("test:value_{index}"),
+                    ..PropertyValue::default()
+                })
+                .collect::<Vec<_>>()
+        };
+        let forward = ["test:full", "test:mode", "test:language", "test:missing"];
+        let inverse = [
+            "test:full",
+            "test:mode",
+            "test:language",
+            "test:missing",
+            "test:missing_one",
+            "test:missing_two",
+        ];
+        let mut properties = make_rows(&forward, 24);
+        let mut backlinks = make_rows(&inverse, 297);
+
+        owl::with_read_snapshot(&conn, |conn, _| {
+            use crate::core_ontology::property_configuration::property_presentation;
+            let mut expected_properties = make_rows(&forward, 24);
+            let mut expected_backlinks = make_rows(&inverse, 297);
+            let before = std::time::Instant::now();
+            for row in expected_properties.iter_mut().chain(&mut expected_backlinks) {
+                let presentation = property_presentation(conn, &row.property).unwrap();
+                row.presentation = presentation.mode;
+                row.language = presentation.language;
+            }
+            let previous = before.elapsed();
+            let after = std::time::Instant::now();
+            let distinct =
+                apply_property_presentations(conn, &mut properties, &mut backlinks).unwrap();
+            let optimized = after.elapsed();
+
+            assert_eq!(distinct, 6);
+            assert_eq!(
+                serde_json::to_value(&properties).unwrap(),
+                serde_json::to_value(&expected_properties).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_value(&backlinks).unwrap(),
+                serde_json::to_value(&expected_backlinks).unwrap()
+            );
+            assert_eq!(properties[0].presentation.as_deref(), Some("code"));
+            assert_eq!(properties[0].language.as_deref(), Some("rust"));
+            assert_eq!(properties[1].language, None);
+            assert_eq!(properties[2].presentation, None);
+            assert_eq!(properties[3].presentation, None);
+            assert_eq!(properties[3].language, None);
+            eprintln!(
+                "Presentation fixture: rows={} predicates={distinct} previous_us={} optimized_us={}",
+                properties.len() + backlinks.len(),
+                previous.as_micros(),
+                optimized.as_micros()
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        owl::assert_raw_triples(
+            &mut conn,
+            &[owl::Triple::new(
+                "test:full",
+                "foundation:propertyLanguage",
+                literal("typescript"),
+            )],
+            "test",
+        )
+        .unwrap();
+        owl::with_read_snapshot(&conn, |conn, _| {
+            apply_property_presentations(conn, &mut properties, &mut backlinks).unwrap();
+            assert_eq!(properties[0].language.as_deref(), Some("typescript"));
+            assert_eq!(backlinks[0].language.as_deref(), Some("typescript"));
+            Ok(())
+        })
+        .unwrap();
     }
 }

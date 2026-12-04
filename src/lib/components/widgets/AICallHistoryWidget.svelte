@@ -8,7 +8,8 @@
   let { widgetId, windowState = 'normal', onWindowStateChange } = $props();
 
   let calls = $state([]);
-  let loading = $state(false);
+  let loading = $state(true);
+  let initialLoadFailed = $state(false);
   let fromDate = $state('');
   let toDate = $state('');
   // Snapshot tx cursor: max(tx) at the last load. Used for lossless replay.
@@ -77,6 +78,7 @@
 
   async function load() {
     loading = true;
+    initialLoadFailed = false;
     try {
       const fromMs = fromDate ? new Date(fromDate).getTime() : null;
       const toMs = toDate ? new Date(toDate + 'T23:59:59').getTime() : null;
@@ -91,6 +93,7 @@
       entitySub.setSinceTx(snapshotTx);
       entitySub.replayMissed();
     } catch (e) {
+      initialLoadFailed = true;
       calls = [];
       seenCallIris = new Set();
     } finally {
@@ -115,7 +118,7 @@
   onDestroy(() => { entitySub.destroy(); });
 </script>
 
-<WidgetContainer
+<WidgetContainer initialContent={loading ? 'loading' : initialLoadFailed ? 'error' : 'ready'}
   icon="payments"
   title="Consumo de IA"
   {windowState}

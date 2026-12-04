@@ -8,6 +8,7 @@
   let { widgetId, entityId = '', windowState = 'normal', onWindowStateChange } = $props();
 
   let processLabel = $state('');
+  let initialContent = $state('loading');
   let running = $state(false);
   let steps = $state([]);
   let error = $state(null);
@@ -16,13 +17,18 @@
   });
 
   async function loadProcess() {
-    if (!entityId) return;
+    if (!entityId) {
+      initialContent = 'error';
+      return;
+    }
     try {
       const resultStr = await invoke('inspector__get_entity', { entityId });
       const data = JSON.parse(resultStr);
       processLabel = data?.label ?? entityId;
+      initialContent = data ? 'ready' : 'error';
     } catch {
       processLabel = entityId;
+      initialContent = 'error';
     }
   }
 
@@ -61,7 +67,7 @@
   });
 </script>
 
-<WidgetContainer
+<WidgetContainer initialContent={initialContent}
   icon="autorenew"
   title={processLabel || 'Process'}
   {windowState}

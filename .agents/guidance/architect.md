@@ -32,10 +32,11 @@ Read before planning or coordinating reusable Foundation platform work. The orch
 
 ## Eventual consistency and asynchronous execution
 
-- Treat ontology facts as authoritative. Search indexes, projections, and calculated values may converge asynchronously; do not make correct writes or usable UI depend on their immediate refresh.
+- Treat committed ontology facts as authoritative. Design three independently scheduled paths: snapshot reads through the read pool, serialized durable fact writes, and search on the latest published index generation with asynchronous refresh.
 - In every startup plan, classify each phase as a **global UI gate** or **post-ready work**. Justify every gate with the concrete capability that cannot work without it. The UI becomes available as soon as the database and `DbExecutor` are ready; independent cleanup, indexing, schema preparation, recalculation, and imports continue asynchronously.
-- Keep independent work off both the serialized fact writer and interactive read path. Plan bounded/coalesced background processing and recovery from committed source facts.
-- Preserve unconditional reindexing in the `DbExecutor` notify receiver for every relevant write, but plan it as scheduling/coalescing background index work, not as an inline operation that delays the writer or UI.
+- Map queues, worker capacity, and lock lifetimes across those paths. Avoid shared admission gates or waits that make progress on one path depend on completion of another. Bound background work and reserve capacity for interactive operations.
+- Preserve unconditional reindexing for every relevant committed write via the `DbExecutor` notify receiver. Plan bounded asynchronous handoff, coalescing, and recovery from committed facts so the index eventually catches up even after interruption.
+- Verify the user-facing latency target with reads, writes, searches, and reindexing active together. Measure queue/lock waits separately from contention for shared CPU and storage.
 - Define status queries and events from real work states: queued, running, completed, or failed. Never report completion merely because work was scheduled.
 - An explicit user action may be acknowledged as successful only after its own fact/unit is durable. Keep that confirmation separate from the completion status of independent background work; neither may claim success before its corresponding result is durable.
 

@@ -304,6 +304,11 @@ fn search_global_sql_fallback(
     Ok((results, total))
 }
 
+pub(super) fn text_candidate_limit(limit: usize, offset: usize) -> usize {
+    const TANTIVY_FETCH_MULTIPLIER: usize = 20;
+    (offset + limit + 1) * TANTIVY_FETCH_MULTIPLIER
+}
+
 pub(super) fn search_global(
     conn: &Connection,
     tokens: &[String],
@@ -311,10 +316,12 @@ pub(super) fn search_global(
     class_iri: Option<&str>,
     limit: usize,
     offset: usize,
+    candidates: Option<super::GlobalTextCandidates>,
 ) -> Result<(Vec<SearchResult>, usize)> {
     use crate::eavto::query;
 
-    if !crate::search::is_initialized() {
+    let index_ready = candidates.as_ref().map_or_else(crate::search::is_initialized, |prepared| prepared.0.is_some());
+    if !index_ready {
         return search_global_sql_fallback(conn, tokens, entity_type_filter, limit, offset);
     }
 
@@ -371,10 +378,10 @@ pub(super) fn search_global(
         return Ok((results, total));
     }
 
-    let query_str = tokens.join(" ");
-    const TANTIVY_FETCH_MULTIPLIER: usize = 20;
-    let fetch_limit = (offset + limit + 1) * TANTIVY_FETCH_MULTIPLIER;
-    let iris = crate::search::search(&query_str, class_iri, fetch_limit);
+    let iris = match candidates {
+        Some(prepared) => prepared.0.unwrap_or_default(),
+        None => crate::search::search(&tokens.join(" "), class_iri, text_candidate_limit(limit, offset)),
+    };
 
     if iris.is_empty() {
         return Ok((vec![], 0));

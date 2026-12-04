@@ -1511,12 +1511,19 @@ pub fn ensure_session(conn: &mut Connection) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn hub_ordered_relationships() -> Vec<crate::owl::OrderedRelationshipRule> {
+    vec![crate::owl::OrderedRelationshipRule {
+        relation_predicate: "foundation:whatsappMessageConversation".into(),
+        related_class_iri: "foundation:WhatsAppMessage".into(),
+        order_predicate: "foundation:whatsappMessageTimestamp".into(),
+    }]
+}
+
 pub fn set_session_state(conn: &mut Connection, state: &str) -> Result<(), String> {
     let session = crate::owl::Individual::new(SESSION_IRI);
-    if crate::owl::Individual::get(conn, SESSION_IRI)
-        .map_err(|error| error.to_string())?
-        .is_none()
-    {
+    let exists = crate::owl::Individual::exists(conn, SESSION_IRI)
+        .map_err(|error| error.to_string())?;
+    if !exists {
         session
             .assert_without_icon(conn, "foundation:WhatsAppSession", "WhatsApp Web", ORIGIN)
             .map_err(|error| error.to_string())?;

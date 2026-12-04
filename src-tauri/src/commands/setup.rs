@@ -471,6 +471,10 @@ impl StartupRetentionGate {
 }
 use crate::owl::{self, Connection, DbExecutor, Individual, Object};
 
+fn current_relationship_projections_enabled(setting: Option<&std::ffi::OsStr>) -> bool {
+    setting.is_none_or(|value| value == "1")
+}
+
 /// Initialize the application database
 /// This MUST be called before any other commands that use the database
 /// The frontend should call this on startup and handle permission requests
@@ -539,6 +543,22 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
         let _ = app.emit("import-error", error_msg.clone());
         error_msg
     })?;
+
+    // Apply the rollback policy before the first foreground read can see the manifest.
+    let projection_override = std::env::var_os("FOUNDATION_CURRENT_RELATIONSHIP_PROJECTIONS");
+    let project_current_relationships = current_relationship_projections_enabled(projection_override.as_deref());
+    super::log_backend("info", &format!(
+        "[STARTUP] current_relationship_projections enabled={project_current_relationships} override_set={}",
+        projection_override.is_some(),
+    ));
+    if !project_current_relationships {
+        owl::disable_current_relationship_projections(&conn).map_err(|error| {
+            let message = format!("Failed to disable current relationship projections: {error}");
+            startup_maintenance.publish(&app, "failed", "initializing_database", Some(message.clone()));
+            let _ = app.emit("import-error", message.clone());
+            message
+        })?;
+    }
 
     // Capture foundation_dir for portable path resolution. Attachment helpers
     // store paths relative to this directory so the DB roams between machines.
@@ -724,6 +744,13 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
         );
     }
     crate::search::start_reindex_worker(reindex_executor);
+    if project_current_relationships {
+        super::log_backend("info", "[EAVTO] Scheduling current relationship projection maintenance");
+        owl::start_current_relationship_projection_worker(
+            executor.clone(),
+            crate::core_ontology::whatsapp::hub_ordered_relationships(),
+        );
+    }
     let whatsapp_service = app.state::<super::WhatsAppService>().inner().clone();
     let whatsapp_app = app.clone();
     let whatsapp_executor = app.state::<DbExecutor>().inner().clone();
@@ -748,20 +775,6 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
         "debug",
         &format!("[STARTUP] executor_ready={}ms", t0.elapsed().as_millis()),
     );
-
-    // Log DB stats in the background — COUNT queries are slow (~500ms on large DBs)
-    let stats_executor = app.state::<DbExecutor>().inner().clone();
-    tauri::async_runtime::spawn(async move {
-        if let Ok(stats) = stats_executor
-            .read(|conn| owl::get_stats(conn).map_err(|e| e.to_string()))
-            .await
-        {
-            super::log_backend("info", &format!(
-                "Database initialized - Triples: {}, Active: {}, Transactions: {}, Entities: {}",
-                stats.total_facts, stats.active_facts, stats.total_transactions, stats.entities_count
-            ));
-        }
-    });
 
     let app_for_notify = app.clone();
     let predicate_invalidation = crate::realtime::start_predicate_invalidation_worker(app.clone());
@@ -992,6 +1005,16 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn current_relationship_projections_default_on_and_accept_explicit_rollback() {
+        use std::ffi::OsStr;
+
+        let enabled = super::current_relationship_projections_enabled;
+        assert!(enabled(None));
+        assert!(enabled(Some(OsStr::new("1"))));
+        assert!(!enabled(Some(OsStr::new("0"))));
+    }
+
     use super::{
         parse_retraction_purge_timestamp, retraction_purge_within_cooldown,
         StartupRetentionGate, RETRACTION_PURGE_COOLDOWN_MS,

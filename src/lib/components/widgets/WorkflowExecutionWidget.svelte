@@ -149,7 +149,7 @@
   })
 </script>
 
-<WidgetContainer
+<WidgetContainer initialContent={loading ? 'loading' : error ? 'error' : 'ready'}
   icon="play_circle"
   title={detail?.processLabel ?? 'Execution'}
   {windowState}

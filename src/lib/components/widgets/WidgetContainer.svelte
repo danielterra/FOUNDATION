@@ -24,6 +24,7 @@
     headerTitle,
     subtitleBeforeTitle = false,
     minHeight,
+    initialContent,
     children,
   }: {
     icon?: string
@@ -44,6 +45,7 @@
     headerTitle?: Snippet
     subtitleBeforeTitle?: boolean
     minHeight?: number
+    initialContent?: 'ready' | 'loading' | 'error'
     children?: Snippet
   } = $props();
 
@@ -102,7 +104,7 @@
   }
 </script>
 
-<div class="widget" class:minimized={windowState === 'minimized'} class:fill-content={minHeight !== undefined} style:min-height={minHeight ? `${minHeight}px` : null}>
+<div class="widget" data-initial-widget-content={initialContent} class:minimized={windowState === 'minimized'} class:fill-content={minHeight !== undefined} style:min-height={minHeight ? `${minHeight}px` : null}>
   <div class="widget-header">
     <div class="header-top">
       <div class="header-left">

@@ -143,7 +143,7 @@
   });
 </script>
 
-<WidgetContainer
+<WidgetContainer initialContent={loading ? 'loading' : loadError ? 'error' : 'ready'}
   icon="sync"
   title="Sincronização de Dados"
   {windowState}

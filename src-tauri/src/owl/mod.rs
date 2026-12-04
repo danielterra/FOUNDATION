@@ -138,59 +138,12 @@ pub fn get_property_values_page(
         rows.truncate(limit);
     }
 
-    let next_cursor = if has_more {
-        rows.last()
-            .map(|row| -> std::result::Result<PropertyValueCursor, String> {
-                let value_key = row
-                    .object
-                    .clone()
-                    .or_else(|| row.object_value.clone())
-                    .ok_or_else(|| "Property value row is missing its cursor key".to_string())?;
-                Ok(PropertyValueCursor {
-                    entity_iri: subject.to_string(),
-                    predicate: predicate.to_string(),
-                    snapshot_tx,
-                    value_key,
-                    value_tx: row.value_tx,
-                    datatype: row.object_datatype.clone(),
-                    language: row.object_language.clone(),
-                    object_type: row.object_type.clone(),
-                })
-            })
-            .transpose()?
-    } else {
-        None
-    };
-
-    let items =
-        rows.into_iter()
-            .map(|row| {
-                let value_tx = row.value_tx;
-                let object = match row.object_type.as_str() {
-                    "iri" => Object::Iri(row.object.ok_or_else(|| {
-                        "Property value row is missing its IRI object".to_string()
-                    })?),
-                    "blank" => Object::Blank(row.object.ok_or_else(|| {
-                        "Property value row is missing its blank-node object".to_string()
-                    })?),
-                    "literal" => Object::Literal {
-                        value: row.object_value.ok_or_else(|| {
-                            "Property value row is missing its literal value".to_string()
-                        })?,
-                        datatype: row.object_datatype,
-                        language: row.object_language,
-                    },
-                    object_type => {
-                        return Err(format!(
-                            "Unsupported property value object type: {object_type}"
-                        ))
-                    }
-                };
-                let mut triple = Triple::new(subject, predicate, object);
-                triple.tx = value_tx;
-                Ok(triple)
-            })
-            .collect::<std::result::Result<Vec<_>, String>>()?;
+    let next_cursor = rows.last().filter(|_| has_more)
+        .map(|row| property_cursor(subject, snapshot_tx, row))
+        .transpose()?;
+    let items = rows.into_iter()
+        .map(|row| property_value_triple(subject, row))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
 
     Ok(PropertyValuePage {
         items,
@@ -198,6 +151,79 @@ pub fn get_property_values_page(
         snapshot_tx,
         next_cursor,
     })
+}
+
+fn property_cursor(
+    subject: &str,
+    snapshot_tx: i64,
+    row: &foundation_core::eavto::query::PropertyValueRow,
+) -> std::result::Result<PropertyValueCursor, String> {
+    let value_key = row.object.clone()
+        .or_else(|| row.object_value.clone())
+        .ok_or_else(|| "Property value row is missing its cursor key".to_string())?;
+    Ok(PropertyValueCursor {
+        entity_iri: subject.to_string(),
+        predicate: row.predicate.clone(),
+        snapshot_tx,
+        value_key,
+        value_tx: row.value_tx,
+        datatype: row.object_datatype.clone(),
+        language: row.object_language.clone(),
+        object_type: row.object_type.clone(),
+    })
+}
+
+fn property_value_triple(
+    subject: &str,
+    row: foundation_core::eavto::query::PropertyValueRow,
+) -> std::result::Result<Triple, String> {
+    let object = match row.object_type.as_str() {
+        "iri" => Object::Iri(row.object.ok_or_else(|| {
+            "Property value row is missing its IRI object".to_string()
+        })?),
+        "blank" => Object::Blank(row.object.ok_or_else(|| {
+            "Property value row is missing its blank-node object".to_string()
+        })?),
+        "literal" => Object::Literal {
+            value: row.object_value.ok_or_else(|| {
+                "Property value row is missing its literal value".to_string()
+            })?,
+            datatype: row.object_datatype,
+            language: row.object_language,
+        },
+        object_type => return Err(format!("Unsupported property value object type: {object_type}")),
+    };
+    let mut triple = Triple::new(subject, row.predicate, object);
+    triple.tx = row.value_tx;
+    Ok(triple)
+}
+
+/// Reads the first bounded value set for every non-system property in the pinned
+/// current read transaction. Continuations use the same cursor as a regular page.
+pub fn get_initial_property_pages(
+    conn: &Connection,
+    subject: &str,
+    snapshot_tx: i64,
+    limit: usize,
+    excluded_predicates: &[&str],
+) -> std::result::Result<Vec<PropertyValuePage>, String> {
+    let rows = foundation_core::eavto::query::get_property_values_grouped_limited(
+        conn, subject, limit, excluded_predicates,
+    ).map_err(|error| error.to_string())?;
+    let mut groups = std::collections::BTreeMap::<String, PropertyValuePage>::new();
+    for row in rows {
+        let page = groups.entry(row.predicate.clone()).or_insert_with(|| PropertyValuePage {
+            items: Vec::new(),
+            has_more: row.group_total > limit,
+            snapshot_tx,
+            next_cursor: None,
+        });
+        if page.has_more && page.items.len() + 1 == limit {
+            page.next_cursor = Some(property_cursor(subject, snapshot_tx, &row)?);
+        }
+        page.items.push(property_value_triple(subject, row)?);
+    }
+    Ok(groups.into_values().collect())
 }
 
 pub fn get_backlinks_page(
@@ -593,6 +619,11 @@ mod property_value_page_tests {
         let first =
             get_property_values_page(&conn, "ex:entity", "ex:property", 3, snapshot_tx, None)
                 .unwrap();
+        let grouped = get_initial_property_pages(&conn, "ex:entity", snapshot_tx, 3, &[]).unwrap();
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].items.iter().map(|item| (&item.subject, &item.predicate, &item.object, item.tx)).collect::<Vec<_>>(), first.items.iter().map(|item| (&item.subject, &item.predicate, &item.object, item.tx)).collect::<Vec<_>>());
+        assert_eq!(grouped[0].has_more, first.has_more);
+        assert_eq!(serde_json::to_value(&grouped[0].next_cursor).unwrap(), serde_json::to_value(&first.next_cursor).unwrap());
         assert!(first.has_more);
         assert!(first.items.iter().all(|triple| triple.tx == snapshot_tx), "property values must retain their actual transaction");
         let cursor = first.next_cursor.unwrap();
