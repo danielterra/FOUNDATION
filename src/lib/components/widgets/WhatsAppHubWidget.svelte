@@ -10,6 +10,7 @@
   import { whatsappStatusPresentation } from '#lib/whatsappStatusPresentation';
   import { createWhatsAppIdentityLoader, identityLabel, type WhatsAppConversationIdentity } from '#lib/whatsappConversationIdentities';
   import { mergeWhatsAppImportProgress, whatsappImportPresentation } from '#lib/whatsappImportPresentation';
+  import { createEntitySubscription } from '#lib/realtime/subscriptions';
 
   type SessionSnapshot = {
     state?: string;
@@ -35,12 +36,10 @@
     phoneNumberAvailability?: string;
     importState?: string;
     importPhase?: string;
-    importedMessageCount?: number;
-    pendingMessageCount?: number;
+    importScopeIri?: string | null;
+    importedMessageCount?: number | null;
+    pendingMessageCount?: number | null;
     oldestImportedMessageAt?: string | null;
-    messagesPerMinute?: number | null;
-    rateStatus?: string;
-    rateWindowSeconds?: number;
     activeConversationLabel?: string | null;
     activeConversationCount?: number;
     activeConversationDiscoveredCount?: number | null;
@@ -126,6 +125,7 @@
   let currentTime = $state(Date.now());
   let unlisteners: UnlistenFn[] = [];
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+  let calculatedCountRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   let clockTimer: ReturnType<typeof setInterval> | undefined;
   let mounted = false;
   let generation = 0;
@@ -135,6 +135,8 @@
   let connectionActionRevision = 0;
   let refreshInFlight: Promise<void> | null = null;
   let refreshRequested = false;
+  let calculatedCountRefreshInFlight: Promise<void> | null = null;
+  let calculatedCountRefreshRequested = false;
   const INITIAL_LOAD_TIMEOUT_MS = 15_000;
 
   const connectionState = $derived(session.state ?? 'unknown');
@@ -175,8 +177,16 @@
       : connectionState === 'awaiting_qr' && !qrImage && !qrExpired ? 'loading'
       : 'ready'
   );
-  const importedCount = $derived(hub.importedMessageCount ?? 0);
+  const importedCount = $derived(hub.importedMessageCount);
   const importPresentation = $derived(whatsappImportPresentation(hub.importState, hub.importPhase, hub.activeConversationCount));
+  const importScopeSubscription = createEntitySubscription((event) => {
+    if (event.type === 'updated' && event.entityId === hub.importScopeIri) {
+      const predicates = event.changedPredicates ?? [];
+      if (predicates.length === 0 || predicates.includes('foundation:whatsappImportScopeImportedMessageCount') || predicates.includes('foundation:whatsappImportScopePendingMessageCount')) {
+        scheduleCalculatedCountRefresh();
+      }
+    }
+  });
 
   function parseResult<T>(value: unknown): T {
     return (typeof value === 'string' ? JSON.parse(value) : value) as T;
@@ -266,6 +276,18 @@
     }>(snapshotValue);
     if (hubRevisionAtStart === hubSnapshotRevision) {
       hub = snapshot;
+    }
+    if (snapshot.importScopeIri) {
+      importScopeSubscription.setIris([snapshot.importScopeIri]);
+      importScopeSubscription.setSinceTx(snapshot.snapshotTx ?? 0);
+      void importScopeSubscription.synchronize()
+        .then(() => importScopeSubscription.replayMissed())
+        .then(() => refreshCalculatedCounts())
+        .catch((error) => {
+          console.error('Failed to subscribe to WhatsApp calculated import totals', error);
+        });
+    } else {
+      importScopeSubscription.setIris([]);
     }
     snapshotLoaded = true;
 
@@ -443,6 +465,39 @@
   function scheduleRefresh() {
     if (refreshTimer) clearTimeout(refreshTimer);
     refreshTimer = setTimeout(() => void refresh(), 350);
+  }
+
+  function scheduleCalculatedCountRefresh() {
+    if (calculatedCountRefreshTimer) clearTimeout(calculatedCountRefreshTimer);
+    calculatedCountRefreshTimer = setTimeout(() => void refreshCalculatedCounts(), 250);
+  }
+
+  async function refreshCalculatedCounts() {
+    if (calculatedCountRefreshInFlight) {
+      calculatedCountRefreshRequested = true;
+      return calculatedCountRefreshInFlight;
+    }
+    const request = (async () => {
+      try {
+        const value = await invokeHubRead<unknown>('whatsapp__get_hub_snapshot');
+        if (!mounted) return;
+        const next = parseResult<HubSnapshot>(value);
+        hubSnapshotRevision += 1;
+        hub = next;
+      } catch (error) {
+        console.error('Failed to refresh WhatsApp calculated import totals', error);
+      }
+    })();
+    calculatedCountRefreshInFlight = request;
+    try {
+      await request;
+    } finally {
+      if (calculatedCountRefreshInFlight === request) calculatedCountRefreshInFlight = null;
+      if (calculatedCountRefreshRequested && mounted) {
+        calculatedCountRefreshRequested = false;
+        scheduleCalculatedCountRefresh();
+      }
+    }
   }
 
   async function loadMoreConversations() {
@@ -668,9 +723,11 @@
     mounted = false;
     generation += 1;
     if (refreshTimer) clearTimeout(refreshTimer);
+    if (calculatedCountRefreshTimer) clearTimeout(calculatedCountRefreshTimer);
     if (clockTimer) clearInterval(clockTimer);
     unlisteners.forEach(unlisten => unlisten());
     unlisteners = [];
+    importScopeSubscription.destroy();
     identityLoader.destroy();
   });
 </script>
@@ -756,11 +813,16 @@
             </section>
           {:else}
             <section class="import-summary hud-corners" aria-label="Importação do WhatsApp">
-              <span class="material-symbols-outlined" class:loading-icon={importPresentation.active} aria-hidden="true">{importPresentation.icon}</span>
+              <span class="material-symbols-outlined" class:loading-icon={importPresentation.active || hub.pendingMessageCount == null} aria-hidden="true">{hub.pendingMessageCount == null ? 'progress_activity' : importPresentation.icon}</span>
               <div class="import-details">
-                <div>{importPresentation.label}{#if importPresentation.active} <span class="import-rate">({hub.rateStatus === 'calculating' || hub.messagesPerMinute == null ? 'calculando velocidade' : `${Math.round(hub.messagesPerMinute).toLocaleString()}/min`})</span>{/if}</div>
+                <div>{importPresentation.label}</div>
                 {#if importPresentation.phaseLabel}<span class="semantic-metadata">{importPresentation.phaseLabel}</span>{/if}
-                <span class="import-pending">{(hub.pendingMessageCount ?? 0).toLocaleString()} mensagens pendentes</span>
+                {#if hub.pendingMessageCount == null}
+                  <span class="import-pending">Calculando mensagens a importar…</span>
+                {:else}
+                  <span class="import-pending"><strong>Mensagens a importar</strong> · {hub.pendingMessageCount.toLocaleString()}</span>
+                {/if}
+                {#if importedCount != null}<span class="semantic-metadata">Mensagens importadas · {importedCount.toLocaleString()}</span>{/if}
                 {#if importPresentation.showConversation && hub.activeConversationLabel}<span>Conversa em importação: {hub.activeConversationLabel}{#if hub.activeConversationDiscoveredCount != null} · {hub.activeConversationDiscoveredCount.toLocaleString()} mensagens encontradas{/if}</span>{/if}
               </div>
             </section>
@@ -811,7 +873,6 @@
                         {/if}
                         <span class="semantic-metadata">{conversation.importedMessageCount.toLocaleString()} IMPORTADAS · {coverageLabel(conversation.historyCoverageState)}{conversation.latestMessage?.timestamp || conversation.lastActivityAt ? ` · ${formatDate(conversation.latestMessage?.timestamp ?? conversation.lastActivityAt)}` : ''}</span>
                       </span>
-                      <span class="material-symbols-outlined open-icon open-widget-icon" aria-hidden="true">open_in_new</span>
                     </button>
                   </li>
                 {/each}
@@ -849,7 +910,6 @@
                           <span class="status-unavailable">Prévia indisponível</span>
                         {/if}
                       </span>
-                      <span class="material-symbols-outlined open-icon open-widget-icon" aria-hidden="true">open_in_new</span>
                     </button>
                   </li>
                 {/each}
@@ -888,8 +948,7 @@
   .state-dot.failed { background: var(--color-danger); }
   .import-summary { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--spacing-inline-related); align-items: start; padding: var(--spacing-field-group); background: var(--background); }
   .import-details { display: grid; gap: var(--spacing-label-to-value); min-width: 0; }
-  .import-rate, .import-pending { color: var(--text-secondary); }
-  .import-rate { margin-left: var(--spacing-inline-tight); }
+  .import-pending { color: var(--text-secondary); }
   .state-message { display: flex; align-items: center; gap: var(--spacing-inline-related); margin: 0; color: var(--text-secondary); }
   .qr-panel { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--spacing-section); padding: var(--spacing-widget-inset); background: var(--background); }
   .qr-panel h3 { margin: 0 0 var(--spacing-inline-related); font-size: var(--type-body-prominent); }
@@ -903,8 +962,8 @@
   .collection-heading { display: flex; justify-content: space-between; align-items: baseline; gap: var(--spacing-inline-related); }
   .collection-heading h3 { margin: 0; font-size: var(--type-body-prominent); }
   .collection-list { display: grid; gap: var(--spacing-inline-tight); margin: 0; padding: 0; list-style: none; }
-  .conversation-row, .status-row { display: grid; width: 100%; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; gap: var(--spacing-field-group); border: 0; padding: var(--spacing-field-group); background: var(--background); color: inherit; font-family: var(--font-body); text-align: left; cursor: pointer; }
-  .status-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .conversation-row, .status-row { display: grid; width: 100%; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: var(--spacing-field-group); border: 0; padding: var(--spacing-field-group); background: var(--background); color: inherit; font-family: var(--font-body); text-align: left; cursor: pointer; }
+  .status-row { grid-template-columns: minmax(0, 1fr); }
   .conversation-row:hover, .status-row:hover { background: var(--color-action-hover-surface); }
   .conversation-row:focus-visible, .status-row:focus-visible { outline: var(--size-hud-frame-line) solid var(--color-selection); outline-offset: 2px; }
   .row-icon { color: var(--color-interactive); }
@@ -914,7 +973,6 @@
   .conversation-main strong, .status-main strong, .latest-message { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .latest-message { color: var(--text-secondary); }
   .latest-message b { color: var(--text-primary); }
-  .open-icon { color: var(--color-action); }
   .status-content { color: var(--text-primary); white-space: pre-wrap; overflow-wrap: anywhere; }
   .status-image { display: block; width: auto; height: auto; max-width: min(100%, var(--size-transcription-media-max-width)); max-height: var(--size-transcription-media-max-height); object-fit: contain; }
   .status-unavailable { color: var(--text-secondary); }

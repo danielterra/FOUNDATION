@@ -1,5 +1,6 @@
 pub mod ai_services;
 pub mod automation_execution;
+pub mod calculated_checkpoint;
 pub mod chat;
 pub mod conversation;
 pub mod data_sync;

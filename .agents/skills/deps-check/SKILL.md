@@ -15,6 +15,6 @@ Relatório de atualizações disponíveis nas dependências do FOUNDATION (front
 
 ## Regras
 - NEVER atualize dependências automaticamente — este relatório é apenas informativo.
-- ALWAYS deixe a decisão de atualizar com o usuário; se ele pedir, lembre que bumps **major** podem quebrar a build e devem passar pelo fluxo normal (architect → dev → qa).
+- ALWAYS deixe a decisão de atualizar com o usuário; se ele pedir, lembre que bumps **major** podem quebrar a build e devem passar pelo fluxo normal (architect → developer → primary-agent validation).
 - O mesmo binário roda no hook `SessionStart` (modo `--hook`), automaticamente na primeira sessão de cada dia. Esta skill é o gatilho manual.
 - Bumps **major** de crates Rust não aparecem (exigiriam `cargo-outdated`, não instalado); `cargo update --dry-run` só mostra o que é semver-compatível com o `Cargo.toml`.

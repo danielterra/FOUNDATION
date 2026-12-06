@@ -1,11 +1,11 @@
 use crate::owl::materialization::{
     emit_progress, MaterializationCorrelation, MaterializationTerminal,
 };
+use crate::owl::Connection;
 use foundation_core::owl::materialization::ComputedPropertyKind;
-use rusqlite::Connection;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use tauri::{Emitter, Manager, Runtime};
 use tokio::sync::{mpsc, oneshot};
@@ -28,6 +28,10 @@ pub(crate) struct NewFormulaRecalcJob {
     pub(crate) class_iri: String,
     pub(crate) class_label: Option<String>,
     pub(crate) instance_iri: Option<String>,
+    /// Present only for jobs created by one startup recovery scan. The total is
+    /// the exact number of property/instance jobs in that full recovery scan.
+    pub(crate) startup_batch_id: Option<String>,
+    pub(crate) startup_total_work: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -45,15 +49,24 @@ pub enum WorkerCommand {
 }
 
 type FormulaJobKey = (String, Option<String>, u64);
+const FORMULA_WORKER_CHANNEL_CAPACITY: usize = 1024;
+const FORMULA_WORKER_PENDING_CAPACITY: usize = 1024;
+const STARTUP_RECALC_PAGE_SIZE: usize = 128;
+const STARTUP_REPLAY_PAGE_SIZE: usize = 500;
 
 #[derive(Default)]
 struct JobSubscribers {
     correlations: Vec<MaterializationCorrelation>,
     barrier_ids: HashSet<u64>,
+    /// A source update arrived while this job was in flight. Re-run once after
+    /// the current snapshot is committed so the newer transaction is not lost.
+    rerun_requested: bool,
 }
 
 pub struct FormulaWorker {
     pub sender: mpsc::Sender<WorkerCommand>,
+    pending_commands: Mutex<VecDeque<WorkerCommand>>,
+    recovery_requested: AtomicBool,
     waiters: Mutex<HashMap<u64, oneshot::Sender<Result<(), MaterializationTerminal>>>>,
     remaining_jobs: Mutex<HashMap<u64, usize>>,
     next_barrier_id: AtomicU64,
@@ -71,14 +84,23 @@ pub struct FormulaProgressEvent {
     pub property_label: String,
     pub class_iri: String,
     pub class_label: String,
-    pub percent: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u32>,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_entity_iri: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_update_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_tx: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup_batch_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup_total_work: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup_batch_terminal: Option<bool>,
 }
 
 fn emit_formula_progress<R: Runtime>(
@@ -100,16 +122,136 @@ fn emit_formula_progress<R: Runtime>(
     }
 }
 
+fn formula_property_label(job: &NewFormulaRecalcJob) -> String {
+    job.property_label
+        .as_deref()
+        .filter(|label| !label.trim().is_empty())
+        .unwrap_or("Campo calculado")
+        .to_string()
+}
+
+fn emit_formula_terminal<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    job: &NewFormulaRecalcJob,
+    terminal: &MaterializationTerminal,
+    correlations: &[MaterializationCorrelation],
+) {
+    let (status, error) = match terminal {
+        MaterializationTerminal::Failed(error) => ("failed", Some(error.clone())),
+        MaterializationTerminal::Cancelled(reason) => ("cancelled", Some(reason.clone())),
+    };
+    emit_formula_progress(
+        app,
+        FormulaProgressEvent {
+            job_id: job.id.clone(),
+            property_iri: job.property_iri.clone(),
+            property_label: formula_property_label(job),
+            class_iri: job.class_iri.clone(),
+            class_label: job.class_label.clone().unwrap_or_default(),
+            percent: None,
+            status: status.into(),
+            error,
+            source_entity_iri: job.instance_iri.clone(),
+            source_update_id: None,
+            source_tx: None,
+            startup_batch_id: job.startup_batch_id.clone(),
+            startup_total_work: job.startup_total_work,
+            startup_batch_terminal: None,
+        },
+        correlations,
+    );
+}
+
+fn emit_startup_batch_terminal<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    batch_id: &str,
+    total_work: usize,
+    terminal: Result<(), String>,
+) {
+    let (status, percent, error) = match terminal {
+        Ok(()) => ("completed", Some(100), None),
+        Err(error) => ("failed", None, Some(error)),
+    };
+    emit_formula_progress(
+        app,
+        FormulaProgressEvent {
+            job_id: format!("startup-terminal-{batch_id}"),
+            property_iri: "foundation:CalculatedProperty".to_string(),
+            property_label: "Campos calculados".to_string(),
+            class_iri: String::new(),
+            class_label: String::new(),
+            percent,
+            status: status.to_string(),
+            error,
+            source_entity_iri: None,
+            source_update_id: None,
+            source_tx: None,
+            startup_batch_id: Some(batch_id.to_string()),
+            startup_total_work: Some(total_work),
+            startup_batch_terminal: Some(true),
+        },
+        &[],
+    );
+}
+
+fn emit_formula_completed<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    job: &NewFormulaRecalcJob,
+    correlations: &[MaterializationCorrelation],
+) {
+    emit_formula_progress(
+        app,
+        FormulaProgressEvent {
+            job_id: job.id.clone(),
+            property_iri: job.property_iri.clone(),
+            property_label: formula_property_label(job),
+            class_iri: job.class_iri.clone(),
+            class_label: job.class_label.clone().unwrap_or_default(),
+            percent: Some(100),
+            status: "completed".into(),
+            error: None,
+            source_entity_iri: job.instance_iri.clone(),
+            source_update_id: None,
+            source_tx: None,
+            startup_batch_id: job.startup_batch_id.clone(),
+            startup_total_work: job.startup_total_work,
+            startup_batch_terminal: None,
+        },
+        correlations,
+    );
+}
+
 impl FormulaWorker {
     pub fn spawn<R: Runtime + 'static>(
         app: tauri::AppHandle<R>,
         executor: crate::owl::DbExecutor,
     ) -> Self {
-        let (tx, mut rx) = mpsc::channel::<WorkerCommand>(1024);
+        let (tx, mut rx) = mpsc::channel::<WorkerCommand>(FORMULA_WORKER_CHANNEL_CAPACITY);
 
         let supervisor_app = app.clone();
         let worker_task = tauri::async_runtime::spawn(async move {
             while let Some(cmd) = rx.recv().await {
+                if let Some(worker) = app.try_state::<FormulaWorker>() {
+                    worker.flush_pending_commands();
+                    if worker.recovery_requested.swap(false, Ordering::AcqRel) {
+                        let recovery_app = app.clone();
+                        let recovery_executor = executor.clone();
+                        tauri::async_runtime::spawn(async move {
+                            match run_startup_recovery_scan(&recovery_app, &recovery_executor, None).await {
+                                Ok(jobs) => crate::diagnostics::log_backend(
+                                    "warn",
+                                    &format!("[FORMULA_WORKER] bounded queue overflow recovery scan completed; processed {jobs} calculated values"),
+                                ),
+                                Err(error) => crate::diagnostics::log_backend(
+                                    "error",
+                                    &format!(
+                                        "[FORMULA_WORKER] overflow recovery scan failed: {error}"
+                                    ),
+                                ),
+                            }
+                        });
+                    }
+                }
                 match cmd {
                     WorkerCommand::Enqueue { job, generation } => {
                         let key = (
@@ -124,11 +266,33 @@ impl FormulaWorker {
                         let result = process_job(&app, &executor, &job, generation, &[], &[]).await;
                         let subscribers = worker.finish_job(&key, result.as_ref().err());
                         match result {
-                            Ok(()) => complete_barrier_jobs(
-                                &app,
-                                &subscribers.barrier_ids.into_iter().collect::<Vec<_>>(),
-                            ),
+                            Ok(()) if subscribers.rerun_requested => {
+                                let barriers =
+                                    subscribers.barrier_ids.into_iter().collect::<Vec<_>>();
+                                if let Err(error) =
+                                    worker.enqueue(job, subscribers.correlations, barriers.clone())
+                                {
+                                    fail_barriers(
+                                        &app,
+                                        &barriers,
+                                        MaterializationTerminal::Failed(error),
+                                    );
+                                }
+                            }
+                            Ok(()) => {
+                                emit_formula_completed(&app, &job, &subscribers.correlations);
+                                complete_barrier_jobs(
+                                    &app,
+                                    &subscribers.barrier_ids.into_iter().collect::<Vec<_>>(),
+                                )
+                            }
                             Err(error) => {
+                                emit_formula_terminal(
+                                    &app,
+                                    &job,
+                                    &error,
+                                    &subscribers.correlations,
+                                );
                                 app.emit("formula-recalc-error", serde_json::json!({"jobId": job.id, "propertyIri": job.property_iri, "error": error.to_string()})).ok();
                                 fail_barriers(
                                     &app,
@@ -164,6 +328,7 @@ impl FormulaWorker {
                         .await
                         {
                             let subscribers = worker.finish_job(&key, Some(&terminal));
+                            emit_formula_terminal(&app, &job, &terminal, &subscribers.correlations);
                             for correlation in &subscribers.correlations {
                                 emit_progress(
                                     &app,
@@ -189,10 +354,25 @@ impl FormulaWorker {
                             );
                         } else {
                             let subscribers = worker.finish_job(&key, None);
-                            complete_barrier_jobs(
-                                &app,
-                                &subscribers.barrier_ids.into_iter().collect::<Vec<_>>(),
-                            );
+                            if subscribers.rerun_requested {
+                                let barriers =
+                                    subscribers.barrier_ids.iter().copied().collect::<Vec<_>>();
+                                if let Err(error) =
+                                    worker.enqueue(job, subscribers.correlations, barriers.clone())
+                                {
+                                    fail_barriers(
+                                        &app,
+                                        &barriers,
+                                        MaterializationTerminal::Failed(error),
+                                    );
+                                }
+                            } else {
+                                emit_formula_completed(&app, &job, &subscribers.correlations);
+                                complete_barrier_jobs(
+                                    &app,
+                                    &subscribers.barrier_ids.into_iter().collect::<Vec<_>>(),
+                                );
+                            }
                         }
                     }
                 }
@@ -202,6 +382,8 @@ impl FormulaWorker {
 
         FormulaWorker {
             sender: tx,
+            pending_commands: Mutex::new(VecDeque::new()),
+            recovery_requested: AtomicBool::new(false),
             waiters: Mutex::new(HashMap::new()),
             remaining_jobs: Mutex::new(HashMap::new()),
             next_barrier_id: AtomicU64::new(1),
@@ -262,10 +444,15 @@ impl FormulaWorker {
     async fn enqueue_waiting_for_capacity(
         &self,
         job: NewFormulaRecalcJob,
+        correlations: Vec<MaterializationCorrelation>,
         barrier_ids: Vec<u64>,
     ) -> Result<(), String> {
-        let permit = self.sender.reserve().await.map_err(|error| error.to_string())?;
-        self.enqueue_with_permit(job, vec![], barrier_ids, Some(permit))
+        let permit = self
+            .sender
+            .reserve()
+            .await
+            .map_err(|error| error.to_string())?;
+        self.enqueue_with_permit(job, correlations, barrier_ids, Some(permit))
     }
 
     fn enqueue_with_permit(
@@ -286,11 +473,20 @@ impl FormulaWorker {
             job.instance_iri.clone(),
             generation,
         );
+        let is_active = self
+            .active_jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&key);
         let mut scheduled = self
             .scheduled_jobs
             .lock()
             .map_err(|error| error.to_string())?;
         if let Some(subscribers) = scheduled.get_mut(&key) {
+            // A queued job has not taken its snapshot yet, so one execution
+            // will already observe the newest facts. Only an in-flight job
+            // needs a rerun to cover changes that arrived during evaluation.
+            subscribers.rerun_requested |= is_active;
             for correlation in &correlations {
                 if !subscribers.correlations.contains(correlation) {
                     subscribers.correlations.push(correlation.clone());
@@ -323,18 +519,61 @@ impl FormulaWorker {
                 generation,
             }
         };
-        let result = match permit {
-            Some(permit) => { permit.send(command); Ok(()) },
-            None => self.sender.try_send(command),
-        };
-        if let Err(error) = result {
-            self.scheduled_jobs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&key);
-            return Err(error.to_string());
+        match permit {
+            Some(permit) => {
+                permit.send(command);
+            }
+            None => match self.sender.try_send(command) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(command)) => {
+                    let mut pending = self
+                        .pending_commands
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if pending.len() < FORMULA_WORKER_PENDING_CAPACITY {
+                        pending.push_back(command);
+                    } else {
+                        self.scheduled_jobs
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&key);
+                        // Never grow an unbounded in-memory queue. The durable
+                        // ontology remains authoritative; request a class-wide
+                        // recovery scan so dropped derived work is replayed.
+                        self.recovery_requested.store(true, Ordering::Release);
+                        return Err("formula queue reached its bounded capacity; a recovery scan was scheduled".into());
+                    }
+                }
+                Err(mpsc::error::TrySendError::Closed(_command)) => {
+                    self.scheduled_jobs
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&key);
+                    return Err("formula worker channel is closed".to_string());
+                }
+            },
         }
         Ok(())
+    }
+
+    /// Move deferred, deduplicated jobs into the bounded channel whenever the
+    /// consumer frees capacity. A full channel must defer work, not fail the
+    /// calculated-property barrier that owns it.
+    fn flush_pending_commands(&self) {
+        let mut pending = self
+            .pending_commands
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while let Some(command) = pending.pop_front() {
+            match self.sender.try_send(command) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(command)) => {
+                    pending.push_front(command);
+                    break;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => break,
+            }
+        }
     }
 
     pub fn cancel_property(&self, property_iri: &str) {
@@ -470,7 +709,10 @@ impl FormulaWorker {
         );
 
         for job in jobs {
-            if let Err(error) = worker.enqueue(job, vec![correlation.clone()], vec![barrier_id]) {
+            if let Err(error) = worker
+                .enqueue_waiting_for_capacity(job, vec![correlation.clone()], vec![barrier_id])
+                .await
+            {
                 let terminal = MaterializationTerminal::Failed(format!(
                     "formula_worker enqueue failed for {}: {}",
                     instance_iri, error
@@ -608,6 +850,746 @@ async fn supervise_worker<R: Runtime>(
     fail_all_waiters(&app, MaterializationTerminal::Failed(failure.clone()));
 }
 
+const COUNT_REPLAY_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+const COUNT_REPLAY_MAX_TRANSACTIONS: usize = 500;
+const COUNT_REPLAY_MAX_GROUPS_PER_TX: usize = 20_000;
+
+fn count_aggregation_source(
+    conn: &Connection,
+    property_iri: &str,
+) -> Option<(String, Vec<String>)> {
+    let aggregation =
+        crate::owl::query_by_entity_predicate(conn, property_iri, "foundation:aggregation")
+            .ok()?
+            .triples
+            .into_iter()
+            .max_by_key(|triple| triple.tx)?
+            .object
+            .as_literal()?;
+    let call = foundation_core::owl::aggregation::parse_aggregation_call(&aggregation).ok()?;
+    (call.func == foundation_core::owl::aggregation::AggregationFunc::Count).then_some((
+        call.source_prop,
+        call.filters
+            .into_iter()
+            .map(|filter| filter.property_iri)
+            .collect(),
+    ))
+}
+
+fn calculated_checkpoint_iri(instance_iri: &str, property_iri: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(instance_iri.as_bytes());
+    hash.update([0]);
+    hash.update(property_iri.as_bytes());
+    format!(
+        "foundation:CalculatedPropertyCheckpoint_{}",
+        hex::encode(hash.finalize())
+    )
+}
+
+fn checkpoint_identity(
+    checkpoint_iri: &str,
+    instance_iri: &str,
+    property_iri: &str,
+) -> Vec<crate::owl::Triple> {
+    use crate::owl::{Object, Triple};
+    vec![
+        Triple::new(
+            checkpoint_iri,
+            "rdf:type",
+            Object::Iri("foundation:CalculatedPropertyCheckpoint".into()),
+        ),
+        Triple::new(
+            checkpoint_iri,
+            "rdfs:label",
+            Object::Literal {
+                value: "Calculated property checkpoint".into(),
+                datatype: Some("xsd:string".into()),
+                language: None,
+            },
+        ),
+        Triple::new(
+            checkpoint_iri,
+            "foundation:checkpointForInstance",
+            Object::Iri(instance_iri.into()),
+        ),
+        Triple::new(
+            checkpoint_iri,
+            "foundation:checkpointForProperty",
+            Object::Iri(property_iri.into()),
+        ),
+    ]
+}
+
+fn current_integer(conn: &Connection, subject: &str, predicate: &str) -> Option<i64> {
+    crate::owl::query_by_entity_predicate(conn, subject, predicate)
+        .ok()?
+        .triples
+        .into_iter()
+        .max_by_key(|triple| triple.tx)?
+        .object
+        .as_literal()?
+        .parse()
+        .ok()
+}
+
+fn latest_current_tx(conn: &Connection, subject: &str, predicate: &str) -> Option<i64> {
+    crate::owl::query_by_entity_predicate(conn, subject, predicate)
+        .ok()?
+        .triples
+        .into_iter()
+        .map(|triple| triple.tx)
+        .max()
+}
+
+fn count_configuration_tx(
+    conn: &Connection,
+    instance_iri: &str,
+    property_iri: &str,
+    source_prop: &str,
+) -> Option<i64> {
+    [
+        latest_current_tx(conn, property_iri, "foundation:aggregation"),
+        latest_current_tx(conn, source_prop, "rdfs:domain"),
+        latest_current_tx(conn, instance_iri, "rdf:type"),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+}
+
+fn is_inverse_count_navigation(conn: &Connection, instance_iri: &str, source_prop: &str) -> bool {
+    let domain = crate::owl::query_by_entity_predicate(conn, source_prop, "rdfs:domain")
+        .ok()
+        .and_then(|result| result.triples.into_iter().max_by_key(|triple| triple.tx))
+        .and_then(|triple| triple.object.as_iri().map(str::to_owned));
+    let types = crate::owl::query_by_entity_predicate(conn, instance_iri, "rdf:type")
+        .ok()
+        .map(|result| {
+            result
+                .triples
+                .into_iter()
+                .filter_map(|triple| triple.object.as_iri().map(str::to_owned))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    domain.is_some_and(|domain| !types.iter().any(|kind| kind == &domain))
+}
+
+#[cfg(test)]
+fn count_relation_delta(
+    transactions: &[crate::owl::PredicateReplayTransaction],
+    source_prop: &str,
+    instance_iri: &str,
+    inverse: bool,
+) -> i64 {
+    transactions
+        .iter()
+        .flat_map(|transaction| transaction.changes.iter())
+        .filter(|change| change.predicate == source_prop)
+        .map(|change| {
+            let (added, removed): (i64, i64) = if inverse {
+                (
+                    change
+                        .added
+                        .iter()
+                        .filter(|value| value.as_iri() == Some(instance_iri))
+                        .count() as i64,
+                    change
+                        .removed
+                        .iter()
+                        .filter(|value| value.as_iri() == Some(instance_iri))
+                        .count() as i64,
+                )
+            } else if change.subject == instance_iri {
+                (
+                    change
+                        .added
+                        .iter()
+                        // The full COUNT query counts any non-null EAVTO `object`
+                        // column. IRI and blank-node objects populate that column;
+                        // literals and numeric values do not.
+                        .filter(|value| {
+                            value.as_iri().is_some()
+                                || matches!(value, crate::owl::Object::Blank(_))
+                        })
+                        .count() as i64,
+                    change
+                        .removed
+                        .iter()
+                        .filter(|value| {
+                            value.as_iri().is_some()
+                                || matches!(value, crate::owl::Object::Blank(_))
+                        })
+                        .count() as i64,
+                )
+            } else {
+                (0, 0)
+            };
+            added - removed
+        })
+        .sum()
+}
+
+fn count_transaction_delta(
+    conn: &Connection,
+    owner_iri: &str,
+    property_iri: &str,
+    source_prop: &str,
+    filter_props: &[String],
+    inverse: bool,
+    transaction: &crate::owl::PredicateReplayTransaction,
+) -> Result<i64, String> {
+    let tx = transaction.tx;
+    let mut candidates = HashSet::new();
+    for change in &transaction.changes {
+        if filter_props.contains(&change.predicate) {
+            candidates.insert(change.subject.clone());
+        }
+        if change.predicate == source_prop {
+            if inverse {
+                if change
+                    .added
+                    .iter()
+                    .chain(&change.removed)
+                    .any(|value| value.as_iri() == Some(owner_iri))
+                {
+                    candidates.insert(change.subject.clone());
+                }
+            } else if change.subject == owner_iri {
+                candidates.extend(
+                    change
+                        .added
+                        .iter()
+                        .chain(&change.removed)
+                        .filter_map(|value| value.as_iri().map(str::to_owned)),
+                );
+            }
+        }
+    }
+    let mut delta = 0;
+    for candidate in candidates {
+        let before = tx > 0
+            && foundation_core::owl::aggregation::aggregation_count_candidate_eligible_as_of(
+                conn,
+                owner_iri,
+                property_iri,
+                &candidate,
+                tx - 1,
+            )?;
+        let after = foundation_core::owl::aggregation::aggregation_count_candidate_eligible_as_of(
+            conn,
+            owner_iri,
+            property_iri,
+            &candidate,
+            tx,
+        )?;
+        delta += (if after { 1 } else { 0 }) - (if before { 1 } else { 0 });
+    }
+    Ok(delta)
+}
+
+#[cfg(test)]
+mod incremental_count_tests {
+    use super::*;
+    use foundation_core::eavto::{
+        query::{PredicateReplayTransaction, PredicateValueDelta},
+        Object,
+    };
+
+    #[test]
+    fn filter_data_changes_do_not_invalidate_count_definition_checkpoint() {
+        let conn = foundation_core::eavto::test_helpers::setup_test_db();
+        conn.execute(
+            "INSERT INTO transactions (origin, created_at) VALUES ('test', 0)",
+            [],
+        )
+        .unwrap();
+        let definition_tx = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO triples (subject,predicate,object_value,object_type,object_datatype,origin_id,tx,created_at,retracted,is_current) VALUES ('p:count','foundation:aggregation',?1,'literal','xsd:string',1,?2,0,0,1)",
+            rusqlite::params![r#"CONTAR({{p:hasItem}}) FILTER {"filters":[{"propertyIri":"p:status","operator":"eq","value":"active"}]}"#, definition_tx],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO triples (subject,predicate,object,object_type,object_datatype,origin_id,tx,created_at,retracted,is_current) VALUES ('p:hasItem','rdfs:domain','p:Parent','iri','xsd:string',1,?1,0,0,1)",
+            [definition_tx],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO triples (subject,predicate,object,object_type,object_datatype,origin_id,tx,created_at,retracted,is_current) VALUES ('inst:parent','rdf:type','p:Parent','iri','xsd:string',1,?1,0,0,1)",
+            [definition_tx],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO transactions (origin, created_at) VALUES ('test', 0)",
+            [],
+        )
+        .unwrap();
+        let filter_change_tx = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO triples (subject,predicate,object_value,object_type,object_datatype,origin_id,tx,created_at,retracted,is_current) VALUES ('inst:item','p:status','active','literal','xsd:string',1,?1,0,0,1)",
+            [filter_change_tx],
+        ).unwrap();
+
+        assert!(filter_change_tx > definition_tx);
+        assert_eq!(
+            count_configuration_tx(&conn, "inst:parent", "p:count", "p:hasItem"),
+            Some(definition_tx)
+        );
+    }
+
+    fn transaction(
+        added: Vec<Object>,
+        removed: Vec<Object>,
+        subject: &str,
+    ) -> PredicateReplayTransaction {
+        PredicateReplayTransaction {
+            tx: 1,
+            changes: vec![PredicateValueDelta {
+                subject: subject.into(),
+                predicate: "test:related".into(),
+                added,
+                removed,
+            }],
+        }
+    }
+
+    #[test]
+    fn count_deltas_cover_forward_and_inverse_additions_and_removals() {
+        let forward = transaction(
+            vec![Object::Iri("test:a".into()), Object::Iri("test:b".into())],
+            vec![Object::Iri("test:c".into())],
+            "test:owner",
+        );
+        assert_eq!(
+            count_relation_delta(&[forward], "test:related", "test:owner", false),
+            1
+        );
+
+        let inverse = transaction(
+            vec![Object::Iri("test:owner".into())],
+            vec![
+                Object::Iri("test:owner".into()),
+                Object::Iri("test:other".into()),
+            ],
+            "test:related-subject",
+        );
+        assert_eq!(
+            count_relation_delta(&[inverse], "test:related", "test:owner", true),
+            0
+        );
+    }
+
+    #[test]
+    fn conditional_count_filter_change_applies_one_signed_delta() {
+        let conn = foundation_core::eavto::test_helpers::setup_test_db();
+        conn.execute(
+            "INSERT INTO transactions (origin, created_at) VALUES ('test', 0)",
+            [],
+        )
+        .unwrap();
+        let before_tx = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO triples (subject,predicate,object_value,object_type,object_datatype,origin_id,tx,created_at,retracted) VALUES ('p:count','foundation:aggregation',?1,'literal','xsd:string',1,?2,0,0)",
+            rusqlite::params![r#"CONTAR({{p:hasItem}}) FILTER {"filters":[{"propertyIri":"p:status","operator":"eq","value":"active"}]}"#, before_tx],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO triples (subject,predicate,object,object_type,object_datatype,origin_id,tx,created_at,retracted) VALUES ('inst:parent','p:hasItem','inst:item','iri','xsd:string',1,?1,0,0)",
+            [before_tx],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO triples (subject,predicate,object_value,object_type,object_datatype,origin_id,tx,created_at,retracted) VALUES ('inst:item','p:status','active','literal','xsd:string',1,?1,0,0)",
+            [before_tx],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO transactions (origin, created_at) VALUES ('test', 0)",
+            [],
+        )
+        .unwrap();
+        let after_tx = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO triples (subject,predicate,object_value,object_type,object_datatype,origin_id,tx,created_at,retracted) VALUES ('inst:item','p:status','inactive','literal','xsd:string',1,?1,0,0)",
+            [after_tx],
+        ).unwrap();
+        let delta = PredicateReplayTransaction {
+            tx: after_tx,
+            changes: vec![PredicateValueDelta {
+                subject: "inst:item".into(),
+                predicate: "p:status".into(),
+                added: vec![Object::Literal {
+                    value: "inactive".into(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                }],
+                removed: vec![Object::Literal {
+                    value: "active".into(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                }],
+            }],
+        };
+        assert_eq!(
+            count_transaction_delta(
+                &conn,
+                "inst:parent",
+                "p:count",
+                "p:hasItem",
+                &["p:status".into()],
+                false,
+                &delta
+            )
+            .unwrap(),
+            -1
+        );
+    }
+
+    #[test]
+    fn conditional_count_source_additions_only_count_eligible_candidates_once() {
+        let conn = foundation_core::eavto::test_helpers::setup_test_db();
+        conn.execute(
+            "INSERT INTO transactions (origin, created_at) VALUES ('test', 0)",
+            [],
+        )
+        .unwrap();
+        let tx1 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO triples (subject,predicate,object_value,object_type,object_datatype,origin_id,tx,created_at,retracted) VALUES ('p:count','foundation:aggregation',?1,'literal','xsd:string',1,?2,0,0)",
+            rusqlite::params![r#"CONTAR({{p:hasItem}}) FILTER {"filters":[{"propertyIri":"p:status","operator":"eq","value":"active"}]}"#, tx1],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO transactions (origin, created_at) VALUES ('test', 0)",
+            [],
+        )
+        .unwrap();
+        let tx2 = conn.last_insert_rowid();
+        conn.execute("INSERT INTO triples (subject,predicate,object,object_type,object_datatype,origin_id,tx,created_at,retracted) VALUES ('inst:parent','p:hasItem','inst:inactive','iri','xsd:string',1,?1,0,0)", [tx2]).unwrap();
+        conn.execute("INSERT INTO triples (subject,predicate,object_value,object_type,object_datatype,origin_id,tx,created_at,retracted) VALUES ('inst:inactive','p:status','inactive','literal','xsd:string',1,?1,0,0)", [tx2]).unwrap();
+        let inactive_added = PredicateReplayTransaction {
+            tx: tx2,
+            changes: vec![
+                PredicateValueDelta {
+                    subject: "inst:parent".into(),
+                    predicate: "p:hasItem".into(),
+                    added: vec![Object::Iri("inst:inactive".into())],
+                    removed: vec![],
+                },
+                PredicateValueDelta {
+                    subject: "inst:inactive".into(),
+                    predicate: "p:status".into(),
+                    added: vec![Object::Literal {
+                        value: "inactive".into(),
+                        datatype: Some("xsd:string".into()),
+                        language: None,
+                    }],
+                    removed: vec![],
+                },
+            ],
+        };
+        assert_eq!(
+            count_transaction_delta(
+                &conn,
+                "inst:parent",
+                "p:count",
+                "p:hasItem",
+                &["p:status".into()],
+                false,
+                &inactive_added
+            )
+            .unwrap(),
+            0
+        );
+
+        conn.execute(
+            "INSERT INTO transactions (origin, created_at) VALUES ('test', 0)",
+            [],
+        )
+        .unwrap();
+        let tx3 = conn.last_insert_rowid();
+        conn.execute("INSERT INTO triples (subject,predicate,object,object_type,object_datatype,origin_id,tx,created_at,retracted) VALUES ('inst:parent','p:hasItem','inst:active','iri','xsd:string',1,?1,0,0)", [tx3]).unwrap();
+        conn.execute("INSERT INTO triples (subject,predicate,object_value,object_type,object_datatype,origin_id,tx,created_at,retracted) VALUES ('inst:active','p:status','active','literal','xsd:string',1,?1,0,0)", [tx3]).unwrap();
+        let active_added = PredicateReplayTransaction {
+            tx: tx3,
+            changes: vec![
+                PredicateValueDelta {
+                    subject: "inst:parent".into(),
+                    predicate: "p:hasItem".into(),
+                    added: vec![Object::Iri("inst:active".into())],
+                    removed: vec![],
+                },
+                PredicateValueDelta {
+                    subject: "inst:active".into(),
+                    predicate: "p:status".into(),
+                    added: vec![Object::Literal {
+                        value: "active".into(),
+                        datatype: Some("xsd:string".into()),
+                        language: None,
+                    }],
+                    removed: vec![],
+                },
+            ],
+        };
+        assert_eq!(
+            count_transaction_delta(
+                &conn,
+                "inst:parent",
+                "p:count",
+                "p:hasItem",
+                &["p:status".into()],
+                false,
+                &active_added
+            )
+            .unwrap(),
+            1
+        );
+        let predicates = vec!["p:hasItem".to_string(), "p:status".to_string()];
+        let first = foundation_core::owl::replay_predicate_value_deltas(
+            &conn,
+            &predicates,
+            tx2,
+            Some(tx3),
+            10,
+            COUNT_REPLAY_MAX_GROUPS_PER_TX,
+        )
+        .unwrap();
+        assert_eq!(
+            first
+                .transactions
+                .iter()
+                .map(|transaction| transaction.tx)
+                .collect::<Vec<_>>(),
+            vec![tx3]
+        );
+        let retry = foundation_core::owl::replay_predicate_value_deltas(
+            &conn,
+            &predicates,
+            first.processed_through_tx,
+            Some(first.snapshot_tx),
+            10,
+            COUNT_REPLAY_MAX_GROUPS_PER_TX,
+        )
+        .unwrap();
+        assert!(
+            retry.transactions.is_empty(),
+            "the persisted exclusive watermark must prevent replaying the same transaction"
+        );
+    }
+}
+
+async fn persist_count_checkpoint(
+    executor: &crate::owl::DbExecutor,
+    instance_iri: &str,
+    property_iri: &str,
+    checkpoint_iri: &str,
+    value: i64,
+    processed_through_tx: i64,
+) -> Result<(), MaterializationTerminal> {
+    foundation_core::owl::materialization::write_computed_property_and_watermark(
+        executor,
+        instance_iri.to_string(),
+        property_iri.to_string(),
+        value,
+        checkpoint_iri.to_string(),
+        "foundation:processedThroughTx".into(),
+        processed_through_tx,
+        checkpoint_identity(checkpoint_iri, instance_iri, property_iri),
+        ComputedPropertyKind::Aggregation,
+        "foundation:formula".into(),
+        "foundation:aggregation".into(),
+    )
+    .await
+    .map(|_| ())
+    .map_err(MaterializationTerminal::Failed)
+}
+
+async fn update_incremental_count(
+    executor: &crate::owl::DbExecutor,
+    instance_iri: &str,
+    property_iri: &str,
+    source_prop: &str,
+    filter_props: &[String],
+) -> Result<i64, MaterializationTerminal> {
+    let checkpoint = calculated_checkpoint_iri(instance_iri, property_iri);
+    let state_iri = checkpoint.clone();
+    let output_iri = instance_iri.to_string();
+    let output_property = property_iri.to_string();
+    let aggregation_owner = property_iri.to_string();
+    let source_owner = source_prop.to_string();
+    let instance_owner = instance_iri.to_string();
+    let existing = executor
+        .read(move |conn| {
+            Ok((
+                current_integer(conn, &state_iri, "foundation:processedThroughTx"),
+                current_integer(conn, &output_iri, &output_property),
+                count_configuration_tx(conn, &instance_owner, &aggregation_owner, &source_owner),
+            ))
+        })
+        .await
+        .map_err(|error| MaterializationTerminal::Failed(error.to_string()))?;
+
+    let (mut value, mut processed_through_tx) = match (existing.0, existing.1, existing.2) {
+        (Some(watermark), Some(value), Some(metadata_tx))
+            if watermark >= 0 && value >= 0 && metadata_tx <= watermark =>
+        {
+            (value, watermark)
+        }
+        _ => {
+            let instance = instance_iri.to_string();
+            let property = property_iri.to_string();
+            let baseline = executor
+                .read(move |conn| {
+                    conn.execute_batch("BEGIN DEFERRED")
+                        .map_err(|error| error.to_string())?;
+                    let result = (|| {
+                        let snapshot = crate::owl::current_snapshot_tx(conn)?;
+                        let value = crate::owl::aggregation::evaluate_aggregation_for_instance(
+                            conn, &instance, &property,
+                        )?
+                        .parse::<i64>()
+                        .map_err(|error| format!("COUNT result is not an integer: {error}"))?;
+                        Ok((snapshot, value))
+                    })();
+                    match result {
+                        Ok(value) => {
+                            conn.execute_batch("COMMIT")
+                                .map_err(|error| error.to_string())?;
+                            Ok(value)
+                        }
+                        Err(error) => {
+                            let _ = conn.execute_batch("ROLLBACK");
+                            Err(error)
+                        }
+                    }
+                })
+                .await
+                .map_err(|error| MaterializationTerminal::Failed(error.to_string()))?;
+            persist_count_checkpoint(
+                executor,
+                instance_iri,
+                property_iri,
+                &checkpoint,
+                baseline.1,
+                baseline.0,
+            )
+            .await?;
+            return Ok(baseline.1);
+        }
+    };
+
+    let mut fixed_snapshot = None;
+    loop {
+        tokio::time::sleep(COUNT_REPLAY_WINDOW).await;
+        let source = source_prop.to_string();
+        let property_for_delta = property_iri.to_string();
+        let mut replay_predicates = vec![source.clone()];
+        replay_predicates.extend(filter_props.iter().cloned());
+        let instance = instance_iri.to_string();
+        let after_tx = processed_through_tx;
+        let snapshot = fixed_snapshot;
+        let (
+            page,
+            transaction_deltas,
+            query_elapsed_ms,
+            delta_elapsed_ms,
+            transaction_count,
+            group_count,
+        ) = executor
+            .read(move |conn| {
+                let inverse = is_inverse_count_navigation(conn, &instance, &source);
+                let query_started = std::time::Instant::now();
+                let page = foundation_core::owl::replay_predicate_value_deltas(
+                    conn,
+                    &replay_predicates,
+                    after_tx,
+                    snapshot,
+                    COUNT_REPLAY_MAX_TRANSACTIONS,
+                    COUNT_REPLAY_MAX_GROUPS_PER_TX,
+                )
+                .map_err(|error| error.to_string())?;
+                let query_elapsed_ms = query_started.elapsed().as_millis();
+                let transaction_count = page.transactions.len();
+                let group_count = page
+                    .transactions
+                    .iter()
+                    .map(|transaction| transaction.changes.len())
+                    .sum::<usize>();
+                let delta_started = std::time::Instant::now();
+                let mut transaction_deltas = Vec::new();
+                for transaction in &page.transactions {
+                    transaction_deltas.push(count_transaction_delta(
+                        conn,
+                        &instance,
+                        &property_for_delta,
+                        &source,
+                        &replay_predicates[1..],
+                        inverse,
+                        transaction,
+                    )?);
+                }
+                let delta_elapsed_ms = delta_started.elapsed().as_millis();
+                Ok((
+                    page,
+                    transaction_deltas,
+                    query_elapsed_ms,
+                    delta_elapsed_ms,
+                    transaction_count,
+                    group_count,
+                ))
+            })
+            .await
+            .map_err(|error| MaterializationTerminal::Failed(error.to_string()))?;
+        crate::diagnostics::log_backend(
+            "info",
+            &format!(
+                "[formula-count-replay] query_ms={} delta_ms={} transactions={} groups={} has_more={}",
+                query_elapsed_ms, delta_elapsed_ms, transaction_count, group_count, page.has_more
+            ),
+        );
+        for delta in &transaction_deltas {
+            value += delta;
+        }
+        if value < 0 {
+            return Err(MaterializationTerminal::Failed(format!(
+                "COUNT replay produced a negative result for {instance_iri} / {property_iri}; checkpoint retained for retry"
+            )));
+        }
+        processed_through_tx = page.processed_through_tx;
+        fixed_snapshot = page.has_more.then_some(page.snapshot_tx);
+        persist_count_checkpoint(
+            executor,
+            instance_iri,
+            property_iri,
+            &checkpoint,
+            value,
+            processed_through_tx,
+        )
+        .await?;
+        if !page.has_more {
+            break;
+        }
+    }
+    Ok(value)
+}
+
+fn coalesce_class_wide_dependents(
+    dependents: Vec<FormulaJobIntent>,
+    seen_properties: &mut HashSet<String>,
+) -> Vec<FormulaJobIntent> {
+    dependents
+        .into_iter()
+        .filter_map(|mut job| {
+            if !seen_properties.insert(job.property_iri.clone()) {
+                return None;
+            }
+            // One class-wide source recomputation will update every instance
+            // before its dependent job reaches the single consumer. Recompute
+            // each dependent property once for its domain instead of queueing
+            // one job per source instance.
+            job.instance_iri = None;
+            job.id = format!("job_class_dependent_{}", job.property_iri.replace(':', "_"));
+            Some(job)
+        })
+        .collect()
+}
+
 async fn process_job<R: Runtime>(
     app: &tauri::AppHandle<R>,
     executor: &crate::owl::DbExecutor,
@@ -616,6 +1598,28 @@ async fn process_job<R: Runtime>(
     correlations: &[MaterializationCorrelation],
     barrier_ids: &[u64],
 ) -> Result<(), MaterializationTerminal> {
+    // Emit immediately so recovery/startup jobs are visible even before their
+    // class-wide snapshot has been loaded. No percentage is claimed yet.
+    emit_formula_progress(
+        app,
+        FormulaProgressEvent {
+            job_id: job.id.clone(),
+            property_iri: job.property_iri.clone(),
+            property_label: formula_property_label(job),
+            class_iri: job.class_iri.clone(),
+            class_label: job.class_label.clone().unwrap_or_default(),
+            percent: None,
+            status: "running".into(),
+            error: None,
+            source_entity_iri: job.instance_iri.clone(),
+            source_update_id: None,
+            source_tx: None,
+            startup_batch_id: job.startup_batch_id.clone(),
+    startup_total_work: job.startup_total_work,
+            startup_batch_terminal: None,
+},
+        correlations,
+    );
     let class_iri = if job.class_iri.is_empty() {
         let property = job.property_iri.clone();
         executor
@@ -635,6 +1639,36 @@ async fn process_job<R: Runtime>(
             .map_err(|e| MaterializationTerminal::Failed(e.to_string()))?
     };
     let total = instances.len();
+    let property_for_aggregation = job.property_iri.clone();
+    let count_source = if total > 0 {
+        executor
+            .read(move |conn| Ok(count_aggregation_source(conn, &property_for_aggregation)))
+            .await
+            .map_err(|e| MaterializationTerminal::Failed(e.to_string()))?
+    } else {
+        None
+    };
+    emit_formula_progress(
+        app,
+        FormulaProgressEvent {
+            job_id: job.id.clone(),
+            property_iri: job.property_iri.clone(),
+            property_label: formula_property_label(job),
+            class_iri: class_iri.clone(),
+            class_label: job.class_label.clone().unwrap_or_default(),
+            percent: Some(0),
+            status: "running".into(),
+            error: None,
+            source_entity_iri: job.instance_iri.clone(),
+            source_update_id: None,
+            source_tx: None,
+            startup_batch_id: job.startup_batch_id.clone(),
+    startup_total_work: job.startup_total_work,
+            startup_batch_terminal: None,
+},
+        correlations,
+    );
+    let mut class_wide_dependents_seen = HashSet::new();
     let mut last_pct = 0;
     for correlation in correlations {
         emit_progress(
@@ -663,24 +1697,43 @@ async fn process_job<R: Runtime>(
         }
         let instance = instance_iri.clone();
         let property = job.property_iri.clone();
-        let evaluated = executor
-            .read(move |conn| Ok(evaluate_formula_for_instance(conn, &instance, &property)))
-            .await
-            .map_err(|e| MaterializationTerminal::Failed(e.to_string()))?;
-        let value = match evaluated {
-            Ok(value) => value,
-            Err(message) => {
-                if let Some(worker) = app.try_state::<FormulaWorker>() {
-                    worker
-                        .formula_errors
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(
-                            (instance_iri.clone(), job.property_iri.clone()),
-                            message.clone(),
-                        );
+        let incremental_count = if let Some((source_prop, filter_props)) = count_source.as_ref() {
+            Some(
+                update_incremental_count(
+                    executor,
+                    instance_iri,
+                    &job.property_iri,
+                    &source_prop,
+                    &filter_props,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let mut value = if let Some(count) = incremental_count {
+            count.to_string()
+        } else {
+            let evaluated = executor
+                .read(move |conn| Ok(evaluate_formula_for_instance(conn, &instance, &property)))
+                .await
+                .map_err(|e| MaterializationTerminal::Failed(e.to_string()))?;
+            match evaluated {
+                Ok(value) => value,
+                Err(message) if is_missing_formula_input(&message) => String::new(),
+                Err(message) => {
+                    if let Some(worker) = app.try_state::<FormulaWorker>() {
+                        worker
+                            .formula_errors
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(
+                                (instance_iri.clone(), job.property_iri.clone()),
+                                message.clone(),
+                            );
+                    }
+                    return Err(MaterializationTerminal::Failed(message));
                 }
-                return Err(MaterializationTerminal::Failed(message));
             }
         };
         let instance = instance_iri.clone();
@@ -689,21 +1742,92 @@ async fn process_job<R: Runtime>(
             .read(move |conn| {
                 let datatype = resolve_calculated_datatype(conn, &property);
                 let kind = resolve_calculated_kind(conn, &property);
-                let dependent = collect_instance_recalc_job_intents(conn, &instance, &property);
+                let dependent =
+                    collect_instance_recalc_job_intents(conn, &instance, &property, None);
                 Ok((datatype, kind, dependent))
             })
             .await
             .map_err(|e| MaterializationTerminal::Failed(e.to_string()))?;
-        crate::core_ontology::materialization::append_calculated_value(
-            executor,
-            instance_iri.clone(),
-            job.property_iri.clone(),
-            value,
-            computed.0,
-            computed.1,
-        )
-        .await
-        .map_err(MaterializationTerminal::Failed)?;
+        if incremental_count.is_none() {
+            if computed.1 == ComputedPropertyKind::Formula {
+                const MAX_SNAPSHOT_RETRIES: usize = 8;
+                let mut committed = false;
+                let mut waiting_for_input = false;
+                let mut last_conflict = String::new();
+                for _ in 0..MAX_SNAPSHOT_RETRIES {
+                    let instance = instance_iri.clone();
+                    let property = job.property_iri.clone();
+                    let evaluation = executor
+                        .read(move |conn| {
+                            crate::owl::with_read_snapshot(conn, |conn, snapshot_tx| {
+                                let dependencies = formula_dependency_keys(conn, &instance, &property);
+                                let value = evaluate_formula_for_instance(conn, &instance, &property);
+                                Ok((snapshot_tx, value, dependencies))
+                            })
+                        })
+                        .await
+                        .map_err(MaterializationTerminal::Failed)?;
+                    let source_snapshot_tx = evaluation.0;
+                    let write = match evaluation.1 {
+                        Ok(candidate_value) => crate::core_ontology::materialization::append_formula_result_if_fresh(
+                            executor,
+                            instance_iri.clone(),
+                            job.property_iri.clone(),
+                            candidate_value.clone(),
+                            computed.0.clone(),
+                            source_snapshot_tx,
+                            evaluation.2,
+                        ).await.map(|_| candidate_value),
+                        Err(error) if is_missing_formula_input(&error) => {
+                            waiting_for_input = true;
+                            crate::core_ontology::materialization::append_formula_waiting_if_fresh(
+                                executor,
+                                instance_iri.clone(),
+                                job.property_iri.clone(),
+                                source_snapshot_tx,
+                                evaluation.2,
+                            ).await.map(|_| String::new())
+                        }
+                        Err(error) => return Err(MaterializationTerminal::Failed(error)),
+                    };
+                    match write {
+                        Ok(_) => {
+                            committed = true;
+                            break;
+                        }
+                        Err(error) if error.starts_with("calculated-property snapshot conflict") => {
+                            last_conflict = error;
+                            tokio::task::yield_now().await;
+                        }
+                        Err(error) => return Err(MaterializationTerminal::Failed(error)),
+                    }
+                }
+                if !committed {
+                    return Err(MaterializationTerminal::Failed(if last_conflict.is_empty() {
+                        "formula could not obtain a stable source snapshot".into()
+                    } else {
+                        format!("formula remained contended after retries: {last_conflict}")
+                    }));
+                }
+                if waiting_for_input {
+                    // The explicit materialization marker is the checkpoint.
+                    // Startup discovery will skip it until one of its formula
+                    // dependencies changes after the recorded source snapshot.
+                    value.clear();
+                }
+            } else {
+                crate::core_ontology::materialization::append_calculated_value(
+                    executor,
+                    instance_iri.clone(),
+                    job.property_iri.clone(),
+                    value,
+                    computed.0,
+                    computed.1,
+                )
+                .await
+                .map_err(MaterializationTerminal::Failed)?;
+            }
+        }
         if let Some(worker) = app.try_state::<FormulaWorker>() {
             worker
                 .formula_errors
@@ -711,7 +1835,11 @@ async fn process_job<R: Runtime>(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&(instance_iri.clone(), job.property_iri.clone()));
         }
-        let mut dependents = computed.2;
+        let mut dependents = if job.instance_iri.is_none() {
+            coalesce_class_wide_dependents(computed.2, &mut class_wide_dependents_seen)
+        } else {
+            computed.2
+        };
         register_barrier_jobs(app, barrier_ids, dependents.len())?;
         let mut dependent_correlations = correlations.to_vec();
         for correlation in &mut dependent_correlations {
@@ -725,7 +1853,9 @@ async fn process_job<R: Runtime>(
                 class_iri: dependent.class_iri,
                 class_label: dependent.class_label,
                 instance_iri: dependent.instance_iri,
-            };
+                startup_batch_id: job.startup_batch_id.clone(),
+                startup_total_work: None,
+};
             let worker = app.try_state::<FormulaWorker>().ok_or_else(|| {
                 MaterializationTerminal::Failed(
                     "formula worker state disappeared while queuing dependent work".to_string(),
@@ -743,15 +1873,19 @@ async fn process_job<R: Runtime>(
                 FormulaProgressEvent {
                     job_id: job.id.clone(),
                     property_iri: job.property_iri.clone(),
-                    property_label: job.property_label.clone().unwrap_or_default(),
+                    property_label: formula_property_label(job),
                     class_iri: class_iri.clone(),
                     class_label: job.class_label.clone().unwrap_or_default(),
-                    percent: pct,
+                    percent: Some(pct),
                     status: "running".into(),
+                    error: None,
                     source_entity_iri: None,
                     source_update_id: None,
                     source_tx: None,
-                },
+                    startup_batch_id: job.startup_batch_id.clone(),
+    startup_total_work: job.startup_total_work,
+            startup_batch_terminal: None,
+},
                 correlations,
             );
         }
@@ -769,23 +1903,11 @@ async fn process_job<R: Runtime>(
             );
         }
     }
-    emit_formula_progress(
-        app,
-        FormulaProgressEvent {
-            job_id: job.id.clone(),
-            property_iri: job.property_iri.clone(),
-            property_label: job.property_label.clone().unwrap_or_default(),
-            class_iri,
-            class_label: job.class_label.clone().unwrap_or_default(),
-            percent: 100,
-            status: "completed".into(),
-            source_entity_iri: None,
-            source_update_id: None,
-            source_tx: None,
-        },
-        correlations,
-    );
     Ok(())
+}
+
+fn is_missing_formula_input(error: &str) -> bool {
+    error == "missing value" || error.contains("Missing value for {{")
 }
 
 fn now_millis() -> i64 {
@@ -833,6 +1955,121 @@ fn evaluate_formula_for_instance(
             property_iri
         )),
     }
+}
+
+fn formula_dependency_keys(
+    conn: &Connection,
+    instance_iri: &str,
+    property_iri: &str,
+) -> Vec<(Option<String>, String)> {
+    let mut dependencies = HashSet::new();
+    let mut pending = vec![property_iri.to_string()];
+    let mut visited = HashSet::new();
+    dependencies.insert((Some(instance_iri.to_string()), "rdf:type".to_string()));
+    dependencies.insert((Some(property_iri.to_string()), "rdfs:domain".to_string()));
+
+    while let Some(property) = pending.pop() {
+        if !visited.insert(property.clone()) {
+            continue;
+        }
+        let formula = crate::owl::query_by_entity_predicate(conn, &property, "foundation:formula")
+            .ok()
+            .and_then(|result| result.triples.into_iter().max_by_key(|triple| triple.tx))
+            .and_then(|triple| triple.object.as_literal());
+        if let Some(formula) = formula {
+            dependencies.insert((Some(property.clone()), "foundation:formula".into()));
+            dependencies.insert((Some(property.clone()), "rdfs:range".into()));
+            for reference in foundation_core::owl::formula::extract_references(&formula) {
+                dependencies.insert((Some(instance_iri.to_string()), reference.clone()));
+                dependencies.insert((Some(reference.clone()), "rdfs:range".into()));
+                let referenced_formula = crate::owl::query_by_entity_predicate(
+                    conn,
+                    &reference,
+                    "foundation:formula",
+                )
+                .ok()
+                .and_then(|result| result.triples.into_iter().max_by_key(|triple| triple.tx));
+                if referenced_formula.is_some() {
+                    pending.push(reference.clone());
+                } else if let Some(aggregation) = crate::owl::query_by_entity_predicate(
+                    conn,
+                    &reference,
+                    "foundation:aggregation",
+                )
+                .ok()
+                .and_then(|result| result.triples.into_iter().max_by_key(|triple| triple.tx))
+                .and_then(|triple| triple.object.as_literal())
+                {
+                    dependencies.insert((Some(reference.clone()), "foundation:aggregation".into()));
+                    if let Ok(call) = foundation_core::owl::aggregation::parse_aggregation_call(&aggregation) {
+                        dependencies.insert((None, call.source_prop));
+                        dependencies.extend(call.filters.into_iter().map(|filter| (None, filter.property_iri)));
+                    }
+                }
+            }
+        }
+    }
+    let mut dependencies = dependencies.into_iter().collect::<Vec<_>>();
+    dependencies.sort();
+    dependencies
+}
+
+fn formula_startup_dependencies(
+    conn: &Connection,
+    instance_iri: &str,
+    property_iri: &str,
+) -> Vec<(Option<String>, String)> {
+    formula_dependency_keys(conn, instance_iri, property_iri)
+}
+
+#[cfg(test)]
+fn formula_materialization_snapshot_tx(
+    conn: &Connection,
+    instance_iri: &str,
+    property_iri: &str,
+) -> Option<i64> {
+    let materialization = crate::core_ontology::materialization::formula_materialization_iri(
+        instance_iri,
+        property_iri,
+    );
+    crate::owl::query_by_entity_predicate(conn, &materialization, "foundation:sourceSnapshotTx")
+        .ok()?
+        .triples
+        .into_iter()
+        .max_by_key(|triple| triple.tx)?
+        .object
+        .as_literal()?
+        .parse()
+        .ok()
+}
+
+#[cfg(test)]
+fn formula_output_exists(conn: &Connection, instance_iri: &str, property_iri: &str) -> bool {
+    crate::owl::query_by_entity_predicate(conn, instance_iri, property_iri)
+        .is_ok_and(|result| !result.triples.is_empty())
+}
+
+#[cfg(test)]
+fn formula_needs_startup_recalc(
+    conn: &Connection,
+    instance_iri: &str,
+    property_iri: &str,
+) -> bool {
+    if !formula_output_exists(conn, instance_iri, property_iri) {
+        return true;
+    }
+    let Some(snapshot_tx) = formula_materialization_snapshot_tx(conn, instance_iri, property_iri)
+    else {
+        // Pre-provenance values are deliberately left unchanged and unverified.
+        return false;
+    };
+    let dependencies = formula_startup_dependencies(conn, instance_iri, property_iri);
+    foundation_core::owl::materialization::dependencies_changed_since(
+        conn,
+        snapshot_tx,
+        &dependencies,
+    )
+    .unwrap_or(true)
 }
 
 /// Decides the `object_datatype` to store for a calculated value, from the
@@ -965,15 +2202,15 @@ pub async fn cancel_and_create_property_job(
                 class_iri,
                 class_label,
                 instance_iri: None,
-            })
+                startup_batch_id: None,
+    startup_total_work: None
+})
         })
         .await?;
     Ok(job)
 }
 
-/// Find all (aggregation_property_iri, source_prop_iri) pairs where the aggregation formula
-/// references `subprop_iri` as its sub-property. Used to trigger reverse cache invalidation
-/// when a sub-property value changes on a related instance.
+/// Find aggregation properties whose source value or COUNT filter uses this property.
 fn find_aggregation_props_by_subprop(
     conn: &Connection,
     subprop_iri: &str,
@@ -987,7 +2224,14 @@ fn find_aggregation_props_by_subprop(
                     let formula = triple.object.as_literal()?;
                     crate::owl::aggregation::parse_aggregation_call(formula.trim())
                         .ok()
-                        .filter(|call| call.sub_prop.as_deref() == Some(subprop_iri))
+                        .filter(|call| {
+                            call.source_prop == subprop_iri
+                                || call.sub_prop.as_deref() == Some(subprop_iri)
+                                || call
+                                    .filters
+                                    .iter()
+                                    .any(|filter| filter.property_iri == subprop_iri)
+                        })
                         .map(|call| (triple.subject, call.source_prop))
                 })
                 .collect()
@@ -1097,7 +2341,9 @@ fn collect_reverse_aggregation_recalc_jobs(
                 class_iri: class_iri.clone(),
                 class_label: Some(class_label.clone()),
                 instance_iri: Some(parent_iri.clone()),
-            });
+                startup_batch_id: None,
+    startup_total_work: None
+});
         }
     }
 
@@ -1145,7 +2391,9 @@ fn collect_clock_dependent_recalc_jobs(conn: &Connection) -> Vec<NewFormulaRecal
             class_iri: class_iri.clone(),
             class_label: Some(fetch_label(conn, &class_iri)),
             instance_iri: None,
-        });
+            startup_batch_id: None,
+    startup_total_work: None
+});
     }
 
     jobs
@@ -1162,7 +2410,10 @@ pub fn spawn_daily_clock_refresh(app: tauri::AppHandle, executor: crate::owl::Db
             if !jobs.is_empty() {
                 if let Some(worker) = app.try_state::<FormulaWorker>() {
                     for job in jobs {
-                        if let Err(error) = worker.enqueue(job, vec![], vec![]) {
+                        if let Err(error) = worker
+                            .enqueue_waiting_for_capacity(job, vec![], vec![])
+                            .await
+                        {
                             crate::commands::log_backend(
                                 "error",
                                 &format!("daily formula recalculation enqueue failed: {error}"),
@@ -1241,7 +2492,9 @@ fn collect_class_calculated_recalc_jobs(
                 class_iri: class_iri.clone(),
                 class_label: Some(class_label),
                 instance_iri: Some(instance_iri.to_string()),
-            });
+                startup_batch_id: None,
+    startup_total_work: None
+});
         }
     }
 
@@ -1252,7 +2505,12 @@ pub(crate) fn collect_instance_recalc_job_intents(
     conn: &Connection,
     instance_iri: &str,
     changed_property_iri: &str,
+    relation_change_snapshots: Option<(i64, i64)>,
 ) -> Vec<FormulaJobIntent> {
+    if relation_change_snapshots.is_some_and(|(before_tx, after_tx)| after_tx <= before_tx) {
+        return Vec::new();
+    }
+
     let placeholder = format!("{{{{{}}}}}", changed_property_iri);
     let formula_rows = query_formula_properties_by_reference(conn, &placeholder);
 
@@ -1269,7 +2527,7 @@ pub(crate) fn collect_instance_recalc_job_intents(
         });
 
     for (formula_prop_iri, _, pred) in formula_rows {
-        let target_iri: String = if pred == "foundation:aggregation" {
+        let target_iris: Vec<String> = if pred == "foundation:aggregation" {
             // An aggregate lives on ONE side of a link and the write happens on the
             // other. Getting the side wrong recalculates an instance nobody asked
             // about and leaves the real total stale.
@@ -1287,30 +2545,46 @@ pub(crate) fn collect_instance_recalc_job_intents(
                 _ => false,
             };
             if is_inverse {
-                match crate::owl::query_by_entity_predicate(
-                    conn,
-                    instance_iri,
-                    changed_property_iri,
-                )
-                .ok()
-                .and_then(|result| {
-                    result
-                        .triples
-                        .into_iter()
-                        .filter_map(|triple| triple.object.as_iri().map(str::to_string))
-                        .next()
-                }) {
-                    // Only hop when the link actually landed on an entity. An
-                    // aggregation over a literal-valued property has no far side,
-                    // and a literal treated as an IRI would target a job at nothing.
-                    Some(parent) if entity_exists(conn, &parent) => parent,
-                    _ => continue,
+                let mut owners = HashSet::new();
+                if let Some((before_tx, after_tx)) = relation_change_snapshots {
+                    for snapshot_tx in [before_tx, after_tx] {
+                        let values = crate::owl::entity_predicate_values_as_of(
+                            conn,
+                            instance_iri,
+                            changed_property_iri,
+                            snapshot_tx,
+                        );
+                        if let Ok(values) = values {
+                            owners.extend(
+                                values.into_iter().filter_map(|triple| {
+                                    triple.object.as_iri().map(str::to_string)
+                                }),
+                            );
+                        }
+                    }
+                } else if let Ok(values) =
+                    crate::owl::query_by_entity_predicate(conn, instance_iri, changed_property_iri)
+                {
+                    owners.extend(
+                        values
+                            .triples
+                            .into_iter()
+                            .filter_map(|triple| triple.object.as_iri().map(str::to_string)),
+                    );
                 }
+
+                // Inverse aggregates depend on both endpoints of a changed link.
+                // Snapshot reads keep this bounded to the changed item's old/new
+                // relation groups instead of scanning historical owners.
+                owners
+                    .into_iter()
+                    .filter(|owner| entity_exists(conn, owner))
+                    .collect::<Vec<_>>()
             } else {
-                instance_iri.to_string()
+                vec![instance_iri.to_string()]
             }
         } else {
-            instance_iri.to_string()
+            vec![instance_iri.to_string()]
         };
 
         let property_label = fetch_label(conn, &formula_prop_iri);
@@ -1321,20 +2595,22 @@ pub(crate) fn collect_instance_recalc_job_intents(
             fetch_label(conn, &class_iri)
         };
 
-        let job_id = format!(
-            "job_{}_{}_{}",
-            now,
-            formula_prop_iri.replace(':', "_"),
-            target_iri.replace(':', "_"),
-        );
-        intents.push(FormulaJobIntent {
-            id: job_id,
-            property_iri: formula_prop_iri,
-            property_label: Some(property_label),
-            class_iri,
-            class_label: Some(class_label),
-            instance_iri: Some(target_iri),
-        });
+        for target_iri in target_iris {
+            let job_id = format!(
+                "job_{}_{}_{}",
+                now,
+                formula_prop_iri.replace(':', "_"),
+                target_iri.replace(':', "_"),
+            );
+            intents.push(FormulaJobIntent {
+                id: job_id,
+                property_iri: formula_prop_iri.clone(),
+                property_label: Some(property_label.clone()),
+                class_iri: class_iri.clone(),
+                class_label: Some(class_label.clone()),
+                instance_iri: Some(target_iri),
+            });
+        }
     }
 
     intents.extend(
@@ -1350,6 +2626,31 @@ pub(crate) fn collect_instance_recalc_job_intents(
             }),
     );
 
+    // Creating an entity changes its calculated-property domain membership.
+    // `assert_individual` emits this predicate so formulas/aggregations owned
+    // by the newly created instance are initialized in the same async pipeline.
+    if changed_property_iri == "rdf:type" {
+        intents.extend(
+            collect_class_calculated_recalc_jobs(conn, instance_iri)
+                .into_iter()
+                .map(|job| FormulaJobIntent {
+                    id: job.id,
+                    property_iri: job.property_iri,
+                    property_label: job.property_label,
+                    class_iri: job.class_iri,
+                    class_label: job.class_label,
+                    instance_iri: Some(
+                        job.instance_iri.unwrap_or_else(|| instance_iri.to_string()),
+                    ),
+                }),
+        );
+    }
+
+    let mut seen_jobs = HashSet::new();
+    intents.retain(|intent| {
+        seen_jobs.insert((intent.property_iri.clone(), intent.instance_iri.clone()))
+    });
+
     intents
 }
 
@@ -1358,11 +2659,42 @@ pub async fn create_instance_recalc_jobs(
     instance_iri: &str,
     changed_property_iri: &str,
 ) -> Result<Vec<NewFormulaRecalcJob>, String> {
+    create_instance_recalc_jobs_with_snapshots(executor, instance_iri, changed_property_iri, None)
+        .await
+}
+
+pub async fn create_instance_recalc_jobs_for_change(
+    executor: &crate::owl::DbExecutor,
+    instance_iri: &str,
+    changed_property_iri: &str,
+    before_tx: i64,
+    after_tx: i64,
+) -> Result<Vec<NewFormulaRecalcJob>, String> {
+    create_instance_recalc_jobs_with_snapshots(
+        executor,
+        instance_iri,
+        changed_property_iri,
+        Some((before_tx, after_tx)),
+    )
+    .await
+}
+
+async fn create_instance_recalc_jobs_with_snapshots(
+    executor: &crate::owl::DbExecutor,
+    instance_iri: &str,
+    changed_property_iri: &str,
+    relation_change_snapshots: Option<(i64, i64)>,
+) -> Result<Vec<NewFormulaRecalcJob>, String> {
     let instance = instance_iri.to_string();
     let changed = changed_property_iri.to_string();
     executor
         .read(move |conn| {
-            let intents = collect_instance_recalc_job_intents(conn, &instance, &changed);
+            let intents = collect_instance_recalc_job_intents(
+                conn,
+                &instance,
+                &changed,
+                relation_change_snapshots,
+            );
             let jobs = intents
                 .into_iter()
                 .map(|intent| NewFormulaRecalcJob {
@@ -1372,7 +2704,9 @@ pub async fn create_instance_recalc_jobs(
                     class_iri: intent.class_iri,
                     class_label: intent.class_label,
                     instance_iri: intent.instance_iri,
-                })
+                    startup_batch_id: None,
+    startup_total_work: None
+})
                 .collect::<Vec<_>>();
             Ok(jobs)
         })
@@ -1397,78 +2731,491 @@ async fn create_clock_dependent_recalc_jobs(
         .await
 }
 
-pub async fn create_startup_recalc_jobs(
-    executor: &crate::owl::DbExecutor,
-) -> Result<Vec<NewFormulaRecalcJob>, String> {
-    let trace_id = uuid::Uuid::new_v4();
-    let started = std::time::Instant::now();
-    crate::diagnostics::log_backend("info", &startup_recalc_log(&trace_id.to_string(), "start", None, None));
-    let result = executor
-        .read(move |conn| {
-            let instances = crate::owl::query_by_predicate(conn, "rdf:type")
+#[derive(Debug, Clone)]
+struct StartupCalculatedProperty {
+    property_iri: String,
+    domains: Vec<String>,
+    property_label: String,
+}
+
+#[derive(Debug, Clone)]
+struct StartupMaterializationMarker {
+    instance_iri: String,
+    source_snapshot_tx: i64,
+}
+
+fn startup_calculated_properties(conn: &Connection) -> Result<Vec<StartupCalculatedProperty>, String> {
+    let mut calculated = HashSet::new();
+    for predicate in ["foundation:formula", "foundation:aggregation"] {
+        calculated.extend(
+            crate::owl::query_by_predicate(conn, predicate)
                 .map_err(|error| error.to_string())?
                 .triples
                 .into_iter()
-                .map(|triple| triple.subject)
-                .collect::<HashSet<_>>();
-            let mut calculated = Vec::new();
-            for predicate in ["foundation:formula", "foundation:aggregation"] {
-                calculated.extend(
-                    crate::owl::query_by_predicate(conn, predicate)
-                        .map_err(|error| error.to_string())?
-                        .triples,
-                );
+                .map(|triple| triple.subject),
+        );
+    }
+    let mut domains: HashMap<String, Vec<String>> = HashMap::new();
+    for triple in crate::owl::query_by_predicate(conn, "rdfs:domain")
+        .map_err(|error| error.to_string())?
+        .triples
+    {
+        if calculated.contains(&triple.subject) {
+            if let Some(domain) = triple.object.as_iri() {
+                domains
+                    .entry(triple.subject)
+                    .or_default()
+                    .push(domain.to_string());
             }
+        }
+    }
+    let mut properties = calculated
+        .into_iter()
+        .filter_map(|property_iri| {
+            let mut property_domains = domains.remove(&property_iri).unwrap_or_default();
+            property_domains.sort();
+            property_domains.dedup();
+            (!property_domains.is_empty()).then(|| StartupCalculatedProperty {
+                property_label: fetch_label(conn, &property_iri),
+                property_iri,
+                domains: property_domains,
+            })
+        })
+        .collect::<Vec<_>>();
+    properties.sort_by(|left, right| left.property_iri.cmp(&right.property_iri));
+    Ok(properties)
+}
 
-            let mut jobs = HashMap::new();
-            let now = now_millis();
-            for instance in instances {
-                let types = crate::owl::query_by_entity_predicate(conn, &instance, "rdf:type")
-                    .map_err(|error| error.to_string())?
-                    .triples
-                    .into_iter()
-                    .filter_map(|triple| triple.object.as_iri().map(str::to_string))
-                    .collect::<HashSet<_>>();
-                for calculated_property in &calculated {
-                    let domains = crate::owl::query_by_entity_predicate(
-                        conn,
-                        &calculated_property.subject,
-                        "rdfs:domain",
-                    )
-                    .map_err(|error| error.to_string())?
-                    .triples
-                    .into_iter()
-                    .filter_map(|triple| triple.object.as_iri().map(str::to_string))
-                    .collect::<Vec<_>>();
-                    for class_iri in domains.into_iter().filter(|class| types.contains(class)) {
-                        let property_iri = calculated_property.subject.clone();
-                        let job = NewFormulaRecalcJob {
-                            id: format!(
-                                "startup_{now}_{}_{}",
-                                property_iri.replace(':', "_"),
-                                instance.replace(':', "_")
-                            ),
-                            property_label: Some(fetch_label(conn, &property_iri)),
-                            class_label: Some(fetch_label(conn, &class_iri)),
-                            property_iri: property_iri.clone(),
-                            class_iri,
-                            instance_iri: Some(instance.clone()),
-                        };
-                        jobs.entry((property_iri, instance.clone())).or_insert(job);
+fn startup_missing_jobs_page(
+    conn: &Connection,
+    property: &StartupCalculatedProperty,
+    domain: &str,
+) -> Result<Vec<NewFormulaRecalcJob>, String> {
+    use foundation_core::eavto::query::PropertyFilter;
+
+    let filter = PropertyFilter::Compare(&property.property_iri, "", "not_exists");
+    // The finder internally computes a total for pagination. We deliberately
+    // ignore it: discovery is a stream, and the UI uses an indeterminate state
+    // until the bounded scan finishes.
+    let (instances, _) = foundation_core::owl::Individual::find_by_class_and_properties_with_options(
+        conn,
+        domain,
+        &[filter],
+        false,
+        STARTUP_RECALC_PAGE_SIZE,
+        0,
+        None,
+    )
+    .map_err(|error| error.to_string())?;
+    let now = now_millis();
+    Ok(instances
+        .into_iter()
+        .filter(|instance_iri| !formula_is_waiting_without_new_inputs(conn, instance_iri, &property.property_iri))
+        .map(|instance_iri| NewFormulaRecalcJob {
+            id: format!(
+                "startup_{now}_{}_{}",
+                property.property_iri.replace(':', "_"),
+                instance_iri.replace(':', "_")
+            ),
+            property_iri: property.property_iri.clone(),
+            property_label: Some(property.property_label.clone()),
+            class_iri: domain.to_string(),
+            class_label: Some(fetch_label(conn, domain)),
+            instance_iri: Some(instance_iri),
+            startup_batch_id: None,
+            startup_total_work: None,
+        })
+        .collect())
+}
+
+fn formula_is_waiting_without_new_inputs(
+    conn: &Connection,
+    instance_iri: &str,
+    property_iri: &str,
+) -> bool {
+    let marker = crate::core_ontology::materialization::formula_materialization_iri(
+        instance_iri,
+        property_iri,
+    );
+    if read_marker_value(conn, &marker, "foundation:materializationState").as_deref()
+        != Some("awaiting_input")
+    {
+        return false;
+    }
+    let Some(source_tx) = read_marker_value(conn, &marker, "foundation:sourceSnapshotTx")
+        .and_then(|value| value.parse::<i64>().ok())
+    else {
+        return false;
+    };
+    let dependencies = formula_startup_dependencies(conn, instance_iri, property_iri);
+    for (subject, predicate) in dependencies {
+        let changed: Result<bool, _> = if let Some(subject) = subject {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM triples WHERE subject=?1 AND predicate=?2 AND tx>?3 LIMIT 1)",
+                rusqlite::params![subject, predicate, source_tx],
+                |row| row.get(0),
+            )
+        } else {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM triples WHERE predicate=?1 AND tx>?2 LIMIT 1)",
+                rusqlite::params![predicate, source_tx],
+                |row| row.get(0),
+            )
+        };
+        if changed.unwrap_or(true) {
+            return false;
+        }
+    }
+    true
+}
+
+fn read_marker_value(conn: &Connection, marker_iri: &str, predicate: &str) -> Option<String> {
+    crate::owl::query_by_entity_predicate(conn, marker_iri, predicate)
+        .ok()?
+        .triples
+        .into_iter()
+        .max_by_key(|triple| triple.tx)?
+        .object
+        .as_literal()
+}
+
+fn read_marker_iri(conn: &Connection, marker_iri: &str, predicate: &str) -> Option<String> {
+    crate::owl::query_by_entity_predicate(conn, marker_iri, predicate)
+        .ok()?
+        .triples
+        .into_iter()
+        .max_by_key(|triple| triple.tx)?
+        .object
+        .as_iri()
+        .map(str::to_string)
+}
+
+fn startup_stale_jobs_page(
+    conn: &Connection,
+    property: &StartupCalculatedProperty,
+    offset: usize,
+) -> Result<(Vec<NewFormulaRecalcJob>, usize), String> {
+    use foundation_core::eavto::query::{
+        PredicateReplayCursor, PropertyFilter, SortDirection, SortSpec,
+    };
+
+    let property_filter = PropertyFilter::Compare(
+        "foundation:materializationProperty",
+        &property.property_iri,
+        "=",
+    );
+    let (marker_iris, _) = foundation_core::owl::Individual::find_by_class_and_properties_with_options(
+        conn,
+        "foundation:CalculatedValueMaterialization",
+        &[property_filter],
+        false,
+        STARTUP_RECALC_PAGE_SIZE,
+        offset,
+        Some(&SortSpec {
+            property_iri: "foundation:materializationSubject".into(),
+            direction: SortDirection::Asc,
+        }),
+    )
+    .map_err(|error| error.to_string())?;
+    if marker_iris.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+
+    let snapshot_tx = crate::owl::current_snapshot_tx(conn).map_err(|error| error.to_string())?;
+    let scanned_count = marker_iris.len();
+    let mut markers = Vec::with_capacity(scanned_count);
+    for marker_iri in marker_iris {
+        let Some(instance_iri) = read_marker_iri(
+            conn,
+            &marker_iri,
+            "foundation:materializationSubject",
+        ) else {
+            continue;
+        };
+        let Some(source_snapshot_tx) = read_marker_value(
+            conn,
+            &marker_iri,
+            "foundation:sourceSnapshotTx",
+        )
+        .and_then(|value| value.parse::<i64>().ok()) else {
+            // A malformed/incomplete provenance row is not sufficient grounds
+            // to mass-recompute the legacy value.
+            continue;
+        };
+        markers.push(StartupMaterializationMarker {
+            instance_iri,
+            source_snapshot_tx,
+        });
+    }
+    if markers.is_empty() {
+        return Ok((Vec::new(), scanned_count));
+    }
+
+    let dependencies = markers
+        .iter()
+        .map(|marker| {
+            formula_startup_dependencies(conn, &marker.instance_iri, &property.property_iri)
+                .into_iter()
+                .map(|dependency| (marker.instance_iri.clone(), marker.source_snapshot_tx, dependency))
+                .collect::<Vec<_>>()
+        })
+        .flatten()
+        .collect::<Vec<_>>();
+    let mut predicates = dependencies
+        .iter()
+        .map(|(_, _, (_, predicate))| predicate.clone())
+        .collect::<Vec<_>>();
+    predicates.sort();
+    predicates.dedup();
+    let minimum_source_tx = markers
+        .iter()
+        .map(|marker| marker.source_snapshot_tx)
+        .min()
+        .unwrap_or(snapshot_tx);
+    let mut stale_instances = HashSet::new();
+
+    for predicate_chunk in predicates.chunks(50) {
+        let chunk = predicate_chunk.to_vec();
+        let mut cursor: Option<PredicateReplayCursor> = None;
+        loop {
+            let page = crate::owl::replay_predicate_changes(
+                conn,
+                &chunk,
+                minimum_source_tx,
+                Some(snapshot_tx),
+                cursor.as_ref(),
+                STARTUP_REPLAY_PAGE_SIZE,
+            )
+            .map_err(|error| error.to_string())?;
+            for change in &page.changes {
+                // A global dependency (e.g. an aggregate member predicate)
+                // can invalidate markers other than the changed subject.
+                for (instance, source_tx, (subject, dependency_predicate)) in &dependencies {
+                    if *source_tx < change.cursor.tx
+                        && dependency_predicate == &change.cursor.predicate
+                        && subject.as_deref().is_none_or(|expected| expected == change.cursor.subject)
+                    {
+                        stale_instances.insert(instance.clone());
                     }
                 }
             }
-            Ok(jobs.into_values().collect())
+            if !page.has_more {
+                break;
+            }
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                return Err("predicate replay indicated more rows without a cursor".into());
+            }
+        }
+    }
+
+    let now = now_millis();
+    let domain = property.domains.first().cloned().unwrap_or_default();
+    let class_label = fetch_label(conn, &domain);
+    let jobs = markers
+        .into_iter()
+        .filter(|marker| stale_instances.contains(&marker.instance_iri))
+        .map(|marker| NewFormulaRecalcJob {
+            id: format!(
+                "startup_{now}_{}_{}",
+                property.property_iri.replace(':', "_"),
+                marker.instance_iri.replace(':', "_")
+            ),
+            property_iri: property.property_iri.clone(),
+            property_label: Some(property.property_label.clone()),
+            class_iri: domain.clone(),
+            class_label: Some(class_label.clone()),
+            instance_iri: Some(marker.instance_iri),
+            startup_batch_id: None,
+            startup_total_work: None,
         })
-        .await;
-    let count = result.as_ref().ok().map(Vec::len);
-    let outcome = if result.is_ok() { "completed" } else { "failed" };
-    crate::diagnostics::log_backend("info", &startup_recalc_log(&trace_id.to_string(), outcome, Some(started.elapsed().as_millis()), count));
-    result
+        .collect();
+    Ok((jobs, scanned_count))
 }
 
-fn startup_recalc_log(trace_id: &str, phase: &str, duration_ms: Option<u128>, jobs: Option<usize>) -> String {
-    format!("[formula-startup-scan] {}", serde_json::json!({"pid": std::process::id(), "trace_id": trace_id, "phase": phase, "duration_ms": duration_ms, "jobs": jobs}))
+/// Test helper for small fixtures. Runtime recovery uses the streaming scanner
+/// below and never materializes the complete worklist.
+#[cfg(test)]
+pub async fn create_startup_recalc_jobs(
+    executor: &crate::owl::DbExecutor,
+) -> Result<Vec<NewFormulaRecalcJob>, String> {
+    let properties = executor
+        .read(|conn| startup_calculated_properties(conn))
+        .await?;
+    let mut jobs = HashMap::new();
+    for property in properties {
+        for domain in &property.domains {
+            let page = executor
+                .read({
+                    let property = property.clone();
+                    let domain = domain.clone();
+                    move |conn| startup_missing_jobs_page(conn, &property, &domain)
+                })
+                .await?;
+            for job in page {
+                jobs.entry((job.property_iri.clone(), job.instance_iri.clone()))
+                    .or_insert(job);
+            }
+        }
+        let mut offset = 0;
+        loop {
+            let (page, scanned) = executor
+                .read({
+                    let property = property.clone();
+                    move |conn| startup_stale_jobs_page(conn, &property, offset)
+                })
+                .await?;
+            if scanned == 0 {
+                break;
+            }
+            for job in page {
+                jobs.entry((job.property_iri.clone(), job.instance_iri.clone()))
+                    .or_insert(job);
+            }
+            offset += scanned;
+        }
+    }
+    let mut jobs = jobs.into_values().collect::<Vec<_>>();
+    let batch_id = uuid::Uuid::new_v4().to_string();
+    let total = jobs.len();
+    for job in &mut jobs {
+        job.startup_batch_id = Some(batch_id.clone());
+        job.startup_total_work = Some(total);
+    }
+    Ok(jobs)
+}
+
+async fn enqueue_startup_page<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    jobs: Vec<NewFormulaRecalcJob>,
+    batch_id: &str,
+) -> Result<(), String> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let worker = app
+        .try_state::<FormulaWorker>()
+        .ok_or_else(|| "formula worker is unavailable during startup recovery".to_string())?;
+    let (completed_tx, completed_rx) = oneshot::channel();
+    let barrier_id = worker.next_barrier_id.fetch_add(1, Ordering::AcqRel);
+    worker
+        .waiters
+        .lock()
+        .map_err(|error| format!("formula startup recovery waiters are unavailable: {error}"))?
+        .insert(barrier_id, completed_tx);
+    worker
+        .remaining_jobs
+        .lock()
+        .map_err(|error| format!("formula startup recovery progress is unavailable: {error}"))?
+        .insert(barrier_id, jobs.len());
+
+    for mut job in jobs {
+        job.startup_batch_id = Some(batch_id.to_string());
+        // Exact total is intentionally unknown during streaming discovery.
+        job.startup_total_work = None;
+        if let Err(error) = worker
+            .enqueue_waiting_for_capacity(job, vec![], vec![barrier_id])
+            .await
+        {
+            fail_barriers(
+                app,
+                &[barrier_id],
+                MaterializationTerminal::Failed(error.clone()),
+            );
+            return Err(error);
+        }
+    }
+    match completed_rx.await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(format!("{error:?}")),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+async fn run_startup_recovery_scan<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    executor: &crate::owl::DbExecutor,
+    maintenance_status: Option<&super::StartupMaintenanceState>,
+) -> Result<usize, String> {
+    let trace_id = uuid::Uuid::new_v4().to_string();
+    let started = std::time::Instant::now();
+    crate::diagnostics::log_backend("info", &startup_recalc_log(&trace_id, "start", None, None));
+    let batch_id = uuid::Uuid::new_v4().to_string();
+    let properties = executor.read(startup_calculated_properties).await?;
+    if properties.is_empty() {
+        if let Some(status) = maintenance_status {
+            status.publish(app, "complete", "recalculation_not_needed", None);
+        }
+        crate::diagnostics::log_backend("info", &startup_recalc_log(&trace_id, "completed", Some(started.elapsed().as_millis()), Some(0)));
+        return Ok(0);
+    }
+    if let Some(status) = maintenance_status {
+        status.publish(app, "running", "recalculating_formulas", None);
+    }
+
+    let mut completed = 0usize;
+    for property in properties {
+        for domain in &property.domains {
+            loop {
+                let jobs = executor
+                    .read({
+                        let property = property.clone();
+                        let domain = domain.clone();
+                        move |conn| startup_missing_jobs_page(conn, &property, &domain)
+                    })
+                    .await?;
+                if jobs.is_empty() {
+                    break;
+                }
+                let count = jobs.len();
+                enqueue_startup_page(app, jobs, &batch_id).await?;
+                completed += count;
+            }
+        }
+
+        // Markers are ordered by the stable materialized subject. Process one
+        // bounded set of stale pairs, then restart at offset zero because the
+        // worker updates those markers as each result is committed.
+        let mut offset = 0usize;
+        loop {
+            let (jobs, scanned) = executor
+                .read({
+                    let property = property.clone();
+                    move |conn| startup_stale_jobs_page(conn, &property, offset)
+                })
+                .await?;
+            if scanned == 0 {
+                break;
+            }
+            if jobs.is_empty() {
+                offset += scanned;
+                continue;
+            }
+            let count = jobs.len();
+            enqueue_startup_page(app, jobs, &batch_id).await?;
+            completed += count;
+            offset = 0;
+        }
+    }
+
+    emit_startup_batch_terminal(app, &batch_id, completed, Ok(()));
+    crate::diagnostics::log_backend("info", &startup_recalc_log(&trace_id, "completed", Some(started.elapsed().as_millis()), Some(completed)));
+    if let Some(status) = maintenance_status {
+        status.publish(app, "complete", "recalculation_complete", None);
+    }
+    Ok(completed)
+}
+
+fn startup_recalc_log(
+    trace_id: &str,
+    phase: &str,
+    duration_ms: Option<u128>,
+    jobs: Option<usize>,
+) -> String {
+    format!(
+        "[formula-startup-scan] {}",
+        serde_json::json!({"pid": std::process::id(), "trace_id": trace_id, "phase": phase, "duration_ms": duration_ms, "jobs": jobs})
+    )
 }
 
 pub fn spawn_startup_recovery<R: Runtime + 'static>(
@@ -1479,132 +3226,20 @@ pub fn spawn_startup_recovery<R: Runtime + 'static>(
         let maintenance_status = app
             .try_state::<super::StartupMaintenanceState>()
             .map(|state| state.inner().clone());
-        let jobs = match create_startup_recalc_jobs(&executor).await {
-            Ok(jobs) => jobs,
+        match run_startup_recovery_scan(&app, &executor, maintenance_status.as_ref()).await {
+            Ok(_) => {}
             Err(error) => {
                 crate::diagnostics::log_backend(
                     "error",
-                    &format!("[FORMULA_WORKER] startup recovery scan failed: {}", error),
+                    &format!("[FORMULA_WORKER] startup recovery scan failed: {error}"),
                 );
-                app.emit("formula-recalc-error", serde_json::json!({"error": error.clone()}))
-                    .ok();
+                app.emit(
+                    "formula-recalc-error",
+                    serde_json::json!({"error": error.clone()}),
+                )
+                .ok();
                 if let Some(status) = &maintenance_status {
-                    status.publish(
-                        &app,
-                        "failed",
-                        "recalculating_formulas",
-                        Some(error),
-                    );
-                }
-                return;
-            }
-        };
-        let jobs_count = jobs.len();
-        if jobs_count == 0 {
-            if let Some(status) = &maintenance_status {
-                status.publish(&app, "complete", "recalculation_not_needed", None);
-            }
-            return;
-        }
-
-        let Some(worker) = app.try_state::<FormulaWorker>() else {
-            let error = "formula worker is unavailable during startup recovery".to_string();
-            if let Some(status) = &maintenance_status {
-                status.publish(
-                    &app,
-                    "failed",
-                    "recalculating_formulas",
-                    Some(error),
-                );
-            }
-            return;
-        };
-
-        let (completed_tx, completed_rx) = oneshot::channel();
-        let barrier_id = worker.next_barrier_id.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut waiters) = worker.waiters.lock() {
-            waiters.insert(barrier_id, completed_tx);
-        } else {
-            let error = "formula startup recovery waiters are unavailable".to_string();
-            if let Some(status) = &maintenance_status {
-                status.publish(
-                    &app,
-                    "failed",
-                    "recalculating_formulas",
-                    Some(error),
-                );
-            }
-            return;
-        }
-        if let Ok(mut remaining) = worker.remaining_jobs.lock() {
-            remaining.insert(barrier_id, jobs_count);
-        } else {
-            if let Ok(mut waiters) = worker.waiters.lock() {
-                waiters.remove(&barrier_id);
-            }
-            let error = "formula startup recovery progress is unavailable".to_string();
-            if let Some(status) = &maintenance_status {
-                status.publish(
-                    &app,
-                    "failed",
-                    "recalculating_formulas",
-                    Some(error),
-                );
-            }
-            return;
-        }
-
-        if let Some(status) = &maintenance_status {
-            status.publish(&app, "running", "recalculating_formulas", None);
-        }
-        for job in jobs {
-            if let Err(error) = worker.enqueue_waiting_for_capacity(job, vec![barrier_id]).await {
-                crate::diagnostics::log_backend(
-                    "error",
-                    &format!("[FORMULA_WORKER] startup recovery enqueue failed: {error}"),
-                );
-                fail_barriers(
-                    &app,
-                    &[barrier_id],
-                    MaterializationTerminal::Failed(error.clone()),
-                );
-                if let Some(status) = &maintenance_status {
-                    status.publish(
-                        &app,
-                        "failed",
-                        "recalculating_formulas",
-                        Some(error),
-                    );
-                }
-                return;
-            }
-        }
-
-        match completed_rx.await {
-            Ok(Ok(())) => {
-                if let Some(status) = &maintenance_status {
-                    status.publish(&app, "complete", "recalculation_complete", None);
-                }
-            }
-            Ok(Err(terminal)) => {
-                let error = format!("Startup formula recalculation failed: {terminal:?}");
-                if let Some(status) = &maintenance_status {
-                    status.publish(
-                        &app,
-                        "failed",
-                        "recalculating_formulas",
-                        Some(error),
-                    );
-                }
-            }
-            Err(error) => {
-                if let Some(status) = &maintenance_status {
-                    status.publish(
-                        &app,
-                        "failed",
-                        "recalculating_formulas",
-                        Some(error.to_string()),
-                    );
+                    status.publish(&app, "failed", "recalculating_formulas", Some(error));
                 }
             }
         }
@@ -1616,9 +3251,14 @@ mod tests {
     #[test]
     fn startup_recalc_log_contains_only_aggregate_metadata() {
         let trace_id = uuid::Uuid::new_v4().to_string();
-        for (phase, duration, count) in [("start", None, None), ("completed", Some(42), Some(3)), ("failed", Some(7), None)] {
+        for (phase, duration, count) in [
+            ("start", None, None),
+            ("completed", Some(42), Some(3)),
+            ("failed", Some(7), None),
+        ] {
             let log = super::startup_recalc_log(&trace_id, phase, duration, count);
-            let value: serde_json::Value = serde_json::from_str(log.strip_prefix("[formula-startup-scan] ").unwrap()).unwrap();
+            let value: serde_json::Value =
+                serde_json::from_str(log.strip_prefix("[formula-startup-scan] ").unwrap()).unwrap();
             assert_eq!(value.as_object().unwrap().len(), 5);
             assert_eq!(value["trace_id"], trace_id);
             assert_eq!(value["phase"], phase);
@@ -1678,6 +3318,8 @@ mod tests {
         let (sender, _receiver) = mpsc::channel(1);
         let worker = FormulaWorker {
             sender,
+            pending_commands: Mutex::new(VecDeque::new()),
+            recovery_requested: AtomicBool::new(false),
             waiters: Mutex::new(HashMap::new()),
             remaining_jobs: Mutex::new(HashMap::from([(17, 2)])),
             next_barrier_id: AtomicU64::new(1),
@@ -1708,6 +3350,8 @@ mod tests {
         let (waiter_two, receiver_two) = oneshot::channel();
         let worker = FormulaWorker {
             sender,
+            pending_commands: Mutex::new(VecDeque::new()),
+            recovery_requested: AtomicBool::new(false),
             waiters: Mutex::new(HashMap::from([(23, waiter), (24, waiter_two)])),
             remaining_jobs: Mutex::new(HashMap::from([(23, 1), (24, 1)])),
             next_barrier_id: AtomicU64::new(1),
@@ -1749,6 +3393,8 @@ mod tests {
         let (sender, mut receiver) = mpsc::channel(4);
         let worker = FormulaWorker {
             sender,
+            pending_commands: Mutex::new(VecDeque::new()),
+            recovery_requested: AtomicBool::new(false),
             waiters: Mutex::new(HashMap::new()),
             remaining_jobs: Mutex::new(HashMap::new()),
             next_barrier_id: AtomicU64::new(1),
@@ -1764,7 +3410,9 @@ mod tests {
             class_iri: "foundation:Account".into(),
             class_label: Some("Account".into()),
             instance_iri: Some("foundation:Account_1".into()),
-        };
+            startup_batch_id: None,
+    startup_total_work: None
+};
         worker.enqueue(make_job(), vec![], vec![1]).unwrap();
         worker.enqueue(make_job(), vec![], vec![2]).unwrap();
 
@@ -1778,6 +3426,12 @@ mod tests {
         let scheduled = worker.scheduled_jobs.lock().unwrap();
         let subscribers = scheduled.get(&key).unwrap();
         assert_eq!(subscribers.barrier_ids, HashSet::from([1, 2]));
+        assert!(!subscribers.rerun_requested);
+        drop(scheduled);
+
+        worker.register_job(key.clone());
+        worker.enqueue(make_job(), vec![], vec![3]).unwrap();
+        assert!(worker.scheduled_jobs.lock().unwrap()[&key].rerun_requested);
     }
 
     #[tokio::test]
@@ -1785,6 +3439,8 @@ mod tests {
         let (sender, mut receiver) = mpsc::channel(1024);
         let worker = FormulaWorker {
             sender,
+            pending_commands: Mutex::new(VecDeque::new()),
+            recovery_requested: AtomicBool::new(false),
             waiters: Mutex::new(HashMap::new()),
             remaining_jobs: Mutex::new(HashMap::new()),
             next_barrier_id: AtomicU64::new(1),
@@ -1800,20 +3456,169 @@ mod tests {
             class_iri: "test:Class".into(),
             class_label: None,
             instance_iri: None,
-        };
+            startup_batch_id: None,
+    startup_total_work: None
+};
         for index in 0..1024 {
-            worker.enqueue_waiting_for_capacity(make_job(index), vec![1]).await.unwrap();
+            worker
+                .enqueue_waiting_for_capacity(make_job(index), vec![], vec![1])
+                .await
+                .unwrap();
         }
-        let pending = worker.enqueue_waiting_for_capacity(make_job(1024), vec![1]);
+        let pending = worker.enqueue_waiting_for_capacity(make_job(1024), vec![], vec![1]);
         tokio::pin!(pending);
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), &mut pending).await.is_err());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut pending)
+                .await
+                .is_err()
+        );
         receiver.recv().await.unwrap();
         pending.await.unwrap();
         receiver.recv().await.unwrap();
-        worker.enqueue_waiting_for_capacity(make_job(1024), vec![2]).await.unwrap();
+        worker
+            .enqueue_waiting_for_capacity(make_job(1024), vec![], vec![2])
+            .await
+            .unwrap();
         let key = ("test:property-1024".to_string(), None, 0);
-        assert_eq!(worker.scheduled_jobs.lock().unwrap()[&key].barrier_ids, HashSet::from([1, 2]));
+        assert_eq!(
+            worker.scheduled_jobs.lock().unwrap()[&key].barrier_ids,
+            HashSet::from([1, 2])
+        );
         assert_eq!(receiver.len(), 1023);
+    }
+
+    #[test]
+    fn pending_formula_queue_is_bounded_and_requests_recovery_on_overflow() {
+        let (sender, _receiver) = mpsc::channel(1);
+        let worker = FormulaWorker {
+            sender,
+            pending_commands: Mutex::new(VecDeque::new()),
+            recovery_requested: AtomicBool::new(false),
+            waiters: Mutex::new(HashMap::new()),
+            remaining_jobs: Mutex::new(HashMap::new()),
+            next_barrier_id: AtomicU64::new(1),
+            active_jobs: Mutex::new(HashSet::new()),
+            property_generations: Mutex::new(HashMap::new()),
+            formula_errors: Mutex::new(HashMap::new()),
+            scheduled_jobs: Mutex::new(HashMap::new()),
+        };
+        let make_job = |index: usize| NewFormulaRecalcJob {
+            id: format!("overflow-{index}"),
+            property_iri: format!("test:property-{index}"),
+            property_label: None,
+            class_iri: "test:Class".into(),
+            class_label: None,
+            instance_iri: Some(format!("test:instance-{index}")),
+            startup_batch_id: None,
+    startup_total_work: None
+};
+        for index in 0..FORMULA_WORKER_PENDING_CAPACITY + 1 {
+            worker.enqueue(make_job(index), vec![], vec![]).unwrap();
+        }
+        let overflow = worker.enqueue(
+            make_job(FORMULA_WORKER_PENDING_CAPACITY + 1),
+            vec![],
+            vec![],
+        );
+
+        assert!(overflow.is_err());
+        assert_eq!(
+            worker.pending_commands.lock().unwrap().len(),
+            FORMULA_WORKER_PENDING_CAPACITY
+        );
+        assert!(worker.recovery_requested.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn enqueue_defers_overflow_until_bounded_channel_has_capacity() {
+        let (sender, mut receiver) = mpsc::channel(1);
+        let worker = FormulaWorker {
+            sender,
+            pending_commands: Mutex::new(VecDeque::new()),
+            recovery_requested: AtomicBool::new(false),
+            waiters: Mutex::new(HashMap::new()),
+            remaining_jobs: Mutex::new(HashMap::new()),
+            next_barrier_id: AtomicU64::new(1),
+            active_jobs: Mutex::new(HashSet::new()),
+            property_generations: Mutex::new(HashMap::new()),
+            formula_errors: Mutex::new(HashMap::new()),
+            scheduled_jobs: Mutex::new(HashMap::new()),
+        };
+        let make_job = |id: &str| NewFormulaRecalcJob {
+            id: id.into(),
+            property_iri: format!("test:{id}"),
+            property_label: None,
+            class_iri: "test:Class".into(),
+            class_label: None,
+            instance_iri: Some("test:instance".into()),
+            startup_batch_id: None,
+    startup_total_work: None
+};
+
+        worker.enqueue(make_job("first"), vec![], vec![1]).unwrap();
+        worker
+            .enqueue(make_job("deferred"), vec![], vec![1])
+            .unwrap();
+        worker
+            .enqueue(make_job("deferred"), vec![], vec![2])
+            .unwrap();
+
+        assert_eq!(receiver.len(), 1);
+        assert_eq!(worker.pending_commands.lock().unwrap().len(), 1);
+        assert_eq!(worker.scheduled_jobs.lock().unwrap().len(), 2);
+        let deferred_key = (
+            "test:deferred".to_string(),
+            Some("test:instance".to_string()),
+            0,
+        );
+        assert_eq!(
+            worker.scheduled_jobs.lock().unwrap()[&deferred_key].barrier_ids,
+            HashSet::from([1, 2])
+        );
+        assert!(!worker.scheduled_jobs.lock().unwrap()[&deferred_key].rerun_requested);
+
+        receiver.try_recv().unwrap();
+        worker.flush_pending_commands();
+
+        assert_eq!(receiver.len(), 1);
+        assert!(worker.pending_commands.lock().unwrap().is_empty());
+        let Some(WorkerCommand::EnqueueCorrelated { job, .. }) = receiver.try_recv().ok() else {
+            panic!("deferred formula job was not moved into the channel");
+        };
+        assert_eq!(job.id, "deferred");
+        assert!(receiver.try_recv().is_err());
+        let subscribers = worker.finish_job(&deferred_key, None);
+        assert!(!subscribers.rerun_requested);
+    }
+
+    #[test]
+    fn class_wide_recalculation_coalesces_thousands_of_instance_dependents() {
+        let mut generated = Vec::new();
+        for instance in 0..10_000 {
+            for property in 0..3 {
+                generated.push(FormulaJobIntent {
+                    id: format!("instance-{instance}-property-{property}"),
+                    property_iri: format!("test:dependent-{property}"),
+                    property_label: None,
+                    class_iri: format!("test:DependentClass{property}"),
+                    class_label: None,
+                    instance_iri: Some(format!("test:dependent-instance-{instance}")),
+                });
+            }
+        }
+
+        let mut seen = HashSet::new();
+        let coalesced = coalesce_class_wide_dependents(generated, &mut seen);
+
+        assert_eq!(coalesced.len(), 3);
+        assert!(coalesced.iter().all(|job| job.instance_iri.is_none()));
+        assert_eq!(
+            coalesced
+                .iter()
+                .map(|job| job.property_iri.as_str())
+                .collect::<HashSet<_>>(),
+            HashSet::from(["test:dependent-0", "test:dependent-1", "test:dependent-2"])
+        );
     }
 
     #[test]
@@ -1821,6 +3626,8 @@ mod tests {
         let (sender, mut receiver) = mpsc::channel(2);
         let worker = FormulaWorker {
             sender,
+            pending_commands: Mutex::new(VecDeque::new()),
+            recovery_requested: AtomicBool::new(false),
             waiters: Mutex::new(HashMap::new()),
             remaining_jobs: Mutex::new(HashMap::new()),
             next_barrier_id: AtomicU64::new(1),
@@ -1836,7 +3643,9 @@ mod tests {
             class_iri: "foundation:Account".into(),
             class_label: None,
             instance_iri: None,
-        };
+            startup_batch_id: None,
+    startup_total_work: None
+};
         worker.enqueue(make_job(), vec![], vec![]).unwrap();
         assert!(worker.is_generation_current("foundation:total", 0));
         worker.cancel_property("foundation:total");
@@ -1895,6 +3704,269 @@ mod tests {
     }
 
     #[test]
+    fn formula_startup_only_queues_missing_or_stamped_stale_values() {
+        let conn = setup_test_db();
+        let instance = "test:instance";
+        let property = "test:computed";
+        triple(&conn, property, "foundation:formula", None, Some("{{test:input}} * 2"));
+        triple(&conn, property, "rdfs:domain", Some("test:Class"), None);
+        triple(&conn, instance, "rdf:type", Some("test:Class"), None);
+
+        assert!(formula_needs_startup_recalc(&conn, instance, property), "missing outputs are eligible");
+        triple(&conn, instance, property, None, Some("10"));
+        assert!(!formula_needs_startup_recalc(&conn, instance, property), "legacy results without provenance stay unchanged");
+
+        let record = crate::core_ontology::materialization::formula_materialization_iri(instance, property);
+        triple(&conn, &record, "rdf:type", Some("foundation:CalculatedValueMaterialization"), None);
+        triple(&conn, &record, "foundation:materializationSubject", Some(instance), None);
+        triple(&conn, &record, "foundation:materializationProperty", Some(property), None);
+        conn.execute(
+            "INSERT INTO triples (subject,predicate,object_value,object_type,object_datatype,tx) VALUES (?1,'foundation:sourceSnapshotTx','0','literal','xsd:integer',0)",
+            [&record],
+        ).unwrap();
+        assert!(!formula_needs_startup_recalc(&conn, instance, property), "unchanged stamped values are skipped");
+
+        insert_test_fact(&conn, 1, instance, "test:input", "5", false);
+        assert!(formula_needs_startup_recalc(&conn, instance, property), "a dependency addition after the source snapshot invalidates the result");
+
+        insert_test_fact(&conn, 2, instance, "test:input", "5", true);
+        assert!(formula_needs_startup_recalc(&conn, instance, property), "a later retraction invalidates the result");
+    }
+
+    #[test]
+    fn awaiting_input_marker_suppresses_retry_until_dependency_changes() {
+        let conn = setup_test_db();
+        let instance = "test:instance";
+        let property = "test:computed";
+        triple(&conn, property, "foundation:formula", None, Some("{{test:input}} * 2"));
+        triple(&conn, property, "rdfs:domain", Some("test:Class"), None);
+        triple(&conn, instance, "rdf:type", Some("test:Class"), None);
+        let marker = crate::core_ontology::materialization::formula_materialization_iri(instance, property);
+        triple(&conn, &marker, "foundation:materializationState", None, Some("awaiting_input"));
+        conn.execute(
+            "INSERT INTO triples (subject,predicate,object_value,object_type,object_datatype,tx) VALUES (?1,'foundation:sourceSnapshotTx','0','literal','xsd:integer',0)",
+            [&marker],
+        ).unwrap();
+        assert!(formula_is_waiting_without_new_inputs(&conn, instance, property));
+        insert_test_fact(&conn, 1, instance, "test:input", "8", false);
+        assert!(!formula_is_waiting_without_new_inputs(&conn, instance, property));
+    }
+
+    #[test]
+    fn startup_stale_marker_replay_finds_retracted_dependency_changes() {
+        let conn = setup_test_db();
+        conn.execute_batch("CREATE INDEX idx_tx ON triples(tx)").unwrap();
+        let instance = "test:instance";
+        let property = StartupCalculatedProperty {
+            property_iri: "test:computed".into(),
+            domains: vec!["test:Class".into()],
+            property_label: "Computed".into(),
+        };
+        triple(&conn, &property.property_iri, "foundation:formula", None, Some("{{test:input}} * 2"));
+        triple(&conn, &property.property_iri, "rdfs:domain", Some("test:Class"), None);
+        triple(&conn, instance, "rdf:type", Some("test:Class"), None);
+        triple(&conn, instance, &property.property_iri, None, Some("10"));
+
+        let marker = crate::core_ontology::materialization::formula_materialization_iri(instance, &property.property_iri);
+        triple(&conn, &marker, "rdf:type", Some("foundation:CalculatedValueMaterialization"), None);
+        triple(&conn, &marker, "foundation:materializationSubject", Some(instance), None);
+        triple(&conn, &marker, "foundation:materializationProperty", Some(&property.property_iri), None);
+        conn.execute(
+            "INSERT INTO triples (subject,predicate,object_value,object_type,object_datatype,tx) VALUES (?1,'foundation:sourceSnapshotTx','0','literal','xsd:integer',0)",
+            [&marker],
+        ).unwrap();
+        insert_test_fact(&conn, 1, instance, "test:input", "5", false);
+        insert_test_fact(&conn, 2, instance, "test:input", "5", true);
+
+        let (stale, scanned) = startup_stale_jobs_page(&conn, &property, 0).unwrap();
+        assert_eq!(scanned, 1);
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].instance_iri.as_deref(), Some(instance));
+    }
+
+    #[tokio::test]
+    async fn startup_scan_groups_instances_by_calculated_property_domain() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db_path = temp_dir.path().join("formula-startup-grouped-scan.db");
+        let conn = Connection::open(&db_path).unwrap();
+        setup_test_db_schema(&conn);
+        conn.execute("INSERT INTO origins (name) VALUES ('test')", [])
+            .unwrap();
+
+        for (instance, class) in [
+            ("foundation:Account_1", "foundation:Account"),
+            ("foundation:Account_2", "foundation:Account"),
+            ("foundation:Account_2", "foundation:Person"),
+            ("foundation:Person_1", "foundation:Person"),
+        ] {
+            triple(&conn, instance, "rdf:type", Some(class), None);
+        }
+        for (property, domain, calculated_predicate, expression) in [
+            (
+                "foundation:balance",
+                "foundation:Account",
+                "foundation:formula",
+                "{{foundation:amount}}",
+            ),
+            (
+                "foundation:score",
+                "foundation:Person",
+                "foundation:aggregation",
+                "CONTAR({{foundation:hasTask}})",
+            ),
+            (
+                "foundation:sharedTotal",
+                "foundation:Account",
+                "foundation:formula",
+                "{{foundation:amount}}",
+            ),
+            (
+                "foundation:sharedTotal",
+                "foundation:Person",
+                "foundation:formula",
+                "{{foundation:amount}}",
+            ),
+        ] {
+            triple(&conn, property, "rdfs:domain", Some(domain), None);
+            triple(
+                &conn,
+                property,
+                calculated_predicate,
+                None,
+                Some(expression),
+            );
+        }
+        for (iri, label) in [
+            ("foundation:Account", "Account"),
+            ("foundation:Person", "Person"),
+            ("foundation:balance", "Balance"),
+            ("foundation:score", "Score"),
+            ("foundation:sharedTotal", "Shared total"),
+        ] {
+            triple(&conn, iri, "rdfs:label", None, Some(label));
+        }
+
+        let executor = crate::owl::DbExecutor::new(conn, db_path);
+        let jobs = create_startup_recalc_jobs(&executor).await.unwrap();
+        let pairs = jobs
+            .into_iter()
+            .map(|job| {
+                (
+                    job.property_iri,
+                    job.instance_iri.unwrap(),
+                    job.class_iri,
+                    job.property_label.unwrap(),
+                )
+            })
+            .collect::<HashSet<_>>();
+
+        let expected = HashSet::from([
+            (
+                "foundation:balance".to_string(),
+                "foundation:Account_1".to_string(),
+                "foundation:Account".to_string(),
+                "Balance".to_string(),
+            ),
+            (
+                "foundation:sharedTotal".to_string(),
+                "foundation:Account_1".to_string(),
+                "foundation:Account".to_string(),
+                "Shared total".to_string(),
+            ),
+            (
+                "foundation:balance".to_string(),
+                "foundation:Account_2".to_string(),
+                "foundation:Account".to_string(),
+                "Balance".to_string(),
+            ),
+            (
+                "foundation:sharedTotal".to_string(),
+                "foundation:Account_2".to_string(),
+                "foundation:Account".to_string(),
+                "Shared total".to_string(),
+            ),
+            (
+                "foundation:score".to_string(),
+                "foundation:Account_2".to_string(),
+                "foundation:Person".to_string(),
+                "Score".to_string(),
+            ),
+            (
+                "foundation:score".to_string(),
+                "foundation:Person_1".to_string(),
+                "foundation:Person".to_string(),
+                "Score".to_string(),
+            ),
+            (
+                "foundation:sharedTotal".to_string(),
+                "foundation:Person_1".to_string(),
+                "foundation:Person".to_string(),
+                "Shared total".to_string(),
+            ),
+        ]);
+        assert_eq!(pairs, expected, "startup grouping must preserve class/domain matches and deduplicate each property-instance job");
+    }
+
+    #[test]
+    fn startup_missing_discovery_requeries_first_page_without_skipping() {
+        let conn = setup_test_db();
+        let property = StartupCalculatedProperty {
+            property_iri: "test:computed".into(),
+            domains: vec!["test:Class".into()],
+            property_label: "Computed".into(),
+        };
+        triple(
+            &conn,
+            &property.property_iri,
+            "foundation:formula",
+            None,
+            Some("{{test:value}}"),
+        );
+        triple(
+            &conn,
+            &property.property_iri,
+            "rdfs:domain",
+            Some("test:Class"),
+            None,
+        );
+        for index in 0..(STARTUP_RECALC_PAGE_SIZE + 2) {
+            triple(
+                &conn,
+                &format!("test:instance-{index:03}"),
+                "rdf:type",
+                Some("test:Class"),
+                None,
+            );
+        }
+
+        let first_page = startup_missing_jobs_page(&conn, &property, "test:Class").unwrap();
+        assert_eq!(first_page.len(), STARTUP_RECALC_PAGE_SIZE);
+        for job in &first_page {
+            triple(
+                &conn,
+                job.instance_iri.as_deref().unwrap(),
+                &property.property_iri,
+                None,
+                Some("0"),
+            );
+        }
+
+        let second_page = startup_missing_jobs_page(&conn, &property, "test:Class").unwrap();
+        assert_eq!(second_page.len(), 2);
+        assert_ne!(
+            first_page
+                .iter()
+                .map(|job| job.instance_iri.as_deref().unwrap())
+                .collect::<HashSet<_>>(),
+            second_page
+                .iter()
+                .map(|job| job.instance_iri.as_deref().unwrap())
+                .collect::<HashSet<_>>(),
+            "requerying the first missing page after persistence must make progress without offset skips"
+        );
+    }
+
+    #[test]
     fn formula_progress_serializes_source_correlation_in_camel_case() {
         let event = FormulaProgressEvent {
             job_id: "job".to_string(),
@@ -1902,17 +3974,47 @@ mod tests {
             property_label: "Total".to_string(),
             class_iri: "foundation:Account".to_string(),
             class_label: "Account".to_string(),
-            percent: 50,
+            percent: Some(50),
             status: "running".to_string(),
+            error: None,
             source_entity_iri: Some("foundation:Conversation_1".to_string()),
             source_update_id: Some("foundation:Conversation_1@42".to_string()),
             source_tx: Some(42),
-        };
+            startup_batch_id: None,
+            startup_total_work: None,
+            startup_batch_terminal: None,
+};
         let payload = serde_json::to_value(event).unwrap();
 
         assert_eq!(payload["sourceEntityIri"], "foundation:Conversation_1");
         assert_eq!(payload["sourceUpdateId"], "foundation:Conversation_1@42");
         assert_eq!(payload["sourceTx"], 42);
+        assert_eq!(payload["percent"], 50);
+        assert!(payload.get("error").is_none());
+    }
+
+    #[test]
+    fn formula_progress_can_be_indeterminate_and_report_terminal_failure() {
+        let event = FormulaProgressEvent {
+            job_id: "job".to_string(),
+            property_iri: "foundation:total".to_string(),
+            property_label: "Total".to_string(),
+            class_iri: "foundation:Account".to_string(),
+            class_label: "Account".to_string(),
+            percent: None,
+            status: "failed".to_string(),
+            error: Some("Calculation failed".to_string()),
+            source_entity_iri: None,
+            source_update_id: None,
+            source_tx: None,
+            startup_batch_id: None,
+            startup_total_work: None,
+            startup_batch_terminal: None,
+};
+        let payload = serde_json::to_value(event).unwrap();
+        assert!(payload.get("percent").is_none());
+        assert_eq!(payload["status"], "failed");
+        assert_eq!(payload["error"], "Calculation failed");
     }
 
     #[tokio::test]
@@ -1923,6 +4025,8 @@ mod tests {
         let (failed_tx, failed_rx) = oneshot::channel();
         let worker = FormulaWorker {
             sender,
+            pending_commands: Mutex::new(VecDeque::new()),
+            recovery_requested: AtomicBool::new(false),
             waiters: Mutex::new(HashMap::from([(31, cancelled_tx), (32, failed_tx)])),
             remaining_jobs: Mutex::new(HashMap::from([(31, 1), (32, 1)])),
             next_barrier_id: AtomicU64::new(1),
@@ -2001,6 +4105,144 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].instance_iri.as_deref(), Some("inst:parent"));
         assert_eq!(jobs[0].property_iri, "p:total");
+    }
+
+    #[test]
+    fn initial_relation_change_enqueues_count_for_related_owner() {
+        let conn = setup_test_db();
+        let formula = r#"CONTAR({{test:scope}}) FILTER {"filters":[{"propertyIri":"test:kind","operator":"eq","value":"message"},{"propertyIri":"test:status","operator":"neq","value":"test:skipped"}]}"#;
+        let insert_iri = |subject: &str, predicate: &str, object: &str| {
+            conn.execute(
+                "INSERT INTO triples (subject,predicate,object,object_type,origin_id,tx,created_at,retracted,is_current) VALUES (?1,?2,?3,'iri',1,1,0,0,1)",
+                rusqlite::params![subject, predicate, object],
+            )
+            .unwrap();
+        };
+        let insert_literal = |subject: &str, predicate: &str, value: &str| {
+            conn.execute(
+                "INSERT INTO triples (subject,predicate,object_value,object_type,origin_id,tx,created_at,retracted,is_current) VALUES (?1,?2,?3,'literal',1,1,0,0,1)",
+                rusqlite::params![subject, predicate, value],
+            )
+            .unwrap();
+        };
+        insert_iri("test:pendingCount", "rdfs:domain", "test:ImportScope");
+        insert_literal("test:pendingCount", "foundation:aggregation", formula);
+        insert_iri("test:scope", "rdfs:domain", "test:RawEvent");
+        insert_iri("test:scope", "rdfs:range", "test:ImportScope");
+        insert_iri("test:import", "rdf:type", "test:ImportScope");
+        insert_iri("test:event", "rdf:type", "test:RawEvent");
+        insert_iri("test:event", "test:scope", "test:import");
+        insert_iri("test:rawCount", "rdfs:domain", "test:RawEvent");
+        insert_literal(
+            "test:rawCount",
+            "foundation:aggregation",
+            "CONTAR({{test:scope}})",
+        );
+
+        let jobs = collect_instance_recalc_job_intents(&conn, "test:event", "test:scope", None);
+        assert!(
+            jobs.iter().any(|job| {
+                job.property_iri == "test:pendingCount"
+                    && job.instance_iri.as_deref() == Some("test:import")
+            }),
+            "initial relation must enqueue the owner's filtered count: {jobs:?}"
+        );
+
+        let class_jobs = collect_instance_recalc_job_intents(&conn, "test:event", "rdf:type", None);
+        assert!(
+            class_jobs.iter().any(|job| {
+                job.property_iri == "test:rawCount"
+                    && job.instance_iri.as_deref() == Some("test:event")
+            }),
+            "new type membership must initialize calculated properties: {class_jobs:?}"
+        );
+    }
+
+    fn insert_test_fact(
+        conn: &Connection,
+        tx: i64,
+        subject: &str,
+        predicate: &str,
+        object: &str,
+        retracted: bool,
+    ) {
+        conn.execute(
+            "INSERT INTO triples (subject, predicate, object, object_type, tx, retracted, is_current) VALUES (?1, ?2, ?3, 'iri', ?4, ?5, ?6)",
+            rusqlite::params![subject, predicate, object, tx, retracted, !retracted],
+        )
+        .unwrap();
+    }
+
+    fn setup_inverse_count_transfer() -> Connection {
+        let conn = setup_test_db();
+        // Owner entities must exist so the scheduler can enqueue their calculations.
+        insert_test_fact(&conn, 0, "test:owner_a", "rdf:type", "test:Owner", false);
+        insert_test_fact(&conn, 0, "test:owner_b", "rdf:type", "test:Owner", false);
+        insert_test_fact(&conn, 0, "test:item", "rdf:type", "test:Item", false);
+        insert_test_fact(&conn, 0, "test:total", "rdfs:domain", "test:Owner", false);
+        insert_test_fact(&conn, 0, "test:items", "rdfs:domain", "test:Item", false);
+        conn.execute(
+            "INSERT INTO triples (subject, predicate, object_value, object_type, tx) VALUES ('test:total', 'foundation:aggregation', 'CONTAR({{test:items}})', 'literal', 0)",
+            [],
+        )
+        .unwrap();
+
+        // Snapshot 1: item belongs to A. Snapshot 2: it was removed from A and added to B.
+        insert_test_fact(&conn, 1, "test:item", "test:items", "test:owner_a", false);
+        insert_test_fact(&conn, 2, "test:item", "test:items", "test:owner_a", true);
+        insert_test_fact(&conn, 2, "test:item", "test:items", "test:owner_b", false);
+        conn
+    }
+
+    #[test]
+    fn inverse_count_relation_change_schedules_old_and_new_owners_once() {
+        let conn = setup_inverse_count_transfer();
+
+        let intents =
+            collect_instance_recalc_job_intents(&conn, "test:item", "test:items", Some((1, 2)));
+        let mut owners = intents
+            .iter()
+            .filter(|intent| intent.property_iri == "test:total")
+            .filter_map(|intent| intent.instance_iri.as_deref())
+            .collect::<Vec<_>>();
+        owners.sort_unstable();
+
+        assert_eq!(owners, vec!["test:owner_a", "test:owner_b"]);
+    }
+
+    #[test]
+    fn inverse_count_relation_removal_schedules_old_owner_and_noop_is_deduplicated() {
+        let conn = setup_test_db();
+        insert_test_fact(&conn, 0, "test:owner_a", "rdf:type", "test:Owner", false);
+        insert_test_fact(&conn, 0, "test:item", "rdf:type", "test:Item", false);
+        insert_test_fact(&conn, 0, "test:total", "rdfs:domain", "test:Owner", false);
+        insert_test_fact(&conn, 0, "test:items", "rdfs:domain", "test:Item", false);
+        conn.execute(
+            "INSERT INTO triples (subject, predicate, object_value, object_type, tx) VALUES ('test:total', 'foundation:aggregation', 'CONTAR({{test:items}})', 'literal', 0)",
+            [],
+        )
+        .unwrap();
+        insert_test_fact(&conn, 1, "test:item", "test:items", "test:owner_a", false);
+        insert_test_fact(&conn, 2, "test:item", "test:items", "test:owner_a", true);
+
+        let intents =
+            collect_instance_recalc_job_intents(&conn, "test:item", "test:items", Some((1, 2)));
+        let owners = intents
+            .iter()
+            .filter(|intent| intent.property_iri == "test:total")
+            .filter_map(|intent| intent.instance_iri.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(owners, vec!["test:owner_a"]);
+
+        // Retrying the same committed write range schedules each surviving owner only once.
+        let repeated =
+            collect_instance_recalc_job_intents(&conn, "test:item", "test:items", Some((2, 2)));
+        let repeated_owners = repeated
+            .iter()
+            .filter(|intent| intent.property_iri == "test:total")
+            .filter_map(|intent| intent.instance_iri.as_deref())
+            .collect::<Vec<_>>();
+        assert!(repeated_owners.is_empty());
     }
 
     fn triple(

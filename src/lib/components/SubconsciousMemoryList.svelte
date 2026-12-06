@@ -1,6 +1,5 @@
 <script lang="ts">
 	import { modal } from '#lib/stores/modal';
-	import { Button } from '#lib/components/ui/button';
 	import type { SubconsciousEntity } from '#lib/stores/modal';
 
 	let {
@@ -29,7 +28,12 @@
 		<div class="memory-section-label">CONTEXTO RELEVANTE</div>
 		{#each relevant as entity (entity.iri)}
 			<div class="entity-group">
-				<div class="entity-anchor">
+				<button
+					type="button"
+					class="entity-anchor hover-corners"
+					aria-label="Abrir {entity.label}"
+					onclick={() => handleOpenEntity(entity.iri)}
+				>
 					<span
 						class="entity-anchor-label"
 						title={entity.iri}
@@ -38,15 +42,7 @@
 						"{entity.label}"
 						<span class="entity-type-badge">{entity.type_label}</span>
 					</span>
-					<Button
-						variant="ghost"
-						class="open-entity-btn"
-						onclick={() => handleOpenEntity(entity.iri)}
-						aria-label="Abrir {entity.label}"
-					>
-						<span class="material-symbols-outlined open-entity-icon open-widget-icon">open_in_new</span>
-					</Button>
-				</div>
+				</button>
 				{#if entity.property_hits?.length > 0}
 					<div class="property-hits">
 						{#each entity.property_hits as hit, i (`${entity.iri}|${hit.prop_iri}|${i}`)}
@@ -70,7 +66,12 @@
 		<div class="memory-section-label open-loops-label">OPEN LOOPS</div>
 		{#each openLoops as entity (entity.iri)}
 			<div class="entity-group">
-				<div class="entity-anchor">
+				<button
+					type="button"
+					class="entity-anchor hover-corners"
+					aria-label="Abrir {entity.label}"
+					onclick={() => handleOpenEntity(entity.iri)}
+				>
 					<span
 						class="entity-anchor-label"
 						title={entity.iri}
@@ -80,15 +81,7 @@
 						<span class="entity-type-badge">{entity.type_label}</span>
 						<span class="open-loop-tag">aberto</span>
 					</span>
-					<Button
-						variant="ghost"
-						class="open-entity-btn"
-						onclick={() => handleOpenEntity(entity.iri)}
-						aria-label="Abrir {entity.label}"
-					>
-						<span class="material-symbols-outlined open-entity-icon open-widget-icon">open_in_new</span>
-					</Button>
-				</div>
+				</button>
 				{#if entity.property_hits?.length > 0}
 					<div class="property-hits">
 						{#each entity.property_hits as hit, i (`${entity.iri}|${hit.prop_iri}|${i}`)}
@@ -147,12 +140,27 @@
 	}
 
 	.entity-anchor {
+		position: relative;
+		width: 100%;
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
 		gap: 6px;
 		padding: 3px 4px 3px 0;
+		border: 0;
 		border-radius: var(--radius);
+		background: transparent;
+		color: inherit;
+		text-align: left;
+		font: inherit;
+		cursor: pointer;
+	}
+
+	.entity-anchor:hover { background: var(--color-action-hover-surface); }
+
+	.entity-anchor:focus-visible {
+		outline: var(--size-hud-frame-line) solid var(--color-selection);
+		outline-offset: 2px;
 	}
 
 	.entity-anchor-label {
@@ -162,7 +170,7 @@
 		font-size: 12px;
 		font-weight: 600;
 		color: var(--color-neutral-active);
-		cursor: default;
+		cursor: inherit;
 		flex: 1;
 		min-width: 0;
 	}
@@ -187,27 +195,6 @@
 		padding: 1px 6px;
 		white-space: nowrap;
 		flex-shrink: 0;
-	}
-
-	:global([data-slot="button"].open-entity-btn) {
-		width: var(--size-action-target-min);
-		height: var(--size-action-target-min);
-		min-width: var(--size-action-target-min);
-		padding: 0;
-		flex-shrink: 0;
-		color: var(--color-neutral-disabled);
-		display: flex;
-		align-items: center;
-		justify-content: center;
-	}
-
-	:global([data-slot="button"].open-entity-btn:hover) {
-		color: var(--color-action-hover);
-		background: color-mix(in srgb, var(--color-action) 12%, transparent);
-	}
-
-	.open-entity-icon {
-		font-size: 13px;
 	}
 
 	.property-hits {

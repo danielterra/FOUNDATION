@@ -137,6 +137,19 @@ impl LiveTransform<'_> {
             let raw =
                 store::persist_live_raw_event(self.executor, job.clone(), self.scope.to_owned())
                     .await?;
+            if info.source.chat.to_string() != "status@broadcast" {
+                if let Some(message) = MessageUtils::unpad_message_ref(
+                    &envelope.notification.plaintext,
+                    envelope.notification.padding_version,
+                )
+                .ok()
+                .and_then(|plaintext| wa::Message::decode_from_slice(plaintext).ok())
+                {
+                    if !supports_non_message(&[], &message, false) {
+                        store::classify_live_raw_message(self.executor, raw.clone()).await?;
+                    }
+                }
+            }
             let applied_group_distribution = info.source.is_group
                 && MessageUtils::unpad_message_ref(
                     &envelope.notification.plaintext,
@@ -227,25 +240,53 @@ impl LiveTransform<'_> {
                     target,
                 }
             } else if let Some(update) = supported_encrypted_event_response(&message) {
-                let target = reaction_target(update.event_creation_message_key.as_option()
-                    .ok_or("RAW event target missing")?, &chat).ok_or("RAW event target invalid")?;
-                let (target, response) = self.decrypt_event_response(store::EncryptedRawEventResponse {
-                    target, responder: identity.sender, from_me: info.source.is_from_me,
-                    id: identity.message_id, encrypted: update.clone(),
-                }).await?;
+                let target = reaction_target(
+                    update
+                        .event_creation_message_key
+                        .as_option()
+                        .ok_or("RAW event target missing")?,
+                    &chat,
+                )
+                .ok_or("RAW event target invalid")?;
+                let (target, response) = self
+                    .decrypt_event_response(store::EncryptedRawEventResponse {
+                        target,
+                        responder: identity.sender,
+                        from_me: info.source.is_from_me,
+                        id: identity.message_id,
+                        encrypted: update.clone(),
+                    })
+                    .await?;
                 LiveNonMessage::EventResponse { target, response }
             } else if let Some(update) = supported_encrypted_vote(&message) {
-                let target = reaction_target(update.poll_creation_message_key.as_option().ok_or("RAW poll target missing")?, &chat)
-                    .ok_or("RAW poll target invalid")?;
-                let (target, vote) = self.decrypt_poll_vote(store::EncryptedRawPollVote {
-                    target, voter: identity.sender, from_me: info.source.is_from_me, id: identity.message_id,
-                    sent_at_ms: update.sender_timestamp_ms,
-                    encrypted: update.vote.as_option().ok_or("RAW poll ciphertext missing")?.clone(),
-                }).await?;
+                let target = reaction_target(
+                    update
+                        .poll_creation_message_key
+                        .as_option()
+                        .ok_or("RAW poll target missing")?,
+                    &chat,
+                )
+                .ok_or("RAW poll target invalid")?;
+                let (target, vote) = self
+                    .decrypt_poll_vote(store::EncryptedRawPollVote {
+                        target,
+                        voter: identity.sender,
+                        from_me: info.source.is_from_me,
+                        id: identity.message_id,
+                        sent_at_ms: update.sender_timestamp_ms,
+                        encrypted: update
+                            .vote
+                            .as_option()
+                            .ok_or("RAW poll ciphertext missing")?
+                            .clone(),
+                    })
+                    .await?;
                 LiveNonMessage::PollVote { target, vote }
             } else if let Some(protocol) = supported_protocol(&message) {
                 LiveNonMessage::Protocol(store::RawProtocolEffect {
-                    protocol: protocol.clone(), chat, actor: identity.sender,
+                    protocol: protocol.clone(),
+                    chat,
+                    actor: identity.sender,
                     from_me: info.source.is_from_me,
                 })
             } else {
@@ -291,11 +332,22 @@ impl LiveTransform<'_> {
             stanza: None,
         };
         if inbound.info.source.chat.to_string() == "status@broadcast" {
-            let mut status = super::normalize_live_status(&inbound).ok_or("Live RAW status cannot be normalized")?;
-            if status.media.is_none() { status.raw_payload = None; }
-            return store::persist_verified_live_status(self.executor, event, scope, status, context).await;
+            let mut status = super::normalize_live_status(&inbound)
+                .ok_or("Live RAW status cannot be normalized")?;
+            if status.media.is_none() {
+                status.raw_payload = None;
+            }
+            return store::persist_verified_live_status(
+                self.executor,
+                event,
+                scope,
+                status,
+                context,
+            )
+            .await;
         }
-        let mut message = super::normalize_live_message(&inbound).ok_or("Live RAW content cannot be normalized")?;
+        let mut message = super::normalize_live_message(&inbound)
+            .ok_or("Live RAW content cannot be normalized")?;
         let structured = supported_structured_message(inbound.message.as_ref());
         let temporary = protected_temporary_kind(inbound.message.as_ref());
         if let Some(kind) = temporary {
@@ -315,9 +367,12 @@ impl LiveTransform<'_> {
                 message.content = caption.into();
             }
         }
-        if temporary.is_none() && structured.is_none() && message.media.is_none()
+        if temporary.is_none()
+            && structured.is_none()
+            && message.media.is_none()
             && store::album_association(inbound.message.as_ref())?.is_none()
-            && store::supported_message_context(inbound.message.as_ref())?.is_none() {
+            && store::supported_message_context(inbound.message.as_ref())?.is_none()
+        {
             message.raw_payload = None;
         }
         message.direction_observed = Some(message.sender_is_self);
@@ -325,74 +380,151 @@ impl LiveTransform<'_> {
     }
 
     pub(super) async fn decrypt_event_response(
-        &self, input: store::EncryptedRawEventResponse,
+        &self,
+        input: store::EncryptedRawEventResponse,
     ) -> Result<(store::HistoryReactionTarget, store::RawEventResponse), String> {
-        if !self.account_is_current() { return Err("WhatsApp account changed".into()); }
+        if !self.account_is_current() {
+            return Err("WhatsApp account changed".into());
+        }
         decrypt_scoped_event_response(self.client, self.backend, self.scope, input).await
     }
 
     pub(super) async fn decrypt_poll_vote(
-        &self, input: store::EncryptedRawPollVote,
+        &self,
+        input: store::EncryptedRawPollVote,
     ) -> Result<(store::HistoryReactionTarget, store::RawPollVote), String> {
-        if !self.account_is_current() { return Err("WhatsApp account changed".into()); }
+        if !self.account_is_current() {
+            return Err("WhatsApp account changed".into());
+        }
         decrypt_scoped_poll_vote(self.client, self.backend, self.scope, input).await
     }
 }
 
 pub(crate) async fn decrypt_scoped_event_response(
-    client: &whatsapp_rust::Client, backend: &store::OntologyWhatsAppBackend, scope: &str,
+    client: &whatsapp_rust::Client,
+    backend: &store::OntologyWhatsAppBackend,
+    scope: &str,
     mut input: store::EncryptedRawEventResponse,
 ) -> Result<(store::HistoryReactionTarget, store::RawEventResponse), String> {
     let jid = |value: &str| {
-        if value == "self" { client.pn().ok_or("RAW event account unavailable") }
-        else { value.parse::<whatsapp_rust::Jid>().map_err(|_| "RAW event participant invalid") }
+        if value == "self" {
+            client.pn().ok_or("RAW event account unavailable")
+        } else {
+            value
+                .parse::<whatsapp_rust::Jid>()
+                .map_err(|_| "RAW event participant invalid")
+        }
     };
     let creator = jid(&input.target.participant)?.to_non_ad_string();
     let responder = jid(&input.responder)?.to_non_ad_string();
     input.target.participant = creator.clone();
-    let secret = backend.get_scoped_event_secret(scope.to_owned(), input.target.clone(), creator.clone()).await?;
+    let secret = backend
+        .get_scoped_event_secret(scope.to_owned(), input.target.clone(), creator.clone())
+        .await?;
     let data = whatsapp_rust::wacore::event::decrypt_event_response_with_secret(
-        input.encrypted.enc_payload.as_deref().ok_or("RAW event response ciphertext missing")?,
-        input.encrypted.enc_iv.as_deref().ok_or("RAW event response nonce missing")?,
-        &secret, &input.target.message_id, &creator, &responder,
-    ).map_err(|_| "RAW event response authentication failed")?;
-    Ok((input.target, store::RawEventResponse {
-        id: input.id, sender: responder, from_me: input.from_me, data,
-    }))
+        input
+            .encrypted
+            .enc_payload
+            .as_deref()
+            .ok_or("RAW event response ciphertext missing")?,
+        input
+            .encrypted
+            .enc_iv
+            .as_deref()
+            .ok_or("RAW event response nonce missing")?,
+        &secret,
+        &input.target.message_id,
+        &creator,
+        &responder,
+    )
+    .map_err(|_| "RAW event response authentication failed")?;
+    Ok((
+        input.target,
+        store::RawEventResponse {
+            id: input.id,
+            sender: responder,
+            from_me: input.from_me,
+            data,
+        },
+    ))
 }
 
 pub(crate) async fn decrypt_scoped_poll_vote(
-    client: &whatsapp_rust::Client, backend: &store::OntologyWhatsAppBackend, scope: &str,
+    client: &whatsapp_rust::Client,
+    backend: &store::OntologyWhatsAppBackend,
+    scope: &str,
     mut input: store::EncryptedRawPollVote,
 ) -> Result<(store::HistoryReactionTarget, store::RawPollVote), String> {
     let jid = |value: &str| {
-        if value == "self" { client.pn().ok_or("RAW poll account unavailable") }
-        else { value.parse().map_err(|_| "RAW poll participant invalid") }
+        if value == "self" {
+            client.pn().ok_or("RAW poll account unavailable")
+        } else {
+            value.parse().map_err(|_| "RAW poll participant invalid")
+        }
     };
     let creator = jid(&input.target.participant)?;
     let voter = jid(&input.voter)?;
     input.target.participant = creator.to_string();
-    let secret = backend.get_scoped_poll_secret(scope.to_owned(), input.target.clone(), creator.to_string()).await?;
+    let secret = backend
+        .get_scoped_poll_secret(scope.to_owned(), input.target.clone(), creator.to_string())
+        .await?;
     let ciphertext = whatsapp_rust::wacore::poll::PollVoteCiphertext {
-        enc_payload: input.encrypted.enc_payload.as_deref().ok_or("RAW poll ciphertext unavailable")?,
-        enc_iv: input.encrypted.enc_iv.as_deref().ok_or("RAW poll nonce unavailable")?,
+        enc_payload: input
+            .encrypted
+            .enc_payload
+            .as_deref()
+            .ok_or("RAW poll ciphertext unavailable")?,
+        enc_iv: input
+            .encrypted
+            .enc_iv
+            .as_deref()
+            .ok_or("RAW poll nonce unavailable")?,
     };
-    let options = client.polls().decrypt_vote(ciphertext, &secret, &input.target.message_id, &creator, &voter)
-        .await.map_err(|_| "RAW poll vote could not be decrypted")?;
-    Ok((input.target, store::RawPollVote {
-        id: input.id, voter: input.voter, from_me: input.from_me, sent_at_ms: input.sent_at_ms, options,
-    }))
+    let options = client
+        .polls()
+        .decrypt_vote(
+            ciphertext,
+            &secret,
+            &input.target.message_id,
+            &creator,
+            &voter,
+        )
+        .await
+        .map_err(|_| "RAW poll vote could not be decrypted")?;
+    Ok((
+        input.target,
+        store::RawPollVote {
+            id: input.id,
+            voter: input.voter,
+            from_me: input.from_me,
+            sent_at_ms: input.sent_at_ms,
+            options,
+        },
+    ))
 }
 
 pub(super) fn supported_media(message: &wa::Message) -> Option<(&'static str, &wa::Message)> {
-    if message.image_message.as_option().is_some_and(|media| media.view_once == Some(true))
-        || message.video_message.as_option().is_some_and(|media| media.view_once == Some(true))
-        || message.audio_message.as_option().is_some_and(|media| media.view_once == Some(true))
-        || super::audio_sticker_parts(message).is_some_and(|(_, audio)| audio.view_once == Some(true))
+    if message
+        .image_message
+        .as_option()
+        .is_some_and(|media| media.view_once == Some(true))
+        || message
+            .video_message
+            .as_option()
+            .is_some_and(|media| media.view_once == Some(true))
+        || message
+            .audio_message
+            .as_option()
+            .is_some_and(|media| media.view_once == Some(true))
+        || super::audio_sticker_parts(message)
+            .is_some_and(|(_, audio)| audio.view_once == Some(true))
     {
         return None;
     }
-    let mut only = wa::Message { message_context_info: message.message_context_info.clone(), ..Default::default() };
+    let mut only = wa::Message {
+        message_context_info: message.message_context_info.clone(),
+        ..Default::default()
+    };
     let (kind, contents) = if message.image_message.is_set() {
         only.image_message = message.image_message.clone();
         ("imageMessage", message)
@@ -407,7 +539,14 @@ pub(super) fn supported_media(message: &wa::Message) -> Option<(&'static str, &w
         ("documentMessage", message)
     } else if message.sticker_message.is_set() {
         only.sticker_message = message.sticker_message.clone();
-        (if super::audio_sticker_parts(message).is_some() { "audioStickerMessage" } else { "stickerMessage" }, message)
+        (
+            if super::audio_sticker_parts(message).is_some() {
+                "audioStickerMessage"
+            } else {
+                "stickerMessage"
+            },
+            message,
+        )
     } else if let Some(wrapper) = message.associated_child_message.as_option() {
         let inner = wrapper.message.as_option()?;
         let (kind, contents) = supported_media(inner)?;
@@ -421,17 +560,27 @@ pub(super) fn supported_media(message: &wa::Message) -> Option<(&'static str, &w
         (kind, contents)
     } else if let Some(wrapper) = message.document_with_caption_message.as_option() {
         let inner = wrapper.message.as_option()?;
-        if !inner.document_message.is_set() || supported_media(inner).is_none() { return None; }
+        if !inner.document_message.is_set() || supported_media(inner).is_none() {
+            return None;
+        }
         only.document_with_caption_message = message.document_with_caption_message.clone();
         ("documentMessage", inner)
     } else if let Some(wrapper) = message.lottie_sticker_message.as_option() {
         let inner = wrapper.message.as_option()?;
-        if !inner.sticker_message.is_set() || supported_media(inner).is_none() { return None; }
+        if !inner.sticker_message.is_set() || supported_media(inner).is_none() {
+            return None;
+        }
         only.lottie_sticker_message = message.lottie_sticker_message.clone();
         ("lottieStickerMessage", message)
     } else if super::audio_sticker_parts(message).is_some() {
-        let inner = message.audio_sticker_message.as_option()?.message.as_option()?;
-        if supported_media(inner).is_none() { return None; }
+        let inner = message
+            .audio_sticker_message
+            .as_option()?
+            .message
+            .as_option()?;
+        if supported_media(inner).is_none() {
+            return None;
+        }
         only.audio_sticker_message = message.audio_sticker_message.clone();
         ("audioStickerMessage", message)
     } else {
@@ -439,40 +588,56 @@ pub(super) fn supported_media(message: &wa::Message) -> Option<(&'static str, &w
     };
     (only.encode_to_vec() == message.encode_to_vec()
         && store::supported_message_context(message).is_ok())
-        .then_some((kind, contents))
+    .then_some((kind, contents))
 }
 
 pub(crate) fn protected_temporary_kind(message: &wa::Message) -> Option<&'static str> {
-    let mut only = wa::Message { message_context_info: message.message_context_info.clone(), ..Default::default() };
+    let mut only = wa::Message {
+        message_context_info: message.message_context_info.clone(),
+        ..Default::default()
+    };
     let mut current = message;
     let mut wrapped_view_once = false;
     let mut ephemeral = false;
     for _ in 0..4 {
-        let mut witness = wa::Message { message_context_info: current.message_context_info.clone(), ..Default::default() };
+        let mut witness = wa::Message {
+            message_context_info: current.message_context_info.clone(),
+            ..Default::default()
+        };
         let inner = if let Some(wrapper) = current.ephemeral_message.as_option() {
-            if ephemeral { return None; }
+            if ephemeral {
+                return None;
+            }
             ephemeral = true;
             witness.ephemeral_message = current.ephemeral_message.clone();
             wrapper.message.as_option()?
         } else if let Some(wrapper) = current.view_once_message.as_option() {
-            if wrapped_view_once { return None; }
+            if wrapped_view_once {
+                return None;
+            }
             wrapped_view_once = true;
             witness.view_once_message = current.view_once_message.clone();
             wrapper.message.as_option()?
         } else if let Some(wrapper) = current.view_once_message_v2.as_option() {
-            if wrapped_view_once { return None; }
+            if wrapped_view_once {
+                return None;
+            }
             wrapped_view_once = true;
             witness.view_once_message_v2 = current.view_once_message_v2.clone();
             wrapper.message.as_option()?
         } else if let Some(wrapper) = current.view_once_message_v2_extension.as_option() {
-            if wrapped_view_once { return None; }
+            if wrapped_view_once {
+                return None;
+            }
             wrapped_view_once = true;
             witness.view_once_message_v2_extension = current.view_once_message_v2_extension.clone();
             wrapper.message.as_option()?
         } else {
             break;
         };
-        if witness.encode_to_vec() != current.encode_to_vec() { return None; }
+        if witness.encode_to_vec() != current.encode_to_vec() {
+            return None;
+        }
         current = inner;
     }
     only.message_context_info = current.message_context_info.clone();
@@ -495,12 +660,16 @@ pub(crate) fn protected_temporary_kind(message: &wa::Message) -> Option<&'static
         return None;
     };
     let context = store::supported_message_context(message).ok()?;
-    if only.encode_to_vec() != current.encode_to_vec() || (wrapped_view_once && media_view_once == Some(false)) {
+    if only.encode_to_vec() != current.encode_to_vec()
+        || (wrapped_view_once && media_view_once == Some(false))
+    {
         return None;
     }
     if wrapped_view_once || media_view_once == Some(true) {
         Some("viewOnceMessage")
-    } else if ephemeral || context.is_some_and(|context| context.expiration.is_some_and(|seconds| seconds > 0)) {
+    } else if ephemeral
+        || context.is_some_and(|context| context.expiration.is_some_and(|seconds| seconds > 0))
+    {
         Some("ephemeralMessage")
     } else {
         None
@@ -508,13 +677,17 @@ pub(crate) fn protected_temporary_kind(message: &wa::Message) -> Option<&'static
 }
 
 pub(crate) fn supported_structured_message(message: &wa::Message) -> Option<&'static str> {
-    let mut only = wa::Message { message_context_info: message.message_context_info.clone(), ..Default::default() };
+    let mut only = wa::Message {
+        message_context_info: message.message_context_info.clone(),
+        ..Default::default()
+    };
     macro_rules! candidate {
         ($field:ident, $name:literal) => {
             if message.$field.is_set() {
                 only.$field = message.$field.clone();
                 return (only.encode_to_vec() == message.encode_to_vec()
-                    && store::supported_message_context(message).is_ok()).then_some($name);
+                    && store::supported_message_context(message).is_ok())
+                .then_some($name);
             }
         };
     }
@@ -537,23 +710,40 @@ pub(crate) fn supported_structured_message(message: &wa::Message) -> Option<&'st
     candidate!(order_message, "orderMessage");
     candidate!(request_payment_message, "requestPaymentMessage");
     candidate!(send_payment_message, "sendPaymentMessage");
-    candidate!(cancel_payment_request_message, "cancelPaymentRequestMessage");
-    candidate!(decline_payment_request_message, "declinePaymentRequestMessage");
+    candidate!(
+        cancel_payment_request_message,
+        "cancelPaymentRequestMessage"
+    );
+    candidate!(
+        decline_payment_request_message,
+        "declinePaymentRequestMessage"
+    );
     candidate!(payment_invite_message, "paymentInviteMessage");
     candidate!(album_message, "albumMessage");
     None
 }
 
 pub(crate) fn supports_domain(raw: &[u8], message: &wa::Message, status: bool) -> bool {
-    if raw != message.encode_to_vec() { return false; }
-    if !status && protected_temporary_kind(message).is_some() { return true; }
-    if supports_text(raw, message, false) {
-        return !status || store::supported_message_context(message).is_ok_and(|context| context.is_none());
+    if raw != message.encode_to_vec() {
+        return false;
     }
-    if !status && supported_structured_message(message).is_some() { return true; }
-    supported_media(message).is_some_and(|(kind, _)| !status ||
-        matches!(kind, "imageMessage" | "videoMessage" | "audioMessage" | "documentMessage")
-        && store::supported_message_context(message).is_ok_and(|context| context.is_none()))
+    if !status && protected_temporary_kind(message).is_some() {
+        return true;
+    }
+    if supports_text(raw, message, false) {
+        return !status
+            || store::supported_message_context(message).is_ok_and(|context| context.is_none());
+    }
+    if !status && supported_structured_message(message).is_some() {
+        return true;
+    }
+    supported_media(message).is_some_and(|(kind, _)| {
+        !status
+            || matches!(
+                kind,
+                "imageMessage" | "videoMessage" | "audioMessage" | "documentMessage"
+            ) && store::supported_message_context(message).is_ok_and(|context| context.is_none())
+    })
 }
 
 fn supports_non_message(_: &[u8], message: &wa::Message, status: bool) -> bool {
@@ -571,7 +761,12 @@ fn supports_non_message(_: &[u8], message: &wa::Message, status: bool) -> bool {
                 ..Default::default()
             }
             .encode_to_vec();
-    reaction || supported_call_log(message).is_some() || supported_encrypted_event_response(message).is_some() || supported_encrypted_vote(message).is_some() || supported_protocol(message).is_some() || is_operational_message(message)
+    reaction
+        || supported_call_log(message).is_some()
+        || supported_encrypted_event_response(message).is_some()
+        || supported_encrypted_vote(message).is_some()
+        || supported_protocol(message).is_some()
+        || is_operational_message(message)
 }
 
 pub(super) fn supported_call_log(message: &wa::Message) -> Option<HistoryEventData> {
@@ -589,10 +784,14 @@ pub(super) fn supported_call_log(message: &wa::Message) -> Option<HistoryEventDa
         outcome: call.call_outcome.map(|value| value as i32),
         duration_seconds: call.duration_secs,
         call_type: call.call_type.map(|value| value as i32),
-        participants: call.participants.iter().map(|participant| store::HistoryCallParticipant {
-            jid: participant.jid.clone(),
-            outcome: participant.call_outcome.map(|value| value as i32),
-        }).collect(),
+        participants: call
+            .participants
+            .iter()
+            .map(|participant| store::HistoryCallParticipant {
+                jid: participant.jid.clone(),
+                outcome: participant.call_outcome.map(|value| value as i32),
+            })
+            .collect(),
     })
 }
 
@@ -602,48 +801,85 @@ pub(super) fn supported_encrypted_event_response(
     let update = message.enc_event_response_message.as_option()?;
     if !update.event_creation_message_key.is_set()
         || update.enc_iv.as_ref().is_none_or(|value| value.len() != 12)
-        || update.enc_payload.as_ref().is_none_or(|value| !(16..=64 * 1024).contains(&value.len()))
-    { return None; }
-    (wa::Message { enc_event_response_message: message.enc_event_response_message.clone(),
-        message_context_info: message.message_context_info.clone(), ..Default::default() }
-        .encode_to_vec() == message.encode_to_vec()).then_some(update)
+        || update
+            .enc_payload
+            .as_ref()
+            .is_none_or(|value| !(16..=64 * 1024).contains(&value.len()))
+    {
+        return None;
+    }
+    (wa::Message {
+        enc_event_response_message: message.enc_event_response_message.clone(),
+        message_context_info: message.message_context_info.clone(),
+        ..Default::default()
+    }
+    .encode_to_vec()
+        == message.encode_to_vec())
+    .then_some(update)
 }
 
-pub(super) fn supported_encrypted_vote(message: &wa::Message) -> Option<&wa::message::PollUpdateMessage> {
+pub(super) fn supported_encrypted_vote(
+    message: &wa::Message,
+) -> Option<&wa::message::PollUpdateMessage> {
     let update = message.poll_update_message.as_option()?;
     let ciphertext = update.vote.as_option()?;
     if !update.poll_creation_message_key.is_set()
-        || ciphertext.enc_iv.as_ref().is_none_or(|value| value.len() != 12)
-        || ciphertext.enc_payload.as_ref().is_none_or(|value| !(16..=64 * 1024).contains(&value.len()))
-    { return None; }
-    (wa::Message { poll_update_message: message.poll_update_message.clone(),
-        message_context_info: message.message_context_info.clone(), ..Default::default() }
-        .encode_to_vec() == message.encode_to_vec()).then_some(update)
+        || ciphertext
+            .enc_iv
+            .as_ref()
+            .is_none_or(|value| value.len() != 12)
+        || ciphertext
+            .enc_payload
+            .as_ref()
+            .is_none_or(|value| !(16..=64 * 1024).contains(&value.len()))
+    {
+        return None;
+    }
+    (wa::Message {
+        poll_update_message: message.poll_update_message.clone(),
+        message_context_info: message.message_context_info.clone(),
+        ..Default::default()
+    }
+    .encode_to_vec()
+        == message.encode_to_vec())
+    .then_some(update)
 }
 pub(super) fn supported_protocol(message: &wa::Message) -> Option<&wa::message::ProtocolMessage> {
     use wa::message::protocol_message::Type;
     let protocol = message.protocol_message.as_option()?;
     let mut only = wa::message::ProtocolMessage {
-        r#type: protocol.r#type, key: protocol.key.clone(), ..Default::default()
+        r#type: protocol.r#type,
+        key: protocol.key.clone(),
+        ..Default::default()
     };
     match protocol.r#type? {
         Type::MESSAGE_EDIT => {
             let edited = protocol.edited_message.as_option()?;
             let bytes = edited.encode_to_vec();
-            if !supports_text(&bytes, edited, false) && supported_media(edited).is_none() { return None; }
+            if !supports_text(&bytes, edited, false) && supported_media(edited).is_none() {
+                return None;
+            }
             only.edited_message = protocol.edited_message.clone();
             only.timestamp_ms = protocol.timestamp_ms;
         }
         Type::GROUP_MEMBER_LABEL_CHANGE => {
             let label = protocol.member_label.as_option()?;
-            if label.label.is_none() { return None; }
+            if label.label.is_none() {
+                return None;
+            }
             only.member_label = protocol.member_label.clone();
         }
         _ => return None,
     }
     (protocol.encode_to_vec() == only.encode_to_vec()
-        && wa::Message { protocol_message: message.protocol_message.clone(), message_context_info: message.message_context_info.clone(), ..Default::default() }
-            .encode_to_vec() == message.encode_to_vec()).then_some(protocol)
+        && wa::Message {
+            protocol_message: message.protocol_message.clone(),
+            message_context_info: message.message_context_info.clone(),
+            ..Default::default()
+        }
+        .encode_to_vec()
+            == message.encode_to_vec())
+    .then_some(protocol)
 }
 
 pub(crate) fn supports_text(raw: &[u8], message: &wa::Message, status: bool) -> bool {

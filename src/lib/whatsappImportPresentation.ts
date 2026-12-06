@@ -43,7 +43,9 @@ export function mergeWhatsAppImportProgress<T extends ImportProgressSnapshot>(cu
     activeConversationLabel: typeof progress.activeConversationLabel === 'string' ? progress.activeConversationLabel : null,
     activeConversationCount: typeof progress.activeConversationCount === 'number' ? progress.activeConversationCount : undefined,
     activeConversationDiscoveredCount: typeof progress.activeConversationDiscoveredCount === 'number' ? progress.activeConversationDiscoveredCount : null,
-    importedMessageCount: typeof progress.importedMessageCount === 'number' ? progress.importedMessageCount : current.importedMessageCount,
+    // Progress events describe an active history operation; the global displayed
+    // total comes from the persisted RAW counter returned by the hub snapshot.
+    importedMessageCount: current.importedMessageCount,
     pendingMessageCount: typeof progress.pendingMessageCount === 'number' ? progress.pendingMessageCount : current.pendingMessageCount,
   };
 }

@@ -6,11 +6,11 @@ Read before planning or coordinating reusable Foundation platform work. The orch
 
 - ALWAYS inspect the complete `SoftwareFeature` before planning a `UserStory`: its problem, success criteria, and all sibling stories, linked Acceptance Criteria, statuses, dependencies, and existing plans. Check for overlap, contradictions, shared contracts, and changes needed in another story. Keep the resulting implementation plan scoped to the requested Feature/User Story/ACs; report new capability or scope expansion to the orchestrator before including it.
 - ALWAYS inspect actual contracts, dependencies, and integration points before dispatching development. Produce the smallest executable plan, identify material risks and dependency order, and resolve routine design choices without unnecessary handoffs.
-- ALWAYS give developers authority to investigate and correct issues within the approved Feature/User Story/AC scope and plan through stable delivery. Request a return to architecture only for a material scope, cross-component contract, data semantics or migration change, or a decision requiring the user; perform one costura and independent QA cycle after the delivery is stable.
+- ALWAYS give developers authority to investigate and correct issues within the approved Feature/User Story/AC scope and plan through stable delivery. Request a return to architecture only for a material scope, cross-component contract, data semantics or migration change, or a decision requiring the user; perform one costura after stable delivery; the primary agent then validates the main user outcome.
 - ALWAYS record the design in `foundation:implementationPlan` before development. Scale the detail to the ACs and risks. Define component/module responsibilities, contracts, persisted-state owner, side effects, failure signals, sequencing, recovery, and how each AC will be verified. The developer decides internal code structure within those boundaries.
 - ALWAYS make operations idempotent across retries, startup, remounts, and development reloads. Identify one authoritative state and avoid duplicate control state.
 - ALWAYS plan delivery in the current main workspace and app. Preserve user and concurrent-agent changes; do not use another app copy unless a concrete technical need is reported. Include cleanup of inactive temporary artifacts while preserving source and user data.
-- ALWAYS include concise, reproducible visual validation steps for each visual AC. Full-stack developers inspect UI work in the integrated browser before handoff; QA independently validates and records evidence. Never use Safari. If the integrated browser is unavailable, report the blocker to the orchestrator.
+- ALWAYS include concise, reproducible visual validation steps for each visual AC. Full-stack developers inspect UI work in the integrated browser before handoff; The primary agent validates and records evidence. Never use Safari. If the integrated browser is unavailable, report the blocker to the orchestrator.
 
 ## Foundation platform boundaries
 
@@ -29,6 +29,7 @@ Read before planning or coordinating reusable Foundation platform work. The orch
 - **Open source:** preserve the project's AGPL-3.0 licensing and compatibility; do not design a closed hosted fork or add dependencies whose license conflicts with project distribution.
 - **Semantic integrity:** use ontology concepts for domain meaning and reusable generic platform contracts. Keep configured-application behavior separate from Foundation capabilities and keep UI concerns out of `foundation-core`.
 - **Reactive consistency:** a durable domain change must reach the established automation and realtime paths; avoid hidden duplicate state that can diverge from the ontology.
+- **Calculated counters:** when the product needs a count or total derived from ontology facts, use the ontology's calculated-field infrastructure. Do not add recurring direct database count/scan operations that duplicate this derived state.
 
 ## Eventual consistency and asynchronous execution
 
@@ -84,7 +85,7 @@ Use this concrete checklist instead of an abstract “four pillars” blocker; a
 
 ## Specialist references
 
-- ALWAYS include `.agents/guidance/product-workflow.md` for story/AC planning, status transitions, or QA handoffs.
+- ALWAYS include `.agents/guidance/product-workflow.md` for story/AC planning and status transitions.
 - ALWAYS include `.agents/guidance/ontology-modeling.md` for ontology/schema decisions.
 - ALWAYS include `.agents/guidance/developer-fullstack.md` and its backend/frontend technical references for implementation boundaries.
 - ALWAYS include `.agents/guidance/ingestion.md` for import/processing work.

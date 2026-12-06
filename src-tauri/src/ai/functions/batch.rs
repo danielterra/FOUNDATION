@@ -129,6 +129,11 @@ fn take_instance_recalcs() -> Vec<(String, String)> {
     PENDING_INSTANCE_RECALC.with(|q| q.borrow_mut().drain(..).collect())
 }
 
+#[cfg(test)]
+pub(super) fn take_instance_recalcs_for_test() -> Vec<(String, String)> {
+    take_instance_recalcs()
+}
+
 pub(super) fn run_multi_read(
     conn: &Connection,
     args: &Value,
@@ -234,6 +239,19 @@ pub(super) fn run_atomic(
         };
     }
 
+    let before_tx = match crate::owl::current_snapshot_tx(conn) {
+        Ok(tx) => tx,
+        Err(error) => {
+            conn.execute_batch("ROLLBACK").ok();
+            return ToolResult {
+                success: false,
+                result: None,
+                error: Some(format!("Failed to read pre-change transaction: {error}")),
+                concept: None,
+            };
+        }
+    };
+
     let _guard = enter_batch_transaction();
     let mut results = Vec::new();
 
@@ -327,6 +345,22 @@ pub(super) fn run_atomic(
         }
     }
 
+    let after_tx = match crate::owl::current_snapshot_tx(conn) {
+        Ok(tx) => tx,
+        Err(error) => {
+            conn.execute_batch("ROLLBACK").ok();
+            take_events();
+            take_property_recalcs();
+            take_instance_recalcs();
+            return ToolResult {
+                success: false,
+                result: None,
+                error: Some(format!("Failed to read post-change transaction: {error}")),
+                concept: None,
+            };
+        }
+    };
+
     if let Err(e) = conn.execute_batch("COMMIT") {
         conn.execute_batch("ROLLBACK").ok();
         take_events();
@@ -343,7 +377,7 @@ pub(super) fn run_atomic(
             crate::realtime::emit_queued(app_handle, &name, payload);
         }
 
-        dispatch_formula_recalcs(conn, app_handle);
+        dispatch_formula_recalcs(app_handle, before_tx, after_tx);
     } else {
         take_events();
         take_property_recalcs();
@@ -513,7 +547,7 @@ fn link_ingestion_outputs_to_source(
     Ok(())
 }
 
-fn dispatch_formula_recalcs(_conn: &Connection, app: &tauri::AppHandle) {
+fn dispatch_formula_recalcs(app: &tauri::AppHandle, before_tx: i64, after_tx: i64) {
     use crate::commands::formula_worker::FormulaWorker;
     use tauri::Manager;
 
@@ -554,7 +588,13 @@ fn dispatch_formula_recalcs(_conn: &Connection, app: &tauri::AppHandle) {
             }
         }
         for (instance_iri, changed_property_iri) in instances {
-            match crate::commands::formula_worker::create_instance_recalc_jobs(&executor, &instance_iri, &changed_property_iri).await {
+            match crate::commands::formula_worker::create_instance_recalc_jobs_for_change(
+                &executor,
+                &instance_iri,
+                &changed_property_iri,
+                before_tx,
+                after_tx,
+            ).await {
                 Ok(jobs) => for job in jobs {
                     if let Some(worker) = app_handle.try_state::<FormulaWorker>() {
                         if let Err(error) = worker.enqueue(job, vec![], vec![]) {

@@ -373,6 +373,32 @@
     entityBindingContext?.loadRecords(recordsElementId, { ...recordsPage.criteria, sort: { columnId, direction } });
   }
 
+  function isNestedEntityAction(target: EventTarget | null) {
+    return target instanceof Element && Boolean(target.closest('button, a, input, select, textarea, audio, video, [role="button"], [role="link"], .entity-reference-chip'));
+  }
+
+  function openRecordFromRow(event: MouseEvent, entityIri: string) {
+    if (isNestedEntityAction(event.target)) return;
+    entityBindingContext?.openEntity(entityIri);
+  }
+
+  function openRecordFromRowKeyboard(event: KeyboardEvent, entityIri: string) {
+    if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return;
+    event.preventDefault();
+    entityBindingContext?.openEntity(entityIri);
+  }
+
+  function openTranscriptionFromMessage(event: MouseEvent, entityIri: string) {
+    if (isNestedEntityAction(event.target)) return;
+    entityBindingContext?.openEntity(entityIri);
+  }
+
+  function openTranscriptionFromMessageKeyboard(event: KeyboardEvent, entityIri: string) {
+    if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return;
+    event.preventDefault();
+    entityBindingContext?.openEntity(entityIri);
+  }
+
   function recordCell(row: SemanticRecordsRow, column: typeof recordsColumns[number]) {
     const item = row.values[column.id]?.[0];
     if (!item) return '—';
@@ -888,11 +914,18 @@
                 </th>
               {/each}
               {#if recordsPage.sources.length > 1}<th scope="col">Tipo</th>{/if}
-              <th scope="col"><span class="visually-hidden">Abrir registro</span></th>
             </tr></thead>
             <tbody>
               {#each recordsPage.rows as row (`${row.sourceAlias}:${row.entityIri}`)}
-                <tr>
+                {@const rowLabel = recordsColumns.length ? recordCell(row, recordsColumns[0]) : 'registro'}
+                <!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_no_noninteractive_tabindex -->
+                <tr
+                  class="records-row hover-corners"
+                  tabindex="0"
+                  aria-label="Abrir registro: {rowLabel}"
+                  onclick={(event) => openRecordFromRow(event, row.entityIri)}
+                  onkeydown={(event) => openRecordFromRowKeyboard(event, row.entityIri)}
+                >
                   {#each recordsColumns as column (column.id)}
                     {@const cellItem = row.values[column.id]?.[0]}
                     <td data-column-type={column.valueType}>
@@ -905,7 +938,6 @@
                     </td>
                   {/each}
                   {#if recordsPage.sources.length > 1}<td><span class="records-source">{recordsPage.sources.find((source) => source.alias === row.sourceAlias)?.label ?? row.sourceAlias}</span></td>{/if}
-                  <td><button type="button" class="records-open" aria-label="Abrir registro {row.entityIri}" title="Abrir registro" onclick={() => entityBindingContext?.openEntity(row.entityIri)}><span class="material-symbols-outlined" aria-hidden="true">open_in_new</span></button></td>
                 </tr>
               {/each}
             </tbody>
@@ -980,7 +1012,15 @@
               {:else if senderAvatarInitials}<span aria-hidden="true">{senderAvatarInitials}</span>
               {:else}<span class="material-symbols-outlined" aria-hidden="true">person</span>{/if}
             </div>
-            <article class="transcription-message" class:outgoing={isOutgoing} aria-label={isOutgoing ? 'Mensagem enviada' : `Mensagem de ${senderName}`}>
+            <!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_no_noninteractive_tabindex -->
+            <article
+              class="transcription-message hover-corners"
+              class:outgoing={isOutgoing}
+              aria-label="Abrir mensagem {isOutgoing ? 'enviada' : `de ${senderName}`}"
+              tabindex="0"
+              onclick={(event) => openTranscriptionFromMessage(event, row.entityIri)}
+              onkeydown={(event) => openTranscriptionFromMessageKeyboard(event, row.entityIri)}
+            >
               {#if !isOutgoing && !groupedWithPrevious}<span class="transcription-sender">{senderName}{#if groupMember?.state === 'ambiguous'} <span class="semantic-metadata">NOME NO GRUPO AMBÍGUO</span>{:else if groupMember?.state === 'error'} <span class="semantic-metadata">NOME NO GRUPO INDISPONÍVEL</span>{/if}</span>{/if}
               {#if group?.isObjectProperty && !inSameGroup}
                 <div class="transcription-quote">
@@ -1074,7 +1114,6 @@
                   {#if date}<time class="semantic-metadata transcription-time" datetime={date.dateTime} title={date.absolute}>{date.relative}</time>{:else}<time class="semantic-metadata transcription-time">{timestamp.value}</time>{/if}
                 {/if}
                 {#if ingestionPresentation}<span class={`transcription-ingestion-status ${ingestionPresentation.state}`} role="status" aria-label={ingestionPresentation.label} title={ingestionPresentation.label}><span class="material-symbols-outlined" aria-hidden="true">{ingestionPresentation.icon}</span><span class="visually-hidden">{ingestionPresentation.label}</span></span>{/if}
-                <button type="button" class="transcription-open" aria-label="Abrir mensagem" title="Abrir mensagem" onclick={() => entityBindingContext?.openEntity(row.entityIri)}><span class="material-symbols-outlined" aria-hidden="true">open_in_new</span></button>
               </footer>
             </article>
           </li>
@@ -1232,9 +1271,12 @@
   .date-value-display { display: grid; gap: var(--spacing-label-to-value); min-width: 0; }
   .date-value-absolute { white-space: nowrap; }
   .date-value-relative { white-space: nowrap; }
-  .records-sort, .records-open { display: inline-flex; align-items: center; gap: var(--spacing-inline); padding: 0; color: var(--color-interactive); background: transparent; border: 0; cursor: pointer; }
-  .records-sort .material-symbols-outlined, .records-open .material-symbols-outlined { font-size: var(--type-icon-small); }
-  .records-open { justify-content: center; min-width: var(--size-touch-target); min-height: var(--size-touch-target); }
+  .records-sort { display: inline-flex; align-items: center; gap: var(--spacing-inline); padding: 0; color: var(--color-interactive); background: transparent; border: 0; cursor: pointer; }
+  .records-sort .material-symbols-outlined { font-size: var(--type-icon-small); }
+  .records-row { cursor: pointer; }
+  .records-row:hover > td { background: var(--color-action-hover-surface); }
+  .records-row:focus-visible { outline: var(--size-hud-frame-line) solid var(--color-selection); outline-offset: -1px; }
+  .records-row:focus-visible > td { background: var(--color-action-hover-surface); }
   .records-pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--spacing-control-internal); }
   .transcription-list { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
   .transcription-scroll { max-height: min(72vh, 48rem); min-height: 16rem; overflow-y: auto; overscroll-behavior: contain; scroll-behavior: auto; }
@@ -1248,6 +1290,9 @@
   .transcription-avatar .material-symbols-outlined { font-size: var(--type-icon-small); }
   .transcription-message { display: grid; gap: var(--spacing-label-to-value); width: fit-content; max-width: min(84%, 48rem); min-width: 0; padding: var(--spacing-control-internal) var(--spacing-widget-inset); border-radius: var(--radius); background: var(--color-chat-bubble-assistant); }
   .transcription-message.outgoing { background: var(--color-chat-bubble-user); }
+  .transcription-message[tabindex="0"] { cursor: pointer; }
+  .transcription-message[tabindex="0"]:hover { background-color: var(--color-action-hover-surface); }
+  .transcription-message[tabindex="0"]:focus-visible { outline: var(--size-hud-frame-line) solid var(--color-selection); outline-offset: 2px; }
   .transcription-sender { color: var(--text-accent); font-size: var(--type-label); overflow-wrap: anywhere; }
   .transcription-message-meta { display: flex; justify-content: flex-end; align-items: center; gap: var(--spacing-label-to-value); min-height: 1rem; }
   .transcription-time { white-space: nowrap; }
@@ -1273,8 +1318,6 @@
   .transcription-message-state { display: flex; align-items: center; gap: var(--spacing-label-to-value); margin: 0; color: var(--text-secondary); font-size: var(--type-label); overflow-wrap: anywhere; }
   .transcription-message-state .material-symbols-outlined { flex: 0 0 auto; color: var(--color-transition); font-size: var(--type-icon-small); }
   .transcription-message-state .material-symbols-outlined:first-child { min-width: var(--type-icon-small); }
-  .transcription-open { display: inline-flex; align-items: center; padding: 0; color: var(--color-action); background: transparent; border: 0; cursor: pointer; }
-  .transcription-open .material-symbols-outlined { color: var(--color-action); font-size: var(--type-icon-small); }
   .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 
   @media (max-width: 34rem) {

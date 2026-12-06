@@ -20,6 +20,29 @@ fn enqueue_formula_jobs(
     }
 }
 
+fn decode_write_tx_range(value: &str) -> Result<(i64, i64), String> {
+    let [before_tx, after_tx]: [i64; 2] =
+        serde_json::from_str(value).map_err(|error| error.to_string())?;
+    Ok((before_tx, after_tx))
+}
+
+fn remove_iri_property_value(
+    conn: &mut Connection,
+    entity_id: &str,
+    property_iri: &str,
+    value_iri: &str,
+) -> Result<bool, String> {
+    let current_values = crate::owl::get_all_iri_properties(conn, entity_id, property_iri)
+        .map_err(|error| error.to_string())?;
+    if !current_values.iter().any(|current| current == value_iri) {
+        return Ok(false);
+    }
+
+    Individual::remove_iri_value(conn, entity_id, property_iri, value_iri, "user")
+        .map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct GraphNode {
@@ -153,6 +176,8 @@ pub struct PropertyValue {
     pub is_calculated: bool,
     pub is_query_property: bool,
     pub formula_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calculation_state: Option<String>,
     pub is_empty: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub range_class_iri: Option<String>,
@@ -240,9 +265,14 @@ pub async fn owl__search_entities(
                 results
             } else {
                 let search = match candidates {
-                    Some(candidates) => crate::core_ontology::search::search_instances_with_candidates(
-                        conn, &query, limit, Some(candidates),
-                    ),
+                    Some(candidates) => {
+                        crate::core_ontology::search::search_instances_with_candidates(
+                            conn,
+                            &query,
+                            limit,
+                            Some(candidates),
+                        )
+                    }
                     None => crate::core_ontology::search::search_instances(conn, &query, limit),
                 };
                 search.map_err(|e| e.to_string())?
@@ -906,17 +936,22 @@ pub async fn widget_inspector__clear_property(
 ) -> Result<(), String> {
     let entity_id_clone = entity_id.clone();
     let property_iri_clone = property_iri.clone();
-    executor
+    let tx_range = executor
         .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
+            let before_tx = crate::owl::current_snapshot_tx(conn)?;
             Individual::clear_property(conn, &entity_id_clone, &property_iri_clone, "user")
                 .map_err(|e| e.to_string())?;
-            Ok(String::new())
+            let after_tx = crate::owl::current_snapshot_tx(conn)?;
+            serde_json::to_string(&[before_tx, after_tx]).map_err(|error| error.to_string())
         })
         .await?;
-    let job_ids = crate::commands::formula_worker::create_instance_recalc_jobs(
+    let (before_tx, after_tx) = decode_write_tx_range(&tx_range)?;
+    let job_ids = crate::commands::formula_worker::create_instance_recalc_jobs_for_change(
         &executor,
         &entity_id,
         &property_iri,
+        before_tx,
+        after_tx,
     )
     .await?;
     enqueue_formula_jobs(&app, job_ids);
@@ -1058,8 +1093,9 @@ pub async fn widget_inspector__set_references(
 ) -> Result<(), String> {
     let entity_id_clone = entity_id.clone();
     let property_iri_clone = property_iri.clone();
-    executor
+    let tx_range = executor
         .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
+            let before_tx = crate::owl::current_snapshot_tx(conn)?;
             Individual::clear_property(conn, &entity_id_clone, &property_iri_clone, "user")
                 .map_err(|e| e.to_string())?;
             if !iris.is_empty() {
@@ -1069,13 +1105,17 @@ pub async fn widget_inspector__set_references(
                     .add_property(conn, &property_iri_clone, values, "user")
                     .map_err(|e| e.to_string())?;
             }
-            Ok(String::new())
+            let after_tx = crate::owl::current_snapshot_tx(conn)?;
+            serde_json::to_string(&[before_tx, after_tx]).map_err(|error| error.to_string())
         })
         .await?;
-    let job_ids = crate::commands::formula_worker::create_instance_recalc_jobs(
+    let (before_tx, after_tx) = decode_write_tx_range(&tx_range)?;
+    let job_ids = crate::commands::formula_worker::create_instance_recalc_jobs_for_change(
         &executor,
         &entity_id,
         &property_iri,
+        before_tx,
+        after_tx,
     )
     .await?;
     enqueue_formula_jobs(&app, job_ids);
@@ -1093,13 +1133,32 @@ pub async fn widget_inspector__add_property_value(
     executor: State<'_, DbExecutor>,
 ) -> Result<(), String> {
     let entity_id_clone = entity_id.clone();
-    executor
+    let property_iri_clone = property_iri.clone();
+    let tx_range = executor
         .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
-            Individual::add_iri_value(conn, &entity_id_clone, &property_iri, &value_iri, "user")
-                .map_err(|e| e.to_string())?;
-            Ok("added".to_string())
+            let before_tx = crate::owl::current_snapshot_tx(conn)?;
+            Individual::add_iri_value(
+                conn,
+                &entity_id_clone,
+                &property_iri_clone,
+                &value_iri,
+                "user",
+            )
+            .map_err(|e| e.to_string())?;
+            let after_tx = crate::owl::current_snapshot_tx(conn)?;
+            serde_json::to_string(&[before_tx, after_tx]).map_err(|error| error.to_string())
         })
         .await?;
+    let (before_tx, after_tx) = decode_write_tx_range(&tx_range)?;
+    let jobs = crate::commands::formula_worker::create_instance_recalc_jobs_for_change(
+        &executor,
+        &entity_id,
+        &property_iri,
+        before_tx,
+        after_tx,
+    )
+    .await?;
+    enqueue_formula_jobs(&app, jobs);
     crate::realtime::emit_entity_updated(&app, &entity_id);
     Ok(())
 }
@@ -1114,13 +1173,32 @@ pub async fn widget_inspector__remove_property_value(
     executor: State<'_, DbExecutor>,
 ) -> Result<(), String> {
     let entity_id_clone = entity_id.clone();
-    executor
+    let property_iri_clone = property_iri.clone();
+    let removal_result = executor
         .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
-            Individual::remove_iri_value(conn, &entity_id_clone, &property_iri, &value_iri, "user")
-                .map_err(|e| e.to_string())?;
-            Ok("removed".to_string())
+            let before_tx = crate::owl::current_snapshot_tx(conn)?;
+            let removed =
+                remove_iri_property_value(conn, &entity_id_clone, &property_iri_clone, &value_iri)?;
+            let after_tx = crate::owl::current_snapshot_tx(conn)?;
+            serde_json::to_string(&(removed, before_tx, after_tx))
+                .map_err(|error| error.to_string())
         })
         .await?;
+    let (removed, before_tx, after_tx): (bool, i64, i64) =
+        serde_json::from_str(&removal_result).map_err(|error| error.to_string())?;
+
+    if removed {
+        let jobs = crate::commands::formula_worker::create_instance_recalc_jobs_for_change(
+            &executor,
+            &entity_id,
+            &property_iri,
+            before_tx,
+            after_tx,
+        )
+        .await?;
+        enqueue_formula_jobs(&app, jobs);
+    }
+
     crate::realtime::emit_entity_updated(&app, &entity_id);
     Ok(())
 }
@@ -1807,6 +1885,7 @@ fn get_class_data(
             property_next_cursor: None,
             is_calculated: false,
             formula_error: None,
+            calculation_state: None,
             is_empty: false,
             range_class_iri: None,
             range_class_label: None,
@@ -1847,6 +1926,7 @@ fn get_class_data(
             property_next_cursor: None,
             is_calculated: false,
             formula_error: None,
+            calculation_state: None,
             is_empty: false,
             range_class_iri: None,
             range_class_label: None,
@@ -1944,6 +2024,7 @@ fn get_class_data(
             property_next_cursor: None,
             is_calculated: false,
             formula_error: None,
+            calculation_state: None,
             is_empty: false,
             range_class_iri: None,
             range_class_label: None,
@@ -2012,6 +2093,7 @@ fn get_class_data(
             property_next_cursor: None,
             is_calculated: false,
             formula_error: None,
+            calculation_state: None,
             is_empty: false,
             range_class_iri: None,
             range_class_label: None,
@@ -2101,6 +2183,7 @@ fn get_class_data(
             property_next_cursor: None,
             is_calculated: false,
             formula_error: None,
+            calculation_state: None,
             is_empty: false,
             range_class_iri: None,
             range_class_label: None,
@@ -2412,6 +2495,131 @@ mod resolve_iris_tests {
         let entry = result.get("foundation:Known_123").unwrap();
         assert_eq!(entry.label, "Known Entity");
         assert_eq!(entry.icon.as_deref(), Some("star"));
+    }
+
+    #[test]
+    fn removing_reference_reports_only_a_real_removal() {
+        let mut conn = setup_test_db();
+        store::assert_triples(
+            &mut conn,
+            &[
+                Triple::new(
+                    "test:budget",
+                    "test:hasEntry",
+                    Object::Iri("test:entry_10".to_string()),
+                ),
+                Triple::new(
+                    "test:budget",
+                    "test:hasEntry",
+                    Object::Iri("test:entry_20".to_string()),
+                ),
+                Triple::new(
+                    "test:budget",
+                    "test:hasEntry",
+                    Object::Iri("test:entry_5".to_string()),
+                ),
+                Triple::new(
+                    "test:total",
+                    "foundation:aggregation",
+                    Object::Literal {
+                        value: "SOMA({{test:hasEntry}}.test:amount)".to_string(),
+                        datatype: Some("xsd:string".to_string()),
+                        language: None,
+                    },
+                ),
+                Triple::new(
+                    "test:entry_10",
+                    "test:amount",
+                    Object::Literal {
+                        value: "10".to_string(),
+                        datatype: Some("xsd:decimal".to_string()),
+                        language: None,
+                    },
+                ),
+                Triple::new(
+                    "test:entry_20",
+                    "test:amount",
+                    Object::Literal {
+                        value: "20".to_string(),
+                        datatype: Some("xsd:decimal".to_string()),
+                        language: None,
+                    },
+                ),
+                Triple::new(
+                    "test:entry_5",
+                    "test:amount",
+                    Object::Literal {
+                        value: "5".to_string(),
+                        datatype: Some("xsd:decimal".to_string()),
+                        language: None,
+                    },
+                ),
+            ],
+            "test",
+        )
+        .unwrap();
+
+        assert_eq!(
+            crate::owl::aggregation::evaluate_aggregation_for_instance(
+                &conn,
+                "test:budget",
+                "test:total",
+            )
+            .unwrap(),
+            "35"
+        );
+
+        store::assert_triples(
+            &mut conn,
+            &[Triple::new(
+                "test:entry_20",
+                "test:amount",
+                Object::Literal {
+                    value: "25".to_string(),
+                    datatype: Some("xsd:decimal".to_string()),
+                    language: None,
+                },
+            )],
+            "test",
+        )
+        .unwrap();
+        assert_eq!(
+            crate::owl::aggregation::evaluate_aggregation_for_instance(
+                &conn,
+                "test:budget",
+                "test:total",
+            )
+            .unwrap(),
+            "40"
+        );
+
+        assert!(remove_iri_property_value(
+            &mut conn,
+            "test:budget",
+            "test:hasEntry",
+            "test:entry_20",
+        )
+        .unwrap());
+        assert!(!remove_iri_property_value(
+            &mut conn,
+            "test:budget",
+            "test:hasEntry",
+            "test:entry_20",
+        )
+        .unwrap());
+        assert_eq!(
+            crate::owl::get_all_iri_properties(&conn, "test:budget", "test:hasEntry").unwrap(),
+            vec!["test:entry_10".to_string(), "test:entry_5".to_string()]
+        );
+        assert_eq!(
+            crate::owl::aggregation::evaluate_aggregation_for_instance(
+                &conn,
+                "test:budget",
+                "test:total",
+            )
+            .unwrap(),
+            "15"
+        );
     }
 }
 

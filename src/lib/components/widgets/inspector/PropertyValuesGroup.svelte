@@ -12,6 +12,7 @@
   import { formatRelativeTime, formatLocalizedDate } from '#lib/utils/dateFormatters';
   import OntologyEntityIdentity from './OntologyEntityIdentity.svelte';
   import OntologyEntityReferenceChip from './OntologyEntityReferenceChip.svelte';
+  import StatusIndicator from '#lib/components/StatusIndicator.svelte';
 
   let {
     detailGroup,
@@ -244,6 +245,14 @@
 {/snippet}
 
 <div class="detail-values-group">
+  {#if detailGroup.calculationState === 'awaiting_input'}
+    <div class="detail-value calculation-unknown">
+      <StatusIndicator
+        label="Desconhecido"
+        description="Aguardando os dados necessários para calcular"
+      />
+    </div>
+  {/if}
   {#each [...detailGroup.values, ...extraValues] as val, idx (detailGroup.property + '_' + val.value + '_' + idx)}
     {#if detailGroup.isObjectProperty}
       <OntologyEntityReferenceChip

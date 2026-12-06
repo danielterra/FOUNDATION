@@ -1,6 +1,6 @@
 ---
 name: server-start
-description: "Start the FOUNDATION dev server (npm run tauri dev) under PM2 management. Use when the app is not running and Codex needs it up for MCP/QA, or the user asks to start the server."
+description: "Start the FOUNDATION dev server (npm run tauri dev) under PM2 management. Use when the app is not running and Codex needs it up for MCP and local validation, or the user asks to start the server."
 ---
 
 # Server Start

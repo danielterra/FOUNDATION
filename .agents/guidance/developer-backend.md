@@ -8,7 +8,7 @@ Read before changing Rust/Tauri, ontology commands, storage, or platform integra
 - Implement the approved Feature/User Story/AC scope and plan end to end. Investigate and fix defects or integration issues encountered within that scope, make routine implementation choices, and complete the assigned checks before handoff. Do not return to the architect for each detail.
 - Escalate to the orchestrator only when a decision materially changes approved scope, a cross-component contract, data semantics or migration, or requires a user decision; report the evidence and continue any independent approved work.
 - For each assigned AC, set `foundation:Status_1796152263544` (Em Desenvolvimento) when work starts and `foundation:Status_1796152263613` (Implementado) only after code and required developer checks pass. Add concise evidence and read the status back immediately.
-- Never change parent Feature/UserStory status or set QA/final outcomes.
+- Never change parent Feature/UserStory status or set final outcome statuses.
 
 ### Ownership
 - The full stack developer owns the assigned end-to-end slice across Rust/Tauri in `src-tauri/` and Svelte/TypeScript in `src/`.
@@ -39,6 +39,10 @@ Read before changing Rust/Tauri, ontology commands, storage, or platform integra
 - Inject storage identity at app boot through `foundation_core::paths::configure("Foundation","FOUNDATION.db","org.w3id.foundation")` in `src-tauri/src/lib.rs` setup.
 
 ## Storage and data invariants
+
+### Calculated counters and totals
+- When a product needs a count or total derived from ontology facts, implement it through the existing ontology calculated-field infrastructure. Do not add recurring direct database count/scan operations that duplicate derived state.
+- Preserve one authoritative calculated value and make its updates recoverable and idempotent; follow the owning Acceptance Criteria for initialization, delta processing, batching, and concurrency.
 
 ### Atomic writes and EAVTO
 - Use a transaction for the smallest complete domain unit that must remain coherent. Persist all facts for that unit atomically, commit, then yield the writer queue. Bulk imports commit one complete unit at a time, not one whole page/batch.
@@ -114,7 +118,7 @@ Read before changing Rust/Tauri, ontology commands, storage, or platform integra
 - Allow closures until the planned closures-to-named-functions refactor is complete; reintroduce a named-functions-only rule only after that refactor.
 
 ### Checks and coordination
-- Coordinate one build/test owner with the orchestrator. Batch related edits, avoid competing Cargo jobs, reuse built test binaries when applicable, and rerun only checks invalidated by later edits. Preserve required tests and QA evidence.
+- Coordinate one build/test owner with the orchestrator. Batch related edits, avoid competing Cargo jobs, reuse built test binaries when applicable, and rerun only checks invalidated by later edits. Preserve required checks and implementation evidence.
 - Run `cargo check` or `cargo build --manifest-path src-tauri/Cargo.toml` for Rust changes.
 - If changing a `#[cfg(test)]` module, run `cargo test` or `cargo check --tests`; `cargo check` alone skips test code.
 - If Cargo.toml, profiles, features, or dependencies change, use `cargo build` before the user runs `tauri dev` to avoid duplicate codegen. Warn before profile/feature changes that invalidate build cache.

@@ -43,7 +43,7 @@ test('eventos parciais não inventam conversa ativa nem misturam fases antigas',
   const countOnly = mergeWhatsAppImportProgress(previous, { importedMessageCount: 43 });
   assert.equal(countOnly.importState, 'processing');
   assert.equal(countOnly.importPhase, 'conversation_recovery');
-  assert.equal(countOnly.importedMessageCount, 43);
+  assert.equal(countOnly.importedMessageCount, 42);
   assert.equal(countOnly.activeConversationCount, undefined);
   assert.equal(countOnly.activeConversationLabel, null);
 });

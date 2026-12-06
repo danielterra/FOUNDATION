@@ -1,6 +1,6 @@
 # Ingestion and Integration Guidance
 
-Read for import, message/email processing, WhatsApp, media, queues, or ingestion-progress work. Include this guide in backend, frontend, and QA briefs whenever relevant.
+Read for import, message/email processing, WhatsApp, media, queues, or ingestion-progress work. Include this guide in backend and frontend briefs whenever relevant.
 
 ## Processing model
 

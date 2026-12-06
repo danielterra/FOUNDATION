@@ -1,4 +1,5 @@
 use super::*;
+use crate::ai::functions::batch;
 use crate::ai::functions::{execute_tool, ToolCall};
 use crate::owl::Individual;
 
@@ -413,6 +414,35 @@ fn test_create_thing_without_icon_inherits_from_concept() {
 }
 
 #[test]
+fn assert_individual_queues_calculated_rechecks_for_initial_type_and_properties() {
+    let mut conn = setup_test_db();
+    setup_task_class_with_statuses(&mut conn);
+    let _ = batch::take_instance_recalcs_for_test();
+
+    let result = assert_individual_one(
+        &mut conn,
+        &serde_json::json!({
+            "class_iri": "foundation:Task",
+            "label": "Count fixture",
+            "properties": [{"property_iri": "foundation:priority", "values": ["High"]}]
+        }),
+    );
+    assert!(
+        result.success,
+        "assert_individual failed: {:?}",
+        result.error
+    );
+    let iri = result.result.unwrap()["iri"]
+        .as_str()
+        .expect("asserted instance IRI")
+        .to_string();
+    let queued = batch::take_instance_recalcs_for_test();
+
+    assert!(queued.contains(&(iri.clone(), "rdf:type".into())));
+    assert!(queued.contains(&(iri.clone(), "foundation:priority".into())));
+}
+
+#[test]
 fn test_create_thing_label_satisfies_rdfs_label_required_field() {
     // Regression for Bug_1772766219258: creating an instance with label should satisfy
     // an rdfs:label cardinality restriction, since label is always stored as rdfs:label.
@@ -587,6 +617,105 @@ fn test_remove_before_add_in_same_operation_preserves_new_value() {
         priority, "High",
         "New value must survive after remove+replace"
     );
+}
+
+#[test]
+fn remove_property_values_queues_recalculation_only_after_effective_removal() {
+    let mut conn = setup_test_db();
+    setup_task_class_with_statuses(&mut conn);
+    create_task(&mut conn, "foundation:Task_count_retract_batch");
+    Individual::new("foundation:Task_count_retract_batch")
+        .add_property(
+            &mut conn,
+            "foundation:hasStatus",
+            vec![
+                Object::Iri("foundation:ActiveStatus".into()),
+                Object::Iri("foundation:DoneStatus".into()),
+            ],
+            "test",
+        )
+        .unwrap();
+
+    crate::ai::functions::batch::take_instance_recalcs_for_test();
+    let args = serde_json::json!({
+        "iri": "foundation:Task_count_retract_batch",
+        "property_iri": "foundation:hasStatus",
+        "values": ["foundation:ActiveStatus", "foundation:DoneStatus"]
+    });
+    let result = remove_property_values_one(&mut conn, &args);
+    assert!(result.success, "{:?}", result.error);
+    assert_eq!(
+        Individual::get_property_count(
+            &conn,
+            "foundation:Task_count_retract_batch",
+            "foundation:hasStatus"
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        crate::ai::functions::batch::take_instance_recalcs_for_test(),
+        vec![(
+            "foundation:Task_count_retract_batch".into(),
+            "foundation:hasStatus".into()
+        )]
+    );
+
+    let repeated = remove_property_values_one(&mut conn, &args);
+    assert!(repeated.success, "{:?}", repeated.error);
+    assert!(
+        crate::ai::functions::batch::take_instance_recalcs_for_test().is_empty(),
+        "an idempotent no-op removal must not schedule recalculation"
+    );
+}
+
+#[test]
+fn clear_and_empty_replace_queue_recalculation_only_when_values_change() {
+    let mut conn = setup_test_db();
+    setup_task_class_with_statuses(&mut conn);
+    create_task(&mut conn, "foundation:Task_count_clear");
+    let subject = "foundation:Task_count_clear";
+    let property = "foundation:hasStatus";
+    fn add_status(conn: &mut crate::eavto::Connection, subject: &str, property: &str) {
+        Individual::new(subject)
+            .add_property(
+                conn,
+                property,
+                vec![Object::Iri("foundation:ActiveStatus".into())],
+                "test",
+            )
+            .unwrap();
+    }
+
+    add_status(&mut conn, subject, property);
+    crate::ai::functions::batch::take_instance_recalcs_for_test();
+    let args = serde_json::json!({"iri": subject, "property_iri": property});
+    let result = clear_property_one(&mut conn, &args);
+    assert!(result.success, "{:?}", result.error);
+    assert_eq!(
+        crate::ai::functions::batch::take_instance_recalcs_for_test(),
+        vec![(subject.into(), property.into())]
+    );
+    let repeated_clear = clear_property_one(&mut conn, &args);
+    assert!(repeated_clear.success, "{:?}", repeated_clear.error);
+    assert!(crate::ai::functions::batch::take_instance_recalcs_for_test().is_empty());
+
+    add_status(&mut conn, subject, property);
+    crate::ai::functions::batch::take_instance_recalcs_for_test();
+    let replace_empty = serde_json::json!({
+        "iri": subject,
+        "property_iri": property,
+        "values": []
+    });
+    let result = replace_property_values_one(&mut conn, &replace_empty);
+    assert!(result.success, "{:?}", result.error);
+    assert_eq!(
+        crate::ai::functions::batch::take_instance_recalcs_for_test(),
+        vec![(subject.into(), property.into())]
+    );
+    let repeated_replace = replace_property_values_one(&mut conn, &replace_empty);
+    assert!(repeated_replace.success, "{:?}", repeated_replace.error);
+    assert!(crate::ai::functions::batch::take_instance_recalcs_for_test().is_empty());
 }
 
 #[test]

@@ -45,7 +45,10 @@ impl StartupTasksState {
             return Err("Background startup task is not ready".to_string());
         };
         tauri::async_runtime::spawn(task);
-        super::log_backend("info", "[STARTUP] deferred background tasks started after UI release");
+        super::log_backend(
+            "info",
+            "[STARTUP] deferred background tasks started after UI release",
+        );
         Ok(true)
     }
 }
@@ -116,6 +119,14 @@ async fn run_retraction_purge(
     status: &StartupMaintenanceState,
     app: &AppHandle,
 ) -> Result<(), String> {
+    executor
+        .write_with_priority(crate::write_priority::BACKGROUND, |conn| {
+            crate::core_ontology::calculated_checkpoint::sync_schema(conn)?;
+            crate::core_ontology::materialization::sync_schema(conn)?;
+            Ok(String::new())
+        })
+        .await?;
+
     let (retention_days, last_success) = executor
         .read(|conn| {
             let retention_days = Individual::get(conn, "foundation:SoftwareSetting_1781110491934")
@@ -143,7 +154,10 @@ async fn run_retraction_purge(
         .await?;
 
     if retention_days == 0 {
-        super::log_backend("info", "[STARTUP_MAINTENANCE] retraction_purge=disabled retention_days=0");
+        super::log_backend(
+            "info",
+            "[STARTUP_MAINTENANCE] retraction_purge=disabled retention_days=0",
+        );
         status.publish(app, "disabled", "retention_disabled", None);
         return Ok(());
     }
@@ -155,7 +169,10 @@ async fn run_retraction_purge(
         .and_then(parse_retraction_purge_timestamp)
         .is_some_and(|last| retraction_purge_within_cooldown(last, now))
     {
-        super::log_backend("info", "[STARTUP_MAINTENANCE] retraction_purge=skipped reason=completed_within_24h");
+        super::log_backend(
+            "info",
+            "[STARTUP_MAINTENANCE] retraction_purge=skipped reason=completed_within_24h",
+        );
         status.publish(app, "skipped", "completed_within_24h", None);
         return Ok(());
     }
@@ -166,7 +183,7 @@ async fn run_retraction_purge(
     let index_started = std::time::Instant::now();
     let index_created = executor
         .write_with_priority(crate::write_priority::BACKGROUND, |conn| {
-            foundation_core::eavto::maintenance::ensure_superseded_created_at_index(conn)
+            owl::maintenance::ensure_superseded_created_at_index(conn)
                 .map(|created| created.to_string())
                 .map_err(|error| error.to_string())
         })
@@ -182,19 +199,32 @@ async fn run_retraction_purge(
         ),
     );
 
+    let replay_floors = executor
+        .read(crate::core_ontology::calculated_checkpoint::replay_history_floors)
+        .await?;
+    super::log_backend(
+        "info",
+        &format!(
+            "[STARTUP_MAINTENANCE] replay_history_predicates={}",
+            replay_floors.len()
+        ),
+    );
+
     status.publish(app, "running", "purging_old_facts", None);
     let purge_started = std::time::Instant::now();
     let mut rows_deleted = 0usize;
     let mut batches = 0usize;
     loop {
         let cutoff = cutoff_ms;
+        let purge_floors = replay_floors.clone();
         let batch_started = std::time::Instant::now();
         let deleted = executor
             .write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
-                foundation_core::eavto::maintenance::purge_superseded_before(
+                owl::maintenance::purge_superseded_before(
                     conn,
                     cutoff,
                     RETRACTION_PURGE_BATCH_SIZE,
+                    &purge_floors,
                 )
                 .map(|count| count.to_string())
             })
@@ -204,7 +234,11 @@ async fn run_retraction_purge(
         batches += 1;
         rows_deleted += deleted;
         super::log_backend(
-            if batch_started.elapsed().as_millis() >= 1000 { "warn" } else { "debug" },
+            if batch_started.elapsed().as_millis() >= 1000 {
+                "warn"
+            } else {
+                "debug"
+            },
             &format!(
                 "[STARTUP_MAINTENANCE] purge_batch={} deleted={} duration_ms={}",
                 batches,
@@ -217,15 +251,14 @@ async fn run_retraction_purge(
             continue;
         }
 
-        let completed_at = chrono::Utc::now()
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let completed_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let cutoff = cutoff_ms;
+        let completion_floors = replay_floors.clone();
         let completion = executor
             .write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
-                let still_pending = foundation_core::eavto::maintenance::has_superseded_before(
-                    conn, cutoff,
-                )
-                .map_err(|error| error.to_string())?;
+                let still_pending =
+                    owl::maintenance::has_superseded_before(conn, cutoff, &completion_floors)
+                        .map_err(|error| error.to_string())?;
                 if still_pending {
                     return Ok("pending".to_string());
                 }
@@ -539,14 +572,20 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
     let (conn, db_path) = owl::initialize_with_progress(app.clone()).map_err(|e| {
         let error_msg = format!("Failed to initialize database: {:?}", e);
         super::log_backend("error", &error_msg);
-        startup_maintenance.publish(&app, "failed", "initializing_database", Some(error_msg.clone()));
+        startup_maintenance.publish(
+            &app,
+            "failed",
+            "initializing_database",
+            Some(error_msg.clone()),
+        );
         let _ = app.emit("import-error", error_msg.clone());
         error_msg
     })?;
 
     // Apply the rollback policy before the first foreground read can see the manifest.
     let projection_override = std::env::var_os("FOUNDATION_CURRENT_RELATIONSHIP_PROJECTIONS");
-    let project_current_relationships = current_relationship_projections_enabled(projection_override.as_deref());
+    let project_current_relationships =
+        current_relationship_projections_enabled(projection_override.as_deref());
     super::log_backend("info", &format!(
         "[STARTUP] current_relationship_projections enabled={project_current_relationships} override_set={}",
         projection_override.is_some(),
@@ -554,7 +593,12 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
     if !project_current_relationships {
         owl::disable_current_relationship_projections(&conn).map_err(|error| {
             let message = format!("Failed to disable current relationship projections: {error}");
-            startup_maintenance.publish(&app, "failed", "initializing_database", Some(message.clone()));
+            startup_maintenance.publish(
+                &app,
+                "failed",
+                "initializing_database",
+                Some(message.clone()),
+            );
             let _ = app.emit("import-error", message.clone());
             message
         })?;
@@ -711,6 +755,8 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
     executor
         .write(|conn| {
             crate::core_ontology::ingestion::sync_schema(conn)?;
+            crate::core_ontology::calculated_checkpoint::sync_schema(conn)?;
+            crate::core_ontology::materialization::sync_schema(conn)?;
             crate::core_ontology::file_protection::sync_schema(conn)?;
             crate::core_ontology::whatsapp::sync_schema(conn)?;
             Ok(String::new())
@@ -1016,8 +1062,8 @@ mod tests {
     }
 
     use super::{
-        parse_retraction_purge_timestamp, retraction_purge_within_cooldown,
-        StartupRetentionGate, RETRACTION_PURGE_COOLDOWN_MS,
+        parse_retraction_purge_timestamp, retraction_purge_within_cooldown, StartupRetentionGate,
+        RETRACTION_PURGE_COOLDOWN_MS,
     };
 
     #[test]
@@ -1067,7 +1113,6 @@ mod tests {
                 .is_ok()
         );
     }
-
 }
 
 #[derive(Debug, Serialize, serde::Deserialize)]

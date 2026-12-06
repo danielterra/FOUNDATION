@@ -25,9 +25,9 @@ Se o usuário não informar, peça antes de prosseguir.
 
 ## Gate obrigatório — alinhar pedido, Feature, US e ACs
 
-Before changing status or starting implementation, resolve the Feature or User Story in Foundation MCP using the product workflow guide. Verify the request against the complete set of linked stories and criteria, their relationships, statuses, and plans. The primary agent resolves any product scope gap as PO and reads back the records before the architect plans and dispatches each story through `$userstory-implement`. New or changed criteria stay Pending until QA records evidence.
+Before changing status or starting implementation, resolve the Feature or User Story in Foundation MCP using the product workflow guide. Verify the request against the complete set of linked stories and criteria, their relationships, statuses, and plans. The primary agent resolves any product scope gap as PO and reads back the records before the architect plans and dispatches each story through `$userstory-implement`. New or changed criteria stay Pending until the primary agent records validation evidence.
 
-Nenhum desenvolvimento de Foundation/Foundation-Core pode contornar essa cadeia: PO (agente principal) → Architect (e UX no planejamento quando aplicável) → developer especializado → Architect costura → QA. O QUICK-FIX descrito em `$userstory-implement` é a única exceção e exige defeito coberto por AC e plano aprovados. Aplicações configuradas sobre Foundation continuam fora desse fluxo de Features/US/ACs: suas mudanças vão diretamente à ontologia, automação ou widget da aplicação.
+Nenhum desenvolvimento de Foundation/Foundation-Core pode contornar essa cadeia: PO (agente principal) → Architect (e UX no planejamento quando aplicável) → developer especializado → Architect costura → primary-agent validation. O QUICK-FIX descrito em `$userstory-implement` é a única exceção e exige defeito coberto por AC e plano aprovados. Aplicações configuradas sobre Foundation continuam fora desse fluxo de Features/US/ACs: suas mudanças vão diretamente à ontologia, automação ou widget da aplicação.
 
 ---
 
@@ -110,9 +110,9 @@ Mostre ao usuário, em até 10 linhas:
 - Status anterior → `Em Progresso` → `Testando`.
 - Quantas US foram implementadas, quantas ignoradas e por quê.
 - Lista das US entregues (IRI + label) com link para validação.
-- **Convite explícito** para validar: QA valida cada US e é o único papel que pode movê-la para `foundation:Completed`; só depois de todas as US explicitamente no escopo estarem Concluídas, o chamador pode atualizar a Feature. Registre a conferência de escopo e os resultados QA no changelog da Feature.
+- **Convite explícito** para validar: o agente principal valida cada US e é o único papel que pode movê-la para `foundation:Completed`; só depois de todas as US explicitamente no escopo estarem Concluídas, o chamador pode atualizar a Feature. Registre a conferência de escopo e os resultados da validação no changelog da Feature.
 
-After implementation and QA, continue with `$code-deliver` when the user requested delivery.
+After implementation and primary-agent validation, continue with `$code-deliver` when the user requested delivery.
 
 ---
 
@@ -122,8 +122,8 @@ After implementation and QA, continue with `$code-deliver` when the user request
 - **ALWAYS** direct application-only behavior to that application's ontology, automations, or widget specs without creating Foundation work items.
 - **NEVER** invente IRIs de status — use `foundation:InProgress` (Em Progresso) e `foundation:Status_1772600993751` (Testando).
 - **NEVER** continue implementando US se uma US falhou — pare e reporte para o usuário decidir.
-- **NEVER** mova a Feature direto para `Concluído` com base apenas na implementação; o usuário/PO confirma os `successCriteria` depois do QA de todas as US em escopo.
-- **NEVER** mova uma Feature para `Concluído` enquanto alguma US do escopo entregue não tiver passado pelo gate de QA.
+- **NEVER** mova a Feature direto para `Concluído` com base apenas na implementação; o usuário/PO confirma os `successCriteria` depois do validação de todas as US em escopo.
+- **NEVER** mova uma Feature para `Concluído` enquanto alguma US do escopo entregue não tiver passado pelo validação do agente principal.
 - **NEVER** rode `npm run tauri dev` / `npm run build` (AGENTS.md). A skill `$userstory-implement` cuida do `cargo check`/`cargo build`.
 - **ALWAYS** entre em `Em Progresso` antes de tocar código e saia para `Testando` apenas após **todas** as US elegíveis estarem em `Testando`.
 - **ALWAYS** rode `$userstory-implement` sequencialmente, uma US por vez.

@@ -1820,6 +1820,7 @@ fn test_iteration_of_link_produces_recalc_job_for_primary() {
         &conn,
         child_iri,
         "foundation:iterationOf",
+        None,
     );
 
     assert!(

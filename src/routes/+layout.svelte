@@ -37,17 +37,22 @@
   };
 
   let startupMaintenanceStatus = $state<StartupMaintenanceStatus | null>(null);
+  let dismissedStartupFailureAt = $state<number | null>(null);
   let unlistenStartupMaintenance: (() => void) | undefined;
 
   function updateStartupMaintenanceStatus(status: StartupMaintenanceStatus) {
     if (!status || typeof status.updatedAtMs !== 'number') return;
     if (!startupMaintenanceStatus || status.updatedAtMs >= startupMaintenanceStatus.updatedAtMs) {
       startupMaintenanceStatus = status;
+      if (status.phase === 'failed' && dismissedStartupFailureAt !== status.updatedAtMs) {
+        dismissedStartupFailureAt = null;
+      }
     }
   }
 
   function startupMaintenanceToast() {
     const status = startupMaintenanceStatus;
+    if (status?.phase === 'failed' && dismissedStartupFailureAt === status.updatedAtMs) return null;
     const recalculationQueued = status?.stage === 'recalculation_scheduled';
     if (!status || (status.phase !== 'running' && status.phase !== 'failed' && !recalculationQueued)) return null;
 
@@ -120,7 +125,6 @@
     if (timer) clearTimeout(timer);
     automationSuccessTimers.delete(sourceUpdateId);
     automationRuns = automationRuns.filter(run => run.sourceUpdateId !== sourceUpdateId);
-    recalcJobs = recalcJobs.filter(job => job.sourceUpdateId !== sourceUpdateId);
   }
 
   function materializationDescription(run: AutomationRun) {
@@ -228,8 +232,7 @@
       : item);
 
     const hasPendingRuns = automationRuns.some(item => item.sourceUpdateId === updateId && item.status === 'running');
-    const hasPendingJobs = recalcJobs.some(item => item.sourceUpdateId === updateId && item.status === 'running');
-    if (!hasPendingRuns && !hasPendingJobs && status === 'completed') scheduleAutomationUpdateDismiss(updateId);
+    if (!hasPendingRuns && status === 'completed') scheduleAutomationUpdateDismiss(updateId);
   }
 
   let taskNotifications = $state<TaskNotification[]>([]);
@@ -317,25 +320,44 @@
 
   type FormulaProgressEvent = {
     jobId: string;
-    sourceUpdateId: string;
+    startupBatchId?: string;
+    startupTotalWork?: number;
+    startupBatchTerminal?: boolean;
+    sourceUpdateId?: string;
     sourceEntityIri?: string;
     sourceTx?: number;
     propertyIri: string;
     propertyLabel: string;
     classIri: string;
-    classLabel: string;
-    percent: number;
+    classLabel?: string;
+    percent?: number;
     status: 'running' | 'completed' | 'failed' | 'cancelled';
     error?: string;
   };
 
-  type RecalcJob = {
+  type RecalcToast = {
     jobId: string;
-    sourceUpdateId: string;
-    sourceEntityIri?: string;
+    startupBatchId?: string;
+    startupTotalWork?: number;
+    propertyIri: string;
+    propertyLabel: string;
     classLabel: string;
-    percent: number;
+    sourceEntityIri?: string;
+    percent?: number;
+    completedWork?: number;
     status: 'running' | 'completed' | 'failed' | 'cancelled';
+    error?: string;
+  };
+
+  type StartupBatchProgress = {
+    totalWork?: number;
+    currentTotalReliable: boolean;
+    snapshotComplete?: boolean;
+    jobs: Record<string, { status: FormulaProgressEvent['status']; percent?: number; error?: string }>;
+    currentPropertyIri?: string;
+    currentPropertyLabel?: string;
+    currentClassLabel?: string;
+    terminal?: FormulaProgressEvent['status'];
     error?: string;
   };
 
@@ -343,7 +365,6 @@
     sourceUpdateId: string;
     sourceEntityIri?: string;
     runs: AutomationRun[];
-    jobs: RecalcJob[];
   };
 
   function groupAutomationUpdates(): AutomationUpdate[] {
@@ -353,20 +374,9 @@
         sourceUpdateId: run.sourceUpdateId,
         sourceEntityIri: run.sourceEntityIri,
         runs: [],
-        jobs: [],
       };
       group.runs.push(run);
       groups.set(run.sourceUpdateId, group);
-    }
-    for (const job of recalcJobs) {
-      const group = groups.get(job.sourceUpdateId) ?? {
-        sourceUpdateId: job.sourceUpdateId,
-        sourceEntityIri: job.sourceEntityIri,
-        runs: [],
-        jobs: [],
-      };
-      group.jobs.push(job);
-      groups.set(job.sourceUpdateId, group);
     }
     return [...groups.values()];
   }
@@ -374,9 +384,9 @@
   let automationUpdates = $derived.by(groupAutomationUpdates);
 
   function automationUpdateStatus(update: AutomationUpdate): AutomationRun['status'] {
-    if (update.runs.some(run => run.status === 'failed') || update.jobs.some(job => job.status === 'failed')) return 'failed';
-    if (update.runs.some(run => run.status === 'cancelled') || update.jobs.some(job => job.status === 'cancelled')) return 'cancelled';
-    if (update.runs.some(run => run.status === 'running') || update.jobs.some(job => job.status === 'running')) return 'running';
+    if (update.runs.some(run => run.status === 'failed')) return 'failed';
+    if (update.runs.some(run => run.status === 'cancelled')) return 'cancelled';
+    if (update.runs.some(run => run.status === 'running')) return 'running';
     return 'completed';
   }
 
@@ -384,14 +394,12 @@
     const activeRuns = update.runs.filter(run => run.status === 'running');
     if (activeRuns.length === 1) return activeRuns[0].currentStep;
     if (activeRuns.length > 1) return `${activeRuns.length} execuções relacionadas em andamento`;
-    if (update.jobs.some(job => job.status === 'running')) return 'Atualizando propriedades derivadas';
     return 'Automação finalizada';
   }
 
   function updateError(update: AutomationUpdate) {
     return update.runs.find(run => run.status === 'failed')?.error
-      ?? update.runs.find(run => run.status === 'failed')?.reason
-      ?? update.jobs.find(job => job.status === 'failed')?.error;
+      ?? update.runs.find(run => run.status === 'failed')?.reason;
   }
 
   function updateExecutionIri(update: AutomationUpdate) {
@@ -409,21 +417,110 @@
     const timer = setTimeout(() => {
       automationSuccessTimers.delete(sourceUpdateId);
       automationRuns = automationRuns.filter(item => item.sourceUpdateId !== sourceUpdateId);
-      recalcJobs = recalcJobs.filter(item => item.sourceUpdateId !== sourceUpdateId);
     }, AUTOMATION_SUCCESS_TOAST_DURATION_MS);
     automationSuccessTimers.set(sourceUpdateId, timer);
   }
 
-  function settleFormulaUpdate(sourceUpdateId: string) {
-    const hasPendingRuns = automationRuns.some(item => item.sourceUpdateId === sourceUpdateId && item.status === 'running');
-    const hasPendingJobs = recalcJobs.some(item => item.sourceUpdateId === sourceUpdateId && item.status === 'running');
-    const hasFailure = automationRuns.some(item => item.sourceUpdateId === sourceUpdateId && item.status !== 'completed')
-      || recalcJobs.some(item => item.sourceUpdateId === sourceUpdateId && (item.status === 'failed' || item.status === 'cancelled'));
-    if (!hasPendingRuns && !hasPendingJobs && !hasFailure) scheduleAutomationUpdateDismiss(sourceUpdateId);
+  type RecalcProgressHmrState = {
+    batches: Map<string, StartupBatchProgress>;
+    toast: RecalcToast | null;
+  };
+
+  const recalcProgressState = (() => {
+    if (typeof window === 'undefined') return { batches: new Map<string, StartupBatchProgress>(), toast: null };
+    const hmrWindow = window as Window & { __foundationRecalcProgress?: RecalcProgressHmrState };
+    return hmrWindow.__foundationRecalcProgress ??= {
+      batches: new Map<string, StartupBatchProgress>(),
+      toast: null,
+    };
+  })();
+  function getSavedRecalcToast() {
+    return recalcProgressState.toast;
+  }
+  let recalcToast = $state<RecalcToast | null>(getSavedRecalcToast());
+  const startupRecalcBatches = recalcProgressState.batches;
+  let unlistenRecalc: (() => void) | undefined;
+  const recalcSuccessTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  if (getSavedRecalcToast()?.status === 'completed') {
+    recalcSuccessTimers.set('global', setTimeout(() => dismissRecalcToast(), 3500));
   }
 
-  let recalcJobs = $state<RecalcJob[]>([]);
-  let unlistenRecalc: (() => void) | undefined;
+  function dismissRecalcToast() {
+    const timer = recalcSuccessTimers.get('global');
+    if (timer) clearTimeout(timer);
+    recalcSuccessTimers.delete('global');
+    recalcToast = null;
+    recalcProgressState.toast = null;
+  }
+
+  function updateRecalcToast(event: FormulaProgressEvent) {
+    const { jobId, propertyIri, propertyLabel, classLabel, percent, status, sourceEntityIri, error } = event;
+    let toast: RecalcToast;
+    if (event.startupBatchId) {
+      const batchId = event.startupBatchId;
+      const batch = startupRecalcBatches.get(batchId) ?? {
+        jobs: {},
+        currentTotalReliable: false,
+        snapshotComplete: false,
+      };
+      // Preserve the pre-HMR event history when upgrading from the prior map shape.
+      batch.snapshotComplete ??= batch.currentTotalReliable;
+      if (batch.terminal) return;
+      if (event.startupTotalWork !== undefined) batch.totalWork = event.startupTotalWork;
+      if (event.startupBatchTerminal) {
+        batch.terminal = status;
+        batch.error = error;
+        batch.currentTotalReliable = status === 'completed' && batch.snapshotComplete;
+      } else {
+        batch.currentTotalReliable = batch.snapshotComplete && event.startupTotalWork !== undefined;
+        batch.currentPropertyIri = propertyIri;
+        batch.currentPropertyLabel = propertyLabel;
+        batch.currentClassLabel = classLabel?.trim() || 'classe sem rótulo';
+        // Only jobs included in the precomputed worklist contribute to its
+        // denominator. Follow-up dependency work shares the batch lifecycle,
+        // but has no reliable count of its own.
+        if (event.startupTotalWork !== undefined) batch.jobs[jobId] = { status, percent, error };
+        if (status === 'failed' || status === 'cancelled') batch.error = error;
+      }
+      startupRecalcBatches.set(batchId, batch);
+      const entries = Object.values(batch.jobs);
+      const completedWork = entries.filter(item => item.status === 'completed').length;
+      const progress = batch.currentTotalReliable && batch.totalWork && batch.totalWork > 0
+        ? Math.min(100, Math.floor(completedWork / batch.totalWork * 100))
+        : undefined;
+      toast = {
+        jobId: `startup-${batchId}`,
+        startupBatchId: batchId,
+        startupTotalWork: batch.totalWork,
+        propertyIri: batch.currentPropertyIri ?? propertyIri,
+        propertyLabel: batch.currentPropertyLabel ?? propertyLabel,
+        classLabel: batch.currentClassLabel ?? classLabel?.trim() ?? 'classe sem rótulo',
+        percent: progress,
+        completedWork: batch.currentTotalReliable ? completedWork : undefined,
+        status: batch.terminal ?? 'running',
+        error: batch.error,
+      };
+    } else {
+      toast = {
+        jobId,
+        propertyIri,
+        propertyLabel,
+        classLabel: classLabel?.trim() || 'classe sem rótulo',
+        status,
+        sourceEntityIri,
+        error,
+      };
+    }
+    recalcToast = toast;
+    recalcProgressState.toast = toast;
+
+    const timer = recalcSuccessTimers.get('global');
+    if (timer) clearTimeout(timer);
+    recalcSuccessTimers.delete('global');
+    if (toast.status === 'completed') {
+      recalcSuccessTimers.set('global', setTimeout(() => dismissRecalcToast(), 3500));
+    }
+  }
 
   type ImapSyncEvent = {
     accountIri: string;
@@ -572,30 +669,15 @@
     });
 
     unlistenRecalc = await listen<FormulaProgressEvent>('formula-recalc-progress', (event) => {
-      const { jobId, classLabel, percent, status, sourceEntityIri, error } = event.payload;
-      const sourceUpdateId = requireSourceUpdateId(event.payload.sourceUpdateId, 'formula-recalc-progress');
-      if (!sourceUpdateId) return;
-      const timer = automationSuccessTimers.get(sourceUpdateId);
-      if (timer) clearTimeout(timer);
-      automationSuccessTimers.delete(sourceUpdateId);
-
-      const existing = recalcJobs.find(j => j.jobId === jobId && j.sourceUpdateId === sourceUpdateId);
-      if (existing) {
-        existing.percent = percent;
-        existing.status = status;
-        existing.error = error;
-        recalcJobs = recalcJobs;
-      } else {
-        recalcJobs = [...recalcJobs, { jobId, sourceUpdateId, sourceEntityIri, classLabel, percent, status, error }];
-      }
-
-      if (status !== 'running') settleFormulaUpdate(sourceUpdateId);
+      updateRecalcToast(event.payload);
     });
   });
 
   onDestroy(() => {
     for (const timer of automationSuccessTimers.values()) clearTimeout(timer);
     automationSuccessTimers.clear();
+    for (const timer of recalcSuccessTimers.values()) clearTimeout(timer);
+    recalcSuccessTimers.clear();
     document.removeEventListener('click', handleLinkClick, true);
     window.removeEventListener('foundation:widget-remove-error', handleWidgetOperationError);
     for (const timer of widgetOperationErrorTimers.values()) clearTimeout(timer);
@@ -624,7 +706,7 @@
 
 <GlobalModal />
 
-  {#if automationUpdates.length > 0 || retentionRunning || startupToast || taskNotifications.length > 0 || widgetOperationErrors.length > 0 || imapSyncs.length > 0 || imapExtractions.length > 0}
+{#if automationUpdates.length > 0 || retentionRunning || startupToast || taskNotifications.length > 0 || widgetOperationErrors.length > 0 || imapSyncs.length > 0 || imapExtractions.length > 0}
   <div class="toast-stack">
     {#each automationUpdates as update (update.sourceUpdateId)}
       {@const status = automationUpdateStatus(update)}
@@ -673,25 +755,6 @@
               {/if}
             {/if}
           {/if}
-          {#if update.jobs.length > 0}
-            <div class="toast-progress-list" aria-label="Progresso das propriedades derivadas">
-              {#each update.jobs as job (`${job.jobId}:${job.sourceUpdateId}`)}
-                <div class="toast-progress-item">
-                  <span class="toast-detail">{job.classLabel}</span>
-                  {#if job.status === 'running'}
-                    <progress class="automation-progress" max="100" value={job.percent} aria-label={`Atualizando ${job.classLabel}`}></progress>
-                    <span class="toast-detail">{job.percent}%</span>
-                  {:else if job.status === 'completed'}
-                    <span class="toast-detail">Concluído</span>
-                  {:else if job.status === 'failed'}
-                    <span class="toast-error">{job.error ?? 'Falha ao recalcular'}</span>
-                  {:else}
-                    <span class="toast-detail">Cancelado</span>
-                  {/if}
-                </div>
-              {/each}
-            </div>
-          {/if}
         </div>
         <Button variant="ghost" class="automation-action-btn" data-step-iri={status === 'failed' ? failedStepIri(update) : undefined} data-execution-iri={executionIri} data-source-entity-iri={update.sourceEntityIri} onclick={openAutomationUpdate}>
           {status === 'failed' ? 'Inspecionar' : 'Abrir execução'}
@@ -704,6 +767,57 @@
       </section>
     {/each}
 
+  </div>
+{/if}
+
+{#if recalcToast}
+  {@const recalc = recalcToast}
+  <div class="recalc-toast-stack" aria-label="Progresso dos campos calculados">
+      <section
+        class="automation-toast"
+        class:running={recalc.status === 'running'}
+        class:done={recalc.status === 'completed'}
+        class:failed={recalc.status === 'failed'}
+        class:cancelled={recalc.status === 'cancelled'}
+        role={recalc.status === 'failed' ? 'alert' : 'status'}
+        aria-live={recalc.status === 'failed' ? 'assertive' : 'polite'}
+        aria-atomic="true"
+      >
+        {#if recalc.status === 'running'}
+          <div class="toast-thinking"><ThinkingDots /></div>
+        {:else}
+          <span class="material-symbols-outlined toast-icon">
+            {recalc.status === 'completed' ? 'check_circle' : recalc.status === 'failed' ? 'error' : 'cancel'}
+          </span>
+        {/if}
+        <div class="toast-body">
+          {#if recalc.status === 'running'}
+            <span class="toast-label">Calculando {recalc.propertyLabel} de {recalc.classLabel}</span>
+            {#if recalc.percent !== undefined}
+              <progress class="automation-progress" max="100" value={recalc.percent} aria-label={`Progresso de ${recalc.propertyLabel}`}></progress>
+              <span class="toast-detail">{recalc.percent}% concluído</span>
+              {#if recalc.completedWork !== undefined && recalc.startupTotalWork !== undefined}
+                <span class="toast-detail recalc-count" aria-label={`Concluídos: ${recalc.completedWork} de ${recalc.startupTotalWork}`}>
+                  {recalc.completedWork.toLocaleString('pt-BR')}/{recalc.startupTotalWork.toLocaleString('pt-BR')}
+                </span>
+              {/if}
+            {/if}
+          {:else if recalc.status === 'completed'}
+            <span class="toast-label">Campo {recalc.propertyLabel} de {recalc.classLabel} recalculado</span>
+          {:else if recalc.status === 'failed'}
+            <span class="toast-label">Falha ao recalcular {recalc.propertyLabel} de {recalc.classLabel}</span>
+            <span class="toast-error">{recalc.error ?? 'O cálculo não foi concluído.'}</span>
+          {:else}
+            <span class="toast-label">Recálculo de {recalc.propertyLabel} de {recalc.classLabel} cancelado</span>
+            {#if recalc.error}<span class="toast-detail">{recalc.error}</span>{/if}
+          {/if}
+        </div>
+        {#if recalc.status === 'failed'}
+          <Button variant="ghost" size="icon-sm" class="toast-close" aria-label={`Fechar aviso de ${recalc.propertyLabel}`} onclick={dismissRecalcToast}>
+            <span class="material-symbols-outlined">close</span>
+          </Button>
+        {/if}
+      </section>
     {#if retentionRunning}
       <div class="system-toast">
         <span class="material-symbols-outlined toast-icon">cleaning_services</span>
@@ -711,7 +825,10 @@
       </div>
     {/if}
 
-    {#if startupToast}
+    {#if startupToast && !(startupMaintenanceStatus?.stage === 'recalculating_formulas'
+      && startupMaintenanceStatus?.phase === 'running'
+      && recalcToast?.startupBatchId
+      && recalcToast?.status === 'running')}
       <section
         class="automation-toast"
         class:running={startupMaintenanceStatus?.phase === 'running' || startupMaintenanceStatus?.stage === 'recalculation_scheduled'}
@@ -729,6 +846,11 @@
           <span class="toast-label">{startupToast.title}</span>
           {#if startupToast.error}<span class="toast-error">{startupToast.error}</span>{/if}
         </div>
+        {#if startupMaintenanceStatus?.phase === 'failed'}
+          <Button variant="ghost" size="icon-sm" class="toast-close" aria-label="Fechar aviso de inicialização" onclick={() => dismissedStartupFailureAt = startupMaintenanceStatus?.updatedAtMs ?? null}>
+            <span class="material-symbols-outlined">close</span>
+          </Button>
+        {/if}
       </section>
     {/if}
 
@@ -802,7 +924,6 @@
         {/if}
       </div>
     {/each}
-
   </div>
 {/if}
 
@@ -844,6 +965,21 @@
     overflow-y: auto;
     padding: var(--space-1);
     z-index: var(--z-toast);
+  }
+
+  .recalc-toast-stack {
+    position: fixed;
+    right: var(--space-4);
+    bottom: var(--space-4);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    width: min(var(--size-toast-max-width), calc(100vw - var(--space-6)));
+    max-height: min(var(--size-toast-stack-max-height), calc(100dvh - var(--app-header-height) - var(--space-8)));
+    overflow-y: auto;
+    padding: var(--space-1);
+    z-index: var(--z-toast);
+    pointer-events: none;
   }
 
   .automation-toast {
@@ -928,6 +1064,10 @@
     line-height: 1.45;
   }
 
+  .recalc-count {
+    opacity: 0.75;
+  }
+
   :global([data-slot="button"].toast-action-btn) {
     margin-top: var(--space-1);
     color: var(--color-interactive);
@@ -967,35 +1107,6 @@
     width: 100%;
     height: var(--size-startup-progress-height);
     accent-color: var(--color-transition);
-  }
-
-  .toast-progress-list {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-    margin-top: var(--space-1);
-  }
-
-  .toast-progress-item {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    align-items: center;
-    gap: var(--space-1) var(--space-2);
-  }
-
-  .toast-progress-item .toast-detail:first-child {
-    grid-column: 1 / -1;
-  }
-
-  .toast-progress-item .automation-progress {
-    grid-column: 1;
-  }
-
-  .toast-progress-item .toast-detail:last-child,
-  .toast-progress-item .toast-error:last-child {
-    grid-column: 2;
-    grid-row: 2;
-    text-align: right;
   }
 
   :global([data-slot="button"].toast-close) {

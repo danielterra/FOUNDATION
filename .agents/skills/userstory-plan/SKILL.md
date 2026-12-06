@@ -12,7 +12,7 @@ The primary Codex agent consults `.agents/guidance/product-owner.md` for scope/s
 Skill que conduz uma `foundation:UserStory` da fase **Pendente** para **Planejado** dentro do ciclo de vida oficial:
 
 ```
-Pendente → Planejado → Pronto para Dev → Em Progresso → Em Validação (QA) → Concluído
+Pendente → Planejado → Pronto para Dev → Em Progresso → Concluído
                                                                           (↘ Bloqueado / Cancelado / Rejeitado)
 ```
 
@@ -28,7 +28,7 @@ A skill recebe a IRI da User Story como argumento (ex. `foundation:UserStory_177
 
 ## Gate obrigatório — requisito registrado antes do plano
 
-Before planning, resolve the Feature or User Story in Foundation MCP using the product workflow guide. Verify that the current Feature → User Story → linked criteria cover the requested behavior. For new or changed behavior, the primary agent resolves the product scope as PO and reads back the saved text, links, and status. New or changed criteria stay Pending until QA verifies them. A story already in QA or Completed must return to Pending Change before replanning. Dispatch architecture or development only after confirming the record, links, and status.
+Before planning, resolve the Feature or User Story in Foundation MCP using the product workflow guide. Verify that the current Feature → User Story → linked criteria cover the requested behavior. For new or changed behavior, the primary agent resolves the product scope as PO and reads back the saved text, links, and status. New or changed criteria stay Pending until the primary agent verifies them. A story already in validation or Completed must return to Pending Change before replanning. Dispatch architecture or development only after confirming the record, links, and status.
 
 Este gate não cria trabalho de produto para comportamento exclusivo de uma aplicação configurada sobre o Foundation; nesse caso, siga a regra de escopo abaixo e altere apenas a ontologia/automação/widget daquela aplicação.
 
@@ -41,7 +41,7 @@ Este gate não cria trabalho de produto para comportamento exclusivo de uma apli
 Antes de chamar o architect, faça uma leitura rápida da US:
 
 1. `describe_individual([<US IRI>])` — capture `capability`, `acceptanceCriteria`, `userRole`, `partOfFeature` e `hasStatus`; leia também IRIs e status de cada AC atual.
-2. Confirme que a US está em Pendente, Mudança Pendente ou em replanejamento explicitamente solicitado, que a lista de AC está completa e que todos os ACs têm status. Se um AC foi criado ou alterado após QA/conclusão, assegure a transição da US para Mudança Pendente antes de planejar.
+2. Confirme que a US está em Pendente, Mudança Pendente ou em replanejamento explicitamente solicitado, que a lista de AC está completa e que todos os ACs têm status. Se um AC foi criado ou alterado após validação/conclusão, assegure a transição da US para Mudança Pendente antes de planejar.
 
 A **heurística de UX dispara** quando QUALQUER destes for verdadeiro:
 
@@ -49,7 +49,7 @@ A **heurística de UX dispara** quando QUALQUER destes for verdadeiro:
 - `userRole` aponta para `foundation:Persona_1772476248172` (João — não-técnico) ou `foundation:Persona_1773783644387` (Daniel — power user) **com qualquer menção a interação visível** nos AC.
 - A US, pela `capability` + AC, claramente exige tocar em `src/**` (componentes Svelte, rotas, stores de UI).
 
-Se NENHUM critério dispara, marque "UX: não aplicável (US backend pura)" e vá direto para o Passo 3.
+If no criterion triggers, mark "UX: not applicable (backend-only story)" and continue to Step 3. For an existing User Story, also invoke UX whenever a requirement change or feedback alters visible behavior; do not limit UX review to initial planning.
 
 ### Passo 2 — Quando UX é necessário, invocar o agente `ux` PRIMEIRO
 

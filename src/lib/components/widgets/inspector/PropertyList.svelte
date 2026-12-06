@@ -152,6 +152,7 @@
           rangeClassIcon: prop.rangeClassIcon,
           isCalculated: prop.isCalculated ?? false,
           isQueryProperty: prop.isQueryProperty ?? false,
+          calculationState: prop.calculationState ?? null,
           isPropertyPicker: prop.isPropertyPicker ?? false,
           dependsOnProperty: prop.dependsOnProperty ?? null,
           queryConfig: prop.queryConfig ?? null,
@@ -164,7 +165,7 @@
           values: []
         };
       }
-      if (!prop.isEmpty) {
+      if (!prop.isEmpty && prop.calculationState !== 'awaiting_input') {
         acc[key].isEmpty = false;
         acc[key].values.push({
           value: prop.value,
@@ -229,7 +230,7 @@
       };
     } else {
       const visible = all.filter(g => g.isCalculated
-        ? !g.isEmpty
+        ? !g.isEmpty || g.calculationState === 'awaiting_input'
         : !g.isEmpty || (editMode && !g.isQueryProperty));
 
       // A dependent field exists only once its parent has a value, and it belongs

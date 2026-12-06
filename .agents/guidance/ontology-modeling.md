@@ -6,7 +6,7 @@ Read for schema design, entity identity, ontology tools, or Foundation product-d
 - ALWAYS model through classes, properties, and individuals in the live ontology via MCP; use only IRIs returned by `search` or `describe_*`.
 - ALWAYS distinguish concrete occurrences and records from reusable categories; select a class only when its meaning and properties match the source facts.
 - ALWAYS search domain synonyms and inspect candidate definitions, superclasses, properties, ranges, and examples before extending the best-fitting class or creating a new one.
-- NEVER create Foundation backlog, bug, task, test-case, or QA records for behavior confined to one configured application; configure it in that application's ontology, automation, or semantic widget.
+- NEVER create Foundation backlog, bug, task, or test-case records for behavior confined to one configured application; configure it in that application's ontology, automation, or semantic widget.
 - ALWAYS store AI-created widget component schemas and examples as ontology individuals; keep `foundation:WidgetType.widgetUsageNote` as a short pointer and retrieve the catalog on demand.
 
 ## Foundation vocabulary

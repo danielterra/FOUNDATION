@@ -181,19 +181,32 @@ impl<'a> From<&'a Value> for SearchParameters<'a> {
         Self {
             query: args.get("query").and_then(Value::as_str).unwrap_or(""),
             class_iri: args.get("class_iri").and_then(Value::as_str),
-            include_retracted: args.get("include_retracted").and_then(Value::as_bool).unwrap_or(false),
+            include_retracted: args
+                .get("include_retracted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             limit: args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize,
             offset: args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
         }
     }
 }
 
-pub(crate) async fn prepare_search_candidates(args: &Value) -> Option<crate::core_ontology::search::GlobalTextCandidates> {
+pub(crate) async fn prepare_search_candidates(
+    args: &Value,
+) -> Option<crate::core_ontology::search::GlobalTextCandidates> {
     let params = SearchParameters::from(args);
-    if params.class_iri.is_some() || params.include_retracted || args.get("filters").is_some_and(Value::is_array) {
+    if params.class_iri.is_some()
+        || params.include_retracted
+        || args.get("filters").is_some_and(Value::is_array)
+    {
         return None;
     }
-    crate::core_ontology::search::prepare_global_text_candidates(params.query, params.limit, params.offset).await
+    crate::core_ontology::search::prepare_global_text_candidates(
+        params.query,
+        params.limit,
+        params.offset,
+    )
+    .await
 }
 
 pub(crate) fn search_with_candidates(
@@ -201,7 +214,13 @@ pub(crate) fn search_with_candidates(
     args: &Value,
     candidates: Option<crate::core_ontology::search::GlobalTextCandidates>,
 ) -> ToolResult {
-    let SearchParameters { query: query_str, class_iri, include_retracted, limit, offset } = args.into();
+    let SearchParameters {
+        query: query_str,
+        class_iri,
+        include_retracted,
+        limit,
+        offset,
+    } = args.into();
     let entity_type_filter = args.get("type").and_then(Value::as_str);
 
     let filters_owned: Option<Vec<(String, String, String)>> =
@@ -380,7 +399,6 @@ pub fn read_property_page(conn: &Connection, args: &Value) -> ToolResult {
             Object::DateTime(s) => s.clone(),
         })
         .collect();
-
 
     let text = match values.into_iter().next() {
         Some(v) => v,
@@ -1001,16 +1019,25 @@ pub(super) fn reserved_mutation(args: &Value) -> Option<ToolResult> {
 }
 
 fn reserved_individual_mutation(conn: &Connection, args: &Value) -> Option<ToolResult> {
-    if let Some(result) = reserved_mutation(args) { return Some(result); }
+    if let Some(result) = reserved_mutation(args) {
+        return Some(result);
+    }
     let iri = args.get("iri").and_then(Value::as_str)?;
     match crate::core_ontology::file_protection::has_internal_identity(conn, iri) {
         Ok(false) => None,
-        _ => Some(ToolResult { success: false, result: None, error: Some("System file protection metadata cannot be changed by this tool".into()), concept: None }),
+        _ => Some(ToolResult {
+            success: false,
+            result: None,
+            error: Some("System file protection metadata cannot be changed by this tool".into()),
+            concept: None,
+        }),
     }
 }
 
 pub(crate) fn assert_individual_one(conn: &mut Connection, args: &Value) -> ToolResult {
-    if let Some(result) = reserved_mutation(args) { return result; }
+    if let Some(result) = reserved_mutation(args) {
+        return result;
+    }
     let class_iri = match args.get("class_iri").and_then(|v| v.as_str()) {
         Some(class_iri) => class_iri,
         None => {
@@ -1078,6 +1105,11 @@ pub(crate) fn assert_individual_one(conn: &mut Connection, args: &Value) -> Tool
         let individual = Individual::new(&generated_iri);
         individual.assert(conn, class_iri, label, &icon, "ai")?;
 
+        // New entities need their own calculated properties initialized, and
+        // reverse aggregations must react to every relationship supplied at
+        // creation time just as they do for later property updates.
+        super::batch::queue_instance_recalc(generated_iri.clone(), "rdf:type".to_string());
+
         if let Some(comment_text) = comment {
             individual.add_property(
                 conn,
@@ -1137,6 +1169,10 @@ pub(crate) fn assert_individual_one(conn: &mut Connection, args: &Value) -> Tool
                 }
 
                 individual.add_property(conn, property_iri, objects, "ai")?;
+                super::batch::queue_instance_recalc(
+                    generated_iri.clone(),
+                    property_iri.to_string(),
+                );
             }
         }
 
@@ -1207,7 +1243,9 @@ pub fn add_property_values(
 }
 
 fn add_property_values_one(conn: &mut Connection, args: &Value) -> ToolResult {
-    if let Some(result) = reserved_individual_mutation(conn, args) { return result; }
+    if let Some(result) = reserved_individual_mutation(conn, args) {
+        return result;
+    }
     let iri = match args.get("iri").and_then(|v| v.as_str()) {
         Some(iri) => iri,
         None => {
@@ -1313,7 +1351,9 @@ pub fn replace_property_values(
 }
 
 fn replace_property_values_one(conn: &mut Connection, args: &Value) -> ToolResult {
-    if let Some(result) = reserved_individual_mutation(conn, args) { return result; }
+    if let Some(result) = reserved_individual_mutation(conn, args) {
+        return result;
+    }
     let iri = match args.get("iri").and_then(|v| v.as_str()) {
         Some(iri) => iri,
         None => {
@@ -1354,11 +1394,15 @@ fn replace_property_values_one(conn: &mut Connection, args: &Value) -> ToolResul
     match (|| {
         if raw_values.is_empty() {
             crate::owl::cardinality::validate_property_cardinality(conn, iri, property_iri, 0)?;
+            let had_values = Individual::get_property_count(conn, iri, property_iri)? > 0;
             Individual::clear_property(conn, iri, property_iri, "ai")?;
             if property_iri == "foundation:specSource" {
                 sync_spec_contract_bindings(conn, iri)?;
             }
             super::batch::queue_event("entity-updated", serde_json::json!({"entityId": iri}));
+            if had_values {
+                super::batch::queue_instance_recalc(iri.to_string(), property_iri.to_string());
+            }
             return Ok::<_, crate::owl::OwlError>(serde_json::json!({"iri": iri}));
         }
 
@@ -1423,7 +1467,9 @@ pub fn remove_property_values(
 }
 
 fn remove_property_values_one(conn: &mut Connection, args: &Value) -> ToolResult {
-    if let Some(result) = reserved_individual_mutation(conn, args) { return result; }
+    if let Some(result) = reserved_individual_mutation(conn, args) {
+        return result;
+    }
     let iri = match args.get("iri").and_then(|v| v.as_str()) {
         Some(iri) => iri,
         None => {
@@ -1488,9 +1534,13 @@ fn remove_property_values_one(conn: &mut Connection, args: &Value) -> ToolResult
             Vec::new()
         };
 
+        let mut changed = false;
         for val in values_to_remove {
             if let Some(val_str) = val.as_str() {
-                Individual::remove_property_value(conn, iri, property_iri, val_str, "ai")?;
+                let removed =
+                    Individual::remove_property_value(conn, iri, property_iri, val_str, "ai")?
+                        .is_some();
+                changed |= removed;
             }
         }
 
@@ -1499,8 +1549,16 @@ fn remove_property_values_one(conn: &mut Connection, args: &Value) -> ToolResult
             let instances = crate::owl::find_entities_with_property(conn, "rdf:type", class_iri)
                 .map_err(|e| crate::owl::OwlError::DatabaseError(e.to_string()))?;
             for instance_iri in instances {
+                let had_values = Individual::get_property_count(conn, &instance_iri, iri)? > 0;
                 Individual::clear_property(conn, &instance_iri, iri, "ai")?;
+                if had_values {
+                    super::batch::queue_instance_recalc(instance_iri, iri.to_string());
+                }
             }
+        }
+
+        if changed {
+            super::batch::queue_instance_recalc(iri.to_string(), property_iri.to_string());
         }
 
         super::batch::queue_event("entity-updated", serde_json::json!({"entityId": iri}));
@@ -1531,7 +1589,9 @@ pub fn clear_property(
 }
 
 fn clear_property_one(conn: &mut Connection, args: &Value) -> ToolResult {
-    if let Some(result) = reserved_individual_mutation(conn, args) { return result; }
+    if let Some(result) = reserved_individual_mutation(conn, args) {
+        return result;
+    }
     let iri = match args.get("iri").and_then(|v| v.as_str()) {
         Some(iri) => iri,
         None => {
@@ -1558,7 +1618,11 @@ fn clear_property_one(conn: &mut Connection, args: &Value) -> ToolResult {
 
     match (|| {
         crate::owl::cardinality::validate_property_cardinality(conn, iri, property_iri, 0)?;
+        let had_values = Individual::get_property_count(conn, iri, property_iri)? > 0;
         Individual::clear_property(conn, iri, property_iri, "ai")?;
+        if had_values {
+            super::batch::queue_instance_recalc(iri.to_string(), property_iri.to_string());
+        }
         super::batch::queue_event("entity-updated", serde_json::json!({"entityId": iri}));
         Ok::<_, crate::owl::OwlError>(serde_json::json!({"iri": iri}))
     })() {
@@ -1586,7 +1650,9 @@ pub fn retract_individual(
 }
 
 fn retract_individual_one(conn: &mut Connection, args: &Value) -> ToolResult {
-    if let Some(result) = reserved_individual_mutation(conn, args) { return result; }
+    if let Some(result) = reserved_individual_mutation(conn, args) {
+        return result;
+    }
     let iri = match args.get("iri").and_then(|v| v.as_str()) {
         Some(iri) => iri,
         None => {
@@ -1646,7 +1712,9 @@ pub fn restore_individual(
 }
 
 fn restore_individual_one(conn: &mut Connection, args: &Value) -> ToolResult {
-    if let Some(result) = reserved_individual_mutation(conn, args) { return result; }
+    if let Some(result) = reserved_individual_mutation(conn, args) {
+        return result;
+    }
     let iri = match args.get("iri").and_then(|v| v.as_str()) {
         Some(iri) => iri,
         None => {
@@ -1689,7 +1757,9 @@ pub fn restore_class(
 }
 
 fn restore_class_one(conn: &mut Connection, args: &Value) -> ToolResult {
-    if let Some(result) = reserved_mutation(args) { return result; }
+    if let Some(result) = reserved_mutation(args) {
+        return result;
+    }
     let iri = match args.get("iri").and_then(|v| v.as_str()) {
         Some(iri) => iri,
         None => {
@@ -1732,7 +1802,9 @@ pub fn restore_property(
 }
 
 fn restore_property_one(conn: &mut Connection, args: &Value) -> ToolResult {
-    if let Some(result) = reserved_mutation(args) { return result; }
+    if let Some(result) = reserved_mutation(args) {
+        return result;
+    }
     let iri = match args.get("iri").and_then(|v| v.as_str()) {
         Some(iri) => iri,
         None => {
@@ -2068,50 +2140,83 @@ mod property_page_tests {
         const RECORD: &str = "test:ProtocolRecord";
         const PAYLOAD: &str = "synthetic-protocol-record";
         let mut conn = setup_test_db();
-        let payload = Triple::new(RECORD, PROTOCOL_PAYLOAD_PROPERTY, Object::Literal {
-            value: PAYLOAD.into(),
-            datatype: Some("xsd:string".into()),
-            language: None,
-        });
-        store::assert_triples(&mut conn, &[
-            Triple::new(RECORD, "rdf:type", Object::Iri("owl:Thing".into())),
-            Triple::new(RECORD, "rdfs:label", Object::Literal {
-                value: "Protocol record fixture".into(),
+        let payload = Triple::new(
+            RECORD,
+            PROTOCOL_PAYLOAD_PROPERTY,
+            Object::Literal {
+                value: PAYLOAD.into(),
                 datatype: Some("xsd:string".into()),
                 language: None,
-            }),
-            payload.clone(),
-        ], "test").unwrap();
+            },
+        );
+        store::assert_triples(
+            &mut conn,
+            &[
+                Triple::new(RECORD, "rdf:type", Object::Iri("owl:Thing".into())),
+                Triple::new(
+                    RECORD,
+                    "rdfs:label",
+                    Object::Literal {
+                        value: "Protocol record fixture".into(),
+                        datatype: Some("xsd:string".into()),
+                        language: None,
+                    },
+                ),
+                payload.clone(),
+            ],
+            "test",
+        )
+        .unwrap();
 
         let initial = describe_individual(&conn, &serde_json::json!({ "iris": [RECORD] }));
         assert!(initial.success, "{:?}", initial.error);
         let properties = &initial.result.as_ref().unwrap()["individuals"][0]["properties"];
-        assert!(!properties.as_array().unwrap().iter().any(|entry| entry["property"] == PROTOCOL_PAYLOAD_PROPERTY));
+        assert!(!properties
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["property"] == PROTOCOL_PAYLOAD_PROPERTY));
 
         let snapshot_tx = crate::owl::current_snapshot_tx(&conn).unwrap();
-        let continuation = describe_individual(&conn, &serde_json::json!({
-            "individual_iri": RECORD,
-            "property_iri": PROTOCOL_PAYLOAD_PROPERTY,
-            "snapshot_tx": snapshot_tx,
-            "cursor": {
-                "individual_iri": RECORD, "property_iri": PROTOCOL_PAYLOAD_PROPERTY,
-                "snapshot_tx": snapshot_tx, "value_key": "", "value_tx": 0,
-                "datatype": "xsd:string", "language": null, "object_type": "literal",
-            },
-        }));
+        let continuation = describe_individual(
+            &conn,
+            &serde_json::json!({
+                "individual_iri": RECORD,
+                "property_iri": PROTOCOL_PAYLOAD_PROPERTY,
+                "snapshot_tx": snapshot_tx,
+                "cursor": {
+                    "individual_iri": RECORD, "property_iri": PROTOCOL_PAYLOAD_PROPERTY,
+                    "snapshot_tx": snapshot_tx, "value_key": "", "value_tx": 0,
+                    "datatype": "xsd:string", "language": null, "object_type": "literal",
+                },
+            }),
+        );
         assert!(!continuation.success && continuation.result.is_none());
-        let text_page = read_property_page(&conn, &serde_json::json!({
-            "individual_iri": RECORD, "property_iri": PROTOCOL_PAYLOAD_PROPERTY,
-        }));
+        let text_page = read_property_page(
+            &conn,
+            &serde_json::json!({
+                "individual_iri": RECORD, "property_iri": PROTOCOL_PAYLOAD_PROPERTY,
+            }),
+        );
         assert!(!text_page.success && text_page.result.is_none());
-        assert_eq!(crate::owl::get_literal_property(&conn, RECORD, PROTOCOL_PAYLOAD_PROPERTY).unwrap().as_deref(), Some(PAYLOAD));
+        assert_eq!(
+            crate::owl::get_literal_property(&conn, RECORD, PROTOCOL_PAYLOAD_PROPERTY)
+                .unwrap()
+                .as_deref(),
+            Some(PAYLOAD)
+        );
 
         store::retract_triples(&mut conn, &[payload], "test").unwrap();
-        let history = describe_individual_one(&conn, &serde_json::json!({
-            "iri": RECORD, "include_retracted": true,
-        }));
+        let history = describe_individual_one(
+            &conn,
+            &serde_json::json!({
+                "iri": RECORD, "include_retracted": true,
+            }),
+        );
         assert!(history.success, "{:?}", history.error);
-        assert!(!serde_json::to_string(&history.result).unwrap().contains(PAYLOAD));
+        assert!(!serde_json::to_string(&history.result)
+            .unwrap()
+            .contains(PAYLOAD));
     }
 
     #[test]
@@ -2197,38 +2302,74 @@ mod property_page_tests {
         );
         assert!(result.success, "{:?}", result.error);
         assert_eq!(result.result.unwrap()["value"], "-value");
-        let always_secret = read_property_page(&conn, &serde_json::json!({
-            "individual_iri": SECRET_SUBJECT,
-            "property_iri": "foundation:credentialValue",
-        }));
+        let always_secret = read_property_page(
+            &conn,
+            &serde_json::json!({
+                "individual_iri": SECRET_SUBJECT,
+                "property_iri": "foundation:credentialValue",
+            }),
+        );
         assert!(always_secret.success, "{:?}", always_secret.error);
-        assert_eq!(always_secret.result.unwrap()["value"], "synthetic-credential-value");
-        store::assert_triples(&mut conn, &[Triple::new(
-            SECRET_SUBJECT,
-            crate::core_ontology::file_protection::IDENTITY_PROPERTY,
-            Object::Iri("test:malformed-identity".into()),
-        )], "pagination-secret-test").unwrap();
-        let denied_change = add_property_values(&mut conn, &serde_json::json!({
-            "iri": SECRET_SUBJECT, "property_iri": "rdfs:label", "values": ["new label"]
-        }), None);
+        assert_eq!(
+            always_secret.result.unwrap()["value"],
+            "synthetic-credential-value"
+        );
+        store::assert_triples(
+            &mut conn,
+            &[Triple::new(
+                SECRET_SUBJECT,
+                crate::core_ontology::file_protection::IDENTITY_PROPERTY,
+                Object::Iri("test:malformed-identity".into()),
+            )],
+            "pagination-secret-test",
+        )
+        .unwrap();
+        let denied_change = add_property_values(
+            &mut conn,
+            &serde_json::json!({
+                "iri": SECRET_SUBJECT, "property_iri": "rdfs:label", "values": ["new label"]
+            }),
+            None,
+        );
         assert!(!denied_change.success);
-        let filtered = search(&conn, &serde_json::json!({
-            "filters": [{"detail": SECRET_PROPERTY, "operator": "=", "value": "secret-value-0"}]
-        }));
+        let filtered = search(
+            &conn,
+            &serde_json::json!({
+                "filters": [{"detail": SECRET_PROPERTY, "operator": "=", "value": "secret-value-0"}]
+            }),
+        );
         assert!(filtered.success, "{:?}", filtered.error);
-        assert_eq!(filtered.result.unwrap()["entities"][0]["id"], SECRET_SUBJECT);
-        let found = search(&conn, &serde_json::json!({"query":"secret-value-0", "class_iri":"owl:Thing"}));
+        assert_eq!(
+            filtered.result.unwrap()["entities"][0]["id"],
+            SECRET_SUBJECT
+        );
+        let found = search(
+            &conn,
+            &serde_json::json!({"query":"secret-value-0", "class_iri":"owl:Thing"}),
+        );
         assert!(found.success, "{:?}", found.error);
         assert_eq!(found.result.unwrap()["entities"][0]["id"], SECRET_SUBJECT);
-        store::assert_triples(&mut conn, &[Triple::new(
-            "foundation:malformedSecretFixture",
-            "foundation:isSecret",
-            Object::Literal { value: "invalid".into(), datatype: Some("xsd:string".into()), language: None },
-        )], "pagination-secret-test").unwrap();
-        let credential = read_property_page(&conn, &serde_json::json!({
-            "individual_iri": SECRET_SUBJECT,
-            "property_iri": "foundation:credentialValue",
-        }));
+        store::assert_triples(
+            &mut conn,
+            &[Triple::new(
+                "foundation:malformedSecretFixture",
+                "foundation:isSecret",
+                Object::Literal {
+                    value: "invalid".into(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                },
+            )],
+            "pagination-secret-test",
+        )
+        .unwrap();
+        let credential = read_property_page(
+            &conn,
+            &serde_json::json!({
+                "individual_iri": SECRET_SUBJECT,
+                "property_iri": "foundation:credentialValue",
+            }),
+        );
         assert!(credential.success, "{:?}", credential.error);
         assert_eq!(
             credential.result.unwrap()["value"],

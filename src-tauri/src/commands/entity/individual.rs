@@ -106,12 +106,21 @@ pub(super) fn get_individual_data(
         individual_id,
         snapshot_tx,
         5,
-        &["rdfs:label", "rdfs:comment", "foundation:hasIcon", "rdf:type"],
+        &[
+            "rdfs:label",
+            "rdfs:comment",
+            "foundation:hasIcon",
+            "rdf:type",
+        ],
     )? {
         if let Some(cursor) = page.next_cursor {
             fwd_cursors.insert(cursor.predicate.clone(), cursor);
         }
-        stable_properties.extend(page.items.into_iter().map(|triple| (triple.predicate, triple.object)));
+        stable_properties.extend(
+            page.items
+                .into_iter()
+                .map(|triple| (triple.predicate, triple.object)),
+        );
     }
 
     // Pre-fetch Thing metadata for all range/source class IRIs in one batch.
@@ -441,6 +450,7 @@ pub(super) fn get_individual_data(
             is_calculated,
             is_query_property: is_query_prop,
             formula_error,
+            calculation_state: None,
             is_empty: false,
             range_class_iri,
             range_class_label,
@@ -548,6 +558,27 @@ pub(super) fn get_individual_data(
                         };
 
                     let ai_behavior_rules = prop.ai_behavior_rules.clone();
+                    let calculation_state = if prop.formula.is_some() || prop.aggregation.is_some() {
+                        let marker = crate::core_ontology::materialization::formula_materialization_iri(
+                            individual_id,
+                            prop_iri,
+                        );
+                        crate::owl::query_by_entity_predicate(
+                            conn,
+                            &marker,
+                            "foundation:materializationState",
+                        )
+                        .ok()
+                        .and_then(|result| result.triples.into_iter().max_by_key(|triple| triple.tx))
+                        .and_then(|triple| triple.object.as_literal())
+                    } else {
+                        None
+                    };
+                    let is_empty = if prop.formula.is_some() || prop.aggregation.is_some() {
+                        calculation_state.as_deref() != Some("awaiting_input")
+                    } else {
+                        prop.query_config.is_none()
+                    };
 
                     properties.push(PropertyValue {
                         presentation: None,
@@ -577,10 +608,13 @@ pub(super) fn get_individual_data(
                         group_total: None,
                         backlink_next_cursor: None,
                         property_next_cursor: None,
-                        is_calculated: prop.query_config.is_some(),
+                        is_calculated: prop.query_config.is_some()
+                            || prop.formula.is_some()
+                            || prop.aggregation.is_some(),
                         is_query_property: prop.query_config.is_some(),
                         formula_error: None,
-                        is_empty: prop.query_config.is_none(),
+                        calculation_state,
+                        is_empty,
                         range_class_iri,
                         range_class_label,
                         range_class_icon,
@@ -995,6 +1029,7 @@ pub(super) fn get_individual_data(
             is_calculated: false,
             is_query_property: false,
             formula_error: None,
+            calculation_state: None,
             is_empty: false,
             range_class_iri: None,
             range_class_label: None,
