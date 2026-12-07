@@ -5,9 +5,10 @@
   import type { Spec } from '@json-render/core';
   import { JsonUIProvider, Renderer } from '@json-render/svelte';
   import WidgetContainer from './WidgetContainer.svelte';
+  import MessageComposer from './MessageComposer.svelte';
   import { Button } from '#lib/components/ui/button';
   import { registry } from '#lib/json-render/semantic/registry';
-import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticSpecLoadError, isSemanticRequestCurrent, matchesSemanticRelatedRecordMembership, mergeTranscriptionPage, partitionSemanticComponentCompatibility, resolveSemanticRefreshSnapshot, resolveSemanticWidgetSource, resolveTranscriptionPageSort, semanticComponentContractVersionMap, semanticPaginationAdvanced, semanticWidgetEventAction, semanticWidgetLoadIdentity, shouldContinueSemanticPagination, shouldReloadSemanticTemplate, SEMANTIC_COMPONENT_CONTRACT_VERSIONS, type SemanticComponentCompatibility } from '#lib/json-render/semantic/runtimeSpec';
+import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticSpecLoadError, isSemanticRequestCurrent, matchesSemanticRecordCollectionMembership, mergeTranscriptionPage, partitionSemanticComponentCompatibility, resolveSemanticRefreshSnapshot, resolveSemanticWidgetSource, resolveTranscriptionPageSort, semanticComponentContractVersionMap, semanticPaginationAdvanced, semanticWidgetEventAction, semanticWidgetLoadIdentity, shouldContinueSemanticPagination, shouldReloadSemanticTemplate, SEMANTIC_COMPONENT_CONTRACT_VERSIONS, type SemanticComponentCompatibility } from '#lib/json-render/semantic/runtimeSpec';
   import { validateSemanticSpec } from '#lib/json-render/semantic/spec';
   import type { SemanticBindingRequest } from '#lib/json-render/semantic/runtimeSpec';
   import { onDevInvokeReady } from '#lib/devInvokeReadiness';
@@ -85,11 +86,12 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
     pageInfo: { returnedCount: number; totalCount: number; hasMore: boolean; nextCursor?: string };
   };
 
-  let { widgetId, entityId = '', specTemplateIri = null, conversationIri = null, windowState = 'normal', onWindowStateChange }: {
+  let { widgetId, entityId = '', specTemplateIri = null, conversationIri = null, isWhatsAppConversationWidget = false, windowState = 'normal', onWindowStateChange }: {
     widgetId: string;
     entityId?: string;
     specTemplateIri?: string | null;
     conversationIri?: string | null;
+    isWhatsAppConversationWidget?: boolean;
     windowState?: string;
     onWindowStateChange?: (state: string) => void;
   } = $props();
@@ -131,6 +133,11 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
     };
   }
   let identityTargetIri = '';
+  let discoveredWhatsAppConversation = $state(false);
+  let isWhatsAppConversation = $derived(isWhatsAppConversationWidget || discoveredWhatsAppConversation);
+  async function sendWhatsAppText(text: string, clientRequestId: string) {
+    await invoke<string>('whatsapp__send_text', { conversationIri: sourceEntityIri || entityId, clientRequestId, text });
+  }
   const conversationIdentityLoader = createWhatsAppIdentityLoader((values, error) => {
     conversationIdentity = values[identityTargetIri];
     conversationIdentityError = error;
@@ -150,7 +157,7 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
   let fileAssetStates = $state<Record<string, SemanticFileAssetState>>({});
   let entityAvatarStates = $state<Record<string, SemanticEntityAvatarState>>({});
   const recordsRequestGeneration: Record<string, number> = {};
-  let sourceEntityIri = '';
+  let sourceEntityIri = $state('');
   let sourceSnapshotTx = 0;
   let templateEntityIri = '';
   let templateSnapshotTx = 0;
@@ -230,13 +237,18 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
     const changedRecordMembership = event.type === 'joined-set'
       && getRecordsBindings().some(({ sources }) => sources.some((source) => {
         const membershipWatch = source.membershipWatch;
-        if (membershipWatch
+        const watchedMembershipChanged = membershipWatch
           && membershipWatch.classIri === event.classIri
           && membershipWatch.predicate === event.predicate
           && event.objectValue
           && (bindingStates[membershipWatch.objectBinding.propertyIri]?.items ?? [])
-            .some((item) => item.isObjectProperty && item.value === event.objectValue)) return true;
-        return matchesSemanticRelatedRecordMembership([source], Object.values(recordsStates).flatMap((state) => state.rows), event);
+            .some((item) => item.isObjectProperty && item.value === event.objectValue);
+        return Boolean(watchedMembershipChanged) || matchesSemanticRecordCollectionMembership(
+          [source],
+          Object.values(recordsStates).flatMap((state) => state.rows),
+          event,
+          sourceEntityIri,
+        );
       }));
     if (action === 'ignore' && changedRecordMembership) {
       void refreshSourceSnapshot(event.tx);
@@ -757,7 +769,7 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
         return;
       }
       label = (specTemplateIri ? targetEntity.label : templateEntity.label) || 'Interface semântica';
-      const isWhatsAppConversation = jsonProperties(targetEntity).some((property) => property.property === 'foundation:whatsappConversationKey');
+      discoveredWhatsAppConversation = jsonProperties(targetEntity).some((property) => property.property === 'foundation:whatsappConversationKey');
       const conversationKey = jsonProperties(targetEntity).find((property) => property.property === 'foundation:whatsappConversationKey')?.value ?? '';
       const nextGroupContext = isWhatsAppConversation && conversationKey.endsWith('@g.us') ? targetEntityIri : '';
       if (nextGroupContext !== groupContextIri) {
@@ -789,7 +801,8 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
         errorMessage = 'A especificação salva não contém JSON válido.';
         return;
       }
-      const validation = validateSemanticSpec(parsed);
+      const compatibleSpec = isWhatsAppConversation ? addWhatsAppDeliveryProjection(parsed) : parsed;
+      const validation = validateSemanticSpec(compatibleSpec);
       if (validation.success === false) {
         console.error('[SemanticJsonRenderWidget] Invalid semantic specification:', {
           specIri: response.specIri,
@@ -841,11 +854,6 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
       bindingTargets = runtime.bindingTargets;
       spec = runtime.spec;
       setSubscriptionIris();
-      const initialRecords = Object.entries(runtime.spec.elements).filter(([, element]) => element.type === 'Records' || element.type === 'Transcription');
-      for (const [elementId, element] of initialRecords) {
-        const criteria = { filters: [], sort: (element.props?.defaultSort as SemanticRecordsCriteria['sort']) ?? { columnId: '', direction: 'desc' as const } };
-        void loadRecordsPage(elementId, criteria);
-      }
       void Promise.all([
         ...[...new Set(requests.map((request) => request.propertyIri))].map((propertyIri) => loadProperty(propertyIri)),
       ]).then(async () => {
@@ -905,6 +913,7 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
     errorMessage = '';
     spec = null;
     sourceEntityIri = '';
+    discoveredWhatsAppConversation = false;
     templateEntityIri = '';
     sourceSnapshotTx = 0;
     templateSnapshotTx = 0;
@@ -926,8 +935,12 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
   });
 </script>
 
-<WidgetContainer initialContent={loading || initialBindingsLoading ? 'loading' : compatibility.blocked.length || errorMessage || initialBindingsFailed ? 'error' : 'ready'} icon="schema" title={conversationIdentity ? identityLabel(conversationIdentity) : label} {windowState} {onWindowStateChange} onClose={closeWidget} {entityId} {conversationIri}>
-  <section class="semantic-render-body" aria-busy={loading}>
+<WidgetContainer initialContent={loading || initialBindingsLoading ? 'loading' : compatibility.blocked.length || errorMessage || initialBindingsFailed ? 'error' : 'ready'} icon="schema" title={conversationIdentity ? identityLabel(conversationIdentity) : label} {windowState} {onWindowStateChange} onClose={closeWidget} {entityId} {conversationIri} scrollBody={!isWhatsAppConversation}>
+  {#snippet footer()}
+    {#if isWhatsAppConversation}<div class="conversation-composer"><MessageComposer widgetId={widgetId} onsend={sendWhatsAppText} /></div>{/if}
+  {/snippet}
+  {#snippet children()}
+  <section class="semantic-render-body" class:conversation-layout={isWhatsAppConversation} aria-busy={loading}>
     {#if conversationIdentityError}<div role="alert">Não foi possível atualizar a identificação da conversa. <Button variant="outline" size="sm" onclick={() => void conversationIdentityLoader.refresh()}>Tentar novamente</Button></div>{/if}
     {#if loading}
       <div class="state-message" role="status" aria-live="polite"><span class="material-symbols-outlined" aria-hidden="true">progress_activity</span><span>Carregando interface…</span></div>
@@ -962,10 +975,17 @@ import { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticS
       <div class="state-message">Esta interface ainda não tem conteúdo.</div>
     {/if}
   </section>
+  {/snippet}
 </WidgetContainer>
 
 <style>
   .semantic-render-body { box-sizing: border-box; width: 100%; height: auto; min-width: 0; overflow: visible; padding: var(--spacing-widget-inset); color: var(--text-body); }
+  .semantic-render-body.conversation-layout { display: flex; flex: 1 1 auto; flex-direction: column; height: 100%; min-height: min(16rem, 30vh); }
+  .semantic-render-body.conversation-layout :global(.information-block) { display: flex; flex: 1 1 auto; flex-direction: column; height: 100%; min-height: 0; }
+  .semantic-render-body.conversation-layout :global(.information-block > .semantic-children) { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; align-items: stretch; }
+  .semantic-render-body.conversation-layout :global(.semantic-block.transcription-block) { display: flex; flex: 1 1 auto; flex-direction: column; height: 100%; min-height: 0; }
+  .semantic-render-body.conversation-layout :global(.transcription-scroll) { flex: 1 1 0; height: 0; min-height: 0; max-height: none; }
+  .conversation-composer { flex: 0 0 auto; padding: 0 var(--spacing-widget-inset) var(--spacing-widget-inset); }
   .state-message { display: flex; min-height: 8rem; flex-direction: column; align-items: center; justify-content: center; gap: var(--spacing-field-group); color: var(--text-secondary); text-align: center; overflow-wrap: anywhere; }
   .error-state { color: var(--color-error); }
   .local-notice { margin: 0 0 var(--spacing-field-group); padding: var(--spacing-control-internal); border-inline-start: var(--size-hud-frame-line) solid var(--color-success); color: var(--text-body); overflow-wrap: anywhere; }

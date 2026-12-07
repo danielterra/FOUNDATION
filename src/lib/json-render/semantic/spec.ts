@@ -30,6 +30,9 @@ type ElementWithActions = { type?: string; children?: string[]; on?: Record<stri
 const allowedEvents: Record<string, string[]> = {
   Decision: ['change'],
   ValueEntry: ['change'],
+  MediaPreview: [],
+  Message: [],
+  StatusUpdate: [],
   Action: ['press'],
   Information: [],
   Details: [],
@@ -153,6 +156,9 @@ export function validateSemanticSpec(input: unknown): SemanticSpecValidation {
     const propertyBindings = element.bindings ?? {};
     const bindingTargets: Record<string, string[]> = {
       ValueEntry: ['value'],
+      MediaPreview: ['file', 'text'],
+      Message: ['sender', 'conversation', 'timestamp', 'content'],
+      StatusUpdate: ['author', 'timestamp'],
       Information: ['facts', 'relationships'],
       Details: ['details'],
       Comparison: ['current', 'reference', 'periodStart', 'periodEnd'],
@@ -278,7 +284,7 @@ export function validateSemanticSpec(input: unknown): SemanticSpecValidation {
       if (!messageBinding || !Array.isArray(messageBinding.sources) || !messageBinding.sources.length) {
         return { success: false, message: 'A intenção Transcription precisa vincular as mensagens à entidade.' };
       }
-      if (![props.senderColumn, props.timestampColumn, props.contentColumn, props.quoteColumn, props.groupColumn, props.mediaColumn, props.mediaTypeColumn, props.mediaStatusColumn, props.extractionStatusColumn, props.payloadTypeColumn]
+      if (![props.senderColumn, props.timestampColumn, props.contentColumn, props.quoteColumn, props.groupColumn, props.mediaColumn, props.mediaTypeColumn, props.mediaStatusColumn, props.extractionStatusColumn, props.payloadTypeColumn, props.messageStatusColumn]
         .filter((value) => typeof value === 'string' && value.length > 0)
         .every((value) => columnIds.has(String(value)))) {
         return { success: false, message: 'Transcription precisa apontar remetente, horário e conteúdo para campos projetados.' };

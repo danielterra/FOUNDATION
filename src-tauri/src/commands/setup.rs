@@ -664,6 +664,7 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
     )>();
     let executor = DbExecutor::new_with_notify(conn, db_path.clone(), Some(notify_tx));
     app.manage(executor.clone());
+    crate::commands::whatsapp::start_outgoing_message_worker(app.clone());
     app.manage(retention_gate.clone());
 
     let startup_app = app.clone();
@@ -745,14 +746,23 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
             specs_requiring_update,
         ),
     );
-    executor
+    let migrated_conversation_widgets = executor
         .write(|conn| {
             crate::core_ontology::ingestion::sync_schema(conn)?;
             crate::core_ontology::calculated_checkpoint::sync_schema(conn)?;
             crate::core_ontology::materialization::sync_schema(conn)?;
             crate::core_ontology::file_protection::sync_schema(conn)?;
             crate::core_ontology::whatsapp::sync_schema(conn)?;
-            Ok(String::new())
+            let width_roles_migrated = crate::commands::widget::migrate_widget_width_roles(conn)?;
+            if width_roles_migrated > 0 {
+                super::log_backend(
+                    "info",
+                    &format!("[widgets] migrated default width roles for {width_roles_migrated} WidgetType(s)"),
+                );
+            }
+            let migrated_conversation_widgets = crate::commands::widget::migrate_whatsapp_conversation_widget_types(conn)?;
+            serde_json::to_string(&(width_roles_migrated, migrated_conversation_widgets))
+                .map_err(|error| error.to_string())
         })
         .await
         .map_err(|error| {
@@ -760,6 +770,36 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
             super::log_backend("error", &message);
             message
         })?;
+    let (width_roles_migrated, migrated_conversation_widgets): (usize, Vec<crate::commands::widget::Widget>) =
+        serde_json::from_str(&migrated_conversation_widgets)
+            .map_err(|error| format!("Invalid WhatsApp conversation widget migration summary: {error}"))?;
+    if width_roles_migrated > 0 {
+        app.emit("widget-width-roles-migrated", ()).ok();
+    }
+    for widget in &migrated_conversation_widgets {
+        let mut payload = serde_json::to_value(widget).unwrap_or_default();
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("migration_refresh".into(), serde_json::Value::Bool(true));
+        }
+        app.emit("widget-added", payload).ok();
+    }
+    if !migrated_conversation_widgets.is_empty() {
+        super::log_backend(
+            "info",
+            &format!("[widgets] migrated WhatsApp conversation widget types={}", migrated_conversation_widgets.len()),
+        );
+    }
+    match crate::whatsapp_store::recover_interrupted_outgoing_whatsapp_messages(&executor).await {
+        Ok(0) => {}
+        Ok(recovered) => super::log_backend(
+            "info",
+            &format!("[whatsapp] outgoing recovery marked unconfirmed={recovered}"),
+        ),
+        Err(error) => super::log_backend(
+            "warn",
+            &format!("[whatsapp] outgoing recovery deferred error={error}"),
+        ),
+    }
     executor
         .write(|conn| {
             crate::commands::migrate_legacy_active_ai_model(conn)?;

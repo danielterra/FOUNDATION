@@ -105,7 +105,7 @@ Reporto **de volta ao chamador** (skill `$bug-fix` ou PO) sugerindo invocar o `a
 - Hipótese de fatia: <BE | FE | ambos>
 
 ### Próximo passo (instrução ao chamador)
-Chamador (skill `$bug-fix` ou PO) deve invocar `architect` em **Modo Triagem** para distribuir. O Bug será corrigido pelo dev indicado, costurado pelo Arquiteto em **Testando**, e fechado pelo agente principal após validação.
+Chamador (skill `$bug-fix` ou PO) deve invocar `architect` em **Modo Triagem** para o briefing. Um `developer-fullstack` corrige e integra a entrega, devolve ao agente principal, e o agente principal valida. Não há costura do arquiteto depois da entrega.
 ```
 
 ## Princípios

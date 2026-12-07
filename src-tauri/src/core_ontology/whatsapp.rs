@@ -3598,6 +3598,114 @@ fn sync_recovery_attempt_schema(conn: &mut Connection) -> Result<(), String> {
     })
 }
 
+fn set_whatsapp_widget_literal_if_changed(
+    conn: &mut Connection,
+    entity_iri: &str,
+    property_iri: &str,
+    value: &str,
+) -> Result<(), String> {
+    let current = owl::get_literal_property(conn, entity_iri, property_iri)
+        .map_err(|error| error.to_string())?;
+    if current.as_deref() == Some(value) {
+        return Ok(());
+    }
+    owl::replace_all_property_literals(conn, entity_iri, property_iri, &[value], ORIGIN)
+        .map_err(|error| error.to_string())
+}
+
+fn set_whatsapp_widget_dimension_if_changed(
+    conn: &mut Connection,
+    property_iri: &str,
+    value: &str,
+) -> Result<(), String> {
+    const TYPE_IRI: &str = "foundation:WidgetType_WhatsAppConversation";
+    let current = owl::get_literal_property(conn, TYPE_IRI, property_iri)
+        .map_err(|error| error.to_string())?;
+    if current.as_deref() == Some(value) {
+        return Ok(());
+    }
+    owl::Individual::new(TYPE_IRI)
+        .replace_property_literals(
+            conn,
+            property_iri,
+            vec![Object::Literal {
+                value: value.to_string(),
+                datatype: Some("xsd:decimal".into()),
+                language: None,
+            }],
+            ORIGIN,
+        )
+        .map_err(|error| error.to_string())
+}
+
+fn ensure_whatsapp_conversation_widget_type(conn: &mut Connection) -> Result<(), String> {
+    const TYPE_IRI: &str = "foundation:WidgetType_WhatsAppConversation";
+    const TYPE_ID: &str = "whatsapp_conversation";
+    if owl::Individual::get(conn, TYPE_IRI)
+        .map_err(|error| error.to_string())?
+        .is_none()
+    {
+        let status = crate::core_ontology::status::resolve_active_status(conn)?;
+        let widget_type = owl::Individual::new(TYPE_IRI);
+        widget_type
+            .assert(
+                conn,
+                "foundation:WidgetType",
+                "Conversa do WhatsApp",
+                "forum",
+                ORIGIN,
+            )
+            .map_err(|error| error.to_string())?;
+        for (predicate, object) in [
+            (
+                "foundation:widgetTypeId",
+                Object::Literal { value: TYPE_ID.into(), datatype: Some("xsd:string".into()), language: None },
+            ),
+            (
+                "foundation:widgetSupportedClass",
+                Object::Literal { value: "foundation:WhatsAppConversation".into(), datatype: Some("xsd:string".into()), language: None },
+            ),
+            (
+                "foundation:widgetDefaultWidth",
+                Object::Literal { value: "500".into(), datatype: Some("xsd:decimal".into()), language: None },
+            ),
+            (
+                "foundation:widgetDefaultHeight",
+                Object::Literal { value: "500".into(), datatype: Some("xsd:decimal".into()), language: None },
+            ),
+            ("foundation:hasStatus", Object::Iri(status)),
+        ] {
+            widget_type
+                .add_property(conn, predicate, vec![object], ORIGIN)
+                .map_err(|error| error.to_string())?;
+        }
+    } else {
+        for (predicate, value) in [
+            ("foundation:widgetTypeId", TYPE_ID),
+            ("foundation:widgetSupportedClass", "foundation:WhatsAppConversation"),
+        ] {
+            set_whatsapp_widget_literal_if_changed(conn, TYPE_IRI, predicate, value)?;
+        }
+        set_whatsapp_widget_dimension_if_changed(
+            conn,
+            "foundation:widgetDefaultWidth",
+            "500",
+        )?;
+        set_whatsapp_widget_dimension_if_changed(
+            conn,
+            "foundation:widgetDefaultHeight",
+            "500",
+        )?;
+    }
+    set_whatsapp_widget_literal_if_changed(
+        conn,
+        "foundation:WhatsAppConversation",
+        "foundation:defaultWidgetType",
+        TYPE_ID,
+    )?;
+    Ok(())
+}
+
 pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
     for (iri, label, icon, comment) in [
         (
@@ -3655,6 +3763,54 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
         }
     }
 
+    ensure_whatsapp_conversation_widget_type(conn)?;
+
+    // Outgoing message lifecycle uses the shared hasStatus property. These
+    // stable application-owned Status individuals are seeded idempotently.
+    for (iri, label) in [
+        ("foundation:WhatsAppMessageSending", "Sending"),
+        ("foundation:WhatsAppMessageSent", "Sent"),
+        ("foundation:WhatsAppMessageDelivered", "Delivered"),
+        ("foundation:WhatsAppMessageRead", "Read"),
+        ("foundation:WhatsAppMessageFailed", "Failed"),
+        ("foundation:WhatsAppMessageUnconfirmed", "Unconfirmed"),
+    ] {
+        if !crate::owl::Individual::exists(conn, iri).map_err(|e| e.to_string())? {
+            crate::owl::Individual::new(iri)
+                .assert_without_icon(conn, "foundation:Status", label, ORIGIN)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    let active_status = crate::core_ontology::status::resolve_active_status(conn)?;
+    let mut allowed_statuses = owl::get_all_iri_properties(
+        conn,
+        "foundation:WhatsAppMessage",
+        "foundation:allowedStatus",
+    )
+    .map_err(|e| e.to_string())?;
+    for status in [
+        active_status.as_str(),
+        "foundation:WhatsAppMessageSending",
+        "foundation:WhatsAppMessageSent",
+        "foundation:WhatsAppMessageDelivered",
+        "foundation:WhatsAppMessageRead",
+        "foundation:WhatsAppMessageFailed",
+        "foundation:WhatsAppMessageUnconfirmed",
+    ] {
+        if !allowed_statuses.iter().any(|existing| existing == status) {
+            allowed_statuses.push(status.to_string());
+        }
+    }
+    let allowed_refs = allowed_statuses.iter().map(String::as_str).collect::<Vec<_>>();
+    owl::replace_all_property_iris(
+        conn,
+        "foundation:WhatsAppMessage",
+        "foundation:allowedStatus",
+        &allowed_refs,
+        ORIGIN,
+    )
+    .map_err(|e| e.to_string())?;
+
     sync_import_scope_schema(conn)?;
     sync_raw_event_schema(conn)?;
     sync_import_scope_calculated_properties(conn)?;
@@ -3698,6 +3854,7 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
         ("foundation:whatsappHistoryEndType", "WhatsApp History End Type", "Latest end-of-history signal reported by the linked WhatsApp primary device.", "foundation:WhatsAppConversation", "xsd:integer", PropertyType::DatatypeProperty),
         ("foundation:profileImage", "Imagem de perfil", "Locally stored WhatsApp profile image for a person or conversation, when available.", "foundation:Person|foundation:WhatsAppConversation", "foundation:File", PropertyType::ObjectProperty),
         ("foundation:whatsappMessageKey", "WhatsApp Message Key", "Stable message identifier scoped by conversation and participant.", "foundation:WhatsAppMessage", "xsd:string", PropertyType::DatatypeProperty),
+        ("foundation:whatsappMessageClientRequestId", "WhatsApp Message Client Request ID", "Stable idempotency key supplied by the local composer for one outgoing message intent.", "foundation:WhatsAppMessage", "xsd:string", PropertyType::DatatypeProperty),
         ("foundation:whatsappMessageContent", "WhatsApp Message Content", "Text content received in the WhatsApp message.", "foundation:WhatsAppMessage", "xsd:string", PropertyType::DatatypeProperty),
         ("foundation:whatsappMessageSender", "Remetente", "Person who authored the WhatsApp message.", "foundation:WhatsAppMessage", "foundation:Person", PropertyType::ObjectProperty),
         ("foundation:whatsappMessageRecipient", "Destinatário", "Person or group conversation that received the WhatsApp message.", "foundation:WhatsAppMessage", "owl:Thing", PropertyType::ObjectProperty),

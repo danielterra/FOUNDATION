@@ -1,20 +1,20 @@
 ---
 name: feature-implement
-description: "Use when the user asks to implement / develop a Foundation SoftwareFeature whose UserStories are already planned — orchestrates execution of each child story via $userstory-implement, then moves the Feature to \"Testando\" for user validation. Skill name follows entity-action convention."
+description: "Use when the user asks to implement / develop a Foundation SoftwareFeature whose UserStories are already planned — assigns the approved set once to one full-stack developer, then the primary agent validates and runs $code-deliver. Skill name follows entity-action convention."
 ---
 
 # Implement Software Feature
 
-Include `.agents/guidance/product-workflow.md` in feature status work; follow `$userstory-implement` for each child story.
+Include `.agents/guidance/product-workflow.md` in feature status work. Use the validation and delivery rules in `$userstory-implement`. Do not call that skill once per story.
 
-Skill que executa uma `foundation:SoftwareFeature` já planejada e a entrega para validação do usuário, orquestrando a implementação de todas as `foundation:UserStory` filhas.
+This skill implements an already planned `foundation:SoftwareFeature` by assigning the approved story set once.
 
 ```
-Planejado / Pronto para Dev → Em Progresso → Testando → (usuário valida) → Concluído
+Planejado / Pronto para Dev → Em Progresso → one developer stitches the set → primary agent validates → $code-deliver
                                                      (↘ Mudança Pendente / Bloqueado / Rejeitado)
 ```
 
-Esta skill cobre **Planejado → Em Progresso → Testando** da Feature, delegando a implementação de cada US filha à skill `$userstory-implement`. A transição final para `Concluído` é responsabilidade do usuário após validar.
+Planning skills do not dispatch the developer. This skill performs that single dispatch.
 
 ---
 
@@ -27,7 +27,7 @@ Se o usuário não informar, peça antes de prosseguir.
 
 Before changing status or starting implementation, resolve the Feature or User Story in Foundation MCP using the product workflow guide. Verify the request against the complete set of linked stories and criteria, their relationships, statuses, and plans. The primary agent resolves any product scope gap as PO and reads back the records before the architect plans and dispatches each story through `$userstory-implement`. New or changed criteria stay Pending until the primary agent records validation evidence.
 
-Nenhum desenvolvimento de Foundation/Foundation-Core pode contornar essa cadeia: PO (agente principal) → Architect (e UX no planejamento quando aplicável) → developer especializado → Architect costura → primary-agent validation. O QUICK-FIX descrito em `$userstory-implement` é a única exceção e exige defeito coberto por AC e plano aprovados. Aplicações configuradas sobre Foundation continuam fora desse fluxo de Features/US/ACs: suas mudanças vão diretamente à ontologia, automação ou widget da aplicação.
+Foundation and Foundation-Core development follows this chain: PO (primary agent) → Architect and UX during planning when applicable → one `developer-fullstack` → primary-agent validation → `$code-deliver`. The developer stitches the assigned requirements. Do not send a routine delivery back to the architect. The quick fix in `$userstory-implement` is the only exception, and it requires a defect already covered by an approved AC and plan. Configured applications stay outside this Feature/User Story flow: change that application's ontology, automation, or widget directly.
 
 ---
 
@@ -63,34 +63,19 @@ replace_property_values(operations: [
 
 Isso sinaliza no kanban que a Feature inteira entrou em execução e impede que outro fluxo concorrente tente replanejar.
 
-### Passo 3 — Implementar cada US filha
+### Passo 3 — Implement the approved set once
 
-Para cada US filha em `foundation:Status_1772596341042` (Planejado) ou `foundation:Status_1773079329634` (Pronto para Dev):
+Dispatch one `developer-fullstack` with every in-scope story in `foundation:Status_1772596341042` (Planejado) or `foundation:Status_1773079329634` (Pronto para Dev). The developer implements those requirements together, stitches them into one handoff, updates each assigned AC, and returns one report to the primary agent. Do not call `$userstory-implement` per story, and do not send the handoff back to the architect.
 
-- Invoque `$userstory-implement <UserStoryIRI>` — uma US por vez, sequencialmente, na ordem retornada pelo `search` (ou em ordem de dependência se o plano explicitar).
-- A skill `$userstory-implement` executa o plano, valida build (`cargo check`/`cargo build`), anexa "Como testar" e move a US para `Testando`.
-- Se `$userstory-implement` parar (build vermelho, plano divergente, ou retornar a US para `Mudança Pendente`), **interrompa** o ciclo:
-  - Não continue implementando outras US — o usuário precisa decidir.
-  - Reverta a Feature para o status anterior (`Planejado` ou `Pronto para Dev`) via `replace_property_values`.
-  - Reporte qual US falhou e por quê.
+Stories already `InProgress` or `Completed` stay out of this dispatch.
 
-US que já estão em `Testando`, `InProgress` ou `Completed` são **ignoradas** — não reimplementar.
+If the developer cannot complete the set, stop. Restore the Feature to its previous status (`Planejado` or `Pronto para Dev`) with `replace_property_values`, and report which story blocked the set. Do not start a second developer for the remainder.
 
-### Passo 4 — Mover Feature para Testando
+### Passo 4 — Validate once, then deliver the whole worktree
 
-Após **todas** as US filhas elegíveis estarem em `foundation:Status_1772600993751` (Testando) ou estágio posterior:
+The primary agent validates each in-scope story with the `$userstory-implement` validation standard and sets the final story and AC statuses. Use `Completed` only when the in-scope ACs are verified.
 
-```
-replace_property_values(operations: [
-  {
-    iri: "<FeatureIRI>",
-    property_iri: "foundation:hasStatus",
-    values: ["foundation:Status_1772600993751"]
-  }
-])
-```
-
-`foundation:Status_1772600993751` é o IRI fixo de **Testando** — nunca substituir pelo label.
+Immediately after every in-scope story is Completed, invoke `$code-deliver` once. The standing authorization and whole-worktree scope are the same as in `$userstory-implement`. Do not ask for another delivery confirmation. Do not narrow the commit to the latest story. Confirm the Feature's delivery scope before setting the Feature to Completed.
 
 ### Passo 5 — Atualizar changelog da Feature
 
@@ -107,12 +92,10 @@ A data é a de hoje (resolva via `Today's date` do contexto).
 Mostre ao usuário, em até 10 linhas:
 
 - IRI e label da Feature.
-- Status anterior → `Em Progresso` → `Testando`.
+- Status anterior → `Em Progresso`, then the validation and `$code-deliver` result.
 - Quantas US foram implementadas, quantas ignoradas e por quê.
 - Lista das US entregues (IRI + label) com link para validação.
-- **Convite explícito** para validar: o agente principal valida cada US e é o único papel que pode movê-la para `foundation:Completed`; só depois de todas as US explicitamente no escopo estarem Concluídas, o chamador pode atualizar a Feature. Registre a conferência de escopo e os resultados da validação no changelog da Feature.
-
-After implementation and primary-agent validation, continue with `$code-deliver` when the user requested delivery.
+- The primary agent validates each in-scope story and is the only role that sets it to `foundation:Completed`. Record the scope check and validation results in the Feature changelog. `$code-deliver` then runs once for the whole working tree.
 
 ---
 
@@ -120,13 +103,13 @@ After implementation and primary-agent validation, continue with `$code-deliver`
 
 - **NEVER** implement a Feature that tracks an application configured on Foundation; verify that every in-scope UserStory changes reusable Foundation behavior before starting implementation.
 - **ALWAYS** direct application-only behavior to that application's ontology, automations, or widget specs without creating Foundation work items.
-- **NEVER** invente IRIs de status — use `foundation:InProgress` (Em Progresso) e `foundation:Status_1772600993751` (Testando).
-- **NEVER** continue implementando US se uma US falhou — pare e reporte para o usuário decidir.
-- **NEVER** mova a Feature direto para `Concluído` com base apenas na implementação; o usuário/PO confirma os `successCriteria` depois do validação de todas as US em escopo.
-- **NEVER** mova uma Feature para `Concluído` enquanto alguma US do escopo entregue não tiver passado pelo validação do agente principal.
-- **NEVER** rode `npm run tauri dev` / `npm run build` (AGENTS.md). A skill `$userstory-implement` cuida do `cargo check`/`cargo build`.
-- **ALWAYS** entre em `Em Progresso` antes de tocar código e saia para `Testando` apenas após **todas** as US elegíveis estarem em `Testando`.
-- **ALWAYS** rode `$userstory-implement` sequencialmente, uma US por vez.
+- **NEVER** invent status IRIs — use `foundation:InProgress` for Em Progresso.
+- **NEVER** continue with a second developer if the set cannot be completed — stop and report so the user can decide.
+- **NEVER** move the Feature to `Concluído` from implementation alone. The primary agent confirms delivery scope after validating every in-scope story.
+- **NEVER** move a Feature to `Concluído` while any in-scope story lacks primary-agent validation.
+- **NEVER** run `npm run tauri dev` or `npm run build` outside the managed server and release flows. The developer runs `cargo check` or `cargo build` and `npm run check` as required by the technical guides.
+- **ALWAYS** enter `Em Progresso` before code changes. Dispatch the approved set once to one developer.
+- **NEVER** call `$userstory-implement` once per story from this skill. Follow its validation and `$code-deliver` rules for the set.
 - **ALWAYS** use `add_property_values` para o `changelog` — é histórico cumulativo.
 - **ALWAYS** responda ao usuário em português (AGENTS.md).
 

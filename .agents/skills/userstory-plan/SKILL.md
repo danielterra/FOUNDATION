@@ -1,6 +1,6 @@
 ---
 name: userstory-plan
-description: "Use when the user (PO) asks to plan a Foundation User Story (e.g. foundation:UserStory) — orchestrates planning by FIRST checking the UX heuristic (does the story touch interface?), calling the `ux` agent ahead of time when it does, then delegating to the `architect` agent in Modo Planejamento with the UX section already in hand. The architect analyzes Project + Feature + Story context, produces the architecture-level plan, stores it in foundation:implementationPlan and moves the story to status \"Planejado\". This skill runs in the primary Codex agent and explicitly orchestrates the specialist subagents. The PO never talks to devs/UX directly; the skill mediates. Skill name follows entity-action convention."
+description: "Plan one Foundation User Story through explicit user approval gates: approved PO scope, approved UX spec when UI is involved, then an approved Architect plan before any developer dispatch. The primary Codex agent orchestrates specialists and records approved results."
 ---
 
 # Plan User Story
@@ -9,14 +9,15 @@ description: "Use when the user (PO) asks to plan a Foundation User Story (e.g. 
 
 The primary Codex agent consults `.agents/guidance/product-owner.md` for scope/story language and confirms the explicit Feature/User Story IRI and recorded AC coverage before dispatch. Include `.agents/guidance/architect.md` and `.agents/guidance/product-workflow.md` in the architect brief. Include `.agents/guidance/developer-frontend-ux.md` in the UX brief when the story touches UI; include `.agents/guidance/ontology-modeling.md` for schema decisions and `ingestion.md` for ingestion or integration work.
 
-Skill que conduz uma `foundation:UserStory` da fase **Pendente** para **Planejado** dentro do ciclo de vida oficial:
+Skill que conduz uma `foundation:UserStory` pelos gates explícitos de aprovação até **Planejado**:
 
 ```
-Pendente → Planejado → Pronto para Dev → Em Progresso → Concluído
+Pendente → Aguardando aprovação do escopo → UX em elaboração → Aguardando aprovação de UX (quando aplicável)
+        → Arquitetura em elaboração → Aguardando aprovação da arquitetura → Planejado → Pronto para Dev → Em Progresso → Concluído
                                                                           (↘ Bloqueado / Cancelado / Rejeitado)
 ```
 
-Esta skill cobre apenas a transição **Pendente → Planejado**: ela exige que a story tenha `capability`, `benefit` e `acceptanceCriteria` definidos, e produz um plano de arquitetura textual gravado em `foundation:implementationPlan`.
+Esta skill conduz uma Story pelos gates PO, UX (quando aplicável) e Arquitetura. Os gates são estados da própria User Story via `foundation:hasStatus`; não existe propriedade paralela de aprovação. O plano de arquitetura só é gravado após aprovação explícita do usuário.
 
 > **Por que a skill orquestra `ux` + `architect` aqui (em vez de o architect chamar `ux` sozinho):** por desenho deste fluxo a orquestração entre papéis permanece no agente principal. As skills, ao contrário, rodam no main loop do Codex principal e PODEM disparar sub-agentes. Por isso a orquestração mora aqui.
 
@@ -31,6 +32,14 @@ A skill recebe a IRI da User Story como argumento (ex. `foundation:UserStory_177
 Before planning, resolve the Feature or User Story in Foundation MCP using the product workflow guide. Verify that the current Feature → User Story → linked criteria cover the requested behavior. For new or changed behavior, the primary agent resolves the product scope as PO and reads back the saved text, links, and status. New or changed criteria stay Pending until the primary agent verifies them. A story already in validation or Completed must return to Pending Change before replanning. Dispatch architecture or development only after confirming the record, links, and status.
 
 Este gate não cria trabalho de produto para comportamento exclusivo de uma aplicação configurada sobre o Foundation; nesse caso, siga a regra de escopo abaixo e altere apenas a ontologia/automação/widget daquela aplicação.
+
+## Aprovação obrigatória antes de cada passagem
+
+1. **PO:** coloque a Story em `foundation:Status_1796656263420` (Aguardando aprovação do escopo), apresente uma User Story e seus ACs ao usuário e aguarde aprovação explícita. Depois, registre a aprovação no changelog. Trabalhe uma Story por vez.
+2. **UX (somente para histórias com interface):** após aprovação do PO, mude a Story para `foundation:Status_1796656618508` (UX em elaboração) e solicite a especificação UX. Quando o rascunho estiver pronto para revisão, mude para `foundation:Status_1796656263436` (Aguardando aprovação de UX), apresente-o integralmente e aguarde aprovação explícita antes de invocar o Architect. Registre a aprovação no changelog. Se a UX exigir mudança de escopo, volte ao gate do PO.
+3. **Architect:** após as aprovações anteriores aplicáveis, coloque a Story em `foundation:Status_1796657053175` (Arquitetura em elaboração) e solicite o plano como rascunho. Quando estiver pronto para revisão, coloque-a em `foundation:Status_1796656263449` (Aguardando aprovação da arquitetura). Por padrão, `feature-plan` coordena drafts de todas as histórias do conjunto e os retém para uma revisão em batch; apresente um único plano quando o escopo for intencionalmente uma US. O Architect não persiste plano nem avança status. Após a aprovação aplicável, o agente principal grava o plano, muda a Story para `foundation:Status_1772596341042` (Planejado) e registra a aprovação no changelog. Não despache desenvolvimento nesta skill. A implementação começa em `$userstory-implement`. Se o Architect mudar escopo de produto/UX, volte ao gate correspondente.
+
+Para histórias sem interface, pule apenas UX. Nunca agrupe várias Stories em uma mesma aprovação. Uma aprovação anterior só vale se o artefato não mudou.
 
 ---
 
@@ -83,7 +92,7 @@ Princípio obrigatório de composição: defina o objetivo principal de cada tel
 Devolva APENAS a seção `## UX/UI` em Markdown pronta para embutir no `implementationPlan`. NÃO persista nada na ontologia. Reporte de volta a esta skill o resultado dessa única seção.
 ```
 
-Se o `ux` parar (US sem AC suficiente, contexto faltando), repasse ao usuário e aguarde — não avance para o Passo 3.
+Se o `ux` parar (US sem AC suficiente, contexto faltando), repasse ao usuário e aguarde — não avance para o Passo 3. Depois da entrega UX, apresente a spec ao usuário e aguarde aprovação explícita antes de chamar o Architect.
 
 ### Passo 3 — Invocar o agente `architect` em Modo Planejamento
 
@@ -101,9 +110,9 @@ UX/UI: <um destes três modos>
   (B) "Não aplicável (US backend pura)."
   (C) "Pendente — caso a sua análise de arquitetura confirme que toca interface e a heurística desta skill falhou em detectar, devolva o briefing para `ux` que esta skill vai disparar."
 
-Tarefa: planejar a arquitetura desta US conforme o protocolo do Modo 1 — carregar contexto Projeto → Feature → História, validar invariantes (capability/benefit/acceptanceCriteria preenchidos), mapear estado atual no codebase em modo leitura, enumerar pelo menos 2 alternativas, decidir, e produzir o desenho completo no formato definido na sua persona (Contexto / Estado atual / Decisão de arquitetura / Mapeamento por camada / UX/UI conforme acima / Fluxo end-to-end / Alternativas / Trade-offs / Riscos / ACs↔Arquitetura / Fatia de execução).
+Tarefa: planejar a arquitetura desta US conforme o protocolo do Modo 1 — carregar contexto Projeto → Feature → História, validar invariantes (capability/benefit/acceptanceCriteria preenchidos), mapear estado atual no codebase em modo leitura, enumerar pelo menos 2 alternativas, decidir, e produzir o desenho completo no formato definido na sua persona (Contexto / Estado atual / Decisão de arquitetura / Inventário explícito Criar-Modificar-Remover / Mapeamento por camada / UX/UI conforme acima / Fluxo end-to-end / Alternativas / Trade-offs / Riscos / ACs↔Arquitetura / Fatia de execução).
 
-Persistir plano + status (foundation:Status_1772596341042 — Planejado) em uma única `replace_property_values` — SÓ quando a seção UX/UI estiver resolvida (vinda do Passo 2 ou marcada "não aplicável"). Se você concluir que UX é necessário mas eu (a skill) não passei a seção, NÃO persista — devolva o briefing pronto para `ux` e me reporte.
+Retorne o plano como rascunho ao agente principal. NÃO persista `foundation:implementationPlan` nem altere o status. O agente principal apresenta o rascunho ao usuário e aguarda aprovação explícita; somente após a aprovação ele grava o plano/status `foundation:Status_1772596341042` (Planejado) e registra a aprovação no changelog. Não despache o desenvolvedor. A implementação começa em `$userstory-implement`.
 
 Se faltar capability, benefit ou acceptanceCriteria, NÃO planeje — pare e reporte.
 
@@ -115,14 +124,12 @@ Reporte de volta a esta skill em até 8 linhas conforme o "Relatório final — 
 Se o `architect` retornar dizendo "preciso da seção UX/UI" (heurística desta skill falhou em detectar; ele detectou no protocolo dele) e devolver o briefing para o `ux`:
 
 1. Dispare o agente `ux` com o briefing exato que o architect devolveu.
-2. Quando o `ux` retornar a seção, reinvoque o `architect` em Modo Planejamento passando a seção pronta (volta ao Passo 3 modo A).
-3. Aí sim ele persiste e move o status.
+2. Apresente a seção UX ao usuário e aguarde aprovação explícita.
+3. Reinvoque o `architect` em Modo Planejamento com a seção aprovada. Ele retorna somente um plano draft; o agente principal apresenta o plano ao usuário, aguarda aprovação e só então persiste o plano/status.
 
-### Passo 5 — Reportar ao usuário
+### Passo 5 — Reportar e aguardar aprovação
 
-Repasse o relatório final do `architect` ao usuário tal qual, e acrescente um convite explícito:
-
-> "Plano gravado. Quando quiser executar, peça para implementar esta história."
+Mostre ao usuário o plano completo do `architect` como rascunho e peça aprovação explícita. Não informe que foi gravado e não inicie desenvolvimento antes dessa aprovação.
 
 ---
 
@@ -132,7 +139,7 @@ Repasse o relatório final do `architect` ao usuário tal qual, e acrescente um 
 - **ALWAYS** verify the story delivers a reusable Foundation capability before UX or architecture planning; stop if it only describes one configured application's behavior.
 - **NEVER** invoque `developer-fullstack` daqui — eles só entram em Execução (`$userstory-implement`).
 - **NEVER** invoque o `architect` antes de resolver a heurística de UX (Passo 1) — economiza um round-trip.
-- **NEVER** persista plano nem mude status aqui — isso é responsabilidade do `architect` na sua chamada final.
+- **NEVER** persista plano/status antes da aprovação explícita do usuário ao plano do Architect. O agente principal grava o plano aprovado; o Architect devolve somente um rascunho.
 - **NEVER** invente IRIs de status — o architect usa `foundation:Status_1772596341042` (Planejado).
 - **NEVER** crie a User Story se ela não existir — esta skill é só de planejamento.
 - **ALWAYS** passe a IRI da US aos agentes exatamente como o usuário forneceu.

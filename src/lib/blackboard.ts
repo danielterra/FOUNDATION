@@ -19,6 +19,10 @@ export function openEntityOnActiveBlackboard(entityIri: string): Promise<void> {
 }
 
 export async function openEntity(entityIri: string, conversationId?: string | null): Promise<void> {
+  if (activeBlackboardEntityOpener) {
+    await activeBlackboardEntityOpener(entityIri);
+    return;
+  }
   await invoke('widget_blackboard__add_widget', {
     widgetType: '',
     entityId: entityIri,

@@ -4,6 +4,9 @@
   "componentIds": [
     "Decision",
     "ValueEntry",
+    "MediaPreview",
+    "Message",
+    "StatusUpdate",
     "Action",
     "Information",
     "Details",
@@ -249,6 +252,272 @@
         }
       },
       "slots": []
+    },
+    {
+      "id": "MediaPreview",
+      "contractVersion": 2,
+      "description": "Apresenta um arquivo relacionado como imagem, áudio, vídeo ou anexo, preservando a proporção e mantendo a mídia subordinada ao conteúdo.",
+      "propsSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "mediaType": {
+            "type": "string"
+          },
+          "emptyMessage": {
+            "type": "string"
+          },
+          "compact": {
+            "type": "boolean"
+          },
+          "textAsCard": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "label"
+        ],
+        "additionalProperties": false,
+        "x-foundation-element-bindings": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "file": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "source": {
+                  "type": "string",
+                  "const": "entity",
+                  "description": "Lê da entidade declarada em foundation:rendersEntity."
+                },
+                "propertyIri": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "IRI da propriedade da ontologia lida no runtime."
+                }
+              },
+              "required": [
+                "source",
+                "propertyIri"
+              ]
+            },
+            "text": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "source": {
+                  "type": "string",
+                  "const": "entity",
+                  "description": "Lê da entidade declarada em foundation:rendersEntity."
+                },
+                "propertyIri": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "IRI da propriedade da ontologia lida no runtime."
+                }
+              },
+              "required": [
+                "source",
+                "propertyIri"
+              ]
+            }
+          },
+          "description": "Bindings declarados no elemento JSON, ao lado de type/props. O valor é lido da entidade em foundation:rendersEntity e nunca copiado para specSource."
+        }
+      },
+      "slots": []
+    },
+    {
+      "id": "Message",
+      "contractVersion": 1,
+      "description": "Apresenta uma mensagem individual com identidade do remetente, contexto, horário, texto e mídia relacionada.",
+      "propsSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "contentLabel": {
+            "type": "string"
+          },
+          "contextLabel": {
+            "type": "string"
+          },
+          "compact": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "label"
+        ],
+        "additionalProperties": false,
+        "x-foundation-element-bindings": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "sender": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "source": {
+                  "type": "string",
+                  "const": "entity",
+                  "description": "Lê da entidade declarada em foundation:rendersEntity."
+                },
+                "propertyIri": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "IRI da propriedade da ontologia lida no runtime."
+                }
+              },
+              "required": [
+                "source",
+                "propertyIri"
+              ]
+            },
+            "conversation": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "source": {
+                  "type": "string",
+                  "const": "entity",
+                  "description": "Lê da entidade declarada em foundation:rendersEntity."
+                },
+                "propertyIri": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "IRI da propriedade da ontologia lida no runtime."
+                }
+              },
+              "required": [
+                "source",
+                "propertyIri"
+              ]
+            },
+            "timestamp": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "source": {
+                  "type": "string",
+                  "const": "entity",
+                  "description": "Lê da entidade declarada em foundation:rendersEntity."
+                },
+                "propertyIri": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "IRI da propriedade da ontologia lida no runtime."
+                }
+              },
+              "required": [
+                "source",
+                "propertyIri"
+              ]
+            },
+            "content": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "source": {
+                  "type": "string",
+                  "const": "entity",
+                  "description": "Lê da entidade declarada em foundation:rendersEntity."
+                },
+                "propertyIri": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "IRI da propriedade da ontologia lida no runtime."
+                }
+              },
+              "required": [
+                "source",
+                "propertyIri"
+              ]
+            }
+          },
+          "description": "Bindings declarados no elemento JSON, ao lado de type/props. O valor é lido da entidade em foundation:rendersEntity e nunca copiado para specSource."
+        }
+      },
+      "slots": [
+        "default"
+      ]
+    },
+    {
+      "id": "StatusUpdate",
+      "contractVersion": 1,
+      "description": "Apresenta uma atualização de Status com autor, tempo relativo e conteúdo visual, incluindo texto tratado como cartão visual.",
+      "propsSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "emptyMessage": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "label"
+        ],
+        "additionalProperties": false,
+        "x-foundation-element-bindings": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "author": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "source": {
+                  "type": "string",
+                  "const": "entity",
+                  "description": "Lê da entidade declarada em foundation:rendersEntity."
+                },
+                "propertyIri": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "IRI da propriedade da ontologia lida no runtime."
+                }
+              },
+              "required": [
+                "source",
+                "propertyIri"
+              ]
+            },
+            "timestamp": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "source": {
+                  "type": "string",
+                  "const": "entity",
+                  "description": "Lê da entidade declarada em foundation:rendersEntity."
+                },
+                "propertyIri": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "IRI da propriedade da ontologia lida no runtime."
+                }
+              },
+              "required": [
+                "source",
+                "propertyIri"
+              ]
+            }
+          },
+          "description": "Bindings declarados no elemento JSON, ao lado de type/props. O valor é lido da entidade em foundation:rendersEntity e nunca copiado para specSource."
+        }
+      },
+      "slots": [
+        "default"
+      ]
     },
     {
       "id": "Action",
@@ -1073,7 +1342,7 @@
     },
     {
       "id": "Transcription",
-      "contractVersion": 7,
+      "contractVersion": 8,
       "description": "Apresenta mensagens como uma conversa cronológica, com remetente, horário, conteúdo, citação, agrupamento e mídia vinculados ao vivo à ontologia; em grupos, cada mensagem identifica quem a enviou. Por padrão abre na janela das mensagens mais recentes; páginas anteriores são inseridas antes mantendo a ordem cronológica.",
       "propsSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1197,6 +1466,9 @@
             "type": "string"
           },
           "payloadTypeColumn": {
+            "type": "string"
+          },
+          "messageStatusColumn": {
             "type": "string"
           },
           "ingestionStatus": {
@@ -1591,6 +1863,120 @@
         "monthlyAmount": "1200"
       }
     },
+    "MediaPreview": {
+      "root": "attachment",
+      "elements": {
+        "attachment": {
+          "type": "MediaPreview",
+          "children": [],
+          "props": {
+            "label": "Conteúdo recebido",
+            "compact": true,
+            "textAsCard": true
+          },
+          "bindings": {
+            "file": {
+              "source": "entity",
+              "propertyIri": "foundation:exampleAttachment"
+            },
+            "text": {
+              "source": "entity",
+              "propertyIri": "foundation:exampleText"
+            }
+          }
+        }
+      }
+    },
+    "Message": {
+      "root": "message",
+      "elements": {
+        "message": {
+          "type": "Message",
+          "children": [
+            "media"
+          ],
+          "props": {
+            "label": "Mensagem",
+            "contentLabel": "Conteúdo",
+            "contextLabel": "Conversa"
+          },
+          "bindings": {
+            "sender": {
+              "source": "entity",
+              "propertyIri": "foundation:exampleSender"
+            },
+            "conversation": {
+              "source": "entity",
+              "propertyIri": "foundation:exampleConversation"
+            },
+            "timestamp": {
+              "source": "entity",
+              "propertyIri": "foundation:exampleTimestamp"
+            },
+            "content": {
+              "source": "entity",
+              "propertyIri": "foundation:exampleContent"
+            }
+          }
+        },
+        "media": {
+          "type": "MediaPreview",
+          "children": [],
+          "props": {
+            "label": "Mídia",
+            "compact": true
+          },
+          "bindings": {
+            "file": {
+              "source": "entity",
+              "propertyIri": "foundation:exampleAttachment"
+            }
+          }
+        }
+      }
+    },
+    "StatusUpdate": {
+      "root": "status-update",
+      "elements": {
+        "status-update": {
+          "type": "StatusUpdate",
+          "children": [
+            "media"
+          ],
+          "props": {
+            "label": "Atualização"
+          },
+          "bindings": {
+            "author": {
+              "source": "entity",
+              "propertyIri": "foundation:exampleAuthor"
+            },
+            "timestamp": {
+              "source": "entity",
+              "propertyIri": "foundation:exampleTimestamp"
+            }
+          }
+        },
+        "media": {
+          "type": "MediaPreview",
+          "children": [],
+          "props": {
+            "label": "Conteúdo",
+            "textAsCard": true
+          },
+          "bindings": {
+            "file": {
+              "source": "entity",
+              "propertyIri": "foundation:exampleAttachment"
+            },
+            "text": {
+              "source": "entity",
+              "propertyIri": "foundation:exampleText"
+            }
+          }
+        }
+      }
+    },
     "Action": {
       "root": "sync",
       "elements": {
@@ -1898,6 +2284,11 @@
                 "id": "payloadType",
                 "label": "Tipo de mensagem",
                 "valueType": "text"
+              },
+              {
+                "id": "messageStatus",
+                "label": "Estado do envio",
+                "valueType": "reference"
               }
             ],
             "defaultSort": {
@@ -1913,6 +2304,7 @@
             "mediaStatusColumn": "mediaStatus",
             "extractionStatusColumn": "extractionStatus",
             "payloadTypeColumn": "payloadType",
+            "messageStatusColumn": "messageStatus",
             "ingestionStatus": {
               "sourceAlias": "ingestion",
               "field": "status"
@@ -1934,7 +2326,8 @@
                     "mediaType": "foundation:exampleMediaType",
                     "mediaStatus": "foundation:exampleMediaStatus",
                     "extractionStatus": "foundation:exampleExtractionStatus",
-                    "payloadType": "foundation:examplePayloadType"
+                    "payloadType": "foundation:examplePayloadType",
+                    "messageStatus": "foundation:exampleMessageStatus"
                   },
                   "relatedRecords": [
                     {

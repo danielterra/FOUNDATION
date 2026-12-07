@@ -70,6 +70,12 @@ Read before changing Rust/Tauri, ontology commands, storage, or platform integra
 - Release the UI as soon as the database and `DbExecutor` are ready. Only a concrete dependency required for the board/widgets to function can be a global startup gate. Report startup/maintenance status from the phase actually running; queued work is not active, and scheduling is not completion.
 - A user-triggered write confirms success only after the smallest complete fact unit commits durably. Keep this confirmation separate from downstream background completion; never show a saved/success state while the fact is only queued or partially persisted.
 
+### Ontology-driven side effects
+- For a durable user action with an external side effect (for example sending a message), first persist the intended domain entity and its initial lifecycle state through the ontology write path.
+- Trigger the worker from the durable ontology change/notification path. The worker performs the external effect and persists each confirmed outcome or failure back to the same authoritative entity; the UI must not be the only trigger or record.
+- Make delivery idempotent across retries, restarts, partial failures, and inbound echoes. Correlate the external result to the persisted entity so retries do not create duplicate entities or send the same action twice.
+- Keep transport uncertainty distinct from success. Only persist/show a confirmed sent state when the transport provides confirmation; otherwise preserve an explicit retryable or uncertain state defined by the owning contract.
+
 ### Database initialization and workers
 - Make every operation idempotent across retry, restart, and partial success. Use one authoritative state where practical; preserve progress and leave failures eligible for recovery.
 - Guard startup/recovery dispatch across WebView remounts and development reloads. Serialize initialization; mark it complete only after successful setup.

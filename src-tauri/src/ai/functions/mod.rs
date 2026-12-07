@@ -780,7 +780,7 @@ fn add_widget_to_blackboard_tool(
     conversation_id: Option<&str>,
 ) -> ToolResult {
     use crate::commands::widget::{
-        blackboard__list_widget_types, owl_get_widgets_for_blackboard, owl_insert_widget,
+        owl_get_widgets_for_blackboard, owl_insert_widget,
         resolve_widget_type, Position, Widget, WindowState,
     };
     use tauri::Emitter;
@@ -839,9 +839,24 @@ fn add_widget_to_blackboard_tool(
     let spec_template_iri =
         crate::commands::widget::resolve_widget_spec_template(conn, &entity_iri, &widget_type);
 
-    let valid_types = blackboard__list_widget_types(conn);
-    let (default_width, default_height) = match valid_types.into_iter().find(|t| t.id == widget_type) {
-        Some(t) => (t.default_width, t.default_height),
+    let valid_types = match crate::commands::widget::try_blackboard__list_widget_types(conn) {
+        Ok(types) => types,
+        Err(error) => {
+            return ToolResult {
+                success: false,
+                result: None,
+                error: Some(error),
+                concept: None,
+            };
+        }
+    };
+    let (default_width, default_height, default_width_role) = match valid_types.into_iter().find(|t| t.id == widget_type) {
+        Some(t) => (
+            crate::commands::widget::width_for_role(&t.default_width_role)
+                .expect("blackboard__list_widget_types only returns valid width roles"),
+            t.default_height,
+            t.default_width_role,
+        ),
         None => {
             return ToolResult {
                 success: false,
@@ -860,6 +875,7 @@ fn add_widget_to_blackboard_tool(
         entity_id: entity_iri.clone(),
         position: Position { x: 100.0, y: 100.0 },
         width: default_width,
+        default_width_role,
         height: default_height,
         window_state: WindowState::Normal,
         blackboard_iri: bb_iri,

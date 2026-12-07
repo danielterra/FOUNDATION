@@ -24,7 +24,7 @@ const contractHashGolden = JSON.parse(
   await readFile(new URL('../../../../scripts/ontology-base-pipeline/contract-hash-golden.json', import.meta.url), 'utf8'),
 );
 const runtimeSpecModule: any = await jiti.import('./runtimeSpec.ts');
-const { buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticSpecLoadError, informationFactLabelVisible, informationPrimaryChildSpans, informationSummaryVisible, isSemanticRequestCurrent, matchesSemanticRelatedRecordMembership, mergeTranscriptionPage, partitionSemanticComponentCompatibility, resolveSemanticRefreshSnapshot, resolveSemanticWidgetSource, resolveTranscriptionPageSort, semanticComponentContractVersionMap, semanticPaginationAdvanced, semanticWidgetEventAction, semanticWidgetLoadIdentity, shouldContinueSemanticPagination, shouldReloadSemanticTemplate } = runtimeSpecModule;
+const { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticSpecLoadError, informationFactLabelVisible, informationPrimaryChildSpans, informationSummaryVisible, isSemanticRequestCurrent, matchesSemanticRecordCollectionMembership, matchesSemanticRelatedRecordMembership, mergeTranscriptionPage, partitionSemanticComponentCompatibility, resolveSemanticRefreshSnapshot, resolveSemanticWidgetSource, resolveTranscriptionPageSort, semanticComponentContractVersionMap, semanticPaginationAdvanced, semanticWidgetEventAction, semanticWidgetLoadIdentity, shouldContinueSemanticPagination, shouldReloadSemanticTemplate } = runtimeSpecModule;
 const domIdsModule: any = await jiti.import('./domIds.ts');
 const { createSemanticDomIds } = domIdsModule;
 const comparisonModule: any = await jiti.import('./comparison.ts');
@@ -115,7 +115,7 @@ test('the exported manifest and runtime use the same component and action contra
   assert.equal(semanticCatalogManifest.version, 2);
   assert.deepEqual(
     semanticCatalogManifest.components.map((component: { id: string }) => component.id).sort(),
-    ['Action', 'Comparison', 'Confirmation', 'Decision', 'Details', 'Distribution', 'Information', 'Records', 'Transcription', 'ValueEntry'].sort(),
+    ['Action', 'Comparison', 'Confirmation', 'Decision', 'Details', 'Distribution', 'Information', 'MediaPreview', 'Message', 'StatusUpdate', 'Records', 'Transcription', 'ValueEntry'].sort(),
   );
   for (const component of semanticCatalogManifest.components as Array<{ id: string; contractVersion: number }>) {
     assert.equal(Number.isInteger(component.contractVersion), true, `${component.id} must have an independent integer contract version`);
@@ -229,13 +229,13 @@ test('ontology-published component contract versions match the frontend declarat
 
   assert.equal(semanticCatalogManifest.version, 2, 'component contract updates must not bump the global manifest version');
   assert.deepEqual(
-    { ValueEntry: versions.ValueEntry, Information: versions.Information, Details: versions.Details, Comparison: versions.Comparison, Distribution: versions.Distribution, Records: versions.Records, Transcription: versions.Transcription },
-    { ValueEntry: 2, Information: 1, Details: 2, Comparison: 3, Distribution: 2, Records: 3, Transcription: 7 },
+    { ValueEntry: versions.ValueEntry, MediaPreview: versions.MediaPreview, Message: versions.Message, StatusUpdate: versions.StatusUpdate, Information: versions.Information, Details: versions.Details, Comparison: versions.Comparison, Distribution: versions.Distribution, Records: versions.Records, Transcription: versions.Transcription },
+    { ValueEntry: 2, MediaPreview: 2, Message: 1, StatusUpdate: 1, Information: 1, Details: 2, Comparison: 3, Distribution: 2, Records: 3, Transcription: 8 },
   );
 });
 
 test('all semantic examples validate against the semantic catalog', () => {
-  assert.deepEqual(Object.keys(semanticExamples).sort(), ['Action', 'Comparison', 'Confirmation', 'Decision', 'Details', 'Distribution', 'Information', 'Records', 'Transcription', 'ValueEntry'].sort());
+  assert.deepEqual(Object.keys(semanticExamples).sort(), ['Action', 'Comparison', 'Confirmation', 'Decision', 'Details', 'Distribution', 'Information', 'MediaPreview', 'Message', 'StatusUpdate', 'Records', 'Transcription', 'ValueEntry'].sort());
   for (const [intent, example] of Object.entries(semanticExamples)) {
     assert.equal(semanticCatalog.validate(example).success, true, `${intent} example should match its schema`);
     assert.equal(validateSemanticSpec(example).success, true, `${intent} example should be renderable`);
@@ -262,6 +262,16 @@ test('Transcription validates a live chronological message collection with sende
   assert.equal(validateSemanticSpec(invalidIngestionStatus).success, false, 'ingestion state must reference a correlated field');
 });
 
+test('WhatsApp conversation specs receive an idempotent lifecycle projection at runtime', () => {
+  const spec = structuredClone(semanticExamples.Transcription) as any;
+  addWhatsAppDeliveryProjection(spec);
+  assert.equal(spec.elements.conversation.props.messageStatusColumn, 'messageStatus');
+  assert.equal(spec.elements.conversation.props.columns.find((column: any) => column.id === 'messageStatus').valueType, 'reference');
+  assert.equal(spec.elements.conversation.bindings.messages.sources[0].fields.messageStatus, 'foundation:hasStatus');
+  addWhatsAppDeliveryProjection(spec);
+  assert.equal(spec.elements.conversation.props.columns.filter((column: any) => column.id === 'messageStatus').length, 1);
+});
+
 test('Transcription opens at the latest page and prepends older cursor pages in chronological order', () => {
   const rows = (ids: string[]) => ids.map((entityIri) => ({ entityIri }));
   assert.deepEqual(resolveTranscriptionPageSort({ columnId: 'timestamp', direction: 'asc' }), { columnId: 'timestamp', direction: 'desc' });
@@ -274,14 +284,14 @@ test('Transcription opens at the latest page and prepends older cursor pages in 
   assert.deepEqual(mergeTranscriptionPage([], rows(['m1', 'm2']), false, 'earliest').map((row: { entityIri: string }) => row.entityIri), ['m1', 'm2']);
 });
 
-test('the WhatsApp conversation spec lays out chat and facts and binds related ingestion state', () => {
+test('the WhatsApp conversation spec keeps the paginated chat and binds related ingestion state', () => {
   const persistedSpec = {
     root: 'conversation-overview',
     elements: {
       'conversation-overview': {
         type: 'Information',
-        children: ['transcript', 'recorded-facts'],
-        props: { title: 'Conversa de WhatsApp', layout: { columns: 4, childSpans: [3, 1] }, facts: [], relationships: [] },
+        children: ['transcript'],
+        props: { title: 'Conversa de WhatsApp', layout: { columns: 1 }, facts: [], relationships: [] },
       },
       transcript: {
         type: 'Transcription',
@@ -345,12 +355,6 @@ test('the WhatsApp conversation spec lays out chat and facts and binds related i
           },
         },
       },
-      'recorded-facts': {
-        type: 'Information',
-        children: [],
-        props: { title: 'Fatos registrados', layout: { columns: 1 }, relationships: [] },
-        bindings: { relationships: { source: 'entity', propertyIri: 'foundation:ingestionProducedEntity' } },
-      },
     },
   };
 
@@ -358,13 +362,13 @@ test('the WhatsApp conversation spec lays out chat and facts and binds related i
   const runtime = buildRuntimeSemanticSpec(persistedSpec, []);
 
   assert.equal(runtime.spec.elements[runtime.spec.root].type, 'Information');
-  assert.deepEqual(runtime.spec.elements[runtime.spec.root].children, ['transcript', 'recorded-facts']);
+  assert.deepEqual(runtime.spec.elements[runtime.spec.root].children, ['transcript']);
   assert.equal(runtime.spec.elements.transcript.type, 'Transcription');
   assert.equal(runtime.spec.elements.transcript.props.__semanticElementId, 'transcript');
   assert.deepEqual(runtime.spec.elements.transcript.props.__ontologyRecordsBinding, persistedSpec.elements.transcript.bindings.messages);
   assert.equal(runtime.spec.elements.transcript.props.mediaTypeColumn, 'mediaType');
   assert.equal(runtime.spec.elements.transcript.props.initialWindow, 'latest');
-  assert.deepEqual(runtime.spec.elements['conversation-overview'].props.layout, { columns: 4, childSpans: [3, 1] });
+  assert.deepEqual(runtime.spec.elements['conversation-overview'].props.layout, { columns: 1 });
   assert.equal(semanticCatalog.data.components.Information.slots.includes('default'), true);
   assert.ok(semanticCatalog.data.components.Transcription);
 
@@ -961,6 +965,26 @@ test('a new correlated related record refreshes its owning paginated collection'
     predicate: 'foundation:ingestionSourceEntity',
     objectValue: 'foundation:WhatsAppMessage_2',
   }), false);
+});
+
+test('a new incoming collection record refreshes the conversation transcript', () => {
+  const sources = [{
+    alias: 'messages',
+    propertyIri: 'foundation:whatsappMessageConversation',
+    direction: 'incoming' as const,
+    classIri: 'foundation:WhatsAppMessage',
+    fields: {},
+  }];
+  const event = {
+    classIri: 'foundation:WhatsAppMessage',
+    predicate: 'foundation:whatsappMessageConversation',
+    objectValue: 'foundation:WhatsAppConversation_group',
+  };
+
+  assert.equal(matchesSemanticRecordCollectionMembership(sources, [], event, event.objectValue), true);
+  assert.equal(matchesSemanticRecordCollectionMembership(sources, [], event, 'foundation:WhatsAppConversation_other'), false);
+  assert.equal(matchesSemanticRecordCollectionMembership(sources, [], { ...event, classIri: 'foundation:Other' }, event.objectValue), false);
+  assert.equal(matchesSemanticRecordCollectionMembership(sources, [], { ...event, predicate: 'foundation:otherConversation' }, event.objectValue), false);
 });
 
 test('a target update uses its event transaction as the binding snapshot', () => {

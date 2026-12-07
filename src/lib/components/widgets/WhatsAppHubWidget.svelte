@@ -111,6 +111,12 @@
   let loading = $state(true);
   let loadingMoreConversations = $state(false);
   let loadingMoreStatuses = $state(false);
+  let conversationScrollElement = $state<HTMLDivElement | null>(null);
+  let statusScrollElement = $state<HTMLDivElement | null>(null);
+  let conversationSentinel = $state<HTMLLIElement | null>(null);
+  let statusSentinel = $state<HTMLLIElement | null>(null);
+  let conversationObserver: IntersectionObserver | null = null;
+  let statusObserver: IntersectionObserver | null = null;
   let loadingConversations = $state(false);
   let loadingStatuses = $state(false);
   let conversationLoadError = $state(false);
@@ -138,6 +144,40 @@
   let calculatedCountRefreshInFlight: Promise<void> | null = null;
   let calculatedCountRefreshRequested = false;
   const INITIAL_LOAD_TIMEOUT_MS = 15_000;
+
+  $effect(() => {
+    const root = conversationScrollElement;
+    const sentinel = conversationSentinel;
+    const shouldObserve = mounted && connectionState === 'connected' && conversationHasMore && !loadingMoreConversations && !conversationPageError;
+    conversationObserver?.disconnect();
+    if (!shouldObserve || !root || !sentinel || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some(entry => entry.isIntersecting)) void loadMoreConversations();
+    }, { root, rootMargin: '120px 0px', threshold: 0 });
+    conversationObserver = observer;
+    observer.observe(sentinel);
+    return () => {
+      observer.disconnect();
+      if (conversationObserver === observer) conversationObserver = null;
+    };
+  });
+
+  $effect(() => {
+    const root = statusScrollElement;
+    const sentinel = statusSentinel;
+    const shouldObserve = mounted && connectionState === 'connected' && statusHasMore && !loadingMoreStatuses && !statusPageError;
+    statusObserver?.disconnect();
+    if (!shouldObserve || !root || !sentinel || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some(entry => entry.isIntersecting)) void loadMoreStatuses();
+    }, { root, rootMargin: '120px 0px', threshold: 0 });
+    statusObserver = observer;
+    observer.observe(sentinel);
+    return () => {
+      observer.disconnect();
+      if (statusObserver === observer) statusObserver = null;
+    };
+  });
 
   const connectionState = $derived(session.state ?? 'unknown');
   const visibleConnectionState = $derived(
@@ -264,6 +304,10 @@
   async function loadFirstPages(requestGeneration = ++generation) {
     errorMessage = '';
     hubLoadError = false;
+    loadingMoreConversations = false;
+    loadingMoreStatuses = false;
+    conversationPageError = false;
+    statusPageError = false;
     loadingConversations = true;
     loadingStatuses = true;
     const hubRevisionAtStart = hubSnapshotRevision;
@@ -502,6 +546,7 @@
 
   async function loadMoreConversations() {
     if (!conversationHasMore || !conversationCursor || loadingMoreConversations) return;
+    const requestGeneration = generation;
     loadingMoreConversations = true;
     conversationPageError = false;
     try {
@@ -512,6 +557,7 @@
           after: { sortValue: conversationCursor.sortValue, subject: conversationCursor.subject },
         }, (collectionSnapshotTx ?? hub.snapshotTx) != null
       ));
+      if (!mounted || requestGeneration !== generation) return;
       const existing = new Set(conversations.map(item => item.iri));
       const added = (page.items ?? []).filter(item => !existing.has(item.iri));
       conversations = [...conversations, ...added];
@@ -520,15 +566,17 @@
       conversationCursor = page.nextCursor ?? null;
       conversationHasMore = Boolean(page.hasMore);
     } catch (error) {
+      if (!mounted || requestGeneration !== generation) return;
       console.error('Failed to load an older WhatsApp conversation page', error);
       conversationPageError = true;
     } finally {
-      loadingMoreConversations = false;
+      if (requestGeneration === generation) loadingMoreConversations = false;
     }
   }
 
   async function loadMoreStatuses() {
     if (!statusHasMore || !statusCursor || loadingMoreStatuses) return;
+    const requestGeneration = generation;
     loadingMoreStatuses = true;
     statusPageError = false;
     try {
@@ -539,15 +587,17 @@
           after: { sortValue: statusCursor.sortValue, subject: statusCursor.subject },
         }, (collectionSnapshotTx ?? hub.snapshotTx) != null
       )));
+      if (!mounted || requestGeneration !== generation) return;
       const existing = new Set(statuses.map(item => item.iri));
       statuses = [...statuses, ...(page.items ?? []).filter(item => !existing.has(item.iri))];
       statusCursor = page.nextCursor ?? null;
       statusHasMore = Boolean(page.hasMore);
     } catch (error) {
+      if (!mounted || requestGeneration !== generation) return;
       console.error('Failed to load an older WhatsApp status page', error);
       statusPageError = true;
     } finally {
-      loadingMoreStatuses = false;
+      if (requestGeneration === generation) loadingMoreStatuses = false;
     }
   }
 
@@ -722,6 +772,10 @@
   onDestroy(() => {
     mounted = false;
     generation += 1;
+    conversationObserver?.disconnect();
+    statusObserver?.disconnect();
+    conversationObserver = null;
+    statusObserver = null;
     if (refreshTimer) clearTimeout(refreshTimer);
     if (calculatedCountRefreshTimer) clearTimeout(calculatedCountRefreshTimer);
     if (clockTimer) clearInterval(clockTimer);
@@ -851,80 +905,88 @@
         <div class="collections">
           <section class="collection hud-corners" aria-labelledby={`conversations-${widgetId}`}>
             <header class="collection-heading"><h3 id={`conversations-${widgetId}`}>Conversas</h3><span class="semantic-metadata">MAIS RECENTES PRIMEIRO</span></header>
-            {#if conversations.length}
-              <ol class="collection-list">
-                {#each conversations as conversation (conversation.iri)}
-                  <li>
-                    <button class="conversation-row hover-corners" onclick={() => openEntity(conversation.iri)}>
-                      <span class="conversation-avatar" aria-hidden="true">
-                        {#if profileImages[conversation.iri]?.status === 'ready' && profileImages[conversation.iri]?.filePath}
-                          <img src={convertFileSrc(profileImages[conversation.iri].filePath!)} alt="" onerror={() => imageFailed(conversation.iri)} />
-                        {:else if profileImages[conversation.iri] && profileImages[conversation.iri].status !== 'loading'}
-                          <span class="material-symbols-outlined row-icon">{profileImages[conversation.iri].isGroup === undefined ? 'chat' : profileImages[conversation.iri].isGroup ? 'groups' : 'person'}</span>
-                        {/if}
-                      </span>
-                      <span class="conversation-main">
-                        <strong title={conversationIdentities[conversation.iri] ? identityLabel(conversationIdentities[conversation.iri]) : conversation.label}>{conversationIdentities[conversation.iri] ? identityLabel(conversationIdentities[conversation.iri]) : conversation.label}</strong>
-                        {#if conversationIdentities[conversation.iri]?.state === 'pending'}<span class="semantic-metadata">IDENTIFICAÇÃO PENDENTE</span>{:else if conversationIdentities[conversation.iri]?.state === 'ambiguous'}<span class="semantic-metadata">IDENTIFICAÇÃO AMBÍGUA</span>{:else if conversationIdentities[conversation.iri]?.state === 'error'}<span class="semantic-metadata">IDENTIFICAÇÃO INDISPONÍVEL</span>{/if}
-                        {#if conversation.latestMessage}
-                          <span class="latest-message"><b>{conversation.latestMessage.senderLabel ?? 'Remetente não identificado'}:</b> {conversation.latestMessage.preview ?? 'Mensagem sem texto'}</span>
-                        {:else}
-                          <span class="latest-message">Nenhuma mensagem importada ainda</span>
-                        {/if}
-                        <span class="semantic-metadata">{conversation.importedMessageCount.toLocaleString()} IMPORTADAS · {coverageLabel(conversation.historyCoverageState)}{conversation.latestMessage?.timestamp || conversation.lastActivityAt ? ` · ${formatDate(conversation.latestMessage?.timestamp ?? conversation.lastActivityAt)}` : ''}</span>
-                      </span>
-                    </button>
-                  </li>
-                {/each}
-              </ol>
-              {#if loadingConversations}<p class="state-message" role="status"><span class="material-symbols-outlined loading-icon" aria-hidden="true">progress_activity</span>Atualizando conversas…</p>{/if}
-              {#if identityRealtimeDegraded && !identityLoadError}<p class="semantic-metadata" role="status">Atualização das identificações limitada</p>{/if}
-              {#if identityLoadError}<div class="collection-error" role="alert"><span>Não foi possível atualizar a identificação das conversas.</span><Button variant="outline" size="sm" onclick={() => void identityLoader.refresh()}><span class="material-symbols-outlined" aria-hidden="true">refresh</span>Tentar novamente</Button></div>{/if}
-              {#if conversationLoadError}<div class="collection-error" role="alert"><span>Não foi possível atualizar as conversas.</span><Button variant="outline" size="sm" onclick={retryConversations}><span class="material-symbols-outlined" aria-hidden="true">refresh</span>Tentar novamente</Button></div>{/if}
-            {:else if loadingConversations}
-              <p class="state-message" role="status"><span class="material-symbols-outlined loading-icon" aria-hidden="true">progress_activity</span>Carregando conversas…</p>
-            {:else if conversationLoadError}
-              <div class="collection-error" role="alert"><span>Não foi possível carregar as conversas.</span><Button variant="outline" size="sm" onclick={retryConversations}><span class="material-symbols-outlined" aria-hidden="true">refresh</span>Tentar novamente</Button></div>
-            {:else}
-              <p class="empty-message">Nenhuma conversa disponível.</p>
-            {/if}
-            {#if conversationPageError}<p class="collection-error" role="alert">Não foi possível carregar a próxima página de conversas.</p>{/if}
-            {#if conversationHasMore}<Button variant="outline" size="sm" class="load-more" disabled={loadingMoreConversations} onclick={loadMoreConversations}><span class="material-symbols-outlined" aria-hidden="true">{loadingMoreConversations ? 'progress_activity' : conversationPageError ? 'refresh' : 'expand_more'}</span>{conversationPageError ? 'Tentar novamente' : 'Carregar conversas mais antigas'}</Button>{/if}
+            <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+            <div class="collection-scroll" data-canvas-scroll-region bind:this={conversationScrollElement} tabindex="0" role="region" aria-labelledby={`conversations-${widgetId}`} aria-busy={loadingConversations || loadingMoreConversations}>
+              {#if conversations.length}
+                <ol class="collection-list">
+                  {#each conversations as conversation (conversation.iri)}
+                    <li>
+                      <button class="conversation-row hover-corners" onclick={() => openEntity(conversation.iri)}>
+                        <span class="conversation-avatar" aria-hidden="true">
+                          {#if profileImages[conversation.iri]?.status === 'ready' && profileImages[conversation.iri]?.filePath}
+                            <img src={convertFileSrc(profileImages[conversation.iri].filePath!)} alt="" onerror={() => imageFailed(conversation.iri)} />
+                          {:else if profileImages[conversation.iri] && profileImages[conversation.iri].status !== 'loading'}
+                            <span class="material-symbols-outlined row-icon">{profileImages[conversation.iri].isGroup === undefined ? 'chat' : profileImages[conversation.iri].isGroup ? 'groups' : 'person'}</span>
+                          {/if}
+                        </span>
+                        <span class="conversation-main">
+                          <strong title={conversationIdentities[conversation.iri] ? identityLabel(conversationIdentities[conversation.iri]) : conversation.label}>{conversationIdentities[conversation.iri] ? identityLabel(conversationIdentities[conversation.iri]) : conversation.label}</strong>
+                          {#if conversationIdentities[conversation.iri]?.state === 'pending'}<span class="semantic-metadata">IDENTIFICAÇÃO PENDENTE</span>{:else if conversationIdentities[conversation.iri]?.state === 'ambiguous'}<span class="semantic-metadata">IDENTIFICAÇÃO AMBÍGUA</span>{:else if conversationIdentities[conversation.iri]?.state === 'error'}<span class="semantic-metadata">IDENTIFICAÇÃO INDISPONÍVEL</span>{/if}
+                          {#if conversation.latestMessage}
+                            <span class="latest-message"><b>{conversation.latestMessage.senderLabel ?? 'Remetente não identificado'}:</b> {conversation.latestMessage.preview ?? 'Mensagem sem texto'}</span>
+                          {:else}
+                            <span class="latest-message">Nenhuma mensagem importada ainda</span>
+                          {/if}
+                          <span class="semantic-metadata">{conversation.importedMessageCount.toLocaleString()} IMPORTADAS · {coverageLabel(conversation.historyCoverageState)}{conversation.latestMessage?.timestamp || conversation.lastActivityAt ? ` · ${formatDate(conversation.latestMessage?.timestamp ?? conversation.lastActivityAt)}` : ''}</span>
+                        </span>
+                      </button>
+                    </li>
+                  {/each}
+                  {#if conversationHasMore && !conversationPageError}<li class="page-sentinel" bind:this={conversationSentinel} aria-hidden="true"></li>{/if}
+                </ol>
+                {#if loadingConversations}<p class="state-message" role="status"><span class="material-symbols-outlined loading-icon" aria-hidden="true">progress_activity</span>Atualizando conversas…</p>{/if}
+                {#if loadingMoreConversations}<p class="state-message page-loading" role="status"><span class="material-symbols-outlined loading-icon" aria-hidden="true">progress_activity</span>Carregando conversas…</p>{/if}
+                {#if conversationPageError}<div class="collection-error" role="alert"><span>Não foi possível carregar a próxima página de conversas.</span><Button variant="outline" size="sm" onclick={loadMoreConversations}><span class="material-symbols-outlined" aria-hidden="true">refresh</span>Tentar novamente</Button></div>{/if}
+                {#if identityRealtimeDegraded && !identityLoadError}<p class="semantic-metadata" role="status">Atualização das identificações limitada</p>{/if}
+                {#if identityLoadError}<div class="collection-error" role="alert"><span>Não foi possível atualizar a identificação das conversas.</span><Button variant="outline" size="sm" onclick={() => void identityLoader.refresh()}><span class="material-symbols-outlined" aria-hidden="true">refresh</span>Tentar novamente</Button></div>{/if}
+                {#if conversationLoadError}<div class="collection-error" role="alert"><span>Não foi possível atualizar as conversas.</span><Button variant="outline" size="sm" onclick={retryConversations}><span class="material-symbols-outlined" aria-hidden="true">refresh</span>Tentar novamente</Button></div>{/if}
+              {:else if loadingConversations}
+                <p class="state-message" role="status"><span class="material-symbols-outlined loading-icon" aria-hidden="true">progress_activity</span>Carregando conversas…</p>
+              {:else if conversationLoadError}
+                <div class="collection-error" role="alert"><span>Não foi possível carregar as conversas.</span><Button variant="outline" size="sm" onclick={retryConversations}><span class="material-symbols-outlined" aria-hidden="true">refresh</span>Tentar novamente</Button></div>
+              {:else}
+                <p class="empty-message">Nenhuma conversa disponível.</p>
+              {/if}
+            </div>
           </section>
 
           <section class="collection hud-corners" aria-labelledby={`statuses-${widgetId}`}>
             <header class="collection-heading"><h3 id={`statuses-${widgetId}`}>Status</h3><span class="semantic-metadata">PUBLICAÇÕES RECENTES</span></header>
-            {#if statuses.length}
-              <ol class="collection-list">
-                {#each statuses as status (status.iri)}
-                  {@const presentation = whatsappStatusPresentation(status.content, status.imagePath, Boolean(status.imagePath && failedStatusImages[status.imagePath]))}
-                  <li>
-                    <button class="status-row hover-corners" onclick={() => openEntity(status.iri)}>
-                      <span class="status-main">
-                        <strong>{status.authorLabel ?? status.label}</strong>
-                        <span class="semantic-metadata">{formatDate(status.publishedAt)}</span>
-                        {#if presentation.hasText}<span class="status-content">{status.content}</span>{/if}
-                        {#if presentation.showImage && status.imagePath}
-                          <img class="status-image" src={convertFileSrc(status.imagePath)} alt="Imagem do Status" onerror={() => { if (status.imagePath) failedStatusImages[status.imagePath] = true; }} />
-                        {:else if presentation.showUnavailable}
-                          <span class="status-unavailable">Prévia indisponível</span>
-                        {/if}
-                      </span>
-                    </button>
-                  </li>
-                {/each}
-              </ol>
-              {#if loadingStatuses}<p class="state-message" role="status"><span class="material-symbols-outlined loading-icon" aria-hidden="true">progress_activity</span>Atualizando Status…</p>{/if}
-              {#if statusLoadError}<div class="collection-error" role="alert"><span>Não foi possível atualizar os Status.</span><Button variant="outline" size="sm" onclick={retryStatuses}><span class="material-symbols-outlined" aria-hidden="true">refresh</span>Tentar novamente</Button></div>{/if}
-            {:else if loadingStatuses}
-              <p class="state-message" role="status"><span class="material-symbols-outlined loading-icon" aria-hidden="true">progress_activity</span>Carregando Status…</p>
-            {:else if statusLoadError}
-              <div class="collection-error" role="alert"><span>Não foi possível carregar os Status.</span><Button variant="outline" size="sm" onclick={retryStatuses}><span class="material-symbols-outlined" aria-hidden="true">refresh</span>Tentar novamente</Button></div>
-            {:else}
-              <p class="empty-message">Nenhum Status disponível.</p>
-            {/if}
-            {#if statusPageError}<p class="collection-error" role="alert">Não foi possível carregar a próxima página de Status.</p>{/if}
-            {#if statusHasMore}<Button variant="outline" size="sm" class="load-more" disabled={loadingMoreStatuses} onclick={loadMoreStatuses}><span class="material-symbols-outlined" aria-hidden="true">{loadingMoreStatuses ? 'progress_activity' : statusPageError ? 'refresh' : 'expand_more'}</span>{statusPageError ? 'Tentar novamente' : 'Carregar Status mais antigos'}</Button>{/if}
+            <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+            <div class="collection-scroll" data-canvas-scroll-region bind:this={statusScrollElement} tabindex="0" role="region" aria-labelledby={`statuses-${widgetId}`} aria-busy={loadingStatuses || loadingMoreStatuses}>
+              {#if statuses.length}
+                <ol class="collection-list">
+                  {#each statuses as status (status.iri)}
+                    {@const presentation = whatsappStatusPresentation(status.content, status.imagePath, Boolean(status.imagePath && failedStatusImages[status.imagePath]))}
+                    <li>
+                      <button class="status-row hover-corners" onclick={() => openEntity(status.iri)}>
+                        <span class="status-main">
+                          <strong>{status.authorLabel ?? status.label}</strong>
+                          <span class="semantic-metadata">{formatDate(status.publishedAt)}</span>
+                          {#if presentation.hasText}<span class="status-content">{status.content}</span>{/if}
+                          {#if presentation.showImage && status.imagePath}
+                            <img class="status-image" src={convertFileSrc(status.imagePath)} alt="Imagem do Status" onerror={() => { if (status.imagePath) failedStatusImages[status.imagePath] = true; }} />
+                          {:else if presentation.showUnavailable}
+                            <span class="status-unavailable">Prévia indisponível</span>
+                          {/if}
+                        </span>
+                      </button>
+                    </li>
+                  {/each}
+                  {#if statusHasMore && !statusPageError}<li class="page-sentinel" bind:this={statusSentinel} aria-hidden="true"></li>{/if}
+                </ol>
+                {#if loadingStatuses}<p class="state-message" role="status"><span class="material-symbols-outlined loading-icon" aria-hidden="true">progress_activity</span>Atualizando Status…</p>{/if}
+                {#if loadingMoreStatuses}<p class="state-message page-loading" role="status"><span class="material-symbols-outlined loading-icon" aria-hidden="true">progress_activity</span>Carregando Status…</p>{/if}
+                {#if statusPageError}<div class="collection-error" role="alert"><span>Não foi possível carregar a próxima página de Status.</span><Button variant="outline" size="sm" onclick={loadMoreStatuses}><span class="material-symbols-outlined" aria-hidden="true">refresh</span>Tentar novamente</Button></div>{/if}
+                {#if statusLoadError}<div class="collection-error" role="alert"><span>Não foi possível atualizar os Status.</span><Button variant="outline" size="sm" onclick={retryStatuses}><span class="material-symbols-outlined" aria-hidden="true">refresh</span>Tentar novamente</Button></div>{/if}
+              {:else if loadingStatuses}
+                <p class="state-message" role="status"><span class="material-symbols-outlined loading-icon" aria-hidden="true">progress_activity</span>Carregando Status…</p>
+              {:else if statusLoadError}
+                <div class="collection-error" role="alert"><span>Não foi possível carregar os Status.</span><Button variant="outline" size="sm" onclick={retryStatuses}><span class="material-symbols-outlined" aria-hidden="true">refresh</span>Tentar novamente</Button></div>
+              {:else}
+                <p class="empty-message">Nenhum Status disponível.</p>
+              {/if}
+            </div>
           </section>
         </div>
         {/if}
@@ -939,7 +1001,11 @@
     height: var(--type-display);
   }
   .whatsapp-hub-widget :global(.header-left) { flex: none; }
-  .hub-content { display: grid; gap: var(--spacing-field-group); padding: var(--spacing-field-group); color: var(--text-primary); }
+  .whatsapp-hub-widget { height: var(--size-feature-widget-height); min-height: 0; }
+  .whatsapp-hub-widget :global(.widget) { height: 100%; min-height: 0; max-height: 100%; overflow: hidden; }
+  .whatsapp-hub-widget :global(.content-wrapper) { flex: 1 1 auto; min-height: 0; overflow: hidden; }
+  .whatsapp-hub-widget :global(.content-wrapper > .widget-content) { height: 100%; min-height: 0; overflow: hidden; }
+  .hub-content { display: grid; grid-template-rows: auto minmax(0, 1fr); gap: var(--spacing-field-group); height: 100%; min-height: 0; box-sizing: border-box; padding: var(--spacing-field-group); overflow: hidden; color: var(--text-primary); }
   .connection-section { display: grid; gap: var(--spacing-inline-related); }
   .connection-status-row { display: flex; flex-wrap: wrap; justify-content: flex-start; align-items: center; gap: var(--spacing-field-group); padding: var(--spacing-field-group); background: var(--color-information-group-surface); }
   .connection-state-status { display: inline-flex; align-items: center; gap: var(--spacing-inline-related); }
@@ -957,11 +1023,14 @@
   .qr-image { width: 176px; height: 176px; padding: var(--spacing-inline-related); background: white; }
   .load-error { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--spacing-field-group); color: var(--color-error); }
   .connection-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-field-group); }
-  .collections { display: grid; grid-template-columns: minmax(0, 2fr) minmax(16rem, 1fr); gap: var(--spacing-field-group); }
-  .collection { display: grid; align-content: start; gap: var(--spacing-field-group); min-width: 0; padding: var(--spacing-field-group); background: var(--background); }
+  .collections { display: grid; grid-template-columns: minmax(0, 2fr) minmax(16rem, 1fr); grid-template-rows: minmax(0, 1fr); gap: var(--spacing-field-group); min-height: 0; }
+  .collection { display: grid; grid-template-rows: auto minmax(0, 1fr); gap: var(--spacing-field-group); min-width: 0; min-height: 0; padding: var(--spacing-field-group); overflow: hidden; background: var(--background); }
   .collection-heading { display: flex; justify-content: space-between; align-items: baseline; gap: var(--spacing-inline-related); }
   .collection-heading h3 { margin: 0; font-size: var(--type-body-prominent); }
+  .collection-scroll { min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
   .collection-list { display: grid; gap: var(--spacing-inline-tight); margin: 0; padding: 0; list-style: none; }
+  .page-sentinel { min-height: 1px; }
+  .page-loading { justify-content: center; padding-block: var(--spacing-inline-related); }
   .conversation-row, .status-row { display: grid; width: 100%; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: var(--spacing-field-group); border: 0; padding: var(--spacing-field-group); background: var(--background); color: inherit; font-family: var(--font-body); text-align: left; cursor: pointer; }
   .status-row { grid-template-columns: minmax(0, 1fr); }
   .conversation-row:hover, .status-row:hover { background: var(--color-action-hover-surface); }
@@ -979,12 +1048,13 @@
   .empty-message { margin: 0; color: var(--text-secondary); }
   .collection-error { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--spacing-field-group); margin: 0; color: var(--color-error); }
   .loading-icon { color: var(--color-transition); animation: whatsapp-hub-spin 1.2s linear infinite; }
-  :global([data-slot="button"].load-more) { min-height: var(--size-touch-target); }
   @keyframes whatsapp-hub-spin { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) {
     .loading-icon { animation: none; }
   }
   @media (max-width: 850px) {
     .collections { grid-template-columns: minmax(0, 1fr); }
+    .collections { grid-template-rows: repeat(2, minmax(0, 1fr)); }
+    .whatsapp-hub-widget { height: var(--size-feature-widget-height); }
   }
 </style>

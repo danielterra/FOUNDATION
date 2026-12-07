@@ -4,10 +4,11 @@ Read before planning or coordinating reusable Foundation platform work. The orch
 
 ## Product scope and architecture workflow
 
-- ALWAYS inspect the complete `SoftwareFeature` before planning a `UserStory`: its problem, success criteria, and all sibling stories, linked Acceptance Criteria, statuses, dependencies, and existing plans. Check for overlap, contradictions, shared contracts, and changes needed in another story. Keep the resulting implementation plan scoped to the requested Feature/User Story/ACs; report new capability or scope expansion to the orchestrator before including it.
+- ALWAYS inspect the complete `SoftwareFeature` before planning a delivery set, including its problem, success criteria, stories, linked Acceptance Criteria, statuses, dependencies, and shared Feature plan. Check for overlap, contradictions, shared contracts, and effects on stories outside the set. Draft the architecture section of the same Feature plan used by UX, identify the in-scope stories and ACs, and report scope expansion to the orchestrator before including it.
 - ALWAYS inspect actual contracts, dependencies, and integration points before dispatching development. Produce the smallest executable plan, identify material risks and dependency order, and resolve routine design choices without unnecessary handoffs.
-- ALWAYS give developers authority to investigate and correct issues within the approved Feature/User Story/AC scope and plan through stable delivery. Request a return to architecture only for a material scope, cross-component contract, data semantics or migration change, or a decision requiring the user; perform one costura after stable delivery; the primary agent then validates the main user outcome.
-- ALWAYS record the design in `foundation:implementationPlan` before development. Scale the detail to the ACs and risks. Define component/module responsibilities, contracts, persisted-state owner, side effects, failure signals, sequencing, recovery, and how each AC will be verified. The developer decides internal code structure within those boundaries.
+- ALWAYS give developers authority to investigate and correct issues within the approved Feature/User Story/AC scope and plan through stable delivery. The developer implements the assigned requirements together and stitches them into one handoff. Request a return to architecture only for a material scope, cross-component contract, data semantics or migration change, or a decision requiring the user. The primary agent then validates the main user outcome. Do not schedule a post-delivery architecture stitch.
+- ALWAYS prepare an implementation-plan draft for user review before development. Scale the detail to the ACs and risks. Define component/module responsibilities, contracts, persisted-state owner, side effects, failure signals, sequencing, recovery, and how each AC will be verified. Include an explicit artifact inventory with separate **Create**, **Modify**, and **Remove** lists covering files, components, ontology contracts, and dependencies as applicable; state “None” for an empty list. The developer decides internal code structure within those boundaries.
+- NEVER persist the implementation plan or advance the User Story status as part of the draft handoff. The primary agent presents the draft to the user and waits for explicit approval; after approval, the primary agent records the approved plan and status. Development is dispatched only by `$userstory-implement` or `$feature-implement`. If architecture requires a change to approved PO/UX scope, stop and return that change to the PO and user for approval.
 - ALWAYS make operations idempotent across retries, startup, remounts, and development reloads. Identify one authoritative state and avoid duplicate control state.
 - ALWAYS plan delivery in the current main workspace and app. Preserve user and concurrent-agent changes; do not use another app copy unless a concrete technical need is reported. Include cleanup of inactive temporary artifacts while preserving source and user data.
 - ALWAYS include concise, reproducible visual validation steps for each visual AC. Full-stack developers inspect UI work in the integrated browser before handoff; The primary agent validates and records evidence. Never use Safari. If the integrated browser is unavailable, report the blocker to the orchestrator.
@@ -62,8 +63,9 @@ Apply these patterns when relevant and state the exception in the plan when a ch
 
 ### Ontology-first, automation-reactive behavior
 
-- Store domain meaning in ontology classes, properties, and references rather than parallel hard-coded catalogs or duplicate state.
-- After a domain write is durable, notify the existing automation/realtime paths so automations and affected open widgets react to the new facts.
+- The ontology is the source of truth for durable domain actions and their lifecycle. Persist the intended domain entity/state before performing its external side effect; do not make the UI or a transport call the sole record of an action.
+- After a domain write is durable, notify the existing automation/realtime paths. Workers react to persisted ontology facts, perform the side effect, and persist its outcome back to the ontology; open widgets derive their display from those facts.
+- Make this flow idempotent and recoverable. A retry or restart must resume from the authoritative ontology state without creating duplicate domain entities or side effects. Keep transient transport details out of parallel state stores unless the approved contract requires them.
 - Prefer calculations from source facts and ontology queries; avoid unnecessary chains of derived records.
 
 ### Architecture review checklist
@@ -77,11 +79,12 @@ Before approving a design, record the affected answers:
 
 Use this concrete checklist instead of an abstract “four pillars” blocker; apply only the checks relevant to the change.
 
-## User Story technical design
+## Feature technical design
 
-- Use plain language and the same structure as an automation: trigger → actions and decisions → outcome. Cover normal, failure, recovery, and concurrency paths.
-- Use Mermaid when it materially clarifies calls/order (`sequenceDiagram`), states (`stateDiagram-v2`), or contracts (`classDiagram`). Preserve useful diagrams in the plan and show them in the Foundation Mermaid widget when requested or useful to the user.
-- The architect owns cross-story consistency, contracts, state ownership, sequencing, and AC coverage. The developer owns implementation details inside the approved contract.
+- For interface work, use the approved `## UX/UI` section as input to `## Architecture` in the same Feature plan. Trace expected interactions, information, and feedback to the supporting contracts. Return any required UX change to the primary agent for review.
+- Use a class diagram to show the relevant responsibilities, relationships, and callable signatures, including equivalent modules, functions, or commands where appropriate. Document inputs, outputs, and caller-visible failures. List the classes, methods, and equivalent contracts to create, modify, or remove.
+- Organize the design by responsibility and contract. Label runtime boundaries where they affect callers, state ownership, failure, or recovery. Include sequence or state diagrams when they materially clarify behavior.
+- Architecture owns cross-story technical consistency, contracts, sequencing, and AC coverage. UX owns interface behavior, components, and tokens. The developer owns private implementation details inside the approved contracts.
 
 ## Specialist references
 
@@ -90,4 +93,4 @@ Use this concrete checklist instead of an abstract “four pillars” blocker; a
 - ALWAYS include `.agents/guidance/developer-fullstack.md` and its backend/frontend technical references for implementation boundaries.
 - ALWAYS include `.agents/guidance/ingestion.md` for import/processing work.
 - Use `.agents/guidance/product-owner.md` as a reference for story language and user-facing scope; product discovery and ontology writes belong to the primary orchestrator.
-- ALWAYS compare visual/interaction plans with `.agents/guidance/developer-frontend-ux.md` and the recorded design-system tokens.
+- ALWAYS check that the technical contracts support the approved UX interactions and information requirements.

@@ -9490,6 +9490,228 @@ pub struct IncomingWhatsAppMessage {
     pub origin: &'static str,
 }
 
+/// Persist a user-authored text intent before any transport side effect. The
+/// client request key makes a repeated UI submission resolve to the same
+/// ontology entity, even when two invocations race.
+pub(crate) async fn persist_outgoing_whatsapp_text(
+    executor: &DbExecutor,
+    conversation_iri: String,
+    conversation_key: String,
+    message_sender_key: String,
+    client_request_id: String,
+    message_id: String,
+    text: String,
+) -> Result<String, String> {
+    if client_request_id.trim().is_empty() || message_id.trim().is_empty() {
+        return Err("Identificador de envio inválido.".into());
+    }
+    executor
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
+            crate::owl::with_transaction(conn, |conn| {
+                let matches = crate::owl::find_entities_with_property_bounded(
+                    conn,
+                    "foundation:whatsappMessageClientRequestId",
+                    &client_request_id,
+                    2,
+                    0,
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+                if let Some(existing) = matches.first() {
+                    if matches.len() != 1
+                        || crate::owl::get_iri_property(
+                            conn,
+                            existing,
+                            "foundation:whatsappMessageConversation",
+                        )
+                        .map_err(|e| e.to_string())?
+                        .as_deref()
+                            != Some(conversation_iri.as_str())
+                    {
+                        return Err("Chave de envio já usada por outra conversa.".into());
+                    }
+                    if crate::owl::get_literal_property(
+                        conn,
+                        existing,
+                        "foundation:whatsappMessageContent",
+                    )
+                    .map_err(|e| e.to_string())?
+                    .as_deref()
+                        != Some(text.as_str())
+                    {
+                        return Err("Chave de envio já usada por outra mensagem.".into());
+                    }
+                    return Ok(existing.clone());
+                }
+
+                let message_key = format!("{message_id}|{message_sender_key}|true");
+                let message_iri = stable_iri(
+                    "WhatsAppMessage",
+                    &format!("{conversation_key}|{message_key}"),
+                );
+                if crate::owl::Individual::exists(conn, &message_iri)
+                    .map_err(|e| e.to_string())?
+                {
+                    return Err("A chave de mensagem já existe.".into());
+                }
+                let entity = crate::owl::Individual::new(&message_iri);
+                for (property, value) in [
+                    ("rdf:type", Object::Iri("foundation:WhatsAppMessage".into())),
+                    ("foundation:hasStatus", Object::Iri("foundation:WhatsAppMessageSending".into())),
+                    ("foundation:whatsappMessageSender", Object::Iri("foundation:ThisUser".into())),
+                    ("foundation:whatsappMessageRecipient", Object::Iri(conversation_iri.clone())),
+                    ("foundation:whatsappMessageConversation", Object::Iri(conversation_iri.clone())),
+                ] {
+                    entity.add_property(conn, property, vec![value], "whatsapp_outgoing")
+                        .map_err(|e| e.to_string())?;
+                }
+                for (property, value) in [
+                    ("foundation:whatsappMessageKey", message_key),
+                    ("foundation:whatsappMessageClientRequestId", client_request_id),
+                    ("foundation:whatsappMessageContent", text.clone()),
+                    ("foundation:whatsappMessageDirectionState", "sent".to_string()),
+                    ("foundation:whatsappMessageOrigin", "live".to_string()),
+                    ("rdfs:label", text),
+                ] {
+                    entity.add_property(conn, property, vec![Object::Literal {
+                        value,
+                        datatype: Some("xsd:string".into()),
+                        language: None,
+                    }], "whatsapp_outgoing").map_err(|e| e.to_string())?;
+                }
+                entity.add_property(
+                    conn,
+                    "foundation:whatsappMessageTimestamp",
+                    vec![Object::DateTime(chrono::Utc::now().to_rfc3339())],
+                    "whatsapp_outgoing",
+                ).map_err(|e| e.to_string())?;
+                Ok(message_iri)
+            })
+        })
+        .await
+}
+
+pub(crate) async fn set_outgoing_whatsapp_message_status(
+    executor: &DbExecutor,
+    message_iri: String,
+    status_iri: &'static str,
+) -> Result<(), String> {
+    executor
+        .write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
+            crate::owl::with_transaction(conn, |conn| {
+                if !crate::owl::Individual::exists(conn, &message_iri)
+                    .map_err(|e| e.to_string())?
+                {
+                    return Err("Mensagem de saída não encontrada.".into());
+                }
+                let current = crate::owl::get_iri_property(
+                    conn,
+                    &message_iri,
+                    "foundation:hasStatus",
+                )
+                .map_err(|e| e.to_string())?;
+                let rank = |status: &str| match status {
+                    "foundation:WhatsAppMessageSending" => 0,
+                    "foundation:WhatsAppMessageUnconfirmed" => 1,
+                    "foundation:WhatsAppMessageFailed" => 1,
+                    "foundation:WhatsAppMessageSent" => 2,
+                    "foundation:WhatsAppMessageDelivered" => 3,
+                    "foundation:WhatsAppMessageRead" => 4,
+                    _ => -1,
+                };
+                if current.as_deref().is_some_and(|value| rank(status_iri) <= rank(value)) {
+                    return Ok(String::new());
+                }
+                crate::owl::replace_all_property_iris(
+                    conn,
+                    &message_iri,
+                    "foundation:hasStatus",
+                    &[status_iri],
+                    "whatsapp_outgoing",
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(String::new())
+            })
+        })
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn reconcile_outgoing_whatsapp_receipt(
+    executor: &DbExecutor,
+    conversation_key: String,
+    sender_key: String,
+    message_ids: Vec<String>,
+    status_iri: &'static str,
+) {
+    for message_id in message_ids {
+        let message_key = format!("{message_id}|{sender_key}|true");
+        let key = message_key.clone();
+        let conversation = stable_iri("WhatsAppConversation", &conversation_key);
+        let found = executor.read(move |conn| {
+            let candidates = crate::owl::find_entities_with_property_bounded(
+                conn, "foundation:whatsappMessageKey", &key, 3, 0, None,
+            ).map_err(|e| e.to_string())?;
+            for iri in candidates {
+                if crate::owl::get_iri_property(conn, &iri, "rdf:type")
+                    .map_err(|e| e.to_string())?.as_deref() != Some("foundation:WhatsAppMessage")
+                    || crate::owl::get_iri_property(conn, &iri, "foundation:whatsappMessageConversation")
+                        .map_err(|e| e.to_string())?.as_deref() != Some(conversation.as_str())
+                    || crate::owl::get_iri_property(conn, &iri, "foundation:whatsappMessageSender")
+                        .map_err(|e| e.to_string())?.as_deref() != Some("foundation:ThisUser")
+                { continue; }
+                return Ok(Some(iri));
+            }
+            Ok(None)
+        }).await;
+        let Ok(Some(iri)) = found else { continue; };
+        let current = iri.clone();
+        let current_status = executor.read(move |conn| {
+            crate::owl::get_iri_property(conn, &current, "foundation:hasStatus")
+                .map_err(|e| e.to_string())
+        }).await.ok().flatten();
+        let rank = |status: &str| match status {
+            "foundation:WhatsAppMessageSending" => 0,
+            "foundation:WhatsAppMessageSent" => 1,
+            "foundation:WhatsAppMessageDelivered" => 2,
+            "foundation:WhatsAppMessageRead" => 3,
+            _ => -1,
+        };
+        if rank(status_iri) <= rank(current_status.as_deref().unwrap_or_default()) { continue; }
+        let _ = set_outgoing_whatsapp_message_status(executor, iri, status_iri).await;
+    }
+}
+
+pub(crate) async fn recover_interrupted_outgoing_whatsapp_messages(
+    executor: &DbExecutor,
+) -> Result<usize, String> {
+    let mut recovered = 0usize;
+    loop {
+        let page = executor.read(move |conn| {
+            crate::owl::find_entities_with_property_bounded(
+                conn,
+                "foundation:hasStatus",
+                "foundation:WhatsAppMessageSending",
+                250,
+                0,
+                None,
+            )
+            .map_err(|e| e.to_string())
+        }).await?;
+        let count = page.len();
+        for iri in page {
+            set_outgoing_whatsapp_message_status(
+                executor,
+                iri,
+                "foundation:WhatsAppMessageUnconfirmed",
+            ).await?;
+            recovered += 1;
+        }
+        if count < 250 { break; }
+    }
+    Ok(recovered)
+}
+
 /// Proof of the explicitly verified message facts at the writer snapshot.
 /// The caller must separately prove that normalized sender and direction were
 /// actually present in the source occurrence, and must not attest other fields.
@@ -19199,6 +19421,54 @@ async fn persist_whatsapp_batch_chunk(
                     let message_exists = crate::owl::Individual::get(conn, &message_iri)
                         .map_err(|error| error.to_string())?
                         .is_some();
+                    // An outgoing echo is transport evidence for the durable
+                    // intent created by the composer. Keep the same entity and
+                    // advance only an unresolved sending state; receipts may
+                    // already have moved it further ahead.
+                    if message_exists
+                        && message.sender_is_self
+                        && message.direction_observed == Some(true)
+                        && message.origin == "live"
+                        && crate::owl::get_iri_property(
+                            conn,
+                            &message_iri,
+                            "foundation:whatsappMessageSender",
+                        )
+                        .map_err(|error| error.to_string())?
+                        .as_deref()
+                            == Some("foundation:ThisUser")
+                        && crate::owl::get_literal_property(
+                            conn,
+                            &message_iri,
+                            "foundation:whatsappMessageOrigin",
+                        )
+                        .map_err(|error| error.to_string())?
+                        .as_deref()
+                            == Some("live")
+                    {
+                        let current_status = crate::owl::get_iri_property(
+                            conn,
+                            &message_iri,
+                            "foundation:hasStatus",
+                        )
+                        .map_err(|error| error.to_string())?;
+                        if matches!(
+                            current_status.as_deref(),
+                            Some(
+                                "foundation:WhatsAppMessageSending"
+                                    | "foundation:WhatsAppMessageUnconfirmed"
+                            )
+                        ) {
+                            crate::owl::replace_all_property_iris(
+                                conn,
+                                &message_iri,
+                                "foundation:hasStatus",
+                                &["foundation:WhatsAppMessageSent"],
+                                ORIGIN,
+                            )
+                            .map_err(|error| error.to_string())?;
+                        }
+                    }
                     if let Some(transform) = history_transform.as_ref().filter(|_| message_exists) {
                         verify_history_transform_message(
                             conn,
@@ -45355,6 +45625,7 @@ mod tests {
                                             y: index as f64 * 10.0,
                                         },
                                         width: 400.0,
+                                        default_width_role: "2/6".into(),
                                         height: 600.0,
                                         window_state: crate::commands::widget::WindowState::Normal,
                                         blackboard_iri: "foundation:BenchmarkBlackboard".into(),
@@ -45403,7 +45674,7 @@ mod tests {
                         id: "foundation:BenchmarkWidgetWarmup".into(), widget_type: "inspector".into(),
                         entity_id: "test:benchmark-label-0".into(),
                         position: crate::commands::widget::Position { x: 0.0, y: 0.0 },
-                        width: 400.0, height: 600.0, window_state: crate::commands::widget::WindowState::Normal,
+                        width: 400.0, default_width_role: "2/6".into(), height: 600.0, window_state: crate::commands::widget::WindowState::Normal,
                         blackboard_iri: "foundation:BenchmarkWriteBlackboard".into(), system_managed: false,
                         spec_template_iri: None,
                     })?;
@@ -45540,6 +45811,7 @@ mod tests {
                                             entity_id: format!("test:benchmark-label-{index}"),
                                             position: crate::commands::widget::Position { x: index as f64 * 10.0, y: index as f64 * 10.0 },
                                             width: 400.0,
+                                            default_width_role: "2/6".into(),
                                             height: 600.0,
                                             window_state: crate::commands::widget::WindowState::Normal,
                                             blackboard_iri: "foundation:BenchmarkWriteBlackboard".into(),

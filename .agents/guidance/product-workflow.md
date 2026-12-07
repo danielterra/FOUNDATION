@@ -4,6 +4,10 @@ Use this guide when planning or changing Foundation Features, User Stories, Acce
 
 ## Status lifecycle
 
+- Use `foundation:hasStatus` on the User Story itself to show the current approval gate; do not add a parallel approval property or record. When a PO proposal is ready for review, set the story to `foundation:Status_1796656263420` (Aguardando aprovação do escopo). After scope approval, set UI stories to `foundation:Status_1796656618508` (UX em elaboração) while the UX draft is prepared; when the draft is ready for review, set `foundation:Status_1796656263436` (Aguardando aprovação de UX). After UX approval, set `foundation:Status_1796657053175` (Arquitetura em elaboração) while the Architect plan is prepared; once its draft is ready for review, set `foundation:Status_1796656263449` (Aguardando aprovação da arquitetura). Non-UI stories move from scope approval directly to architecture preparation. After the Architect plan is approved, set `foundation:Status_1772596341042` (Planejado). Record each approval in the story changelog and read back each status transition.
+- Plan and deliver a coherent set of approved stories within one Feature. The set can cover the whole Feature, a subset, or an intentionally isolated story. Keep PO scope approval one story at a time.
+- Use one shared Feature plan for UX and architecture. Identify the stories and ACs covered by the current set in that plan. For UI work, present the Feature plan's UX section for one approval before drafting its architecture section. Present the architecture section for one approval, then move the set to `Planejado`. Planning stops there. `$feature-implement` or `$userstory-implement` assigns the approved set once to one full-stack developer. The developer implements those requirements together and stitches them into one handoff.
+- Store the shared plan on the Feature. Rely on the immutable database history for revisions to the plan. Do not create separate plan versions per delivery set or store UX and architecture plans on individual stories.
 - New or changed Acceptance Criteria start as `foundation:Pending`.
 - The assigned developer sets `foundation:Status_1796152263544` (Em Desenvolvimento) when work starts and `foundation:Status_1796152263613` (Implementado) after implementation and required developer checks. The developer records concise evidence and reads back each status.
 - After handoff, the primary Codex agent reviews the delivered evidence and performs a quick, risk-based validation of the main user outcome. The primary agent alone sets each AC to `foundation:Completed`, `foundation:Rejected`, or `foundation:Blocked`, records evidence, and reads back the result.
@@ -30,13 +34,13 @@ Use this guide when planning or changing Foundation Features, User Stories, Acce
 ## Ownership and delivery
 
 - Primary agent: product scope, ontology records, approval of requirements, final validation, evidence, and final statuses.
-- Architect: technical planning and decisions within approved scope.
-- UX specialist: specifies new interface stories and revises the approved UX/UI contract whenever a requirement change or refinement alters visible behavior in an existing story. Owns the semantic Design System contract at specification level, including proposing reusable components and component/variant changes with intent, states, token roles, accessibility, and consumers. Only non-visual fixes can skip UX.
-- Full-stack developer: owns the complete assigned implementation slice, investigates and fixes routine issues within scope, performs required checks and visual inspection, updates implementation AC statuses, and hands off directly to the primary agent.
+- Architect: uses the approved UX/UI section for interface work and drafts the technical contracts in the same Feature plan. Owns responsibilities, relationships, signatures, runtime boundaries, and technical AC coverage.
+- UX specialist: owns the interface behavior and semantic Design System specification. Defines information needs, interactions, states, accessibility, and the components, variants, and tokens to reuse, create, modify, or remove. Revise the UX/UI section when a change affects the interface.
+- Full-stack developer: owns the complete assigned implementation slice, investigates and fixes routine issues within scope, stitches the assigned requirements into one handoff, performs required checks and visual inspection, updates implementation AC statuses, and hands that handoff directly to the primary agent.
 - Support: investigates bugs and provides evidence; never changes code or closes bugs.
 - DevOps: review, release, and delivery work under its own authorization rules.
-- Keep one stable architecture handoff before implementation. The primary agent owns the post-development review; do not route routine discoveries through repeated planning/costura cycles.
-- After the primary agent validates every in-scope AC and approves the User Story as Completed, run `$code-deliver` automatically. The user's standing authorization covers review, in-scope fixes, safe artifact cleanup, commit, and push on the current branch; do not ask for another delivery confirmation.
+- Keep one architecture handoff before implementation. The developer stitches the assigned requirements. The primary agent owns the post-development review. Do not send a routine delivery back to the architect.
+- After the primary agent completes every story in the approved set, or completes a single story or bug when that is the whole delivery, run `$code-deliver` once. The user's standing authorization covers review, in-scope fixes, safe artifact cleanup, commit, and push of the whole working tree on the current branch. Do not narrow the commit to the latest story, and do not ask for another delivery confirmation.
 - Merging into `main`, merging a pull request, and deployment remain separate actions and require the user's explicit command.
 
 ## Quick fix

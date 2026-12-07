@@ -63,6 +63,16 @@
   let decisionPresentation = $derived(resolveDecisionPresentation(candidates.length, props.complexity === 'complex' ? 'complex' : 'simple'));
   let ontologyBindings = $derived((props.__ontologyBindings as Record<string, string> | undefined) ?? {});
   let valuePage = $derived(ontologyBindings.value ? entityBindingContext?.get(ontologyBindings.value) : undefined);
+  let mediaPage = $derived(ontologyBindings.file ? entityBindingContext?.get(ontologyBindings.file) : undefined);
+  let mediaItem = $derived(mediaPage?.items.find((item) => item.isObjectProperty));
+  let mediaAsset = $derived(mediaItem ? entityBindingContext?.getFileAsset(mediaItem.value) : undefined);
+  let mediaTextPage = $derived(ontologyBindings.text ? entityBindingContext?.get(ontologyBindings.text) : undefined);
+  let messageSenderPage = $derived(ontologyBindings.sender ? entityBindingContext?.get(ontologyBindings.sender) : undefined);
+  let messageConversationPage = $derived(ontologyBindings.conversation ? entityBindingContext?.get(ontologyBindings.conversation) : undefined);
+  let messageTimestampPage = $derived(ontologyBindings.timestamp ? entityBindingContext?.get(ontologyBindings.timestamp) : undefined);
+  let messageContentPage = $derived(ontologyBindings.content ? entityBindingContext?.get(ontologyBindings.content) : undefined);
+  let statusAuthorPage = $derived(ontologyBindings.author ? entityBindingContext?.get(ontologyBindings.author) : undefined);
+  let statusTimestampPage = $derived(componentType === 'StatusUpdate' && ontologyBindings.timestamp ? entityBindingContext?.get(ontologyBindings.timestamp) : undefined);
   let factsPage = $derived(ontologyBindings.facts ? entityBindingContext?.get(ontologyBindings.facts) : undefined);
   let relationshipsPage = $derived(ontologyBindings.relationships ? entityBindingContext?.get(ontologyBindings.relationships) : undefined);
   let detailsPage = $derived(ontologyBindings.details ? entityBindingContext?.get(ontologyBindings.details) : undefined);
@@ -97,6 +107,7 @@
   let transcriptionMediaStatusColumn = $derived(String(props.mediaStatusColumn ?? ''));
   let transcriptionExtractionStatusColumn = $derived(String(props.extractionStatusColumn ?? ''));
   let transcriptionPayloadTypeColumn = $derived(String(props.payloadTypeColumn ?? ''));
+  let transcriptionMessageStatusColumn = $derived(String(props.messageStatusColumn ?? ''));
   let transcriptionIngestionStatus = $derived(props.ingestionStatus as { sourceAlias: string; field: string } | undefined);
   let transcriptionInitialWindow = $derived(props.initialWindow === 'earliest' ? 'earliest' : 'latest');
   let informationChildSpanStyle = $derived((Array.isArray((props.layout as { childSpans?: unknown } | undefined)?.childSpans)
@@ -145,6 +156,11 @@
     if (!recordsPage?.rows.some(row => row.entityIri === temporaryPreview?.iri)) clearTemporaryPreview();
   });
 
+  $effect(() => {
+    if (componentType !== 'MediaPreview' || !mediaItem) return;
+    entityBindingContext?.loadFileAsset(mediaItem.value);
+  });
+
   onMount(() => {
     if (componentType !== 'Transcription') return;
     const stopped = listen('whatsapp:status', clearTemporaryPreview);
@@ -179,6 +195,18 @@
   function isThisUserSender(sender: BoundPropertyItem | undefined) {
     if (!sender?.isObjectProperty) return false;
     return sender.value === 'foundation:ThisUser' || /(?:\/|#)ThisUser$/.test(sender.value);
+  }
+
+  function transcriptionDeliveryPresentation(statusIri: string | undefined) {
+    switch (statusIri) {
+      case 'foundation:WhatsAppMessageSending': return { label: 'Enviando', icon: 'schedule', state: 'sending' };
+      case 'foundation:WhatsAppMessageSent': return { label: 'Enviada', icon: 'done', state: 'sent' };
+      case 'foundation:WhatsAppMessageDelivered': return { label: 'Entregue', icon: 'done_all', state: 'delivered' };
+      case 'foundation:WhatsAppMessageRead': return { label: 'Lida', icon: 'done_all', state: 'read' };
+      case 'foundation:WhatsAppMessageFailed': return { label: 'Falha no envio', icon: 'error', state: 'failed' };
+      case 'foundation:WhatsAppMessageUnconfirmed': return { label: 'Envio não confirmado', icon: 'help', state: 'unconfirmed' };
+      default: return null;
+    }
   }
   function sameTranscriptionSender(left: BoundPropertyItem | undefined, right: BoundPropertyItem | undefined) {
     if (!left || !right) return false;
@@ -635,6 +663,88 @@
     {/if}
     {#if props.validationMessage}<p class:invalid={props.valid === false} class="validation-message" role={props.valid === false ? 'alert' : 'status'}>{props.validationMessage}</p>{/if}
   </section>
+{:else if componentType === 'MediaPreview'}
+  <section class="semantic-block media-preview" class:compact={props.compact === true} aria-label={String(props.label)} aria-busy={mediaPage?.loading ?? true}>
+    <h3>{props.label}</h3>
+    {#if mediaPage?.loading && !mediaPage.items.length}
+      <p class="supporting-text" role="status">Carregando mídia…</p>
+    {:else if mediaPage?.error && !mediaPage.items.length}
+      <div class="binding-error" role="alert"><span>{mediaPage.error}</span><Button variant="outline" size="sm" onclick={() => mediaPage && entityBindingContext?.retry(mediaPage.propertyIri)}>Tentar novamente</Button></div>
+    {:else if mediaItem && mediaAsset?.status === 'loading'}
+      <p class="supporting-text" role="status"><span class="material-symbols-outlined" aria-hidden="true">progress_activity</span> Preparando prévia…</p>
+    {:else if mediaItem && mediaAsset?.status === 'ready' && mediaAsset.filePath}
+      {@const mediaUrl = convertFileSrc(mediaAsset.filePath)}
+      {#if mediaAsset.mimeType?.startsWith('image/')}
+        <figure class="media-preview-frame"><img class="media-preview-image" src={mediaUrl} alt={String(props.label)} />{#if mediaAsset.fileName}<figcaption class="semantic-metadata">{mediaAsset.fileName}</figcaption>{/if}</figure>
+      {:else if mediaAsset.mimeType?.startsWith('audio/')}
+        <audio class="media-preview-audio" controls preload="metadata" src={mediaUrl} aria-label={String(props.label)}></audio>
+      {:else if mediaAsset.mimeType?.startsWith('video/')}
+        <!-- svelte-ignore a11y_media_has_caption -->
+        <video class="media-preview-video" controls playsinline preload="metadata" src={mediaUrl} aria-label={String(props.label)}></video>
+      {:else}
+        <div class="media-preview-file"><span class="material-symbols-outlined" aria-hidden="true">attach_file</span><span>{mediaAsset.fileName ?? props.mediaType ?? 'Arquivo'}</span><Button variant="outline" size="sm" onclick={() => openPath(mediaAsset.filePath!)}>Abrir arquivo</Button></div>
+      {/if}
+    {:else if mediaItem && mediaAsset?.status === 'error'}
+      <p class="supporting-text" role="status">A mídia não está disponível.</p>
+    {:else if props.textAsCard && mediaTextPage?.items.some((item) => !item.isObjectProperty && item.value.trim())}
+      {@const storyText = mediaTextPage.items.find((item) => !item.isObjectProperty && item.value.trim())?.value ?? ''}
+      <figure class="media-preview-text-card"><blockquote>{storyText}</blockquote></figure>
+    {:else}
+      <p class="supporting-text">{props.emptyMessage ?? 'Esta mensagem não tem mídia.'}</p>
+    {/if}
+  </section>
+{:else if componentType === 'Message'}
+  {@const sender = messageSenderPage?.items.find((item) => item.isObjectProperty)}
+  {@const senderName = sender?.valueLabel ?? 'Remetente não identificado'}
+  {@const senderAvatarState = sender ? entityBindingContext?.getEntityAvatar(sender.value) : undefined}
+  {@const senderAvatarFile = senderAvatarState?.fileIri ? entityBindingContext?.getFileAsset(senderAvatarState.fileIri) : undefined}
+  {@const senderAvatarUrl = senderAvatarFile?.status === 'ready' && senderAvatarFile.filePath ? convertFileSrc(senderAvatarFile.filePath) : ''}
+  {@const senderInitials = transcriptionAvatarInitials(senderName)}
+  {@const conversation = messageConversationPage?.items.find((item) => item.isObjectProperty)}
+  {@const timestamp = messageTimestampPage?.items.find((item) => !item.isObjectProperty)}
+  {@const timestampDate = timestamp ? dateValue(timestamp.value, 'date_time') : null}
+  {@const content = messageContentPage?.items.find((item) => !item.isObjectProperty)?.value ?? ''}
+  <section class="semantic-block message-view" aria-label={String(props.label)} aria-busy={Boolean(messageSenderPage?.loading || messageConversationPage?.loading || messageTimestampPage?.loading || messageContentPage?.loading)}>
+    {#if messageSenderPage?.loading && !messageSenderPage.items.length}
+      <p class="supporting-text" role="status">Carregando remetente…</p>
+    {:else}
+      <div class="transcription-message-row">
+        <div class="transcription-avatar" role="img" aria-label={`Foto de perfil de ${senderName}`} title={senderName}>
+          {#if senderAvatarUrl}<img src={senderAvatarUrl} alt={senderName} />{:else if senderInitials}<span aria-hidden="true">{senderInitials}</span>{:else}<span class="material-symbols-outlined" aria-hidden="true">person</span>{/if}
+        </div>
+        <article class="transcription-message message-view-bubble">
+          <header class="message-view-header">
+            <strong>{senderName}</strong>
+            {#if conversation}<OntologyEntityReferenceChip kind={conversation.valueEntityKind ?? 'individual'} label={conversation.valueLabel ?? String(props.contextLabel ?? 'Conversa')} icon={conversation.valueIcon} entityIri={conversation.value} onopen={(iri) => entityBindingContext?.openEntity(iri)} />{/if}
+          </header>
+          {#if timestampDate}<time class="semantic-metadata" datetime={timestampDate.dateTime}>{timestampDate.absolute}</time>{/if}
+          {#if content}<p class="message-view-content">{content}</p>{/if}
+          <div class="message-view-media">{@render children()}</div>
+        </article>
+      </div>
+    {/if}
+  </section>
+{:else if componentType === 'StatusUpdate'}
+  {@const author = statusAuthorPage?.items.find((item) => item.isObjectProperty)}
+  {@const authorName = author?.valueLabel ?? 'Contato não identificado'}
+  {@const authorAvatarState = author ? entityBindingContext?.getEntityAvatar(author.value) : undefined}
+  {@const authorAvatarFile = authorAvatarState?.fileIri ? entityBindingContext?.getFileAsset(authorAvatarState.fileIri) : undefined}
+  {@const authorAvatarUrl = authorAvatarFile?.status === 'ready' && authorAvatarFile.filePath ? convertFileSrc(authorAvatarFile.filePath) : ''}
+  {@const authorInitials = transcriptionAvatarInitials(authorName)}
+  {@const timestamp = statusTimestampPage?.items.find((item) => !item.isObjectProperty)}
+  {@const statusDate = timestamp ? dateValue(timestamp.value, 'date_time') : null}
+  <article class="semantic-block status-update-view" aria-label={String(props.label)} aria-busy={Boolean(statusAuthorPage?.loading || statusTimestampPage?.loading)}>
+    <header class="status-update-header">
+      <div class="status-update-author-row">
+        <div class="transcription-avatar" role="img" aria-label={`Foto de perfil de ${authorName}`} title={authorName}>
+          {#if authorAvatarUrl}<img src={authorAvatarUrl} alt={authorName} />{:else if authorInitials}<span aria-hidden="true">{authorInitials}</span>{:else}<span class="material-symbols-outlined" aria-hidden="true">person</span>{/if}
+        </div>
+        <div class="status-update-author">{#if author}<OntologyEntityReferenceChip kind={author.valueEntityKind ?? 'individual'} label={authorName} icon={author.valueIcon} entityIri={author.value} onopen={(iri) => entityBindingContext?.openEntity(iri)} />{:else}<span>{authorName}</span>{/if}</div>
+      </div>
+      {#if statusDate}<time class="semantic-metadata status-update-time" datetime={statusDate.dateTime}>{formatRelativeTime(new Date(timestamp?.value ?? ''), relativeNow)}</time>{/if}
+    </header>
+    <div class="status-update-media">{@render children()}</div>
+  </article>
 {:else if componentType === 'Action'}
   <section class="semantic-block action-block">
     <div class="action-copy">
@@ -962,7 +1072,7 @@
       <div class="binding-error" role="alert"><span>{recordsPage.error}</span><Button variant="outline" size="sm" onclick={() => entityBindingContext?.retryRecords(recordsElementId)}>Tentar novamente</Button></div>
     {:else if recordsPage?.rows.length}
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-      <div class="transcription-scroll" bind:this={transcriptionScrollContainer} onscroll={handleTranscriptionScroll} tabindex="0" role="region" aria-label={String(props.title || 'Mensagens da conversa')}>
+      <div class="transcription-scroll" data-canvas-scroll-region bind:this={transcriptionScrollContainer} onscroll={handleTranscriptionScroll} tabindex="0" role="region" aria-label={String(props.title || 'Mensagens da conversa')}>
         {#if recordsPage.pageInfo.hasMore || recordsPage.loading || recordsPage.error}
           <p class="transcription-page-status semantic-metadata" role={recordsPage.error ? 'alert' : 'status'} aria-live="polite">
             {#if recordsPage.loading}<span class="material-symbols-outlined" aria-hidden="true">progress_activity</span>{transcriptionInitialWindow === 'latest' ? 'Carregando mensagens anteriores…' : 'Carregando próximas mensagens…'}
@@ -993,6 +1103,8 @@
           {@const senderAvatarInitials = transcriptionAvatarInitials(senderName)}
           {@const ingestionStatusValue = transcriptionIngestionStatus ? row.relatedRecords?.[transcriptionIngestionStatus.sourceAlias]?.[transcriptionIngestionStatus.field]?.[0]?.value : undefined}
           {@const ingestionPresentation = transcriptionIngestionPresentation(ingestionStatusValue)}
+          {@const messageStatusIri = transcriptionMessageStatusColumn ? row.values[transcriptionMessageStatusColumn]?.[0]?.value : undefined}
+          {@const deliveryPresentation = isThisUserSender(sender) ? transcriptionDeliveryPresentation(messageStatusIri) : null}
           {@const isOutgoing = isThisUserSender(sender)}
           {@const groupedWithPrevious = !isOutgoing && sameTranscriptionSender(previousSender, sender)}
           {@const contentText = content && !content.isObjectProperty ? content.value : ''}
@@ -1114,6 +1226,7 @@
                   {#if date}<time class="semantic-metadata transcription-time" datetime={date.dateTime} title={date.absolute}>{date.relative}</time>{:else}<time class="semantic-metadata transcription-time">{timestamp.value}</time>{/if}
                 {/if}
                 {#if ingestionPresentation}<span class={`transcription-ingestion-status ${ingestionPresentation.state}`} role="status" aria-label={ingestionPresentation.label} title={ingestionPresentation.label}><span class="material-symbols-outlined" aria-hidden="true">{ingestionPresentation.icon}</span><span class="visually-hidden">{ingestionPresentation.label}</span></span>{/if}
+                {#if deliveryPresentation}<span class={`transcription-delivery-status ${deliveryPresentation.state}`} role="status" aria-label={deliveryPresentation.label} title={deliveryPresentation.label}><span class="material-symbols-outlined" aria-hidden="true">{deliveryPresentation.icon}</span><span class="visually-hidden">{deliveryPresentation.label}</span></span>{/if}
               </footer>
             </article>
           </li>
@@ -1301,6 +1414,11 @@
   .transcription-ingestion-status.pending, .transcription-ingestion-status.processing { color: var(--color-transition); }
   .transcription-ingestion-status.completed { color: var(--color-success); }
   .transcription-ingestion-status.failed { color: var(--color-error); }
+  .transcription-delivery-status { display: inline-flex; align-items: center; color: var(--text-secondary); }
+  .transcription-delivery-status .material-symbols-outlined { font-size: var(--type-icon-small); }
+  .transcription-delivery-status.sending, .transcription-delivery-status.unconfirmed { color: var(--color-transition); }
+  .transcription-delivery-status.delivered, .transcription-delivery-status.read { color: var(--color-success); }
+  .transcription-delivery-status.failed { color: var(--color-error); }
   .transcription-content { color: var(--text-primary); white-space: pre-wrap; overflow-wrap: anywhere; }
   .transcription-attachment { display: flex; align-items: center; gap: var(--spacing-control-internal); width: 100%; min-width: 0; padding: var(--spacing-control-internal); color: var(--text-primary); text-align: start; overflow-wrap: anywhere; background: var(--color-surface-2); border: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); }
   .transcription-attachment-type { flex: 0 0 auto; }
@@ -1318,6 +1436,29 @@
   .transcription-message-state { display: flex; align-items: center; gap: var(--spacing-label-to-value); margin: 0; color: var(--text-secondary); font-size: var(--type-label); overflow-wrap: anywhere; }
   .transcription-message-state .material-symbols-outlined { flex: 0 0 auto; color: var(--color-transition); font-size: var(--type-icon-small); }
   .transcription-message-state .material-symbols-outlined:first-child { min-width: var(--type-icon-small); }
+  .media-preview { display: grid; gap: var(--spacing-inline-related); min-width: 0; }
+  .media-preview h3 { margin: 0; color: var(--text-secondary); font-size: var(--type-label); font-weight: var(--weight-primary-title); }
+  .media-preview-frame { display: grid; gap: var(--spacing-inline); width: min(var(--size-transcription-media-max-width), 100%); max-width: 100%; margin: 0; }
+  .media-preview-image, .media-preview-video { display: block; width: 100%; max-width: 100%; max-height: var(--size-transcription-media-max-height); object-fit: contain; }
+  .media-preview-audio { display: block; width: min(var(--size-transcription-media-max-width), 100%); max-width: 100%; }
+  .media-preview-file { display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-control-internal); min-width: 0; padding: var(--spacing-control-internal); background: var(--color-surface-2); border: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); }
+  .media-preview-file > span:first-child { color: var(--color-interactive); }
+  .media-preview-file > span:nth-child(2) { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .media-preview-text-card { display: grid; place-items: center; box-sizing: border-box; width: min(var(--size-transcription-media-max-width), 100%); min-height: 16rem; margin: 0; padding: var(--spacing-section); color: var(--text-primary); background: linear-gradient(145deg, color-mix(in srgb, var(--color-interactive) 28%, var(--color-surface-2)), color-mix(in srgb, var(--color-selection) 24%, var(--color-surface-2))); border: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); text-align: center; }
+  .media-preview-text-card blockquote { max-width: 28ch; margin: 0; font-size: var(--type-body-prominent); line-height: 1.5; overflow-wrap: anywhere; white-space: pre-wrap; }
+  .message-view { display: grid; gap: var(--spacing-control-internal); }
+  .message-view-header { display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-inline-related); }
+  .message-view-header strong { color: var(--text-primary); font-size: var(--type-body); }
+  .message-view-bubble { max-width: min(92%, 48rem); }
+  .message-view-content { margin: 0; color: var(--text-primary); font-size: var(--type-body); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .message-view-media :global(.media-preview) { margin: 0; padding: 0; border: 0; background: transparent; }
+  .message-view-media :global(.media-preview h3) { display: none; }
+  .status-update-view { display: grid; gap: var(--spacing-control-internal); }
+  .status-update-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--spacing-inline-related); }
+  .status-update-author-row { display: flex; min-width: 0; align-items: center; gap: var(--spacing-inline-related); }
+  .status-update-author { min-width: 0; color: var(--text-primary); font-weight: var(--weight-primary-title); }
+  .status-update-time { white-space: nowrap; }
+  .status-update-media :global(.media-preview) { margin: 0; }
   .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 
   @media (max-width: 34rem) {

@@ -99,6 +99,38 @@ export const semanticCatalog = defineCatalog(schema, {
       slots: [],
       description: 'Apresenta ou coleta um valor respeitando tipo, unidade, validação, sensibilidade e editabilidade.',
     },
+    MediaPreview: {
+      contractVersion: 2,
+      props: z.object({
+        label: text,
+        mediaType: optionalText,
+        emptyMessage: optionalText,
+        compact: z.boolean().optional(),
+        textAsCard: z.boolean().optional(),
+      }).strict(),
+      slots: [],
+      description: 'Apresenta um arquivo relacionado como imagem, áudio, vídeo ou anexo, preservando a proporção e mantendo a mídia subordinada ao conteúdo.',
+    },
+    Message: {
+      contractVersion: 1,
+      props: z.object({
+        label: text,
+        contentLabel: optionalText,
+        contextLabel: optionalText,
+        compact: z.boolean().optional(),
+      }).strict(),
+      slots: defaultSlot,
+      description: 'Apresenta uma mensagem individual com identidade do remetente, contexto, horário, texto e mídia relacionada.',
+    },
+    StatusUpdate: {
+      contractVersion: 1,
+      props: z.object({
+        label: text,
+        emptyMessage: optionalText,
+      }).strict(),
+      slots: defaultSlot,
+      description: 'Apresenta uma atualização de Status com autor, tempo relativo e conteúdo visual, incluindo texto tratado como cartão visual.',
+    },
     Action: {
       contractVersion: 1,
       props: z.object({
@@ -197,7 +229,7 @@ export const semanticCatalog = defineCatalog(schema, {
       description: 'Permite inspecionar uma coleção estruturada, comparar seus campos e refinar o conjunto com filtros, ordenação e paginação, sem ocultar registros.',
     },
     Transcription: {
-      contractVersion: 7,
+      contractVersion: 8,
       props: z.object({
         title: text,
         columns: z.array(recordsColumn).min(2),
@@ -213,6 +245,7 @@ export const semanticCatalog = defineCatalog(schema, {
         mediaStatusColumn: optionalText,
         extractionStatusColumn: optionalText,
         payloadTypeColumn: optionalText,
+        messageStatusColumn: optionalText,
         ingestionStatus: z.object({ sourceAlias: text.min(1), field: text.min(1) }).strict().optional(),
         pageSize: z.number().int().min(1).max(100).optional(),
         emptyMessage: optionalText,
@@ -243,6 +276,9 @@ const entityBindingContract = {
 
 const componentBindingTargets: Record<string, string[]> = {
   ValueEntry: ['value'],
+  MediaPreview: ['file', 'text'],
+  Message: ['sender', 'conversation', 'timestamp', 'content'],
+  StatusUpdate: ['author', 'timestamp'],
   Information: ['facts', 'relationships'],
   Details: ['details'],
   Comparison: ['current', 'reference', 'periodStart', 'periodEnd'],

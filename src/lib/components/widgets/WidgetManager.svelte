@@ -34,8 +34,9 @@
   const BASE_WIDGET_Z_INDEX = 100;
   const MAX_WIDGET_Z_INDEX = 9000;
   const WIDGET_FLY_DURATION = 600;
-  const MIN_CANVAS_SCALE = 0.3;
-  const MAX_CANVAS_SCALE = 2.5;
+  const MIN_CANVAS_SCALE = 0.1;
+  const MAX_CANVAS_SCALE = 1;
+  const CANVAS_SCALE_BOUNDARY_EPSILON = 1e-6;
   const CANVAS_SCALE_STEP = 0.1;
 
   let widgets = $state([]);
@@ -45,6 +46,7 @@
   let unlistenDevInvokeReady = null;
   let unregisterActiveBlackboardEntityOpener = null;
   let widgetLoadRequestId = 0;
+  let migrationRefreshTimer = null;
   let waitingForWidgetLoad = false;
   let waitingForWidgetListeners = false;
   let widgetListenerRetryGeneration = -1;
@@ -87,7 +89,6 @@
   let motionPreference = null;
   const pendingEntityOpens = new Set();
   const pendingWidgetPlacements = new Set();
-  const pendingWidgetGrowth = new Set();
   let widgetPlacementQueue = Promise.resolve();
   let widgetAnnouncement = $state('');
 
@@ -233,7 +234,7 @@
     }
   }
 
-  async function focusWidget(widgetId, atActualSize = false) {
+  async function focusWidget(widgetId) {
     const blackboardIri = activeBlackboardIri;
     await tick();
     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -249,20 +250,13 @@
     const widgetHeight = element.offsetHeight;
     if (!widgetWidth || !widgetHeight) return;
 
-    const margin = 32;
-    const availableWidth = Math.max(1, canvasRect.width - margin * 2);
-    const availableHeight = Math.max(1, canvasRect.height - margin * 2);
-    const scale = atActualSize ? 1 : Math.max(
-      MIN_CANVAS_SCALE,
-      Math.min(MAX_CANVAS_SCALE, availableWidth / widgetWidth, availableHeight / widgetHeight)
-    );
     const widget = widgets.find(candidate => candidate.id === widgetId);
     if (!widget) return;
 
     camera = {
-      scale,
-      x: canvasRect.width / 2 - (widget.position.x + widgetWidth / 2) * scale,
-      y: canvasRect.height / 2 - (widget.position.y + widgetHeight / 2) * scale
+      ...camera,
+      x: canvasRect.width / 2 - (widget.position.x + widgetWidth / 2) * camera.scale,
+      y: canvasRect.height / 2 - (widget.position.y + widgetHeight / 2) * camera.scale
     };
   }
 
@@ -293,6 +287,20 @@
   async function openEntityOnCurrentBlackboard(entityIri) {
     const blackboardIri = activeBlackboardIri;
     if (!blackboardIri) throw new Error('A lousa ativa ainda está carregando.');
+
+    const existing = widgets.find(widget => widget.blackboard_iri === blackboardIri && widget.entity_id === entityIri);
+    if (existing) {
+      if (existing.window_state === 'minimized') {
+        widgets = widgets.map(widget => widget.id === existing.id ? { ...widget, window_state: 'normal' } : widget);
+        invoke('widget_blackboard__update_widget_window_state', {
+          widgetId: existing.id,
+          windowState: 'normal'
+        }).catch(error => console.error('Failed to restore existing widget:', error));
+      }
+      bringToFront(existing.id);
+      await focusWidget(existing.id);
+      return;
+    }
 
     const widget = await invoke('widget_blackboard__add_widget', {
       widgetType: '',
@@ -356,17 +364,6 @@
       moveWidget(widget.id, widget.position);
     }
     dragOrigin = null;
-    resolvePendingWidgetGrowth();
-  }
-
-  function resolvePendingWidgetGrowth() {
-    if (draggedWidget) return;
-    for (const id of pendingWidgetGrowth) {
-      if (pendingWidgetPlacements.has(id)) continue;
-      pendingWidgetGrowth.delete(id);
-      const widget = widgets.find(candidate => candidate.id === id);
-      if (widget && widget.window_state !== 'minimized') moveWidget(id, widget.position, false);
-    }
   }
 
   function moveWidget(widgetId, position, snapPosition = true) {
@@ -408,51 +405,6 @@
     }
   }
 
-  function alignWidgetHeight(node, top) {
-    const widgetElement = node.querySelector('.widget');
-    if (!widgetElement) return {};
-    const originalPadding = widgetElement.style.paddingBottom;
-    const basePadding = parseFloat(getComputedStyle(widgetElement).paddingBottom) || 0;
-    let addedPadding = 0;
-    let widgetTop = top;
-    let previousHeight = null;
-    let pendingResolution = null;
-
-    function align() {
-      const grid = parseFloat(getComputedStyle(node).getPropertyValue('--size-hud-grid')) || 24;
-      const naturalHeight = widgetElement.getBoundingClientRect().height / camera.scale - addedPadding;
-      const bottom = Math.ceil((widgetTop + naturalHeight - 0.001) / grid) * grid;
-      const nextPadding = Math.max(0, bottom - widgetTop - naturalHeight);
-      const alignedHeight = naturalHeight + nextPadding;
-      if (previousHeight !== null && alignedHeight > previousHeight + 0.01 && !pendingResolution) {
-        pendingResolution = requestAnimationFrame(() => {
-          pendingResolution = null;
-          const widget = widgets.find(candidate => candidate.id === node.dataset.widgetId);
-          if (widget && widget.window_state !== 'minimized') {
-            pendingWidgetGrowth.add(widget.id);
-            resolvePendingWidgetGrowth();
-          }
-        });
-      }
-      previousHeight = alignedHeight;
-      if (Math.abs(nextPadding - addedPadding) < 0.01) return;
-      addedPadding = nextPadding;
-      widgetElement.style.paddingBottom = `${basePadding + addedPadding}px`;
-    }
-
-    const observer = new ResizeObserver(align);
-    observer.observe(widgetElement);
-    align();
-    return {
-      update(nextTop) { widgetTop = nextTop; align(); },
-      destroy() {
-        observer.disconnect();
-        if (pendingResolution !== null) cancelAnimationFrame(pendingResolution);
-        widgetElement.style.paddingBottom = originalPadding;
-      }
-    };
-  }
-
   function startCanvasPan(event) {
     if (event.button === 0 && event.target.closest('.canvas-controls')) return;
     if (event.button === 0 && event.target.closest('.widget-container')) return;
@@ -479,12 +431,44 @@
     zoomAt(rect.left + rect.width / 2, rect.top + rect.height / 2, camera.scale + direction * CANVAS_SCALE_STEP);
   }
 
+  function wheelDeltaInPixels(delta, deltaMode, region = null) {
+    if (deltaMode === 1) return delta * 16;
+    if (deltaMode === 2) return delta * Math.max(region?.clientHeight ?? 0, 1);
+    return delta;
+  }
+
+  function scrollWidgetRegions(target, deltaY) {
+    let remaining = deltaY;
+    let current = target instanceof Element ? target : target.parentElement;
+    while (current && current !== canvasElement && Math.abs(remaining) > 0.5) {
+      if (current instanceof HTMLElement && current.matches('[data-canvas-scroll-region]')) {
+        const maxScrollTop = Math.max(0, current.scrollHeight - current.clientHeight);
+        if (maxScrollTop > 0) {
+          const previous = current.scrollTop;
+          current.scrollTop = Math.max(0, Math.min(maxScrollTop, previous + remaining));
+          remaining -= current.scrollTop - previous;
+        }
+      }
+      current = current.parentElement;
+    }
+  }
+
   function onCanvasWheel(event) {
-    event.preventDefault();
     if (event.ctrlKey || event.metaKey) {
+      event.preventDefault();
       zoomAt(event.clientX, event.clientY, camera.scale * Math.exp(-event.deltaY * 0.002));
       return;
     }
+    const target = event.target instanceof Element ? event.target : null;
+    if (target?.closest('[data-canvas-scroll-region]')) {
+      event.preventDefault();
+      const deltaX = wheelDeltaInPixels(event.deltaX, event.deltaMode, target);
+      const deltaY = wheelDeltaInPixels(event.deltaY, event.deltaMode, target);
+      if (deltaX !== 0) camera = { ...camera, x: camera.x - deltaX };
+      if (deltaY !== 0) scrollWidgetRegions(target, deltaY);
+      return;
+    }
+    event.preventDefault();
     camera = { ...camera, x: camera.x - event.deltaX, y: camera.y - event.deltaY };
   }
 
@@ -552,7 +536,7 @@
     });
   }
 
-  function restoreFromMinimized(widgetId, atActualSize = false) {
+  function restoreFromMinimized(widgetId) {
     const widget = widgets.find(w => w.id === widgetId);
     if (!widget) return;
 
@@ -566,7 +550,7 @@
       console.error('Failed to update widget window state:', error);
     });
     bringToFront(widgetId);
-    scheduleWidgetPlacement(widgetId, activeBlackboardIri, atActualSize);
+    scheduleWidgetPlacement(widgetId, activeBlackboardIri);
   }
 
   function onSidebarSelect(widgetId) {
@@ -580,7 +564,7 @@
     }
   }
 
-  function scheduleWidgetPlacement(widgetId, blackboardIri, atActualSize) {
+  function scheduleWidgetPlacement(widgetId, blackboardIri) {
     if (!canvasElement || pendingWidgetPlacements.has(widgetId)) return;
     const center = {
       x: (canvasElement.clientWidth / 2 - camera.x) / camera.scale,
@@ -588,15 +572,14 @@
     };
     pendingWidgetPlacements.add(widgetId);
     widgetPlacementQueue = widgetPlacementQueue
-      .then(() => placeWidgetNearCenter(widgetId, blackboardIri, atActualSize, center))
+      .then(() => placeWidgetNearCenter(widgetId, blackboardIri, center))
       .catch(error => console.error('Failed to place widget:', error))
       .finally(() => {
         pendingWidgetPlacements.delete(widgetId);
-        resolvePendingWidgetGrowth();
       });
   }
 
-  async function placeWidgetNearCenter(widgetId, blackboardIri, atActualSize, center) {
+  async function placeWidgetNearCenter(widgetId, blackboardIri, center) {
     await tick();
     if (blackboardIri !== activeBlackboardIri || !canvasElement) return;
 
@@ -629,14 +612,28 @@
       position = { ...position, x: Math.ceil((collision.widget.position.x + collision.element.offsetWidth + grid) / grid) * grid };
     }
     moveWidget(widgetId, position);
-    focusWidget(widgetId, atActualSize);
+    focusWidget(widgetId);
   }
 
   function handleWidgetAdded(event) {
     const w = event.payload;
-    const atActualSize = Boolean(
-      w.entity_id && pendingEntityOpens.delete(entityOpenKey(w.blackboard_iri, w.entity_id))
-    );
+    if (w.migration_refresh) {
+      if (w.blackboard_iri !== activeBlackboardIri) return;
+      const existingIdx = widgets.findIndex(existing => existing.id === w.id);
+      if (existingIdx >= 0) {
+        widgets = widgets.map(candidate => candidate.id === w.id
+          ? { ...candidate, widget_type: w.widget_type, width: w.width, default_width_role: w.default_width_role, height: w.height, spec_template_iri: w.spec_template_iri }
+          : candidate);
+      }
+      if (migrationRefreshTimer === null) {
+        migrationRefreshTimer = setTimeout(() => {
+          migrationRefreshTimer = null;
+          if (activeBlackboardIri) void loadWidgets(activeBlackboardIri);
+        }, 50);
+      }
+      return;
+    }
+    if (w.entity_id) pendingEntityOpens.delete(entityOpenKey(w.blackboard_iri, w.entity_id));
     if (w.blackboard_iri !== activeBlackboardIri) return;
 
     if (w.entity_id) {
@@ -648,10 +645,16 @@
     if (existingIdx >= 0) {
       if (pendingWidgetPlacements.has(w.id)) return;
       const existing = widgets[existingIdx];
-      if (existing.window_state === 'minimized') restoreFromMinimized(w.id, atActualSize);
+      if (existing.widget_type !== w.widget_type || existing.width !== w.width || existing.default_width_role !== w.default_width_role || existing.height !== w.height || existing.spec_template_iri !== w.spec_template_iri) {
+        widgets = widgets.map(candidate => candidate.id === w.id
+          ? { ...candidate, widget_type: w.widget_type, width: w.width, default_width_role: w.default_width_role, height: w.height, spec_template_iri: w.spec_template_iri }
+          : candidate);
+        return;
+      }
+      if (existing.window_state === 'minimized') restoreFromMinimized(w.id);
       else {
         bringToFront(w.id);
-        focusWidget(w.id, atActualSize);
+        focusWidget(w.id);
       }
       return;
     }
@@ -659,7 +662,7 @@
     topZIndex = Math.min(topZIndex + 1, MAX_WIDGET_Z_INDEX);
     const newWidget = { ...w, zIndex: topZIndex };
     widgets = [...widgets, newWidget];
-    scheduleWidgetPlacement(w.id, activeBlackboardIri, atActualSize);
+    scheduleWidgetPlacement(w.id, activeBlackboardIri);
   }
 
   function handleWidgetRemoved(event) {
@@ -686,6 +689,10 @@
         listen('widget-added', handleWidgetAdded),
         listen('widget-removed', handleWidgetRemoved),
         listen('widgets-cleared', handleWidgetsCleared),
+        listen('widget-width-roles-migrated', () => {
+          if (activeBlackboardIri) void loadWidgets(activeBlackboardIri);
+          void loadWidgetDefinitions();
+        }),
       ]);
       const registeredListeners = registrations
         .filter((registration) => registration.status === 'fulfilled')
@@ -755,6 +762,8 @@
 
   function cleanupWidgetManager() {
     managerDestroyed = true;
+    if (migrationRefreshTimer !== null) clearTimeout(migrationRefreshTimer);
+    migrationRefreshTimer = null;
     stopOpeningObservation?.();
     motionPreference?.removeEventListener('change', updateMotionPreference);
     removeListeners(unlisteners);
@@ -796,29 +805,28 @@
   >
     <div class="sr-only" aria-live="polite" aria-atomic="true">{widgetAnnouncement}</div>
     <div class="canvas-controls" aria-label="Controles da lousa">
-      <Button variant="ghost" size="icon-touch" class="canvas-control" aria-label="Diminuir zoom" title="Diminuir zoom" disabled={camera.scale <= MIN_CANVAS_SCALE} onclick={() => changeZoom(-1)}>
+      <Button variant="ghost" size="icon-touch" class="canvas-control" aria-label="Diminuir zoom" title="Diminuir zoom" disabled={camera.scale <= MIN_CANVAS_SCALE + CANVAS_SCALE_BOUNDARY_EPSILON} onclick={() => changeZoom(-1)}>
         <span class="material-symbols-outlined">remove</span>
       </Button>
       <span class="canvas-scale" aria-live="polite">{Math.round(camera.scale * 100)}%</span>
-      <Button variant="ghost" size="icon-touch" class="canvas-control" aria-label="Aumentar zoom" title="Aumentar zoom" disabled={camera.scale >= MAX_CANVAS_SCALE} onclick={() => changeZoom(1)}>
+      <Button variant="ghost" size="icon-touch" class="canvas-control" aria-label="Aumentar zoom" title="Aumentar zoom" disabled={camera.scale >= MAX_CANVAS_SCALE - CANVAS_SCALE_BOUNDARY_EPSILON} onclick={() => changeZoom(1)}>
         <span class="material-symbols-outlined">add</span>
       </Button>
       <Button variant="ghost" size="icon-touch" class="canvas-control" aria-label="Restaurar zoom" title="Restaurar zoom" onclick={() => { camera = { ...camera, x: 0, y: 0, scale: 1 }; }}>
         <span class="material-symbols-outlined">center_focus_strong</span>
       </Button>
     </div>
-    <div class="widget-world" style="transform: translate({camera.x}px, {camera.y}px) scale({camera.scale});">
+    <div class="widget-world" style="--canvas-scale: {camera.scale}; transform: translate({camera.x}px, {camera.y}px) scale({camera.scale});">
 {#each widgets.filter(w => w.window_state !== 'minimized') as widget (widget.id)}
   <div
     class="widget-container"
     data-widget-id={widget.id}
+    data-width-role={widget.default_width_role}
     data-board-generation={loadedOpeningGeneration}
-    use:alignWidgetHeight={widget.position.y}
     class:dragging={draggedWidget?.id === widget.id}
     class:is-front={widget.zIndex === topZIndex}
     style:left="{widget.position.x}px"
     style:top="{widget.position.y}px"
-    style:width="{widget.width}px"
     style:z-index={widget.zIndex}
     onmousedown={(e) => startDrag(e, widget)}
     onclick={() => bringToFront(widget.id)}
@@ -857,8 +865,8 @@
       <AICallHistoryWidget widgetId={widget.id} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
     {:else if widget.widget_type === 'email_viewer'}
       <EmailViewerWidget widgetId={widget.id} entityId={widget.entity_id} conversationIri={activeConversationIri} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
-    {:else if widget.widget_type === 'semantic_json_render'}
-      <SemanticJsonRenderWidget widgetId={widget.id} entityId={widget.entity_id} specTemplateIri={widget.spec_template_iri ?? null} conversationIri={activeConversationIri} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
+    {:else if widget.widget_type === 'semantic_json_render' || widget.widget_type === 'whatsapp_conversation'}
+      <SemanticJsonRenderWidget widgetId={widget.id} entityId={widget.entity_id} specTemplateIri={widget.spec_template_iri ?? null} isWhatsAppConversationWidget={widget.widget_type === 'whatsapp_conversation'} conversationIri={activeConversationIri} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
     {:else if widget.widget_type === 'whatsapp_hub'}
       <WhatsAppHubWidget widgetId={widget.id} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} onOpenEntity={openReferencedEntity} />
     {/if}
@@ -960,9 +968,17 @@
       box-shadow 560ms cubic-bezier(0.16, 1, 0.3, 1);
     box-shadow: 0px 0px 10px var(--background);
     pointer-events: auto;
+    width: 0;
     height: max-content;
-    min-height: max-content;
+    min-height: 0;
   }
+
+  .widget-container[data-width-role="1/6"] { width: min(var(--size-widget-width-1-6), var(--size-widget-max-width)); }
+  .widget-container[data-width-role="2/6"] { width: min(var(--size-widget-width-2-6), var(--size-widget-max-width)); }
+  .widget-container[data-width-role="3/6"] { width: min(var(--size-widget-width-3-6), var(--size-widget-max-width)); }
+  .widget-container[data-width-role="4/6"] { width: min(var(--size-widget-width-4-6), var(--size-widget-max-width)); }
+  .widget-container[data-width-role="5/6"] { width: min(var(--size-widget-width-5-6), var(--size-widget-max-width)); }
+  .widget-container[data-width-role="6/6"] { width: min(var(--size-widget-width-6-6), var(--size-widget-max-width)); }
 
   @media (prefers-reduced-motion: reduce) {
     .widget-container {

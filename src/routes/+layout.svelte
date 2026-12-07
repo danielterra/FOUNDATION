@@ -12,6 +12,7 @@
   import { Button } from '#lib/components/ui/button';
   import GlobalModal from '#lib/components/GlobalModal.svelte';
   import ThinkingDots from '#lib/components/ThinkingDots.svelte';
+  import BackgroundActivityToast from '#lib/components/BackgroundActivityToast.svelte';
   import AppHeader from '#lib/components/AppHeader.svelte';
   import { appState } from '#lib/appState.svelte';
   import { openEntity } from '#lib/blackboard';
@@ -27,6 +28,7 @@
 
   type TaskNotification = TaskCompletedEvent & { id: number };
   type WidgetOperationError = { id: number; title: string; message: string };
+  type WhatsAppActivity = { conversation: string; activity: string };
 
   type StartupMaintenanceStatus = {
     phase: 'idle' | 'running' | 'complete' | 'skipped' | 'disabled' | 'failed' | string;
@@ -37,6 +39,7 @@
   };
 
   let startupMaintenanceStatus = $state<StartupMaintenanceStatus | null>(null);
+  let whatsappActivity = $state<WhatsAppActivity | null>(null);
   let dismissedStartupFailureAt = $state<number | null>(null);
   let unlistenStartupMaintenance: (() => void) | undefined;
 
@@ -48,6 +51,26 @@
         dismissedStartupFailureAt = null;
       }
     }
+  }
+
+  function updateWhatsAppActivity(payload: unknown) {
+    let value: unknown = payload;
+    if (typeof payload === 'string') {
+      try { value = JSON.parse(payload); }
+      catch { return; }
+    }
+    if (!value || typeof value !== 'object') return;
+    const progress = value as { state?: unknown; phase?: unknown; activeConversationLabel?: unknown };
+    if (progress.state !== 'processing' || typeof progress.activeConversationLabel !== 'string' || !progress.activeConversationLabel.trim()) {
+      whatsappActivity = null;
+      return;
+    }
+    const activity = progress.phase === 'conversation_recovery'
+      ? 'Buscando mensagens anteriores'
+      : progress.phase === 'initial_sync'
+        ? 'Importando mensagens'
+        : 'Processando mensagens';
+    whatsappActivity = { conversation: progress.activeConversationLabel.trim(), activity };
   }
 
   function startupMaintenanceToast() {
@@ -671,6 +694,11 @@
     unlistenRecalc = await listen<FormulaProgressEvent>('formula-recalc-progress', (event) => {
       updateRecalcToast(event.payload);
     });
+
+    const unlistenWhatsAppActivity = await listen<unknown>('whatsapp:history-sync', (event) => {
+      updateWhatsAppActivity(event.payload);
+    });
+    unlistenWhatsAppActivityHolder = unlistenWhatsAppActivity;
   });
 
   onDestroy(() => {
@@ -685,6 +713,7 @@
     unlistenTaskCompleted?.();
     unlistenStartupMaintenance?.();
     unlistenRecalc?.();
+    unlistenWhatsAppActivityHolder?.();
     unlistenRetentionStarted?.();
     unlistenRetentionComplete?.();
     unlistenAutomationStarted?.();
@@ -695,6 +724,8 @@
     unlistenImapExtractionStarted?.();
     unlistenImapExtractionFinished?.();
   });
+
+  let unlistenWhatsAppActivityHolder: (() => void) | undefined;
 </script>
 
 <div class="app-shell">
@@ -706,8 +737,11 @@
 
 <GlobalModal />
 
-{#if automationUpdates.length > 0 || retentionRunning || startupToast || taskNotifications.length > 0 || widgetOperationErrors.length > 0 || imapSyncs.length > 0 || imapExtractions.length > 0}
+{#if whatsappActivity || recalcToast || automationUpdates.length > 0 || retentionRunning || startupToast || taskNotifications.length > 0 || widgetOperationErrors.length > 0 || imapSyncs.length > 0 || imapExtractions.length > 0}
   <div class="toast-stack">
+    {#if whatsappActivity}
+      <BackgroundActivityToast title={whatsappActivity.conversation} activity={whatsappActivity.activity} />
+    {/if}
     {#each automationUpdates as update (update.sourceUpdateId)}
       {@const status = automationUpdateStatus(update)}
       {@const executionIri = updateExecutionIri(update)}
@@ -767,12 +801,8 @@
       </section>
     {/each}
 
-  </div>
-{/if}
-
 {#if recalcToast}
   {@const recalc = recalcToast}
-  <div class="recalc-toast-stack" aria-label="Progresso dos campos calculados">
       <section
         class="automation-toast"
         class:running={recalc.status === 'running'}
@@ -818,6 +848,7 @@
           </Button>
         {/if}
       </section>
+{/if}
     {#if retentionRunning}
       <div class="system-toast">
         <span class="material-symbols-outlined toast-icon">cleaning_services</span>
@@ -956,7 +987,7 @@
     position: fixed;
     bottom: auto;
     left: var(--space-4);
-    top: 56px;
+    top: calc(var(--app-header-height) + var(--space-3));
     display: flex;
     flex-direction: column;
     gap: var(--space-2);
@@ -965,21 +996,6 @@
     overflow-y: auto;
     padding: var(--space-1);
     z-index: var(--z-toast);
-  }
-
-  .recalc-toast-stack {
-    position: fixed;
-    right: var(--space-4);
-    bottom: var(--space-4);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-    width: min(var(--size-toast-max-width), calc(100vw - var(--space-6)));
-    max-height: min(var(--size-toast-stack-max-height), calc(100dvh - var(--app-header-height) - var(--space-8)));
-    overflow-y: auto;
-    padding: var(--space-1);
-    z-index: var(--z-toast);
-    pointer-events: none;
   }
 
   .automation-toast {
@@ -1140,7 +1156,6 @@
 
   @media (max-width: 480px) {
     .toast-stack {
-      right: var(--space-2);
       width: calc(100vw - var(--space-4));
     }
 

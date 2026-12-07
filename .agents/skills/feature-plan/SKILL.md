@@ -67,9 +67,12 @@ Não invente User Stories nesta skill — criar US é responsabilidade do usuár
 
 ### Passo 3 — Planejar cada US filha
 
-Para cada US filha em status `foundation:Pending`, `foundation:Status_1773581282341` (Mudança Pendente) ou `foundation:Status_1772596341042` (Planejado, se for replanejamento explícito):
+Para cada US filha em status `foundation:Pending`, `foundation:Status_1773581282341` (Mudança Pendente), ou em um dos estados de planejamento/aprovação (`foundation:Status_1796656263420`, `foundation:Status_1796656618508`, `foundation:Status_1796656263436`, `foundation:Status_1796657053175`, `foundation:Status_1796656263449`): retome do gate indicado pelo status, sem repetir aprovações já registradas. Inclua `foundation:Status_1772596341042` (Planejado) somente em replanejamento explícito.
+
+Esse é o fluxo padrão para qualquer conjunto coerente de US aprovadas: obtenha aprovação PO de cada história separadamente. Prepare todas as especificações UX aplicáveis e apresente-as juntas em um único lote; mantenha as US relevantes em `Aguardando aprovação de UX`. Só depois da aprovação UX, solicite ao Architect um planejamento coordenado de todas as histórias e apresente todos os planos juntos; mantenha-as em `Aguardando aprovação da arquitetura`. Não persista planos nem mova histórias para `Planejado` antes da aprovação conjunta. Depois dela, grave os planos e os status. Não despache o desenvolvedor nesta skill. A implementação começa em `$feature-implement`, que atribui o conjunto aprovado uma vez a um único desenvolvedor full-stack. Se o pedido for intencionalmente restrito a uma única US, o lote contém essa US e a implementação é `$userstory-implement`.
 
 - Invoque `$userstory-plan <UserStoryIRI>` — uma US por vez, sequencialmente, para evitar conflitos de escrita.
+- `$userstory-plan` must pause at each user approval gate: PO scope/ACs, UX spec for UI stories, and Architect plan. Do not continue to another User Story or advance the Feature while waiting for approval. Only the user-approved Architect plan may be persisted and made eligible for development.
 - Se a skill `$userstory-plan` parar (por falta de `capability`/`benefit`/`acceptanceCriteria`), **pare** o ciclo e reporte ao usuário qual US precisa ser corrigida antes.
 
 US filhas que já estão em `Pronto para Dev`, `InProgress`, `Testando` ou `Completed` são **ignoradas** — não replanejar trabalho em andamento.

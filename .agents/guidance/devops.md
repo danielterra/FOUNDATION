@@ -22,7 +22,7 @@ Read before managing the local app, logs, branch/release delivery, or CI configu
 - ALWAYS keep CI/release builds on the configured explicit tag or manual workflow trigger; NEVER add branch-merge deployment triggers without explicit user request.
 - ALWAYS keep the dev bridge bound to loopback and the exact development origin with `.serve_assets(false)`; NEVER expose it or its asset-serving endpoint in release builds.
 - NEVER run `npm run build`; production builds use the release flow. NEVER edit `ontology.sql` manually; mutate the live ontology through MCP and capture the dump in release flow.
-- ALWAYS continue on branch `0.22.0` until the user publishes it; NEVER create a different release branch before explicit user confirmation.
+- ALWAYS continue on the currently open release branch until the user explicitly asks to create a new one. NEVER create a different release branch before that confirmation.
 - ALWAYS use `$release-create` for releases and keep deployment intentional.
 - NEVER leave dead code, unreachable dispatch entries, orphan components, or files after a fix.
 - ALWAYS name work artifacts `YYYYMMDD-HHMMSS-description.md`.

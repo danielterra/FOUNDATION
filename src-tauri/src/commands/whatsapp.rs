@@ -27,7 +27,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Listener, Manager, State};
 use uuid::Uuid;
 
 pub(crate) mod history_transform;
@@ -5653,7 +5653,7 @@ pub async fn whatsapp__set_ingestion_paused(
     Ok(())
 }
 use whatsapp_rust::download::DownloadParams;
-use whatsapp_rust::prelude::Bot;
+use whatsapp_rust::prelude::{Bot, MessageBuilderExt};
 use whatsapp_rust::wacore::proto_helpers::MessageExt;
 use whatsapp_rust::wacore::types::events::Event;
 use whatsapp_rust::waproto::buffa::Message as _;
@@ -7736,7 +7736,106 @@ pub struct WhatsAppService {
     hub_conversation_reads: Arc<HubConversationReads>,
     group_titles_syncing: Arc<AtomicBool>,
     group_titles_sync_requested: Arc<AtomicBool>,
+    outgoing_message_jobs: Arc<Mutex<HashSet<String>>>,
     bot: Arc<Mutex<Option<ActiveBot>>>,
+}
+
+const WHATSAPP_OUTGOING_STATUS_SENDING: &str = "foundation:WhatsAppMessageSending";
+const WHATSAPP_OUTGOING_STATUS_SENT: &str = "foundation:WhatsAppMessageSent";
+const WHATSAPP_OUTGOING_STATUS_DELIVERED: &str = "foundation:WhatsAppMessageDelivered";
+const WHATSAPP_OUTGOING_STATUS_READ: &str = "foundation:WhatsAppMessageRead";
+const WHATSAPP_OUTGOING_STATUS_FAILED: &str = "foundation:WhatsAppMessageFailed";
+const WHATSAPP_OUTGOING_STATUS_UNCONFIRMED: &str = "foundation:WhatsAppMessageUnconfirmed";
+
+/// Reacts to committed outgoing message facts. The ontology write is the
+/// durable queue; this listener is only a wake-up mechanism.
+pub(crate) fn start_outgoing_message_worker<R: tauri::Runtime + 'static>(app: AppHandle<R>) {
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    if REGISTERED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let listener_app = app.clone();
+    app.listen("entity-changed-internal", move |event| {
+        let payload: serde_json::Value = match serde_json::from_str(event.payload()) {
+            Ok(payload) => payload,
+            Err(_) => return,
+        };
+        let iri = match payload.get("entityId").and_then(|value| value.as_str()) {
+            Some(iri) => iri.to_string(),
+            None => return,
+        };
+        if !payload
+            .get("writtenPredicates")
+            .and_then(|value| value.as_array())
+            .is_some_and(|values| values.iter().any(|value| value.as_str() == Some("foundation:hasStatus")))
+        {
+            return;
+        }
+        let Some(service) = listener_app.try_state::<WhatsAppService>().map(|state| state.inner().clone()) else { return; };
+        let Some(executor) = listener_app.try_state::<DbExecutor>().map(|state| state.inner().clone()) else { return; };
+        let app = listener_app.clone();
+        tauri::async_runtime::spawn(async move {
+            let inserted = {
+                let mut jobs = service.outgoing_message_jobs.lock().unwrap_or_else(|error| error.into_inner());
+                jobs.insert(iri.clone())
+            };
+            if !inserted { return; }
+            process_outgoing_whatsapp_message(&app, &service, &executor, &iri).await;
+            service.outgoing_message_jobs.lock().unwrap_or_else(|error| error.into_inner()).remove(&iri);
+        });
+    });
+}
+
+async fn process_outgoing_whatsapp_message<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    service: &WhatsAppService,
+    executor: &DbExecutor,
+    message_iri: &str,
+) {
+    let lookup = message_iri.to_string();
+    let snapshot = executor.read(move |conn| {
+        let status = crate::owl::get_iri_property(conn, &lookup, "foundation:hasStatus").map_err(|e| e.to_string())?;
+        let conversation = crate::owl::get_iri_property(conn, &lookup, "foundation:whatsappMessageConversation").map_err(|e| e.to_string())?;
+        let key = crate::owl::get_literal_property(conn, &lookup, "foundation:whatsappMessageKey").map_err(|e| e.to_string())?;
+        let content = crate::owl::get_literal_property(conn, &lookup, "foundation:whatsappMessageContent").map_err(|e| e.to_string())?;
+        Ok((status, conversation, key, content))
+    }).await;
+    let Ok((Some(status), Some(conversation_iri), Some(message_key), Some(content))) = snapshot else { return; };
+    if status != WHATSAPP_OUTGOING_STATUS_SENDING { return; }
+    let conversation = conversation_iri.clone();
+    let conversation_key = executor.read(move |conn| {
+        crate::owl::get_literal_property(conn, &conversation, "foundation:whatsappConversationKey")
+            .map_err(|e| e.to_string())?.ok_or_else(|| "WhatsApp conversation key missing".to_string())
+    }).await;
+    let Ok(conversation_key) = conversation_key else {
+        let _ = crate::whatsapp_store::set_outgoing_whatsapp_message_status(executor, message_iri.to_string(), WHATSAPP_OUTGOING_STATUS_FAILED).await;
+        return;
+    };
+    let Some(client) = service.connected_client() else {
+        let _ = crate::whatsapp_store::set_outgoing_whatsapp_message_status(executor, message_iri.to_string(), WHATSAPP_OUTGOING_STATUS_UNCONFIRMED).await;
+        return;
+    };
+    let Ok(destination) = whatsapp_rust::Jid::from_str(&conversation_key) else {
+        let _ = crate::whatsapp_store::set_outgoing_whatsapp_message_status(executor, message_iri.to_string(), WHATSAPP_OUTGOING_STATUS_FAILED).await;
+        return;
+    };
+    let Some(message_id) = message_key.split('|').next().filter(|value| !value.is_empty()) else { return; };
+    let send_result = client.send_message_with_options(
+        destination,
+        whatsapp_rust::waproto::whatsapp::Message::text(content),
+        whatsapp_rust::SendOptions::default().with_message_id(message_id),
+    ).await;
+    match send_result {
+        Ok(_) => {
+            let _ = crate::whatsapp_store::set_outgoing_whatsapp_message_status(executor, message_iri.to_string(), WHATSAPP_OUTGOING_STATUS_SENT).await;
+        }
+        Err(_) => {
+            // An error can occur after the remote server accepted the stanza.
+            // Keep it reconcilable and never resend automatically.
+            let _ = crate::whatsapp_store::set_outgoing_whatsapp_message_status(executor, message_iri.to_string(), WHATSAPP_OUTGOING_STATUS_UNCONFIRMED).await;
+            let _ = app.emit("whatsapp:status", serde_json::json!({"state":"connected"}));
+        }
+    }
 }
 
 impl WhatsAppService {
@@ -8759,6 +8858,25 @@ impl WhatsAppService {
                                         }
                                     });
                                 }
+                            }
+                        }
+                        Event::Receipt(receipt) if receipt.source.is_from_me => {
+                            let status = match receipt.r#type {
+                                whatsapp_rust::wacore::types::presence::ReceiptType::Delivered => Some(WHATSAPP_OUTGOING_STATUS_DELIVERED),
+                                whatsapp_rust::wacore::types::presence::ReceiptType::Read
+                                | whatsapp_rust::wacore::types::presence::ReceiptType::ReadSelf => Some(WHATSAPP_OUTGOING_STATUS_READ),
+                                _ => None,
+                            };
+                            if let Some(status) = status {
+                                let conversation_key = receipt.source.chat.to_string();
+                                let sender_key = receipt.source.sender.to_string();
+                                let message_ids = receipt.message_ids.iter().map(ToString::to_string).collect();
+                                let executor = executor.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    crate::whatsapp_store::reconcile_outgoing_whatsapp_receipt(
+                                        &executor, conversation_key, sender_key, message_ids, status,
+                                    ).await;
+                                });
                             }
                         }
                         Event::Messages(batch) => {
@@ -11370,6 +11488,61 @@ pub async fn whatsapp__disconnect(
 ) -> Result<String, String> {
     serde_json::to_string(&service.disconnect(app, executor.inner().clone()).await?)
         .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn whatsapp__send_text(
+    conversation_iri: String,
+    client_request_id: String,
+    text: String,
+    service: State<'_, WhatsAppService>,
+    executor: State<'_, DbExecutor>,
+) -> Result<String, String> {
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return Err("Escreva uma mensagem antes de enviar.".into());
+    }
+    let lookup_iri = conversation_iri.clone();
+    let conversation_key = executor.read(move |conn| {
+        crate::owl::with_read_snapshot(conn, |conn, snapshot_tx| {
+            let types = crate::owl::get_property_values_page(
+                conn, &lookup_iri, "rdf:type", 8, snapshot_tx, None,
+            )?;
+            if !types.items.iter().any(|value| value.object.as_iri() == Some("foundation:WhatsAppConversation")) {
+                return Err("O destino não é uma conversa do WhatsApp.".into());
+            }
+            let key = crate::owl::get_property_values_page(
+                conn, &lookup_iri, "foundation:whatsappConversationKey", 2, snapshot_tx, None,
+            )?;
+            if key.has_more || key.items.len() != 1 {
+                return Err("Não foi possível identificar o destino desta conversa.".into());
+            }
+            key.items[0].object.as_literal()
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| "Esta conversa não tem um identificador de destino válido.".into())
+        })
+    }).await?;
+    if conversation_key == "status@broadcast" || conversation_key.ends_with("@broadcast") {
+        return Err("Não é possível enviar mensagens para Status do WhatsApp.".into());
+    }
+    let client = service.connected_client()
+        .ok_or_else(|| "O WhatsApp não está conectado. Reconecte para enviar mensagens.".to_string())?;
+    let message_sender_key = client
+        .pn()
+        .or_else(|| client.lid())
+        .map(|jid| jid.to_string())
+        .ok_or_else(|| "Não foi possível identificar a conta conectada para o envio.".to_string())?;
+    let message_id = client.generate_message_id();
+    crate::whatsapp_store::persist_outgoing_whatsapp_text(
+        executor.inner(),
+        conversation_iri,
+        conversation_key,
+        message_sender_key,
+        client_request_id,
+        message_id,
+        text,
+    )
+    .await
 }
 
 #[tauri::command]

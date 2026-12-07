@@ -25,6 +25,8 @@
     subtitleBeforeTitle = false,
     minHeight,
     initialContent,
+    footer,
+    scrollBody = true,
     children,
   }: {
     icon?: string
@@ -46,6 +48,8 @@
     subtitleBeforeTitle?: boolean
     minHeight?: number
     initialContent?: 'ready' | 'loading' | 'error'
+    footer?: Snippet
+    scrollBody?: boolean
     children?: Snippet
   } = $props();
 
@@ -104,7 +108,7 @@
   }
 </script>
 
-<div class="widget" data-initial-widget-content={initialContent} class:minimized={windowState === 'minimized'} class:fill-content={minHeight !== undefined} style:min-height={minHeight ? `${minHeight}px` : null}>
+<div class="widget" data-initial-widget-content={initialContent} class:minimized={windowState === 'minimized'} class:fill-content={minHeight !== undefined} class:transcript-layout={!scrollBody} style:min-height={minHeight ? `min(${minHeight}px, var(--size-widget-max-height))` : null}>
   <div class="widget-header">
     <div class="header-top">
       <div class="header-left">
@@ -168,11 +172,12 @@
       </div>
     {/if}
   </div>
-  <div class="content-wrapper">
+  <div class="content-wrapper" class:body-scroll={scrollBody} data-canvas-scroll-region={scrollBody ? '' : undefined}>
     <div class="widget-content">
       {@render children?.()}
     </div>
   </div>
+  {#if footer}<div class="widget-footer">{@render footer()}</div>{/if}
 </div>
 
 <style>
@@ -180,7 +185,8 @@
     position: relative;
     width: 100%;
     height: max-content;
-    min-height: max-content;
+    max-height: var(--size-widget-max-height);
+    min-height: 0;
     display: flex;
     flex-direction: column;
     flex-shrink: 0;
@@ -192,15 +198,31 @@
   }
 
   .widget.fill-content > .content-wrapper {
-    flex: 1 0 auto;
+    flex: 1 1 auto;
     min-height: 0;
     display: flex;
   }
 
   .widget.fill-content > .content-wrapper > .widget-content {
-    flex: 1 0 auto;
+    flex: 1 1 auto;
     min-height: 0;
   }
+
+  .widget.transcript-layout > .content-wrapper {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
+  }
+
+  .widget.transcript-layout > .content-wrapper > .widget-content {
+    flex: 1 1 auto;
+    height: 100%;
+    min-height: 0;
+    display: flex;
+  }
+
+  .widget-footer { flex: 0 0 auto; min-width: 0; }
 
   .widget::before {
     --widget-frame-line: calc(2 * var(--size-hud-frame-line));
@@ -347,14 +369,18 @@
   }
 
   .content-wrapper {
-    flex: none;
-    min-height: auto;
+    flex: 0 1 auto;
+    min-height: 0;
     display: block;
-    overflow: visible;
+    overflow-x: hidden;
+    overflow-y: auto;
   }
 
+  .content-wrapper.body-scroll { overflow-y: auto; }
+  .widget.transcript-layout > .content-wrapper { overflow-y: hidden; }
+
   .content-wrapper > .widget-content {
-    min-height: auto;
+    min-height: 0;
     overflow: visible;
   }
 
@@ -362,7 +388,7 @@
     display: flex;
     flex-direction: column;
     height: auto;
-    min-height: auto;
+    min-height: 0;
     overflow: visible;
   }
 </style>

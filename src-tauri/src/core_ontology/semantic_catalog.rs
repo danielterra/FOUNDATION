@@ -20,6 +20,7 @@ const CONTRACT_HASH: &str = "foundation:componentContractHash";
 const SPEC_CLASS: &str = "foundation:JsonRenderSpec";
 const SEMANTIC_WIDGET_TYPE: &str = "foundation:WidgetType_1793923655031";
 const WIDGET_TYPE_CLASS: &str = "foundation:WidgetType";
+const WIDGET_DEFAULT_WIDTH_ROLE: &str = "foundation:widgetDefaultWidthRole";
 const SEMANTIC_WIDGET_USAGE_NOTE: &str = "Before composing or editing a semantic widget, search for foundation:SemanticComponentDefinition by componentId and use its highest componentContractVersion; read intent, schemas, actions, and examples with describe_individual. Every generated or updated JsonRenderSpec is linked automatically to the exact component contract versions used. When a contract hash changes, find specs linked to the old version through foundation:usesComponentContract and adapt only those, preserving intent and entity/property bindings; leave unaffected specs untouched. Specs are declarative data only: no JavaScript, HTML, callbacks, external modules, direct graph mutations, or destructive actions.";
 const CLASS_DEFAULT_WIDGET_SPEC: &str = "foundation:defaultWidgetSpec";
 const SPEC_SOURCE: &str = "foundation:specSource";
@@ -220,6 +221,13 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
             PropertyType::ObjectProperty,
             SPEC_CLASS,
             vec!["owl:Class"],
+        ),
+        (
+            WIDGET_DEFAULT_WIDTH_ROLE,
+            "Widget Default Width Role",
+            PropertyType::DatatypeProperty,
+            "xsd:string",
+            vec![WIDGET_TYPE_CLASS],
         ),
         (
             SPEC_SOURCE,
@@ -2932,7 +2940,7 @@ mod tests {
             ("Distribution", 2),
             ("Information", 1),
             ("Records", 3),
-            ("Transcription", 5),
+            ("Transcription", 8),
             ("ValueEntry", 2),
         ]);
         let component_ids = manifest

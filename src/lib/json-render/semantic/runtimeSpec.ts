@@ -48,6 +48,28 @@ export function matchesSemanticRelatedRecordMembership(
     && rows.some((row) => row.sourceAlias === source.alias && row.entityIri === event.objectValue)));
 }
 
+export function matchesSemanticRecordCollectionMembership(
+  sources: Array<{
+    alias: string;
+    propertyIri: string;
+    direction?: 'incoming';
+    classIri?: string;
+    relatedRecords?: Array<{ classIri: string; propertyIri: string; direction: 'incoming' | 'outgoing' }>;
+  }>,
+  rows: Array<{ entityIri: string; sourceAlias: string }>,
+  event: { classIri?: string; predicate?: string; objectValue?: string },
+  ownerEntityIri: string,
+) {
+  if (!event.objectValue) return false;
+  return sources.some((source) => {
+    const addsRowToCollection = source.direction === 'incoming'
+      && source.classIri === event.classIri
+      && source.propertyIri === event.predicate
+      && event.objectValue === ownerEntityIri;
+    return addsRowToCollection || matchesSemanticRelatedRecordMembership([source], rows, event);
+  });
+}
+
 type RuntimeElement = { props?: Record<string, unknown>; [key: string]: unknown };
 export type RuntimeSemanticSpec = Spec & { elements: Record<string, RuntimeElement> };
 
@@ -98,6 +120,36 @@ export type SemanticComponentCompatibility = {
 };
 
 export const SEMANTIC_COMPONENT_CONTRACT_VERSIONS = Symbol('semantic-component-contract-versions');
+
+/** Adds the current outgoing-message lifecycle projection to WhatsApp chat specs
+ * saved before Transcription contract v8. The persisted specification stays
+ * untouched; this is a deterministic runtime compatibility adapter. */
+export function addWhatsAppDeliveryProjection(spec: unknown): unknown {
+  if (!spec || typeof spec !== 'object') return spec;
+  const elements = (spec as { elements?: Record<string, any> }).elements;
+  if (!elements || typeof elements !== 'object') return spec;
+  for (const element of Object.values(elements)) {
+    if (!element || element.type !== 'Transcription') continue;
+    const props = element.props ?? (element.props = {});
+    const columns = Array.isArray(props.columns) ? props.columns : (props.columns = []);
+    let column = columns.find((item: { id?: string }) => item?.id === 'messageStatus');
+    if (!column) {
+      column = { id: 'messageStatus', label: 'Estado do envio', valueType: 'reference' };
+      columns.push(column);
+    }
+    column.valueType = 'reference';
+    column.label ??= 'Estado do envio';
+    props.messageStatusColumn = 'messageStatus';
+    const sources = element.bindings?.messages?.sources;
+    if (!Array.isArray(sources)) continue;
+    for (const source of sources) {
+      if (source?.propertyIri !== 'foundation:whatsappMessageConversation') continue;
+      source.fields ??= {};
+      source.fields.messageStatus = 'foundation:hasStatus';
+    }
+  }
+  return spec;
+}
 
 export function semanticComponentContractVersionMap(entries: SemanticComponentCompatibility[]) {
   return Object.fromEntries(entries.map(({ componentId, pinnedVersion }) => [componentId, pinnedVersion ?? null]));

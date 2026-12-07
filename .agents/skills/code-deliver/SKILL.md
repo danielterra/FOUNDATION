@@ -9,7 +9,7 @@ Read [DevOps guidance](../../guidance/devops.md) and `AGENTS.md`. The orchestrat
 
 ## Scope and authorization
 
-Inspect the branch, upstream, `git status --short`, and `git diff --stat HEAD`. Stay on the current branch and verify the push destination. Review a requested PR or branch range read-only unless its write actions were authorized. Review-only, commit-only, and push-only requests authorize only their requested actions. If the user requested delivery after development, continue directly when the work passes its applicable checks and primary-agent validation. When invoked automatically by `userstory-implement` after the primary agent approves a completed User Story, the user's standing authorization covers this skill's review, in-scope fixes, safe artifact cleanup, commit, and push on the current branch; do not request confirmation again.
+Inspect the branch, upstream, `git status --short`, and `git diff --stat HEAD`. Stay on the current branch and verify the push destination. Review a requested PR or branch range read-only unless its write actions were authorized. Review-only, commit-only, and push-only requests authorize only their requested actions. If the user requested delivery after development, continue directly when the work passes its applicable checks and primary-agent validation. When invoked by `userstory-implement`, `feature-implement`, or `bug-fix` after the primary agent approves the completed work, the user's standing authorization covers this skill's review, in-scope fixes, safe artifact cleanup, commit, and push of the whole working tree on the current branch; do not request confirmation again. Run it once for that delivery. Do not narrow the commit to the latest story, feature, or bug.
 
 ## Delivery scope
 
