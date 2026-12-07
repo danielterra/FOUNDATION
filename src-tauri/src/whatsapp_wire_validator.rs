@@ -184,6 +184,24 @@ impl RawOccurrence {
     }
 }
 
+impl HistoryOccurrences {
+    /// Approximate heap retained by an extracted history page, including its
+    /// payload buffer, occurrence table, and per-occurrence paths. This lets
+    /// callers place a strict memory budget on page caches without exposing
+    /// the stored payload bytes.
+    pub(crate) fn retained_memory_bytes(&self) -> usize {
+        self.data.capacity()
+            + self.occurrences.capacity() * std::mem::size_of::<RawOccurrence>()
+            + self
+                .occurrences
+                .iter()
+                .map(|occurrence| {
+                    occurrence.path.capacity() * std::mem::size_of::<OccurrenceSegment>()
+                })
+                .sum::<usize>()
+    }
+}
+
 struct OccurrenceNode {
     parent: Option<usize>,
     direct_anomaly: bool,

@@ -8885,6 +8885,7 @@ impl WhatsAppService {
             self.raw_transform_wake.clone(),
         );
         history_transform::spawn(
+            app.clone(),
             executor.clone(),
             backend.clone(),
             history_client.clone(),

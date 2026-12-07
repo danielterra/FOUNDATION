@@ -1472,6 +1472,7 @@ pub(crate) struct HistoryRawProof {
 pub(crate) struct HistoryTransformSource {
     pub event: String,
     pub scope: String,
+    pub kind: String,
     pub path: String,
     pub identity: Option<String>,
     pub proof: HistoryRawProof,
@@ -1620,6 +1621,7 @@ fn history_transform_source_with_status(
     Ok(Some(HistoryTransformSource {
         event: event.to_owned(),
         scope: scope.to_owned(),
+        kind: kind.unwrap_or_default(),
         path,
         identity: literal(event, "foundation:externalId")?,
         proof,
@@ -18822,8 +18824,12 @@ pub(crate) async fn persist_history_transform_message(
 ) -> Result<(), String> {
     let source_path = crate::paths::resolve_path(&source.proof.path);
     let directory = source_path.parent().ok_or("RAW source directory missing")?;
-    let structured = stage_transform_message_context(executor, &message, directory).await?;
-    let payloads = stage_raw_message_media(executor, &message, directory).await?;
+    let structured = stage_transform_message_context(executor, &message, directory)
+        .await
+        .map_err(|_| "RAW transform context preparation failed".to_owned())?;
+    let payloads = stage_raw_message_media(executor, &message, directory)
+        .await
+        .map_err(|_| "RAW transform media preparation failed".to_owned())?;
     persist_whatsapp_batch_chunk(
         executor,
         Vec::new(),
@@ -18913,7 +18919,7 @@ impl RawMessageTransform {
 }
 
 fn verify_history_transform_message(
-    conn: &crate::owl::Connection,
+    conn: &mut crate::owl::Connection,
     iri: &str,
     conversation: &str,
     sender: &str,
@@ -18937,25 +18943,36 @@ fn verify_history_transform_message(
     if source_key != Some((identity.1.clone(), identity.2)) {
         return Err("Existing RAW message key conflict".into());
     }
-    for (property, expected, conflict) in [
-        (
-            "foundation:whatsappMessageConversation",
-            conversation,
-            "Existing RAW message conversation conflict",
-        ),
-        (
-            "foundation:whatsappMessageSender",
-            sender,
-            "Existing RAW message sender conflict",
-        ),
-    ] {
-        if crate::owl::get_iri_property(conn, iri, property)
-            .map_err(|error| error.to_string())?
-            .as_deref()
-            != Some(expected)
-        {
-            return Err(conflict.into());
+    if crate::owl::get_iri_property(conn, iri, "foundation:whatsappMessageConversation")
+        .map_err(|error| error.to_string())?
+        .as_deref()
+        != Some(conversation)
+    {
+        return Err("Existing RAW message conversation conflict".into());
+    }
+    let sender_facts = crate::owl::query_by_entity_predicate(
+        conn,
+        iri,
+        "foundation:whatsappMessageSender",
+    )
+    .map_err(|error| error.to_string())?
+    .triples;
+    let Some(sender_fact) = (sender_facts.len() == 1).then(|| &sender_facts[0]) else {
+        return Err("Existing RAW message sender origin conflict".into());
+    };
+    if sender_fact.object.as_iri() != Some(sender) {
+        let origin_name = crate::owl::get_origin_name(conn, sender_fact.origin_id)?;
+        if origin_name.as_deref() != Some(ORIGIN) {
+            return Err("Existing RAW message sender origin conflict".into());
         }
+        crate::owl::replace_all_property_iris(
+            conn,
+            iri,
+            "foundation:whatsappMessageSender",
+            &[sender],
+            ORIGIN,
+        )
+        .map_err(|error| error.to_string())?;
     }
     Ok(())
 }

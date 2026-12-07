@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,6 +12,7 @@ use crate::whatsapp_store::{
     HistoryTransformSource, IncomingWhatsAppMessage, IncomingWhatsAppStatus, PendingWhatsAppTransform, RawPollVote, RawProtocolEffect,
 };
 use crate::whatsapp_wire_validator::{extract_history_occurrences, HistoryOccurrences, Limits};
+use tauri::Manager;
 
 use super::live_transform::{CaptureScan, LiveTransform};
 use super::{history_event_key, history_raw_occurrence_identity, protocol_message_payload_type};
@@ -23,8 +24,10 @@ const WIRE_LIMITS: Limits = Limits {
 };
 const IDLE_MIN: Duration = Duration::from_secs(5);
 const IDLE_MAX: Duration = Duration::from_secs(60);
+const TRANSFORM_PAGE_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 
 pub(super) fn spawn(
+    app: tauri::AppHandle,
     executor: DbExecutor,
     backend: Arc<store::OntologyWhatsAppBackend>,
     client: Arc<whatsapp_rust::Client>,
@@ -33,17 +36,33 @@ pub(super) fn spawn(
     wake: Arc<tokio::sync::Notify>,
 ) {
     tauri::async_runtime::spawn(async move {
+        crate::diagnostics::log_backend(
+            "info",
+            "[whatsapp] RAW transformation worker task started",
+        );
+        let mut identity_wait_reported = false;
         while !*finished.borrow() {
-            if client.is_connected() {
-                if let Some(account) = client.pn().and_then(super::normalized_phone_from_pn_jid) {
-                    if running
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                    {
-                        let _guard = super::HistoryNotificationWorkerGuard(running.clone());
-                        if let Ok(scope) =
-                            store::ensure_whatsapp_import_scope(&executor, &account).await
-                        {
+            // The paired PN is persisted in the client's device snapshot and
+            // remains available while its socket is offline. Local RAW history
+            // must keep transforming in that state; only live capture promotion
+            // and encrypted operations require an active connection.
+            let paired_phone = client.pn();
+            if let Some(account) = paired_phone.and_then(super::normalized_phone_from_pn_jid) {
+                identity_wait_reported = false;
+                if running
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let _guard = super::HistoryNotificationWorkerGuard(running.clone());
+                    match store::ensure_whatsapp_import_scope(&executor, &account).await {
+                        Ok(scope) => {
+                            crate::diagnostics::log_backend(
+                                "info",
+                                &format!(
+                                    "[whatsapp] RAW transformation worker started mode={}",
+                                    if client.is_connected() { "connected" } else { "offline" }
+                                ),
+                            );
                             let live = LiveTransform {
                                 executor: &executor,
                                 backend: &backend,
@@ -51,11 +70,23 @@ pub(super) fn spawn(
                                 account: &account,
                                 scope: &scope,
                             };
-                            run(live, finished, &wake).await;
+                            run(app.clone(), live, finished, &wake).await;
                             break;
+                        }
+                        Err(_) => {
+                            crate::diagnostics::log_backend(
+                                "warn",
+                                "[whatsapp] RAW transformation worker waiting reason=scope_setup_failed",
+                            );
                         }
                     }
                 }
+            } else if !identity_wait_reported {
+                crate::diagnostics::log_backend(
+                    "info",
+                    "[whatsapp] RAW transformation worker waiting reason=paired_phone_unavailable",
+                );
+                identity_wait_reported = true;
             }
             tokio::select! {
                 biased;
@@ -87,30 +118,89 @@ fn source_failure_reason(error: &str) -> &'static str {
     }
 }
 
-fn deferred_reason(error: &str) -> &'static str {
+fn deferred_reason(error: &str) -> String {
     match error {
         "RAW reaction target is missing or ambiguous"
         | "Ambiguous RAW reaction target"
-        | "RAW reaction target is missing" => "reaction_target",
-        "Existing RAW message type conflict" => "domain_type_conflict",
-        "Existing RAW message timestamp conflict" => "domain_timestamp_conflict",
-        "Existing RAW message key conflict" => "domain_key_conflict",
-        "Existing RAW message conversation conflict" => "domain_conversation_conflict",
-        "Existing RAW message sender conflict" => "domain_sender_conflict",
+        | "RAW reaction target is missing" => return "reaction_target".into(),
+        "Existing RAW message type conflict" => return "domain_type_conflict".into(),
+        "Existing RAW message timestamp conflict" => return "domain_timestamp_conflict".into(),
+        "Existing RAW message key conflict" => return "domain_key_conflict".into(),
+        "Existing RAW message conversation conflict" => return "domain_conversation_conflict".into(),
+        "Existing RAW message sender conflict" => return "domain_sender_conflict".into(),
+        "Existing RAW message sender origin conflict" => return "domain_sender_origin_conflict".into(),
         "Live RAW message identity conflict"
-        | "Live RAW text identity conflict" => "domain_identity_conflict",
-        "Live RAW has no unique verified message" => "live_domain_unverified",
-        "RAW message reference target pending" => "reference_target_pending",
-        "Live RAW message already being processed" => "live_lease_busy",
-        "WhatsApp account changed" => "account_changed",
-        _ => "verification_or_write",
+        | "Live RAW text identity conflict" => return "domain_identity_conflict".into(),
+        "Inbound stanza marker missing" => return "live_stanza_marker_missing".into(),
+        "Live RAW has no unique verified message" => return "live_domain_unverified".into(),
+        "RAW message reference target pending" => return "reference_target_pending".into(),
+        "RAW transform context preparation failed" => return "context_preparation".into(),
+        "RAW transform media preparation failed" => return "media_preparation".into(),
+        "Live RAW message already being processed" => return "live_lease_busy".into(),
+        "WhatsApp account changed" => return "account_changed".into(),
+        _ => {}
     }
+
+    // Report only stable failure classes and schema property names. Error text
+    // can include user supplied content, locators, or message identifiers.
+    if error.starts_with("Validation error:") {
+        return safe_error_property(error, "Property '")
+            .or_else(|| safe_error_property(error, "property '"))
+            .map(|property| format!("ontology_validation:{property}"))
+            .unwrap_or_else(|| "ontology_validation".into());
+    }
+    if let Some((_, rest)) = error.split_once("Inherited restriction on ") {
+        if let Some(property) = rest.split_whitespace().next().filter(|value| safe_schema_iri(value)) {
+            return format!("ontology_restriction_review:{property}");
+        }
+        return "ontology_restriction_review".into();
+    }
+    if error.contains("UNIQUE constraint failed") || error.contains("FOREIGN KEY constraint failed") {
+        return "storage_constraint".into();
+    }
+    if error.contains("database is locked") || error.contains("SQLITE_BUSY") {
+        return "storage_busy".into();
+    }
+    format!("unclassified_{:016x}", safe_error_fingerprint(error))
+}
+
+fn safe_error_property(error: &str, marker: &str) -> Option<String> {
+    let property = error.split_once(marker)?.1.split('\'').next()?;
+    safe_schema_iri(property).then(|| property.to_owned())
+}
+
+fn safe_schema_iri(value: &str) -> bool {
+    value.starts_with("foundation:")
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'_' | b'-'))
+}
+
+fn safe_error_fingerprint(error: &str) -> u64 {
+    // A fingerprint helps group identical errors without putting their text in
+    // logs, where it may contain private message content or file locations.
+    error.bytes().fold(0xcbf29ce484222325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    })
 }
 
 impl Page {
     async fn open(executor: &DbExecutor, source: &HistoryTransformSource) -> Result<Self, String> {
+        Self::open_profiled(executor, source).await.map(|(page, _)| page)
+    }
+
+    async fn open_profiled(
+        executor: &DbExecutor,
+        source: &HistoryTransformSource,
+    ) -> Result<(Self, PageOpenMetrics), String> {
+        let verify_started = std::time::Instant::now();
         store::verify_history_transform_page(executor, source.clone()).await?;
+        let verify_ms = verify_started.elapsed().as_millis();
+        let file_load_started = std::time::Instant::now();
         let (bytes, lease, file) = store::load_history_provenance_block(&source.proof).await?;
+        let file_load_ms = file_load_started.elapsed().as_millis();
+        let page_bytes = bytes.len() as u64;
+        let extract_started = std::time::Instant::now();
         let (occurrences, paths) = tauri::async_runtime::spawn_blocking(move || {
             let occurrences = extract_history_occurrences(
                 &bytes,
@@ -138,26 +228,43 @@ impl Page {
         })
         .await
         .map_err(|_| "RAW transform page task failed")??;
-        Ok(Self {
-            record: source.proof.record.clone(),
-            occurrences,
-            paths,
-            _lease: lease,
-            _file: file,
-        })
+        Ok((
+            Self {
+                record: source.proof.record.clone(),
+                occurrences,
+                paths,
+                _lease: lease,
+                _file: file,
+            },
+            PageOpenMetrics {
+                verify_ms,
+                file_load_ms,
+                extract_ms: extract_started.elapsed().as_millis(),
+                bytes: page_bytes,
+            },
+        ))
     }
 
     fn bytes_at(&self, path: &str) -> Option<&[u8]> {
         self.occurrences.payload(*self.paths.get(path)?)
     }
 
-    fn message_at(&self, source: &HistoryTransformSource, account: &str) -> Option<(wa::WebMessageInfo, &str)> {
+    fn retained_bytes(&self) -> usize {
+        self.occurrences.retained_memory_bytes()
+            + self.paths.capacity() * std::mem::size_of::<(String, usize)>()
+            + self.paths.keys().map(String::capacity).sum::<usize>()
+    }
+
+    fn message_at(&self, source: &HistoryTransformSource, account: &str) -> Option<(wa::WebMessageInfo, String)> {
         if !source.path.starts_with("/2:") { return None; }
         let payload = self.bytes_at(&source.path)?;
         let (conversation_path, _) = source.path[1..].split_once('/')?;
         let conversation_locator = format!("/{conversation_path}/1:1");
-        let chat = std::str::from_utf8(self.bytes_at(&conversation_locator)?).ok()?;
         let info = wa::WebMessageInfo::decode_from_slice(payload).ok()?;
+        let chat = match self.bytes_at(&conversation_locator) {
+            Some(bytes) => std::str::from_utf8(bytes).ok()?.to_owned(),
+            None => history_message_chat(&info)?.to_owned(),
+        };
         let identity = history_raw_occurrence_identity(account, "message", info.key.as_option(),
             payload, &source.proof.digest, &source.path);
         let event = store::stable_iri("WhatsAppRawEvent", &format!("{}\0{identity}", crate::core_ontology::whatsapp::SESSION_IRI));
@@ -179,14 +286,21 @@ impl Page {
             return (call.encode_to_vec() == payload).then_some(Action::CallRecord(call));
         }
         let status_location = source.path.starts_with("/3:");
+        let info = wa::WebMessageInfo::decode_from_slice(payload).ok()?;
         let conversation = if status_location {
             "status@broadcast"
         } else {
             let (conversation_path, _) = source.path[1..].split_once('/')?;
             let conversation_locator = format!("/{conversation_path}/1:1");
-            std::str::from_utf8(self.bytes_at(&conversation_locator)?).ok()?
+            match self.bytes_at(&conversation_locator) {
+                Some(bytes) => std::str::from_utf8(bytes).ok()?,
+                // Some authenticated history occurrences omit the enclosing
+                // Conversation.id field. The message key carries the chat
+                // identity; use it only when the locator is absent, never when
+                // a present locator conflicts with the message key.
+                None => history_message_chat(&info)?,
+            }
         };
-        let info = wa::WebMessageInfo::decode_from_slice(payload).ok()?;
         let identity = history_raw_occurrence_identity(
             account,
             if status_location { "status" } else { "message" },
@@ -212,6 +326,93 @@ impl Page {
         }
         classify(&info, conversation, source, account)
     }
+
+    fn action_rejection_reason(&self, source: &HistoryTransformSource) -> &'static str {
+        if source.path.starts_with("/13:") {
+            let Some(payload) = self.bytes_at(&source.path) else {
+                return "call_locator_missing";
+            };
+            if wa::CallLogRecord::decode_from_slice(payload).is_err() {
+                return "call_payload_unrecognized";
+            }
+            return "call_identity_unverified";
+        }
+        if source.path.starts_with("/3:") {
+            return "status_unrecognized_or_incomplete";
+        }
+        let Some(payload) = self.bytes_at(&source.path) else {
+            return "message_locator_missing";
+        };
+        let Ok(info) = wa::WebMessageInfo::decode_from_slice(payload) else {
+            return "message_payload_unrecognized";
+        };
+        let Some((conversation_path, _)) = source.path[1..].split_once('/') else {
+            return "message_locator_unrecognized";
+        };
+        let conversation_locator = format!("/{conversation_path}/1:1");
+        let chat = match self.bytes_at(&conversation_locator) {
+            Some(bytes) => match std::str::from_utf8(bytes) {
+                Ok(chat) => chat,
+                Err(_) => return "message_conversation_locator_invalid_utf8",
+            },
+            None => match history_message_chat(&info) {
+                Some(chat) => chat,
+                None => return "message_conversation_and_key_missing",
+            },
+        };
+        let Some(key) = info.key.as_option() else {
+            return "message_key_missing";
+        };
+        if !info.user_receipt.is_empty() {
+            return "message_receipt_event";
+        }
+        if key.remote_jid.as_deref() != Some(chat) {
+            return "message_conversation_mismatch";
+        }
+        let Some(message) = info.message.as_option() else {
+            return "message_stub_or_empty";
+        };
+        if key.id.as_deref().is_none_or(|id| !usable_key(id)) {
+            return "message_id_missing_or_invalid";
+        }
+        let group = chat.ends_with("@g.us");
+        if !group && !user_jid(chat) {
+            return "message_conversation_kind_unsupported";
+        }
+        if sender_identity(&info, key, chat, group).is_none() {
+            return "message_sender_identity_incomplete";
+        }
+        if info.message_timestamp.is_none() {
+            return "message_timestamp_missing";
+        }
+        if super::live_transform::protected_temporary_kind(message).is_none()
+            && super::live_transform::supported_media(message).is_none()
+            && super::live_transform::supported_structured_message(message).is_none()
+            && message.conversation.is_none()
+            && extended_text(message).is_none()
+            && message.reaction_message.as_option().is_none()
+            && super::live_transform::supported_protocol(message).is_none()
+            && super::live_transform::supported_call_log(message).is_none()
+        {
+            return "message_type_not_supported";
+        }
+        "message_metadata_or_identity_incomplete"
+    }
+}
+
+fn history_message_chat(info: &wa::WebMessageInfo) -> Option<&str> {
+    let remote_jid = info.key.as_option()?.remote_jid.as_deref()?;
+    let valid_group = remote_jid.ends_with("@g.us")
+        && remote_jid.parse::<whatsapp_rust::Jid>().is_ok();
+    (valid_group || user_jid(remote_jid)).then_some(remote_jid)
+}
+
+#[derive(Default)]
+struct PageOpenMetrics {
+    verify_ms: u128,
+    file_load_ms: u128,
+    extract_ms: u128,
+    bytes: u64,
 }
 
 enum Action {
@@ -691,7 +892,7 @@ pub(crate) async fn read_temporary_history_preview(
     };
     let page = Page::open(executor, &source).await?;
     let Some((info, chat)) = page.message_at(&source, account) else { return Ok(None); };
-    let Some((preview, target)) = temporary_history_preview(&info, chat, chrono::Utc::now().timestamp()) else { return Ok(None); };
+    let Some((preview, target)) = temporary_history_preview(&info, &chat, chrono::Utc::now().timestamp()) else { return Ok(None); };
     if !store::check_temporary_preview_message(executor, message, target).await?
         || preview.expires_at_ms <= chrono::Utc::now().timestamp_millis()
     {
@@ -747,6 +948,7 @@ async fn index_history_calls(executor: &DbExecutor, scope: &str, proof: store::H
 }
 
 async fn run(
+    app: tauri::AppHandle,
     live: LiveTransform<'_>,
     mut finished: tokio::sync::watch::Receiver<bool>,
     wake: &tokio::sync::Notify,
@@ -764,7 +966,7 @@ async fn run(
                 if call_index.is_err() {
                     crate::diagnostics::log_backend("warn", "[whatsapp] RAW call discovery will retry");
                 }
-                let transformed = scan_supported(live.executor, live.account, live.scope, |_| true, Some((&live, &mut capture_scan))).await?;
+                let transformed = scan_supported(live.executor, live.account, live.scope, |_| true, Some((&live, &mut capture_scan)), Some(&app)).await?;
                 Ok::<_, String>(transformed || call_index.unwrap_or(false))
             } => result,
         };
@@ -794,7 +996,7 @@ pub(crate) async fn scan(
     account: &str,
     scope: &str,
 ) -> Result<bool, String> {
-    scan_supported(executor, account, scope, |_| true, None).await
+    scan_supported(executor, account, scope, |_| true, None, None).await
 }
 
 // Compare a worker release with fewer recognizers to the current one using
@@ -811,6 +1013,7 @@ pub(crate) async fn scan_before_control_support(
         scope,
         |action| !matches!(action, Action::SkipOperational),
         None,
+        None,
     )
     .await
 }
@@ -821,16 +1024,34 @@ async fn scan_supported(
     scope: &str,
     supported: impl Fn(&Action) -> bool,
     mut live: Option<(&LiveTransform<'_>, &mut CaptureScan)>,
+    app: Option<&tauri::AppHandle>,
 ) -> Result<bool, String> {
     let mut cursor = None;
-    let mut page: Option<Page> = None;
+    let mut page_cache = VecDeque::<Page>::new();
+    let mut page_cache_bytes = 0usize;
     let mut phone_index = None;
     let mut transformed = 0usize;
+    let mut recognized = 0usize;
     let mut deferred = 0usize;
     let mut unsupported = 0usize;
     let mut source_failures = 0usize;
+    let mut sources_scanned = 0usize;
+    let mut source_page_records = 0usize;
+    let mut page_open_count = 0usize;
+    let mut page_cache_hits = 0usize;
+    let mut page_cache_evictions = 0usize;
+    let mut page_verify_ms = 0u128;
+    let mut page_file_load_ms = 0u128;
+    let mut page_extract_ms = 0u128;
+    let mut page_bytes = 0u64;
+    let mut page_open_ms = 0u128;
+    let mut candidate_scan_ms = 0u128;
+    let mut action_ms = 0u128;
+    let mut persistence_ms = 0u128;
     let mut source_reasons = BTreeMap::new();
     let mut deferred_reasons = BTreeMap::new();
+    let mut source_kinds = BTreeMap::new();
+    let mut unsupported_reasons = BTreeMap::new();
     let mut next_report = std::time::Instant::now();
     let mut capture_progress = false;
     let mut raw_scan_done = false;
@@ -841,8 +1062,22 @@ async fn scan_supported(
         let (sources, next) = if raw_scan_done {
             (Vec::new(), None)
         } else {
-            store::pending_history_transforms(executor, scope.to_owned(), cursor.take()).await?
+            let scan_started = std::time::Instant::now();
+            let result =
+                store::pending_history_transforms(executor, scope.to_owned(), cursor.take())
+                    .await?;
+            candidate_scan_ms += scan_started.elapsed().as_millis();
+            result
         };
+        sources_scanned += sources.len();
+        source_page_records += sources
+            .iter()
+            .filter_map(|source| match source {
+                PendingWhatsAppTransform::History(source) => Some(source.proof.record.as_str()),
+                PendingWhatsAppTransform::Live { .. } => None,
+            })
+            .collect::<HashSet<_>>()
+            .len();
         for source in sources {
             let source = match source {
                 PendingWhatsAppTransform::History(source) => source,
@@ -851,6 +1086,7 @@ async fn scan_supported(
                     job,
                     settled,
                 } => {
+                    let event_for_count = event.clone();
                     let result = match (settled, live.as_ref()) {
                         (true, _) => {
                             store::link_live_domain_transform(executor, event, job, scope.to_owned())
@@ -860,7 +1096,10 @@ async fn scan_supported(
                         (false, None) => continue,
                     };
                     match result {
-                        Ok(()) => transformed += 1,
+                        Ok(()) => {
+                            transformed += 1;
+                            schedule_import_scope_counts(app, executor, &event_for_count).await;
+                        }
                         Err(error) if error == "Live RAW output requires a different interpreter" => {
                             unsupported += 1;
                         }
@@ -872,27 +1111,94 @@ async fn scan_supported(
                     continue;
                 }
             };
-            if page
-                .as_ref()
-                .is_none_or(|page| page.record != source.proof.record)
-            {
-                match Page::open(executor, &source).await {
-                    Ok(opened) => page = Some(opened),
+            let kind = match source.kind.as_str() {
+                "message" => "message",
+                "status" => "status",
+                "call_log" => "call_log",
+                _ => "other",
+            };
+            *source_kinds.entry(kind).or_insert(0usize) += 1;
+            let cached_page = page_cache
+                .iter()
+                .position(|page| page.record == source.proof.record);
+            let mut uncached_page = None;
+            if let Some(index) = cached_page {
+                if let Some(page) = page_cache.remove(index) {
+                    page_cache.push_back(page);
+                    page_cache_hits += 1;
+                }
+            } else {
+                let page_started = std::time::Instant::now();
+                page_open_count += 1;
+                match Page::open_profiled(executor, &source).await {
+                    Ok((opened, metrics)) => {
+                        page_verify_ms += metrics.verify_ms;
+                        page_file_load_ms += metrics.file_load_ms;
+                        page_extract_ms += metrics.extract_ms;
+                        page_bytes = page_bytes.saturating_add(metrics.bytes);
+                        let retained_bytes = opened.retained_bytes();
+                        if retained_bytes <= TRANSFORM_PAGE_CACHE_MAX_BYTES {
+                            while page_cache_bytes.saturating_add(retained_bytes)
+                                > TRANSFORM_PAGE_CACHE_MAX_BYTES
+                            {
+                                let Some(evicted) = page_cache.pop_front() else {
+                                    break;
+                                };
+                                page_cache_bytes =
+                                    page_cache_bytes.saturating_sub(evicted.retained_bytes());
+                                page_cache_evictions += 1;
+                            }
+                            page_cache_bytes += retained_bytes;
+                            page_cache.push_back(opened);
+                        } else {
+                            uncached_page = Some(opened);
+                        }
+                    }
                     Err(error) => {
+                        let elapsed = page_started.elapsed();
+                        page_open_ms += elapsed.as_millis();
+                        if elapsed >= Duration::from_secs(1) {
+                            crate::diagnostics::log_backend(
+                                "warn",
+                                &format!(
+                                    "[whatsapp] RAW transform page open result=failed elapsed_ms={}",
+                                    elapsed.as_millis()
+                                ),
+                            );
+                        }
                         source_failures += 1;
                         *source_reasons.entry(source_failure_reason(&error)).or_insert(0usize) += 1;
                         continue;
                     }
                 }
+                let elapsed = page_started.elapsed();
+                page_open_ms += elapsed.as_millis();
+                if elapsed >= Duration::from_secs(1) {
+                    crate::diagnostics::log_backend(
+                        "warn",
+                        &format!(
+                            "[whatsapp] RAW transform page open result=ok elapsed_ms={}",
+                            elapsed.as_millis()
+                        ),
+                    );
+                }
             }
-            let Some(action) = page
-                .as_ref()
-                .and_then(|page| page.action(&source, account))
-                .filter(&supported)
-            else {
+            let action_started = std::time::Instant::now();
+            let page = uncached_page.as_ref().or_else(|| page_cache.back());
+            let action = page.and_then(|page| page.action(&source, account));
+            let Some(action) = action.filter(&supported) else {
+                let reason = page
+                    .map(|page| page.action_rejection_reason(&source))
+                    .unwrap_or("page_cache_invariant");
+                *unsupported_reasons.entry(reason).or_insert(0usize) += 1;
+                action_ms += action_started.elapsed().as_millis();
                 unsupported += 1;
                 continue;
             };
+            action_ms += action_started.elapsed().as_millis();
+            recognized += 1;
+            let event_for_count = source.event.clone();
+            let persist_started = std::time::Instant::now();
             let outcome = match action {
                 Action::Message(message, reactions, poll_votes) => {
                     if phone_index.is_none() {
@@ -931,8 +1237,12 @@ async fn scan_supported(
                 },
                 Action::SkipOperational => store::skip_history_transform(executor, source).await,
             };
+            persistence_ms += persist_started.elapsed().as_millis();
             match outcome {
-                Ok(()) => transformed += 1,
+                Ok(()) => {
+                    transformed += 1;
+                    schedule_import_scope_counts(app, executor, &event_for_count).await;
+                }
                 Err(error) => {
                     deferred += 1;
                     *deferred_reasons.entry(deferred_reason(&error)).or_insert(0usize) += 1;
@@ -941,7 +1251,7 @@ async fn scan_supported(
         }
         if live.is_some() && std::time::Instant::now() >= next_report {
             crate::diagnostics::log_backend("info", &format!(
-                "[whatsapp] RAW transformation progress committed={transformed} deferred={deferred} unsupported={unsupported} source_failures={source_failures} deferred_reasons={deferred_reasons:?} source_failure_reasons={source_reasons:?}",
+                "[whatsapp] RAW transformation progress recognized={recognized} committed={transformed} deferred={deferred} unsupported={unsupported} source_failures={source_failures} scanned={sources_scanned} source_kinds={source_kinds:?} unsupported_reasons={unsupported_reasons:?} page_records={source_page_records} page_opens={page_open_count} page_cache_hits={page_cache_hits} page_cache_evictions={page_cache_evictions} page_cache_bytes={page_cache_bytes} page_bytes={page_bytes} candidate_scan_ms={candidate_scan_ms} page_open_ms={page_open_ms} page_verify_ms={page_verify_ms} page_file_load_ms={page_file_load_ms} page_extract_ms={page_extract_ms} action_ms={action_ms} persistence_ms={persistence_ms} deferred_reasons={deferred_reasons:?} source_failure_reasons={source_reasons:?}",
             ));
             next_report = std::time::Instant::now() + IDLE_MAX;
         }
@@ -965,6 +1275,49 @@ async fn scan_supported(
         );
     }
     Ok(transformed > 0 || capture_progress)
+}
+
+async fn schedule_import_scope_counts(
+    app: Option<&tauri::AppHandle>,
+    executor: &DbExecutor,
+    event_iri: &str,
+) {
+    let Some(app) = app else { return };
+    let jobs = match crate::commands::formula_worker::create_instance_recalc_jobs(
+        executor,
+        event_iri,
+        "foundation:transformedInto",
+    )
+    .await
+    {
+        Ok(jobs) => jobs,
+        Err(_) => {
+            crate::diagnostics::log_backend(
+                "warn",
+                "[whatsapp] RAW transformation committed; calculated import counters could not be scheduled",
+            );
+            return;
+        }
+    };
+    let Some(worker) = app.try_state::<crate::commands::formula_worker::FormulaWorker>() else {
+        crate::diagnostics::log_backend(
+            "warn",
+            "[whatsapp] RAW transformation committed; formula worker unavailable for import counters",
+        );
+        return;
+    };
+    let mut enqueued = 0usize;
+    for job in jobs {
+        if worker.enqueue(job, vec![], vec![]).is_ok() {
+            enqueued += 1;
+        }
+    }
+    if enqueued > 0 {
+        crate::diagnostics::log_backend(
+            "info",
+            &format!("[whatsapp] RAW transformation scheduled calculated import counters jobs={enqueued}"),
+        );
+    }
 }
 
 #[cfg(test)]

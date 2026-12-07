@@ -13,6 +13,11 @@ where
     foundation_core::eavto::with_transaction(conn, operation)
 }
 
+pub fn get_origin_name(conn: &Connection, origin_id: i64) -> std::result::Result<Option<String>, String> {
+    foundation_core::eavto::query::get_origin_name(conn, origin_id)
+        .map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod transaction_tests {
     use super::with_transaction;

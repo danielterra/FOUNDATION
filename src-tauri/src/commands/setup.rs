@@ -686,22 +686,15 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
                 "[STARTUP] Search index initialization started asynchronously after UI release",
             );
 
-            let purge_ready = match run_retraction_purge(&executor, &startup_status, &app).await {
-                Ok(()) => true,
-                Err(error) => {
-                    super::log_backend(
-                        "error",
-                        &format!("[STARTUP_MAINTENANCE] retraction_purge=failed error={error}"),
-                    );
-                    startup_status.publish(
-                        &app,
-                        "failed",
-                        "purging_old_facts",
-                        Some(error),
-                    );
-                    false
-                }
-            };
+            // Retention cleanup is independent startup maintenance. Run it
+            // concurrently so it cannot postpone local RAW transformation
+            // startup once the database executor and schemas are ready.
+            let purge_executor = executor.clone();
+            let purge_status = startup_status.clone();
+            let purge_app = app.clone();
+            let purge_task = tauri::async_runtime::spawn(async move {
+                run_retraction_purge(&purge_executor, &purge_status, &purge_app).await
+            });
 
             let _ = executor
                 .write_with_priority(crate::write_priority::BACKGROUND, |conn| {
@@ -953,6 +946,29 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
     );
 
     app.manage(worker);
+    let purge_ready = match purge_task.await {
+        Ok(Ok(())) => true,
+        Ok(Err(error)) => {
+            super::log_backend(
+                "error",
+                &format!("[STARTUP_MAINTENANCE] retraction_purge=failed error={error}"),
+            );
+            startup_status.publish(
+                &app,
+                "failed",
+                "purging_old_facts",
+                Some(error),
+            );
+            false
+        }
+        Err(_) => {
+            super::log_backend(
+                "error",
+                "[STARTUP_MAINTENANCE] retraction_purge=failed reason=worker_join_failed",
+            );
+            false
+        }
+    };
     if purge_ready {
         crate::commands::formula_worker::spawn_startup_recovery(
             app.clone(),
