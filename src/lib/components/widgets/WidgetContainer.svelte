@@ -24,6 +24,7 @@
     headerTitle,
     subtitleBeforeTitle = false,
     minHeight,
+    heightMode = 'content',
     initialContent,
     footer,
     scrollBody = true,
@@ -47,6 +48,7 @@
     headerTitle?: Snippet
     subtitleBeforeTitle?: boolean
     minHeight?: number
+    heightMode?: 'content' | 'fixed-max'
     initialContent?: 'ready' | 'loading' | 'error'
     footer?: Snippet
     scrollBody?: boolean
@@ -108,7 +110,7 @@
   }
 </script>
 
-<div class="widget" data-initial-widget-content={initialContent} class:minimized={windowState === 'minimized'} class:fill-content={minHeight !== undefined} class:transcript-layout={!scrollBody} style:min-height={minHeight ? `min(${minHeight}px, var(--size-widget-max-height))` : null}>
+<div class="widget" data-initial-widget-content={initialContent} class:minimized={windowState === 'minimized'} class:fill-content={minHeight !== undefined} class:fixed-max-height={heightMode === 'fixed-max'} class:transcript-layout={!scrollBody} style:min-height={minHeight ? `min(${minHeight}px, var(--size-widget-max-height))` : null}>
   <div class="widget-header">
     <div class="header-top">
       <div class="header-left">
@@ -195,6 +197,10 @@
     border-radius: 0;
     overflow: visible;
     box-shadow: none;
+  }
+
+  .widget.fixed-max-height {
+    height: var(--size-widget-max-height);
   }
 
   .widget.fill-content > .content-wrapper {

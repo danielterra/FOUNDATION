@@ -935,7 +935,7 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createSemantic
   });
 </script>
 
-<WidgetContainer initialContent={loading || initialBindingsLoading ? 'loading' : compatibility.blocked.length || errorMessage || initialBindingsFailed ? 'error' : 'ready'} icon="schema" title={conversationIdentity ? identityLabel(conversationIdentity) : label} {windowState} {onWindowStateChange} onClose={closeWidget} {entityId} {conversationIri} scrollBody={!isWhatsAppConversation}>
+<WidgetContainer initialContent={loading || initialBindingsLoading ? 'loading' : compatibility.blocked.length || errorMessage || initialBindingsFailed ? 'error' : 'ready'} icon="schema" title={conversationIdentity ? identityLabel(conversationIdentity) : label} {windowState} {onWindowStateChange} onClose={closeWidget} {entityId} {conversationIri} heightMode={isWhatsAppConversation ? 'fixed-max' : 'content'} scrollBody={!isWhatsAppConversation}>
   {#snippet footer()}
     {#if isWhatsAppConversation}<div class="conversation-composer"><MessageComposer widgetId={widgetId} onsend={sendWhatsAppText} /></div>{/if}
   {/snippet}
