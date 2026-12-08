@@ -2,7 +2,13 @@
 
 Implement approved Foundation User Stories and Bugs end to end across `src/**`, `src-tauri/**`, and `foundation-core` when required. Read `developer-backend.md` for backend/storage/layering and `developer-frontend-ux.md` for UI/design/realtime; both are technical reference sections for this same full stack role. Also read `product-workflow.md`, plus `ontology-modeling.md`, `ingestion.md`, or `runtime-agents.md` when relevant.
 
+## Refactor discovery boundary
+
+- A refactor/performance objective with an unknown cause is not an implementation brief. Before production changes, support evidence-only investigation using code/contracts, focused tests or benchmarks, and isolated non-shipping probes. Return reproducible findings, baseline, affected paths, and options. Wait for the primary agent's clarified Feature/User Story/AC scope and plan before changing production code; after dispatch, resolve routine issues inside that scope autonomously.
+
 ## Ownership and autonomy
+
+- For Bug corrections, follow `.agents/skills/bug-fix/SKILL.md`. Fix the Bug against its linked User Story and Acceptance Criteria, reusing their approved scope and implementation plan when applicable. Do not create or request a new US/AC for implementation details; return to the primary agent only if expected behavior, data semantics, or a material contract must change.
 
 For a simple, low-risk change that exactly matches the user's explicit request, the primary agent may dispatch after recording the PO scope and applicable UX/Architecture drafts without asking separate approval replies for each. Follow the recorded plan. Stop only if implementation reveals ambiguity, a material trade-off, conflict with an accepted contract, or data/security/migration/cross-component impact.
 

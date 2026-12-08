@@ -291,28 +291,40 @@ async fn reconcile_private_paths(executor: crate::owl::DbExecutor, paths: Vec<st
             }
         }
         let identity = lease.identity().to_owned();
+        let digest = Sha256::digest(format!("File\0internal-file-identity\0{identity}").as_bytes());
+        let marker = format!("foundation:File_{}", digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
         let lookup_identity = identity.clone();
-        let already_registered = executor.read(move |conn| {
+        let marker_state = executor.read(move |conn| {
             conn.execute_batch("BEGIN").map_err(|error| error.to_string())?;
-            let result = (|| -> Result<bool, String> {
+            let result = (|| -> Result<&'static str, String> {
                 let snapshot = crate::owl::current_snapshot_tx(conn)?;
-                let page = crate::owl::literal_subjects_page_as_of(conn, IDENTITY_PROPERTY, "xsd:string", &lookup_identity, snapshot, None, 1).map_err(|error| error.to_string())?;
+                let page = crate::owl::literal_subjects_page_as_of(conn, IDENTITY_PROPERTY, "xsd:string", &lookup_identity, snapshot, None, 2).map_err(|error| error.to_string())?;
                 if page.has_incompatible_datatype { return Err("Private file identity is malformed".into()); }
-                Ok(!page.subjects.is_empty())
+                if page.has_more { return Err("Private file identity is ambiguous".into()); }
+                let Some(subject) = page.subjects.first() else { return Ok("new"); };
+                if crate::owl::get_literal_property(conn, subject, IDENTITY_PROPERTY).map_err(|error| error.to_string())?.as_deref() != Some(lookup_identity.as_str()) {
+                    return Err("Private file identity conflict".into());
+                }
+                match crate::owl::get_literal_property(conn, subject, PUBLICATION_STATE_PROPERTY).map_err(|error| error.to_string())?.as_deref() {
+                    Some("pending" | "published") => Ok("ready"),
+                    None => Ok("repair"),
+                    Some(_) => Err("Private file publication state invalid".into()),
+                }
             })();
             conn.execute_batch("ROLLBACK").map_err(|error| error.to_string())?;
-            result.map(|found| if found { "yes".to_string() } else { "no".to_string() })
+            result.map(str::to_owned)
         }).await?;
-        if already_registered == "yes" {
+        if marker_state == "ready" {
+            drop(lease);
+            drop(file);
             registered += 1;
             continue;
         }
-        let digest = Sha256::digest(format!("File\0internal-file-identity\0{identity}").as_bytes());
-        let marker = format!("foundation:File_{}", digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
         executor.write_with_priority(crate::write_priority::BACKGROUND, move |conn| crate::owl::with_transaction(conn, |conn| {
             let snapshot = crate::owl::current_snapshot_tx(conn)?;
-            let page = crate::owl::literal_subjects_page_as_of(conn, IDENTITY_PROPERTY, "xsd:string", &identity, snapshot, None, 1).map_err(|error| error.to_string())?;
+            let page = crate::owl::literal_subjects_page_as_of(conn, IDENTITY_PROPERTY, "xsd:string", &identity, snapshot, None, 2).map_err(|error| error.to_string())?;
             if page.has_incompatible_datatype { return Err("Private file identity is malformed".into()); }
+            if page.has_more { return Err("Private file identity is ambiguous".into()); }
             if page.subjects.is_empty() {
                 let entity = crate::owl::Individual::new(&marker);
                 if crate::owl::Individual::exists(conn, &marker).map_err(|error| error.to_string())? {
@@ -322,6 +334,23 @@ async fn reconcile_private_paths(executor: crate::owl::DbExecutor, paths: Vec<st
                 let active = crate::core_ontology::status::resolve_active_status(conn)?;
                 entity.add_property(conn, "foundation:hasStatus", vec![crate::owl::Object::Iri(active)], "file_protection_migration").map_err(|error| error.to_string())?;
                 entity.add_property(conn, IDENTITY_PROPERTY, vec![crate::owl::Object::Literal { value: identity, datatype: Some("xsd:string".into()), language: None }], "file_protection_migration").map_err(|error| error.to_string())?;
+                entity.add_property(conn, PUBLICATION_STATE_PROPERTY, vec![crate::owl::Object::Literal { value: "pending".into(), datatype: Some("xsd:string".into()), language: None }], "file_protection_migration").map_err(|error| error.to_string())?;
+            } else {
+                for subject in page.subjects {
+                    if crate::owl::get_literal_property(conn, &subject, IDENTITY_PROPERTY).map_err(|error| error.to_string())?.as_deref() != Some(identity.as_str()) {
+                        return Err("Private file identity conflict".into());
+                    }
+                    match crate::owl::get_literal_property(conn, &subject, PUBLICATION_STATE_PROPERTY).map_err(|error| error.to_string())?.as_deref() {
+                        Some("pending" | "published") => {}
+                        None => crate::owl::Individual::new(&subject).add_property(
+                            conn,
+                            PUBLICATION_STATE_PROPERTY,
+                            vec![crate::owl::Object::Literal { value: "pending".into(), datatype: Some("xsd:string".into()), language: None }],
+                            "file_protection_migration",
+                        ).map_err(|error| error.to_string())?,
+                        Some(_) => return Err("Private file publication state invalid".into()),
+                    }
+                }
             }
             Ok(String::new())
         })).await?;
@@ -422,6 +451,45 @@ pub fn start_reconciliation(executor: crate::owl::DbExecutor) {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn private_reconciliation_skips_writes_for_valid_marker() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("fast-path.sqlite");
+        let mut conn = foundation_core::eavto::initialize_db(&db).unwrap();
+        crate::owl::Individual::new("foundation:FastPathActiveStatus")
+            .assert_without_icon(&mut conn, "foundation:Status", "Ativo", "test")
+            .unwrap();
+        sync_schema(&mut conn).unwrap();
+        let private = directory.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        let path = private.join("published.bin");
+        std::fs::write(&path, b"already reconciled").unwrap();
+        let identity = physical_identity(&File::open(&path).unwrap()).unwrap();
+        let executor = crate::owl::DbExecutor::new(conn, db);
+
+        assert_eq!(reconcile_private_directories_at(executor.clone(), vec![private.clone()]).await.unwrap(), 1);
+        let identity_for_read = identity.clone();
+        let state_tx = executor.read(move |conn| {
+            conn.execute_batch("BEGIN").map_err(|error| error.to_string())?;
+            let snapshot = crate::owl::current_snapshot_tx(conn)?;
+            let marker = crate::owl::literal_subjects_page_as_of(conn, IDENTITY_PROPERTY, "xsd:string", &identity_for_read, snapshot, None, 2).map_err(|error| error.to_string())?.subjects.into_iter().next().ok_or("Private file marker missing")?;
+            let state = crate::owl::get_property_values_page(conn, &marker, PUBLICATION_STATE_PROPERTY, 1, snapshot, None).map_err(|error| error.to_string())?;
+            conn.execute_batch("ROLLBACK").map_err(|error| error.to_string())?;
+            state.items.first().map(|triple| triple.tx).ok_or_else(|| "Publication state missing".to_string())
+        }).await.unwrap();
+
+        assert_eq!(reconcile_private_directories_at(executor.clone(), vec![private]).await.unwrap(), 1);
+        let state_tx_after_retry = executor.read(move |conn| {
+            conn.execute_batch("BEGIN").map_err(|error| error.to_string())?;
+            let snapshot = crate::owl::current_snapshot_tx(conn)?;
+            let marker = crate::owl::literal_subjects_page_as_of(conn, IDENTITY_PROPERTY, "xsd:string", &identity, snapshot, None, 2).map_err(|error| error.to_string())?.subjects.into_iter().next().ok_or("Private file marker missing")?;
+            let state = crate::owl::get_property_values_page(conn, &marker, PUBLICATION_STATE_PROPERTY, 1, snapshot, None).map_err(|error| error.to_string())?;
+            conn.execute_batch("ROLLBACK").map_err(|error| error.to_string())?;
+            state.items.first().map(|triple| triple.tx).ok_or_else(|| "Publication state missing".to_string())
+        }).await.unwrap();
+        assert_eq!(state_tx_after_retry, state_tx);
+    }
+
+    #[tokio::test]
     async fn private_orphan_is_registered_idempotently_without_reading_content() {
         let directory = tempfile::tempdir().unwrap();
         let db = directory.path().join("migration.sqlite");
@@ -435,15 +503,30 @@ mod tests {
         let identity = physical_identity(&File::open(&path).unwrap()).unwrap();
         let executor = crate::owl::DbExecutor::new(conn, db.clone());
         assert_eq!(reconcile_private_directories_at(executor.clone(), vec![private.clone()]).await.unwrap(), 1);
+        let identity_for_state = identity.clone();
+        let marker_state_tx = executor.read(move |conn| {
+            conn.execute_batch("BEGIN").map_err(|error| error.to_string())?;
+            let snapshot = crate::owl::current_snapshot_tx(conn)?;
+            let marker = crate::owl::literal_subjects_page_as_of(conn, IDENTITY_PROPERTY, "xsd:string", &identity_for_state, snapshot, None, 2).map_err(|error| error.to_string())?.subjects.into_iter().next().ok_or("Private file marker missing")?;
+            let state = crate::owl::get_property_values_page(conn, &marker, PUBLICATION_STATE_PROPERTY, 1, snapshot, None).map_err(|error| error.to_string())?;
+            conn.execute_batch("ROLLBACK").map_err(|error| error.to_string())?;
+            state.items.first().map(|triple| triple.tx).ok_or_else(|| "Publication state missing".to_string())
+        }).await.unwrap();
         assert_eq!(reconcile_private_directories_at(executor.clone(), vec![private]).await.unwrap(), 1);
         let result = executor.read(move |conn| {
             conn.execute_batch("BEGIN").map_err(|e| e.to_string())?;
             let tx = crate::owl::current_snapshot_tx(conn)?;
             let page = crate::owl::literal_subjects_page_as_of(conn, IDENTITY_PROPERTY, "xsd:string", &identity, tx, None, 2).map_err(|e| e.to_string())?;
+            let state = page.subjects.first().map(|subject| crate::owl::get_literal_property(conn, subject, PUBLICATION_STATE_PROPERTY)).transpose().map_err(|e| e.to_string())?.flatten();
+            let marker = page.subjects.first().ok_or("Private file marker missing")?;
+            let state_page = crate::owl::get_property_values_page(conn, marker, PUBLICATION_STATE_PROPERTY, 1, tx, None).map_err(|error| error.to_string())?;
             conn.execute_batch("ROLLBACK").map_err(|e| e.to_string())?;
-            Ok(page.subjects.len().to_string())
+            let state_tx = state_page.items.first().map(|triple| triple.tx).ok_or_else(|| "Publication state missing".to_string())?;
+            Ok((page.subjects.len(), state.unwrap_or_default(), state_tx))
         }).await.unwrap();
-        assert_eq!(result, "1");
+        assert_eq!(result.0, 1);
+        assert_eq!(result.1, "pending");
+        assert_eq!(result.2, marker_state_tx);
         assert_eq!(std::fs::read(path).unwrap(), b"synthetic orphan");
 
         let legacy = directory.path().join("legacy-outside-private.bin");

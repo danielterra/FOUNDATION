@@ -10,6 +10,11 @@ Read before changing Rust/Tauri, ontology commands, storage, or platform integra
 - For each assigned AC, set `foundation:Status_1796152263544` (Em Desenvolvimento) when work starts and `foundation:Status_1796152263613` (Implementado) only after code and required developer checks pass. Add concise evidence and read the status back immediately.
 - Never change parent Feature/UserStory status or set final outcome statuses.
 
+### Refactor requests
+
+- When a request is only a refactor/performance goal and its cause or scope is unknown, do not begin production implementation. Support evidence-only diagnosis with code inspection and focused tests/benchmarks or isolated non-shipping probes; report a measured baseline, reproducible cause, affected code, constraints, and options. Start implementation only after the primary agent records the clarified Feature/User Story/AC scope and plan.
+- Once assigned approved scope, investigate and fix routine issues within it. Escalate only a material scope, data, security, migration, or contract change.
+
 ### Ownership
 - The full stack developer owns the assigned end-to-end slice across Rust/Tauri in `src-tauri/` and Svelte/TypeScript in `src/`.
 - Keep application-specific domain rules, calculations, and presentation in the ontology and semantic widgets, not Foundation backend code. Backend work for widgets must provide a generic, cross-domain capability; explain why existing APIs are insufficient.

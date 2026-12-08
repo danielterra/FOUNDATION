@@ -4997,17 +4997,29 @@ async fn stage_sensitive_payload_once(
                         {
                             return Err("Private file identity conflict".into());
                         }
-                        if !matches!(
-                            crate::owl::get_literal_property(
-                                conn,
-                                &pending_marker,
-                                crate::core_ontology::file_protection::PUBLICATION_STATE_PROPERTY
-                            )
-                            .map_err(|e| e.to_string())?
-                            .as_deref(),
-                            Some("pending" | "published")
-                        ) {
-                            return Err("Private file publication state invalid".into());
+                        match crate::owl::get_literal_property(
+                            conn,
+                            &pending_marker,
+                            crate::core_ontology::file_protection::PUBLICATION_STATE_PROPERTY,
+                        )
+                        .map_err(|e| e.to_string())?
+                        .as_deref()
+                        {
+                            Some("pending" | "published") => {}
+                            None => {
+                                // Legacy reconciled markers predate publication state. The
+                                // current staging attempt has already opened the same inode;
+                                // keep it pending until the payload bytes are verified below.
+                                entity
+                                    .add_property(
+                                        conn,
+                                        crate::core_ontology::file_protection::PUBLICATION_STATE_PROPERTY,
+                                        vec![history_event_text("pending")],
+                                        ORIGIN,
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            Some(_) => return Err("Private file publication state invalid".into()),
                         }
                     }
                     Ok(String::new())
@@ -39895,6 +39907,81 @@ mod tests {
         )
         .await
         .unwrap());
+    }
+
+    #[tokio::test]
+    async fn legacy_reconciled_private_marker_is_repaired_and_staged_idempotently() {
+        let (directory, path) = fixture_path();
+        let executor = fixture_executor(&path);
+        let payload = b"legacy raw event";
+        let file = directory.path().join("legacy-raw.bin");
+        std::fs::write(&file, payload).unwrap();
+        let physical = crate::core_ontology::file_protection::physical_identity(
+            &std::fs::File::open(&file).unwrap(),
+        )
+        .unwrap();
+        let marker = stable_iri("File", &format!("internal-file-identity\0{physical}"));
+        let stored_physical = physical.clone();
+        let marker_to_create = marker.clone();
+        executor
+            .write(move |conn| {
+                let entity = crate::owl::Individual::new(&marker_to_create);
+                entity
+                    .assert_without_icon(conn, "foundation:File", "Legacy RAW", ORIGIN)
+                    .map_err(|error| error.to_string())?;
+                entity
+                    .add_property(
+                        conn,
+                        crate::core_ontology::file_protection::IDENTITY_PROPERTY,
+                        vec![history_event_text(stored_physical)],
+                        ORIGIN,
+                    )
+                    .map_err(|error| error.to_string())?;
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
+
+        let staged = stage_sensitive_payload(&executor, &file, payload)
+            .await
+            .expect("legacy marker without publication state should be recoverable");
+        assert_eq!(staged.marker, marker);
+        let pending = executor
+            .read({
+                let marker = marker.clone();
+                move |conn| {
+                    crate::owl::get_literal_property(
+                        conn,
+                        &marker,
+                        crate::core_ontology::file_protection::PUBLICATION_STATE_PROPERTY,
+                    )
+                    .map_err(|error| error.to_string())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(pending.as_deref(), Some("pending"));
+
+        let to_publish = staged.clone();
+        executor
+            .write(move |conn| {
+                crate::owl::with_transaction(conn, |conn| {
+                    finish_sensitive_publication(conn, &to_publish)?;
+                    Ok(String::new())
+                })
+            })
+            .await
+            .unwrap();
+        drop(staged);
+
+        let retry = stage_sensitive_payload(&executor, &file, payload)
+            .await
+            .expect("identical retries must accept the published legacy file");
+        assert_eq!(retry.marker, marker);
+        drop(retry);
+        assert!(stage_sensitive_payload(&executor, &file, b"different raw event")
+            .await
+            .is_err());
     }
 
     #[tokio::test]

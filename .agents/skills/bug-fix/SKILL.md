@@ -18,20 +18,20 @@ Use this flow only for reusable Foundation behavior. A defect confined to one co
 ## Workflow
 
 ```text
-Reported → Support evidence → Architect plan → developer fixes and stitches → primary agent validates → Completed / Pending Change / Blocked → $code-deliver
+Bug identificado → evidência → Bug ligado à US/AC → revisão de arquitetura se necessária → um developer-fullstack → validação focada pelo principal → $code-deliver
 ```
 
-1. Resolve the bug IRI in Foundation MCP. Support reproduces or documents the symptom, gathers evidence from logs/history/database/code, records likely cause and affected files, and moves the bug to `Pronto para Desenvolvimento`.
-2. Architect reviews the evidence, assigns the complete fix to one full-stack developer, and sets `Em Progresso`. Escalate only material scope, contract, migration, or user decisions.
-3. Developer implements the assigned requirements together, stitches them into one handoff, runs relevant checks, visually inspects UI in the integrated browser, and returns changed files, checks, evidence, and steps to reproduce/validate directly to the primary agent. Developer moves assigned ACs to `Em Desenvolvimento` and `Implementado` as appropriate. Do not send the handoff back to the architect.
-4. The primary agent reviews the evidence and performs a quick, risk-based validation focused on the reported symptom and expected user behavior. Use the local app for complex workflows when that is faster than extensive mock suites. Skip unrelated edge cases unless there is meaningful data-loss, security, migration, or reliability risk.
-5. Record and read back final evidence/status. Close only when the symptom is gone and the expected behavior is observed. If it still reproduces, return to `Mudança Pendente`; use `Blocked` only for a concrete external dependency.
-6. Immediately after the primary agent completes the bug, invoke `$code-deliver` once. Use the same standing authorization and whole-worktree scope as `$userstory-implement`. Do not ask for another delivery confirmation. Never merge into `main`, merge a pull request, or deploy unless the user explicitly commands that action.
+1. Resolve an existing Bug by symptom. If none exists, the primary agent records it in the ontology before dispatch. Capture reproduction, expected behavior, impact, and known cause; link it to the affected User Story through `foundation:bugOfUserStory` and to each violated Acceptance Criterion through `foundation:hasAcceptanceCriterion`. Do not create a new US/AC for a correction already covered by approved scope.
+2. Reuse concrete evidence already available. Ask Support to reproduce or locate the cause only when it is not yet proven; do not repeat completed investigation.
+3. The Architect checks the approved User Story plan and existing contract. If they cover the fix, confirm coverage and release it for development. If they do not, or a material architecture/contract choice is required, provide a short review; return to PO only when user scope changes. Do not repeat full planning by default. Move the Bug to `Pronto para Desenvolvimento` when evidence and applicable plan are recorded.
+4. One `developer-fullstack` implements the Bug end to end within linked scope, moves assigned ACs to `Em Desenvolvimento` and then `Implementado`, records evidence, and hands off directly to the primary agent. Routine fixes do not go back to the Architect.
+5. The primary agent performs focused validation of the symptom and expected behavior, records and reads back evidence/status. Close only when the symptom no longer reproduces and the correction works. If it persists, return to `Mudança Pendente`; `Blocked` requires a concrete external blocker.
+6. After completing the Bug, invoke `$code-deliver` once for the whole worktree. Do not ask again for delivery confirmation. Never merge into `main`, merge a PR, or deploy without the user's explicit command.
 
 ## Rules
 
 - The primary agent owns product status and final validation; no separate validation role or agent is part of the workflow.
-- Do not skip support evidence for a reported bug.
+- Do not skip evidence; reuse completed reproduction and diagnosis instead of repeating them.
 - Do not repeat full test suites when an existing result remains valid; rerun only checks invalidated by edits.
 - Do not reset, stash, or revert. Commit and push only through the `$code-deliver` step above, which includes the whole working tree.
 - Respond in Portuguese.

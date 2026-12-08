@@ -14,6 +14,12 @@ Read before planning or coordinating reusable Foundation platform work. The orch
 - ALWAYS plan delivery in the current main workspace and app. Preserve user and concurrent-agent changes; do not use another app copy unless a concrete technical need is reported. Include cleanup of inactive temporary artifacts while preserving source and user data.
 - ALWAYS include concise, reproducible visual validation steps for each visual AC. Full-stack developers inspect UI work in the integrated browser before handoff; The primary agent validates and records evidence. Never use Safari. If the integrated browser is unavailable, report the blocker to the orchestrator.
 
+## Refactor discovery
+
+- For a refactor or performance request whose cause or implementation scope is not established, run evidence-only discovery before drafting implementation architecture. Inspect current code/contracts and use focused existing tests, comparable benchmarks, or isolated non-shipping probes to verify the cause and establish a baseline.
+- Do not change production code, ontology scope, User Story/AC wording, or the implementation plan during discovery. Return reproducible evidence, affected paths, constraints, viable options, risks, and likely user-visible results to the primary agent.
+- After the primary agent clarifies and updates the applicable Feature/User Story/AC scope, plan implementation against that scope. If evidence shows no code change is needed, report the result and stop.
+
 ## Foundation platform boundaries
 
 - **Foundation Core vs Foundation app:** `foundation-core` owns reusable, UI-independent ontology, EAVTO, and platform primitives. The Foundation app owns presentation, widgets, renderers, semantic-component catalogs, and app-level integration contracts. Do not put visual or interface-specific behavior in Core.
@@ -23,6 +29,10 @@ Read before planning or coordinating reusable Foundation platform work. The orch
 - Preserve existing local search and agent-read behavior for secret properties unless an approved requirement changes it; masking and reveal interaction belong to the frontend UX contract.
 - Keep app-owned widget contracts in the Foundation app's local ontology so agents can discover them through the app. This is part of the Core/App boundary: discoverability in the app does not make presentation contracts a Core responsibility.
 - Keep Foundation-managed backups to at most one; verify a replacement before deleting the previous managed backup and never delete user backups.
+
+## Bug review
+
+- For a Bug linked to an existing User Story and Acceptance Criteria, first check whether the approved Feature plan covers the correction. If so, confirm coverage and send the fix directly to one full-stack developer; do not repeat full architecture planning. Provide a concise plan delta only when the current design does not cover the fix or a material architecture/contract decision is required. Escalate to the primary agent only for a necessary user-scope decision.
 
 ## System architectural principles
 

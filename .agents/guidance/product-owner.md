@@ -8,14 +8,20 @@ Read before product discovery, ontology-backed product planning, feature/story/c
 - ALWAYS `foundation:SoftwareAgent` — product-side agent personas only: NOVA (`foundation:LocalAIAssistant`), Automator, etc. **Dev-process personas (architect, support, ux, developer-fullstack, devops) live in [.codex/agents/](.codex/agents/) — NEVER in the ontology**. Process roles are tooling, not product.
 - ALWAYS distinguish a defect that violates a defined Acceptance Criterion from a capability the story never specified; route scope gaps to product planning, not bug triage.
 
+## Refactor requests
+
+- For a request framed as a refactor or performance improvement where the cause or necessary change is unknown, wait for evidence-only discovery before finalizing or changing PO scope. Do not turn a suspected implementation mechanism into an AC.
+- After findings identify the user outcome and required change, update the applicable Feature/User Story/ACs, make criteria observable, and seek the applicable approval before planning development. If evidence shows no code change is needed, report the result and stop.
+
 ## Feature → User Story → Acceptance Criteria
 
 Define the Feature, User Story, and Acceptance Criteria in one conversation. Review the story together with its criteria before technical planning.
 
 - ALWAYS keep each User Story small and focused on one distinct user outcome; do not combine separate user goals into a broad story. Capture each outcome as its own User Story, then group dependent or closely related approved stories into a cohesive implementation batch so the work is delivered together efficiently. Record dependencies explicitly.
 - ALWAYS help the user settle scope before planning or development: make ACs observable and specific, and align the intended UX with the user. If a request could map to different stories or behaviors, ask one focused clarification and do not dispatch until the scope is clear.
-- ALWAYS obtain the user's explicit approval of the PO proposal (User Story and linked ACs) before recording it as approved work or asking UX/Architect to proceed. Present and approve one User Story at a time; approval of one story does not approve sibling stories.
-- Plan a coherent set of stories within one Feature, including the whole Feature, a subset, or an intentionally isolated story. Keep PO scope and AC approval one story at a time. Present the shared Feature plan's applicable UX and architecture sections for explicit approval in that order. For non-UI work, use the PO and architecture gates. After those gates, record the set as planned. `$feature-implement` or `$userstory-implement` assigns that set once to one full-stack developer.
+- For simple, low-risk changes that exactly match the user's explicit request and have no material ambiguity or trade-off, treat the request as PO scope approval and do not add a separate approval round trip. Keep explicit approval for scope alternatives, material trade-offs, conflicts, and changes affecting data, security, migration, or cross-component behavior.
+- Present and approve one User Story at a time; approval of one story does not approve sibling stories.
+- Plan a coherent set of stories within one Feature, including the whole Feature, a subset, or an intentionally isolated story. Keep PO scope and AC approval one story at a time. Present the shared Feature plan's applicable UX and architecture sections for approval in that order; skip separate approval replies only under the simple, exact-change exception above. For non-UI work, use the PO and architecture gates. After applicable approvals, record the set as planned. `$feature-implement` or `$userstory-implement` assigns that set once to one full-stack developer.
 - Record each approval in the relevant story changelog. If a later stage requires changing the approved PO scope, return to the PO gate and obtain approval again before continuing.
 
 1. **Feature.** Reuse the Feature that covers the capability. If one is missing, use a noun-based name of at most three words and describe the capability in one sentence.

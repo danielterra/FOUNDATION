@@ -29,6 +29,8 @@ Resolve the User Story and parent Feature in Foundation MCP. Verify all linked A
 
 A quick fix is allowed only when it corrects an existing AC within the approved plan, without introducing new behavior, architecture, data semantics, or security posture. Otherwise use the complete planning flow. For an exact, simple, low-risk change covered by the exception above, have UX review the existing UX/UI spec and produce a concise addendum, then let the primary agent record it without a separate approval round trip; do the same for a routine architecture adjustment. Ask the user before proceeding only when that review reveals ambiguity, a material trade-off, a contract conflict, or data/security/migration/cross-component impact. For all other changes that alter interface behavior or architecture, follow the normal approval gates.
 
+Do not use this skill to investigate a refactor/performance request whose cause or implementation scope is unknown. Complete the evidence-only discovery gate in `product-workflow.md` first, then dispatch only against the clarified and approved Feature/User Story/AC scope and plan.
+
 ## Execution
 
 1. Dispatch the architect for a concise plan/briefing when planning is required. The architect must inspect the Feature as a whole, dependencies, cross-story effects, and all linked ACs. Include the UX specification or refinement addendum for interface work.

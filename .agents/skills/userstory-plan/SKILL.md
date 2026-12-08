@@ -1,6 +1,6 @@
 ---
 name: userstory-plan
-description: "Plan one Foundation User Story through explicit user approval gates: approved PO scope, approved UX spec when UI is involved, then an approved Architect plan before any developer dispatch. The primary Codex agent orchestrates specialists and records approved results."
+description: "Plan one Foundation User Story through applicable approval gates: PO scope, UX spec when UI is involved, then an Architect plan before developer dispatch. The primary Codex agent orchestrates specialists and records approvals."
 ---
 
 # Plan User Story
@@ -9,7 +9,7 @@ description: "Plan one Foundation User Story through explicit user approval gate
 
 The primary Codex agent consults `.agents/guidance/product-owner.md` for scope/story language and confirms the explicit Feature/User Story IRI and recorded AC coverage before dispatch. Include `.agents/guidance/architect.md` and `.agents/guidance/product-workflow.md` in the architect brief. Include `.agents/guidance/developer-frontend-ux.md` in the UX brief when the story touches UI; include `.agents/guidance/ontology-modeling.md` for schema decisions and `ingestion.md` for ingestion or integration work.
 
-Skill que conduz uma `foundation:UserStory` pelos gates explícitos de aprovação até **Planejado**:
+Skill que conduz uma `foundation:UserStory` pelos gates aplicáveis de aprovação até **Planejado**:
 
 ```
 Pendente → Aguardando aprovação do escopo → UX em elaboração → Aguardando aprovação de UX (quando aplicável)
@@ -17,7 +17,7 @@ Pendente → Aguardando aprovação do escopo → UX em elaboração → Aguarda
                                                                           (↘ Bloqueado / Cancelado / Rejeitado)
 ```
 
-Esta skill conduz uma Story pelos gates PO, UX (quando aplicável) e Arquitetura. Os gates são estados da própria User Story via `foundation:hasStatus`; não existe propriedade paralela de aprovação. O plano de arquitetura só é gravado após aprovação explícita do usuário.
+Esta skill conduz uma Story pelos gates PO, UX (quando aplicável) e Arquitetura. Os gates são estados da própria User Story via `foundation:hasStatus`; não existe propriedade paralela de aprovação. O plano é gravado após as aprovações aplicáveis, usando a exceção para mudanças simples e exatas definida abaixo.
 
 > **Por que a skill orquestra `ux` + `architect` aqui (em vez de o architect chamar `ux` sozinho):** por desenho deste fluxo a orquestração entre papéis permanece no agente principal. As skills, ao contrário, rodam no main loop do Codex principal e PODEM disparar sub-agentes. Por isso a orquestração mora aqui.
 
@@ -32,6 +32,10 @@ A skill recebe a IRI da User Story como argumento (ex. `foundation:UserStory_177
 Before planning, resolve the Feature or User Story in Foundation MCP using the product workflow guide. Verify that the current Feature → User Story → linked criteria cover the requested behavior. For new or changed behavior, the primary agent resolves the product scope as PO and reads back the saved text, links, and status. New or changed criteria stay Pending until the primary agent verifies them. A story already in validation or Completed must return to Pending Change before replanning. Dispatch architecture or development only after confirming the record, links, and status.
 
 Este gate não cria trabalho de produto para comportamento exclusivo de uma aplicação configurada sobre o Foundation; nesse caso, siga a regra de escopo abaixo e altere apenas a ontologia/automação/widget daquela aplicação.
+
+## Refactor discovery gate
+
+If a request is framed as a refactor/performance objective and the cause or required implementation is not established, pause normal PO/UX/Architecture planning and first commission a bounded evidence-only investigation. Use Support to reproduce a reported defect and Architect for architectural/performance analysis; involve only the smallest appropriate set. They may inspect code/runtime behavior and run focused existing tests, comparable benchmarks, or isolated non-shipping probes, but must not implement production changes or expand/persist Feature/User Story/AC scope. Require reproducible findings, a measurable baseline when feasible, affected paths, constraints, and options with risks. After evidence identifies the answer, the primary agent updates the applicable scope/status and resumes normal PO → UX (when applicable) → Architect planning and approval. If no code change is needed, report and stop. Do not use this gate to reopen an unrelated paused goal.
 
 ## Aprovação obrigatória antes de cada passagem
 
@@ -96,7 +100,7 @@ Princípio obrigatório de composição: defina o objetivo principal de cada tel
 Devolva APENAS a seção `## UX/UI` em Markdown pronta para embutir no `implementationPlan`. NÃO persista nada na ontologia. Reporte de volta a esta skill o resultado dessa única seção.
 ```
 
-Se o `ux` parar (US sem AC suficiente, contexto faltando), repasse ao usuário e aguarde — não avance para o Passo 3. Depois da entrega UX, apresente a spec ao usuário e aguarde aprovação explícita antes de chamar o Architect.
+Se o `ux` parar (US sem AC suficiente, contexto faltando), repasse ao usuário e aguarde — não avance para o Passo 3. Depois da entrega UX, apresente a spec para aprovação conforme os gates aplicáveis; na exceção simples e exata, registre a decisão sem exigir resposta separada antes de chamar o Architect.
 
 ### Passo 3 — Invocar o agente `architect` em Modo Planejamento
 
@@ -116,7 +120,7 @@ UX/UI: <um destes três modos>
 
 Tarefa: planejar a arquitetura desta US conforme o protocolo do Modo 1 — carregar contexto Projeto → Feature → História, validar invariantes (capability/benefit/acceptanceCriteria preenchidos), mapear estado atual no codebase em modo leitura, enumerar pelo menos 2 alternativas, decidir, e produzir o desenho completo no formato definido na sua persona (Contexto / Estado atual / Decisão de arquitetura / Inventário explícito Criar-Modificar-Remover / Mapeamento por camada / UX/UI conforme acima / Fluxo end-to-end / Alternativas / Trade-offs / Riscos / ACs↔Arquitetura / Fatia de execução).
 
-Retorne o plano como rascunho ao agente principal. NÃO persista `foundation:implementationPlan` nem altere o status. O agente principal apresenta o rascunho ao usuário e aguarda aprovação explícita; somente após a aprovação ele grava o plano/status `foundation:Status_1772596341042` (Planejado) e registra a aprovação no changelog. Não despache o desenvolvedor. A implementação começa em `$userstory-implement`.
+Retorne o plano como rascunho ao agente principal. NÃO persista `foundation:implementationPlan` nem altere o status. O agente principal apresenta o rascunho ao usuário e aguarda a aprovação aplicável; para uma mudança simples e exata, pode registrar a decisão sem esperar outra resposta. Depois grava o plano/status `foundation:Status_1772596341042` (Planejado) e o changelog. Não despache o desenvolvedor. A implementação começa em `$userstory-implement`.
 
 Se faltar capability, benefit ou acceptanceCriteria, NÃO planeje — pare e reporte.
 
@@ -128,12 +132,12 @@ Reporte de volta a esta skill em até 8 linhas conforme o "Relatório final — 
 Se o `architect` retornar dizendo "preciso da seção UX/UI" (heurística desta skill falhou em detectar; ele detectou no protocolo dele) e devolver o briefing para o `ux`:
 
 1. Dispare o agente `ux` com o briefing exato que o architect devolveu.
-2. Apresente a seção UX ao usuário e aguarde aprovação explícita.
+2. Apresente a seção UX ao usuário e aguarde a aprovação aplicável; na exceção simples e exata, registre a decisão sem esperar resposta separada.
 3. Reinvoque o `architect` em Modo Planejamento com a seção aprovada. Ele retorna somente um plano draft; o agente principal apresenta o plano ao usuário, aguarda aprovação e só então persiste o plano/status.
 
 ### Passo 5 — Reportar e aguardar aprovação
 
-Mostre ao usuário o plano completo do `architect` como rascunho e peça aprovação explícita. Não informe que foi gravado e não inicie desenvolvimento antes dessa aprovação.
+Mostre ao usuário o plano completo do `architect` como rascunho e obtenha a aprovação aplicável. Na exceção simples e exata, o agente principal registra a decisão sem esperar resposta separada. Não informe que foi gravado e não inicie desenvolvimento antes de concluir o gate aplicável.
 
 ---
 
@@ -143,7 +147,7 @@ Mostre ao usuário o plano completo do `architect` como rascunho e peça aprova�
 - **ALWAYS** verify the story delivers a reusable Foundation capability before UX or architecture planning; stop if it only describes one configured application's behavior.
 - **NEVER** invoque `developer-fullstack` daqui — eles só entram em Execução (`$userstory-implement`).
 - **NEVER** invoque o `architect` antes de resolver a heurística de UX (Passo 1) — economiza um round-trip.
-- **NEVER** persista plano/status antes da aprovação explícita do usuário ao plano do Architect. O agente principal grava o plano aprovado; o Architect devolve somente um rascunho.
+- **NEVER** persista plano/status antes da aprovação aplicável ao plano do Architect. Na exceção simples e exata, o agente principal registra a decisão e grava o plano; o Architect devolve somente um rascunho.
 - **NEVER** invente IRIs de status — o architect usa `foundation:Status_1772596341042` (Planejado).
 - **NEVER** crie a User Story se ela não existir — esta skill é só de planejamento.
 - **ALWAYS** passe a IRI da US aos agentes exatamente como o usuário forneceu.

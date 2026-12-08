@@ -8,7 +8,7 @@ Use this guide when planning or changing Foundation Features, User Stories, Acce
 
 - Use `foundation:hasStatus` on the User Story itself to show the current approval gate; do not add a parallel approval property or record. When a PO proposal is ready for review, set the story to `foundation:Status_1796656263420` (Aguardando aprovação do escopo). After scope approval, set UI stories to `foundation:Status_1796656618508` (UX em elaboração) while the UX draft is prepared; when the draft is ready for review, set `foundation:Status_1796656263436` (Aguardando aprovação de UX). After UX approval, set `foundation:Status_1796657053175` (Arquitetura em elaboração) while the Architect plan is prepared; once its draft is ready for review, set `foundation:Status_1796656263449` (Aguardando aprovação da arquitetura). Non-UI stories move from scope approval directly to architecture preparation. After the Architect plan is approved, set `foundation:Status_1772596341042` (Planejado). Record each approval in the story changelog and read back each status transition.
 - Plan and deliver a coherent set of approved stories within one Feature. The set can cover the whole Feature, a subset, or an intentionally isolated story. Keep PO scope approval one story at a time.
-- Use one shared Feature plan for UX and architecture. Identify the stories and ACs covered by the current set in that plan. For UI work, present the Feature plan's UX section for one approval before drafting its architecture section. Present the architecture section for one approval, then move the set to `Planejado`. Planning stops there. `$feature-implement` or `$userstory-implement` assigns the approved set once to one full-stack developer. The developer implements those requirements together and stitches them into one handoff.
+- Use one shared Feature plan for UX and architecture. Identify the stories and ACs covered by the current set in that plan. For UI work, present the Feature plan's UX section for approval before drafting its architecture section, then present the architecture section for approval. Skip separate approval replies only under the simple, exact-change exception above. After applicable approval, move the set to `Planejado`; planning stops there. `$feature-implement` or `$userstory-implement` assigns the approved set once to one full-stack developer. The developer implements those requirements together and stitches them into one handoff.
 - Store the shared plan on the Feature. Rely on the immutable database history for revisions to the plan. Do not create separate plan versions per delivery set or store UX and architecture plans on individual stories.
 - New or changed Acceptance Criteria start as `foundation:Pending`.
 - The assigned developer sets `foundation:Status_1796152263544` (Em Desenvolvimento) when work starts and `foundation:Status_1796152263613` (Implementado) after implementation and required developer checks. The developer records concise evidence and reads back each status.
@@ -16,6 +16,12 @@ Use this guide when planning or changing Foundation Features, User Stories, Acce
 - Keep the User Story `foundation:InProgress` while implementation and primary validation are underway. Set it to `foundation:Completed` only when every in-scope AC is Completed and required checks pass; set it to `foundation:Status_1773581282341` (Mudança Pendente) when a fix is needed; use `foundation:Blocked` only for an external blocker.
 - Return a Completed story to Mudança Pendente before planning if an AC changes. Reopen a Feature only when evidence shows its delivered success criteria are incomplete.
 - Confirm explicit delivery scope before completing a Feature; membership alone does not prove scope.
+
+## Refactor discovery before implementation
+
+- For a refactor/performance request with an unknown cause or implementation, start with evidence-only discovery. Use read-only code/runtime inspection and focused existing tests, comparable benchmarks, or isolated non-shipping probes. Do not change production code, persist a new/expanded AC, or mark implementation In Progress during discovery.
+- Return reproducible findings, a baseline where measurable, confirmed cause/constraints, affected components, and options with risks. The primary agent delegates symptom reproduction to Support when the request reports a defect, and architectural/performance analysis to Architect; use the smallest appropriate investigator set. The primary agent then updates the applicable Feature/User Story/AC scope and status, obtains applicable approvals, and has UX/Architect plan the clarified work before dispatching one full-stack developer.
+- If evidence shows no code change is needed, report the result and stop. Keep discovery artifacts temporary and remove them unless the approved plan adopts them.
 
 ## Validation standard
 
@@ -44,6 +50,13 @@ Use this guide when planning or changing Foundation Features, User Stories, Acce
 - Keep one architecture handoff before implementation. The developer stitches the assigned requirements. The primary agent owns the post-development review. Do not send a routine delivery back to the architect.
 - After the primary agent completes every story in the approved set, or completes a single story or bug when that is the whole delivery, run `$code-deliver` once. The user's standing authorization covers review, in-scope fixes, safe artifact cleanup, commit, and push of the whole working tree on the current branch. Do not narrow the commit to the latest story, and do not ask for another delivery confirmation.
 - Merging into `main`, merging a pull request, and deployment remain separate actions and require the user's explicit command.
+
+## Bug fix workflow
+
+- Register a defect as `foundation:Bug`, not as a new User Story. Link it to the affected story with `foundation:bugOfUserStory` and to every violated criterion with `foundation:hasAcceptanceCriterion`.
+- Reuse the approved US/AC scope and implementation plan when they already cover the defect. Do not add User Stories or ACs merely to track implementation work. Return to PO only when expected user behavior or accepted scope must change.
+- Reuse completed support evidence. The Architect checks the current plan and supplies only a short delta if it does not cover the fix or a material technical decision is needed. One full-stack developer owns the complete fix; the primary agent validates the reported behavior and owns final bug/AC outcomes.
+- Follow `.agents/skills/bug-fix/SKILL.md` for Bug statuses, evidence, and delivery.
 
 ## Quick fix
 
