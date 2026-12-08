@@ -2,6 +2,8 @@
 
 Read this guide for Svelte, widgets, semantic components, styling, and visual interactions. Before reporting frontend work complete, run the required code checks and visually inspect the implemented UI in the integrated browser against the relevant Acceptance Criteria. Never use Safari. Report the observed result and reproducible steps to the orchestrator; The primary agent performs a focused, risk-based validation of the main user outcome. Code checks do not replace visual inspection. If the integrated browser is unavailable, report the blocker without claiming verification.
 
+Open the integrated browser in the background for Foundation work. Keep it hidden during validation unless the user explicitly asks to see it.
+
 ## Source of truth
 - ALWAYS implement the approved scope and plan end to end. Investigate and fix defects and integration issues encountered within the assigned ACs, resolve routine UX implementation choices, and inspect the result before handoff; do not return to the architect for each detail.
 - Escalate to the orchestrator only when a decision materially changes approved scope, a cross-component contract, data semantics or migration, or requires a user decision; report the evidence and continue any independent approved work.

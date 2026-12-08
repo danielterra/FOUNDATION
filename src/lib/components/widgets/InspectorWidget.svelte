@@ -21,7 +21,7 @@
 
   let {
     entityId, widgetId, refreshKey = 0, windowState = 'normal',
-    onWindowStateChange, onOpenEntityInspector = null, conversationIri = null
+    onWindowStateChange, onOpenEntityInspector = null, onOpenEntityWidget = null, conversationIri = null
   } = $props();
 
   let entityData = $state(null);
@@ -785,6 +785,10 @@
 
   async function openWidgetForEntity(widgetType) {
     try {
+      if (onOpenEntityWidget) {
+        await onOpenEntityWidget(entityId, widgetType);
+        return;
+      }
       await invoke('widget_blackboard__add_widget', {
         widgetType,
         entityId,

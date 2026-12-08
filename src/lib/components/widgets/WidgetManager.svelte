@@ -7,6 +7,7 @@
   import { Button } from '#lib/components/ui/button';
   import InspectorWidget from './InspectorWidget.svelte';
   import MermaidWidget from './MermaidWidget.svelte';
+  import SoftwareFeatureWidget from './SoftwareFeatureWidget.svelte';
   import ProcessStatusWidget from './ProcessStatusWidget.svelte';
   import ConnectorCredentialWidget from './ConnectorCredentialWidget.svelte';
   import ConnectorManagerWidget from './ConnectorManagerWidget.svelte';
@@ -88,6 +89,7 @@
   let reducedMotion = $state(false);
   let motionPreference = null;
   const pendingEntityOpens = new Set();
+  const pendingTypedWidgetOpens = new Set();
   const pendingWidgetPlacements = new Set();
   let widgetPlacementQueue = Promise.resolve();
   let widgetAnnouncement = $state('');
@@ -284,11 +286,12 @@
     }
   }
 
-  async function openEntityOnCurrentBlackboard(entityIri) {
+  async function openEntityOnCurrentBlackboard(entityIri, widgetType = '') {
     const blackboardIri = activeBlackboardIri;
     if (!blackboardIri) throw new Error('A lousa ativa ainda está carregando.');
 
-    const existing = widgets.find(widget => widget.blackboard_iri === blackboardIri && widget.entity_id === entityIri);
+    const existing = widgets.find(widget => widget.blackboard_iri === blackboardIri
+      && widget.entity_id === entityIri && (!widgetType || widget.widget_type === widgetType));
     if (existing) {
       if (existing.window_state === 'minimized') {
         widgets = widgets.map(widget => widget.id === existing.id ? { ...widget, window_state: 'normal' } : widget);
@@ -302,16 +305,23 @@
       return;
     }
 
-    const widget = await invoke('widget_blackboard__add_widget', {
-      widgetType: '',
-      entityId: entityIri,
-      position: null,
-      blackboardId: blackboardIri,
-      conversationId: activeConversationIri,
-    });
+    const key = JSON.stringify([blackboardIri, entityIri, widgetType]);
+    if (widgetType && pendingTypedWidgetOpens.has(key)) return;
+    if (widgetType) pendingTypedWidgetOpens.add(key);
+    try {
+      const widget = await invoke('widget_blackboard__add_widget', {
+        widgetType,
+        entityId: entityIri,
+        position: null,
+        blackboardId: blackboardIri,
+        conversationId: activeConversationIri,
+      });
 
-    if (blackboardIri !== activeBlackboardIri) return;
-    handleWidgetAdded({ payload: widget });
+      if (blackboardIri !== activeBlackboardIri) return;
+      handleWidgetAdded({ payload: widget });
+    } finally {
+      if (widgetType) pendingTypedWidgetOpens.delete(key);
+    }
   }
 
   function startDrag(event, widget) {
@@ -838,9 +848,12 @@
     out:fly={{ x: -viewportWidth, duration: reducedMotion ? 0 : WIDGET_FLY_DURATION, opacity: 1, easing: cubicIn }}
   >
     {#if widget.widget_type === 'inspector'}
-      <InspectorWidget entityId={widget.entity_id} widgetId={widget.id} refreshKey={widget.refreshKey ?? 0} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} onOpenEntityInspector={openReferencedEntity} conversationIri={activeConversationIri} />
+      <InspectorWidget entityId={widget.entity_id} widgetId={widget.id} refreshKey={widget.refreshKey ?? 0} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} onOpenEntityInspector={openReferencedEntity} onOpenEntityWidget={openEntityOnCurrentBlackboard} conversationIri={activeConversationIri} />
     {:else if widget.widget_type === 'mermaid'}
       <MermaidWidget widgetId={widget.id} entityId={widget.entity_id} viewportHeight={widget.height} conversationIri={activeConversationIri} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
+    {:else if widget.widget_type === 'software_feature'}
+      <SoftwareFeatureWidget widgetId={widget.id} entityId={widget.entity_id} conversationIri={activeConversationIri}
+        windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} onOpenEntity={openReferencedEntity} />
     {:else if widget.widget_type === 'process_status'}
       <ProcessStatusWidget widgetId={widget.id} entityId={widget.entity_id} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
     {:else if widget.widget_type === 'connector_credential'}
