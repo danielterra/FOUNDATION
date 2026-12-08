@@ -173,10 +173,9 @@ pub fn read_epoch() -> Result<u64, String> {
     registry().lock().map(|registry| registry.epoch).map_err(|_| "File protection unavailable".into())
 }
 
-pub fn begin_file_read(file: &File, expected_epoch: u64) -> Result<FileReadLease, String> {
+pub fn begin_file_read(file: &File, _expected_epoch: u64) -> Result<FileReadLease, String> {
     let identity = physical_identity(file)?;
     let mut registry = registry().lock().map_err(|_| "File protection unavailable")?;
-    if registry.epoch != expected_epoch { return Err("File protection changed".into()); }
     let entry = registry.entries.entry(identity.clone()).or_default();
     if entry.publisher { return Err("File is in use".into()); }
     entry.readers = entry.readers.checked_add(1).ok_or("File protection unavailable")?;
@@ -195,8 +194,10 @@ impl Drop for FileReadLease {
 /// Registers the physical identity of files left in the private WhatsApp
 /// directories, including crash orphans. It never opens or removes content.
 pub async fn reconcile_private_directories(executor: crate::owl::DbExecutor) -> Result<usize, String> {
-    let roots = ["whatsapp_history_raw", "whatsapp_history_notifications", "whatsapp_inbound_envelopes", "whatsapp_quoted_snapshots"]
-        .map(|name| crate::paths::attachments_dir().join(name));
+    let mut roots = crate::paths::whatsapp_private_roots()
+        .map(|name| crate::paths::whatsapp_private_dir(name))
+        .to_vec();
+    roots.extend(crate::paths::whatsapp_private_roots().map(|name| crate::paths::attachments_dir().join(name)));
     let count = reconcile_private_directories_at(executor.clone(), roots.to_vec()).await?;
     Ok(count + reconcile_legacy_references(&executor).await?)
 }
@@ -382,9 +383,10 @@ async fn reconcile_legacy_reference_pass(executor: &crate::owl::DbExecutor, mut 
             conn.execute_batch("BEGIN").map_err(|error| error.to_string())?;
             let result = (|| -> Result<serde_json::Value, String> {
                 let snapshot = crate::owl::current_snapshot_tx(conn)?;
-                let predicates = ["foundation:whatsappMessageRawPayload", "foundation:whatsappStatusRawPayload", "foundation:rawFile"].map(str::to_owned);
+                let predicates = ["foundation:whatsappMessageRawPayload", "foundation:whatsappStatusRawPayload", "foundation:whatsappQuotedSnapshot", "foundation:rawFile"].map(str::to_owned);
                 let page = crate::owl::class_or_predicate_subjects_page_as_of(conn, "rdf:type", COVERAGE_CLASS, &predicates, cursor.as_deref(), 100, snapshot).map_err(|error| error.to_string())?;
-                let mut found = Vec::<String>::new();
+        let mut found = Vec::<serde_json::Value>::new();
+        let mut found_files = std::collections::HashSet::<String>::new();
                 for subject in &page.subjects {
                     for predicate in &predicates {
                         if predicate == "foundation:rawFile" {
@@ -395,9 +397,15 @@ async fn reconcile_legacy_reference_pass(executor: &crate::owl::DbExecutor, mut 
                         let values = crate::owl::get_property_values_page(conn, subject, predicate, 2, snapshot, None).map_err(|error| error.to_string())?;
                         if values.has_more || values.items.len() > 1 { return Err("Legacy private file reference is ambiguous".into()); }
                         if let Some(value) = values.items.first() {
-                            let file = value.object.as_iri().ok_or("Legacy private file reference is malformed")?;
-                            let path = crate::owl::get_literal_property(conn, file, "foundation:filePath").map_err(|error| error.to_string())?.ok_or("Legacy private file path is unavailable")?;
-                            found.push(path);
+                            let referenced = value.object.as_iri().ok_or("Legacy private file reference is malformed")?;
+                            let file = crate::owl::get_iri_property(conn, referenced, "foundation:rawFile")
+                                .map_err(|error| error.to_string())?
+                                .unwrap_or_else(|| referenced.to_owned());
+                            if !found_files.insert(file.to_owned()) { continue; }
+                            let path = crate::owl::get_literal_property(conn, &file, "foundation:filePath").map_err(|error| error.to_string())?.ok_or("Legacy private file path is unavailable")?;
+                            let hash = crate::owl::get_literal_property(conn, &file, "foundation:fileHash").map_err(|error| error.to_string())?;
+                            let size = crate::owl::get_literal_property(conn, &file, "foundation:fileSize").map_err(|error| error.to_string())?;
+                            found.push(serde_json::json!({"file": file, "path": path, "hash": hash, "size": size}));
                         }
                     }
                 }
@@ -407,11 +415,23 @@ async fn reconcile_legacy_reference_pass(executor: &crate::owl::DbExecutor, mut 
             result.and_then(|value| serde_json::to_string(&value).map_err(|error| error.to_string()))
         }).await?;
         let value: serde_json::Value = serde_json::from_str(&result).map_err(|error| error.to_string())?;
-        let mut paths = Vec::new();
-        for path in value["paths"].as_array().ok_or("Legacy file page malformed")? {
-            paths.push(crate::paths::resolve_path(path.as_str().ok_or("Legacy file path malformed")?));
+        for item in value["paths"].as_array().ok_or("Legacy file page malformed")? {
+            let file = item["file"].as_str().ok_or("Legacy file reference malformed")?.to_owned();
+            let stored = item["path"].as_str().ok_or("Legacy file path malformed")?.to_owned();
+            let resolved = crate::paths::resolve_path(&stored);
+            if crate::paths::legacy_whatsapp_private_file(&resolved).is_some() {
+                migrate_legacy_private_file(
+                    executor,
+                    file,
+                    stored,
+                    item["hash"].as_str().map(str::to_owned),
+                    item["size"].as_str().and_then(|value| value.parse::<u64>().ok()).or_else(|| item["size"].as_u64()),
+                ).await?;
+                registered += 1;
+            } else {
+                registered += reconcile_private_paths(executor.clone(), vec![resolved]).await?;
+            }
         }
-        registered += reconcile_private_paths(executor.clone(), paths).await?;
         after = value["next"].as_str().map(str::to_owned);
         let checkpoint = after.as_ref().map(|subject| format!("legacy:{subject}"));
         executor.write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
@@ -422,6 +442,161 @@ async fn reconcile_legacy_reference_pass(executor: &crate::owl::DbExecutor, mut 
         if after.is_none() { break; }
     }
     Ok(registered)
+}
+
+/// Move one linked private WhatsApp file from the legacy Documents tree to
+/// app-local storage. The ontology locator changes only after a verified,
+/// durable destination exists; the legacy copy is removed only after readback.
+async fn migrate_legacy_private_file(
+    executor: &crate::owl::DbExecutor,
+    file_iri: String,
+    stored_path: String,
+    expected_hash: Option<String>,
+    expected_size: Option<u64>,
+) -> Result<(), String> {
+    let source = crate::paths::resolve_path(&stored_path);
+    let Some((root, filename)) = crate::paths::legacy_whatsapp_private_file(&source) else {
+        return Err("Legacy private file location is invalid".into());
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)] {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut source_file = options.open(&source).map_err(|_| "Legacy private file cannot be opened")?;
+    let lease = begin_internal_publish(&source_file)?;
+    #[cfg(unix)] {
+        use std::os::unix::fs::MetadataExt;
+        let opened = source_file.metadata().map_err(|_| "Legacy private file identity unavailable")?;
+        let at_path = std::fs::symlink_metadata(&source).map_err(|_| "Legacy private file identity unavailable")?;
+        if !at_path.file_type().is_file() || opened.dev() != at_path.dev() || opened.ino() != at_path.ino() {
+            return Err("Legacy private file changed during migration".into());
+        }
+    }
+    let mut source_bytes = Vec::new();
+    std::io::Read::read_to_end(&mut source_file, &mut source_bytes)
+        .map_err(|_| "Legacy private file cannot be read")?;
+    let digest = crate::files::sha256_hex(&source_bytes);
+    let size = source_bytes.len() as u64;
+    if expected_hash.as_deref().is_some_and(|expected| expected != digest)
+        || expected_size.is_some_and(|expected| expected != size)
+    {
+        return Err("Legacy private file integrity mismatch".into());
+    }
+
+    let target_dir = crate::paths::ensure_whatsapp_private_dir(root)?;
+    #[cfg(unix)] {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        match std::fs::DirBuilder::new().mode(0o700).create(&target_dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err("New private file directory unavailable".into()),
+        }
+        let metadata = std::fs::symlink_metadata(&target_dir).map_err(|_| "New private file directory unavailable")?;
+        if !metadata.file_type().is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+            return Err("New private file directory is not private".into());
+        }
+    }
+    let target = target_dir.join(filename);
+    if target.exists() {
+        verify_private_copy(&target, &digest, size)?;
+    } else {
+        let cache_dir = crate::paths::ensure_whatsapp_staging_dir()?;
+        let cache_stage = cache_dir.join(format!("migration-{}", uuid::Uuid::new_v4()));
+        let temporary = target_dir.join(format!(".publish-{}", uuid::Uuid::new_v4()));
+        let publish = (|| -> Result<(), String> {
+            use std::io::Write;
+            let mut cache_options = std::fs::OpenOptions::new();
+            cache_options.write(true).create_new(true);
+            #[cfg(unix)] {
+                use std::os::unix::fs::OpenOptionsExt;
+                cache_options.mode(0o600);
+            }
+            let mut cache_file = cache_options.open(&cache_stage)
+                .map_err(|_| "Private migration cache staging failed")?;
+            cache_file.write_all(&source_bytes).map_err(|_| "Private migration cache write failed")?;
+            cache_file.sync_all().map_err(|_| "Private migration cache sync failed")?;
+            verify_private_copy(&cache_stage, &digest, size)?;
+            let mut create = std::fs::OpenOptions::new();
+            create.write(true).create_new(true);
+            #[cfg(unix)] {
+                use std::os::unix::fs::OpenOptionsExt;
+                create.mode(0o600);
+            }
+            let mut out = create.open(&temporary).map_err(|_| "Private migration staging failed")?;
+            let mut cache_source = std::fs::File::open(&cache_stage).map_err(|_| "Private migration cache unavailable")?;
+            std::io::copy(&mut cache_source, &mut out).map_err(|_| "Private migration copy failed")?;
+            out.sync_all().map_err(|_| "Private migration sync failed")?;
+            verify_private_copy(&temporary, &digest, size)?;
+            match std::fs::hard_link(&temporary, &target) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => verify_private_copy(&target, &digest, size)?,
+                Err(_) => return Err("Private migration publication failed".into()),
+            }
+            std::fs::remove_file(&temporary).map_err(|_| "Private migration staging cleanup failed")?;
+            std::fs::File::open(&target_dir).and_then(|directory| directory.sync_all()).map_err(|_| "Private migration directory sync failed")?;
+            Ok(())
+        })();
+        if publish.is_err() { let _ = std::fs::remove_file(&temporary); }
+        let _ = std::fs::remove_file(&cache_stage);
+        publish?;
+    }
+    let locator = crate::paths::to_portable_path(&target);
+    let update_iri = file_iri.clone();
+    let update_locator = locator.clone();
+    let update_hash = digest.clone();
+    executor.write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
+        crate::owl::with_transaction(conn, |conn| {
+            let file = crate::owl::Individual::new(&update_iri);
+            let current = crate::owl::get_literal_property(conn, &update_iri, "foundation:filePath").map_err(|error| error.to_string())?;
+            if current.as_deref() != Some(stored_path.as_str()) && current.as_deref() != Some(update_locator.as_str()) {
+                return Err("Private file locator changed during migration".into());
+            }
+            if current.as_deref() != Some(update_locator.as_str()) {
+                file.replace_property_literals(conn, "foundation:filePath", vec![crate::owl::Object::Literal { value: update_locator.clone(), datatype: Some("xsd:anyURI".into()), language: None }], "whatsapp_private_file_migration").map_err(|error| error.to_string())?;
+            }
+            let hash = crate::owl::get_literal_property(conn, &update_iri, "foundation:fileHash").map_err(|error| error.to_string())?;
+            if hash.as_deref().is_some_and(|stored| stored != update_hash) { return Err("Private file hash changed during migration".into()); }
+            if hash.is_none() {
+                file.add_property(conn, "foundation:fileHash", vec![crate::owl::Object::Literal { value: update_hash.clone(), datatype: Some("xsd:string".into()), language: None }], "whatsapp_private_file_migration").map_err(|error| error.to_string())?;
+            }
+            if crate::owl::get_literal_property(conn, &update_iri, "foundation:fileSize").map_err(|error| error.to_string())?.is_none() {
+                file.add_property(conn, "foundation:fileSize", vec![crate::owl::Object::Integer(size as i64)], "whatsapp_private_file_migration").map_err(|error| error.to_string())?;
+            }
+            Ok(String::new())
+        })
+    }).await?;
+    let readback_iri = file_iri.clone();
+    let readback_locator = locator.clone();
+    let confirmed = executor.read(move |conn| {
+        Ok(crate::owl::get_literal_property(conn, &readback_iri, "foundation:filePath").map_err(|error| error.to_string())?.as_deref() == Some(readback_locator.as_str()))
+    }).await?;
+    if !confirmed { return Err("Private file migration readback failed".into()); }
+    // Publisher lease prevents new readers of the old inode, and its acquisition
+    // already waited until existing leases had drained.
+    if std::fs::remove_file(&source).is_err() {
+        crate::commands::log_backend("warn", "[FILE-PROTECTION] Verified legacy WhatsApp copy could not be removed after locator readback");
+    }
+    drop(lease);
+    drop(source_file);
+    Ok(())
+}
+
+fn verify_private_copy(path: &std::path::Path, expected_hash: &str, expected_size: u64) -> Result<(), String> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| "Private migration target unavailable")?;
+    if !metadata.file_type().is_file() || metadata.len() != expected_size {
+        return Err("Private migration target integrity mismatch".into());
+    }
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 { return Err("Private migration target permissions invalid".into()); }
+    }
+    let bytes = std::fs::read(path).map_err(|_| "Private migration target cannot be read")?;
+    if crate::files::sha256_hex(&bytes) != expected_hash {
+        return Err("Private migration target integrity mismatch".into());
+    }
+    Ok(())
 }
 
 pub fn start_reconciliation(executor: crate::owl::DbExecutor) {
@@ -587,7 +762,7 @@ mod tests {
         assert!(!references_reserved_mutation(&serde_json::json!({"iri": "foundation:File_1", "property_iri": "rdfs:label"})));
     }
     #[test]
-    fn reader_and_publisher_are_exclusive_per_inode_and_epoch() {
+    fn reader_and_publisher_are_exclusive_per_inode_without_global_false_conflicts() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let epoch = read_epoch().unwrap();
         let reader = begin_file_read(file.as_file(), epoch).unwrap();
@@ -597,8 +772,13 @@ mod tests {
         assert!(begin_file_read(file.as_file(), epoch).is_err());
         assert!(begin_internal_publish(file.as_file()).is_err());
         drop(publisher);
-        assert!(begin_file_read(file.as_file(), epoch).is_err());
-        assert!(begin_file_read(file.as_file(), read_epoch().unwrap()).is_ok());
+        assert!(begin_file_read(file.as_file(), epoch).is_ok());
+
+        let other = tempfile::NamedTempFile::new().unwrap();
+        let stale_epoch = read_epoch().unwrap();
+        let unrelated_publisher = begin_internal_publish(other.as_file()).unwrap();
+        drop(unrelated_publisher);
+        assert!(begin_file_read(file.as_file(), stale_epoch).is_ok());
     }
 
     #[test]

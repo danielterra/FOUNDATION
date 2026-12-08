@@ -11,7 +11,23 @@ mod namespaces;
 // existing `crate::eavto`, `crate::search`, etc. references continue to resolve.
 pub use foundation_core::diagnostics;
 pub use foundation_core::eavto;
-pub use foundation_core::paths;
+pub mod paths {
+    pub use foundation_core::paths::{attachments_dir, foundation_dir, inbox_dir, set_foundation_dir};
+    pub use crate::private_paths::{
+        ensure_private_directory, ensure_whatsapp_private_dir, ensure_whatsapp_staging_dir,
+        is_whatsapp_private_path, legacy_whatsapp_private_file, whatsapp_private_dir,
+        whatsapp_private_roots, whatsapp_staging_dir,
+    };
+
+    pub fn resolve_path(stored: &str) -> std::path::PathBuf {
+        crate::private_paths::resolve_path(stored)
+    }
+
+    pub fn to_portable_path(path: &std::path::Path) -> String {
+        crate::private_paths::to_portable_path(path)
+    }
+}
+mod private_paths;
 pub use foundation_core::search;
 
 // `owl` is declared as a local module because the app crate adds two

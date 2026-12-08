@@ -1102,6 +1102,12 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
         }
     });
     startup_tasks.set(deferred_startup).await;
+    // Start the existing background setup future as soon as the database and
+    // its executor are ready. `start` only schedules the task and returns;
+    // cleanup, search setup, session restoration, and the RAW worker all run
+    // asynchronously while the UI continues initializing. The UI's later
+    // start request remains safe because StartupTasksState is idempotent.
+    startup_tasks.start().await?;
     Ok(())
 }
 

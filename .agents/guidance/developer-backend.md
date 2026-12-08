@@ -12,6 +12,8 @@ Read before changing Rust/Tauri, ontology commands, storage, or platform integra
 
 ### Refactor requests
 
+- For sandbox work, run read-only inspections and isolated, reversible probes promptly without unnecessary approval rounds. Reserve decision handoffs for destructive or irreversible operations, or material changes to semantics, security, or migrations.
+
 - When a request is only a refactor/performance goal and its cause or scope is unknown, do not begin production implementation. Support evidence-only diagnosis with code inspection and focused tests/benchmarks or isolated non-shipping probes; report a measured baseline, reproducible cause, affected code, constraints, and options. Start implementation only after the primary agent records the clarified Feature/User Story/AC scope and plan.
 - Once assigned approved scope, investigate and fix routine issues within it. Escalate only a material scope, data, security, migration, or contract change.
 

@@ -349,8 +349,23 @@ mod tests {
             assert_eq!(iri(one(conn, &target, "foundation:whatsappRawRecoveryAnchor", snapshot)?)?, original_anchor);
             assert_eq!(text(one(conn, &attempt, "foundation:whatsappRawAttemptState", snapshot)?)?, "page_observed");
             let snapshot = crate::owl::current_snapshot_tx(conn).map_err(|e| e.to_string())?;
+            let no_progress = apply_raw_delivery(conn, &attempt, &request_copy, &target, &old_scope, "foundation:RawFixtureRecord", "foundation:RawDeliveryFixtureJob", Some(vec![("/2/0".into(), "foundation:RawFixtureEvent".into())]), snapshot)?;
+            assert_eq!(no_progress, (false, false));
+            let snapshot = crate::owl::current_snapshot_tx(conn).map_err(|e| e.to_string())?;
+            assert_eq!(text(one(conn, &target, "foundation:whatsappRawRecoveryState", snapshot)?)?, "inconclusive");
+            Ok(String::new())
+        })).await.unwrap();
+        start_attempt(&executor, scope_a.clone(), request.clone(), "attempt-after-observed-no-progress".into()).await.unwrap();
+        let old_scope = scope_a.clone();
+        let request_copy = request.clone();
+        executor.write(move |conn| crate::owl::with_transaction(conn, |conn| {
+            let snapshot = crate::owl::current_snapshot_tx(conn).map_err(|e| e.to_string())?;
+            let target = checkpoint_iri(&old_scope, "fixture@s.whatsapp.net");
+            let attempt = iri(one(conn, &request_copy, "foundation:whatsappRawRequestLastAttempt", snapshot)?)?;
+            assert_eq!(text(one(conn, &attempt, "foundation:whatsappRawAttemptState", snapshot)?)?, "sending_uncertain");
+            assert_eq!(text(one(conn, &request_copy, "foundation:whatsappRawRequestState", snapshot)?)?, "sending_uncertain");
             let complete = apply_raw_delivery(conn, &attempt, &request_copy, &target, &old_scope, "foundation:RawFixtureRecord", "foundation:RawDeliveryFixtureJob", Some(vec![("/2/1".into(), "foundation:RawOlderFixtureEvent".into())]), snapshot)?;
-            assert_eq!(complete, (false, true));
+            assert_eq!(complete, (true, true));
             // Restore the occupied fixture slot for the capacity assertions below.
             crate::owl::Individual::new(&attempt).add_property(conn, "foundation:whatsappRawAttemptState", vec![literal("sending_uncertain".into())], ORIGIN).map_err(|e| e.to_string())?;
             let slot = crate::whatsapp_store::stable_iri("WhatsAppRawTransportSlot", &format!("{}\0{}", crate::core_ontology::whatsapp::SESSION_IRI, 0));
@@ -413,7 +428,10 @@ mod tests {
             backlog_cursor = next;
             if backlog_cursor.is_none() { break; }
         }
-        assert_eq!(backlog_requests.len(), 4, "prepared rows must not hide or duplicate retry candidates");
+        // The original request is no longer current after the replay advances
+        // its recovery anchor; only the three capacity-limited requests remain
+        // eligible for retry. Prepared-only rows are deliberately excluded.
+        assert_eq!(backlog_requests.len(), 3, "stale and prepared rows must not hide or duplicate retry candidates");
         let stale_request = fifth_request.clone();
         let (stale_target, original_anchor) = executor.write(move |conn| crate::owl::with_transaction(conn, |conn| {
             let snapshot = crate::owl::current_snapshot_tx(conn).map_err(|e| e.to_string())?;
@@ -459,20 +477,41 @@ mod tests {
         assert!(still_assigned, "late response released a newer attempt's slot");
         let backlog_scope = scope_a.clone();
         executor.write(move |conn| crate::owl::with_transaction(conn, |conn| {
-            let target = checkpoint_iri(&backlog_scope, "fixture@s.whatsapp.net");
             for index in 0..3 {
-                let request = crate::owl::Individual::new(format!("foundation:BacklogFixture{index}"));
-                request.assert_without_icon(conn, "foundation:WhatsAppRawHistoryRecoveryRequest", "Pedido anterior", ORIGIN).map_err(|e| e.to_string())?;
+                let chat = format!("backlog{index}@s.whatsapp.net");
+                let event = crate::owl::Individual::new(format!("foundation:RawBacklogFixture{index}"));
+                event.assert_without_icon(conn, "foundation:WhatsAppRawEvent", "Evento anterior", ORIGIN).map_err(|e| e.to_string())?;
                 for (property, value) in [
                     ("foundation:hasStatus", Object::Iri("foundation:Pending".into())),
-                    ("foundation:whatsappRawRequestTarget", Object::Iri(target.clone())),
-                    ("foundation:whatsappRawRequestAnchor", Object::Iri("foundation:RawFixtureEvent".into())),
-                    ("foundation:whatsappRawRequestId", literal(format!("backlog-id-{index}"))),
-                    ("foundation:whatsappRawRequestState", literal("inconclusive".into())),
-                ] { request.add_property(conn, property, vec![value], ORIGIN).map_err(|e| e.to_string())?; }
+                    ("foundation:whatsappRawEventSession", Object::Iri(crate::core_ontology::whatsapp::SESSION_IRI.into())),
+                    ("foundation:whatsappRawEventScope", Object::Iri(backlog_scope.clone())),
+                    ("foundation:whatsappRawEventSourceRecord", Object::Iri("foundation:RawFixtureRecord".into())),
+                    ("foundation:whatsappRawEventPath", literal(format!("/3/{index}"))),
+                    ("foundation:whatsappRawEventLocatorVersion", literal("1".into())),
+                    ("foundation:whatsappRawEventKind", literal("message".into())),
+                    ("foundation:whatsappRawEventChatKey", literal(chat)),
+                    ("foundation:whatsappRawEventMessageId", literal(format!("backlog-message-{index}"))),
+                    ("foundation:whatsappRawEventFromMe", Object::Boolean(false)),
+                    ("foundation:whatsappRawEventTimestampMs", Object::Integer(1_700_000_000_000)),
+                ] { event.add_property(conn, property, vec![value], ORIGIN).map_err(|e| e.to_string())?; }
             }
             Ok(String::new())
         })).await.unwrap();
+        let mut backlog_request_iris = Vec::new();
+        for index in 0..3 {
+            let chat = format!("backlog{index}@s.whatsapp.net");
+            upsert_anchor(&executor, crate::core_ontology::whatsapp::SESSION_IRI.into(), scope_a.clone(), chat.clone(), format!("foundation:RawBacklogFixture{index}")).await.unwrap();
+            let point = recovery_page(&executor, scope_a.clone(), None, None).await.unwrap().points.into_iter().find(|point| point.chat_key == chat).unwrap();
+            let request = prepare_request(&executor, scope_a.clone(), point, format!("backlog-id-{index}")).await.unwrap();
+            backlog_request_iris.push(request.clone());
+            let request_for_write = request.clone();
+            let target = checkpoint_iri(&scope_a, &chat);
+            executor.write(move |conn| crate::owl::with_transaction(conn, |conn| {
+                crate::owl::Individual::new(&target).replace_property_literals(conn, "foundation:whatsappRawRecoveryState", vec![literal("inconclusive".into())], ORIGIN).map_err(|e| e.to_string())?;
+                crate::owl::Individual::new(&request_for_write).replace_property_literals(conn, "foundation:whatsappRawRequestState", vec![literal("inconclusive".into())], ORIGIN).map_err(|e| e.to_string())?;
+                Ok(String::new())
+            })).await.unwrap();
+        }
         let (mut cursor, mut snapshot, mut found) = (None, None, Vec::new());
         loop {
             let (entries, tx, next, invalid) = list_backlog_page(&executor, scope_a.clone(), snapshot, cursor).await.unwrap();
@@ -482,7 +521,7 @@ mod tests {
             cursor = next;
             if cursor.is_none() { break; }
         }
-        for index in 0..3 { assert!(found.contains(&format!("foundation:BacklogFixture{index}"))); }
+        for request in backlog_request_iris { assert!(found.contains(&request)); }
     }
 }
 
@@ -570,12 +609,25 @@ async fn list_backlog_page(executor: &DbExecutor, lookup_scope: String, snapshot
         let mut resume = page.next_cursor.clone();
         for row in page.items {
             let entry = (|| -> Result<Option<(String, String, String, bool, i64)>, String> {
-                if !matches!(text(one(conn, &row.iri, "foundation:whatsappRawRequestState", page.snapshot_tx)?)?.as_str(), "inconclusive" | "sending_uncertain") { return Ok(None); }
+                let request_state = text(one(conn, &row.iri, "foundation:whatsappRawRequestState", page.snapshot_tx)?)?;
+                if !matches!(request_state.as_str(), "inconclusive" | "sending_uncertain") { return Ok(None); }
                 let target = iri(one(conn, &row.iri, "foundation:whatsappRawRequestTarget", page.snapshot_tx)?)?;
                 if iri(one(conn, &target, "foundation:whatsappRawRecoveryScope", page.snapshot_tx)?)? != lookup_scope { return Ok(None); }
+                let target_state = text(one(conn, &target, "foundation:whatsappRawRecoveryState", page.snapshot_tx)?)?;
+                let current_request = optional(conn, &target, "foundation:whatsappRawRecoveryCurrentRequest", page.snapshot_tx)?.map(iri).transpose()?;
+                if current_request.as_deref() != Some(row.iri.as_str()) { return Ok(None); }
+                let event = iri(one(conn, &row.iri, "foundation:whatsappRawRequestAnchor", page.snapshot_tx)?)?;
+                let target_anchor = iri(one(conn, &target, "foundation:whatsappRawRecoveryAnchor", page.snapshot_tx)?)?;
+                if target_anchor != event || (request_state == "inconclusive" && target_state != "inconclusive") { return Ok(None); }
+                if let Some(last_attempt) = optional(conn, &row.iri, "foundation:whatsappRawRequestLastAttempt", page.snapshot_tx)?.map(iri).transpose()? {
+                    if text(one(conn, &last_attempt, "foundation:whatsappRawAttemptState", page.snapshot_tx)?)? == "page_observed"
+                        && target_state != "inconclusive"
+                    {
+                        return Ok(None);
+                    }
+                }
                 let session = iri(one(conn, &target, "foundation:whatsappRawRecoverySession", page.snapshot_tx)?)?;
                 let chat = text(one(conn, &target, "foundation:whatsappRawRecoveryChatKey", page.snapshot_tx)?)?;
-                let event = iri(one(conn, &row.iri, "foundation:whatsappRawRequestAnchor", page.snapshot_tx)?)?;
                 let (id, from_me, timestamp) = anchor(conn, &event, &session, &lookup_scope, &chat, page.snapshot_tx)?;
                 Ok(Some((row.iri.clone(), chat, id, from_me, timestamp)))
             })();
@@ -598,7 +650,21 @@ pub(crate) async fn retry_backlog_page(executor: &DbExecutor, client: &Arc<whats
     for (request, chat, message_id, from_me, timestamp) in requests {
         let jid = match whatsapp_rust::Jid::from_str(&chat) { Ok(jid) => jid, Err(_) => { waiting_or_inconclusive += 1; continue; } };
         let attempt_id = client.generate_message_id();
-        if start_attempt(executor, scope.clone(), request, attempt_id.clone()).await.is_err() { waiting_or_inconclusive += 1; continue; }
+        if let Err(error) = start_attempt(executor, scope.clone(), request.clone(), attempt_id.clone()).await {
+            let reason = match error.as_str() {
+                "RAW page processing is still pending" => "page_processing_pending",
+                "RAW attempt is not yet eligible" => "retry_backoff",
+                "RAW request no longer current" | "RAW request anchor changed" => "request_stale",
+                "RAW request scope changed" => "account_scope_changed",
+                _ => "attempt_validation_failed",
+            };
+            crate::commands::log_backend(
+                "warn",
+                &format!("[whatsapp] RAW history retry not started request={request} attempt={attempt_id} reason={reason} error={error}"),
+            );
+            waiting_or_inconclusive += 1;
+            continue;
+        }
         if authenticated_scope(executor, client).await? != scope { return Err("WhatsApp account changed".into()); }
         match client.fetch_message_history_with_id(&jid, &message_id, from_me, timestamp, 100, &attempt_id).await {
             Ok(()) => sent += 1,
@@ -667,11 +733,12 @@ async fn start_attempt_with_policy(executor: &DbExecutor, scope: String, request
         let snapshot = crate::owl::current_snapshot_tx(conn).map_err(|e| e.to_string())?;
         let target = iri(one(conn, &request, "foundation:whatsappRawRequestTarget", snapshot)?)?;
         if iri(one(conn, &target, "foundation:whatsappRawRecoveryScope", snapshot)?)? != scope { return Err("RAW request scope changed".into()); }
-        let state = text(one(conn, &request, "foundation:whatsappRawRequestState", snapshot)?)?;
-        if prepared_only && state != "prepared" { return Err("RAW request is not prepared".into()); }
-        if !matches!(state.as_str(), "prepared" | "sending_uncertain" | "inconclusive") { return Err("RAW request cannot be sent".into()); }
-        if state != "inconclusive" && iri(one(conn, &target, "foundation:whatsappRawRecoveryCurrentRequest", snapshot)?)? != request { return Err("RAW request no longer current".into()); }
-        if state != "inconclusive" && iri(one(conn, &target, "foundation:whatsappRawRecoveryAnchor", snapshot)?)? != iri(one(conn, &request, "foundation:whatsappRawRequestAnchor", snapshot)?)? { return Err("RAW request anchor changed".into()); }
+        let request_state = text(one(conn, &request, "foundation:whatsappRawRequestState", snapshot)?)?;
+        if prepared_only && request_state != "prepared" { return Err("RAW request is not prepared".into()); }
+        if !matches!(request_state.as_str(), "prepared" | "sending_uncertain" | "inconclusive") { return Err("RAW request cannot be sent".into()); }
+        let target_state = text(one(conn, &target, "foundation:whatsappRawRecoveryState", snapshot)?)?;
+        if request_state != "inconclusive" && iri(one(conn, &target, "foundation:whatsappRawRecoveryCurrentRequest", snapshot)?)? != request { return Err("RAW request no longer current".into()); }
+        if request_state != "inconclusive" && iri(one(conn, &target, "foundation:whatsappRawRecoveryAnchor", snapshot)?)? != iri(one(conn, &request, "foundation:whatsappRawRequestAnchor", snapshot)?)? { return Err("RAW request anchor changed".into()); }
         let now = chrono::Utc::now();
         let mut ordinal = 1i64;
         if let Some(last) = optional(conn, &request, "foundation:whatsappRawRequestLastAttempt", snapshot)? {
@@ -683,13 +750,23 @@ async fn start_attempt_with_policy(executor: &DbExecutor, scope: String, request
                 _ => return Err("Invalid RAW attempt ordinal".into()),
             };
             ordinal = old_ordinal.checked_add(1).ok_or("RAW attempt ordinal overflow")?;
-            let state = text(one(conn, &last, "foundation:whatsappRawAttemptState", snapshot)?)?;
-            if state == "page_observed" { return Err("RAW page processing is still pending".into()); }
-            if state == "sending_uncertain" {
+            let last_state = text(one(conn, &last, "foundation:whatsappRawAttemptState", snapshot)?)?;
+            // A correlated page can be durably observed without advancing this
+            // conversation's oldest-message anchor. Retry only if the target is
+            // explicitly inconclusive and still points to this request/anchor.
+            if last_state == "page_observed" {
+                if target_state != "inconclusive"
+                    || iri(one(conn, &target, "foundation:whatsappRawRecoveryCurrentRequest", snapshot)?)? != request
+                    || iri(one(conn, &target, "foundation:whatsappRawRecoveryAnchor", snapshot)?)? != iri(one(conn, &request, "foundation:whatsappRawRequestAnchor", snapshot)?)?
+                {
+                    return Err("RAW page processing is still pending".into());
+                }
+            }
+            if last_state == "sending_uncertain" {
                 let until = one(conn, &last, "foundation:whatsappRawAttemptNotBefore", snapshot)?;
                 let time = match until { Object::DateTime(value) => value, Object::Literal { value, datatype: Some(datatype), .. } if datatype == "xsd:dateTime" => value, _ => return Err("Invalid RAW retry time".into()) };
                 if chrono::DateTime::parse_from_rfc3339(&time).map_err(|_| "Invalid RAW retry time")?.with_timezone(&chrono::Utc) > now { return Err("RAW attempt is not yet eligible".into()); }
-            } else if state != "expired" { return Err("Unknown RAW attempt state".into()); }
+            } else if !matches!(last_state.as_str(), "expired" | "page_observed") { return Err("Unknown RAW attempt state".into()); }
         }
         let ids = vec!["foundation:whatsappRawRequestId".into(), "foundation:whatsappRawAttemptId".into()];
         if crate::owl::any_historical_lexical_value_as_of(conn, &ids, &attempt_id, snapshot).map_err(|e| e.to_string())? { return Err("RAW history attempt id reused".into()); }
@@ -711,7 +788,7 @@ async fn start_attempt_with_policy(executor: &DbExecutor, scope: String, request
         ] { item.add_property(conn, property, vec![value], ORIGIN).map_err(|e| e.to_string())?; }
         crate::owl::Individual::new(&request).add_property(conn, "foundation:whatsappRawRequestLastAttempt", vec![Object::Iri(attempt.clone())], ORIGIN).map_err(|e| e.to_string())?;
         crate::owl::Individual::new(&slot).add_property(conn, "foundation:whatsappRawTransportSlotAttempt", vec![Object::Iri(attempt)], ORIGIN).map_err(|e| e.to_string())?;
-        if state != "inconclusive" { crate::owl::Individual::new(&request).add_property(conn, "foundation:whatsappRawRequestState", vec![literal("sending_uncertain".into())], ORIGIN).map_err(|e| e.to_string())?; }
+        if request_state != "inconclusive" { crate::owl::Individual::new(&request).add_property(conn, "foundation:whatsappRawRequestState", vec![literal("sending_uncertain".into())], ORIGIN).map_err(|e| e.to_string())?; }
         Ok(String::new())
     })).await.map(|_| ())
 }

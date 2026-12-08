@@ -150,10 +150,9 @@ impl OpenAIResponsesProvider {
                                 "type":"function_call", "call_id":id, "name":name,
                                 "arguments":arguments.to_string()
                             })),
-                            ContentBlock::ToolResult { tool_use_id, content, is_error: _ } => input.push(json!({
-                                "type":"function_call_output", "call_id":tool_use_id,
-                                "output": content
-                            })),
+                            ContentBlock::ToolResult { tool_use_id, content, is_error: _ } => {
+                                input.push(response_function_call_output(tool_use_id, content))
+                            }
                             ContentBlock::Image { source } => input.push(json!({
                                 "role": message.role,
                                 "content": [{"type":"input_image", "image_url":format!("data:{};base64,{}", source.media_type, source.data)}]
@@ -373,11 +372,46 @@ impl OpenAIResponsesProvider {
     }
 }
 
+/// Preserve arrays as Responses multimodal output only when every entry is a
+/// supported, explicitly typed block. Tool results often contain JSON arrays
+/// as ordinary data (for example, a list of ontology widgets); passing those
+/// arrays through as content blocks makes the API reject objects without `type`.
+fn response_tool_output(content: &Value) -> Value {
+    let Value::Array(parts) = content else {
+        return content.clone();
+    };
+
+    let is_multimodal_output = !parts.is_empty()
+        && parts.iter().all(|part| {
+            matches!(
+                part.get("type").and_then(Value::as_str),
+                Some("input_text" | "input_image" | "input_file")
+            )
+        });
+
+    if is_multimodal_output {
+        content.clone()
+    } else {
+        Value::String(content.to_string())
+    }
+}
+
+fn response_function_call_output(call_id: &str, content: &Value) -> Value {
+    json!({
+        "type": "function_call_output",
+        "call_id": call_id,
+        "output": response_tool_output(content)
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{OpenAIResponsesProvider, ResponseStreamAccumulator, StreamEvent};
+    use super::{
+        response_function_call_output, response_tool_output, OpenAIResponsesProvider,
+        ResponseStreamAccumulator, StreamEvent,
+    };
     use crate::ai::{ChatMessage, GenerateRequest};
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     fn request() -> GenerateRequest {
         GenerateRequest {
@@ -407,28 +441,40 @@ mod tests {
 
     #[test]
     fn function_call_output_preserves_multimodal_content_arrays() {
-        let provider = OpenAIResponsesProvider::new("token".into(), "model".into(), 30);
-        let mut request = request();
-        request.messages = vec![ChatMessage {
-            role: "user".into(),
-            content: crate::ai::providers::MessageContent::ContentBlocks(vec![
-                crate::ai::providers::ContentBlock::ToolResult {
-                    tool_use_id: "call-read-image".into(),
-                    content: json!([
-                        {"type":"input_text", "text":"Profile photo"},
-                        {"type":"input_image", "image_url":"data:image/png;base64,aGVsbG8="}
-                    ]),
-                    is_error: Some(false),
-                },
-            ]),
-        }];
+        let content = json!([
+            {"type":"input_text", "text":"Profile photo"},
+            {"type":"input_image", "image_url":"data:image/png;base64,aGVsbG8="}
+        ]);
+        let output = response_function_call_output("call-read-image", &content);
 
-        let body = provider.request_body(&request).unwrap();
-        assert_eq!(body["input"][0]["type"], "function_call_output");
-        assert_eq!(body["input"][0]["output"][1]["type"], "input_image");
+        assert_eq!(output["type"], "function_call_output");
+        assert_eq!(output["output"][1]["type"], "input_image");
         assert_eq!(
-            body["input"][0]["output"][1]["image_url"],
+            output["output"][1]["image_url"],
             "data:image/png;base64,aGVsbG8="
+        );
+    }
+
+    #[test]
+    fn function_call_output_keeps_plain_json_arrays_as_text() {
+        let tool_result = json!([
+            {"entity_iri":"foundation:WhatsAppSession_local","widget_type":"whatsapp_hub"}
+        ]);
+        let output = response_function_call_output("call-list-widgets", &tool_result);
+
+        assert_eq!(output["type"], "function_call_output");
+        assert_eq!(output["call_id"], "call-list-widgets");
+        assert_eq!(output["output"], tool_result.to_string());
+        assert!(output["output"].is_string());
+    }
+
+    #[test]
+    fn function_call_output_falls_back_for_unrecognized_block_types() {
+        let value = json!([{"type":"ontology_entity","iri":"foundation:Person_1"}]);
+
+        assert_eq!(
+            response_tool_output(&value),
+            Value::String(value.to_string())
         );
     }
 

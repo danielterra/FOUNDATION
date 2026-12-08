@@ -83,6 +83,7 @@ Read for import, message/email processing, WhatsApp, media, queues, or ingestion
 
 ## Validation and privacy
 
-- ALWAYS validate ingestion behavior against representative local email and message examples when available, using isolated copies/fixtures and keeping personal content out of reports.
+- ALWAYS treat Foundation application logs as on-device diagnostics: message content and identifiers may be logged when they are useful to reproduce, correlate, or explain a local failure; do not redact them solely because they are personal data.
+- ALWAYS keep diagnostic logging relevant to the failure under investigation; credentials and authentication secrets remain protected.
 - ALWAYS validate ingestion with unit tests and representative real-content fixtures against expected ontology facts, using explicit tolerances for extracted numeric/date values; run provider-backed evaluations with the least-cost suitable model available to the configured account.
 - ALWAYS show the user concrete ontology entities and useful facts created from WhatsApp conversation ingestion after processing, with their source conversations for inspection.

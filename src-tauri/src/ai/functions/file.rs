@@ -46,7 +46,10 @@ fn is_internal_file(conn: &Connection, file_iri: &str, path: &std::path::Path) -
             return Ok(true);
         }
     }
-    let internal_dir = canonical.components().any(|component| {
+    let internal_dir = crate::paths::whatsapp_private_roots()
+        .iter()
+        .any(|root| crate::paths::is_whatsapp_private_path(&canonical, root))
+        || canonical.components().any(|component| {
         matches!(component.as_os_str().to_str(), Some("whatsapp_history_raw" | "whatsapp_history_notifications" | "whatsapp_inbound_envelopes" | "whatsapp_quoted_snapshots"))
     });
     let internal_name = canonical.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
