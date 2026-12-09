@@ -223,6 +223,19 @@ pub(crate) fn search_with_candidates(
     } = args.into();
     let entity_type_filter = args.get("type").and_then(Value::as_str);
 
+    // Generic agent search must not reveal whether an entity matches a secret
+    // literal. Resolve this once per request and fail closed if configuration
+    // is malformed.
+    let secret_properties = match crate::core_ontology::property_configuration::secret_property_iris(conn) {
+        Ok(properties) => properties,
+        Err(error) => return ToolResult {
+            success: false,
+            result: None,
+            error: Some(format!("Secret-property configuration is unavailable: {error}")),
+            concept: None,
+        },
+    };
+
     let filters_owned: Option<Vec<(String, String, String)>> =
         args.get("filters").and_then(|v| v.as_array()).map(|arr| {
             arr.iter()
@@ -265,6 +278,15 @@ pub(crate) fn search_with_candidates(
 
     let filters_ref: Option<&[(String, String, String)]> = filters_owned.as_deref();
 
+    if filters_ref.is_some_and(|filters| filters.iter().any(|(property, _, _)| secret_properties.contains(property))) {
+        return ToolResult {
+            success: false,
+            result: None,
+            error: Some("Secret properties are unavailable as search filters".into()),
+            concept: None,
+        };
+    }
+
     match crate::core_ontology::search::search_with_candidates(
         conn,
         &tokens,
@@ -285,6 +307,28 @@ pub(crate) fn search_with_candidates(
                 } else if let Some(pos) = results.iter().position(|r| r.id == hit.id) {
                     let hit = results.remove(pos);
                     results.insert(0, hit);
+                }
+            }
+            if !tokens.is_empty() {
+                let mut secret_matches_removed = false;
+                results.retain(|result| {
+                    let matched_secret_property = result.matched_properties.iter().any(|matched| {
+                        matched.get("detail_iri")
+                            .and_then(Value::as_str)
+                            .is_some_and(|property| secret_properties.contains(property))
+                    });
+                    if matched_secret_property {
+                        secret_matches_removed = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if secret_matches_removed {
+                    // Search totals can include secret-only matches from the
+                    // full-text index. When redacting any such match, expose
+                    // only the bounded public result count for this page.
+                    total = results.len();
                 }
             }
             let entities: Vec<serde_json::Value> = results
@@ -347,6 +391,16 @@ pub fn read_property_page(conn: &Connection, args: &Value) -> ToolResult {
     };
     if is_internal_payload_property(property_iri) {
         return internal_property_unavailable();
+    }
+    match crate::core_ontology::property_configuration::secret_property_iris(conn) {
+        Ok(properties) if properties.contains(property_iri) => return secret_property_unavailable(),
+        Ok(_) => {}
+        Err(error) => return ToolResult {
+            success: false,
+            result: None,
+            error: Some(format!("Secret-property configuration is unavailable: {error}")),
+            concept: None,
+        },
     }
 
     let page = args
@@ -579,6 +633,16 @@ fn describe_individual_property_page(conn: &Connection, args: &Value) -> ToolRes
     if is_internal_payload_property(property_iri) {
         return internal_property_unavailable();
     }
+    match crate::core_ontology::property_configuration::secret_property_iris(conn) {
+        Ok(properties) if properties.contains(property_iri) => return secret_property_unavailable(),
+        Ok(_) => {}
+        Err(error) => return ToolResult {
+            success: false,
+            result: None,
+            error: Some(format!("Secret-property configuration is unavailable: {error}")),
+            concept: None,
+        },
+    }
     if args.get("iris").is_some_and(|value| !value.is_null()) {
         return ToolResult {
             success: false,
@@ -704,6 +768,15 @@ fn internal_property_unavailable() -> ToolResult {
     }
 }
 
+fn secret_property_unavailable() -> ToolResult {
+    ToolResult {
+        success: false,
+        result: None,
+        error: Some("Secret property is unavailable through this generic agent read".into()),
+        concept: None,
+    }
+}
+
 fn describe_individual_one(conn: &Connection, args: &Value) -> ToolResult {
     let iri = match args
         .get("iri")
@@ -729,6 +802,7 @@ fn describe_individual_one(conn: &Connection, args: &Value) -> ToolResult {
     match (|| {
         let snapshot_tx =
             crate::owl::current_snapshot_tx(conn).map_err(crate::owl::OwlError::DatabaseError)?;
+        let secret_properties = crate::core_ontology::property_configuration::secret_property_iris(conn)?;
         const PROPERTY_PAGE_SIZE: usize = 5;
 
         let individual = Individual::get_with_property_page(
@@ -793,6 +867,9 @@ fn describe_individual_one(conn: &Connection, args: &Value) -> ToolResult {
         let mut seen_groups = std::collections::HashSet::new();
         let mut backlinks: Vec<serde_json::Value> = Vec::new();
         for b in &individual.backlinks {
+            if secret_properties.contains(&b.predicate) {
+                continue;
+            }
             let source_class = b
                 .source_class
                 .clone()
@@ -847,32 +924,50 @@ fn describe_individual_one(conn: &Connection, args: &Value) -> ToolResult {
         property_iris.dedup();
         let mut properties = Vec::new();
         for property_iri in property_iris {
-            let page = crate::owl::get_property_values_page(
-                conn,
-                iri,
-                &property_iri,
-                PROPERTY_PAGE_SIZE,
-                snapshot_tx,
-                None,
-            )
-            .map_err(crate::owl::OwlError::DatabaseError)?;
             let property = Property::get(conn, &property_iri).ok().flatten();
             let property_type = property
                 .as_ref()
                 .map(|value| value.classification().as_str())
                 .unwrap_or("value");
-            let mut entry = serde_json::json!({
-                "property": property_iri,
-                "propertyType": property_type,
-                "values": page.items.iter().map(|triple| describe_object_value(&triple.object)).collect::<Vec<_>>(),
-                "pagination": {
-                    "total": Option::<usize>::None,
-                    "loaded": page.items.len(),
-                    "has_more": page.has_more,
-                    "snapshot_tx": page.snapshot_tx,
-                    "cursor": page.next_cursor.as_ref().map(|cursor| describe_property_cursor(cursor, iri, &property_iri)),
-                },
-            });
+            let is_secret = secret_properties.contains(&property_iri);
+            let mut entry = if is_secret {
+                serde_json::json!({
+                    "property": property_iri,
+                    "propertyType": property_type,
+                    "values": [],
+                    "isSecret": true,
+                    "redacted": true,
+                    "pagination": {
+                        "total": Option::<usize>::None,
+                        "loaded": 0,
+                        "has_more": false,
+                        "snapshot_tx": snapshot_tx,
+                        "cursor": null,
+                    },
+                })
+            } else {
+                let page = crate::owl::get_property_values_page(
+                    conn,
+                    iri,
+                    &property_iri,
+                    PROPERTY_PAGE_SIZE,
+                    snapshot_tx,
+                    None,
+                )
+                .map_err(crate::owl::OwlError::DatabaseError)?;
+                serde_json::json!({
+                    "property": property_iri,
+                    "propertyType": property_type,
+                    "values": page.items.iter().map(|triple| describe_object_value(&triple.object)).collect::<Vec<_>>(),
+                    "pagination": {
+                        "total": Option::<usize>::None,
+                        "loaded": page.items.len(),
+                        "has_more": page.has_more,
+                        "snapshot_tx": page.snapshot_tx,
+                        "cursor": page.next_cursor.as_ref().map(|cursor| describe_property_cursor(cursor, iri, &property_iri)),
+                    },
+                })
+            };
             if let Some(unit) = property.as_ref().and_then(|value| value.unit.as_ref()) {
                 entry["unit"] = serde_json::json!(unit);
             }
@@ -886,7 +981,7 @@ fn describe_individual_one(conn: &Connection, args: &Value) -> ToolResult {
             let retracted_triples = Individual::get_retracted_properties(conn, iri)?;
             for triple in retracted_triples
                 .iter()
-                .filter(|triple| !is_internal_payload_property(&triple.predicate))
+                .filter(|triple| !is_internal_payload_property(&triple.predicate) && !secret_properties.contains(&triple.predicate))
             {
                 properties.push(serde_json::json!({
                     "property": triple.predicate,
@@ -900,20 +995,6 @@ fn describe_individual_one(conn: &Connection, args: &Value) -> ToolResult {
                         "cursor": null,
                     },
                 }));
-            }
-        }
-
-        if let Ok(secret_props) =
-            crate::core_ontology::property_configuration::secret_property_iris(conn)
-        {
-            for prop in &mut properties {
-                if prop
-                    .get("property")
-                    .and_then(Value::as_str)
-                    .is_some_and(|predicate| secret_props.contains(predicate))
-                {
-                    prop["isSecret"] = serde_json::json!(true);
-                }
             }
         }
 
@@ -2271,10 +2352,12 @@ mod property_page_tests {
         assert!(initial.success, "{:?}", initial.error);
         let initial_property = property(&initial, SECRET_PROPERTY);
         assert_eq!(initial_property["isSecret"], true);
-        assert_eq!(initial_property["values"][0]["value"], "secret-value-0");
+        assert_eq!(initial_property["redacted"], true);
+        assert_eq!(initial_property["values"], serde_json::json!([]));
         let pagination = &initial_property["pagination"];
-        assert_eq!(pagination["loaded"], 5);
-        assert_eq!(pagination["has_more"], true);
+        assert_eq!(pagination["loaded"], 0);
+        assert_eq!(pagination["has_more"], false);
+        assert!(pagination["cursor"].is_null());
         let continuation = describe_individual(
             &conn,
             &serde_json::json!({
@@ -2284,13 +2367,7 @@ mod property_page_tests {
                 "cursor": pagination["cursor"],
             }),
         );
-        assert!(continuation.success, "{:?}", continuation.error);
-        let continuation = continuation.result.unwrap();
-        assert_eq!(continuation["isSecret"], true);
-        assert_eq!(continuation["values"][0]["value"], "secret-value-5");
-        assert_eq!(continuation["values"][1]["value"], "secret-value-6");
-        assert_eq!(continuation["pagination"]["loaded"], 2);
-        assert_eq!(continuation["pagination"]["has_more"], false);
+        assert!(!continuation.success, "secret continuation must be rejected");
         let result = read_property_page(
             &conn,
             &serde_json::json!({
@@ -2300,8 +2377,7 @@ mod property_page_tests {
                 "page_size": 6,
             }),
         );
-        assert!(result.success, "{:?}", result.error);
-        assert_eq!(result.result.unwrap()["value"], "-value");
+        assert!(!result.success, "secret value page must be rejected");
         let always_secret = read_property_page(
             &conn,
             &serde_json::json!({
@@ -2309,11 +2385,7 @@ mod property_page_tests {
                 "property_iri": "foundation:credentialValue",
             }),
         );
-        assert!(always_secret.success, "{:?}", always_secret.error);
-        assert_eq!(
-            always_secret.result.unwrap()["value"],
-            "synthetic-credential-value"
-        );
+        assert!(!always_secret.success, "credential value page must be rejected");
         store::assert_triples(
             &mut conn,
             &[Triple::new(
@@ -2338,17 +2410,13 @@ mod property_page_tests {
                 "filters": [{"detail": SECRET_PROPERTY, "operator": "=", "value": "secret-value-0"}]
             }),
         );
-        assert!(filtered.success, "{:?}", filtered.error);
-        assert_eq!(
-            filtered.result.unwrap()["entities"][0]["id"],
-            SECRET_SUBJECT
-        );
+        assert!(!filtered.success, "secret filters must be rejected");
         let found = search(
             &conn,
             &serde_json::json!({"query":"secret-value-0", "class_iri":"owl:Thing"}),
         );
         assert!(found.success, "{:?}", found.error);
-        assert_eq!(found.result.unwrap()["entities"][0]["id"], SECRET_SUBJECT);
+        assert!(found.result.unwrap()["entities"].as_array().unwrap().is_empty());
         store::assert_triples(
             &mut conn,
             &[Triple::new(
@@ -2370,11 +2438,7 @@ mod property_page_tests {
                 "property_iri": "foundation:credentialValue",
             }),
         );
-        assert!(credential.success, "{:?}", credential.error);
-        assert_eq!(
-            credential.result.unwrap()["value"],
-            "synthetic-credential-value"
-        );
+        assert!(!credential.success, "malformed secret config must fail closed");
     }
 }
 
