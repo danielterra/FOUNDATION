@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -23,6 +23,7 @@ const WIRE_LIMITS: Limits = Limits {
     max_depth: 64,
     max_fields: 1_000_000,
 };
+static RAW_PROTOCOL_FAILURE_LOG_BUDGET: AtomicUsize = AtomicUsize::new(10);
 const IDLE_MIN: Duration = Duration::from_secs(5);
 const IDLE_MAX: Duration = Duration::from_secs(60);
 const TRANSFORM_PAGE_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
@@ -1192,17 +1193,32 @@ async fn run(
     let mut idle = IDLE_MIN;
     let mut capture_scan = CaptureScan::default();
     let mut call_page_cursor = None;
+    let mut capture_wake_pending = false;
     while !*finished.borrow() {
-        capture_scan.begin_pass();
+        if capture_scan.begin_pass(capture_wake_pending) {
+            capture_wake_pending = false;
+        }
         let result = tokio::select! {
             biased;
             _ = finished.changed() => break,
             result = async {
+                let cycle_started = std::time::Instant::now();
+                let call_discovery_started = std::time::Instant::now();
                 let call_index = discover_history_calls(live.executor, live.scope, &mut call_page_cursor).await;
+                let call_discovery_ms = call_discovery_started.elapsed().as_millis();
                 if call_index.is_err() {
                     crate::diagnostics::log_backend("warn", "[whatsapp] RAW call discovery will retry");
                 }
+                let scan_started = std::time::Instant::now();
                 let transformed = scan_supported(live.executor, live.account, live.scope, |_| true, Some((&live, &mut capture_scan)), Some(&app)).await?;
+                let scan_ms = scan_started.elapsed().as_millis();
+                let cycle_ms = cycle_started.elapsed().as_millis();
+                if call_discovery_ms >= 50 || cycle_ms >= 1_000 {
+                    crate::diagnostics::log_backend("info", &format!(
+                        "[whatsapp] RAW transformation cycle call_discovery_ms={call_discovery_ms} scan_ms={scan_ms} total_ms={cycle_ms} call_index_more={}",
+                        call_index.as_ref().copied().unwrap_or(false),
+                    ));
+                }
                 Ok::<_, String>(transformed || call_index.unwrap_or(false))
             } => result,
         };
@@ -1217,11 +1233,15 @@ async fn run(
                 idle = (idle * 2).min(IDLE_MAX);
             }
         }
-        tokio::select! {
+        let new_raw_arrived = tokio::select! {
             biased;
             _ = finished.changed() => break,
-            _ = wake.notified() => { idle = IDLE_MIN; }
-            _ = tokio::time::sleep(idle) => {}
+            _ = wake.notified() => true,
+            _ = tokio::time::sleep(idle) => false,
+        };
+        if new_raw_arrived {
+            capture_wake_pending = true;
+            idle = IDLE_MIN;
         }
     }
 }
@@ -1238,7 +1258,7 @@ pub(crate) async fn scan(
 // Compare a worker release with fewer recognizers to the current one using
 // the same stored bytes, including the durable outcomes left in the store.
 #[cfg(test)]
-pub(crate) async fn scan_before_control_support(
+pub(crate) async fn scan_before_conversation_support(
     executor: &DbExecutor,
     account: &str,
     scope: &str,
@@ -1247,7 +1267,11 @@ pub(crate) async fn scan_before_control_support(
         executor,
         account,
         scope,
-        |action| !matches!(action, Action::SkipOperational),
+        |action| match action {
+            Action::SkipOperational => false,
+            Action::Message(message, _, _) => message.payload_type != "conversation",
+            _ => true,
+        },
         None,
         None,
     )
@@ -1284,6 +1308,14 @@ async fn scan_supported(
     let mut candidate_scan_ms = 0u128;
     let mut action_ms = 0u128;
     let mut persistence_ms = 0u128;
+    let mut live_promotion_ms = 0u128;
+    let mut live_promotion_calls = 0usize;
+    let mut live_transform_ms = 0u128;
+    let mut live_transform_calls = 0usize;
+    let mut live_link_ms = 0u128;
+    let mut live_link_calls = 0usize;
+    let mut counter_schedule_ms = 0u128;
+    let mut counter_schedule_calls = 0usize;
     let mut source_reasons = BTreeMap::new();
     let mut deferred_reasons = BTreeMap::new();
     let mut source_kinds = BTreeMap::new();
@@ -1291,9 +1323,13 @@ async fn scan_supported(
     let mut next_report = std::time::Instant::now();
     let mut capture_progress = false;
     let mut raw_scan_done = false;
+    let scan_started = std::time::Instant::now();
     loop {
         if let Some((live, capture_scan)) = &mut live {
+            let promotion_started = std::time::Instant::now();
             capture_progress |= live.promote_page(capture_scan).await?;
+            live_promotion_ms += promotion_started.elapsed().as_millis();
+            live_promotion_calls += 1;
         }
         let (sources, next) = if raw_scan_done {
             (Vec::new(), None)
@@ -1323,23 +1359,39 @@ async fn scan_supported(
                     settled,
                 } => {
                     let event_for_count = event.clone();
-                    let result = match (settled, live.as_ref()) {
+                    let (result, elapsed_ms) = match (settled, live.as_ref()) {
                         (true, _) => {
-                            store::link_live_domain_transform(
+                            let started = std::time::Instant::now();
+                            let result = store::link_live_domain_transform(
                                 executor,
                                 event,
                                 job,
                                 scope.to_owned(),
                             )
-                            .await
+                            .await;
+                            (result, started.elapsed().as_millis())
                         }
-                        (false, Some((live, _))) => live.transform(event, job).await,
+                        (false, Some((live, _))) => {
+                            let started = std::time::Instant::now();
+                            let result = live.transform(event, job).await;
+                            (result, started.elapsed().as_millis())
+                        }
                         (false, None) => continue,
                     };
+                    if settled {
+                        live_link_ms += elapsed_ms;
+                        live_link_calls += 1;
+                    } else {
+                        live_transform_ms += elapsed_ms;
+                        live_transform_calls += 1;
+                    }
                     match result {
                         Ok(()) => {
                             transformed += 1;
+                            let counter_started = std::time::Instant::now();
                             schedule_import_scope_counts(app, executor, &event_for_count).await;
+                            counter_schedule_ms += counter_started.elapsed().as_millis();
+                            counter_schedule_calls += 1;
                         }
                         Err(error)
                             if error == "Live RAW output requires a different interpreter" =>
@@ -1445,6 +1497,14 @@ async fn scan_supported(
             action_ms += action_started.elapsed().as_millis();
             recognized += 1;
             let event_for_count = source.event.clone();
+            let event_for_diagnostic = source.event.clone();
+            let protocol_diagnostic = match &action {
+                Action::Protocol(effect) => Some((
+                    effect.protocol.r#type.map(|kind| format!("{kind:?}")),
+                    effect.protocol.key.as_option().is_some(),
+                )),
+                _ => None,
+            };
             let persist_started = std::time::Instant::now();
             let outcome = match action {
                 Action::Message(message, reactions, poll_votes) => {
@@ -1503,9 +1563,28 @@ async fn scan_supported(
             match outcome {
                 Ok(()) => {
                     transformed += 1;
+                    let counter_started = std::time::Instant::now();
                     schedule_import_scope_counts(app, executor, &event_for_count).await;
+                    counter_schedule_ms += counter_started.elapsed().as_millis();
+                    counter_schedule_calls += 1;
                 }
                 Err(error) => {
+                    if error == "RAW control target missing"
+                        && RAW_PROTOCOL_FAILURE_LOG_BUDGET
+                            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                                if left > 0 { Some(left - 1) } else { None }
+                            })
+                            .is_ok()
+                    {
+                        let (protocol_type, key_present) =
+                            protocol_diagnostic.clone().unwrap_or((None, false));
+                        crate::diagnostics::log_backend(
+                            "warn",
+                            &format!(
+                                "[whatsapp] RAW control target missing event={event_for_diagnostic} protocol_type={protocol_type:?} protocol_key_present={key_present}"
+                            ),
+                        );
+                    }
                     deferred += 1;
                     *deferred_reasons
                         .entry(deferred_reason(&error))
@@ -1515,7 +1594,8 @@ async fn scan_supported(
         }
         if live.is_some() && std::time::Instant::now() >= next_report {
             crate::diagnostics::log_backend("info", &format!(
-                "[whatsapp] RAW transformation progress recognized={recognized} committed={transformed} deferred={deferred} unsupported={unsupported} source_failures={source_failures} scanned={sources_scanned} source_kinds={source_kinds:?} unsupported_reasons={unsupported_reasons:?} page_records={source_page_records} page_opens={page_open_count} page_cache_hits={page_cache_hits} page_cache_evictions={page_cache_evictions} page_cache_bytes={page_cache_bytes} page_bytes={page_bytes} candidate_scan_ms={candidate_scan_ms} page_open_ms={page_open_ms} page_verify_ms={page_verify_ms} page_file_load_ms={page_file_load_ms} page_extract_ms={page_extract_ms} action_ms={action_ms} persistence_ms={persistence_ms} deferred_reasons={deferred_reasons:?} source_failure_reasons={source_reasons:?}",
+                "[whatsapp] RAW transformation progress recognized={recognized} committed={transformed} deferred={deferred} unsupported={unsupported} source_failures={source_failures} scanned={sources_scanned} source_kinds={source_kinds:?} unsupported_reasons={unsupported_reasons:?} page_records={source_page_records} page_opens={page_open_count} page_cache_hits={page_cache_hits} page_cache_evictions={page_cache_evictions} page_cache_bytes={page_cache_bytes} page_bytes={page_bytes} scan_wall_ms={} candidate_scan_ms={candidate_scan_ms} page_open_ms={page_open_ms} page_verify_ms={page_verify_ms} page_file_load_ms={page_file_load_ms} page_extract_ms={page_extract_ms} action_ms={action_ms} persistence_ms={persistence_ms} live_promotion_calls={live_promotion_calls} live_promotion_ms={live_promotion_ms} live_transform_calls={live_transform_calls} live_transform_ms={live_transform_ms} live_link_calls={live_link_calls} live_link_ms={live_link_ms} counter_schedule_calls={counter_schedule_calls} counter_schedule_ms={counter_schedule_ms} deferred_reasons={deferred_reasons:?} source_failure_reasons={source_reasons:?}",
+                scan_started.elapsed().as_millis(),
             ));
             next_report = std::time::Instant::now() + IDLE_MAX;
         }
@@ -1590,6 +1670,7 @@ mod temporary_preview_tests {
     use wa::message::FutureProofMessage;
     use whatsapp_rust::waproto::buffa::MessageField;
 
+
     #[test]
     fn extended_text_is_transformable_with_optional_quoted_type_context() {
         // ContextInfo.quotedType is field 71 in the current WhatsApp wire
@@ -1645,6 +1726,52 @@ mod temporary_preview_tests {
 
         info.message = MessageField::none();
         assert!(classify(&info, chat, "raw-record", "/2:1/1:1", "15557654321").is_none());
+    }
+
+    #[test]
+    fn understood_chat_mode_context_keeps_text_and_does_not_invent_expiry() {
+        let chat = "15557654321@s.whatsapp.net";
+        let info = wa::WebMessageInfo {
+            key: MessageField::some(wa::MessageKey {
+                remote_jid: Some(chat.into()),
+                id: Some("mode-context-text".into()),
+                from_me: Some(false),
+                ..Default::default()
+            }),
+            message_timestamp: Some(1_000),
+            message: MessageField::some(wa::Message {
+                extended_text_message: MessageField::some(wa::message::ExtendedTextMessage {
+                    text: Some("mensagem de texto".into()),
+                    context_info: MessageField::some(wa::ContextInfo {
+                        disappearing_mode: MessageField::some(wa::DisappearingMode {
+                            initiator: Some(
+                                wa::disappearing_mode::Initiator::CHANGED_IN_CHAT,
+                            ),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let message = info.message.as_option().unwrap();
+        assert_eq!(
+            extended_text(message).and_then(|value| value.text.as_deref()),
+            Some("mensagem de texto")
+        );
+        assert_eq!(
+            super::super::live_transform::protected_temporary_kind(message),
+            None,
+            "chat setting metadata alone is not message expiry"
+        );
+        assert!(matches!(
+            classify(&info, chat, "raw-record", "/2:1/2:1", "15557654321"),
+            Some(Action::Message(IncomingWhatsAppMessage { ref content, .. }, _, _))
+                if content == "mensagem de texto"
+        ));
     }
 
     #[test]

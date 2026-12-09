@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,6 +21,9 @@ use crate::whatsapp_store::{
 
 use super::history_transform::{is_operational_message, reaction_target};
 
+static INVALID_STANZA_ROOT_LOG_BUDGET: AtomicUsize = AtomicUsize::new(10);
+static MISSING_INBOUND_MARKER_LOG_BUDGET: AtomicUsize = AtomicUsize::new(10);
+
 pub(super) struct LiveTransform<'a> {
     pub(super) executor: &'a DbExecutor,
     pub(super) backend: &'a Arc<OntologyWhatsAppBackend>,
@@ -28,7 +34,12 @@ pub(super) struct LiveTransform<'a> {
 
 pub(super) struct CaptureScan {
     snapshot: Option<i64>,
-    cursor: Option<(f64, String)>,
+    cursor: Option<(String, String)>,
+    captures: VecDeque<String>,
+    recently_failed: HashSet<String>,
+    recently_failed_order: VecDeque<String>,
+    more_pages: bool,
+    newest_page_only: bool,
     pub(super) done: bool,
     next_revisit: Instant,
 }
@@ -38,22 +49,84 @@ impl Default for CaptureScan {
         Self {
             snapshot: None,
             cursor: None,
+            captures: VecDeque::new(),
+            recently_failed: HashSet::new(),
+            recently_failed_order: VecDeque::new(),
+            more_pages: true,
+            newest_page_only: false,
             done: false,
-            next_revisit: Instant::now() + Duration::from_secs(300),
+            next_revisit: Instant::now(),
         }
     }
 }
 
 impl CaptureScan {
-    pub(super) fn begin_pass(&mut self) {
+    pub(super) fn begin_pass(&mut self, new_data_arrived: bool) -> bool {
         if !self.done {
-            return;
+            return false;
         }
         if Instant::now() >= self.next_revisit {
             *self = Self::default();
-        } else {
-            self.snapshot = None;
-            self.done = false;
+            return true;
+        }
+        if !new_data_arrived {
+            return false;
+        }
+        // New authenticated RAW arrivals get a bounded newest-first pass while
+        // the full pending scan observes its cooldown. Recent failures from
+        // the previous pass are skipped in this page to avoid a wake-driven
+        // retry loop. The durable Pending RAW remains the retry source.
+        self.snapshot = None;
+        self.cursor = None;
+        self.captures.clear();
+        self.more_pages = true;
+        self.newest_page_only = true;
+        self.done = false;
+        true
+    }
+
+    fn take_ready_capture(&mut self) -> Option<String> {
+        while let Some(record) = self.captures.pop_front() {
+            if self.newest_page_only && self.recently_failed.contains(&record) {
+                continue;
+            }
+            return Some(record);
+        }
+        None
+    }
+
+    fn remember_failed_capture(&mut self, record: String) {
+        const RECENT_FAILURE_LIMIT: usize = crate::whatsapp_store::LIVE_RAW_CAPTURE_PAGE_SIZE;
+        if !self.recently_failed.insert(record.clone()) {
+            return;
+        }
+        self.recently_failed_order.push_back(record);
+        while self.recently_failed_order.len() > RECENT_FAILURE_LIMIT {
+            if let Some(expired) = self.recently_failed_order.pop_front() {
+                self.recently_failed.remove(&expired);
+            }
+        }
+    }
+
+    fn finish_if_page_exhausted(&mut self) -> bool {
+        if !self.captures.is_empty() {
+            return false;
+        }
+        if self.snapshot.is_some()
+            && (self.newest_page_only || !self.more_pages)
+        {
+            self.finish_pass();
+            return true;
+        }
+        false
+    }
+
+    fn finish_pass(&mut self) {
+        let was_newest_page_only = self.newest_page_only;
+        self.done = true;
+        self.newest_page_only = false;
+        if !was_newest_page_only {
+            self.next_revisit = Instant::now() + Duration::from_secs(300);
         }
     }
 }
@@ -76,64 +149,155 @@ impl LiveTransform<'_> {
         if !self.account_is_current() {
             scan.done = true;
             scan.snapshot = None;
+            scan.cursor = None;
+            scan.captures.clear();
+            scan.next_revisit = Instant::now();
             return Ok(false);
         }
-        let (records, snapshot, next, more) = self
-            .backend
-            .live_raw_capture_page(self.scope.to_owned(), scan.snapshot, scan.cursor.clone())
-            .await?;
-        scan.snapshot = Some(snapshot);
-        if let Some(next) = next {
-            scan.cursor = Some(next);
-        }
-        scan.done = !more;
-        let mut progressed = false;
-        for record in records {
-            if !self.account_is_current() {
-                break;
+        let mut record = scan.take_ready_capture();
+        if record.is_none() {
+            if scan.finish_if_page_exhausted() {
+                return Ok(false);
             }
-            if self.promote(record).await.is_ok() {
-                progressed = true;
+            let page_started = Instant::now();
+            let (records, snapshot, next, more) = self
+                .backend
+                .live_raw_capture_page(
+                    self.scope.to_owned(),
+                    scan.snapshot,
+                    scan.cursor.clone(),
+                    scan.newest_page_only,
+                )
+                .await?;
+            let page_ms = page_started.elapsed().as_millis();
+            if page_ms >= 100 {
+                crate::diagnostics::log_backend(
+                    "info",
+                    &format!(
+                        "[whatsapp] live capture page page_ms={page_ms} records={} more={more}",
+                        records.len(),
+                    ),
+                );
+            }
+            if records.len() > store::LIVE_RAW_CAPTURE_PAGE_SIZE {
+                return Err("Live RAW capture page exceeded its memory bound".into());
+            }
+            scan.snapshot = Some(snapshot);
+            if let Some(next) = next {
+                scan.cursor = Some(next);
+            }
+            scan.more_pages = more;
+            scan.captures.extend(records);
+            if scan.captures.is_empty() {
+                scan.finish_if_page_exhausted();
+                return Ok(false);
+            }
+            record = scan.take_ready_capture();
+        }
+
+        // Yield after each durable capture. The RAW stanza remains Pending
+        // until promote() verifies and atomically publishes every output, so
+        // this in-memory page cursor never becomes a second source of truth.
+        let Some(record) = record else {
+            scan.finish_if_page_exhausted();
+            return Ok(false);
+        };
+        if !self.account_is_current() {
+            scan.done = true;
+            scan.snapshot = None;
+            scan.cursor = None;
+            scan.captures.clear();
+            scan.newest_page_only = false;
+            scan.next_revisit = Instant::now();
+            return Ok(false);
+        }
+        match self.promote(record.clone()).await {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                // Keep the durable Pending capture discoverable, but defer it
+                // until the next scan pass so one bad stanza cannot starve
+                // other captures in this snapshot.
+                crate::diagnostics::log_backend(
+                    "warn",
+                    &format!("[whatsapp] live capture promotion deferred error={error}"),
+                );
+                scan.remember_failed_capture(record);
+                Ok(false)
             }
         }
-        Ok(progressed)
     }
 
     async fn promote(&self, record: String) -> Result<(), String> {
+        let total_started = std::time::Instant::now();
+        let stanza_load_started = std::time::Instant::now();
         let stanza = self
             .backend
             .load_uninterpreted_stanza(record.clone())
             .await?;
+        let stanza_load_ms = stanza_load_started.elapsed().as_millis();
+        let receipt_started = std::time::Instant::now();
         self.backend
             .verify_uninterpreted_receipt(record.clone(), self.scope.to_owned(), &stanza)
             .await?;
+        let receipt_ms = receipt_started.elapsed().as_millis();
         let node = whatsapp_rust::OwnedNodeRef::new(stanza.node_bytes.clone())
             .map_err(|_| "Live RAW capture invalid")?;
         if !self.account_is_current() {
             return Err("WhatsApp account changed".into());
         }
-        let (staged, lease) = self
+        let stage_started = std::time::Instant::now();
+        let (staged, lease) = match self
             .client
             .stage_isolated_stanza_v2(self.backend.clone(), &node)
-            .await?;
+            .await
+        {
+            Ok(staged) => staged,
+            Err(error) => {
+                if error.to_string().contains("invalid stanza root")
+                    && INVALID_STANZA_ROOT_LOG_BUDGET
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                            if left > 0 { Some(left - 1) } else { None }
+                        })
+                        .is_ok()
+                {
+                    crate::diagnostics::log_backend(
+                        "warn",
+                        &format!(
+                            "[whatsapp] live capture promotion deferred record={record} stanza_root={} error={error}",
+                            node.tag()
+                        ),
+                    );
+                }
+                return Err(error.to_string());
+            }
+        };
+        let stage_ms = stage_started.elapsed().as_millis();
         let jobs = match staged {
             SignalStanzaResult::Processed { jobs, .. } | SignalStanzaResult::Replay { jobs } => {
                 jobs
             }
         };
         let mut outputs = Vec::with_capacity(jobs.len());
+        let mut job_load_ms = 0u128;
+        let mut validation_ms = 0u128;
+        let mut raw_persist_ms = 0u128;
         for job in jobs {
             if !self.account_is_current() {
                 return Err("WhatsApp account changed".into());
             }
+            let job_load_started = std::time::Instant::now();
             let envelope = self.backend.load_signal_notification(&job).await?;
+            job_load_ms += job_load_started.elapsed().as_millis();
+            let validation_started = std::time::Instant::now();
             let info = self.client.validate_stored_inbound(&envelope).await?;
+            validation_ms += validation_started.elapsed().as_millis();
             if info.id.to_string() != stanza.identity.message_id
                 || info.source.chat.to_string() != stanza.identity.chat
                 || info.source.sender.to_string() != stanza.identity.sender
             {
                 return Err("Live RAW output identity conflict".into());
             }
+            let raw_persist_started = std::time::Instant::now();
             let raw =
                 store::persist_live_raw_event(self.executor, job.clone(), self.scope.to_owned())
                     .await?;
@@ -165,10 +329,24 @@ impl LiveTransform<'_> {
                 raw_event: raw,
                 applied_group_distribution,
             });
+            raw_persist_ms += raw_persist_started.elapsed().as_millis();
         }
+        let jobs_count = outputs.len();
+        let finalize_started = std::time::Instant::now();
         self.backend
             .promote_live_signal_capture(record, self.scope.to_owned(), &stanza, &lease, outputs)
-            .await
+            .await?;
+        let finalize_ms = finalize_started.elapsed().as_millis();
+        let total_ms = total_started.elapsed().as_millis();
+        if total_ms >= 100 {
+            crate::diagnostics::log_backend(
+                "info",
+                &format!(
+                    "[whatsapp] live capture promotion total_ms={total_ms} stanza_load_ms={stanza_load_ms} receipt_ms={receipt_ms} stage_ms={stage_ms} jobs={jobs_count} job_load_ms={job_load_ms} validation_ms={validation_ms} raw_persist_ms={raw_persist_ms} finalize_ms={finalize_ms}",
+                ),
+            );
+        }
+        Ok(())
     }
 
     pub(super) async fn transform(&self, event: String, job: String) -> Result<(), String> {
@@ -179,10 +357,26 @@ impl LiveTransform<'_> {
         if envelope.notification.kind != SignalEnvelopeKind::Message {
             return Err("Live RAW output requires a different interpreter".into());
         }
-        let identity = self
-            .backend
-            .inbound_job_stanza_identity(job.clone())
-            .await?;
+        let identity = match self.backend.inbound_job_stanza_identity(job.clone()).await {
+            Ok(identity) => identity,
+            Err(error) => {
+                if error == "Inbound stanza marker missing"
+                    && MISSING_INBOUND_MARKER_LOG_BUDGET
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                            if left > 0 { Some(left - 1) } else { None }
+                        })
+                        .is_ok()
+                {
+                    crate::diagnostics::log_backend(
+                        "warn",
+                        &format!(
+                            "[whatsapp] live transform deferred event={event} job={job} error={error}"
+                        ),
+                    );
+                }
+                return Err(error);
+            }
+        };
         let scope = self.scope.to_owned();
         let strand = SignalStanzaEnvelope {
             identity: identity.clone(),
@@ -397,6 +591,128 @@ impl LiveTransform<'_> {
             return Err("WhatsApp account changed".into());
         }
         decrypt_scoped_poll_vote(self.client, self.backend, self.scope, input).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CaptureScan;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn failed_live_capture_is_dropped_from_queue_without_blocking_following_captures() {
+        let mut scan = CaptureScan::default();
+        scan.captures.extend(["failed".into(), "next".into()]);
+
+        let failed = scan.captures.pop_front().unwrap();
+        scan.remember_failed_capture(failed);
+
+        assert_eq!(scan.take_ready_capture().as_deref(), Some("next"));
+        assert_eq!(scan.take_ready_capture(), None);
+        assert!(scan.captures.is_empty());
+        assert!(scan.recently_failed.contains("failed"));
+    }
+
+    #[test]
+    fn failed_capture_memory_is_bounded_and_retried_after_cooldown() {
+        let limit = crate::whatsapp_store::LIVE_RAW_CAPTURE_PAGE_SIZE;
+        let mut scan = CaptureScan::default();
+        for page in 0..1_000 {
+            scan.captures.extend(
+                (0..limit).map(|index| format!("capture-{page}-{index}")),
+            );
+            while let Some(record) = scan.take_ready_capture() {
+                scan.remember_failed_capture(record);
+            }
+            assert!(scan.captures.len() <= limit);
+            assert!(scan.recently_failed.len() <= limit);
+            assert!(scan.recently_failed_order.len() <= limit);
+        }
+
+        scan.finish_pass();
+        assert!(!scan.begin_pass(false));
+        assert!(scan.done);
+        assert!(scan.begin_pass(true));
+        assert!(!scan.done);
+        assert!(scan.newest_page_only);
+
+        scan.captures
+            .extend(["new-arrival".into(), format!("capture-999-{}", limit - 1)]);
+        assert_eq!(scan.take_ready_capture().as_deref(), Some("new-arrival"));
+        assert_eq!(scan.take_ready_capture(), None);
+
+        scan.done = true;
+        scan.next_revisit = Instant::now() - Duration::from_secs(1);
+        assert!(scan.begin_pass(false));
+        assert!(!scan.done);
+        assert!(!scan.newest_page_only);
+        assert!(scan.recently_failed.is_empty());
+    }
+
+    #[test]
+    fn repeated_new_arrival_wakes_skip_recent_failures_without_extending_cooldown() {
+        let mut scan = CaptureScan::default();
+        scan.remember_failed_capture("stuck".into());
+        scan.finish_pass();
+        let retry_at = scan.next_revisit;
+
+        for index in 0..10 {
+            assert!(scan.begin_pass(true));
+            assert!(scan.newest_page_only);
+            scan.captures.extend([
+                format!("new-{index}"),
+                "stuck".to_string(),
+            ]);
+            let new_capture = scan.take_ready_capture().unwrap();
+            scan.remember_failed_capture(new_capture);
+            assert_eq!(scan.take_ready_capture(), None);
+            scan.finish_pass();
+            assert_eq!(scan.next_revisit, retry_at);
+            assert!(scan.recently_failed.len() <= crate::whatsapp_store::LIVE_RAW_CAPTURE_PAGE_SIZE);
+        }
+    }
+
+    #[test]
+    fn newest_page_only_stops_after_one_nonempty_page_but_full_scan_continues() {
+        let mut scan = CaptureScan::default();
+        scan.finish_pass();
+        assert!(scan.begin_pass(true));
+        assert!(scan.newest_page_only);
+        assert!(!scan.finish_if_page_exhausted());
+        assert!(!scan.done);
+
+        // Model a fetched, nonempty newest page where the backend reports more
+        // pages. The wake pass must finish after these records instead of
+        // requesting the next historical page.
+        scan.snapshot = Some(10);
+        scan.more_pages = true;
+        scan.captures.extend(["new-1".into(), "new-2".into()]);
+        assert_eq!(scan.take_ready_capture().as_deref(), Some("new-1"));
+        assert_eq!(scan.take_ready_capture().as_deref(), Some("new-2"));
+        assert!(scan.finish_if_page_exhausted());
+        assert!(scan.done);
+        assert!(!scan.newest_page_only);
+        assert!(!scan.begin_pass(false));
+
+        // Once the full scan is due, a nonempty page with more data must leave
+        // the pass active so the next call can continue from its cursor.
+        scan.next_revisit = Instant::now() - Duration::from_secs(1);
+        assert!(scan.begin_pass(false));
+        scan.snapshot = Some(20);
+        scan.more_pages = true;
+        scan.captures.extend(["history-1".into(), "history-2".into()]);
+        assert_eq!(scan.take_ready_capture().as_deref(), Some("history-1"));
+        assert_eq!(scan.take_ready_capture().as_deref(), Some("history-2"));
+        assert!(!scan.finish_if_page_exhausted());
+        assert!(!scan.done);
+
+        // The final page closes the full scan through the same finish path.
+        scan.snapshot = Some(30);
+        scan.more_pages = false;
+        scan.captures.push_back("history-last".into());
+        assert_eq!(scan.take_ready_capture().as_deref(), Some("history-last"));
+        assert!(scan.finish_if_page_exhausted());
+        assert!(scan.done);
     }
 }
 
