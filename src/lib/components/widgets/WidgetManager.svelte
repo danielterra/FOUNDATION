@@ -43,32 +43,50 @@
   const CANVAS_SCALE_STEP = 0.1;
 
   let widgets = $state([]);
-  let relationshipDiagram = $state(null);
-  let draggingRelationshipDiagram = $state(false);
+  $effect(() => {
+    const blackboardIri = activeBlackboardIri;
+    untrack(() => {
+      widgets = widgets.filter(widget => !widget.is_transient || widget.blackboard_iri === blackboardIri);
+    });
+  });
   setContext(RELATIONSHIP_DIAGRAM_BOARD, {
     open(diagram) {
-      const current = relationshipDiagram;
-      if (current?.entityIri === diagram.entityIri && current.blackboardIri === activeBlackboardIri) {
-        relationshipDiagram = { ...current, ...diagram };
-        bringRelationshipDiagramToFront();
+      const blackboardIri = activeBlackboardIri;
+      if (!blackboardIri) return;
+
+      const id = `relationship-diagram-${blackboardIri}-${diagram.entityIri}`;
+      const current = widgets.find(widget => widget.id === id);
+      if (current) {
+        widgets = widgets.map(widget => widget.id === id
+          ? { ...widget, title: diagram.title, architecture: diagram.architecture, window_state: 'normal' }
+          : widget);
+        bringToFront(id);
+        focusWidget(id);
         return;
       }
-      const position = initialRelationshipDiagramPosition();
+
+      widgets = [...widgets.filter(widget => widget.widget_type !== 'relationship_diagram'), {
+        id,
+        blackboard_iri: blackboardIri,
+        entity_id: diagram.entityIri,
+        widget_type: 'relationship_diagram',
+        title: diagram.title,
+        architecture: diagram.architecture,
+        default_width_role: '6/6',
+        position: initialWidgetPosition(),
+        zIndex: Math.min(topZIndex + 1, MAX_WIDGET_Z_INDEX),
+        window_state: 'normal',
+        is_transient: true,
+      }];
       topZIndex = Math.min(topZIndex + 1, MAX_WIDGET_Z_INDEX);
-      relationshipDiagram = {
-        ...diagram, blackboardIri: activeBlackboardIri, ...position,
-        zIndex: topZIndex, positioned: false,
-      };
-      void placeRelationshipDiagram(diagram.entityIri, activeBlackboardIri);
+      scheduleWidgetPlacement(id, blackboardIri, true);
     },
     refresh(diagram) {
-      if (relationshipDiagram?.entityIri === diagram.entityIri && relationshipDiagram.blackboardIri === activeBlackboardIri) {
-        relationshipDiagram = { ...relationshipDiagram, ...diagram };
-      }
+      widgets = widgets.map(widget => widget.widget_type === 'relationship_diagram'
+        && widget.entity_id === diagram.entityIri && widget.blackboard_iri === activeBlackboardIri
+        ? { ...widget, title: diagram.title, architecture: diagram.architecture }
+        : widget);
     },
-  });
-  $effect(() => {
-    if (relationshipDiagram && relationshipDiagram.blackboardIri !== activeBlackboardIri) relationshipDiagram = null;
   });
   const pendingWidgetRemovals = new Map();
   const widgetCloseContextKey = 'foundation:widget-close-request';
@@ -221,84 +239,11 @@
     );
   }
 
-  function bringRelationshipDiagramToFront() {
-    if (!relationshipDiagram) return;
-    topZIndex = Math.min(topZIndex + 1, MAX_WIDGET_Z_INDEX);
-    relationshipDiagram = { ...relationshipDiagram, zIndex: topZIndex };
-  }
-
-  function initialRelationshipDiagramPosition() {
+  function initialWidgetPosition() {
     const rect = canvasElement?.getBoundingClientRect();
     return rect
       ? { x: (rect.width / 2 - camera.x) / camera.scale, y: (rect.height / 2 - camera.y) / camera.scale }
       : { x: 40, y: 80 };
-  }
-
-  async function placeRelationshipDiagram(entityIri, blackboardIri) {
-    await tick();
-    await new Promise(resolve => requestAnimationFrame(resolve));
-    if (relationshipDiagram?.entityIri !== entityIri || relationshipDiagram.blackboardIri !== blackboardIri || !canvasElement) return;
-
-    const panel = canvasElement.querySelector('.relationship-board-layer');
-    const rect = canvasElement.getBoundingClientRect();
-    if (!panel || !panel.offsetWidth || !panel.offsetHeight) {
-      relationshipDiagram = { ...relationshipDiagram, positioned: true };
-      return;
-    }
-
-    const grid = parseFloat(getComputedStyle(canvasElement).getPropertyValue('--size-hud-grid')) || 24;
-    const snap = value => Math.round(value / grid) * grid;
-    const center = { x: (rect.width / 2 - camera.x) / camera.scale, y: (rect.height / 2 - camera.y) / camera.scale };
-    const others = widgets.filter(widget => widget.window_state !== 'minimized')
-      .map(widget => ({ widget, element: canvasElement.querySelector(`.widget-container[data-widget-id="${CSS.escape(widget.id)}"]`) }))
-      .filter(entry => entry.element?.offsetWidth && entry.element?.offsetHeight);
-    const distanceToCenter = ({ widget, element }) => {
-      const dx = Math.max(widget.position.x - center.x, 0, center.x - widget.position.x - element.offsetWidth);
-      const dy = Math.max(widget.position.y - center.y, 0, center.y - widget.position.y - element.offsetHeight);
-      return dx * dx + dy * dy;
-    };
-    others.sort((a, b) => distanceToCenter(a) - distanceToCenter(b) || b.widget.zIndex - a.widget.zIndex);
-    const reference = others[0];
-    let position = reference
-      ? { x: Math.ceil((reference.widget.position.x + reference.element.offsetWidth + grid) / grid) * grid, y: snap(reference.widget.position.y) }
-      : { x: snap(center.x - panel.offsetWidth / 2), y: snap(center.y - panel.offsetHeight / 2) };
-
-    let collision;
-    while ((collision = others.find(({ widget, element }) =>
-      position.x < widget.position.x + element.offsetWidth + grid && position.x + panel.offsetWidth + grid > widget.position.x &&
-      position.y < widget.position.y + element.offsetHeight + grid && position.y + panel.offsetHeight + grid > widget.position.y))) {
-      position = { ...position, x: Math.ceil((collision.widget.position.x + collision.element.offsetWidth + grid) / grid) * grid };
-    }
-    if (relationshipDiagram?.entityIri === entityIri && relationshipDiagram.blackboardIri === blackboardIri) {
-      relationshipDiagram = { ...relationshipDiagram, ...position, positioned: true };
-      const panelCenterX = position.x + panel.offsetWidth / 2;
-      const visibleWorldWidth = rect.width / camera.scale;
-      const referenceLeft = reference?.widget.position.x;
-      const panelRight = position.x + panel.offsetWidth;
-      const visibleGroupCenterX = reference && panelRight - referenceLeft <= visibleWorldWidth
-        ? (referenceLeft + panelRight) / 2
-        : panelCenterX;
-      const panelCenterY = position.y + panel.offsetHeight / 2;
-      camera = {
-        ...camera,
-        x: rect.width / 2 - visibleGroupCenterX * camera.scale,
-        y: rect.height / 2 - panelCenterY * camera.scale,
-      };
-    }
-  }
-
-  function startRelationshipDiagramDrag(event) {
-    if (event.button !== 0 || !event.target.closest('.widget-header')) return;
-    if (event.target.closest('button, a, input, textarea, select, [contenteditable="true"], [role="button"], .header-actions')) return;
-    if (!relationshipDiagram) return;
-
-    draggingRelationshipDiagram = true;
-    dragOffset = {
-      x: (event.clientX - camera.x) / camera.scale - relationshipDiagram.x,
-      y: (event.clientY - camera.y) / camera.scale - relationshipDiagram.y,
-    };
-    bringRelationshipDiagramToFront();
-    event.preventDefault();
   }
 
   async function requestWidgetClose(widgetId) {
@@ -306,6 +251,11 @@
     const originalIndex = widgets.findIndex((candidate) => candidate.id === widgetId);
     const widget = widgets[originalIndex];
     if (!widget || widget.widget_type === 'whatsapp_hub' || !blackboardIri) return;
+
+    if (widget.is_transient) {
+      widgets = widgets.filter(candidate => candidate.id !== widgetId);
+      return;
+    }
 
     const requestToken = Symbol(widgetId);
     pendingWidgetRemovals.set(widgetId, { blackboardIri, requestToken });
@@ -450,14 +400,6 @@
       };
       return;
     }
-    if (draggingRelationshipDiagram && relationshipDiagram) {
-      relationshipDiagram = {
-        ...relationshipDiagram,
-        x: (event.clientX - camera.x) / camera.scale - dragOffset.x,
-        y: (event.clientY - camera.y) / camera.scale - dragOffset.y,
-      };
-      return;
-    }
     if (!draggedWidget) return;
 
     const newX = (event.clientX - camera.x) / camera.scale - dragOffset.x;
@@ -473,10 +415,6 @@
   function stopDrag() {
     if (panningCanvas) {
       panningCanvas = false;
-      return;
-    }
-    if (draggingRelationshipDiagram) {
-      draggingRelationshipDiagram = false;
       return;
     }
     if (!draggedWidget) return;
@@ -524,6 +462,7 @@
     }
     widgets = widgets.map(w => moved.has(w.id) ? { ...w, position: positions.get(w.id) } : w);
     for (const id of moved) {
+      if (widgets.find(widget => widget.id === id)?.is_transient) continue;
       invoke('widget_blackboard__update_widget_position', { widgetId: id, position: positions.get(id) })
         .catch(error => console.error('Failed to update widget position:', error));
     }
@@ -637,6 +576,7 @@
     widgets = widgets.map(w =>
       w.id === widgetId ? { ...w, window_state: windowState } : w
     );
+    if (widget?.is_transient) return;
     invoke('widget_blackboard__update_widget_window_state', {
       widgetId,
       windowState
@@ -652,6 +592,12 @@
     widgets = widgets.map(w =>
       w.id === widgetId ? { ...w, window_state: 'normal' } : w
     );
+    if (widget.is_transient) {
+      bringToFront(widgetId);
+      if (preservePosition) focusWidget(widgetId);
+      else scheduleWidgetPlacement(widgetId, activeBlackboardIri, true);
+      return;
+    }
     invoke('widget_blackboard__update_widget_window_state', {
       widgetId,
       windowState: 'normal'
@@ -674,7 +620,7 @@
     }
   }
 
-  function scheduleWidgetPlacement(widgetId, blackboardIri) {
+  function scheduleWidgetPlacement(widgetId, blackboardIri, preserveExistingPositions = false) {
     if (!canvasElement || pendingWidgetPlacements.has(widgetId)) return;
     const center = {
       x: (canvasElement.clientWidth / 2 - camera.x) / camera.scale,
@@ -682,14 +628,14 @@
     };
     pendingWidgetPlacements.add(widgetId);
     widgetPlacementQueue = widgetPlacementQueue
-      .then(() => placeWidgetNearCenter(widgetId, blackboardIri, center))
+      .then(() => placeWidgetNearCenter(widgetId, blackboardIri, center, preserveExistingPositions))
       .catch(error => console.error('Failed to place widget:', error))
       .finally(() => {
         pendingWidgetPlacements.delete(widgetId);
       });
   }
 
-  async function placeWidgetNearCenter(widgetId, blackboardIri, center) {
+  async function placeWidgetNearCenter(widgetId, blackboardIri, center, preserveExistingPositions = false) {
     await tick();
     if (blackboardIri !== activeBlackboardIri || !canvasElement) return;
 
@@ -721,7 +667,11 @@
       position.y < candidate.position.y + node.offsetHeight + grid && position.y + element.offsetHeight + grid > candidate.position.y))) {
       position = { ...position, x: Math.ceil((collision.widget.position.x + collision.element.offsetWidth + grid) / grid) * grid };
     }
-    moveWidget(widgetId, position);
+    if (preserveExistingPositions) {
+      widgets = widgets.map(candidate => candidate.id === widgetId ? { ...candidate, position } : candidate);
+    } else {
+      moveWidget(widgetId, position);
+    }
     focusWidget(widgetId);
   }
 
@@ -953,33 +903,6 @@
       </Button>
     </div>
     <div class="widget-world" style="--canvas-scale: {camera.scale}; transform: translate({camera.x}px, {camera.y}px) scale({camera.scale});">
-{#if relationshipDiagram && relationshipDiagram.blackboardIri === activeBlackboardIri}
-  {#snippet closeRelationshipDiagram()}
-    <Button variant="ghost" size="icon-touch" aria-label="Fechar diagrama" title="Fechar diagrama" onclick={() => { relationshipDiagram = null; }}>
-      <span class="material-symbols-outlined">close</span>
-    </Button>
-  {/snippet}
-  <div
-    class="widget-container relationship-board-layer"
-    class:dragging={draggingRelationshipDiagram}
-    class:is-front={relationshipDiagram.zIndex === topZIndex}
-    style:left="{relationshipDiagram.x}px"
-    style:top="{relationshipDiagram.y}px"
-    style:z-index={relationshipDiagram.zIndex}
-    style:visibility={relationshipDiagram.positioned ? 'visible' : 'hidden'}
-    data-widget-id="relationship-diagram-transient"
-    onmousedown={startRelationshipDiagramDrag}
-    onclick={bringRelationshipDiagramToFront}
-    onkeydown={(event) => { if (event.key === 'Enter' || event.key === ' ') bringRelationshipDiagramToFront(); }}
-    role="dialog"
-    tabindex="0"
-    aria-label={relationshipDiagram.title}
-  >
-    <WidgetContainer title={relationshipDiagram.title} icon="account_tree" canClose={false} canCopyId={false} canOpenInspector={false} headerLeading={closeRelationshipDiagram}>
-      <RelationshipDiagram architecture={relationshipDiagram.architecture} title={relationshipDiagram.title} />
-    </WidgetContainer>
-  </div>
-{/if}
 {#each widgets.filter(w => w.window_state !== 'minimized') as widget (widget.id)}
   <div
     class="widget-container"
@@ -999,7 +922,11 @@
     in:fly={{ x: -viewportWidth, duration: reducedMotion ? 0 : WIDGET_FLY_DURATION, opacity: 1, easing: cubicOut }}
     out:fly={{ x: -viewportWidth, duration: reducedMotion ? 0 : WIDGET_FLY_DURATION, opacity: 1, easing: cubicIn }}
   >
-    {#if widget.widget_type === 'inspector'}
+    {#if widget.widget_type === 'relationship_diagram'}
+      <WidgetContainer title={widget.title} icon="account_tree" canCopyId={false} canOpenInspector={false} closePlacement="start" windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)}>
+        <RelationshipDiagram architecture={widget.architecture} title={widget.title} />
+      </WidgetContainer>
+    {:else if widget.widget_type === 'inspector'}
       <InspectorWidget entityId={widget.entity_id} widgetId={widget.id} refreshKey={widget.refreshKey ?? 0} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} onOpenEntityInspector={openReferencedEntity} onOpenEntityWidget={openEntityOnCurrentBlackboard} conversationIri={activeConversationIri} />
     {:else if widget.widget_type === 'mermaid'}
       <MermaidWidget widgetId={widget.id} entityId={widget.entity_id} viewportHeight={widget.height} conversationIri={activeConversationIri} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
@@ -1126,11 +1053,6 @@
     will-change: transform;
     pointer-events: none;
   }
-
-  .widget-container.relationship-board-layer { width: min(var(--size-widget-width-6-6), var(--size-widget-max-width)); max-width: var(--size-widget-max-width); }
-  .relationship-board-layer :global(.widget-header) { cursor: grab; }
-  .relationship-board-layer.dragging :global(.widget-header) { cursor: grabbing; }
-  .relationship-board-layer :global(.relationship-full svg) { max-width: 100% !important; height: auto; }
 
   .widget-container {
     position: absolute;

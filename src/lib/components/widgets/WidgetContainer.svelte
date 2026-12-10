@@ -14,6 +14,7 @@
     onWindowStateChange,
     onClose,
     canClose = true,
+    closePlacement = 'end',
     entityId,
     canOpenInspector = true,
     canCopyId = true,
@@ -38,6 +39,7 @@
     onWindowStateChange?: (state: string) => void
     onClose?: () => void
     canClose?: boolean
+    closePlacement?: 'start' | 'end'
     entityId?: string
     canOpenInspector?: boolean
     canCopyId?: boolean
@@ -113,9 +115,12 @@
 <div class="widget" class:minimized={windowState === 'minimized'} class:fill-content={minHeight !== undefined} class:fixed-max-height={heightMode === 'fixed-max'} class:transcript-layout={!scrollBody} style:min-height={minHeight ? `min(${minHeight}px, var(--size-widget-max-height))` : null}>
   <div class="widget-header">
     <div class="header-top">
-      {#if headerLeading}
+      {#if headerLeading || (canClose && closePlacement === 'start')}
         <div class="header-leading">
-          {@render headerLeading()}
+          {#if canClose && closePlacement === 'start'}
+            <Button variant="ghost" size="icon-touch" title="Close" aria-label="Fechar widget" onclick={closeWidget}><span class="material-symbols-outlined">close</span></Button>
+          {/if}
+          {#if headerLeading}{@render headerLeading()}{/if}
         </div>
       {/if}
       <div class="header-left">
@@ -168,7 +173,7 @@
           title={windowState === 'minimized' ? 'Restore' : 'Minimize'}
           onclick={toggleMinimize}
         ><span class="material-symbols-outlined">{windowState === 'minimized' ? 'filter_none' : 'horizontal_rule'}</span></Button>
-        {#if canClose}
+        {#if canClose && closePlacement !== 'start'}
           <Button variant="ghost" size="icon-touch" title="Close" aria-label="Fechar widget" onclick={closeWidget}><span class="material-symbols-outlined">close</span></Button>
         {/if}
       </div>
