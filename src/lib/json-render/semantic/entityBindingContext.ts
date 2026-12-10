@@ -83,6 +83,7 @@ export type SemanticEntityAvatarState = {
 export type ContextualGroupMemberName = { state: 'resolved' | 'absent' | 'ambiguous' | 'error'; label: string | null; readTx: number };
 
 export type EntityBindingContext = {
+  getSourceEntityIri?(): string;
   get(propertyIri: string): BoundPropertyState | undefined;
   loadMore(propertyIri: string): void;
   retry(propertyIri: string): void;

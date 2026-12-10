@@ -14,7 +14,6 @@
   let entityLabel = $state('');
   let loading = $state(true);
   let loadFailed = $state(false);
-  let rendered = $state(false);
   let renderError = $state(null);
   let editMode = $state(false);
   let draftContent = $state('');
@@ -97,7 +96,7 @@
   <Button variant="ghost" size="icon" onclick={beginEditing} title="Editar diagrama" aria-label="Editar diagrama"><span class="material-symbols-outlined">edit</span></Button>
 {/snippet}
 
-<WidgetContainer initialContent={loading ? 'loading' : loadFailed || renderError ? 'error' : rendered || !content.trim() ? 'ready' : 'loading'}
+<WidgetContainer
   icon="account_tree" title={entityLabel || 'Mermaid Diagram'} {windowState} {onWindowStateChange}
   onClose={closeWidget} {entityId} {conversationIri} headerActions={editMode ? editActions : normalActions}>
   {#if loading}
@@ -117,7 +116,7 @@
         <div class="empty-state">Sem conteúdo de diagrama.</div>
       {/if}
       <MermaidViewport bind:this={viewport} diagramId={widgetId} source={content} height={viewportHeight} refitOnChange
-        onError={(error) => { renderError = error; }} onRendered={(ready) => { rendered = ready; }}
+        onError={(error) => { renderError = error; }}
         onNodeSelect={injectDiagramLabel} />
     </div>
   {/if}

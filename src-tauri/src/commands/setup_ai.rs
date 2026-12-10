@@ -104,7 +104,10 @@ fn has_setup_local_runtime_model(conn: &Connection, service: &Individual) -> Res
             .iter()
             .find(|(property, _)| property == "foundation:modelIdentifier")
             .and_then(|(_, value)| value.as_literal());
-        if model_identifier.as_deref() == Some(crate::commands::local_model::MODEL_IDENTIFIER) {
+        if model_identifier
+            .as_deref()
+            .is_some_and(|id| crate::commands::local_model::resolve_local_model(id).is_ok())
+        {
             return Ok(true);
         }
     }
@@ -304,13 +307,23 @@ pub fn validate_setup_ai_selection(
     model_iri: Option<&str>,
     app: &AppHandle,
 ) -> Result<(), String> {
+    let identifier = model_iri
+        .and_then(|iri| {
+            owl::get_literal_property(conn, iri, "foundation:modelIdentifier")
+                .ok()
+                .flatten()
+        })
+        .unwrap_or_else(|| crate::commands::local_model::MODEL_IDENTIFIER.to_string());
+    let availability = crate::commands::local_model::local_model_availability(app, &identifier)
+        .unwrap_or(crate::commands::local_model::LocalModelAvailability::Missing);
     validate_setup_ai_selection_with_local_model(
         conn,
         mode,
         service_iri,
         model_iri,
-        crate::commands::local_model::local_model_availability(app).is_ready(),
+        availability.is_ready(),
     )
+    .map_err(|error| clarify_local_model_error(error, &availability))
 }
 
 fn validate_setup_ai_selection_with_local_model(
@@ -644,13 +657,33 @@ pub fn validate_setup_ai_service_structure(
 pub fn validate_setup_ai_service_runtime(
     conn: &Connection,
     service_iri: &str,
+    model_iri: &str,
     app: &AppHandle,
 ) -> Result<(), String> {
-    validate_setup_ai_service_runtime_with_local_model(
-        conn,
-        service_iri,
-        crate::commands::local_model::local_model_availability(app).is_ready(),
-    )
+    let identifier = owl::get_literal_property(conn, model_iri, "foundation:modelIdentifier")
+        .map_err(|e| format!("Failed to load model identifier: {e}"))?
+        .unwrap_or_default();
+    let availability = crate::commands::local_model::local_model_availability(app, &identifier)
+        .unwrap_or(crate::commands::local_model::LocalModelAvailability::Missing);
+    validate_setup_ai_service_runtime_with_local_model(conn, service_iri, availability.is_ready())
+        .map_err(|error| clarify_local_model_error(error, &availability))
+}
+
+fn clarify_local_model_error(
+    error: String,
+    availability: &crate::commands::local_model::LocalModelAvailability,
+) -> String {
+    const FILE_UNAVAILABLE: &str = "Local model file is unavailable";
+    if !error.contains(FILE_UNAVAILABLE) {
+        return error;
+    }
+    match availability {
+        crate::commands::local_model::LocalModelAvailability::Missing =>
+            "O arquivo do modelo local não foi encontrado. Baixe o modelo nas configurações.".into(),
+        crate::commands::local_model::LocalModelAvailability::Incomplete { .. } =>
+            "O arquivo do modelo local está incompleto ou inválido. Retome o download nas configurações.".into(),
+        crate::commands::local_model::LocalModelAvailability::Ready { .. } => error,
+    }
 }
 
 fn validate_setup_ai_service_runtime_with_local_model(
@@ -687,10 +720,13 @@ fn validate_setup_ai_service_runtime_with_local_model(
             "AI service '{}' has no configured API endpoint",
             service_iri
         )),
-        SetupAIServiceReadiness::NeedsLocalModel => Err(format!(
-            "AI service '{}' has no configured local runtime model",
-            service_iri
-        )),
+        SetupAIServiceReadiness::NeedsLocalModel => {
+            if has_setup_local_runtime_model(conn, &service)? {
+                Err("Local model file is unavailable".into())
+            } else {
+                Err(format!("AI service '{}' has no configured local runtime model", service_iri))
+            }
+        },
         SetupAIServiceReadiness::UnsupportedRoute => Err(format!(
             "AI service '{}' has no configured runtime route",
             service_iri
@@ -728,10 +764,13 @@ fn validate_setup_ai_service_selection_with_local_model(
             "AI service '{}' has no configured API endpoint",
             service_iri
         )),
-        SetupAIServiceReadiness::NeedsLocalModel => Err(format!(
-            "AI service '{}' has no configured local runtime model",
-            service_iri
-        )),
+        SetupAIServiceReadiness::NeedsLocalModel => {
+            if has_setup_local_runtime_model(conn, &service)? {
+                Err("Local model file is unavailable".into())
+            } else {
+                Err(format!("AI service '{}' has no configured local runtime model", service_iri))
+            }
+        },
         SetupAIServiceReadiness::UnsupportedRoute => Err(format!(
             "AI service '{}' has no configured runtime route",
             service_iri
@@ -930,8 +969,6 @@ pub async fn setup__list_ai_services(
     app: AppHandle,
     executor: State<'_, DbExecutor>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let local_model_installed =
-        crate::commands::local_model::local_model_availability(&app).is_ready();
     executor
         .read(move |conn| {
             // bounded-por-natureza; keyset-tx não agrega (não é append-no-topo)
@@ -956,6 +993,16 @@ pub async fn setup__list_ai_services(
                 }
 
                 if let Ok(Some(service_ind)) = Individual::get(conn, service_iri) {
+                    let local_model_installed = get_setup_ai_model_for_service(conn, service_iri)?
+                        .and_then(|iri| {
+                            owl::get_literal_property(conn, &iri, "foundation:modelIdentifier")
+                                .ok()
+                                .flatten()
+                        })
+                        .and_then(|id| {
+                            crate::commands::local_model::local_model_availability(&app, &id).ok()
+                        })
+                        .is_some_and(|availability| availability.is_ready());
                     let readiness =
                         setup_ai_service_readiness(conn, &service_ind, local_model_installed)?;
                     let comment =
@@ -2440,7 +2487,7 @@ mod setup_ai_mode_tests {
             false
         )
         .unwrap_err()
-        .contains("no configured local runtime model"));
+        .contains("Local model file is unavailable"));
         assert!(validate_setup_ai_service_runtime_with_local_model(
             &conn,
             "test:LocalService",

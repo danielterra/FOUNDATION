@@ -28,13 +28,14 @@
   let chatVisibilitySaveError = $state(null);
   let searchComponent = $state();
   let activeConversationIri = $state(null);
-  let activeBoardConversationIri = $derived(
-    providerState === 'configured' && chatVisibilityReady && isChatOpen ? activeConversationIri : null
-  );
+  let activeBoardConversationIri = $state(null);
+  let boardSelectionError = $state(null);
+  let boardSelectionLoading = $state(false);
+  const BOARD_SELECTION_KEY = 'selectedBoardConversationIri';
+  const DEFAULT_BOARD = '__default__';
   let activeBlackboardIri = $state(null);
-  let boardOpening = $state(null);
-  let homeOpenStartedAt = null;
   let blackboardResolutionId = 0;
+  let boardSelectionVersion = 0;
   let chatVisibilityRequestId = 0;
   let conversationsSnapshotTx = 0;
   let conversationsLoadId = 0;
@@ -44,31 +45,30 @@
 
   async function resolveBlackboard(conversationIri) {
     const resolutionId = ++blackboardResolutionId;
-    const resolveStartedAt = performance.now();
-    const startedAt = homeOpenStartedAt ?? performance.now();
-    const trigger = homeOpenStartedAt === null ? 'navigation' : 'home';
-    homeOpenStartedAt = null;
-    activeBlackboardIri = null;
-    boardOpening = { generation: resolutionId, startedAt, trigger };
+    boardSelectionLoading = true;
+    let timeoutId;
     try {
-      const blackboardIri = await invoke('widget_blackboard__resolve_blackboard', {
-        conversationId: conversationIri ?? null
-      });
-      if (resolutionId !== blackboardResolutionId) return;
-      boardOpening = { generation: resolutionId, startedAt, trigger, resolveMs: Math.round(performance.now() - resolveStartedAt) };
+      const blackboardIri = await Promise.race([
+        invoke('widget_blackboard__resolve_blackboard', { conversationId: conversationIri ?? null }),
+        new Promise((_, reject) => {
+          timeoutId = setTimeout(() => reject(new Error('A abertura da lousa demorou demais.')), 8000);
+        })
+      ]);
+      if (resolutionId !== blackboardResolutionId) return false;
       activeBlackboardIri = blackboardIri;
+      activeBoardConversationIri = conversationIri;
+      boardSelectionError = null;
+      return true;
     } catch (e) {
-      if (resolutionId !== blackboardResolutionId) return;
+      if (resolutionId !== blackboardResolutionId) return false;
       console.error('Failed to resolve blackboard:', e);
-      console.info('[BLACKBOARD_OPEN]', { generation: resolutionId, trigger, outcome: 'resolve_error', elapsedMs: Math.round(performance.now() - startedAt) });
-      activeBlackboardIri = null;
+      boardSelectionError = 'Não foi possível abrir a lousa selecionada. Tente novamente.';
+      return false;
+    } finally {
+      clearTimeout(timeoutId);
+      if (resolutionId === blackboardResolutionId) boardSelectionLoading = false;
     }
   }
-
-  $effect(() => {
-    if (!homeInitialized || showSettings) return;
-    resolveBlackboard(activeBoardConversationIri);
-  });
 
   onMount(() => {
     initializeHome();
@@ -76,10 +76,6 @@
   });
 
   async function initializeHome() {
-    const navigation = performance.getEntriesByType('navigation')[0];
-    homeOpenStartedAt = navigation && new URL(navigation.name).pathname === '/home'
-      ? navigation.startTime
-      : performance.now();
     try {
       await invoke('initialize_app');
       appState.databaseReadyForCurrentWebview = true;
@@ -91,6 +87,7 @@
     // The default blackboard must not wait for AI preferences or full chat history.
     // Those are secondary state and can hydrate after the canvas is already usable.
     homeInitialized = true;
+    void resolveBlackboard(null);
     void checkSetupAfterBoardRelease();
     void hydrateHomeState();
   }
@@ -124,10 +121,14 @@
   }
 
   async function hydrateHomeState() {
+    const restoredSelectionVersion = boardSelectionVersion;
     await checkChatEnabled();
     if (providerState === 'configured') {
       await loadChatVisibility();
       restoreActiveConversation();
+      const savedBoard = localStorage.getItem(BOARD_SELECTION_KEY);
+      const boardConversation = savedBoard === DEFAULT_BOARD ? null : (savedBoard ?? (isChatOpen ? activeConversationIri : null));
+      if (boardConversation && restoredSelectionVersion === boardSelectionVersion) void resolveBlackboard(boardConversation);
       void loadConversations({ all: false });
     } else {
       activeConversationIri = null;
@@ -211,21 +212,25 @@
     const visibility = isChatOpen ? 'closed' : 'open';
     const requestId = ++chatVisibilityRequestId;
     isChatOpen = visibility === 'open';
-    if (visibility === 'closed') {
-      activeConversationIri = null;
-      localStorage.removeItem('activeConversationIri');
-    }
     persistChatVisibility(visibility, previousVisibility, requestId);
   }
 
   async function selectConversation(iri) {
+    boardSelectionVersion++;
+    if (!await resolveBlackboard(iri)) return;
     const previousVisibility = isChatOpen;
     activeConversationIri = iri;
     localStorage.setItem('activeConversationIri', iri);
+    localStorage.setItem(BOARD_SELECTION_KEY, iri);
     isChatOpen = true;
     chatVisibilityReady = true;
     chatVisibilitySaveError = null;
     await persistChatVisibility('open', previousVisibility, ++chatVisibilityRequestId);
+  }
+
+  async function selectDefaultBoard() {
+    boardSelectionVersion++;
+    if (await resolveBlackboard(null)) localStorage.setItem(BOARD_SELECTION_KEY, DEFAULT_BOARD);
   }
 
   async function createConversation(subject) {
@@ -241,6 +246,7 @@
   }
 
   async function handleConversationDeleted(iri) {
+    if (activeBoardConversationIri === iri) await selectDefaultBoard();
     if (activeConversationIri === iri) {
       const previousVisibility = isChatOpen;
       activeConversationIri = null;
@@ -258,7 +264,7 @@
   }
 
   function restoreActiveConversation() {
-    if (!isChatOpen || activeConversationIri) return;
+    if (activeConversationIri) return;
     const saved = localStorage.getItem('activeConversationIri');
     if (saved) activeConversationIri = saved;
   }
@@ -299,7 +305,7 @@
       })));
       conversationsSub.setSinceTx(conversationsSnapshotTx);
       conversationsSub.replayMissed();
-      if (activeConversationIri && !allItems.some(item => item.iri === activeConversationIri)) {
+      if (all && activeConversationIri && !allItems.some(item => item.iri === activeConversationIri)) {
         activeConversationIri = null;
         localStorage.removeItem('activeConversationIri');
       }
@@ -367,9 +373,10 @@
   <Button variant="ghost" size="icon" title="Buscar (/)" onclick={openSearch}><span class="material-symbols-outlined">search</span></Button>
   <span class="header-spacer"></span>
   {#if providerState === 'configured'}
-    <ConversationBar bind:conversations bind:activeConversationIri onSwitch={selectConversation} onDelete={handleConversationDeleted} onCreate={createConversation} onRefresh={loadConversations} {conversationsLoading} />
+    <ConversationBar bind:conversations {activeBoardConversationIri} onSwitch={selectConversation} onSelectDefault={selectDefaultBoard} onDelete={handleConversationDeleted} onCreate={createConversation} onRefresh={loadConversations} {conversationsLoading} />
+    {#if boardSelectionLoading}<span class="semantic-metadata" role="status">Abrindo lousa…</span>{/if}
     {#if chatVisibilityReady}
-      <Button variant="ghost" size="icon" title="Conversa (Ctrl+S)" aria-label="Conversa" aria-expanded={isChatOpen} aria-controls="home-chat-panel" onclick={toggleChat}><span class="material-symbols-outlined">forum</span></Button>
+      <Button variant="ghost" size="icon" title={isChatOpen ? 'Ocultar chat (Ctrl+S)' : 'Mostrar chat (Ctrl+S)'} aria-label={isChatOpen ? 'Ocultar chat' : 'Mostrar chat'} aria-expanded={isChatOpen} aria-controls="home-chat-panel" onclick={toggleChat}><span class="material-symbols-outlined">forum</span></Button>
     {/if}
   {/if}
   <Button variant="ghost" size="icon" title="Consumo de IA" onclick={openAiCallHistory}><span class="material-symbols-outlined">payments</span></Button>
@@ -382,14 +389,14 @@
 
   <div class="content-area">
     <div class="workspace-layer" class:workspace-suspended={showSettings} aria-hidden={showSettings} inert={showSettings}>
-      {#if chatVisibilityError || chatVisibilitySaveError || conversationsError || providerState === 'error'}
+      {#if chatVisibilityError || chatVisibilitySaveError || conversationsError || boardSelectionError || providerState === 'error'}
         <div class="chat-visibility-error" role="alert" aria-live="assertive">
-          {chatVisibilityError ?? chatVisibilitySaveError ?? conversationsError ?? 'Não foi possível verificar o provedor de IA.'}
+          {chatVisibilityError ?? chatVisibilitySaveError ?? conversationsError ?? boardSelectionError ?? 'Não foi possível verificar o provedor de IA.'}
         </div>
       {/if}
       <div class="canvas-area">
         {#if homeInitialized}
-          <WidgetManager {activeBlackboardIri} {boardOpening} activeConversationIri={activeBoardConversationIri} />
+          <WidgetManager {activeBlackboardIri} activeConversationIri={activeBoardConversationIri} />
         {:else}
           <div class="home-initializing" role="status" aria-live="polite">
             <span class="material-symbols-outlined" aria-hidden="true">progress_activity</span>
@@ -400,7 +407,7 @@
 
       {#if providerState === 'configured' && chatVisibilityReady && isChatOpen}
         <div id="home-chat-panel" class="chat-slot" role="region" aria-label="Conversa" transition:fly={{ x: 500, duration: 250, easing: cubicOut }}>
-          <ChatWindow bind:activeConversationIri />
+          <ChatWindow bind:activeConversationIri {activeBoardConversationIri} activeConversationLabel={conversations.find(c => c.iri === activeConversationIri)?.label ?? (activeConversationIri ? 'Conversa selecionada' : null)} />
         </div>
       {/if}
     </div>

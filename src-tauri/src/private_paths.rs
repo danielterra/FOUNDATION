@@ -38,17 +38,49 @@ pub fn is_whatsapp_private_path(path: &Path, root: &str) -> bool {
 }
 
 pub fn legacy_whatsapp_private_file(path: &Path) -> Option<(&'static str, String)> {
+    // Older history imports placed quoted snapshots inside the history RAW
+    // directory. They belong in the dedicated private snapshots directory.
+    let nested_quotes = foundation_core::paths::attachments_dir()
+        .join("whatsapp_history_raw")
+        .join("whatsapp_quoted_snapshots");
+    if let Ok(relative) = path.strip_prefix(nested_quotes) {
+        if let Some(filename) = single_legacy_filename(relative) {
+            return Some(("whatsapp_quoted_snapshots", filename));
+        }
+    }
     for root in whatsapp_private_roots() {
         let legacy = foundation_core::paths::attachments_dir().join(root);
         let Ok(relative) = path.strip_prefix(legacy) else { continue };
-        let mut components = relative.components();
-        let Some(Component::Normal(filename)) = components.next() else { continue };
-        if components.next().is_some() { continue; }
-        let filename = filename.to_str()?;
-        if filename.is_empty() || filename == "." || filename == ".." || filename.contains(':') { continue; }
-        return Some((root, filename.to_owned()));
+        if let Some(filename) = single_legacy_filename(relative) {
+            return Some((root, filename));
+        }
     }
     None
+}
+
+fn single_legacy_filename(relative: &Path) -> Option<String> {
+    let mut components = relative.components();
+    let Component::Normal(filename) = components.next()? else { return None };
+    if components.next().is_some() { return None; }
+    let filename = filename.to_str()?;
+    if filename.is_empty() || filename == "." || filename == ".." || filename.contains(':') { return None; }
+    Some(filename.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_nested_legacy_quotes_without_accepting_arbitrary_subdirectories() {
+        let base = foundation_core::paths::attachments_dir().join("whatsapp_history_raw");
+        assert_eq!(
+            legacy_whatsapp_private_file(&base.join("whatsapp_quoted_snapshots").join("quoted.pb")),
+            Some(("whatsapp_quoted_snapshots", "quoted.pb".to_owned()))
+        );
+        assert_eq!(legacy_whatsapp_private_file(&base.join("other").join("file.pb")), None);
+        assert_eq!(legacy_whatsapp_private_file(&base.join("whatsapp_quoted_snapshots").join("nested").join("file.pb")), None);
+    }
 }
 
 pub fn ensure_whatsapp_private_dir(root: &str) -> Result<PathBuf, String> {

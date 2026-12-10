@@ -39,9 +39,8 @@ struct LocalField {
 /// numbers fails the build instead of silently reinterpreting records already
 /// written.
 ///
-/// Numbers stay far above what upstream uses — it appends low ones without
-/// notice, the way `kyberPreKeyId = 4` and `kyberCiphertext = 5` arrived on
-/// `SessionStructure.PendingPreKey`.
+/// New local-only numbers stay far above what upstream uses. Historical wire
+/// fields are exceptions and retain their published number and type.
 const LOCAL_FIELDS: &[LocalField] = &[LocalField {
     // Deriving the stored cipher/mac/iv from this seed is one-way, so a
     // skipped message key that kept only the derived material could never be
@@ -50,6 +49,14 @@ const LOCAL_FIELDS: &[LocalField] = &[LocalField {
     name: "seed",
     number: 100,
     kind: field_descriptor_proto::Type::TYPE_BYTES,
+}, LocalField {
+    // Historical WhatsApp schema: optional string canonicalUrl = 4.
+    // https://github.com/ndunks/whatsapp-protobuf/blob/master/whatsapp.proto
+    // Keep the original tag so retained link previews can be decoded safely.
+    message: "Message.ExtendedTextMessage",
+    name: "canonicalUrl",
+    number: 4,
+    kind: field_descriptor_proto::Type::TYPE_STRING,
 }];
 
 fn main() -> std::io::Result<()> {

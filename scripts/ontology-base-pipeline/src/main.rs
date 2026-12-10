@@ -280,6 +280,7 @@ fn verify_seed_safety(facts: &[Fact]) -> Result<(), Box<dyn Error>> {
         "foundation:Status_1781300928612",
         "foundation:Status_1781300928637",
         "foundation:Status_1781300928665",
+        "foundation:Status_1796919794528",
     ]
     .into_iter()
     .collect::<BTreeSet<_>>();
@@ -943,11 +944,14 @@ mod tests {
 
     #[test]
     fn approved_timestamped_core_iris_are_allowed() {
-        let facts = vec![Fact {
-            subject: "foundation:Status_1772600993751".into(),
-            predicate: "rdf:type".into(),
-            object: RdfObject::Iri("owl:NamedIndividual".into()),
-        }];
+        let facts = ["foundation:Status_1772600993751", "foundation:Status_1796919794528"]
+            .into_iter()
+            .map(|subject| Fact {
+                subject: subject.into(),
+                predicate: "rdf:type".into(),
+                object: RdfObject::Iri("owl:NamedIndividual".into()),
+            })
+            .collect::<Vec<_>>();
         verify_seed_safety(&facts).unwrap();
     }
 

@@ -9,13 +9,26 @@ pub fn delete_messages_from_timestamp(
     from_timestamp: i64,
     exclude_exact: bool,
 ) -> Result<(), String> {
+    delete_messages_from_timestamp_traced(conn, conversation_iri, from_timestamp, exclude_exact, None)
+}
+
+pub(super) fn delete_messages_from_timestamp_traced(
+    conn: &mut Connection,
+    conversation_iri: &str,
+    from_timestamp: i64,
+    exclude_exact: bool,
+    trace: Option<&super::retry_trace::RetryTrace>,
+) -> Result<(), String> {
+    let scan_started = std::time::Instant::now();
     let message_iris = Individual::find_by_class_and_properties(
         conn,
         "foundation:AIConversationMessage",
         &[("foundation:partOfConversation", conversation_iri)],
     )
     .map_err(|e| format!("Failed to query messages: {}", e))?;
+    if let Some(trace) = trace { trace.mark("scan_conversation_messages", scan_started); }
 
+    let retract_started = std::time::Instant::now();
     for iri in message_iris {
         let ind = match Individual::get(conn, &iri) {
             Ok(Some(i)) => i,
@@ -43,6 +56,7 @@ pub fn delete_messages_from_timestamp(
                 .map_err(|e| format!("Failed to retract message {}: {}", iri, e))?;
         }
     }
+    if let Some(trace) = trace { trace.mark("inspect_and_retract_messages", retract_started); }
 
     Ok(())
 }
@@ -134,6 +148,7 @@ pub async fn run_conversation_from_current_state(
     cancellation: &AiCancellationState,
     silent: bool,
 ) -> Result<(), String> {
+    let validation_started = std::time::Instant::now();
     let conv_id_for_validation = conversation_id.clone();
     let is_active = executor
         .read(move |conn| {
@@ -143,6 +158,7 @@ pub async fn run_conversation_from_current_state(
             ))
         })
         .await?;
+    if let Some(trace) = super::retry_trace::current() { trace.mark("read_conversation_active", validation_started); }
     if !is_active {
         crate::commands::log_backend(
             "info",
@@ -154,26 +170,32 @@ pub async fn run_conversation_from_current_state(
         return Ok(());
     }
 
+    let catalog_started = std::time::Instant::now();
     crate::commands::openai_model_catalog::ensure_fresh_for_conversation(
         app.clone(),
         &executor,
         &conversation_id,
     )
     .await?;
+    if let Some(trace) = super::retry_trace::current() { trace.mark("model_catalog", catalog_started); }
 
     let conv_id_for_config = conversation_id.clone();
     let app_for_config = app.clone();
+    let config_started = std::time::Instant::now();
     let agent_config = executor
         .read(move |conn| load_agent_config(conn, &conv_id_for_config, &app_for_config))
         .await?;
+    if let Some(trace) = super::retry_trace::current() { trace.mark("agent_config", config_started); }
 
     // Re-inject stored subconscious context so retry/recovery behaves like a fresh send.
     let conv_id_for_sc = conversation_id.clone();
+    let context_started = std::time::Instant::now();
     let first_turn_ctx = executor
         .read(move |conn| Ok(build_recovery_first_turn_ctx(conn, &conv_id_for_sc)))
         .await
         .ok()
         .flatten();
+    if let Some(trace) = super::retry_trace::current() { trace.mark("recovery_context", context_started); }
 
     super::engine::run_conversation_loop(
         &app,
@@ -185,18 +207,7 @@ pub async fn run_conversation_from_current_state(
         false,
         cancellation,
     )
-    .await?;
-
-    if !silent {
-        use tauri::Emitter;
-        app.emit(
-            "ai-status",
-            serde_json::json!({ "status": null, "conversationId": conversation_id }),
-        )
-        .ok();
-    }
-
-    Ok(())
+    .await
 }
 
 /// Process a conversation until no more pending user messages remain.

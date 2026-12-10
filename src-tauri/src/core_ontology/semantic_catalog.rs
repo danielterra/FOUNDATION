@@ -415,7 +415,9 @@ fn ensure_registry_schema(conn: &mut Connection) -> Result<(), String> {
 pub fn sync(conn: &mut Connection) -> Result<SyncSummary, String> {
     let manifest: SemanticCatalogManifest = serde_json::from_str(MANIFEST)
         .map_err(|error| format!("Generated semantic catalog manifest is invalid: {error}"))?;
-    sync_manifest(conn, manifest)
+    let summary = sync_manifest(conn, manifest)?;
+    owl::with_transaction(conn, ensure_feature_view_template)?;
+    Ok(summary)
 }
 
 fn sync_manifest(
@@ -597,6 +599,27 @@ fn sync_manifest_in_transaction(
         registry_contracts_verified,
         specs_requiring_update: spec_repin_plan.issues,
     })
+}
+
+/// Install the editable application-owned template once; never overwrite a user's changes.
+fn ensure_feature_view_template(conn: &mut Connection) -> Result<(), String> {
+    const IRI: &str = "foundation:JsonRenderSpec_SoftwareFeature";
+    if Individual::exists(conn, IRI).map_err(|error| error.to_string())? { return Ok(()); }
+    let spec = Individual::new(IRI);
+    spec.assert_without_icon(conn, SPEC_CLASS, "Visão da funcionalidade", SYNC_ORIGIN)
+        .map_err(|error| error.to_string())?;
+    let active = crate::core_ontology::status::resolve_active_status(conn)?;
+    for (predicate, values) in [
+        ("foundation:hasStatus", vec![Object::Iri(active)]),
+        (SPEC_RENDERS_ENTITY, vec![Object::Iri("foundation:SoftwareFeature".into())]),
+        ("foundation:widgetTypeId", vec![Object::Literal { value: "software_feature".into(), datatype: Some("xsd:string".into()), language: None }]),
+        (SPEC_SOURCE, vec![Object::Literal { value: include_str!("../../../src/lib/json-render/semantic/feature-view.json").into(), datatype: Some("xsd:string".into()), language: None }]),
+        (SPEC_CONTRACT, ["Information_v1", "Records_v3", "RelationshipDiagram_v1"].into_iter()
+            .map(|id| Object::Iri(format!("foundation:SemanticComponentDefinition_{id}"))).collect()),
+    ] {
+        spec.add_property(conn, predicate, values, SYNC_ORIGIN).map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 fn component_sync_diagnostic(
@@ -2939,7 +2962,11 @@ mod tests {
             ("Details", 2),
             ("Distribution", 2),
             ("Information", 1),
+            ("MediaPreview", 2),
+            ("Message", 1),
             ("Records", 3),
+            ("RelationshipDiagram", 1),
+            ("StatusUpdate", 1),
             ("Transcription", 8),
             ("ValueEntry", 2),
         ]);

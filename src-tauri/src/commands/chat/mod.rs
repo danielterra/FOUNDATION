@@ -7,6 +7,7 @@ pub(crate) mod loop_tools;
 mod message_utils;
 mod recovery;
 pub mod retention;
+mod retry_trace;
 pub mod settings;
 mod stopwords;
 mod subconscious;
@@ -31,6 +32,47 @@ use recovery::delete_messages_from_timestamp;
 use settings::{get_max_input_tokens, load_agent_config};
 
 pub const MAX_OUTPUT_TOKENS: u32 = 64000;
+
+/// Older local assistant messages may have stored the model's private channel in a text block.
+fn filter_stored_gemma_channels(
+    model: Option<&str>,
+    blocks: &mut [ContentBlock],
+) {
+    use crate::ai::local::GemmaChannels;
+    use crate::commands::local_model::{MODEL_12B_IDENTIFIER, MODEL_IDENTIFIER};
+    if !matches!(model, Some(MODEL_IDENTIFIER | MODEL_12B_IDENTIFIER)) {
+        return;
+    }
+    let mut channels = GemmaChannels::default();
+    let mut last_text = None;
+    for block in blocks {
+        if let ContentBlock::Text { text } = block {
+            *text = channels.feed(text);
+            last_text = Some(text);
+        }
+    }
+    if let Some(text) = last_text {
+        text.push_str(&channels.finish());
+    }
+}
+
+#[test]
+fn stored_gemma_text_uses_the_same_filter_across_blocks() {
+    let mut blocks = vec![
+        ContentBlock::Text {
+            text: "<|channel>thought\nprivate".into(),
+        },
+        ContentBlock::Text {
+            text: "<channel|>Brasília.".into(),
+        },
+    ];
+    filter_stored_gemma_channels(
+        Some(crate::commands::local_model::MODEL_12B_IDENTIFIER),
+        &mut blocks,
+    );
+    assert!(matches!(&blocks[0], ContentBlock::Text { text } if text.is_empty()));
+    assert!(matches!(&blocks[1], ContentBlock::Text { text } if text == "Brasília."));
+}
 
 pub async fn build_blackboard_context(
     executor: &crate::owl::DbExecutor,
@@ -560,7 +602,11 @@ pub async fn chat__get_recent_messages(
             };
 
             let role = super::chat_storage::triple_str(msg_triples, "foundation:role").unwrap_or_default();
-            let blocks = get_blocks_for(iri);
+            let mut blocks = get_blocks_for(iri);
+            if role == "assistant" {
+                let model = super::chat_storage::triple_str(msg_triples, "foundation:model");
+                filter_stored_gemma_channels(model.as_deref(), &mut blocks);
+            }
             let timestamp = msg_triples.iter()
                 .find(|t| t.predicate == "foundation:sentAt")
                 .and_then(|t| if let Object::DateTime(rfc) = &t.object {
@@ -777,7 +823,7 @@ pub async fn chat__get_recent_messages(
     Ok(result)
 }
 
-fn recompute_subconscious_for_message(conn: &mut rusqlite::Connection, message_iri: &str) {
+fn compute_subconscious_for_message(conn: &rusqlite::Connection, message_iri: &str) -> Option<String> {
     let blocks = super::chat_storage::load_content_blocks(conn, message_iri).unwrap_or_default();
     let text: String = blocks
         .iter()
@@ -791,15 +837,18 @@ fn recompute_subconscious_for_message(conn: &mut rusqlite::Connection, message_i
         .collect::<Vec<_>>()
         .join(" ");
     if text.is_empty() {
-        return;
+        return None;
     }
 
     let entities = subconscious::run_subconscious(&text, Some(message_iri), conn);
     if entities.is_empty() {
-        return;
+        return None;
     }
 
-    let json = serde_json::to_string(&entities).unwrap_or_else(|_| "[]".to_string());
+    Some(serde_json::to_string(&entities).unwrap_or_else(|_| "[]".to_string()))
+}
+
+fn persist_subconscious_for_message(conn: &mut rusqlite::Connection, message_iri: &str, json: String) {
     let msg = Individual::new(message_iri);
     msg.add_property(
         conn,
@@ -812,6 +861,12 @@ fn recompute_subconscious_for_message(conn: &mut rusqlite::Connection, message_i
         "chat",
     )
     .ok();
+}
+
+fn recompute_subconscious_for_message(conn: &mut rusqlite::Connection, message_iri: &str) {
+    if let Some(json) = compute_subconscious_for_message(conn, message_iri) {
+        persist_subconscious_for_message(conn, message_iri, json);
+    }
 }
 
 fn find_last_user_message(conn: &rusqlite::Connection, conversation_id: &str) -> Option<String> {
@@ -973,10 +1028,14 @@ pub async fn chat__edit_and_retry(
 pub async fn chat__retry_from_message(
     message_iri: String,
     conversation_id: String,
+    attempt_id: Option<String>,
     app: tauri::AppHandle,
     executor: State<'_, DbExecutor>,
     cancellation: State<'_, CancellationState>,
 ) -> Result<Vec<serde_json::Value>, String> {
+    let trace = retry_trace::RetryTrace::new(attempt_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()));
+    retry_trace::RETRY_TRACE.scope(trace.clone(), async move {
+    trace.mark("backend_start", std::time::Instant::now());
     let _cancel_rx = cancellation.begin(&conversation_id);
 
     app.emit(
@@ -988,6 +1047,7 @@ pub async fn chat__retry_from_message(
     .ok();
 
     let message_iri_for_sc = message_iri.clone();
+    let read_started = std::time::Instant::now();
     let (msg_timestamp, is_user_message) = executor
         .read(move |conn| {
             let ind = Individual::get(conn, &message_iri)
@@ -1021,17 +1081,22 @@ pub async fn chat__retry_from_message(
             Ok((timestamp, role == "user"))
         })
         .await?;
+    trace.mark("read_message", read_started);
 
     let conv_id_for_write = conversation_id.clone();
-    executor
-        .write(move |conn| {
+    let writer_started = std::time::Instant::now();
+    let writer_trace = trace.clone();
+    let target_iri = executor
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
+            writer_trace.mark("writer_wait", writer_started);
             // For user messages: keep the message, delete everything after it.
             // For assistant messages: delete from that message onward.
-            delete_messages_from_timestamp(
+            recovery::delete_messages_from_timestamp_traced(
                 conn,
                 &conv_id_for_write,
                 msg_timestamp,
                 is_user_message,
+                Some(&writer_trace),
             )?;
 
             let target_iri = if is_user_message {
@@ -1039,13 +1104,25 @@ pub async fn chat__retry_from_message(
             } else {
                 find_last_user_message(conn, &conv_id_for_write)
             };
-            if let Some(iri) = target_iri {
-                recompute_subconscious_for_message(conn, &iri);
-            }
-
-            Ok(String::new())
+            Ok(target_iri.unwrap_or_default())
         })
         .await?;
+    trace.mark("writer_total", writer_started);
+
+    if !target_iri.is_empty() {
+        let recompute_started = std::time::Instant::now();
+        let iri_for_read = target_iri.clone();
+        let context = executor.read(move |conn| Ok(compute_subconscious_for_message(conn, &iri_for_read))).await?;
+        trace.mark("recompute_context_read", recompute_started);
+        if let Some(json) = context {
+            let context_write_started = std::time::Instant::now();
+            executor.write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
+                persist_subconscious_for_message(conn, &target_iri, json);
+                Ok(String::new())
+            }).await?;
+            trace.mark("persist_context", context_write_started);
+        }
+    }
 
     app.emit(
         "chat-message-added",
@@ -1079,6 +1156,7 @@ pub async fn chat__retry_from_message(
     response_messages.reverse();
 
     Ok(response_messages)
+    }).await
 }
 
 pub async fn chat__recover_pending_tools(
@@ -1420,13 +1498,18 @@ pub async fn chat__get_message_by_iri(
             })
             .collect();
         indexed_blocks.sort_by_key(|(idx, _)| *idx);
-        let blocks: Vec<ContentBlock> = indexed_blocks.into_iter().map(|(_, b)| b).collect();
+        let mut blocks: Vec<ContentBlock> = indexed_blocks.into_iter().map(|(_, b)| b).collect();
 
         if blocks.is_empty() {
             return Ok(None);
         }
 
         let role = super::chat_storage::triple_str(msg_triples, "foundation:role").unwrap_or_default();
+
+        if role == "assistant" {
+            let model = super::chat_storage::triple_str(msg_triples, "foundation:model");
+            filter_stored_gemma_channels(model.as_deref(), &mut blocks);
+        }
 
         let timestamp = msg_triples.iter()
             .find(|t| t.predicate == "foundation:sentAt")

@@ -39,6 +39,7 @@ const allowedEvents: Record<string, string[]> = {
   Confirmation: ['confirm', 'cancel'],
   Comparison: [],
   Distribution: [],
+  RelationshipDiagram: [],
   Records: [],
   Transcription: [],
 };

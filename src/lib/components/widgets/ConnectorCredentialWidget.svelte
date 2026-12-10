@@ -8,7 +8,7 @@
   let { widgetId, entityId = '', windowState = 'normal', onWindowStateChange } = $props();
 
   let connectorLabel = $state('');
-  let initialContent = $state('loading');
+
   let authType = $state('api_key');
   let isConfigured = $state(false);
   let saving = $state(false);
@@ -151,11 +151,11 @@
         isConfigured = Boolean(oauth2Summary.is_configured);
         resetOauth2SecretState();
       }
-      initialContent = 'ready';
+
     } catch {
       if (generation === loadGeneration) {
         connectorLabel = connectorIri;
-        initialContent = 'error';
+
       }
     }
   }
@@ -164,7 +164,7 @@
     const connectorIri = entityId;
     const generation = ++loadGeneration;
     clearConnectorState();
-    initialContent = connectorIri ? 'loading' : 'error';
+
     if (connectorIri) void loadConnector(connectorIri, generation);
   });
 
@@ -234,7 +234,7 @@
 
 </script>
 
-<WidgetContainer initialContent={initialContent}
+<WidgetContainer
   icon="vpn_key"
   title={connectorLabel || 'Connector Credentials'}
   {windowState}

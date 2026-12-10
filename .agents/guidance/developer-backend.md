@@ -99,6 +99,11 @@ Read before changing Rust/Tauri, ontology commands, storage, or platform integra
 
 ## Query and API contracts
 
+### Lazy computation for reads
+
+- Request only the fields, relationships, and rows the interaction needs. Reuse the generic OWL and EAVTO read paths. Run optional aggregations and traversals asynchronously when requested, and paginate their results where applicable.
+- Preserve the caller's cursor and snapshot semantics across pages and follow-up reads. Represent an undetermined total or continuation state as unknown where the contract allows it. When the contract requires an exact value, return the exact result for the requested snapshot.
+
 ### Collection semantics
 - Use semantic `Records` for widget collections; declare live sources, projected fields, and relevant filtering/sorting.
 - Model a user's intent to find matching items as `Search`; query, ranking, filters, sorting, pagination, result count, and opening a result belong to that intent.

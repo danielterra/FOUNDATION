@@ -13,6 +13,7 @@
 		selectedModelName = '',
 		onSelectModel,
 		onAcknowledgePlanUse,
+		onConnectionStatusChange,
 	} = $props();
 
 	let connection = $state({
@@ -45,6 +46,14 @@
 	let destroyed = false;
 
 	let selectedModel = $derived(models.find((model) => model.iri === selectedModelId) ?? null);
+
+	$effect(() => {
+		onConnectionStatusChange?.({
+			status: connection.status,
+			planUsageEnabled: connection.planUsageEnabled,
+		});
+	});
+
 	const authStages = [
 		{ id: 'waiting_for_callback', label: 'Aguardando navegador' },
 		{ id: 'callback_received', label: 'Retorno recebido' },
@@ -309,9 +318,28 @@
 				{disconnecting ? 'Desconectando…' : 'Desconectar'}
 			</Button>
 		</div>
+	{:else if connection.status === 'expired'}
+		<div class="chatgpt-disconnected" role="status" aria-live="polite">
+			<p>
+				<strong>{connection.email || 'Conta ChatGPT'}</strong>
+				— a autorização expirou{connection.expiresAt ? ` em ${formattedExpiry(connection.expiresAt)}` : ''}. Reconecte para continuar usando esta conta.
+			</p>
+			<Button variant="default" onclick={startAuthorization} disabled={authStarting || connection.status === 'authorizing'} data-oai-siwc-button>
+				<img src={chatgptLogo} alt="" aria-hidden="true" />
+				{authStarting ? 'Abrindo autorização…' : 'Reconectar ChatGPT'}
+			</Button>
+		</div>
+	{:else if connection.status === 'error'}
+		<div class="chatgpt-disconnected" role="alert">
+			<p>{statusError || connection.error || 'Não foi possível verificar a conexão com ChatGPT. Tente novamente.'}</p>
+			<Button variant="default" onclick={refreshConnection} disabled={authStarting}>
+				<span class="material-symbols-outlined" aria-hidden="true">refresh</span>
+				Verificar novamente
+			</Button>
+		</div>
 	{:else}
 		<div class="chatgpt-disconnected">
-			<p>{connection.status === 'error' ? (statusError || connection.error || 'A autorização falhou. Tente novamente.') : 'Nenhuma conta ChatGPT conectada.'}</p>
+			<p>Nenhuma conta ChatGPT conectada.</p>
 			<Button variant="default" onclick={startAuthorization} disabled={authStarting || connection.status === 'authorizing'} data-oai-siwc-button>
 				<img src={chatgptLogo} alt="" aria-hidden="true" />
 				{authStarting ? 'Abrindo autorização…' : 'Continue with ChatGPT'}

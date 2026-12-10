@@ -28,6 +28,36 @@ const IDLE_MIN: Duration = Duration::from_secs(5);
 const IDLE_MAX: Duration = Duration::from_secs(60);
 const TRANSFORM_PAGE_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
 static LOGGED_UNCLASSIFIED_ERRORS: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+static RAW_SAMPLE_COUNTS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+
+fn log_raw_sample(event: &str, reason: &str, detail: Option<&str>) {
+    if !matches!(
+        reason,
+        "message_locator_missing"
+            | "message_type_not_supported"
+            | "message_metadata_or_identity_incomplete"
+            | "live_stanza_marker_missing"
+            | "reference_target_pending"
+            | "reaction_target"
+            | "unclassified_27654458fd852d5b"
+            | "inbound_payload_unvalidated"
+            | "live_raw_revision_changed"
+    ) {
+        return;
+    }
+    let Ok(mut counts) = RAW_SAMPLE_COUNTS.get_or_init(Default::default).lock() else {
+        return;
+    };
+    let count = counts.entry(reason.to_owned()).or_default();
+    if *count >= 5 {
+        return;
+    }
+    *count += 1;
+    crate::diagnostics::log_backend(
+        "info",
+        &format!("[whatsapp] RAW transform sample event={event} reason={reason} detail={}", detail.unwrap_or("")),
+    );
+}
 
 pub(super) fn spawn(
     app: tauri::AppHandle,
@@ -126,6 +156,15 @@ fn source_failure_reason(error: &str) -> &'static str {
 }
 
 fn deferred_reason(error: &str) -> String {
+    if is_missing_control_target(error) {
+        return "control_target_missing".into();
+    }
+    if error.starts_with("Inbound attempt protobuf not fully validated") {
+        return "inbound_payload_unvalidated".into();
+    }
+    if error.starts_with("Verified live RAW source changed") {
+        return "live_raw_revision_changed".into();
+    }
     match error {
         "RAW reaction target is missing or ambiguous"
         | "Ambiguous RAW reaction target"
@@ -203,6 +242,10 @@ fn deferred_reason(error: &str) -> String {
     format!("unclassified_{fingerprint:016x}")
 }
 
+fn is_missing_control_target(error: &str) -> bool {
+    error == "RAW control target missing" || error.starts_with("RAW control target missing:")
+}
+
 #[cfg(test)]
 mod deferred_reason_tests {
     use super::*;
@@ -214,6 +257,64 @@ mod deferred_reason_tests {
             "reference_target_pending"
         );
     }
+
+    #[test]
+    fn enriched_missing_control_target_is_classified_without_losing_detail() {
+        let error = "RAW control target missing: protocol_type=Some(GROUP_MEMBER_LABEL_CHANGE) chat=example";
+        assert!(is_missing_control_target(error));
+        assert_eq!(deferred_reason(error), "control_target_missing");
+        assert!(is_missing_control_target("RAW control target missing"));
+        assert!(!is_missing_control_target("RAW control target missingness"));
+    }
+
+    #[test]
+    fn text_with_known_reel_preview_keeps_nonempty_canonical_url_pending() {
+        use whatsapp_rust::waproto::buffa::MessageField;
+        let mut message = wa::Message {
+            extended_text_message: MessageField::some(wa::message::ExtendedTextMessage {
+                text: Some("https://example.test/reel".into()),
+                canonical_url: Some(String::new()),
+                invite_link_group_type_v2: Some(wa::message::extended_text_message::InviteLinkGroupType::DEFAULT),
+                link_preview_metadata: MessageField::some(wa::message::LinkPreviewMetadata {
+                    fb_experiment_id: Some(0),
+                    link_media_duration: Some(30),
+                    social_media_post_type: Some(wa::message::link_preview_metadata::SocialMediaPostType::REEL),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(crate::whatsapp_wire_validator::validate_message_payload(&message.encode_to_vec(), WIRE_LIMITS).is_ok());
+        assert!(extended_text(&message).is_some());
+        message.extended_text_message.as_option_mut().unwrap().canonical_url =
+            Some("https://different.example".into());
+        assert!(extended_text(&message).is_none());
+    }
+
+    #[test]
+    fn old_path_identity_remains_valid_after_message_key_becomes_readable() {
+        use whatsapp_rust::waproto::buffa::MessageField;
+        let info = wa::WebMessageInfo {
+            key: MessageField::some(wa::MessageKey {
+                remote_jid: Some("15551234567@s.whatsapp.net".into()),
+                id: Some("message-1".into()),
+                from_me: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let account = "+15550000000";
+        let digest = "sha256:page";
+        let path = "/2:3/2:1/1:1";
+        let payload = b"exact retained occurrence";
+        let identity = history_raw_occurrence_identity(account, "message", None, payload, digest, path);
+        let event = store::stable_iri("WhatsAppRawEvent", &format!("{}\0{identity}", crate::core_ontology::whatsapp::SESSION_IRI));
+        assert!(matches_history_identity(&event, Some(&identity), digest, path, account, "message", &info, payload));
+        assert!(!matches_history_identity(&event, Some(&identity), digest, "/2:4/2:1/1:1", account, "message", &info, payload));
+        assert!(!matches_history_identity(&event, Some(&identity), digest, path, account, "message", &info, b"different"));
+    }
+
 }
 
 fn safe_error_property(error: &str, marker: &str) -> Option<String> {
@@ -325,22 +426,9 @@ impl Page {
             Some(bytes) => std::str::from_utf8(bytes).ok()?.to_owned(),
             None => history_message_chat(&info)?.to_owned(),
         };
-        let identity = history_raw_occurrence_identity(
-            account,
-            "message",
-            info.key.as_option(),
-            payload,
-            &source.proof.digest,
-            &source.path,
-        );
-        let event = store::stable_iri(
-            "WhatsAppRawEvent",
-            &format!(
-                "{}\0{identity}",
-                crate::core_ontology::whatsapp::SESSION_IRI
-            ),
-        );
-        if source.event != event || source.identity.as_deref() != Some(identity.as_str()) {
+        if source.identity.is_none()
+            || !matches_history_source_identity(source, account, "message", &info, payload)
+        {
             return None;
         }
         Some((info, chat))
@@ -384,27 +472,13 @@ impl Page {
                 None => history_message_chat(&info)?,
             }
         };
-        let identity = history_raw_occurrence_identity(
+        if !matches_history_source_identity(
+            source,
             account,
             if status_location { "status" } else { "message" },
-            info.key.as_option(),
+            &info,
             payload,
-            &source.proof.digest,
-            &source.path,
-        );
-        let source_iri = store::stable_iri(
-            "WhatsAppRawEvent",
-            &format!(
-                "{}\0{identity}",
-                crate::core_ontology::whatsapp::SESSION_IRI
-            ),
-        );
-        if source.event != source_iri
-            || source
-                .identity
-                .as_deref()
-                .is_some_and(|value| value != identity)
-        {
+        ) {
             return None;
         }
         classify(
@@ -486,6 +560,49 @@ impl Page {
     }
 }
 
+fn matches_history_source_identity(
+    source: &HistoryTransformSource,
+    account: &str,
+    kind: &str,
+    info: &wa::WebMessageInfo,
+    payload: &[u8],
+) -> bool {
+    matches_history_identity(
+        &source.event,
+        source.identity.as_deref(),
+        &source.proof.digest,
+        &source.path,
+        account,
+        kind,
+        info,
+        payload,
+    )
+}
+
+fn matches_history_identity(
+    event: &str,
+    stored_identity: Option<&str>,
+    digest: &str,
+    path: &str,
+    account: &str,
+    kind: &str,
+    info: &wa::WebMessageInfo,
+    payload: &[u8],
+) -> bool {
+    // An earlier parser can have indexed an unknown occurrence by immutable
+    // page/path/payload rather than by its then-unreadable message key. Both
+    // identities must be derived from this verified source, never invented.
+    [info.key.as_option(), None].into_iter().any(|key| {
+        let identity = history_raw_occurrence_identity(
+            account, kind, key, payload, digest, path,
+        );
+        event == store::stable_iri(
+            "WhatsAppRawEvent",
+            &format!("{}\0{identity}", crate::core_ontology::whatsapp::SESSION_IRI),
+        ) && stored_identity.is_none_or(|value| value == identity)
+    })
+}
+
 fn history_message_chat(info: &wa::WebMessageInfo) -> Option<&str> {
     let remote_jid = info.key.as_option()?.remote_jid.as_deref()?;
     let valid_group =
@@ -528,7 +645,7 @@ fn usable_key(value: &str) -> bool {
 
 pub(super) fn extended_text(message: &wa::Message) -> Option<&wa::message::ExtendedTextMessage> {
     let text = message.extended_text_message.as_option()?;
-    let recognized = wa::message::ExtendedTextMessage {
+    let mut recognized = wa::message::ExtendedTextMessage {
         text: text.text.clone(),
         context_info: text.context_info.clone(),
         matched_text: text.matched_text.clone(),
@@ -542,6 +659,28 @@ pub(super) fn extended_text(message: &wa::Message) -> Option<&wa::message::Exten
         do_not_play_inline: text.do_not_play_inline,
         ..Default::default()
     };
+    // Preserve non-empty canonical URLs for structured link support later.
+    if text.canonical_url.as_deref() == Some("") {
+        recognized.canonical_url = text.canonical_url.clone();
+    }
+    if text.invite_link_group_type_v2
+        == Some(wa::message::extended_text_message::InviteLinkGroupType::DEFAULT)
+    {
+        recognized.invite_link_group_type_v2 = text.invite_link_group_type_v2;
+    }
+    if let Some(preview) = text.link_preview_metadata.as_option() {
+        let understood = wa::message::LinkPreviewMetadata {
+            fb_experiment_id: preview.fb_experiment_id.filter(|value| *value == 0),
+            link_media_duration: preview.link_media_duration,
+            social_media_post_type: preview.social_media_post_type.filter(|value| {
+                *value == wa::message::link_preview_metadata::SocialMediaPostType::REEL
+            }),
+            ..Default::default()
+        };
+        if understood.encode_to_vec() == preview.encode_to_vec() {
+            recognized.link_preview_metadata = text.link_preview_metadata.clone();
+        }
+    }
     (recognized.encode_to_vec() == text.encode_to_vec()
         && store::supported_message_context(message).is_ok())
     .then_some(text)
@@ -1400,6 +1539,7 @@ async fn scan_supported(
                         }
                         Err(error) => {
                             deferred += 1;
+                            log_raw_sample(&event_for_count, &deferred_reason(&error), Some(&error));
                             *deferred_reasons
                                 .entry(deferred_reason(&error))
                                 .or_insert(0usize) += 1;
@@ -1489,6 +1629,7 @@ async fn scan_supported(
                 let reason = page
                     .map(|page| page.action_rejection_reason(&source))
                     .unwrap_or("page_cache_invariant");
+                log_raw_sample(&source.event, reason, None);
                 *unsupported_reasons.entry(reason).or_insert(0usize) += 1;
                 action_ms += action_started.elapsed().as_millis();
                 unsupported += 1;
@@ -1569,7 +1710,8 @@ async fn scan_supported(
                     counter_schedule_calls += 1;
                 }
                 Err(error) => {
-                    if error == "RAW control target missing"
+                    log_raw_sample(&event_for_diagnostic, &deferred_reason(&error), Some(&error));
+                    if is_missing_control_target(&error)
                         && RAW_PROTOCOL_FAILURE_LOG_BUDGET
                             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                                 if left > 0 { Some(left - 1) } else { None }

@@ -115,7 +115,7 @@ test('the exported manifest and runtime use the same component and action contra
   assert.equal(semanticCatalogManifest.version, 2);
   assert.deepEqual(
     semanticCatalogManifest.components.map((component: { id: string }) => component.id).sort(),
-    ['Action', 'Comparison', 'Confirmation', 'Decision', 'Details', 'Distribution', 'Information', 'MediaPreview', 'Message', 'StatusUpdate', 'Records', 'Transcription', 'ValueEntry'].sort(),
+    ['Action', 'Comparison', 'Confirmation', 'Decision', 'Details', 'Distribution', 'Information', 'MediaPreview', 'Message', 'StatusUpdate', 'Records', 'RelationshipDiagram', 'Transcription', 'ValueEntry'].sort(),
   );
   for (const component of semanticCatalogManifest.components as Array<{ id: string; contractVersion: number }>) {
     assert.equal(Number.isInteger(component.contractVersion), true, `${component.id} must have an independent integer contract version`);
@@ -235,7 +235,7 @@ test('ontology-published component contract versions match the frontend declarat
 });
 
 test('all semantic examples validate against the semantic catalog', () => {
-  assert.deepEqual(Object.keys(semanticExamples).sort(), ['Action', 'Comparison', 'Confirmation', 'Decision', 'Details', 'Distribution', 'Information', 'MediaPreview', 'Message', 'StatusUpdate', 'Records', 'Transcription', 'ValueEntry'].sort());
+  assert.deepEqual(Object.keys(semanticExamples).sort(), ['Action', 'Comparison', 'Confirmation', 'Decision', 'Details', 'Distribution', 'Information', 'MediaPreview', 'Message', 'StatusUpdate', 'Records', 'RelationshipDiagram', 'Transcription', 'ValueEntry'].sort());
   for (const [intent, example] of Object.entries(semanticExamples)) {
     assert.equal(semanticCatalog.validate(example).success, true, `${intent} example should match its schema`);
     assert.equal(validateSemanticSpec(example).success, true, `${intent} example should be renderable`);

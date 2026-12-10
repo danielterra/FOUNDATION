@@ -7,8 +7,9 @@
 
 	let {
 		conversations = $bindable([]),
-		activeConversationIri = $bindable(null),
+		activeBoardConversationIri = null,
 		onSwitch,
+		onSelectDefault,
 		onDelete,
 		onCreate,
 		onRefresh,
@@ -25,9 +26,12 @@
 	let isCreateOpen = $state(false);
 	let newSubject = $state('');
 	let subjectInputEl = $state(null);
+	let triggerEl = $state(null);
 
 	const activeLabel = $derived(
-		conversations.find(c => c.iri === activeConversationIri)?.label ?? 'Selecionar conversa'
+		activeBoardConversationIri
+			? conversations.find(c => c.iri === activeBoardConversationIri)?.label ?? 'Conversa selecionada'
+			: 'Lousa padrão'
 	);
 
 	const filteredConversations = $derived(
@@ -71,17 +75,22 @@
 		else closeCreateDialog();
 	}
 
-	function closeDropdown() {
+	function closeDropdown(restoreFocus = false) {
 		isOpen = false;
 		searchQuery = '';
 		renamingIri = null;
 		confirmDeleteIri = null;
+		if (restoreFocus) tick().then(() => triggerEl?.focus());
 	}
 
 	function selectConversation(iri) {
-		activeConversationIri = iri;
-		closeDropdown();
+		closeDropdown(true);
 		onSwitch(iri);
+	}
+
+	function selectDefault() {
+		closeDropdown(true);
+		onSelectDefault?.();
 	}
 
 	function startRename(iri) {
@@ -133,11 +142,12 @@
 
 <div class="conversation-bar">
 	<Button
+		bind:ref={triggerEl}
 		variant="ghost"
 		class={`conversation-trigger${isOpen ? ' open' : ''}`}
 		onclick={() => isOpen ? closeDropdown() : openDropdown()}
-		title="Selecionar conversa"
-		aria-label="Selecionar conversa"
+		title="Selecionar lousa ou conversa"
+		aria-label={`Selecionar lousa ou conversa: ${activeLabel}`}
 		aria-expanded={isOpen}
 	>
 		<span class="trigger-label">{activeLabel}</span>
@@ -154,12 +164,17 @@
 					bind:value={searchQuery}
 					class="dropdown-search-input"
 					placeholder="Buscar conversas…"
-					onkeydown={(e) => e.key === 'Escape' && closeDropdown()}
+					onkeydown={(e) => e.key === 'Escape' && closeDropdown(true)}
 				/>
 			</div>
 			<div class="dropdown-list">
+				<div class="dropdown-item" class:active={!activeBoardConversationIri}>
+					<Button variant="ghost" class="item-name" aria-current={!activeBoardConversationIri ? 'true' : undefined} onclick={selectDefault}>
+						Lousa padrão
+					</Button>
+				</div>
 				{#each filteredConversations as conv (conv.iri)}
-					<div class="dropdown-item" class:active={conv.iri === activeConversationIri}>
+					<div class="dropdown-item" class:active={conv.iri === activeBoardConversationIri}>
 						{#if renamingIri === conv.iri}
 							<Input
 								bind:ref={renameInputEl}
@@ -185,7 +200,7 @@
 								<span class="material-symbols-outlined">close</span>
 							</Button>
 						{:else}
-							<Button variant="ghost" class="item-name" onclick={() => selectConversation(conv.iri)}>
+							<Button variant="ghost" class="item-name" aria-current={conv.iri === activeBoardConversationIri ? 'true' : undefined} onclick={() => selectConversation(conv.iri)}>
 								{conv.label}
 							</Button>
 							<div class="item-actions">

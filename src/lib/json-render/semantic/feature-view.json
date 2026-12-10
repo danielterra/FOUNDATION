@@ -1,0 +1,41 @@
+{
+  "root": "feature",
+  "elements": {
+    "feature": {
+      "type": "Information",
+      "children": ["description", "architecture", "stories"],
+      "props": { "title": "Funcionalidade", "layout": { "columns": 1 } },
+      "bindings": { "facts": { "source": "entity", "propertyIri": "foundation:hasStatus" }, "relationships": { "source": "entity", "propertyIri": "foundation:solvesProblem" } }
+    },
+    "description": {
+      "type": "Information",
+      "children": [],
+      "props": { "title": "Resumo", "layout": { "columns": 1 } },
+      "bindings": { "facts": { "source": "entity", "propertyIri": "rdfs:comment" } }
+    },
+    "architecture": {
+      "type": "RelationshipDiagram",
+      "children": [],
+      "props": { "title": "Arquitetura", "projection": "architecture", "emptyMessage": "Nenhuma arquitetura registrada para esta funcionalidade." }
+    },
+    "stories": {
+      "type": "Records",
+      "children": [],
+      "props": {
+        "title": "Histórias",
+        "columns": [
+          { "id": "name", "label": "História", "valueType": "text", "sortable": true },
+          { "id": "status", "label": "Estado", "valueType": "reference" }
+        ],
+        "defaultSort": { "columnId": "name", "direction": "asc" },
+        "pageSize": 5,
+        "emptyMessage": "Nenhuma história vinculada."
+      },
+      "bindings": {
+        "records": {
+          "sources": [{ "source": "entity", "propertyIri": "foundation:partOfFeature", "alias": "stories", "direction": "incoming", "classIri": "foundation:UserStory", "fields": { "name": "rdfs:label", "status": "foundation:hasStatus" } }]
+        }
+      }
+    }
+  }
+}

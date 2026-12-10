@@ -43,6 +43,7 @@ Nada avança para a etapa seguinte com a anterior em vermelho.
 - Apply the review section of **`$code-deliver`** to the full PR diff (`gh pr diff <num>` or `git diff <base>...<head>`) and inspect the relevant call sites. A PR review remains read-only unless separate write actions were authorized.
 - Valido a build: Rust → `cargo check --manifest-path src-tauri/Cargo.toml`; Svelte/TS → `npm run check`. Build quebrada é **blocker**.
 - Verifico:
+  - Review the primary agent's validation handoff against the changed Feature contracts, source links and AC evidence. Report disagreements to the primary agent.
   - **Camadas** `Frontend → Commands → Core-Ontology → OWL → EAVTO → SQLite` — cada uma importa só da imediatamente inferior. Pular camada / `commands` → `eavto` direto / `owl` com SQL cru = **blocker**.
   - **Regras de projeto**: scripts só em Rust; comentários WHY (não WHAT); sem código comentado / TODO-FIXME; sem warnings suprimidos sem justificativa; sem wrapper redundante; IRIs só vindas de `search(...)`; sem SQL cru `INSERT/UPDATE/DELETE/DROP/TRUNCATE` fora de `eavto/`; sem editar `src-tauri/crates/foundation-core/assets/ontology.sql`; deps novas justificadas.
   - **Checklist de código novo**: nomes auto-documentados; sem implementação pela metade / abstração prematura; sem shim de retrocompat; tratamento de erro só nas fronteiras; sem código morto.

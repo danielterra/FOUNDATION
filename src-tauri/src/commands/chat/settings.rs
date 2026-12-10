@@ -23,6 +23,7 @@ pub fn load_agent_config(
     conversation_iri: &str,
     app: &tauri::AppHandle,
 ) -> Result<AgentConfig, String> {
+    let config_started = std::time::Instant::now();
     let agent_iri = crate::owl::get_iri_property(conn, conversation_iri, "foundation:handledBy")
         .map_err(|e| format!("Failed to get agent for conversation: {}", e))?
         .ok_or_else(|| format!("Conversation {} has no handledBy agent", conversation_iri))?;
@@ -90,68 +91,59 @@ pub fn load_agent_config(
         })?;
 
     crate::commands::validate_setup_ai_model(conn, &model_iri, &service_iri)?;
-    crate::commands::validate_setup_ai_service_runtime(conn, &service_iri, app)?;
+    crate::commands::validate_setup_ai_service_runtime(conn, &service_iri, &model_iri, app)?;
 
     let model_identifier =
         crate::owl::get_literal_property(conn, &model_iri, "foundation:modelIdentifier")
             .map_err(|e| format!("Failed to get modelIdentifier: {}", e))?
             .ok_or_else(|| format!("Model {} has no modelIdentifier", model_iri))?;
 
-    let agent = Individual::get(conn, &agent_iri)
+    let snapshot_tx = crate::owl::current_snapshot_tx(conn)
+        .map_err(|e| format!("Failed to capture agent configuration snapshot: {e}"))?;
+    if !Individual::exists(conn, &agent_iri)
         .map_err(|e| format!("Failed to get agent: {}", e))?
-        .ok_or_else(|| format!("Agent {} not found", agent_iri))?;
+    {
+        return Err(format!("Agent {} not found", agent_iri));
+    }
+    let agent_value = |property| Individual::first_property_value_as_of(conn, &agent_iri, property, snapshot_tx)
+        .map_err(|e| format!("Failed to read agent property {property}: {e}"));
 
-    let system_prompt = agent
-        .properties
-        .iter()
-        .find(|(k, _)| k == "foundation:basePrompt")
-        .and_then(|(_, v)| v.as_literal())
+    let system_prompt = agent_value("foundation:basePrompt")?
+        .and_then(|v| v.as_literal())
         .unwrap_or_default();
 
-    let max_output_tokens = agent
-        .properties
-        .iter()
-        .find(|(k, _)| k == "foundation:maxOutputTokens")
-        .and_then(|(_, v)| {
+    let max_output_tokens = agent_value("foundation:maxOutputTokens")?
+        .and_then(|v| {
             if let Object::Integer(n) = v {
-                Some(*n as u32)
+                Some(n as u32)
             } else {
                 None
             }
         });
 
-    let model = Individual::get(conn, &model_iri)
+    if !Individual::exists(conn, &model_iri)
         .map_err(|e| format!("Failed to get model: {}", e))?
-        .ok_or_else(|| format!("Model {} not found", model_iri))?;
+    {
+        return Err(format!("Model {} not found", model_iri));
+    }
+    let model_value = |property| Individual::first_property_value_as_of(conn, &model_iri, property, snapshot_tx)
+        .map_err(|e| format!("Failed to read model property {property}: {e}"));
 
-    let max_tokens = agent
-        .properties
-        .iter()
-        .find(|(k, _)| k == "foundation:maxInputTokensPreference")
-        .and_then(|(_, v)| match v {
-            Object::Integer(n) => Some(*n as usize),
+    let preferred_tokens = agent_value("foundation:maxInputTokensPreference")?
+        .and_then(|v| match v {
+            Object::Integer(n) => Some(n as usize),
             Object::Literal { value, .. } => value.parse::<usize>().ok(),
             _ => None,
-        })
-        .or_else(|| {
-            model
-                .properties
-                .iter()
-                .find(|(k, _)| k == "foundation:maxInputTokens")
-                .and_then(|(_, v)| {
-                    if let Object::Integer(n) = v {
-                        Some(*n as usize)
-                    } else {
-                        None
-                    }
-                })
-        })
+        });
+    let model_tokens = model_value("foundation:maxInputTokens")?.and_then(|v| match v {
+        Object::Integer(n) => Some(n as usize), _ => None,
+    });
+    let max_tokens = preferred_tokens.or(model_tokens)
         .unwrap_or(DEFAULT_MAX_INPUT_TOKENS);
 
-    let supports_web_tools = model.properties.iter().any(|(k, v)| {
-        k == "foundation:modelCapability"
-            && matches!(v, Object::Literal { value, .. } if value == "web_tools")
-    });
+    let supports_web_tools = crate::owl::entity_predicate_values_as_of(conn, &model_iri, "foundation:modelCapability", snapshot_tx)
+        .map_err(|e| format!("Failed to read model capabilities: {e}"))?
+        .iter().take(5).any(|triple| matches!(&triple.object, Object::Literal { value, .. } if value == "web_tools"));
 
     let timeout_secs = Individual::get(conn, "foundation:DefaultAPIRequestTimeoutSetting")
         .ok()
@@ -167,6 +159,7 @@ pub fn load_agent_config(
 
     let base_system_prompt = load_base_system_prompt(conn);
 
+    crate::commands::log_backend("info", &format!("[CHAT_CONFIG_READ] conversation={} elapsed_ms={}", conversation_iri, config_started.elapsed().as_millis()));
     Ok(AgentConfig {
         api_key,
         authentication_mode,

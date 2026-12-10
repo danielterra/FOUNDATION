@@ -13,6 +13,7 @@
     "Confirmation",
     "Comparison",
     "Distribution",
+    "RelationshipDiagram",
     "Records",
     "Transcription"
   ],
@@ -1060,6 +1061,34 @@
       "slots": []
     },
     {
+      "id": "RelationshipDiagram",
+      "contractVersion": 1,
+      "description": "Apresenta uma prévia de relações e permite abri-las na lousa usando seus controles de navegação.",
+      "propsSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "projection": {
+            "type": "string",
+            "enum": [
+              "architecture"
+            ]
+          },
+          "emptyMessage": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "additionalProperties": false
+      },
+      "slots": []
+    },
+    {
       "id": "Records",
       "contractVersion": 3,
       "description": "Permite inspecionar uma coleção estruturada, comparar seus campos e refinar o conjunto com filtros, ordenação e paginação, sem ocultar registros.",
@@ -1795,6 +1824,19 @@
     }
   ],
   "examples": {
+    "RelationshipDiagram": {
+      "root": "relationships",
+      "elements": {
+        "relationships": {
+          "type": "RelationshipDiagram",
+          "children": [],
+          "props": {
+            "title": "Relações",
+            "projection": "architecture"
+          }
+        }
+      }
+    },
     "Decision": {
       "root": "model-choice",
       "elements": {

@@ -19,13 +19,13 @@
     canCopyId = true,
     conversationIri = null,
     headerActions,
+    headerLeading,
     headerExtra,
     headerSubtitle,
     headerTitle,
     subtitleBeforeTitle = false,
     minHeight,
     heightMode = 'content',
-    initialContent,
     footer,
     scrollBody = true,
     children,
@@ -43,13 +43,13 @@
     canCopyId?: boolean
     conversationIri?: string | null
     headerActions?: Snippet
+    headerLeading?: Snippet
     headerExtra?: Snippet
     headerSubtitle?: Snippet
     headerTitle?: Snippet
     subtitleBeforeTitle?: boolean
     minHeight?: number
     heightMode?: 'content' | 'fixed-max'
-    initialContent?: 'ready' | 'loading' | 'error'
     footer?: Snippet
     scrollBody?: boolean
     children?: Snippet
@@ -110,9 +110,14 @@
   }
 </script>
 
-<div class="widget" data-initial-widget-content={initialContent} class:minimized={windowState === 'minimized'} class:fill-content={minHeight !== undefined} class:fixed-max-height={heightMode === 'fixed-max'} class:transcript-layout={!scrollBody} style:min-height={minHeight ? `min(${minHeight}px, var(--size-widget-max-height))` : null}>
+<div class="widget" class:minimized={windowState === 'minimized'} class:fill-content={minHeight !== undefined} class:fixed-max-height={heightMode === 'fixed-max'} class:transcript-layout={!scrollBody} style:min-height={minHeight ? `min(${minHeight}px, var(--size-widget-max-height))` : null}>
   <div class="widget-header">
     <div class="header-top">
+      {#if headerLeading}
+        <div class="header-leading">
+          {@render headerLeading()}
+        </div>
+      {/if}
       <div class="header-left">
         <div class="header-icon-wrap">
           {#if iconSrc}
@@ -271,6 +276,12 @@
     min-width: 0;
     overflow: hidden;
     flex: 1;
+  }
+
+  .header-leading {
+    display: flex;
+    align-items: center;
+    flex-shrink: 0;
   }
 
   .header-extra {

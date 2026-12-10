@@ -164,6 +164,16 @@ impl OpenAIResponsesProvider {
             }
         }
 
+        let repaired_call_ids = repair_missing_function_call_outputs(&mut input);
+        for call_id in &repaired_call_ids {
+            crate::commands::log_backend(
+                "warn",
+                &format!(
+                    "[OPENAI RESPONSES] Repaired missing function_call_output for {call_id} before request"
+                ),
+            );
+        }
+
         let mut body = json!({
             "model": self.model,
             "input": input,
@@ -404,11 +414,57 @@ fn response_function_call_output(call_id: &str, content: &Value) -> Value {
     })
 }
 
+/// Ensure every function_call serialized into Responses input has exactly an
+/// addressable output item, even when recovery encountered a partially persisted
+/// tool turn. The synthetic output prevents an API-level pairing error without
+/// claiming the tool's side effect completed.
+fn repair_missing_function_call_outputs(input: &mut Vec<Value>) -> Vec<String> {
+    const INTERRUPTED_OUTPUT: &str = "Tool execution was interrupted before its result could be confirmed. Do not repeat the call if it may have changed data; explain that the result is unknown.";
+
+    let output_ids: HashSet<String> = input
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output"))
+        .filter_map(|item| item.get("call_id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let calls: Vec<(usize, String)> = input
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            item.get("type").and_then(Value::as_str) == Some("function_call")
+        })
+        .filter_map(|(index, item)| {
+            item.get("call_id")
+                .and_then(Value::as_str)
+                .filter(|call_id| !call_id.is_empty())
+                .map(|call_id| (index, call_id.to_string()))
+        })
+        .collect();
+
+    let mut missing: Vec<(usize, String)> = calls
+        .into_iter()
+        .filter(|(_, call_id)| !output_ids.contains(call_id))
+        .collect();
+
+    // Insert from right to left so each output immediately follows its call while
+    // original indices for the remaining insertions stay valid.
+    for (index, call_id) in missing.iter().rev() {
+        input.insert(
+            index + 1,
+            response_function_call_output(
+                call_id,
+                &Value::String(INTERRUPTED_OUTPUT.to_string()),
+            ),
+        );
+    }
+
+    missing.into_iter().map(|(_, call_id)| call_id).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        response_function_call_output, response_tool_output, OpenAIResponsesProvider,
-        ResponseStreamAccumulator, StreamEvent,
+        response_function_call_output, response_tool_output, ContentBlock,
+        OpenAIResponsesProvider, ResponseStreamAccumulator, StreamEvent,
     };
     use crate::ai::{ChatMessage, GenerateRequest};
     use serde_json::{json, Value};
@@ -476,6 +532,38 @@ mod tests {
             response_tool_output(&value),
             Value::String(value.to_string())
         );
+    }
+
+    #[test]
+    fn invalid_tool_call_always_gets_a_matching_responses_output() {
+        let provider = OpenAIResponsesProvider::new("token".into(), "model".into(), 30);
+        let mut request = request();
+        request.messages = vec![ChatMessage::with_blocks(
+            "assistant",
+            vec![ContentBlock::ToolUse {
+                id: "call-invalid-describe-property".to_string(),
+                name: "describe_property".to_string(),
+                input: json!({"iri": null}),
+            }],
+        )];
+
+        let body = provider.request_body(&request).unwrap();
+        let input = body["input"].as_array().unwrap();
+        let call = input
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .unwrap();
+        let output = input
+            .iter()
+            .find(|item| item["type"] == "function_call_output")
+            .unwrap();
+
+        assert_eq!(call["call_id"], "call-invalid-describe-property");
+        assert_eq!(output["call_id"], call["call_id"]);
+        assert!(output["output"]
+            .as_str()
+            .unwrap()
+            .contains("result could be confirmed"));
     }
 
     #[test]

@@ -15,6 +15,7 @@ pub struct RawRecoveryPoint {
     pub timestamp_ms: i64,
     pub state: String,
     pub current_request: Option<String>,
+    pub current_request_state: Option<String>,
 }
 
 pub struct RawRecoveryPage {
@@ -119,6 +120,10 @@ fn release_transport_slot(conn: &mut crate::owl::Connection, session: &str, atte
 
 fn can_mark_inconclusive(current_request: Option<&str>, request: &str, current_anchor: &str, request_anchor: &str) -> bool {
     current_request == Some(request) && current_anchor == request_anchor
+}
+
+fn is_prepared_request(state: Option<&str>) -> bool {
+    state == Some("prepared")
 }
 
 fn advance_exploration(conn: &mut crate::owl::Connection, target: &str, request: &str, scope: &str, manifest: Vec<(String, String)>, snapshot: i64) -> Result<bool, String> {
@@ -260,6 +265,15 @@ mod tests {
         assert!(!super::can_mark_inconclusive(None, "request-a", "anchor-a", "anchor-a"));
     }
 
+    #[test]
+    fn fresh_scheduler_only_starts_prepared_requests() {
+        assert!(super::is_prepared_request(Some("prepared")));
+        assert!(!super::is_prepared_request(None));
+        assert!(!super::is_prepared_request(Some("sending_uncertain")));
+        assert!(!super::is_prepared_request(Some("inconclusive")));
+        assert!(!super::is_prepared_request(Some("page_observed")));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn requests_are_atomic_and_cannot_cross_accounts() {
         let dir = tempfile::tempdir().unwrap();
@@ -312,8 +326,13 @@ mod tests {
         let (a, b) = tokio::join!(prepare_request(&executor, scope_a.clone(), point.clone(), "request-a".into()), prepare_request(&executor, scope_a.clone(), point, "request-b".into()));
         assert_ne!(a.is_ok(), b.is_ok());
         let request = a.or(b).unwrap();
+        let prepared_point = recovery_page(&executor, scope_a.clone(), None, None).await.unwrap().points.pop().unwrap();
+        assert_eq!(prepared_point.current_request.as_deref(), Some(request.as_str()));
+        assert!(is_prepared_request(prepared_point.current_request_state.as_deref()));
         let (a, b) = tokio::join!(start_attempt(&executor, scope_a.clone(), request.clone(), "attempt-a".into()), start_attempt(&executor, scope_a.clone(), request.clone(), "attempt-b".into()));
         assert_ne!(a.is_ok(), b.is_ok());
+        let attempted_point = recovery_page(&executor, scope_a.clone(), None, None).await.unwrap().points.pop().unwrap();
+        assert!(!is_prepared_request(attempted_point.current_request_state.as_deref()));
         assert!(start_attempt_with_policy(&executor, scope_a.clone(), request.clone(), "prepared-must-not-retry".into(), true).await.is_err());
         assert!(start_attempt(&executor, scope_a.clone(), request.clone(), "attempt-early".into()).await.is_err());
         assert!(start_attempt(&executor, "foundation:wrong-scope".into(), request.clone(), "attempt-wrong-account".into()).await.is_err());
@@ -547,11 +566,12 @@ pub async fn recovery_page(executor: &DbExecutor, account_scope: String, snapsho
                 if !matches!(state.as_str(), "pending" | "confirmed" | "exhausted" | "no_access" | "inconclusive") { return Err("Invalid RAW recovery state".into()); }
                 let (message_id, from_me, timestamp_ms) = anchor(conn, &event_iri, &session, &account_scope, &chat_key, page.snapshot_tx)?;
                 let current_request = optional(conn, &row.iri, "foundation:whatsappRawRecoveryCurrentRequest", page.snapshot_tx)?.map(iri).transpose()?;
-                if let Some(request) = &current_request {
+                let current_request_state = if let Some(request) = &current_request {
                     if iri(one(conn, request, "foundation:whatsappRawRequestTarget", page.snapshot_tx)?)? != row.iri
                         || iri(one(conn, request, "foundation:whatsappRawRequestAnchor", page.snapshot_tx)?)? != event_iri { return Err("RAW current request changed".into()); }
-                }
-                Ok(RawRecoveryPoint { checkpoint_iri: row.iri, chat_key, event_iri, message_id, from_me, timestamp_ms, state, current_request })
+                    Some(text(one(conn, request, "foundation:whatsappRawRequestState", page.snapshot_tx)?)?)
+                } else { None };
+                Ok(RawRecoveryPoint { checkpoint_iri: row.iri, chat_key, event_iri, message_id, from_me, timestamp_ms, state, current_request, current_request_state })
             })();
             match point { Ok(point) => points.push(point), Err(_) => invalid += 1 }
         }
@@ -576,7 +596,8 @@ pub(crate) async fn schedule_page(executor: &DbExecutor, client: &Arc<whatsapp_r
         if matches!(point.state.as_str(), "exhausted" | "no_access") { continue; }
         let jid = match whatsapp_rust::Jid::from_str(&point.chat_key) { Ok(jid) => jid, Err(_) => { waiting_or_inconclusive += 1; continue; } };
         let request = match point.current_request.clone() {
-            Some(request) => request,
+            Some(request) if is_prepared_request(point.current_request_state.as_deref()) => request,
+            Some(_) => { waiting_or_inconclusive += 1; continue; }
             None => match prepare_request(executor, scope.clone(), point.clone(), client.generate_message_id()).await {
                 Ok(request) => request,
                 Err(_) => { waiting_or_inconclusive += 1; continue; }

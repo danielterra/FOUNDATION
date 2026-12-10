@@ -1,6 +1,10 @@
 import type { Spec } from '@json-render/core';
 
 export const semanticExamples: Record<string, Spec & { elements: Record<string, Record<string, any>> }> = {
+  RelationshipDiagram: {
+    root: 'relationships',
+    elements: { relationships: { type: 'RelationshipDiagram', children: [], props: { title: 'Relações', projection: 'architecture' } } },
+  },
   Decision: {
     root: 'model-choice',
     elements: { 'model-choice': { type: 'Decision', children: [], props: { title: 'Modelo de IA', description: 'Escolha pelo uso e pelos fatores de comparação.', selectionMode: 'single', complexity: 'complex', candidates: [{ value: 'fast', title: 'Rápido', description: 'Responde depressa', comparison: { Preço: 'Baixo', Contexto: 'Médio' } }, { value: 'capable', title: 'Mais capaz', description: 'Bom para análise', comparison: { Preço: 'Médio', Contexto: 'Alto' } }], selected: { $bindState: '/selectedModel' }, comparisonFactors: ['Preço', 'Contexto'], consequence: 'Usado nas próximas conversas.' } } },

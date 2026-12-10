@@ -1796,119 +1796,20 @@ pub async fn load_conversation_history(
     }).await?;
 
     let t_read_ms = t_read_start.elapsed().as_millis();
-    let (selected, total_tokens) = selected;
+    let (mut selected, total_tokens) = selected;
     let t_sanitize_start = std::time::Instant::now();
-
-    let mut validated: Vec<AIConversationMessage> = Vec::with_capacity(selected.len());
-
-    for msg in selected {
-        let pending_tool_ids: Vec<String> = validated
-            .last()
-            .filter(|prev| prev.role == "assistant")
-            .map(|prev| {
-                prev.content
-                    .iter()
-                    .filter_map(|b| match b {
-                        ContentBlock::ToolUse { id, .. } => Some(id.clone()),
-                        ContentBlock::QuestionOutput { id, .. } => Some(id.clone()),
-                        _ => None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        if !pending_tool_ids.is_empty() {
-            let resolved_ids: std::collections::HashSet<&str> = msg
-                .content
-                .iter()
-                .filter_map(|b| {
-                    if let ContentBlock::ToolResult { tool_use_id, .. } = b {
-                        Some(tool_use_id.as_str())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-
-            let all_satisfied = pending_tool_ids
-                .iter()
-                .all(|id| resolved_ids.contains(id.as_str()));
-
-            if all_satisfied {
-                validated.push(msg);
-            } else {
-                if let Some(prev) = validated.last_mut() {
-                    super::log_backend("warn", &format!(
-                        "[CHAT] Stripping tool_use and thinking blocks from {} — tool_results not after",
-                        prev.iri
-                    ));
-                    prev.content.retain(|b| match b {
-                        ContentBlock::ToolUse { .. } => false,
-                        ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {
-                            false
-                        }
-                        _ => true,
-                    });
-                    if prev.content.is_empty() {
-                        super::log_backend("warn", "[CHAT] Removed assistant message that became empty after stripping tool_use");
-                        validated.pop();
-                    }
-                }
-
-                // Strip all orphaned tool_results (no matching tool_use).
-                let clean_content: Vec<ContentBlock> = msg
-                    .content
-                    .iter()
-                    .filter(|b| !matches!(b, ContentBlock::ToolResult { .. }))
-                    .cloned()
-                    .collect();
-
-                if !clean_content.is_empty() {
-                    let mut clean_msg = msg;
-                    clean_msg.content = clean_content;
-                    validated.push(clean_msg);
-                } else {
-                    super::log_backend(
-                        "warn",
-                        "[CHAT] Dropped message with only orphaned tool_results",
-                    );
-                }
-            }
-        } else {
-            if msg.role == "user"
-                && msg
-                    .content
-                    .iter()
-                    .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
-            {
-                // Strip all orphaned tool_results that have no matching tool_use in prev.
-                let clean_content: Vec<ContentBlock> = msg
-                    .content
-                    .iter()
-                    .filter(|b| !matches!(b, ContentBlock::ToolResult { .. }))
-                    .cloned()
-                    .collect();
-
-                let had_orphan = msg.content.len() > clean_content.len();
-                if had_orphan {
-                    super::log_backend(
-                        "warn",
-                        "[CHAT] Stripping orphaned tool_result blocks (no preceding tool_use)",
-                    );
-                }
-
-                if !clean_content.is_empty() {
-                    let mut clean_msg = msg;
-                    clean_msg.content = clean_content;
-                    validated.push(clean_msg);
-                }
-            } else {
-                validated.push(msg);
-            }
-        }
+    let repaired_pairs = repair_missing_tool_result_pairs(&mut selected);
+    if repaired_pairs > 0 {
+        super::log_backend(
+            "warn",
+            &format!(
+                "[CHAT] Added {} recoverable tool_result block(s) for unmatched tool call IDs",
+                repaired_pairs
+            ),
+        );
     }
 
-    let final_cleaned: Vec<AIConversationMessage> = validated
+    let final_cleaned: Vec<AIConversationMessage> = selected
         .into_iter()
         .filter(|msg| !msg.content.is_empty())
         .collect();
@@ -1945,6 +1846,144 @@ pub async fn load_conversation_history(
     );
 
     Ok((merged, total_tokens))
+}
+
+/// Repair interrupted histories in memory instead of dropping unmatched tool calls.
+/// A persisted assistant call may survive a crash while its result message is still
+/// missing; forwarding that call to a provider without an output is rejected by APIs
+/// such as OpenAI Responses. The synthetic result explicitly records that execution
+/// could not be confirmed and uses the original call ID.
+fn repair_missing_tool_result_pairs(messages: &mut Vec<AIConversationMessage>) -> usize {
+    const RECOVERY_RESULT: &str = "Tool execution was interrupted before its result could be confirmed. Do not repeat the call if it may have changed data; explain that the result is unknown.";
+
+    fn assistant_tool_ids(message: &AIConversationMessage) -> Vec<(String, bool)> {
+        if message.role != "assistant" {
+            return Vec::new();
+        }
+        message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::ToolUse { id, name, .. }
+                    if !id.is_empty() =>
+                {
+                    Some((id.clone(), name != "ask_question"))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn pending_tool_ids(message: &AIConversationMessage) -> Vec<String> {
+        assistant_tool_ids(message)
+            .into_iter()
+            .filter_map(|(id, requires_output)| requires_output.then_some(id))
+            .collect()
+    }
+
+    fn synthetic_result_message(
+        assistant: &AIConversationMessage,
+        call_ids: &[String],
+    ) -> AIConversationMessage {
+        AIConversationMessage {
+            iri: format!("synthetic:tool_results_recovery:{}", assistant.iri),
+            role: "user".to_string(),
+            content: call_ids
+                .iter()
+                .map(|tool_use_id| ContentBlock::ToolResult {
+                    tool_use_id: tool_use_id.clone(),
+                    content: RECOVERY_RESULT.to_string(),
+                    is_error: Some(true),
+                    duration_ms: None,
+                })
+                .collect(),
+            timestamp: assistant.timestamp.saturating_add(1),
+            token_count: None,
+            model: None,
+            stop_reason: None,
+            input_tokens: None,
+            output_tokens: None,
+        }
+    }
+
+    let original = std::mem::take(messages);
+    let mut repaired: Vec<AIConversationMessage> = Vec::with_capacity(original.len());
+    let mut repaired_count = 0;
+
+    for mut message in original {
+        let previous_calls = repaired
+            .last()
+            .filter(|previous| previous.role == "assistant")
+            .map(assistant_tool_ids)
+            .unwrap_or_default();
+        let pending: Vec<String> = previous_calls
+            .iter()
+            .filter_map(|(id, requires_output)| requires_output.then_some(id.clone()))
+            .collect();
+
+        if message.role == "user" {
+            let expected: std::collections::HashSet<&str> = previous_calls
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect();
+            message.content.retain(|block| match block {
+                ContentBlock::ToolResult { tool_use_id, .. } => {
+                    expected.contains(tool_use_id.as_str())
+                }
+                _ => true,
+            });
+
+            if !pending.is_empty() {
+                let existing: std::collections::HashSet<&str> = message
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::ToolResult { tool_use_id, .. } => {
+                            Some(tool_use_id.as_str())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let missing: Vec<String> = pending
+                    .into_iter()
+                    .filter(|id| !existing.contains(id.as_str()))
+                    .collect();
+                if !missing.is_empty() {
+                    repaired_count += missing.len();
+                    let results = synthetic_result_message(repaired.last().unwrap(), &missing);
+                    let result_blocks = results.content;
+                    let insert_at = message
+                        .content
+                        .iter()
+                        .position(|block| !matches!(block, ContentBlock::ToolResult { .. }))
+                        .unwrap_or(message.content.len());
+                    message
+                        .content
+                        .splice(insert_at..insert_at, result_blocks);
+                }
+            }
+        } else if !pending.is_empty() {
+            // Keep the API sequence valid even if another assistant message or an
+            // end-of-history boundary follows an unfinished call.
+            let results = synthetic_result_message(repaired.last().unwrap(), &pending);
+            repaired_count += pending.len();
+            repaired.push(results);
+        }
+
+        repaired.push(message);
+    }
+
+    if let Some(last) = repaired.last() {
+        let pending = pending_tool_ids(last);
+        if !pending.is_empty() {
+            let results = synthetic_result_message(last, &pending);
+            repaired_count += pending.len();
+            repaired.push(results);
+        }
+    }
+
+    *messages = repaired;
+    repaired_count
 }
 
 /// Log a single API call to the ontology as a foundation:AIAPICall entity
@@ -2201,4 +2240,96 @@ pub fn calculate_content_tokens(blocks: &[ContentBlock]) -> usize {
     }
 
     total
+}
+
+#[cfg(test)]
+mod tool_result_recovery_tests {
+    use super::{repair_missing_tool_result_pairs, AIConversationMessage, ContentBlock};
+
+    #[test]
+    fn invalid_tool_call_gets_error_result_with_same_call_id() {
+        let call_id = "call-invalid-describe-property";
+        let mut history = vec![
+            AIConversationMessage {
+                iri: "foundation:assistant-message".to_string(),
+                role: "assistant".to_string(),
+                content: vec![ContentBlock::ToolUse {
+                    id: call_id.to_string(),
+                    name: "describe_property".to_string(),
+                    input: serde_json::json!({ "iri": null }),
+                    reason: Some("Inspecionar propriedade".to_string()),
+                }],
+                timestamp: 100,
+                token_count: None,
+                model: None,
+                stop_reason: Some("tool_calls".to_string()),
+                input_tokens: None,
+                output_tokens: None,
+            },
+            AIConversationMessage {
+                iri: "foundation:next-assistant-message".to_string(),
+                role: "assistant".to_string(),
+                content: vec![ContentBlock::Text {
+                    text: "Continuando após recuperação".to_string(),
+                }],
+                timestamp: 200,
+                token_count: None,
+                model: None,
+                stop_reason: None,
+                input_tokens: None,
+                output_tokens: None,
+            },
+        ];
+
+        assert_eq!(repair_missing_tool_result_pairs(&mut history), 1);
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[1].role, "user");
+        assert!(matches!(
+            &history[1].content[0],
+            ContentBlock::ToolResult {
+                tool_use_id,
+                is_error: Some(true),
+                ..
+            } if tool_use_id.as_str() == call_id
+        ));
+        assert_eq!(history[2].iri, "foundation:next-assistant-message");
+    }
+
+    #[test]
+    fn orphan_tool_result_without_preceding_tool_call_is_removed() {
+        let mut history = vec![
+            AIConversationMessage {
+                iri: "foundation:assistant-message".to_string(),
+                role: "assistant".to_string(),
+                content: vec![ContentBlock::Text {
+                    text: "Resposta comum".to_string(),
+                }],
+                timestamp: 100,
+                token_count: None,
+                model: None,
+                stop_reason: Some("end_turn".to_string()),
+                input_tokens: None,
+                output_tokens: None,
+            },
+            AIConversationMessage {
+                iri: "foundation:orphan-result-message".to_string(),
+                role: "user".to_string(),
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "call-without-tool-use".to_string(),
+                    content: "stale output".to_string(),
+                    is_error: Some(false),
+                    duration_ms: None,
+                }],
+                timestamp: 200,
+                token_count: None,
+                model: None,
+                stop_reason: None,
+                input_tokens: None,
+                output_tokens: None,
+            },
+        ];
+
+        assert_eq!(repair_missing_tool_result_pairs(&mut history), 0);
+        assert!(history[1].content.is_empty());
+    }
 }

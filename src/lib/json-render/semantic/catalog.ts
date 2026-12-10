@@ -216,6 +216,16 @@ export const semanticCatalog = defineCatalog(schema, {
       slots: [],
       description: 'Agrupa valores numéricos projetados de uma coleção por valores literais ou referências projetadas, contabiliza itens sem agrupamento e informa total e cobertura da coleção paginada.',
     },
+    RelationshipDiagram: {
+      contractVersion: 1,
+      props: z.object({
+        title: text,
+        projection: z.enum(['architecture']).optional(),
+        emptyMessage: optionalText,
+      }).strict(),
+      slots: [],
+      description: 'Apresenta uma prévia de relações e permite abri-las na lousa usando seus controles de navegação.',
+    },
     Records: {
       contractVersion: 3,
       props: z.object({

@@ -2,10 +2,55 @@ use crate::owl::DbExecutor;
 use crate::owl::{self, Individual, Object, Triple};
 use chrono::{DateTime, SecondsFormat, Utc};
 use std::collections::HashSet;
+use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
 const OPENROUTER_MODELS_PAGE_SIZE: u64 = 1_000;
+
+#[derive(Default)]
+struct RecoveryRequests { running: bool, pending: bool }
+
+impl RecoveryRequests {
+    fn request(&mut self) -> bool {
+        self.pending = true;
+        if self.running { return false; }
+        self.running = true;
+        true
+    }
+    fn next(&mut self) -> bool {
+        if self.pending { self.pending = false; true } else { self.running = false; false }
+    }
+}
+
+#[cfg(test)]
+mod recovery_request_tests {
+    use super::RecoveryRequests;
+
+    #[test]
+    fn concurrent_requests_coalesce_and_later_import_is_not_lost() {
+        let mut requests = RecoveryRequests::default();
+        assert!(requests.request());
+        assert!(requests.next());
+        assert!(!requests.request());
+        assert!(!requests.request());
+        assert!(requests.next());
+        assert!(!requests.next());
+        assert!(requests.request());
+        assert!(requests.next());
+    }
+}
+
+static AI_RECOVERY_REQUESTS: Mutex<RecoveryRequests> = Mutex::new(RecoveryRequests { running: false, pending: false });
+
+struct RecoveryWorkerGuard { armed: bool }
+impl Drop for RecoveryWorkerGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            AI_RECOVERY_REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).running = false;
+        }
+    }
+}
 
 fn validate_openai_model_catalog_service(
     conn: &crate::owl::Connection,
@@ -1570,8 +1615,17 @@ pub async fn ai__initialize(
     app: AppHandle,
     _executor: State<'_, DbExecutor>,
 ) -> Result<(), String> {
+    if !AI_RECOVERY_REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).request() {
+        return Ok(());
+    }
     let app_for_recovery = app.clone();
     tauri::async_runtime::spawn(async move {
+        let mut guard = RecoveryWorkerGuard { armed: true };
+        loop {
+        {
+            let mut requests = AI_RECOVERY_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+            if !requests.next() { guard.armed = false; break; }
+        }
         let retention_gate = app_for_recovery
             .state::<super::setup::StartupRetentionGate>()
             .inner()
@@ -1602,6 +1656,7 @@ pub async fn ai__initialize(
                     .emit("ai-error", serde_json::json!({ "message": e }))
                     .ok();
             }
+        }
         }
     });
 

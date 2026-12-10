@@ -5,7 +5,7 @@
 
   let {
     diagramId, source, height = 340, refitOnChange = false, controls = false,
-    onError, onRendered, onNodeSelect,
+    onError, onNodeSelect,
   }: {
     diagramId: string;
     source: string;
@@ -13,7 +13,6 @@
     refitOnChange?: boolean;
     controls?: boolean;
     onError?: (error: string | null) => void;
-    onRendered?: (rendered: boolean) => void;
     onNodeSelect?: (label: string) => void;
   } = $props();
 
@@ -175,7 +174,7 @@
     if (!text.trim()) {
       target.replaceChildren();
       onError?.(null);
-      onRendered?.(true);
+
     } else {
       void (async () => {
         try {
@@ -186,12 +185,12 @@
           mountSvg(target, svg);
           if (!hasView || refitOnChange) fit();
           onError?.(null);
-          onRendered?.(true);
+
         } catch (error) {
           if (!current) return;
           target.replaceChildren();
           onError?.(error instanceof Error ? error.message : String(error));
-          onRendered?.(false);
+
         }
       })();
     }

@@ -16,7 +16,7 @@ Run a read-only audit of the product graph. This procedure reports inconsistenci
 - Use Foundation MCP only for ontology reads. Never use raw SQL or direct database access.
 - Start from the requested product IRI. If omitted for Foundation, use `foundation:FoundationProduct`.
 - Traverse Product → Features → User Stories → Acceptance Criteria using current object-property values.
-- Read each entity's current `foundation:hasStatus`, parent link, relevant `successCriteria` / `capability`, and available validation evidence in its changelog or implementation plan.
+- Read each entity's current `foundation:hasStatus`, parent link, relevant `successCriteria` / `capability`, and available AC validation evidence and approval decisions in the current records and changelogs.
 - Read code or test artifacts only to investigate a reported graph-to-code mismatch. Do not treat code presence or a changelog summary alone as proof that an AC passed.
 - If a collection response is truncated or the complete child set cannot be established, report the audit as incomplete and do not certify the product.
 
@@ -29,6 +29,8 @@ Run a read-only audit of the product graph. This procedure reports inconsistenci
 5. A User Story remains In Progress until the primary agent has reviewed evidence for every AC. Completed ACs under an In Progress parent are valid while other checks remain.
 6. An AC added or changed after its User Story was validated or reached Completed requires the User Story to return to Mudança Pendente before re-planning. Reopen its Feature only when the change proves a gap in delivered `successCriteria`.
 7. Flag statuses that cannot be reconciled with the available code, test, or validation evidence. Do not infer a replacement status.
+
+8. For a commit-scoped audit, verify the inventory against the requested Git revisions, including repository/path identity, hashes, and verified renames or removals. Read back changed structured Feature contracts, owners, and source links. Report shared infrastructure with unresolved ownership when its relationship matters to the audited scope.
 
 ## Severity
 

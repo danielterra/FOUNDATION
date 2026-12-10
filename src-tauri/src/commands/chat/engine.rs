@@ -51,9 +51,10 @@ pub async fn run_conversation_loop(
     let mut cancel_rx = cancellation.begin(conversation_id);
 
     let provider = if agent_config.is_local {
-        let model_path = crate::commands::local_model::resolve_model_path(app)
-            .to_string_lossy()
-            .into_owned();
+        let model_path =
+            crate::commands::local_model::resolve_model_path(app, &agent_config.model_identifier)?
+                .to_string_lossy()
+                .into_owned();
         AiProvider::Local(LocalProvider::new(model_path))
     } else if url::Url::parse(&agent_config.base_url)
         .ok()
@@ -103,6 +104,7 @@ pub async fn run_conversation_loop(
 
     // Foundation architecture and widget type context are static for the entire lifetime
     // of a conversation — loading them once here avoids one executor.read() per iteration.
+    let context_started = std::time::Instant::now();
     let (foundation_context, widget_context) = executor
         .read(|conn| {
             Ok((
@@ -112,6 +114,7 @@ pub async fn run_conversation_loop(
         })
         .await
         .unwrap_or_default();
+    if let Some(trace) = super::retry_trace::current() { trace.mark("foundation_widget_context", context_started); }
 
     // Load history once — cached in memory for all iterations.
     // Each iteration appends the new assistant + tool_result messages to the cache
@@ -128,6 +131,7 @@ pub async fn run_conversation_loop(
     let history_start = std::time::Instant::now();
     let (mut cached_history, mut cached_tokens) =
         load_conversation_history(executor, conversation_id, agent_config.max_tokens).await?;
+    if let Some(trace) = super::retry_trace::current() { trace.mark("history", history_start); }
     log_backend(
         "debug",
         &format!(
@@ -369,6 +373,7 @@ pub async fn run_conversation_loop(
             .filter(|f| !f.is_empty())
             .map(|f| f.len());
 
+        let preparation_started = std::time::Instant::now();
         let system_prompt = build_system_prompt(
             agent_config,
             &foundation_context,
@@ -386,6 +391,7 @@ pub async fn run_conversation_loop(
         };
 
         let tools = build_conversation_tools();
+        if let Some(trace) = super::retry_trace::current() { trace.mark("prompt_and_tools", preparation_started); }
 
         let request = crate::ai::GenerateRequest {
             messages: api_messages,
@@ -434,6 +440,10 @@ pub async fn run_conversation_loop(
                 }),
             )
             .ok();
+        }
+        if let Some(trace) = super::retry_trace::current() {
+            trace.mark("provider_dispatch", std::time::Instant::now());
+            app.emit("chat-retry-provider-dispatch", serde_json::json!({"attemptId": trace.id, "conversationId": conversation_id})).ok();
         }
         log_backend("info", "[ENGINE] Calling AI provider (streaming)...");
         let llm_start = std::time::Instant::now();
@@ -706,6 +716,12 @@ pub async fn run_conversation_loop(
         }
 
         break 'main;
+    }
+
+    // All open views receive the terminal phase, including observers of a normal send.
+    // A superseded loop must not clear the replacement request's indicator.
+    if !silent && (termination_reason != "cancelled" || cancellation.is_cancelled(conversation_id)) {
+        app.emit("ai-status", serde_json::json!({ "status": null, "conversationId": conversation_id })).ok();
     }
 
     // Save trace (best-effort — never fail the conversation over a trace write error)

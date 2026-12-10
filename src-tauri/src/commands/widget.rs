@@ -49,6 +49,13 @@ pub struct Widget {
     pub spec_template_iri: Option<String>,
 }
 
+#[derive(Clone, Serialize)]
+pub struct OpenWidgetResult {
+    #[serde(flatten)]
+    widget: Widget,
+    already_existed: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Position {
     pub x: f64,
@@ -557,6 +564,27 @@ fn find_existing_whatsapp_conversation_widget(
     Ok(None)
 }
 
+fn find_existing_widget_by_id(
+    conn: &Connection,
+    widget_iri: &str,
+    entity_iri: &str,
+    blackboard_iri: &str,
+    type_dimensions: &std::collections::HashMap<String, (f64, f64, String)>,
+) -> Result<Option<Widget>, String> {
+    let Some(individual) = Individual::get(conn, widget_iri).map_err(|error| error.to_string())? else {
+        return Ok(None);
+    };
+    if prop_str(&individual, PRED_ENTITY_ID).as_deref() != Some(entity_iri)
+        || prop_iri(&individual, PRED_BLACKBOARD).as_deref() != Some(blackboard_iri)
+    {
+        return Err(format!("Widget identity conflict: {widget_iri}"));
+    }
+    let mut widget = individual_to_widget(individual, type_dimensions)
+        .ok_or_else(|| format!("Existing widget is invalid: {widget_iri}"))?;
+    widget.spec_template_iri = resolve_widget_spec_template(conn, entity_iri, &widget.widget_type);
+    Ok(Some(widget))
+}
+
 pub fn owl_find_widgets_for_entity(
     conn: &Connection,
     entity_iri: &str,
@@ -729,6 +757,36 @@ mod tests {
             (PRED_BLACKBOARD.into(), Object::Iri(board.into())),
         ];
         widget
+    }
+
+    #[test]
+    fn existing_resolved_widget_preserves_position_and_minimized_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = foundation_core::eavto::initialize_db(&dir.path().join("existing-widget.sqlite")).unwrap();
+        prepare_hub_fixture(&mut conn);
+        let board = "foundation:existing_widget_board";
+        Individual::new(board).assert(&mut conn, BLACKBOARD_CLASS, board, BLACKBOARD_ICON, WIDGET_ORIGIN).unwrap();
+        let widget = Widget {
+            id: "foundation:existing_widget_test".into(),
+            widget_type: "inspector".into(),
+            entity_id: "foundation:target".into(),
+            position: Position { x: 321.0, y: 654.0 },
+            width: 500.0,
+            default_width_role: "3/6".into(),
+            height: 500.0,
+            window_state: WindowState::Minimized,
+            blackboard_iri: board.into(),
+            system_managed: false,
+            spec_template_iri: None,
+        };
+        owl_insert_widget(&mut conn, &widget).unwrap();
+        let dimensions = std::collections::HashMap::from([("inspector".into(), (500.0, 500.0, "3/6".into()))]);
+        let found = find_existing_widget_by_id(&conn, &widget.id, &widget.entity_id, board, &dimensions).unwrap().unwrap();
+        assert_eq!(found.position.x, 321.0);
+        assert_eq!(found.position.y, 654.0);
+        assert!(matches!(found.window_state, WindowState::Minimized));
+        assert!(find_existing_widget_by_id(&conn, &widget.id, "foundation:different", board, &dimensions).is_err());
+        assert!(find_existing_widget_by_id(&conn, "foundation:missing", &widget.entity_id, board, &dimensions).unwrap().is_none());
     }
 
     fn prepare_hub_fixture(conn: &mut Connection) {
@@ -1416,7 +1474,7 @@ pub async fn widget_blackboard__add_widget(
     blackboard_id: Option<String>,
     conversation_id: Option<String>,
     executor: State<'_, DbExecutor>,
-) -> Result<Widget, String> {
+) -> Result<OpenWidgetResult, String> {
     let bb_iri = match blackboard_id {
         Some(b) => b,
         None => resolve_blackboard_async(executor.inner(), conversation_id.clone()).await?,
@@ -1436,18 +1494,20 @@ pub async fn widget_blackboard__add_widget(
                 .cloned()
                 .ok_or_else(|| format!("Invalid widget type: {}", resolved.clone()))?;
             let template = resolve_widget_spec_template(conn, &entity_id_check, &resolved);
+            let widget_iri = format!("foundation:Widget_{}_{}_{}", resolved, sanitize_for_iri(&entity_id_check), sanitize_for_iri(&bb_iri_check));
             let existing = if resolved == WHATSAPP_CONVERSATION_WIDGET_TYPE {
                 find_existing_whatsapp_conversation_widget(conn, &entity_id_check, &bb_iri_check, &type_dimensions)?
             } else {
-                None
+                find_existing_widget_by_id(conn, &widget_iri, &entity_id_check, &bb_iri_check, &type_dimensions)?
             };
             Ok((resolved, default_width, default_height, default_width_role, template, existing))
         })
         .await?;
 
     if let Some(existing) = existing_widget {
-        app.emit("widget-added", existing.clone()).ok();
-        return Ok(existing);
+        let result = OpenWidgetResult { widget: existing, already_existed: true };
+        app.emit("widget-added", result.clone()).ok();
+        return Ok(result);
     }
 
     let sanitized_entity = sanitize_for_iri(&entity_id);
@@ -1470,21 +1530,29 @@ pub async fn widget_blackboard__add_widget(
         spec_template_iri,
     };
 
-    app.emit("widget-added", widget.clone()).ok();
+    let result = OpenWidgetResult { widget: widget.clone(), already_existed: false };
+    app.emit("widget-added", result.clone()).ok();
 
     let widget_clone = widget.clone();
-    let executor_clone = executor.inner().clone();
-    tokio::spawn(async move {
-        executor_clone
+    let persisted = executor
             .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
-                owl_insert_widget(conn, &widget_clone)?;
+                // Concurrent opens can both resolve before either write commits.
+                // Never overwrite the first widget's persisted position or state.
+                if !Individual::exists(conn, &widget_clone.id).map_err(|error| error.to_string())? {
+                    owl_insert_widget(conn, &widget_clone)?;
+                }
                 Ok(widget_clone.id.clone())
             })
-            .await
-            .ok();
-    });
+            .await;
+    if let Err(error) = persisted {
+        app.emit("widget-add-failed", widget.id.clone()).ok();
+        return Err(error);
+    }
+    // A concurrent failed attempt may have rolled back its optimistic event.
+    // Repeat the event after the durable write so the successful attempt wins.
+    app.emit("widget-added", result.clone()).ok();
 
-    Ok(widget)
+    Ok(result)
 }
 
 #[tauri::command]

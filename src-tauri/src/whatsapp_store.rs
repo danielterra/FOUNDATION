@@ -1388,7 +1388,7 @@ pub(crate) fn equivalent_inbound_attempt_plaintexts(
                 max_fields: 100_000,
             },
         )
-        .map_err(|_| "Inbound attempt protobuf not fully validated".to_string())?;
+        .map_err(|error| format!("Inbound attempt protobuf not fully validated: {error:?}"))?;
         let message = whatsapp_rust::waproto::whatsapp::Message::decode_from_slice(raw)
             .map_err(|_| "Inbound attempt protobuf decode failed".to_string())?;
         if message.protocol_message.is_set()
@@ -1969,7 +1969,7 @@ pub(crate) async fn link_live_domain_transform(
                     if crate::owl::entity_last_tx(conn, &iri).map_err(|error| error.to_string())?
                         != revision
                     {
-                        return Err("Verified live RAW source changed".into());
+                        return Err(format!("Verified live RAW source changed: {iri}"));
                     }
                 }
                 if pending_live_job(conn, &event, &scope)? != Some((job.clone(), true)) {
@@ -2082,7 +2082,7 @@ fn verify_live_revisions(
 ) -> Result<(), String> {
     for (iri, revision) in revisions {
         if crate::owl::entity_last_tx(conn, iri).map_err(|error| error.to_string())? != *revision {
-            return Err("Verified live RAW source changed".into());
+            return Err(format!("Verified live RAW source changed: {iri}"));
         }
     }
     Ok(())
@@ -10242,13 +10242,25 @@ pub(crate) async fn persist_outgoing_whatsapp_text(
     executor
         .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             crate::owl::with_transaction(conn, |conn| {
-                let matches = crate::owl::find_entities_with_property_bounded(
-                    conn,
-                    "foundation:whatsappMessageClientRequestId",
-                    &client_request_id,
-                    2,
-                    0,
-                    None,
+                let message_key = format!("{message_id}|{message_sender_key}|true");
+                let message_iri = stable_iri(
+                    "WhatsAppMessage",
+                    &format!("{conversation_key}|{message_key}"),
+                );
+                // Check the deterministic message identity before querying by request key.
+                if crate::owl::Individual::exists(conn, &message_iri).map_err(|e| e.to_string())? {
+                    let same_request = crate::owl::get_literal_property(conn, &message_iri, "foundation:whatsappMessageClientRequestId").map_err(|e| e.to_string())?.as_deref() == Some(client_request_id.as_str());
+                    let same_conversation = crate::owl::get_iri_property(conn, &message_iri, "foundation:whatsappMessageConversation").map_err(|e| e.to_string())?.as_deref() == Some(conversation_iri.as_str());
+                    let same_text = crate::owl::get_literal_property(conn, &message_iri, "foundation:whatsappMessageContent").map_err(|e| e.to_string())?.as_deref() == Some(text.as_str());
+                    return if same_request && same_conversation && same_text {
+                        Ok(message_iri)
+                    } else {
+                        Err("A chave de mensagem já existe.".into())
+                    };
+                }
+                let matches = crate::owl::Individual::find_by_class_and_properties(
+                    conn, "foundation:WhatsAppMessage",
+                    &[("foundation:whatsappMessageClientRequestId", &client_request_id)],
                 )
                 .map_err(|e| e.to_string())?;
                 if let Some(existing) = matches.first() {
@@ -10278,17 +10290,11 @@ pub(crate) async fn persist_outgoing_whatsapp_text(
                     return Ok(existing.clone());
                 }
 
-                let message_key = format!("{message_id}|{message_sender_key}|true");
-                let message_iri = stable_iri(
-                    "WhatsAppMessage",
-                    &format!("{conversation_key}|{message_key}"),
-                );
-                if crate::owl::Individual::exists(conn, &message_iri).map_err(|e| e.to_string())? {
-                    return Err("A chave de mensagem já existe.".into());
-                }
                 let entity = crate::owl::Individual::new(&message_iri);
+                entity
+                    .assert_without_icon(conn, "foundation:WhatsAppMessage", &text, "whatsapp_outgoing")
+                    .map_err(|e| e.to_string())?;
                 for (property, value) in [
-                    ("rdf:type", Object::Iri("foundation:WhatsAppMessage".into())),
                     (
                         "foundation:hasStatus",
                         Object::Iri("foundation:WhatsAppMessageSending".into()),
@@ -10322,7 +10328,6 @@ pub(crate) async fn persist_outgoing_whatsapp_text(
                         "sent".to_string(),
                     ),
                     ("foundation:whatsappMessageOrigin", "live".to_string()),
-                    ("rdfs:label", text),
                 ] {
                     entity
                         .add_property(
@@ -15250,7 +15255,7 @@ impl OntologyWhatsAppBackend {
                         max_fields: 100_000,
                     },
                 )
-                .map_err(|_| "Inbound attempt protobuf not fully validated")?;
+                .map_err(|error| format!("Inbound attempt protobuf not fully validated: {error:?}"))?;
                 let message = whatsapp_rust::waproto::whatsapp::Message::decode_from_slice(raw)
                     .map_err(|_| "Inbound attempt protobuf decode failed")?;
                 if !supports(
@@ -15367,7 +15372,7 @@ impl OntologyWhatsAppBackend {
                         max_fields: 100_000,
                     },
                 )
-                .map_err(|_| "Inbound attempt protobuf not fully validated")?;
+                .map_err(|error| format!("Inbound attempt protobuf not fully validated: {error:?}"))?;
                 let message = whatsapp_rust::waproto::whatsapp::Message::decode_from_slice(raw)
                     .map_err(|_| "Inbound attempt protobuf decode failed")?;
                 if applied_group_distribution(&envelope, &info, &message)
@@ -21479,6 +21484,20 @@ fn apply_whatsapp_member_label(
     else {
         return Ok(None);
     };
+    apply_whatsapp_member_label_for_identity(
+        conn, protocol, group_key, member_key, active_status, phone_index, from_me,
+    )
+}
+
+fn apply_whatsapp_member_label_for_identity(
+    conn: &mut crate::owl::Connection,
+    protocol: &whatsapp_rust::waproto::whatsapp::message::ProtocolMessage,
+    group_key: &str,
+    member_key: &str,
+    active_status: &str,
+    phone_index: &std::collections::HashMap<String, Option<String>>,
+    from_me: bool,
+) -> Result<Option<String>, String> {
     let Some(raw_label) = protocol
         .member_label
         .as_option()
@@ -21497,8 +21516,8 @@ fn apply_whatsapp_member_label(
     };
     let group_iri = stable_iri("WhatsAppConversation", group_key);
     let existing_group =
-        crate::owl::Individual::get(conn, &group_iri).map_err(|error| error.to_string())?;
-    if existing_group.is_none() {
+        crate::owl::Individual::exists(conn, &group_iri).map_err(|error| error.to_string())?;
+    if !existing_group {
         ensure_conversation(conn, group_key, None, active_status)?;
     }
     let (person_iri, _) = ensure_sender_person(conn, member_key, None, from_me, phone_index)?;
@@ -21507,9 +21526,8 @@ fn apply_whatsapp_member_label(
         &format!("{group_iri}|{person_iri}"),
     );
     let membership = crate::owl::Individual::new(&membership_iri);
-    let existing_membership = crate::owl::Individual::get(conn, &membership_iri)
-        .map_err(|error| error.to_string())?
-        .is_some();
+    let existing_membership = crate::owl::Individual::exists(conn, &membership_iri)
+        .map_err(|error| error.to_string())?;
     if !existing_membership {
         membership
             .assert_without_icon(
@@ -21556,10 +21574,39 @@ fn apply_raw_protocol_effect(
 ) -> Result<String, String> {
     use whatsapp_rust::waproto::whatsapp::message::protocol_message::Type;
     let protocol = &effect.protocol;
+    // A member-label change may omit its inner key. For self-authored group
+    // events the verified outer envelope already identifies both the group and
+    // the local member; never infer a target for an incoming keyless event.
+    if protocol.r#type == Some(Type::GROUP_MEMBER_LABEL_CHANGE)
+        && protocol.key.as_option().is_none()
+        && effect.chat.ends_with("@g.us")
+        && effect.from_me
+        && effect.actor == "self"
+    {
+        let active = crate::core_ontology::status::resolve_active_status(conn)?;
+        return apply_whatsapp_member_label_for_identity(
+            conn, protocol, &effect.chat, &effect.actor, &active, people, true,
+        )?
+        .ok_or_else(|| "RAW member label missing".into());
+    }
     let key = protocol
         .key
         .as_option()
-        .ok_or("RAW control target missing")?;
+        .ok_or_else(|| {
+            format!(
+                "RAW control target missing: \
+                protocol_type={:?} \
+                chat={} \
+                actor={} \
+                from_me={} \
+                member_label={:?}",
+                protocol.r#type,
+                effect.chat,
+                effect.actor,
+                effect.from_me,
+                protocol.member_label.as_option()
+            )
+        })?;
     if key.remote_jid.as_deref() != Some(effect.chat.as_str()) || effect.chat == "status@broadcast"
     {
         return Err("RAW control belongs to a different conversation".into());
@@ -22224,6 +22271,19 @@ pub(crate) fn supported_message_context(
         supported.is_forwarded = context.is_forwarded;
         supported.expiration = context.expiration;
         supported.ephemeral_setting_timestamp = context.ephemeral_setting_timestamp;
+        // These explicit protocol defaults do not describe a paired item or
+        // change the image. Preserve their exact value in RAW provenance.
+        if context.paired_media_type
+            == Some(whatsapp_rust::waproto::whatsapp::context_info::PairedMediaType::NOT_PAIRED_MEDIA)
+        {
+            supported.paired_media_type = context.paired_media_type;
+        }
+        if source.image_message.is_set()
+            && context.status_source_type
+                == Some(whatsapp_rust::waproto::whatsapp::context_info::StatusSourceType::IMAGE)
+        {
+            supported.status_source_type = context.status_source_type;
+        }
         if let Some(mode) = context.disappearing_mode.as_option() {
             // This ContextInfo field describes the chat's disappearing-message
             // setting. It is not a per-message expiry. Preserve the exact
@@ -22501,10 +22561,11 @@ fn persist_message_album_context(
     if !media.image_message.is_set() && !media.video_message.is_set() {
         return Err("RAW album association is not attached to media".into());
     }
-    let target = association
+    let parent_key = association
         .parent_message_key
         .as_option()
-        .and_then(|key| crate::commands::whatsapp::history_transform::reaction_target(key, chat))
+        .ok_or("RAW album parent identity invalid")?;
+    let target = album_parent_target(conn, parent_key, chat)?
         .ok_or("RAW album parent identity invalid")?;
     for (property, value) in [
         (
@@ -22544,6 +22605,34 @@ fn persist_message_album_context(
         )?;
     }
     Ok(())
+}
+
+fn album_parent_target(
+    conn: &crate::owl::Connection,
+    key: &whatsapp_rust::waproto::whatsapp::MessageKey,
+    chat: &str,
+) -> Result<Option<HistoryReactionTarget>, String> {
+    if let Some(target) = crate::commands::whatsapp::history_transform::reaction_target(key, chat) {
+        return Ok(Some(target));
+    }
+    let Some(remote) = key.remote_jid.as_deref().filter(|remote| *remote != chat) else {
+        return Ok(None);
+    };
+    // A direct chat can be represented by a phone JID or a LID. Normalize
+    // only when both keys resolve uniquely to the same saved Person.
+    if chat.ends_with("@g.us") || remote.ends_with("@g.us") {
+        return Ok(None);
+    }
+    let snapshot = crate::owl::current_snapshot_tx(conn).map_err(|error| error.to_string())?;
+    let Some(chat_person) = resolve_context_person(conn, chat, snapshot)? else {
+        return Ok(None);
+    };
+    if resolve_context_person(conn, remote, snapshot)?.as_deref() != Some(chat_person.as_str()) {
+        return Ok(None);
+    }
+    let mut normalized = key.clone();
+    normalized.remote_jid = Some(chat.to_owned());
+    Ok(crate::commands::whatsapp::history_transform::reaction_target(&normalized, chat))
 }
 
 fn persist_message_context(
@@ -30106,6 +30195,129 @@ mod tests {
             .unwrap();
         assert_eq!(actions, vec!["clear", "set", "set"]);
         assert_eq!(values, vec!["Apelido", "Outro"]);
+    }
+
+    #[tokio::test]
+    async fn outgoing_text_creates_one_sending_intent_before_transport() {
+        let (_directory, path) = fixture_path();
+        let executor = fixture_executor(&path);
+        let chat = "123456789@g.us";
+        let conversation = stable_iri("WhatsAppConversation", chat);
+        executor.write(move |conn| {
+            crate::owl::with_transaction(conn, |conn| {
+                let status = crate::core_ontology::status::resolve_active_status(conn)?;
+                ensure_conversation(conn, chat, None, &status)?;
+                Ok(String::new())
+            })
+        }).await.unwrap();
+        let persist = |text: &str| persist_outgoing_whatsapp_text(
+            &executor, conversation.clone(), chat.into(), "self".into(),
+            "request-1".into(), "message-1".into(), text.into(),
+        );
+        let first = persist("Olá").await.unwrap();
+        assert_eq!(persist("Olá").await.unwrap(), first);
+        assert_eq!(persist_outgoing_whatsapp_text(&executor, conversation.clone(), chat.into(), "self".into(), "request-1".into(), "message-2".into(), "Olá".into()).await.unwrap(), first);
+        assert!(persist("Outra mensagem").await.is_err());
+        executor.read(move |conn| {
+            assert_eq!(crate::owl::get_iri_property(conn, &first, "foundation:hasStatus").map_err(|e| e.to_string())?.as_deref(), Some("foundation:WhatsAppMessageSending"));
+            assert_eq!(crate::owl::get_iri_property(conn, &first, "foundation:whatsappMessageConversation").map_err(|e| e.to_string())?.as_deref(), Some(conversation.as_str()));
+            assert_eq!(crate::owl::get_literal_property(conn, &first, "foundation:whatsappMessageContent").map_err(|e| e.to_string())?.as_deref(), Some("Olá"));
+            Ok(())
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn raw_member_label_without_inner_key_uses_verified_self_envelope() {
+        use whatsapp_rust::waproto::{buffa::MessageField, whatsapp as wa};
+
+        let (_directory, path) = fixture_path();
+        let executor = fixture_executor(&path);
+        executor
+            .write(|conn| {
+                let protocol = wa::message::ProtocolMessage {
+                    r#type: Some(wa::message::protocol_message::Type::GROUP_MEMBER_LABEL_CHANGE),
+                    member_label: MessageField::some(wa::MemberLabel {
+                        label: Some("Nome no grupo".into()),
+                        label_timestamp: Some(1_800_000_000),
+                    }),
+                    ..Default::default()
+                };
+                let mut effect = RawProtocolEffect {
+                    protocol,
+                    chat: "123@g.us".into(),
+                    actor: "self".into(),
+                    from_me: true,
+                };
+                let first = apply_raw_protocol_effect(conn, &effect, &Default::default())?;
+                let second = apply_raw_protocol_effect(conn, &effect, &Default::default())?;
+                assert_eq!(first, second);
+                assert_eq!(
+                    crate::owl::get_iri_property(conn, &first, "foundation:whatsappGroupMembershipPerson")
+                        .map_err(|error| error.to_string())?
+                        .as_deref(),
+                    Some("foundation:ThisUser")
+                );
+                assert_eq!(crate::owl::Class::get_instances(conn, "foundation:WhatsAppGroupMemberLabelObservation").map_err(|error| error.to_string())?.len(), 1);
+                assert!(crate::owl::Class::get_instances(conn, "foundation:WhatsAppMessage").map_err(|error| error.to_string())?.is_empty());
+                assert!(crate::owl::Class::get_instances(conn, "foundation:IngestionItem").map_err(|error| error.to_string())?.is_empty());
+                effect.from_me = false;
+                effect.actor = "456@lid".into();
+                assert!(apply_raw_protocol_effect(conn, &effect, &Default::default()).is_err());
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn image_context_accepts_known_unpaired_defaults_but_not_unknown_pairing() {
+        use whatsapp_rust::waproto::{buffa::MessageField, whatsapp as wa};
+        let mut source = wa::Message {
+            image_message: MessageField::some(wa::message::ImageMessage {
+                context_info: MessageField::some(wa::ContextInfo {
+                    paired_media_type: Some(wa::context_info::PairedMediaType::NOT_PAIRED_MEDIA),
+                    status_source_type: Some(wa::context_info::StatusSourceType::IMAGE),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(supported_message_context(&source).is_ok());
+        source.image_message.as_option_mut().unwrap().context_info.as_option_mut().unwrap()
+            .paired_media_type = Some(wa::context_info::PairedMediaType::HD_IMAGE_CHILD);
+        assert!(supported_message_context(&source).is_err());
+    }
+
+    #[tokio::test]
+    async fn album_parent_accepts_only_proven_direct_chat_alias() {
+        use whatsapp_rust::waproto::whatsapp as wa;
+        let (_directory, path) = fixture_path();
+        let executor = fixture_executor(&path);
+        executor.write(|conn| crate::owl::with_transaction(conn, |conn| {
+            let status = crate::core_ontology::status::resolve_active_status(conn)?;
+            let person = crate::owl::Individual::new("test:album-alias-person");
+            person.assert_without_icon(conn, "foundation:Person", "Pessoa", ORIGIN)
+                .map_err(|error| error.to_string())?;
+            ensure_structured_fact(conn, "test:album-alias-person", "foundation:hasStatus", Object::Iri(status))?;
+            person.add_property(conn, "foundation:whatsappParticipantKey", vec![
+                history_event_text("5511983316729@s.whatsapp.net"),
+                history_event_text("57870422954109@lid"),
+            ], ORIGIN).map_err(|error| error.to_string())?;
+            let mut key = wa::MessageKey {
+                remote_jid: Some("57870422954109@lid".into()),
+                from_me: Some(false),
+                id: Some("album-parent".into()),
+                ..Default::default()
+            };
+            let target = album_parent_target(conn, &key, "5511983316729@s.whatsapp.net")?
+                .expect("proven alias");
+            assert_eq!(target.conversation, "5511983316729@s.whatsapp.net");
+            assert_eq!(target.participant, "5511983316729@s.whatsapp.net");
+            key.remote_jid = Some("999@lid".into());
+            assert!(album_parent_target(conn, &key, "5511983316729@s.whatsapp.net")?.is_none());
+            Ok(String::new())
+        })).await.unwrap();
     }
 
     #[tokio::test]

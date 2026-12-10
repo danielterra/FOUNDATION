@@ -151,9 +151,6 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createSemantic
   let compatibility = $derived(partitionSemanticComponentCompatibility(componentCompatibility));
   let bindingStates = $state<Record<string, BoundPropertyState>>({});
   let recordsStates = $state<Record<string, SemanticRecordsPageState>>({});
-  const boundContent = $derived([...Object.values(bindingStates), ...Object.values(recordsStates)]);
-  const initialBindingsLoading = $derived(boundContent.some((state) => state.loading));
-  const initialBindingsFailed = $derived(boundContent.some((state) => Boolean(state.error)));
   let fileAssetStates = $state<Record<string, SemanticFileAssetState>>({});
   let entityAvatarStates = $state<Record<string, SemanticEntityAvatarState>>({});
   const recordsRequestGeneration: Record<string, number> = {};
@@ -190,6 +187,7 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createSemantic
   });
 
   const entityBindingContext: EntityBindingContext = {
+    getSourceEntityIri: () => sourceEntityIri || entityId,
     get: (propertyIri) => bindingStates[propertyIri],
     loadMore: (propertyIri) => { void loadMoreProperty(propertyIri); },
     retry: (propertyIri) => { void loadProperty(propertyIri, true); },
@@ -935,7 +933,7 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createSemantic
   });
 </script>
 
-<WidgetContainer initialContent={loading || initialBindingsLoading ? 'loading' : compatibility.blocked.length || errorMessage || initialBindingsFailed ? 'error' : 'ready'} icon="schema" title={conversationIdentity ? identityLabel(conversationIdentity) : label} {windowState} {onWindowStateChange} onClose={closeWidget} {entityId} {conversationIri} heightMode={isWhatsAppConversation ? 'fixed-max' : 'content'} scrollBody={!isWhatsAppConversation}>
+<WidgetContainer icon="schema" title={conversationIdentity ? identityLabel(conversationIdentity) : label} {windowState} {onWindowStateChange} onClose={closeWidget} {entityId} {conversationIri} heightMode={isWhatsAppConversation ? 'fixed-max' : 'content'} scrollBody={!isWhatsAppConversation}>
   {#snippet footer()}
     {#if isWhatsAppConversation}<div class="conversation-composer"><MessageComposer widgetId={widgetId} onsend={sendWhatsAppText} /></div>{/if}
   {/snippet}

@@ -209,14 +209,6 @@
     connectionState === 'awaiting_qr' && Boolean(session.qrExpiresAt) &&
     Date.parse(session.qrExpiresAt as string) <= currentTime
   );
-  const initialContent = $derived(
-    connectionSnapshotError || ['restore_failed', 'revoked', 'error'].includes(connectionState) ||
-      hubLoadError || conversationLoadError || statusLoadError ? 'error'
-      : !connectionSnapshotLoaded ? 'loading'
-      : connectionState === 'connected' && (loading || !snapshotLoaded || loadingConversations || loadingStatuses) ? 'loading'
-      : connectionState === 'awaiting_qr' && !qrImage && !qrExpired ? 'loading'
-      : 'ready'
-  );
   const importedCount = $derived(hub.importedMessageCount);
   const importPresentation = $derived(whatsappImportPresentation(hub.importState, hub.importPhase, hub.activeConversationCount));
   const importScopeSubscription = createEntitySubscription((event) => {
@@ -787,7 +779,7 @@
 </script>
 
 <div class="whatsapp-hub-widget">
-<WidgetContainer initialContent={initialContent}
+<WidgetContainer
   iconSrc={`data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#${siWhatsapp.hex}" d="${siWhatsapp.path}"/></svg>`)}`}
   title={headerAccountLabel}
   {windowState}

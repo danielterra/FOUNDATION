@@ -2680,17 +2680,13 @@ mod property_presentation_tests {
             use crate::core_ontology::property_configuration::property_presentation;
             let mut expected_properties = make_rows(&forward, 24);
             let mut expected_backlinks = make_rows(&inverse, 297);
-            let before = std::time::Instant::now();
             for row in expected_properties.iter_mut().chain(&mut expected_backlinks) {
                 let presentation = property_presentation(conn, &row.property).unwrap();
                 row.presentation = presentation.mode;
                 row.language = presentation.language;
             }
-            let previous = before.elapsed();
-            let after = std::time::Instant::now();
             let distinct =
                 apply_property_presentations(conn, &mut properties, &mut backlinks).unwrap();
-            let optimized = after.elapsed();
 
             assert_eq!(distinct, 6);
             assert_eq!(
@@ -2707,12 +2703,6 @@ mod property_presentation_tests {
             assert_eq!(properties[2].presentation, None);
             assert_eq!(properties[3].presentation, None);
             assert_eq!(properties[3].language, None);
-            eprintln!(
-                "Presentation fixture: rows={} predicates={distinct} previous_us={} optimized_us={}",
-                properties.len() + backlinks.len(),
-                previous.as_micros(),
-                optimized.as_micros()
-            );
             Ok(())
         })
         .unwrap();

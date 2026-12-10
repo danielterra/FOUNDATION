@@ -494,7 +494,7 @@
   onDestroy(destroyWidget)
 </script>
 
-<WidgetContainer initialContent={loading ? 'loading' : error ? 'error' : 'ready'}
+<WidgetContainer
   icon="bolt"
   title={automationLabel || 'Automation'}
   minHeight={600}

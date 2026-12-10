@@ -24,7 +24,7 @@
 	const CAMERA_INACTIVITY_TIMEOUT_MS = 3000;
 
 	// Props
-	let { isOpen = $bindable(false), activeConversationIri = $bindable(null) } = $props();
+	let { isOpen = $bindable(false), activeConversationIri = $bindable(null), activeBoardConversationIri = null, activeConversationLabel = null } = $props();
 
 	// State
 	let messages = $state([]);
@@ -57,6 +57,7 @@
 	let streamingReasoning = $state('');
 	let streamingSpeak = $state('');
 	let activeModelInfo = $state(null);
+	const retryTraceStarts = new Map();
 	// Mutable ref kept in sync with the prop so streaming listener closures
 	// (registered once in onMount) always read the current conversation IRI.
 	let activeConvIriRef = $state(activeConversationIri);
@@ -305,6 +306,13 @@
 				showError(event.payload.message);
 			}
 		});
+		const unlistenRetryDispatch = await listen('chat-retry-provider-dispatch', (event) => {
+			const id = event.payload?.attemptId;
+			const started = retryTraceStarts.get(id);
+			if (started === undefined) return;
+			console.info(`[RETRY_TRACE] id=${id} stage=click_to_provider_dispatch duration_ms=${Math.round(performance.now() - started)}`);
+			retryTraceStarts.delete(id);
+		});
 
 		function handleChatInject(e) {
 			inputText += (inputText ? ' ' : '') + e.detail.text;
@@ -317,6 +325,8 @@
 			unlistenDelta();
 			unlistenAIStatus();
 			unlistenAIError();
+			unlistenRetryDispatch();
+			retryTraceStarts.clear();
 			document.removeEventListener('chat-inject', handleChatInject);
 			conversationSub.destroy();
 			for (const state of Object.values(convLoading)) {
@@ -412,7 +422,7 @@
 	}
 
 	async function openEntityInspector(entityIri) {
-		await openEntity(entityIri, activeConversationIri).catch(() => {});
+		await openEntity(entityIri, activeBoardConversationIri).catch(() => {});
 	}
 
 	async function openAgentInspector() {
@@ -422,7 +432,7 @@
 				widgetType: 'inspector',
 				entityId: conversationAgent.iri,
 				position: null,
-				conversationId: activeConversationIri
+				conversationId: activeBoardConversationIri
 			});
 		} catch (err) {
 			console.error('Failed to open agent inspector:', err);
@@ -563,9 +573,16 @@
 		if ((convLoading[convIri]?.isLoading ?? false) || !isInitialized) return;
 		if (iri.startsWith('optimistic_')) return;
 
-		invoke('chat__retry_from_message', { messageIri: iri, conversationId: convIri }).then(() => {
+		const attemptId = crypto.randomUUID();
+		retryTraceStarts.set(attemptId, performance.now());
+		console.info(`[RETRY_TRACE] id=${attemptId} stage=invoke_start wall_ms=${Date.now()}`);
+		const invoked = invoke('chat__retry_from_message', { messageIri: iri, conversationId: convIri, attemptId });
+		console.info(`[RETRY_TRACE] id=${attemptId} stage=invoke_return duration_ms=${Math.round(performance.now() - retryTraceStarts.get(attemptId))} wall_ms=${Date.now()}`);
+		invoked.then(() => {
+			retryTraceStarts.delete(attemptId);
 			stopAIStatus(convIri);
 		}).catch(err => {
+			retryTraceStarts.delete(attemptId);
 			console.error('Failed to retry message:', err);
 			showError(err);
 			stopAIStatus(convIri);
@@ -908,6 +925,7 @@
 
 <div class="chat-panel">
 	<ChatHeader
+		conversationLabel={activeConversationLabel}
 		{conversationAgent}
 		{agents}
 		onOpenAgentInspector={openAgentInspector}

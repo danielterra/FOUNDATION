@@ -31,7 +31,7 @@ path = "src/bin/purge_retracted.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-foundation-core = { git = "https://github.com/danielterra/foundation-core.git", rev = "e400fbc7dfd5c5a4b055907ee0f1e16a30916b0c" }
+foundation-core = { git = "https://github.com/danielterra/foundation-core.git", rev = "5e528883d807e95d35bf5bbf615148cf00d9da12" }
 tauri = { version = "2", features = ["protocol-asset", "test", "devtools"] }
 tauri-plugin-opener = "2"
 tauri-plugin-fs = "2"
@@ -67,7 +67,7 @@ tiktoken-rs = "0.12"  # For accurate token counting (Claude/GPT compatible)
 base64 = "0.23.1"
 dom_query = "0.30.0"
 pdf-extract = "0.12.1"
-lopdf = "0.47"
+lopdf = "0.48"
 image = "0.25.9"
 libc = "0.2"
 tantivy = "0.27"
@@ -86,14 +86,15 @@ flate2 = "1.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 llama-cpp-2 = { version = "0.1.143", features = ["metal", "sampler"] }
+llama-cpp-sys-2 = { version = "0.1.161", default-features = false }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 llama-cpp-2 = { version = "0.1.143", features = ["sampler"] }
 
 [dev-dependencies]
+foundation-core = { git = "https://github.com/danielterra/foundation-core.git", rev = "5e528883d807e95d35bf5bbf615148cf00d9da12", features = ["test-helpers"] }
 whatsapp-rust = { path = "../vendor/whatsapp-rust", version = "=0.7.0", default-features = false, features = ["test-helpers"] }
 tempfile = "3.8"  # Temporary files for tests
-foundation-core = { git = "https://github.com/danielterra/foundation-core.git", rev = "e400fbc7dfd5c5a4b055907ee0f1e16a30916b0c", features = ["test-helpers"] }
 
 [profile.dev]
 incremental = true

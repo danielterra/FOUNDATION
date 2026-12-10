@@ -76,7 +76,7 @@
   });
 </script>
 
-<WidgetContainer initialContent={loading ? 'loading' : error ? 'error' : 'ready'}
+<WidgetContainer
   icon="chat"
   title={label || 'Conversa'}
   {windowState}

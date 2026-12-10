@@ -1,11 +1,12 @@
 <script>
-	import { onDestroy } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import { invoke } from '@tauri-apps/api/core';
 	import { Button } from '#lib/components/ui/button';
 	import * as Dialog from '#lib/components/ui/dialog';
 	import { Input } from '#lib/components/ui/input';
 	import { Checkbox } from '#lib/components/ui/checkbox';
 	import * as Select from '#lib/components/ui/select';
+	import * as Tooltip from '#lib/components/ui/tooltip';
 	import OpenRouterModelSelector from '#lib/components/OpenRouterModelSelector.svelte';
 	import ChatGPTSubscriptionSettings from '#lib/components/ChatGPTSubscriptionSettings.svelte';
 	import { aiServiceDisplayName } from '#lib/utils/aiServiceDisplayName';
@@ -37,6 +38,7 @@
 	let openAiCatalogLoadError = $state('');
 	let selectedServiceIri = $state('');
 	let selectedModelIri = $state('');
+	let chatGPTConnectionSummary = $state({ status: 'loading', planUsageEnabled: false });
 	let apiKey = $state('');
 	let apiKeyLoading = $state(false);
 	let apiKeyDeleting = $state(false);
@@ -187,18 +189,26 @@
 
 	function runtimeReadinessLabel(service) {
 		const readiness = service.runtimeReadiness;
+		if (isChatGPTService(service)) {
+			switch (chatGPTConnectionSummary.status) {
+				case 'loading': return 'Verificando conexão ChatGPT…';
+				case 'authorizing': return 'Conectando à conta ChatGPT…';
+				case 'expired': return 'Autorização expirada · reconecte';
+				case 'error': return 'Não foi possível verificar a conexão ChatGPT.';
+				case 'disconnected': return 'Conecte sua conta ChatGPT na configuração abaixo.';
+				case 'connected':
+					if (!chatGPTConnectionSummary.planUsageEnabled) return 'Conta conectada · autorize o uso do plano.';
+					if (readiness?.status === 'needs_model') return 'Escolha um modelo ChatGPT na configuração abaixo.';
+					return readiness?.isReady === false
+						? 'Conta ChatGPT conectada · revise a configuração abaixo.'
+						: 'Conta ChatGPT conectada.';
+			}
+		}
 		if (readiness?.status === 'needs_model') {
-			return aiServiceDisplayName(service).toLowerCase().includes('chatgpt')
-				? 'Escolha um modelo ChatGPT na configuração abaixo.'
-				: 'Escolha um modelo na configuração abaixo.';
+			return 'Escolha um modelo na configuração abaixo.';
 		}
 		if (readiness?.status === 'authentication_error') {
-			return aiServiceDisplayName(service).toLowerCase().includes('chatgpt')
-				? 'Reconecte sua conta ChatGPT para continuar.'
-				: 'Revise a autenticação deste provedor para continuar.';
-		}
-		if (aiServiceDisplayName(service).toLowerCase().includes('chatgpt')) {
-			return 'Conecte sua conta ChatGPT na configuração abaixo.';
+			return 'Revise a autenticação deste provedor para continuar.';
 		}
 		if (!readiness || readiness.isReady) return 'Pronto';
 		const reasons = {
@@ -208,6 +218,24 @@
 			unsupported_route: 'Esta rota de execução não é suportada atualmente.',
 		};
 		return `Configuração incompleta · ${reasons[readiness.status] ?? 'Revise as configurações deste serviço.'}`;
+	}
+
+	function providerCardReady(service) {
+		if (isChatGPTService(service)) {
+			return chatGPTConnectionSummary.status === 'connected'
+				&& chatGPTConnectionSummary.planUsageEnabled
+				&& service.runtimeReadiness?.status !== 'needs_model'
+				&& service.runtimeReadiness?.isReady !== false;
+		}
+		return Boolean(service.runtimeReadiness?.isReady);
+	}
+
+	function handleChatGPTConnectionStatusChange(summary) {
+		if (!summary || typeof summary.status !== 'string') return;
+		chatGPTConnectionSummary = {
+			status: summary.status,
+			planUsageEnabled: Boolean(summary.planUsageEnabled),
+		};
 	}
 
 	function setAiFieldStatus(field, status, error = '') {
@@ -224,7 +252,14 @@
 
 	// --- Local Model ---
 	let localModelExists = $state(false);
-	let localModelSizeHuman = $state('~4.9 GB');
+	let localModelLoading = $state(true);
+	let localModelSizeHuman = $state('');
+	let localModelPartialBytes = $state(0);
+	let localModelPhysicalMemory = $state(null);
+	let localModelEstimatedMemory = $state(null);
+	let localModelMemoryCompatible = $state(null);
+	let localModelStatusGeneration = 0;
+	let localModelIdentifier = $derived(models.find(model => model.iri === selectedModelIri)?.modelIdentifier ?? '');
 	let localModelIsDownloading = $state(false);
 	let localModelProgress = $state(0);
 	let localModelDownloadedBytes = $state(0);
@@ -315,11 +350,12 @@
 
 	$effect(() => {
 		loadAll();
+		void listenForLocalModelDownloads();
 		return () => { localModelUnlisten?.(); };
 	});
 
 	async function loadAll() {
-		await Promise.all([loadModelData(), loadLogPath(), loadLocalModelStatus(), loadImapAccounts(), loadFoundationDir(), loadHistoryRetention()]);
+		await Promise.all([loadModelData(), loadLogPath(), loadImapAccounts(), loadFoundationDir(), loadHistoryRetention()]);
 		await loadApiKeyForService(selectedServiceIri);
 		if (selectedServiceIsOpenRouter && apiKey.trim()) {
 			await loadOpenRouterModels();
@@ -389,14 +425,37 @@
 		}
 	}
 
-	async function loadLocalModelStatus() {
+	$effect(() => {
+		const identifier = localModelIdentifier;
+		if (selectedServiceIsLocal && identifier) untrack(() => { void loadLocalModelStatus(identifier); });
+	});
+
+	async function loadLocalModelStatus(identifier = localModelIdentifier) {
+		if (!identifier) return;
+		const generation = ++localModelStatusGeneration;
+		localModelLoading = true;
+		localModelMessage = '';
 		try {
-			const status = await invoke('setup__get_local_model_status');
+			const status = await invoke('setup__get_local_model_status', { modelIdentifier: identifier });
+			if (generation !== localModelStatusGeneration || identifier !== localModelIdentifier) return;
 			localModelExists = status.exists;
 			localModelSizeHuman = status.sizeHuman;
 			localModelIsDownloading = status.isDownloading;
-		} catch {
-			// ignore
+			localModelPartialBytes = status.partialBytes ?? 0;
+			localModelDownloadedBytes = status.partialBytes ?? 0;
+			localModelTotalBytes = status.expectedSizeBytes ?? 0;
+			localModelProgress = localModelTotalBytes ? localModelDownloadedBytes / localModelTotalBytes * 100 : 0;
+			localModelPhysicalMemory = status.physicalMemoryBytes;
+			localModelEstimatedMemory = status.estimatedMemoryBytes;
+			localModelMemoryCompatible = status.memoryCompatible;
+			localModelError = false;
+		} catch (error) {
+			if (generation === localModelStatusGeneration && identifier === localModelIdentifier) {
+				localModelError = true;
+				localModelMessage = `Não foi possível verificar o modelo: ${error}`;
+			}
+		} finally {
+			if (generation === localModelStatusGeneration) localModelLoading = false;
 		}
 	}
 
@@ -410,50 +469,43 @@
 		}
 	}
 
-	async function startModelDownload() {
-		localModelError = false;
-		localModelMessage = '';
-		localModelIsDownloading = true;
-		localModelProgress = 0;
-
+	async function listenForLocalModelDownloads() {
 		const { listen } = await import('@tauri-apps/api/event');
-
-		const unlistenProgress = await listen('local-model-download-progress', (event) => {
+		const progress = await listen('local-model-download-progress', (event) => {
+			if (event.payload.identifier !== localModelIdentifier) return;
+			localModelIsDownloading = true;
 			localModelProgress = event.payload.percentage;
 			localModelDownloadedBytes = event.payload.downloadedBytes;
 			localModelTotalBytes = event.payload.totalBytes;
 		});
-
-		const unlistenComplete = await listen('local-model-download-complete', () => {
-			localModelIsDownloading = false;
-			localModelExists = true;
-			localModelMessage = 'Modelo instalado com sucesso.';
-			localModelProgress = 100;
-			unlistenProgress();
-			unlistenComplete();
-			unlistenError();
-			loadLocalModelStatus();
-			refreshAIServiceReadiness();
+		const complete = await listen('local-model-download-complete', (event) => {
+			if (event.payload.identifier === localModelIdentifier) void loadLocalModelStatus(event.payload.identifier);
+			void refreshAIServiceReadiness();
 		});
-
-		const unlistenError = await listen('local-model-download-error', (event) => {
+		const error = await listen('local-model-download-error', (event) => {
+			if (event.payload.identifier !== localModelIdentifier) return;
 			localModelIsDownloading = false;
 			localModelError = !event.payload.cancelled;
-			localModelMessage = event.payload.error;
-			unlistenProgress();
-			unlistenComplete();
-			unlistenError();
+			void loadLocalModelStatus(event.payload.identifier).then(() => {
+				if (event.payload.identifier === localModelIdentifier) {
+					localModelError = !event.payload.cancelled;
+					localModelMessage = event.payload.error;
+				}
+			});
 		});
+		localModelUnlisten = () => { progress(); complete(); error(); };
+	}
 
-		localModelUnlisten = () => {
-			unlistenProgress();
-			unlistenComplete();
-			unlistenError();
-		};
-
+	async function startModelDownload() {
+		const modelIdentifier = localModelIdentifier;
+		if (!modelIdentifier) return;
+		localModelError = false;
+		localModelMessage = '';
+		localModelIsDownloading = true;
 		try {
-			await invoke('setup__download_local_model');
+			await invoke('setup__download_local_model', { modelIdentifier });
 		} catch (e) {
+			if (modelIdentifier !== localModelIdentifier) return;
 			localModelIsDownloading = false;
 			localModelError = true;
 			localModelMessage = String(e);
@@ -461,11 +513,14 @@
 	}
 
 	async function cancelModelDownload() {
-		try {
-			await invoke('setup__cancel_local_model_download');
-		} catch {
-			// ignore
-		}
+		try { await invoke('setup__cancel_local_model_download', { modelIdentifier: localModelIdentifier }); }
+		catch (error) { localModelError = true; localModelMessage = String(error); }
+	}
+
+	function localModelDisplayLabel(model) {
+		if (model?.modelIdentifier === 'gemma-4-E4B-it-Q4_K_M.gguf') return 'Gemma 4 E4B Instruct';
+		if (model?.modelIdentifier === 'gemma-4-12b-it-Q4_K_M.gguf') return 'Gemma 4 12B Instruct';
+		return model?.label ?? 'Selecione um modelo…';
 	}
 
 	function formatBytes(bytes) {
@@ -1256,20 +1311,11 @@
 										</span>
 										<span class="provider-choice-copy">
 											<span class="provider-name">{providerName}</span>
-											<span class="provider-description">{svc.description || `Serviço de IA ${providerName}.`}</span>
-											<span class="provider-readiness" class:ready={svc.runtimeReadiness?.isReady} class:incomplete={!svc.runtimeReadiness?.isReady}>
+											<span class="provider-readiness" class:ready={providerCardReady(svc)} class:incomplete={!providerCardReady(svc)}>
 												{runtimeReadinessLabel(svc)}
 											</span>
 										</span>
 									</label>
-									<div class="provider-links" aria-label="Links oficiais de {providerName}">
-										{#if svc.seeAlsoUrl}
-											<a href={svc.seeAlsoUrl} target="_blank" rel="noopener noreferrer">Site oficial</a>
-										{/if}
-										{#if svc.apiDocumentation}
-											<a href={svc.apiDocumentation} target="_blank" rel="noopener noreferrer">Ajuda de configuração</a>
-										{/if}
-									</div>
 								</div>
 							{/each}
 						</div>
@@ -1291,7 +1337,12 @@
 								</span>
 								<div>
 									<h4 id="settings-provider-heading">Configuração · {selectedServiceLabel}</h4>
-									<p>As opções abaixo pertencem a este provedor.</p>
+									{#if selectedService.seeAlsoUrl || selectedService.apiDocumentation}
+										<div class="provider-links" aria-label="Links oficiais de {selectedServiceLabel}">
+											{#if selectedService.seeAlsoUrl}<a href={selectedService.seeAlsoUrl} target="_blank" rel="noopener noreferrer">Site oficial</a>{/if}
+											{#if selectedService.apiDocumentation}<a href={selectedService.apiDocumentation} target="_blank" rel="noopener noreferrer">Ajuda de configuração</a>{/if}
+										</div>
+									{/if}
 								</div>
 							</div>
 							{#if selectedServiceIsOpenRouter}
@@ -1356,6 +1407,7 @@
 								selectedModelName={currentModelLabel}
 								onSelectModel={saveChatGPTModel}
 								onAcknowledgePlanUse={acknowledgeChatGPTPlanUse}
+								onConnectionStatusChange={handleChatGPTConnectionStatusChange}
 							/>
 						{/if}
 
@@ -1537,16 +1589,47 @@
 								onValueChange={(v) => { if (v !== undefined && !aiSaving) { selectedModelIri = v; saveSelectedModel(v); } }}
 							>
 								<Select.Trigger id="settings-model-select" class="flex-1" disabled={aiSaving}>
-									{models.find((model) => model.iri === selectedModelIri)?.label ?? 'Selecione um modelo…'}
+									{selectedServiceIsLocal ? localModelDisplayLabel(models.find((model) => model.iri === selectedModelIri)) : (models.find((model) => model.iri === selectedModelIri)?.label ?? 'Selecione um modelo…')}
 								</Select.Trigger>
 								<Select.Content>
 									{#each models as model}
-										<Select.Item value={model.iri}>{model.label}</Select.Item>
+										<Select.Item value={model.iri}>{selectedServiceIsLocal ? localModelDisplayLabel(model) : model.label}</Select.Item>
 									{/each}
 								</Select.Content>
 							</Select.Root>
 						</div>
 						<p class="field-save-status" class:saving={aiFieldStatus.model === 'saving'} class:error={aiFieldStatus.model === 'error'} role="status" aria-live="polite">{aiFieldStatusLabel('model')}</p>
+						{#if selectedServiceIsLocal}
+							<div class="local-model-details" aria-label="Instalação e memória do modelo">
+								{#if localModelLoading || !localModelIdentifier}
+									<p class="hint" role="status">Verificando modelo…</p>
+								{:else if localModelExists}
+									<p class="hint"><span class="material-symbols-outlined model-status-icon installed" aria-hidden="true">check_circle</span> Instalado · {localModelSizeHuman}</p>
+								{:else if localModelIsDownloading}
+									<p class="hint">Baixando · {localModelProgress.toFixed(1)}%</p>
+									<div class="progress-bar-track" role="progressbar" aria-label="Download do modelo selecionado" aria-valuenow={localModelProgress} aria-valuemin="0" aria-valuemax="100">
+										<div class="progress-bar-fill" style="width: {localModelProgress}%"></div>
+									</div>
+									<p class="progress-detail">{formatBytes(localModelDownloadedBytes)} / {formatBytes(localModelTotalBytes)}</p>
+									<div class="field-row"><Button variant="destructive" onclick={cancelModelDownload}>Cancelar</Button></div>
+								{:else if !localModelError}
+									<p class="hint">Não instalado · {localModelSizeHuman || 'Tamanho indisponível'}</p>
+									<div class="field-row"><Button variant="default" onclick={startModelDownload}><span class="material-symbols-outlined" aria-hidden="true">download</span>{localModelPartialBytes ? 'Retomar download' : 'Baixar modelo'}</Button></div>
+								{/if}
+								{#if !localModelLoading && localModelIdentifier}
+									<div class="memory-comparison" role="status" aria-live="polite">
+										<span class="material-symbols-outlined memory-state" class:sufficient={localModelMemoryCompatible === true} class:insufficient={localModelMemoryCompatible === false} aria-hidden="true">{localModelMemoryCompatible == null ? 'help' : localModelMemoryCompatible ? 'check_circle' : 'warning'}</span>
+										<span>{localModelMemoryCompatible == null ? 'Compatibilidade desconhecida' : localModelMemoryCompatible ? 'Suficiente' : 'Insuficiente'} · {localModelEstimatedMemory ? `${formatBytes(localModelEstimatedMemory)} estimados` : 'Estimativa indisponível'} / {localModelPhysicalMemory ? `${formatBytes(localModelPhysicalMemory)} no computador` : 'memória do computador indisponível'}</span>
+										<Tooltip.Provider delayDuration={200}>
+											<Tooltip.Root><Tooltip.Trigger aria-label="Ajuda sobre estimativa de memória"><span class="material-symbols-outlined" aria-hidden="true">info</span></Tooltip.Trigger><Tooltip.Content>Baseado na memória física total; a memória disponível pode variar.</Tooltip.Content></Tooltip.Root>
+										</Tooltip.Provider>
+									</div>
+								{/if}
+								{#if localModelMessage}
+									<p class="feedback" class:error={localModelError}>{localModelMessage}</p>
+								{/if}
+							</div>
+						{/if}
 						{#if !selectedServiceIsLocal && !selectedServiceIsChatGPT && !apiKey.trim()}
 							<p class="feedback error">Informe a chave de API antes de ativar este provedor.</p>
 						{/if}
@@ -1564,37 +1647,6 @@
 				{/if}
 			</section>
 
-			{#if selectedServiceIsLocal}
-			<section class="settings-section">
-				<h3 class="section-title">
-					<span class="material-symbols-outlined">save</span>
-					Modelo Local
-				</h3>
-				{#if localModelExists}
-					<p class="hint">
-						<span class="material-symbols-outlined model-status-icon installed">check_circle</span>
-						Instalado · {localModelSizeHuman}
-					</p>
-				{:else if localModelIsDownloading}
-					<p class="hint">Baixando… {localModelProgress.toFixed(1)}%</p>
-					<div class="progress-bar-track">
-						<div class="progress-bar-fill" style="width: {localModelProgress}%"></div>
-					</div>
-					<p class="progress-detail">{formatBytes(localModelDownloadedBytes)} / {formatBytes(localModelTotalBytes)}</p>
-					<div class="field-row">
-						<Button variant="destructive" onclick={cancelModelDownload}>Cancelar</Button>
-					</div>
-				{:else}
-					<p class="hint">Modelo não instalado · {localModelSizeHuman}</p>
-					<div class="field-row">
-						<Button variant="default" onclick={startModelDownload}><span class="material-symbols-outlined">download</span>Baixar modelo</Button>
-					</div>
-				{/if}
-				{#if localModelMessage}
-					<p class="feedback" class:error={localModelError}>{localModelMessage}</p>
-				{/if}
-			</section>
-			{/if}
 			</div>
 
 			<div class="settings-tabpanel settings-panel-grid" id="settings-panel-email" role="region" aria-labelledby="settings-nav-email" hidden={activeSettingsTab !== 'email'}>
@@ -2104,8 +2156,8 @@
 
 	.provider-card-grid {
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--size-settings-provider-option-min-width)), 1fr));
-		gap: var(--spacing-field-group);
+		grid-template-columns: minmax(0, 1fr);
+		gap: var(--spacing-inline-tight);
 	}
 
 	.provider-option {
@@ -2113,7 +2165,7 @@
 		align-content: start;
 		gap: var(--spacing-control-internal);
 		min-width: 0;
-		padding: var(--spacing-widget-inset);
+		padding: var(--spacing-inline-tight) var(--spacing-control-internal);
 		border: var(--size-hud-frame-line) solid var(--color-hud-line-subtle);
 		border-radius: var(--radius);
 		background: var(--color-surface-1);
@@ -2127,7 +2179,7 @@
 
 	.provider-choice {
 		display: flex;
-		align-items: start;
+		align-items: center;
 		gap: var(--spacing-control-internal);
 		min-width: 0;
 		color: var(--text-body);
@@ -2136,7 +2188,6 @@
 
 	.provider-choice input {
 		flex: 0 0 auto;
-		margin-block-start: var(--spacing-inline-tight);
 		accent-color: var(--color-selection);
 	}
 
@@ -2171,20 +2222,16 @@
 	}
 
 	.provider-choice-copy {
-		display: grid;
-		gap: var(--spacing-label-to-value);
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--spacing-inline-related);
 		min-width: 0;
 	}
 
 	.provider-name {
 		color: var(--text-primary);
 		font-size: var(--type-body-prominent);
-	}
-
-	.provider-description {
-		color: var(--text-secondary);
-		font-size: var(--type-body-compact);
-		line-height: var(--line-height-body);
 	}
 
 	.provider-readiness {
@@ -2204,7 +2251,7 @@
 		display: flex;
 		flex-wrap: wrap;
 		gap: var(--spacing-inline-related);
-		padding-inline-start: calc(var(--size-touch-target) + var(--spacing-control-internal));
+		margin-top: var(--spacing-label-to-value);
 	}
 
 	.provider-links a {
@@ -2244,11 +2291,30 @@
 		font-weight: 400;
 	}
 
-	.provider-settings-title p {
-		margin: var(--spacing-label-to-value) 0 0;
+	.local-model-details {
+		display: grid;
+		gap: var(--spacing-control-internal);
+		min-width: 0;
+	}
+
+	.memory-comparison {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--spacing-inline-related);
+		min-width: 0;
 		color: var(--text-secondary);
 		font-size: var(--type-body-compact);
+		overflow-wrap: anywhere;
 	}
+
+	.memory-state {
+		color: var(--text-secondary);
+		font-size: var(--type-icon-medium);
+	}
+
+	.memory-state.sufficient { color: var(--color-success); }
+	.memory-state.insufficient { color: var(--color-warning); }
 
 	.provider-field-grid {
 		display: grid;

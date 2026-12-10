@@ -20,6 +20,7 @@
   import { formatLocalizedDate, formatLocalizedDateTime, formatRelativeCalendarDate, formatRelativeTime } from '#lib/utils/dateFormatters';
   import { onDestroy, onMount } from 'svelte';
   import { createVisibleMemberObserver } from './visibleMemberObserver';
+  import ArchitectureRelationshipBinding from '#lib/components/widgets/ArchitectureRelationshipBinding.svelte';
   import { legacyWhatsAppPlaceholderMediaType, transcriptionAvatarInitials, transcriptionExtractionStatusMessage, transcriptionIngestionPresentation, transcriptionMediaPresentation, transcriptionMediaStatusMessage, transcriptionPayloadHasMedia, transcriptionPayloadPresentation } from './transcriptionPresentation';
 
   type Candidate = { value: string; title: string; description?: string; disabled?: boolean; comparison?: Record<string, string> };
@@ -978,6 +979,10 @@
       <p class="supporting-text">A coleção não está disponível.</p>
     {/if}
   </section>
+{:else if componentType === 'RelationshipDiagram'}
+  <ArchitectureRelationshipBinding title={String(props.title ?? 'Relações')}
+    emptyMessage={String(props.emptyMessage ?? 'Nenhuma relação registrada.')}
+    entityIri={entityBindingContext?.getSourceEntityIri?.() ?? ''} />
 {:else if componentType === 'Records'}
   <section class="semantic-block records-block" aria-labelledby={semanticDomIds.recordsTitle} aria-busy={recordsPage?.loading ?? true}>
     <header class="comparison-heading">
@@ -1030,7 +1035,7 @@
                 {@const rowLabel = recordsColumns.length ? recordCell(row, recordsColumns[0]) : 'registro'}
                 <!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_no_noninteractive_tabindex -->
                 <tr
-                  class="records-row hover-corners"
+                  class="records-row"
                   tabindex="0"
                   aria-label="Abrir registro: {rowLabel}"
                   onclick={(event) => openRecordFromRow(event, row.entityIri)}

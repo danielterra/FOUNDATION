@@ -75,12 +75,17 @@ async fn run_and_parse(
     model_path: &str,
     messages: &[(String, String)],
 ) -> (String, Option<String>, Option<String>) {
-    let model = load_model(model_path).await.expect("failed to load model");
     let mut raw = String::new();
-    run_inference(&model, messages, |p| {
-        raw.push_str(&p);
-        true
-    })
+    run_inference(
+        &mut *RESIDENT_MODEL.lock().await,
+        model_path,
+        messages,
+        LOCAL_MAX_OUTPUT_TOKENS,
+        |p| {
+            raw.push_str(&p);
+            true
+        },
+    )
     .expect("inference failed");
     println!("\n--- raw output ---\n{:?}\n---", raw);
     let tc = parse_all_tool_calls_from_output(&raw).into_iter().next();
@@ -95,12 +100,17 @@ async fn run_and_parse_all(
     model_path: &str,
     messages: &[(String, String)],
 ) -> (String, Vec<ToolCall>) {
-    let model = load_model(model_path).await.expect("failed to load model");
     let mut raw = String::new();
-    run_inference(&model, messages, |p| {
-        raw.push_str(&p);
-        true
-    })
+    run_inference(
+        &mut *RESIDENT_MODEL.lock().await,
+        model_path,
+        messages,
+        LOCAL_MAX_OUTPUT_TOKENS,
+        |p| {
+            raw.push_str(&p);
+            true
+        },
+    )
     .expect("inference failed");
     println!("\n--- raw output (all calls) ---\n{:?}\n---", raw);
     let calls = parse_all_tool_calls_from_output(&raw);
@@ -387,6 +397,23 @@ fn gemma_args_empty() {
 // =========================================================================
 
 #[test]
+fn gemma_private_channel_never_reaches_visible_text_or_tools() {
+    let raw = "<|channel>thought\n<|tool_call>call:dummy{}<tool_call|><channel|>Brasília.";
+    for (boundary, _) in raw.char_indices() {
+        let mut channels = GemmaChannels::default();
+        let mut visible = channels.feed(&raw[..boundary]);
+        visible.push_str(&channels.feed(&raw[boundary..]));
+        visible.push_str(&channels.finish());
+        assert_eq!(visible, "Brasília.");
+        assert!(parse_all_tool_calls_from_output(&visible).is_empty());
+    }
+    let mut channels = GemmaChannels::default();
+    assert_eq!(channels.feed("visible <|chan"), "visible ");
+    assert!(channels.feed("nel>thought\nprivate").is_empty());
+    assert!(channels.finish().is_empty());
+}
+
+#[test]
 fn stream_processor_emits_normal_text() {
     let mut p = StreamProcessor::new();
     let (emit, stop) = p.feed("hello world");
@@ -484,38 +511,57 @@ fn stream_processor_flush_pending_text_returns_unemitted_lookahead() {
 }
 
 // =========================================================================
-// Context truncation
+// Request sizing and exclusive model residency
 // =========================================================================
 
 #[test]
-fn truncate_does_not_remove_when_they_fit() {
-    let mut msgs = vec![
-        ("system".to_string(), "short system prompt".to_string()),
-        ("user".to_string(), "short message".to_string()),
-    ];
-    truncate_messages_if_needed(&mut msgs);
-    assert_eq!(msgs.len(), 2);
+fn context_preserves_the_full_prompt_and_reserves_the_requested_output() {
+    let profile = resolve_local_model(crate::commands::local_model::MODEL_12B_IDENTIFIER).unwrap();
+    let budget = Some(19_069_670_000);
+    assert_eq!(
+        context_for_request(3101, 1000, 131072, profile, budget),
+        Ok(4352)
+    );
+    assert!(context_for_request(65535, 2, 131072, profile, budget).is_err());
+    assert!(context_for_request(10000, 16, 8192, profile, budget).is_err());
+    let error = context_for_request(50000, 2048, 131072, profile, budget).unwrap_err();
+    assert!(error.contains("Insufficient memory"));
+    assert!(context_for_request(usize::MAX, 2048, 131072, profile, budget).is_err());
 }
 
-#[test]
-fn truncate_removes_old_messages_keeping_system_and_last() {
-    let large = "x".repeat(MAX_PROMPT_CHARS / 2 + 100);
-    let mut msgs = vec![
-        ("system".to_string(), "system".to_string()),
-        ("user".to_string(), large.clone()),
-        ("assistant".to_string(), "answer".to_string()),
-        ("user".to_string(), "last message".to_string()),
-    ];
-    truncate_messages_if_needed(&mut msgs);
-    assert_eq!(msgs[0].0, "system");
-    assert_eq!(msgs.last().unwrap().1, "last message");
-    let total: usize = msgs.iter().map(|(_, c)| c.len()).sum();
-    assert!(
-        total <= MAX_PROMPT_CHARS,
-        "total {} > limit {}",
-        total,
-        MAX_PROMPT_CHARS
-    );
+#[tokio::test]
+async fn switch_waits_for_current_model_and_drops_weights_before_loading() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Weights(Arc<AtomicBool>);
+    impl Drop for Weights {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let slot = Arc::new(Mutex::new(None));
+    let unloaded = Arc::new(AtomicBool::new(false));
+    let mut active = slot.lock().await;
+    load_model(&mut active, "E4B", || Ok(Weights(unloaded.clone()))).unwrap();
+    load_model(&mut active, "E4B", || panic!("same model should be reused")).unwrap();
+
+    let waiting_slot = slot.clone();
+    let previous = unloaded.clone();
+    let mut waiting = Box::pin(async move {
+        let mut active = waiting_slot.lock().await;
+        load_model(&mut active, "12B", || {
+            assert!(previous.load(Ordering::SeqCst));
+            Err("load failed".to_string())
+        })
+        .err()
+        .unwrap()
+    });
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    assert!(!unloaded.load(Ordering::SeqCst));
+    drop(active);
+    assert_eq!(waiting.await, "load failed");
+    assert!(slot.lock().await.is_none());
 }
 
 // =========================================================================
@@ -535,6 +581,16 @@ fn format_tools_contains_name_and_format() {
     assert!(prompt.contains("<|tool_call>"));
     assert!(prompt.contains("<tool_call|>"));
     assert!(prompt.contains("message"));
+    assert!(!prompt.contains("tasks due today"));
+}
+
+#[test]
+fn local_stop_reason_distinguishes_text_from_tool_calls() {
+    assert_eq!(local_stop_reason(&[]), "end_turn");
+    let calls = parse_all_tool_calls_from_output(
+        "<|tool_call>call:search{query:<|\"|>x<|\"|>}<tool_call|>",
+    );
+    assert_eq!(local_stop_reason(&calls), "tool_use");
 }
 
 #[test]
@@ -563,26 +619,20 @@ fn format_tools_multiple_tools() {
 
 #[tokio::test]
 #[ignore = "requires resources/models/gemma-4-E4B-it-Q4_K_M.gguf (~4.6 GB)"]
-async fn integration_model_loads_and_cache_works() {
-    let m1 = load_model(MODEL_E4B).await.expect("failed to load model");
-    let m2 = load_model(MODEL_E4B).await.expect("cache failure");
-    assert!(
-        Arc::ptr_eq(&m1, &m2),
-        "second call must return the same Arc"
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires resources/models/gemma-4-E4B-it-Q4_K_M.gguf (~4.6 GB)"]
 async fn integration_model_uses_tool_call_format() {
-    let model = load_model(MODEL_E4B).await.expect("failed to load model");
     let msgs = messages_with_injection("You are a helpful assistant.", "Say only 'hello'.");
 
     let mut raw = String::new();
-    run_inference(&model, &msgs, |p| {
-        raw.push_str(&p);
-        true
-    })
+    run_inference(
+        &mut *RESIDENT_MODEL.lock().await,
+        MODEL_E4B,
+        &msgs,
+        LOCAL_MAX_OUTPUT_TOKENS,
+        |p| {
+            raw.push_str(&p);
+            true
+        },
+    )
     .expect("inference failed");
 
     println!("raw output: {:?}", raw);
@@ -599,14 +649,19 @@ async fn integration_model_uses_tool_call_format() {
 #[tokio::test]
 #[ignore = "requires resources/models/gemma-4-E4B-it-Q4_K_M.gguf (~4.6 GB)"]
 async fn integration_parser_extracts_clean_message() {
-    let model = load_model(MODEL_E4B).await.expect("failed to load model");
     let msgs = messages_with_injection("You are a helpful assistant.", "Say only 'hello'.");
 
     let mut raw = String::new();
-    run_inference(&model, &msgs, |p| {
-        raw.push_str(&p);
-        true
-    })
+    run_inference(
+        &mut *RESIDENT_MODEL.lock().await,
+        MODEL_E4B,
+        &msgs,
+        LOCAL_MAX_OUTPUT_TOKENS,
+        |p| {
+            raw.push_str(&p);
+            true
+        },
+    )
     .expect("inference failed");
 
     println!("raw output: {:?}", raw);
@@ -637,10 +692,16 @@ async fn integration_parser_extracts_clean_message() {
 #[tokio::test]
 #[ignore = "requires resources/models/gemma-4-E4B-it-Q4_K_M.gguf (~4.6 GB)"]
 async fn integration_model_returns_token_stats() {
-    let model = load_model(MODEL_E4B).await.expect("failed to load model");
     let msgs = messages_with_injection("You are a helpful assistant.", "Say only 'hello'.");
 
-    let stats = run_inference(&model, &msgs, |_| true).expect("inference failed");
+    let stats = run_inference(
+        &mut *RESIDENT_MODEL.lock().await,
+        MODEL_E4B,
+        &msgs,
+        LOCAL_MAX_OUTPUT_TOKENS,
+        |_| true,
+    )
+    .expect("inference failed");
 
     assert!(stats.prompt_tokens > 0, "prompt_tokens must be > 0");
     assert!(stats.completion_tokens > 0, "completion_tokens must be > 0");
@@ -653,17 +714,22 @@ async fn integration_model_returns_token_stats() {
 #[tokio::test]
 #[ignore = "requires resources/models/gemma-4-E4B-it-Q4_K_M.gguf (~4.6 GB)"]
 async fn integration_model_responds_in_portuguese() {
-    let model = load_model(MODEL_E4B).await.expect("failed to load model");
     let msgs = messages_with_injection(
         "Você é um assistente útil. Responda sempre em português.",
         "Qual é a capital do Brasil?",
     );
 
     let mut raw = String::new();
-    run_inference(&model, &msgs, |p| {
-        raw.push_str(&p);
-        true
-    })
+    run_inference(
+        &mut *RESIDENT_MODEL.lock().await,
+        MODEL_E4B,
+        &msgs,
+        LOCAL_MAX_OUTPUT_TOKENS,
+        |p| {
+            raw.push_str(&p);
+            true
+        },
+    )
     .expect("inference failed");
 
     let message = parse_all_tool_calls_from_output(&raw)
@@ -682,10 +748,10 @@ async fn integration_model_responds_in_portuguese() {
 }
 
 #[tokio::test]
-#[ignore = "requires resources/models/gemma-4-E4B-it-Q4_K_M.gguf (~4.6 GB)"]
 async fn integration_model_not_found_returns_clear_error() {
-    let result = load_model("/tmp/nonexistent_model.gguf").await;
-    let err = result.expect_err("expected Err, but load_model returned Ok");
+    let err = run_inference(&mut None, "/tmp/nonexistent_model.gguf", &[], 1, |_| true)
+        .err()
+        .expect("missing model error");
     assert!(
         err.contains("not found"),
         "error should mention 'not found': {}",

@@ -27,7 +27,7 @@
       // Retain the draft and its key. Reuse it only for an identical retry;
       // changed text is a distinct message and must get a new key.
       console.error('Could not save outgoing WhatsApp message', error);
-      errorMessage = error instanceof Error ? error.message : typeof error === 'string' ? error : 'Não foi possível salvar a mensagem.';
+      errorMessage = 'Não foi possível enviar a mensagem. Tente novamente.';
     } finally {
       sending = false;
     }
@@ -61,11 +61,11 @@
 </form>
 
 <style>
-  .text-composer { display: grid; gap: var(--spacing-inline-related); margin-block-start: var(--spacing-section); padding-block-start: var(--spacing-control-internal); border-block-start: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); }
+  .text-composer { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: var(--spacing-inline-related); margin-block-start: var(--spacing-section); padding-block-start: var(--spacing-control-internal); border-block-start: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); }
   .text-composer > label { color: var(--text-secondary); font-size: var(--type-label); }
   .composer-controls { display: flex; align-items: flex-end; gap: var(--spacing-control-internal); }
   .composer-input { box-sizing: border-box; flex: 1; min-width: 0; min-height: var(--size-touch-target); resize: vertical; padding: var(--spacing-control-internal); color: var(--text-primary); background: var(--color-surface-2); border: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); border-radius: var(--radius); font: inherit; }
   .composer-input:focus-visible { outline: var(--size-hud-frame-line) solid var(--color-selection); outline-offset: 2px; }
   .composer-message { display: flex; align-items: center; gap: var(--spacing-inline-related); margin: 0; color: var(--text-secondary); font-size: var(--type-label); }
-  .composer-message.error { color: var(--color-error); }
+  .composer-message.error { display: block; min-width: 0; overflow-wrap: anywhere; color: var(--color-error); }
 </style>

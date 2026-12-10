@@ -2,6 +2,8 @@ use crate::owl::{self, Connection, Individual, Object, Property, PropertyType};
 use uuid::Uuid;
 
 const OPENAI_API_BASE_URL: &str = "https://api.openai.com/v1";
+pub(crate) const LOCAL_GEMMA_E4B: &str = "gemma-4-E4B-it-Q4_K_M.gguf";
+pub(crate) const LOCAL_GEMMA_12B: &str = "gemma-4-12b-it-Q4_K_M.gguf";
 
 pub fn sync(conn: &mut Connection) -> Result<usize, String> {
     ensure_ai_service_credential_domain(conn)?;
@@ -39,7 +41,63 @@ pub fn sync(conn: &mut Connection) -> Result<usize, String> {
         "Use an OpenAI API key with usage billed to the user's API account.",
         "https://platform.openai.com/docs/api-reference/responses",
     )? as usize;
+    ensure_local_gemma_12b(conn)?;
     Ok(created)
+}
+
+/// Offer the second local model on installations that already have the
+/// Foundation local service. The E4B model identifies that service without
+/// hard-coding a user's service IRI.
+fn ensure_local_gemma_12b(conn: &mut Connection) -> Result<(), String> {
+    let identifier = LOCAL_GEMMA_12B;
+    let existing = Individual::find_by_class_and_properties(
+        conn,
+        "foundation:AIModel",
+        &[("foundation:modelIdentifier", identifier)],
+    )
+    .map_err(|error| error.to_string())?;
+    if !existing.is_empty() {
+        return Ok(());
+    }
+
+    let e4b = Individual::find_by_class_and_properties(
+        conn,
+        "foundation:AIModel",
+        &[("foundation:modelIdentifier", LOCAL_GEMMA_E4B)],
+    )
+    .map_err(|error| error.to_string())?;
+    let Some(e4b_iri) = e4b.first() else {
+        return Ok(());
+    };
+    let Some(model) = Individual::get(conn, e4b_iri).map_err(|error| error.to_string())? else {
+        return Ok(());
+    };
+    let Some(service) = model.properties.iter().find_map(|(predicate, value)| {
+        if predicate == "foundation:offeredBy" {
+            if let Object::Iri(iri) = value { return Some(iri.clone()); }
+        }
+        None
+    }) else {
+        return Ok(());
+    };
+
+    owl::with_transaction(conn, |conn| {
+        let iri = "foundation:AIModel_Gemma4_12B_Instruct";
+        let model = Individual::new(iri);
+        if !Individual::exists(conn, iri).map_err(|error| error.to_string())? {
+            model.assert_without_icon(conn, "foundation:AIModel", "Gemma 4 12B Instruct (Q4_K_M)", "core_ontology_sync")
+                .map_err(|error| error.to_string())?;
+        }
+        for (property, value) in [
+            ("foundation:hasStatus", Object::Iri("foundation:Completed".to_string())),
+            ("foundation:modelIdentifier", Object::Literal { value: identifier.to_string(), datatype: Some("xsd:string".to_string()), language: None }),
+            ("foundation:offeredBy", Object::Iri(service)),
+        ] {
+            model.add_property(conn, property, vec![value], "core_ontology_sync")
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    })
 }
 
 fn ensure_model_catalog_properties(conn: &mut Connection) -> Result<(), String> {

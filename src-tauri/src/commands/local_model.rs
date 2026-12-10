@@ -10,10 +10,59 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 
-const MODEL_DOWNLOAD_URL: &str =
-    "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_K_M.gguf";
-pub(crate) const MODEL_IDENTIFIER: &str = "gemma-4-E4B-it-Q4_K_M.gguf";
-const MODEL_EXPECTED_SIZE: u64 = 5_267_070_912;
+pub(crate) const MODEL_IDENTIFIER: &str = crate::core_ontology::ai_services::LOCAL_GEMMA_E4B;
+pub(crate) const MODEL_12B_IDENTIFIER: &str = crate::core_ontology::ai_services::LOCAL_GEMMA_12B;
+const MODEL_EXPECTED_SIZE: u64 = 4_977_171_584;
+const MODEL_EXPECTED_SHA256: &str =
+    "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87";
+
+#[derive(Clone, Copy)]
+pub(crate) struct LocalModelDescriptor {
+    pub identifier: &'static str,
+    pub download_url: &'static str,
+    pub expected_size_bytes: u64,
+    pub expected_sha256: &'static str,
+    // Upper bound for both FP16 KV caches at the shipped GGUF geometry.
+    pub kv_bytes_per_token: u64,
+}
+
+impl LocalModelDescriptor {
+    pub(crate) fn estimated_memory_bytes(self, context_tokens: u32) -> u64 {
+        // The largest measured CPU + Metal compute buffers were 876 MiB (12B).
+        const COMPUTE_AND_RUNTIME_BYTES: u64 = 1024 * 1024 * 1024;
+        self.expected_size_bytes
+            + self.kv_bytes_per_token * u64::from(context_tokens)
+            + COMPUTE_AND_RUNTIME_BYTES
+    }
+}
+
+// Settings compares a short conversation profile. Inference sizes each request separately.
+const REFERENCE_CONTEXT_TOKENS: u32 = 4096;
+
+pub(crate) fn physical_memory_bytes() -> Option<u64> {
+    let bytes = super::setup_system_info::get_memory_info().capacity_bytes;
+    (bytes > 0).then_some(bytes)
+}
+
+pub(crate) fn resolve_local_model(identifier: &str) -> Result<LocalModelDescriptor, String> {
+    match identifier {
+        MODEL_IDENTIFIER => Ok(LocalModelDescriptor {
+            identifier: MODEL_IDENTIFIER,
+            download_url: "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_K_M.gguf",
+            expected_size_bytes: MODEL_EXPECTED_SIZE,
+            expected_sha256: MODEL_EXPECTED_SHA256,
+            kv_bytes_per_token: 56 * 1024,
+        }),
+        MODEL_12B_IDENTIFIER => Ok(LocalModelDescriptor {
+            identifier: MODEL_12B_IDENTIFIER,
+            download_url: "https://huggingface.co/unsloth/gemma-4-12B-it-GGUF/resolve/main/gemma-4-12b-it-Q4_K_M.gguf",
+            expected_size_bytes: 7_121_861_440,
+            expected_sha256: "0a270ec9fe6b34f4a0d33992b6135117b484ebc4766ab76b51d4ae8c457e4c42",
+            kv_bytes_per_token: 336 * 1024,
+        }),
+        _ => Err(format!("Unsupported local model identifier: {identifier}")),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LocalModelAvailability {
@@ -39,38 +88,42 @@ impl LocalModelAvailability {
 }
 
 pub struct LocalModelDownloadState {
-    pub is_downloading: Arc<AtomicBool>,
+    pub active_model: Arc<std::sync::Mutex<Option<String>>>,
     pub cancel_flag: Arc<AtomicBool>,
 }
 
 impl Default for LocalModelDownloadState {
     fn default() -> Self {
         Self {
-            is_downloading: Arc::new(AtomicBool::new(false)),
+            active_model: Arc::new(std::sync::Mutex::new(None)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
         }
     }
 }
 
-fn user_model_path(app: &AppHandle) -> Option<std::path::PathBuf> {
+fn user_model_path(app: &AppHandle, identifier: &str) -> Option<std::path::PathBuf> {
     app.path()
         .app_data_dir()
         .ok()
-        .map(|p| p.join("models").join(MODEL_IDENTIFIER))
+        .map(|p| p.join("models").join(identifier))
 }
 
-fn resource_model_path(app: &AppHandle) -> std::path::PathBuf {
+fn resource_model_path(app: &AppHandle, identifier: &str) -> std::path::PathBuf {
     app.path()
         .resource_dir()
         .ok()
         .filter(|p| p.as_os_str() != "")
         .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources"))
         .join("models")
-        .join(MODEL_IDENTIFIER)
+        .join(identifier)
 }
 
-pub fn resolve_model_path(app: &AppHandle) -> std::path::PathBuf {
-    resolve_model_path_from_paths(user_model_path(app).as_deref(), &resource_model_path(app))
+pub fn resolve_model_path(app: &AppHandle, identifier: &str) -> Result<PathBuf, String> {
+    let model = resolve_local_model(identifier)?;
+    Ok(resolve_model_path_from_paths(
+        user_model_path(app, model.identifier).as_deref(),
+        &resource_model_path(app, model.identifier),
+    ))
 }
 
 fn resolve_model_path_from_paths(user_path: Option<&Path>, resource_path: &Path) -> PathBuf {
@@ -80,18 +133,27 @@ fn resolve_model_path_from_paths(user_path: Option<&Path>, resource_path: &Path)
         .unwrap_or_else(|| resource_path.to_path_buf())
 }
 
-pub(crate) fn local_model_availability(app: &AppHandle) -> LocalModelAvailability {
-    inspect_local_model_paths(user_model_path(app).as_deref(), &resource_model_path(app))
+pub(crate) fn local_model_availability(
+    app: &AppHandle,
+    identifier: &str,
+) -> Result<LocalModelAvailability, String> {
+    let model = resolve_local_model(identifier)?;
+    Ok(inspect_local_model_paths(
+        user_model_path(app, model.identifier).as_deref(),
+        &resource_model_path(app, model.identifier),
+        model.expected_size_bytes,
+    ))
 }
 
 fn inspect_local_model_paths(
     user_path: Option<&Path>,
     resource_path: &Path,
+    expected_size: u64,
 ) -> LocalModelAvailability {
     if let Some(path) = user_path {
         if path.exists() {
             let size_bytes = model_file_size(path).unwrap_or_default();
-            return if is_valid_gguf_model(path, size_bytes) {
+            return if is_valid_gguf_model(path, size_bytes, expected_size) {
                 LocalModelAvailability::Ready {
                     path: path.to_path_buf(),
                     size_bytes,
@@ -104,7 +166,7 @@ fn inspect_local_model_paths(
 
     if resource_path.exists() {
         let size_bytes = model_file_size(resource_path).unwrap_or_default();
-        if is_valid_gguf_model(resource_path, size_bytes) {
+        if is_valid_gguf_model(resource_path, size_bytes, expected_size) {
             return LocalModelAvailability::Ready {
                 path: resource_path.to_path_buf(),
                 size_bytes,
@@ -145,8 +207,8 @@ fn model_file_size(path: &Path) -> Option<u64> {
     metadata.is_file().then_some(metadata.len())
 }
 
-fn is_valid_gguf_model(path: &Path, size_bytes: u64) -> bool {
-    if size_bytes != MODEL_EXPECTED_SIZE {
+fn is_valid_gguf_model(path: &Path, size_bytes: u64, expected_size: u64) -> bool {
+    if size_bytes != expected_size {
         return false;
     }
     let mut header = [0; 4];
@@ -156,29 +218,44 @@ fn is_valid_gguf_model(path: &Path, size_bytes: u64) -> bool {
         && &header == b"GGUF"
 }
 
+fn assess_local_model_memory(physical_memory: Option<u64>, estimated_memory: u64) -> Option<bool> {
+    physical_memory
+        .filter(|bytes| *bytes > 0)
+        .map(|bytes| bytes >= estimated_memory)
+}
+
 #[tauri::command]
 #[allow(non_snake_case)]
 pub async fn setup__get_local_model_status(
     app: AppHandle,
+    model_identifier: String,
     download_state: State<'_, LocalModelDownloadState>,
 ) -> Result<serde_json::Value, String> {
-    let (exists, path, size_bytes) = local_model_availability(&app).status_fields();
-
-    let size_human = if exists && size_bytes > 0 {
-        format!("{:.1} GB", size_bytes as f64 / 1_073_741_824.0)
-    } else {
-        "~4.9 GB".to_string()
-    };
-
-    let is_downloading = download_state.is_downloading.load(Ordering::Relaxed);
-
+    let model = resolve_local_model(&model_identifier)?;
+    let (exists, path, size_bytes) =
+        local_model_availability(&app, model.identifier)?.status_fields();
+    let partial_path =
+        user_model_path(&app, model.identifier).map(|p| p.with_extension("gguf.part"));
+    let partial_bytes = partial_path
+        .as_deref()
+        .and_then(model_file_size)
+        .unwrap_or(0);
+    let is_downloading = download_state
+        .active_model
+        .lock()
+        .map_err(|e| e.to_string())?
+        .as_deref()
+        == Some(model.identifier);
+    let physical_memory_bytes = physical_memory_bytes();
+    let estimated_memory_bytes = model.estimated_memory_bytes(REFERENCE_CONTEXT_TOKENS);
+    let memory_compatible =
+        assess_local_model_memory(physical_memory_bytes, estimated_memory_bytes);
     Ok(serde_json::json!({
-        "identifier": MODEL_IDENTIFIER,
-        "exists": exists,
-        "path": path,
-        "sizeBytes": size_bytes,
-        "sizeHuman": size_human,
-        "isDownloading": is_downloading,
+        "identifier": model.identifier, "exists": exists, "path": path,
+        "sizeBytes": size_bytes, "sizeHuman": format!("{:.1} GB", model.expected_size_bytes as f64 / 1_073_741_824.0),
+        "expectedSizeBytes": model.expected_size_bytes, "partialBytes": partial_bytes,
+        "isDownloading": is_downloading, "physicalMemoryBytes": physical_memory_bytes,
+        "estimatedMemoryBytes": estimated_memory_bytes, "memoryCompatible": memory_compatible,
     }))
 }
 
@@ -186,54 +263,45 @@ pub async fn setup__get_local_model_status(
 #[allow(non_snake_case)]
 pub async fn setup__download_local_model(
     app: AppHandle,
+    model_identifier: String,
     download_state: State<'_, LocalModelDownloadState>,
 ) -> Result<(), String> {
-    if download_state.is_downloading.swap(true, Ordering::SeqCst) {
-        return Err("Download already in progress".to_string());
-    }
-
-    download_state.cancel_flag.store(false, Ordering::SeqCst);
-
-    let is_downloading = download_state.is_downloading.clone();
-    let cancel_flag = download_state.cancel_flag.clone();
-
-    let download_path = user_model_path(&app)
+    let model = resolve_local_model(&model_identifier)?;
+    let download_path = user_model_path(&app, model.identifier)
         .ok_or_else(|| "Could not determine the data directory".to_string())?;
-
-    let app_clone = app.clone();
+    {
+        let mut active = download_state
+            .active_model
+            .lock()
+            .map_err(|e| e.to_string())?;
+        if active.is_some() {
+            return Err("Outro download de modelo está em andamento".into());
+        }
+        *active = Some(model.identifier.to_string());
+    }
+    download_state.cancel_flag.store(false, Ordering::SeqCst);
+    let active_model = download_state.active_model.clone();
+    let cancel_flag = download_state.cancel_flag.clone();
     tokio::spawn(async move {
-        let result = do_download(&app_clone, &download_path, cancel_flag).await;
-        is_downloading.store(false, Ordering::SeqCst);
-
+        let result = do_download(&app, &download_path, cancel_flag, model).await;
+        if let Ok(mut active) = active_model.lock() {
+            *active = None;
+        }
         match result {
             Ok(_) => {
-                let _ = app_clone.emit(
-                    "local-model-download-complete",
-                    serde_json::json!({
-                        "path": download_path.to_string_lossy()
-                    }),
-                );
+                let _ = app.emit("local-model-download-complete", serde_json::json!({"identifier": model.identifier, "path": download_path.to_string_lossy()}));
             }
             Err(ref e) if e == "cancelled" => {
-                let _ = app_clone.emit(
-                    "local-model-download-error",
-                    serde_json::json!({
-                        "error": "Download cancelled",
-                        "cancelled": true
-                    }),
-                );
+                let _ = app.emit("local-model-download-error", serde_json::json!({"identifier": model.identifier, "error": "Download cancelado", "cancelled": true}));
             }
             Err(e) => {
-                let _ = app_clone.emit(
+                let _ = app.emit(
                     "local-model-download-error",
-                    serde_json::json!({
-                        "error": e
-                    }),
+                    serde_json::json!({"identifier": model.identifier, "error": e}),
                 );
             }
         }
     });
-
     Ok(())
 }
 
@@ -241,6 +309,7 @@ async fn do_download(
     app: &AppHandle,
     dest: &std::path::Path,
     cancel_flag: Arc<AtomicBool>,
+    model: LocalModelDescriptor,
 ) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Error creating directory: {}", e))?;
@@ -249,19 +318,28 @@ async fn do_download(
     // Keep partial file alongside final path to support resume
     let partial_path = dest.with_extension("gguf.part");
 
-    let existing_size = if partial_path.exists() {
-        std::fs::metadata(&partial_path)
-            .map(|m| m.len())
-            .unwrap_or(0)
-    } else {
-        0
-    };
+    let path_to_verify = partial_path.clone();
+    let (existing_size, complete) = tokio::task::spawn_blocking(move || {
+        prepare_partial_download(
+            &path_to_verify,
+            model.expected_size_bytes,
+            model.expected_sha256,
+        )
+    })
+    .await
+    .map_err(|e| format!("Error verifying local model: {e}"))??;
+
+    if complete {
+        std::fs::rename(&partial_path, dest)
+            .map_err(|e| format!("Error moving file to destination: {e}"))?;
+        return Ok(());
+    }
 
     let client = reqwest::Client::builder()
         .build()
         .map_err(|e| format!("Error creating HTTP client: {}", e))?;
 
-    let mut req = client.get(MODEL_DOWNLOAD_URL);
+    let mut req = client.get(model.download_url);
     if existing_size > 0 {
         req = req.header("Range", format!("bytes={}-", existing_size));
     }
@@ -277,13 +355,24 @@ async fn do_download(
     }
 
     let is_resume = status.as_u16() == 206;
+    if is_resume {
+        let expected_start = format!("bytes {existing_size}-");
+        let content_range = response
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        if !content_range.starts_with(&expected_start) {
+            return Err("Invalid download resume range; partial file preserved".into());
+        }
+    }
     let content_len = response.content_length().unwrap_or(0);
     let total_bytes = if is_resume {
         existing_size + content_len
     } else if content_len > 0 {
         content_len
     } else {
-        MODEL_EXPECTED_SIZE
+        model.expected_size_bytes
     };
 
     let mut file = if is_resume && existing_size > 0 {
@@ -319,6 +408,7 @@ async fn do_download(
             let _ = app.emit(
                 "local-model-download-progress",
                 serde_json::json!({
+                    "identifier": model.identifier,
                     "downloadedBytes": downloaded,
                     "totalBytes": total_bytes,
                     "percentage": percentage,
@@ -332,26 +422,107 @@ async fn do_download(
         .map_err(|e| format!("Error finalizing write: {}", e))?;
     drop(file);
 
+    // Validate the complete file before exposing it as installed. An invalid
+    // complete partial is discarded on the next retry, not resumed forever.
+    let path_to_verify = partial_path.clone();
+    let valid = tokio::task::spawn_blocking(move || {
+        verify_downloaded_model(
+            &path_to_verify,
+            model.expected_size_bytes,
+            model.expected_sha256,
+        )
+    })
+    .await
+    .map_err(|e| format!("Error verifying local model: {e}"))??;
+    if !valid {
+        return Err(
+            "O arquivo baixado está incompleto ou inválido. Tente baixar novamente.".into(),
+        );
+    }
+
     std::fs::rename(&partial_path, dest)
         .map_err(|e| format!("Error moving file to destination: {}", e))?;
 
     Ok(())
 }
 
+fn prepare_partial_download(
+    path: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<(u64, bool), String> {
+    let size = match std::fs::metadata(path) {
+        Ok(metadata) => metadata.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((0, false)),
+        Err(error) => return Err(format!("Error reading partial model: {error}")),
+    };
+    if size < expected_size {
+        return Ok((size, false));
+    }
+    if size == expected_size && verify_downloaded_model(path, expected_size, expected_sha256)? {
+        return Ok((size, true));
+    }
+    std::fs::remove_file(path)
+        .map_err(|error| format!("Error removing invalid partial model: {error}"))?;
+    Ok((0, false))
+}
+
+fn verify_downloaded_model(
+    path: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<bool, String> {
+    use sha2::{Digest, Sha256};
+    let size = model_file_size(path).ok_or("Downloaded model file is unavailable")?;
+    if size != expected_size {
+        return Ok(false);
+    }
+    let mut file = File::open(path).map_err(|e| format!("Error reading downloaded model: {e}"))?;
+    let mut header = [0u8; 4];
+    file.read_exact(&mut header)
+        .map_err(|e| format!("Error reading downloaded model: {e}"))?;
+    if &header != b"GGUF" {
+        return Ok(false);
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(header);
+    let mut buffer = [0u8; 1024 * 1024];
+    loop {
+        let n = file
+            .read(&mut buffer)
+            .map_err(|e| format!("Error reading downloaded model: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()) == expected_sha256)
+}
+
 #[tauri::command]
 #[allow(non_snake_case)]
 pub async fn setup__cancel_local_model_download(
+    model_identifier: String,
     download_state: State<'_, LocalModelDownloadState>,
 ) -> Result<(), String> {
-    download_state.cancel_flag.store(true, Ordering::SeqCst);
+    resolve_local_model(&model_identifier)?;
+    if download_state
+        .active_model
+        .lock()
+        .map_err(|e| e.to_string())?
+        .as_deref()
+        == Some(model_identifier.as_str())
+    {
+        download_state.cancel_flag.store(true, Ordering::SeqCst);
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        inspect_local_model_paths, resolve_model_path_from_paths, LocalModelAvailability,
-        MODEL_EXPECTED_SIZE, MODEL_IDENTIFIER,
+        inspect_local_model_paths, prepare_partial_download, resolve_model_path_from_paths,
+        LocalModelAvailability, MODEL_EXPECTED_SIZE, MODEL_IDENTIFIER,
     };
     use std::path::PathBuf;
 
@@ -375,13 +546,77 @@ mod tests {
     }
 
     #[test]
+    fn model_catalog_and_memory_assessment_are_model_specific() {
+        let e4b = super::resolve_local_model(super::MODEL_IDENTIFIER).unwrap();
+        let large = super::resolve_local_model(super::MODEL_12B_IDENTIFIER).unwrap();
+        assert_ne!(e4b.identifier, large.identifier);
+        assert_ne!(e4b.expected_sha256, large.expected_sha256);
+        assert!(large.expected_size_bytes > e4b.expected_size_bytes);
+        assert!(super::resolve_local_model("unknown").is_err());
+        assert_eq!(
+            super::assess_local_model_memory(
+                None,
+                large.estimated_memory_bytes(super::REFERENCE_CONTEXT_TOKENS)
+            ),
+            None
+        );
+        assert_eq!(
+            super::assess_local_model_memory(
+                Some(7_000_000_000),
+                e4b.estimated_memory_bytes(super::REFERENCE_CONTEXT_TOKENS)
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            super::assess_local_model_memory(
+                Some(7_000_000_000),
+                large.estimated_memory_bytes(super::REFERENCE_CONTEXT_TOKENS)
+            ),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn retry_recovers_corrupt_partial_and_preserves_valid_downloads() {
+        use sha2::{Digest, Sha256};
+        let directory = test_directory("partial-recovery");
+        std::fs::create_dir_all(&directory).unwrap();
+        let partial = directory.join("model.gguf.part");
+        let bytes = b"GGUFvalid";
+        let hash = hex::encode(Sha256::digest(bytes));
+
+        std::fs::write(&partial, b"GGUF").unwrap();
+        assert_eq!(
+            prepare_partial_download(&partial, bytes.len() as u64, &hash).unwrap(),
+            (4, false)
+        );
+        assert!(partial.exists());
+
+        std::fs::write(&partial, b"GGUFwrong").unwrap();
+        assert_eq!(
+            prepare_partial_download(&partial, bytes.len() as u64, &hash).unwrap(),
+            (0, false)
+        );
+        assert!(!partial.exists());
+
+        std::fs::write(&partial, bytes).unwrap();
+        assert_eq!(
+            prepare_partial_download(&partial, bytes.len() as u64, &hash).unwrap(),
+            (bytes.len() as u64, true)
+        );
+        assert_eq!(std::fs::read(&partial).unwrap(), bytes);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn complete_gguf_file_is_ready() {
         let directory = test_directory("ready");
         let user_path = directory.join("models").join(MODEL_IDENTIFIER);
         let resource_path = directory.join("resources").join(MODEL_IDENTIFIER);
         write_sparse_model(&user_path, MODEL_EXPECTED_SIZE);
 
-        let availability = inspect_local_model_paths(Some(&user_path), &resource_path);
+        let availability =
+            inspect_local_model_paths(Some(&user_path), &resource_path, MODEL_EXPECTED_SIZE);
 
         assert_eq!(
             availability,
@@ -402,7 +637,8 @@ mod tests {
         write_sparse_model(&resource_path, MODEL_EXPECTED_SIZE);
 
         let selected_path = resolve_model_path_from_paths(Some(&user_path), &resource_path);
-        let availability = inspect_local_model_paths(Some(&user_path), &resource_path);
+        let availability =
+            inspect_local_model_paths(Some(&user_path), &resource_path, MODEL_EXPECTED_SIZE);
 
         assert_eq!(selected_path, user_path);
         assert_eq!(
@@ -420,7 +656,8 @@ mod tests {
         write_sparse_model(&resource_path, MODEL_EXPECTED_SIZE);
 
         let selected_path = resolve_model_path_from_paths(Some(&user_path), &resource_path);
-        let availability = inspect_local_model_paths(Some(&user_path), &resource_path);
+        let availability =
+            inspect_local_model_paths(Some(&user_path), &resource_path, MODEL_EXPECTED_SIZE);
 
         assert_eq!(selected_path, resource_path);
         assert!(
@@ -438,7 +675,8 @@ mod tests {
         std::fs::create_dir_all(partial_path.parent().unwrap()).unwrap();
         std::fs::write(&partial_path, b"partial GGUF download").unwrap();
 
-        let availability = inspect_local_model_paths(Some(&user_path), &resource_path);
+        let availability =
+            inspect_local_model_paths(Some(&user_path), &resource_path, MODEL_EXPECTED_SIZE);
 
         assert_eq!(
             availability,
@@ -457,7 +695,8 @@ mod tests {
         let resource_path = directory.join("resources").join(MODEL_IDENTIFIER);
         write_sparse_model(&user_path, 16);
 
-        let availability = inspect_local_model_paths(Some(&user_path), &resource_path);
+        let availability =
+            inspect_local_model_paths(Some(&user_path), &resource_path, MODEL_EXPECTED_SIZE);
 
         assert_eq!(
             availability,

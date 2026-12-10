@@ -888,7 +888,7 @@
 </script>
 
 <div class="inspector-wrapper" class:editing={editingProperties} class:class-entity={entityData?.isClass}>
-  <WidgetContainer initialContent={entityData ? 'ready' : error ? 'error' : 'loading'}
+  <WidgetContainer
     icon={entityData?.icon && !isIconUrl(entityData.icon) ? entityData.icon : 'info'}
     iconSrc={entityData?.icon && isIconUrl(entityData.icon) ? getIconSrc(entityData.icon) : null}
     title={entityData?.label ?? 'Inspector'}

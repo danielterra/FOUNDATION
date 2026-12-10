@@ -8,6 +8,7 @@ pub(super) struct InternalProcessorInfo {
 #[derive(Debug)]
 pub(super) struct InternalMemoryInfo {
     pub(super) capacity_gb: i64,
+    pub(super) capacity_bytes: u64,
     pub(super) memory_type: String,
 }
 
@@ -157,11 +158,11 @@ pub(super) fn get_memory_info() -> InternalMemoryInfo {
     {
         use std::process::Command;
 
-        let capacity_gb =
+        let capacity_bytes =
             if let Ok(output) = Command::new("sysctl").args(&["-n", "hw.memsize"]).output() {
                 if let Ok(ram_str) = String::from_utf8(output.stdout) {
                     if let Ok(ram_bytes) = ram_str.trim().parse::<u64>() {
-                        (ram_bytes / 1_073_741_824) as i64
+                        ram_bytes
                     } else {
                         0
                     }
@@ -175,7 +176,8 @@ pub(super) fn get_memory_info() -> InternalMemoryInfo {
         let memory_type = "Unknown".to_string();
 
         return InternalMemoryInfo {
-            capacity_gb,
+            capacity_gb: (capacity_bytes / 1_073_741_824) as i64,
+            capacity_bytes,
             memory_type,
         };
     }
@@ -184,13 +186,13 @@ pub(super) fn get_memory_info() -> InternalMemoryInfo {
     {
         use std::fs;
 
-        let capacity_gb = if let Ok(content) = fs::read_to_string("/proc/meminfo") {
+        let capacity_bytes = if let Ok(content) = fs::read_to_string("/proc/meminfo") {
             let mut gb = 0;
             for line in content.lines() {
                 if line.starts_with("MemTotal:") {
                     if let Some(ram_kb) = line.split_whitespace().nth(1) {
                         if let Ok(ram_kb) = ram_kb.parse::<u64>() {
-                            gb = (ram_kb / 1_048_576) as i64;
+                            gb = ram_kb.saturating_mul(1024);
                             break;
                         }
                     }
@@ -204,7 +206,8 @@ pub(super) fn get_memory_info() -> InternalMemoryInfo {
         let memory_type = "Unknown".to_string();
 
         return InternalMemoryInfo {
-            capacity_gb,
+            capacity_gb: (capacity_bytes / 1_073_741_824) as i64,
+            capacity_bytes,
             memory_type,
         };
     }
@@ -213,7 +216,7 @@ pub(super) fn get_memory_info() -> InternalMemoryInfo {
     {
         use std::process::Command;
 
-        let capacity_gb = if let Ok(output) = Command::new("wmic")
+        let capacity_bytes = if let Ok(output) = Command::new("wmic")
             .args(&["computersystem", "get", "totalphysicalmemory"])
             .output()
         {
@@ -221,7 +224,7 @@ pub(super) fn get_memory_info() -> InternalMemoryInfo {
                 let lines: Vec<&str> = ram_str.lines().collect();
                 if lines.len() > 1 {
                     if let Ok(ram_bytes) = lines[1].trim().parse::<u64>() {
-                        (ram_bytes / 1_073_741_824) as i64
+                        ram_bytes
                     } else {
                         0
                     }
@@ -262,7 +265,8 @@ pub(super) fn get_memory_info() -> InternalMemoryInfo {
         };
 
         return InternalMemoryInfo {
-            capacity_gb,
+            capacity_gb: (capacity_bytes / 1_073_741_824) as i64,
+            capacity_bytes,
             memory_type,
         };
     }
@@ -271,6 +275,7 @@ pub(super) fn get_memory_info() -> InternalMemoryInfo {
     {
         InternalMemoryInfo {
             capacity_gb: 0,
+            capacity_bytes: 0,
             memory_type: "Unknown".to_string(),
         }
     }
