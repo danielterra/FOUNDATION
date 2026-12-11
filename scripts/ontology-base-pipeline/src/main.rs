@@ -269,10 +269,13 @@ fn verify_seed_safety(facts: &[Fact]) -> Result<(), Box<dyn Error>> {
         "foundation:SoftwareRelease_1793272253227",
         "foundation:Status_1772570972065",
         "foundation:Status_1772570972069",
+        "foundation:Status_1772596341042",
         "foundation:Status_1772600993751",
         "foundation:Status_1772940750706",
         "foundation:Status_1773183515321",
+        "foundation:Status_1773581282341",
         "foundation:Status_1773672143644",
+        "foundation:Status_1774362905545",
         "foundation:Status_1781300928499",
         "foundation:Status_1781300928524",
         "foundation:Status_1781300928559",
@@ -280,6 +283,15 @@ fn verify_seed_safety(facts: &[Fact]) -> Result<(), Box<dyn Error>> {
         "foundation:Status_1781300928612",
         "foundation:Status_1781300928637",
         "foundation:Status_1781300928665",
+        "foundation:Status_1796152263544",
+        "foundation:Status_1796152263613",
+        "foundation:Status_1796656263420",
+        "foundation:Status_1796656263436",
+        "foundation:Status_1796656263449",
+        "foundation:Status_1796656618508",
+        "foundation:Status_1796657053175",
+        "foundation:Status_1796682316864",
+        "foundation:Status_1796682316903",
         "foundation:Status_1796919794528",
     ]
     .into_iter()
@@ -944,14 +956,30 @@ mod tests {
 
     #[test]
     fn approved_timestamped_core_iris_are_allowed() {
-        let facts = ["foundation:Status_1772600993751", "foundation:Status_1796919794528"]
-            .into_iter()
-            .map(|subject| Fact {
-                subject: subject.into(),
-                predicate: "rdf:type".into(),
-                object: RdfObject::Iri("owl:NamedIndividual".into()),
-            })
-            .collect::<Vec<_>>();
+        let facts = [
+            "foundation:Status_1772596341042",
+            "foundation:Status_1772600993751",
+            "foundation:Status_1773183515321",
+            "foundation:Status_1773581282341",
+            "foundation:Status_1774362905545",
+            "foundation:Status_1796152263544",
+            "foundation:Status_1796152263613",
+            "foundation:Status_1796656263420",
+            "foundation:Status_1796656263436",
+            "foundation:Status_1796656263449",
+            "foundation:Status_1796656618508",
+            "foundation:Status_1796657053175",
+            "foundation:Status_1796682316864",
+            "foundation:Status_1796682316903",
+            "foundation:Status_1796919794528",
+        ]
+        .into_iter()
+        .map(|subject| Fact {
+            subject: subject.into(),
+            predicate: "rdf:type".into(),
+            object: RdfObject::Iri("owl:NamedIndividual".into()),
+        })
+        .collect::<Vec<_>>();
         verify_seed_safety(&facts).unwrap();
     }
 

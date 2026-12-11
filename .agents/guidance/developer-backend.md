@@ -34,7 +34,8 @@ Read before changing Rust/Tauri, ontology commands, storage, or platform integra
 - Consume Core as a git dependency in `src-tauri/Cargo.toml`. Keep committed `Cargo.toml` and `Cargo.lock` clean: git dependency plus revision pin, no committed `[patch]`.
 - For local sibling development, use a platform-appropriate Cargo `paths` override outside the repositories. Verify the effective manifest with `cargo metadata --locked`; do not assume a Windows or macOS path.
 - Before diagnosing a build, verify Core's effective `manifest_path` and revision. If the local override selects an incompatible checkout, validate from `/tmp` with a temporary CLI `--config 'paths=["<pinned-checkout>"]'` override. Never reset or replace a dirty sibling checkout to make a build pass.
-- Use the project's `dump-ontology`/`verify-ontology` workflow for the live DB and `../foundation-core/assets/ontology.sql`; regenerate and commit in Core, then bump the app's pinned revision.
+- When canonical Core ontology changes, regenerate `../foundation-core/assets/ontology.sql` from tracked Turtle with `export-sql` and run `verify` against the reviewed allowlist using the [ontology base pipeline](../../scripts/ontology-base-pipeline/README.md). Review and commit the generated seed with its Core source changes, then verify the app pins that Core revision.
+- Inspect the live ontology through Foundation MCP. Use `dump-ontology` and `verify-ontology` for synthetic database diagnostics with `FOUNDATION_DB` explicitly set to a clean, ontology-only fixture. Check the output location before running `dump-ontology`, which writes to the sibling Core seed path.
 
 ### Layering
 - Follow `Frontend → Commands → Core-Ontology → OWL → EAVTO → SQLite`; each layer imports only from the layer directly below it.

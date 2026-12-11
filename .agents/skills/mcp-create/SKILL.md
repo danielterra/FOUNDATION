@@ -5,6 +5,12 @@ description: "Creates a new Foundation MCP tool — implements the Rust handler,
 
 # MCP Tool Create
 
+## Entry point and approval
+
+For a reusable Foundation MCP tool, the primary agent resolves the Feature and delivery set in MCP. Use `$feature-plan` (or `$userstory-plan` for an isolated story) for missing PO scope and AC, applicable UX, or architecture approvals. Model the approved tool contract on the shared Feature plan. Start the steps below only inside the approved execution assigned to one `developer-fullstack` through `$feature-implement` or `$userstory-implement`. The primary agent owns plan records, final validation, and reconciliation with code. Read `.agents/guidance/product-workflow.md` and `.agents/guidance/ontology-modeling.md`.
+
+If the requested capability belongs to one configured application, route it to that application's ontology, automation, or widget configuration.
+
 ## Specialist guidance
 
 Include `.agents/guidance/developer-fullstack.md`, `.agents/guidance/ontology-modeling.md`, and `.agents/guidance/runtime-agents.md` in the implementation brief.
@@ -121,12 +127,12 @@ assert_individual(operations: [{
     { property_iri: "foundation:inputSchema",     values: ["<JSON Schema as a string>"] },
     { property_iri: "foundation:outputSchema",    values: ["<JSON Schema as a string>"] },
     { property_iri: "foundation:implementedBy",   values: ["<foundation:SoftwareFeature_... IRI>"] },
-    { property_iri: "foundation:hasStatus",       values: ["foundation:Completed"] }
+    { property_iri: "foundation:hasStatus",       values: ["foundation:InProgress"] }
   ]
 }])
 ```
 
-Pick the implementing `foundation:SoftwareFeature` by searching for related tools in the same module — reuse the existing one when the new tool extends an existing feature.
+Use the implementing Feature from the approved delivery set. Confirm the initial status is permitted by the live `foundation:MCPTool` class and read back the registered contract. The primary agent records completion after focused validation.
 
 `foundation:functionName` MUST match exactly the `name` in the `ToolTemplate` — `AgentTask.allowedTools` filters by this string.
 
@@ -134,7 +140,7 @@ Pick the implementing `foundation:SoftwareFeature` by searching for related tool
 
 ### Step 7 — Reload
 
-The Foundation app recompiles and restarts automatically on file save. Wait for the MCP to reconnect, then call the new tool to confirm it works end-to-end.
+The Foundation app recompiles and restarts automatically on file save. Wait for MCP to reconnect, then use an in-scope call to verify the tool end to end. Return the tool IRI, runtime evidence, and affected plan records to the primary agent.
 
 ---
 

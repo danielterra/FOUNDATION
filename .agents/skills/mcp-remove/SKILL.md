@@ -5,6 +5,12 @@ description: "Use when permanently removing a Foundation MCP tool — retracts t
 
 # MCP Tool Remove
 
+## Entry point and approval
+
+For reusable Foundation work, the primary agent resolves the Feature, affected stories and ACs, and current architecture and applicable UX contracts through MCP. Record the proposed removal, consumer effects, and scope in the shared Feature plan. Use `$feature-plan` or `$userstory-plan` to obtain any required PO scope and AC, applicable UX, and architecture approvals. Confirm the destructive scope before execution. Apply the steps below only inside the approved slice assigned to one `developer-fullstack` through `$feature-implement`, `$userstory-implement`, or `$userstory-remove-implementation` when retiring an entire story's behavior. The primary agent owns plan records, final validation, and reconciliation with code. Read `.agents/guidance/product-workflow.md` and `.agents/guidance/ontology-modeling.md`.
+
+If the request only affects one configured application's use of the tool, route it to that application's ontology, automation, or widget configuration.
+
 ## Specialist guidance
 
 Include `.agents/guidance/developer-fullstack.md`, `.agents/guidance/ontology-modeling.md`, and `.agents/guidance/runtime-agents.md` in the implementation brief.
@@ -17,8 +23,8 @@ Include `.agents/guidance/developer-fullstack.md`, `.agents/guidance/ontology-mo
 - Template + dispatch + read-only flag: `grep -nE 'name: "<tool_name>"|"<tool_name>" =>|"<tool_name>"$' src-tauri/src/ai/functions/{definitions.rs,mod.rs}`.
 - Content-block converter (if it returned binary): `grep -nE '"<tool_name>"' src-tauri/src/commands/chat/tool_execution.rs`.
 
-### 2. Confirm with the user
-This deletes Rust code AND retracts an ontology individual AND breaks any `foundation:AgentTask` that lists `<tool_name>` in `foundation:allowedTools`. Mention it before proceeding.
+### 2. Preflight affected consumers before executing
+Use `search(class_iri: "foundation:automation_AgentTask")` and page the results to find tasks listing the tool in `foundation:allowedTools`. Include their approved removals or migrations in the delivery scope. Stop before any retraction or source edit if the tool or an affected consumer is outside the confirmed scope.
 
 ### 3. Retract the ontology individual
 ```
@@ -41,13 +47,13 @@ Edit `src-tauri/src/ai/functions/mod.rs`:
 If `commands/chat/tool_execution.rs` had a branch checking for `"<tool_name>"`, remove it. If the branch was shared with another tool (e.g. `name == "read_binary_file" || name == "<tool_name>"`), drop only the removed name.
 
 ### 8. Audit `foundation:AgentTask.foundation:allowedTools`
-`search(class_iri: "foundation:automation_AgentTask")` and check whether any task lists the removed tool. Use `remove_property_values` to drop it from each match. Mention findings to the user — they may want to redesign those tasks.
+Apply the approved allowlist changes from preflight. Use `remove_property_values` for an approved reference removal and read back the affected tasks. Verify no authorized consumer still points at the removed tool before handoff.
 
 ### 9. Verify
 ```bash
 cargo check --manifest-path src-tauri/Cargo.toml
 ```
-Compilation will catch a forgotten dispatch arm or template entry.
+Compilation will catch a forgotten dispatch arm or template entry. Confirm the running MCP catalog and affected consumers reflect the approved removal. Hand evidence to the primary agent.
 
 ---
 

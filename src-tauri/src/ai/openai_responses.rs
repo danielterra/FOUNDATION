@@ -217,6 +217,79 @@ impl OpenAIResponsesProvider {
         }
     }
 
+    fn retry_body_without_unsupported_temperature(
+        body: &Value,
+        status: reqwest::StatusCode,
+        error_payload: &str,
+    ) -> Option<Value> {
+        if status != reqwest::StatusCode::BAD_REQUEST || body.get("temperature").is_none() {
+            return None;
+        }
+
+        let normalized = error_payload
+            .to_ascii_lowercase()
+            .replace(['\"', '\'', '`'], "");
+        if !normalized.contains("unsupported parameter: temperature") {
+            return None;
+        }
+
+        let mut retry_body = body.clone();
+        retry_body.as_object_mut()?.remove("temperature");
+        Some(retry_body)
+    }
+
+    async fn send_with_temperature_compatibility_retry(
+        &self,
+        body: Value,
+        request_error_prefix: &str,
+    ) -> Result<reqwest::Response, String> {
+        let response = self
+            .client
+            .post("https://api.openai.com/v1/responses")
+            .bearer_auth(&self.bearer_token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| format!("{request_error_prefix}: {error}"))?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+
+        let payload = response
+            .text()
+            .await
+            .map_err(|error| format!("Could not read OpenAI error response: {error}"))?;
+        let Some(retry_body) =
+            Self::retry_body_without_unsupported_temperature(&body, status, &payload)
+        else {
+            return Err(Self::api_error(status, &payload));
+        };
+
+        crate::commands::log_backend(
+            "warn",
+            "[OPENAI RESPONSES] Retrying once without unsupported temperature parameter",
+        );
+        let retry_response = self
+            .client
+            .post("https://api.openai.com/v1/responses")
+            .bearer_auth(&self.bearer_token)
+            .json(&retry_body)
+            .send()
+            .await
+            .map_err(|error| format!("{request_error_prefix}: {error}"))?;
+        let retry_status = retry_response.status();
+        if retry_status.is_success() {
+            return Ok(retry_response);
+        }
+
+        let retry_payload = retry_response
+            .text()
+            .await
+            .map_err(|error| format!("Could not read OpenAI error response: {error}"))?;
+        Err(Self::api_error(retry_status, &retry_payload))
+    }
+
     async fn collect_stream(
         response: reqwest::Response,
         mut on_text_delta: impl FnMut(&str),
@@ -240,21 +313,8 @@ impl OpenAIResponsesProvider {
     pub async fn generate(&self, request: GenerateRequest) -> Result<GenerateResponse, String> {
         let body = self.request_body(&request)?;
         let response = self
-            .client
-            .post("https://api.openai.com/v1/responses")
-            .bearer_auth(&self.bearer_token)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|error| format!("OpenAI Responses request failed: {error}"))?;
-        let status = response.status();
-        if !status.is_success() {
-            let payload = response
-                .text()
-                .await
-                .map_err(|error| format!("Could not read OpenAI error response: {error}"))?;
-            return Err(Self::api_error(status, &payload));
-        }
+            .send_with_temperature_compatibility_retry(body, "OpenAI Responses request failed")
+            .await?;
         Self::collect_stream(response, |_| {}).await
     }
 
@@ -266,18 +326,8 @@ impl OpenAIResponsesProvider {
     ) -> Result<GenerateResponse, String> {
         let body = self.request_body(&request)?;
         let response = self
-            .client
-            .post("https://api.openai.com/v1/responses")
-            .bearer_auth(&self.bearer_token)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|error| format!("OpenAI Responses stream failed: {error}"))?;
-        let status = response.status();
-        if !status.is_success() {
-            let payload = response.text().await.unwrap_or_default();
-            return Err(Self::api_error(status, &payload));
-        }
+            .send_with_temperature_compatibility_retry(body, "OpenAI Responses stream failed")
+            .await?;
         Self::collect_stream(response, |delta| {
             app.emit(
                 "chat-ai-delta",
@@ -493,6 +543,62 @@ mod tests {
         let body = provider.request_body(&request()).unwrap();
 
         assert_eq!(body["stream"], true);
+    }
+
+    #[test]
+    fn unsupported_temperature_retry_removes_only_temperature() {
+        let provider = OpenAIResponsesProvider::new("token".into(), "model".into(), 30);
+        let mut request = request();
+        request.temperature = Some(0.3);
+        let body = provider.request_body(&request).unwrap();
+
+        let retry_body = OpenAIResponsesProvider::retry_body_without_unsupported_temperature(
+            &body,
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"detail":"Unsupported parameter: temperature"}"#,
+        )
+        .unwrap();
+
+        assert!(body.get("temperature").is_some());
+        assert!(retry_body.get("temperature").is_none());
+        assert_eq!(retry_body["model"], body["model"]);
+        assert_eq!(retry_body["input"], body["input"]);
+    }
+
+    #[test]
+    fn unsupported_temperature_retry_accepts_quoted_parameter_name() {
+        let body = json!({"model":"test-model", "temperature":0.3});
+
+        assert!(
+            OpenAIResponsesProvider::retry_body_without_unsupported_temperature(
+                &body,
+                reqwest::StatusCode::BAD_REQUEST,
+                r#"{"error":{"message":"Unsupported parameter: 'temperature'."}}"#,
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn other_bad_requests_do_not_trigger_temperature_retry() {
+        let body = json!({"model":"test-model", "temperature":0.3});
+
+        assert!(
+            OpenAIResponsesProvider::retry_body_without_unsupported_temperature(
+                &body,
+                reqwest::StatusCode::BAD_REQUEST,
+                r#"{"detail":"Unsupported parameter: top_p"}"#,
+            )
+            .is_none()
+        );
+        assert!(
+            OpenAIResponsesProvider::retry_body_without_unsupported_temperature(
+                &body,
+                reqwest::StatusCode::UNAUTHORIZED,
+                r#"{"detail":"Unsupported parameter: temperature"}"#,
+            )
+            .is_none()
+        );
     }
 
     #[test]

@@ -869,27 +869,6 @@ fn recompute_subconscious_for_message(conn: &mut rusqlite::Connection, message_i
     }
 }
 
-fn find_last_user_message(conn: &rusqlite::Connection, conversation_id: &str) -> Option<String> {
-    conn.query_row(
-        "SELECT t_msg.subject FROM triples t_msg
-         JOIN triples t_role ON t_role.subject = t_msg.subject
-             AND t_role.predicate = 'foundation:role'
-             AND t_role.object_value = 'user'
-             AND t_role.retracted = 0
-         JOIN triples t_ts ON t_ts.subject = t_msg.subject
-             AND t_ts.predicate = 'foundation:sentAt'
-             AND t_ts.retracted = 0
-         WHERE t_msg.predicate = 'foundation:partOfConversation'
-             AND t_msg.object = ?1
-             AND t_msg.retracted = 0
-         ORDER BY t_ts.object_datetime DESC
-         LIMIT 1",
-        [conversation_id],
-        |row| row.get(0),
-    )
-    .ok()
-}
-
 /// Edit a user message and re-run the conversation from that point.
 /// All messages after the edited message are deleted before re-running.
 #[tauri::command]
@@ -1046,7 +1025,6 @@ pub async fn chat__retry_from_message(
     )
     .ok();
 
-    let message_iri_for_sc = message_iri.clone();
     let read_started = std::time::Instant::now();
     let (msg_timestamp, is_user_message) = executor
         .read(move |conn| {
@@ -1086,7 +1064,7 @@ pub async fn chat__retry_from_message(
     let conv_id_for_write = conversation_id.clone();
     let writer_started = std::time::Instant::now();
     let writer_trace = trace.clone();
-    let target_iri = executor
+    executor
         .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             writer_trace.mark("writer_wait", writer_started);
             // For user messages: keep the message, delete everything after it.
@@ -1099,30 +1077,14 @@ pub async fn chat__retry_from_message(
                 Some(&writer_trace),
             )?;
 
-            let target_iri = if is_user_message {
-                Some(message_iri_for_sc)
-            } else {
-                find_last_user_message(conn, &conv_id_for_write)
-            };
-            Ok(target_iri.unwrap_or_default())
+            Ok(String::new())
         })
         .await?;
     trace.mark("writer_total", writer_started);
 
-    if !target_iri.is_empty() {
-        let recompute_started = std::time::Instant::now();
-        let iri_for_read = target_iri.clone();
-        let context = executor.read(move |conn| Ok(compute_subconscious_for_message(conn, &iri_for_read))).await?;
-        trace.mark("recompute_context_read", recompute_started);
-        if let Some(json) = context {
-            let context_write_started = std::time::Instant::now();
-            executor.write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
-                persist_subconscious_for_message(conn, &target_iri, json);
-                Ok(String::new())
-            }).await?;
-            trace.mark("persist_context", context_write_started);
-        }
-    }
+    // A retry repeats the original user input, so use the subconscious snapshot already
+    // persisted on that message. Re-running semantic search here adds a full ontology
+    // scan to the critical path and can make the retry miss its dispatch latency target.
 
     app.emit(
         "chat-message-added",

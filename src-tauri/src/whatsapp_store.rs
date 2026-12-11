@@ -147,6 +147,76 @@ struct AtomicInboundStanza {
     jobs: Vec<(u32, String, String, u8, String, String)>,
 }
 
+pub(crate) struct MarkerlessInboundRecovery {
+    pub(crate) stanza: whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope,
+    pub(crate) notifications: Vec<whatsapp_rust::store::signal_overlay::SignalNotification>,
+    pub(crate) fingerprint: [u8; 32],
+    expected_jobs: Vec<String>,
+    event_proof: MarkerlessInboundEventProof,
+    pub(crate) directory: std::path::PathBuf,
+    pub(crate) _file_guards: Vec<(
+        crate::core_ontology::file_protection::FileReadLease,
+        std::fs::File,
+    )>,
+}
+
+struct MarkerlessInboundEventProof {
+    event: String,
+    job: String,
+    scope: String,
+    source_record: String,
+    revision: i64,
+}
+
+fn inbound_signal_encoding_for_ordinal(
+    node_bytes: &[u8],
+    ordinal: u32,
+    padding_version: u8,
+    own_jid: Option<&whatsapp_rust::Jid>,
+) -> Result<String, String> {
+    let node = whatsapp_rust::OwnedNodeRef::new(bytes::Bytes::copy_from_slice(node_bytes))
+        .map_err(|_| "Inbound stanza node invalid")?;
+    let node_ref = node.get();
+    let mut encrypted_nodes = node_ref.get_children_by_tag("enc").collect::<Vec<_>>();
+    if let Some(participants) = node_ref.get_optional_child("participants") {
+        for to_node in participants.get_children_by_tag("to") {
+            let belongs_to_device = own_jid.is_some_and(|ours| {
+                to_node.get_attr("jid").is_some_and(|value| match value {
+                    whatsapp_rust::wacore_binary::node::ValueRef::String(value) => {
+                        whatsapp_rust::wacore_binary::jid::parse_jid_ref(value)
+                            .map(|parsed| ours == &parsed)
+                            .unwrap_or_else(|| {
+                                value
+                                    .parse::<whatsapp_rust::Jid>()
+                                    .is_ok_and(|parsed| ours == &parsed)
+                            })
+                    }
+                    whatsapp_rust::wacore_binary::node::ValueRef::Jid(value) => ours == value,
+                })
+            });
+            if belongs_to_device {
+                encrypted_nodes.extend(to_node.get_children_by_tag("enc"));
+            }
+        }
+    }
+    let child = encrypted_nodes
+        .get(ordinal as usize)
+        .copied()
+        .ok_or("Inbound stanza notification ordinal invalid")?;
+    let encoding = child
+        .get_attr("type")
+        .map(|value| value.as_str().into_owned())
+        .ok_or("Inbound stanza encoding missing")?;
+    let padding = child
+        .get_attr("v")
+        .and_then(|value| value.as_str().parse::<u8>().ok())
+        .ok_or("Inbound stanza padding version missing")?;
+    if padding != padding_version || !matches!(encoding.as_str(), "pkmsg" | "msg" | "skmsg") {
+        return Err("Inbound stanza encoding metadata conflict".into());
+    }
+    Ok(encoding)
+}
+
 pub(crate) fn inbound_manifest_structure(
     node: &[u8],
     outputs: &[whatsapp_rust::types::durability_hook::ReplayStanzaOutput],
@@ -1325,6 +1395,41 @@ fn inbound_attempt_record_scoped(scope: &str, logical: &str, fingerprint: &[u8; 
             hex::encode(fingerprint)
         ),
     )
+}
+
+fn legacy_duplicate_mismatch_reason(
+    legacy_version: Option<&str>,
+    legacy_key: Option<&str>,
+    legacy_session: Option<&str>,
+    legacy_scope: Option<&str>,
+    attempt_logical: Option<&str>,
+    attempt_scope: Option<&str>,
+    expected_logical: &str,
+    expected_scope: Option<&str>,
+    legacy_jobs: &std::collections::BTreeSet<String>,
+    candidate_jobs: &std::collections::BTreeSet<String>,
+    legacy_digest: Option<&str>,
+    attempt_digest: Option<&str>,
+) -> Option<&'static str> {
+    if legacy_version != Some("1")
+        || legacy_key != Some(expected_logical)
+        || legacy_session != Some(crate::core_ontology::whatsapp::SESSION_IRI)
+        || legacy_scope != expected_scope
+        || attempt_logical != Some(expected_logical)
+        || attempt_scope != expected_scope
+    {
+        return Some("identity_or_scope_mismatch");
+    }
+    if legacy_jobs != candidate_jobs {
+        return Some("legacy_job_set_mismatch");
+    }
+    let (Some(legacy_digest), Some(attempt_digest)) = (legacy_digest, attempt_digest) else {
+        return Some("raw_digest_unavailable");
+    };
+    if legacy_digest != attempt_digest {
+        return Some("raw_digest_mismatch");
+    }
+    None
 }
 
 fn inbound_attempt_parts(key: &str) -> Result<Option<(Option<String>, String, [u8; 32])>, String> {
@@ -2897,6 +3002,15 @@ pub(crate) struct HistoryReactionTarget {
     pub from_me: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedHistoryReactionTarget {
+    snapshot_tx: i64,
+    canonical_participant: String,
+    candidate_keys: Vec<String>,
+    candidates_by_key: Vec<Vec<String>>,
+    message_iri: String,
+}
+
 pub(crate) enum LiveNonMessage {
     Reaction {
         envelope: HistoryEventKey,
@@ -3173,14 +3287,41 @@ fn find_history_reaction_target(
     target: &HistoryReactionTarget,
 ) -> Result<String, String> {
     let snapshot = crate::owl::current_snapshot_tx(conn).map_err(|error| error.to_string())?;
+    resolve_history_reaction_target(conn, target, snapshot).map(|resolved| resolved.message_iri)
+}
+
+fn resolve_history_reaction_target(
+    conn: &crate::owl::Connection,
+    target: &HistoryReactionTarget,
+    snapshot: i64,
+) -> Result<ResolvedHistoryReactionTarget, String> {
+    let (canonical, candidate_keys, candidates_by_key) =
+        history_reaction_candidate_index(conn, target, snapshot)?;
+    let message_iri =
+        history_reaction_target_from_candidates(conn, target, &canonical, &candidates_by_key)?;
+    Ok(ResolvedHistoryReactionTarget {
+        snapshot_tx: snapshot,
+        canonical_participant: canonical,
+        candidate_keys,
+        candidates_by_key,
+        message_iri,
+    })
+}
+
+fn history_reaction_candidate_index(
+    conn: &crate::owl::Connection,
+    target: &HistoryReactionTarget,
+    snapshot: i64,
+) -> Result<(String, Vec<String>, Vec<Vec<String>>), String> {
     let canonical = canonical_whatsapp_participant_key(conn, &target.participant)?;
-    let mut keys =
-        std::collections::HashSet::from([target.participant.as_str(), canonical.as_str()]);
+    let mut candidate_keys = vec![target.participant.clone(), canonical.clone()];
     if target.from_me {
-        keys.insert("self");
+        candidate_keys.push("self".to_string());
     }
-    let exact = keys
-        .into_iter()
+    candidate_keys.sort();
+    candidate_keys.dedup();
+    let exact = candidate_keys
+        .iter()
         .map(|key| format!("{}|{}|{}", target.message_id, key, target.from_me))
         .collect::<Vec<_>>();
     let candidates = crate::owl::literal_candidates_as_of(
@@ -3191,46 +3332,59 @@ fn find_history_reaction_target(
         snapshot,
     )
     .map_err(|error| error.to_string())?;
-    let conversation = stable_iri("WhatsAppConversation", &target.conversation);
-    let mut matches = std::collections::HashSet::new();
-    for page in candidates {
+    let mut candidates_by_key = Vec::with_capacity(candidates.len());
+    for page in &candidates {
         if page.has_more || page.has_incompatible_datatype {
             return Err("Ambiguous RAW reaction target".into());
         }
-        for candidate in page.subjects {
-            if !crate::owl::is_instance_of(conn, &candidate, "foundation:WhatsAppMessage")
-                || crate::owl::get_iri_property(
-                    conn,
-                    &candidate,
-                    "foundation:whatsappMessageConversation",
-                )
+        let mut subject_candidates = page.subjects.clone();
+        subject_candidates.sort();
+        candidates_by_key.push(subject_candidates);
+    }
+    Ok((canonical, candidate_keys, candidates_by_key))
+}
+
+fn history_reaction_target_from_candidates(
+    conn: &crate::owl::Connection,
+    target: &HistoryReactionTarget,
+    canonical: &str,
+    candidates_by_key: &[Vec<String>],
+) -> Result<String, String> {
+    let conversation = stable_iri("WhatsAppConversation", &target.conversation);
+    let mut matches = std::collections::HashSet::new();
+    for candidate in candidates_by_key.iter().flatten() {
+        if !crate::owl::is_instance_of(conn, candidate, "foundation:WhatsAppMessage")
+            || crate::owl::get_iri_property(
+                conn,
+                candidate,
+                "foundation:whatsappMessageConversation",
+            )
+            .map_err(|error| error.to_string())?
+            .as_deref()
+                != Some(conversation.as_str())
+        {
+            continue;
+        }
+        let Some(sender) =
+            crate::owl::get_iri_property(conn, candidate, "foundation:whatsappMessageSender")
                 .map_err(|error| error.to_string())?
-                .as_deref()
-                    != Some(conversation.as_str())
-            {
-                continue;
-            }
-            let Some(sender) =
-                crate::owl::get_iri_property(conn, &candidate, "foundation:whatsappMessageSender")
-                    .map_err(|error| error.to_string())?
-            else {
-                continue;
-            };
-            let matches_sender = if target.from_me {
-                sender == "foundation:ThisUser"
-            } else {
-                crate::owl::get_all_literal_properties(
-                    conn,
-                    &sender,
-                    "foundation:whatsappParticipantKey",
-                )
-                .map_err(|error| error.to_string())?
-                .iter()
-                .any(|value| value == &target.participant || value == &canonical)
-            };
-            if matches_sender {
-                matches.insert(candidate);
-            }
+        else {
+            continue;
+        };
+        let matches_sender = if target.from_me {
+            sender == "foundation:ThisUser"
+        } else {
+            crate::owl::get_all_literal_properties(
+                conn,
+                &sender,
+                "foundation:whatsappParticipantKey",
+            )
+            .map_err(|error| error.to_string())?
+            .iter()
+            .any(|value| value == &target.participant || value == canonical)
+        };
+        if matches_sender {
+            matches.insert(candidate.clone());
         }
     }
     if matches.len() != 1 {
@@ -3239,7 +3393,7 @@ fn find_history_reaction_target(
     matches
         .into_iter()
         .next()
-        .ok_or_else(|| "RAW reaction target is missing".into())
+        .ok_or_else(|| "RAW reaction target is missing".to_string())
 }
 
 pub(crate) async fn persist_history_transform_reaction(
@@ -10249,9 +10403,30 @@ pub(crate) async fn persist_outgoing_whatsapp_text(
                 );
                 // Check the deterministic message identity before querying by request key.
                 if crate::owl::Individual::exists(conn, &message_iri).map_err(|e| e.to_string())? {
-                    let same_request = crate::owl::get_literal_property(conn, &message_iri, "foundation:whatsappMessageClientRequestId").map_err(|e| e.to_string())?.as_deref() == Some(client_request_id.as_str());
-                    let same_conversation = crate::owl::get_iri_property(conn, &message_iri, "foundation:whatsappMessageConversation").map_err(|e| e.to_string())?.as_deref() == Some(conversation_iri.as_str());
-                    let same_text = crate::owl::get_literal_property(conn, &message_iri, "foundation:whatsappMessageContent").map_err(|e| e.to_string())?.as_deref() == Some(text.as_str());
+                    let same_request = crate::owl::get_literal_property(
+                        conn,
+                        &message_iri,
+                        "foundation:whatsappMessageClientRequestId",
+                    )
+                    .map_err(|e| e.to_string())?
+                    .as_deref()
+                        == Some(client_request_id.as_str());
+                    let same_conversation = crate::owl::get_iri_property(
+                        conn,
+                        &message_iri,
+                        "foundation:whatsappMessageConversation",
+                    )
+                    .map_err(|e| e.to_string())?
+                    .as_deref()
+                        == Some(conversation_iri.as_str());
+                    let same_text = crate::owl::get_literal_property(
+                        conn,
+                        &message_iri,
+                        "foundation:whatsappMessageContent",
+                    )
+                    .map_err(|e| e.to_string())?
+                    .as_deref()
+                        == Some(text.as_str());
                     return if same_request && same_conversation && same_text {
                         Ok(message_iri)
                     } else {
@@ -10259,8 +10434,12 @@ pub(crate) async fn persist_outgoing_whatsapp_text(
                     };
                 }
                 let matches = crate::owl::Individual::find_by_class_and_properties(
-                    conn, "foundation:WhatsAppMessage",
-                    &[("foundation:whatsappMessageClientRequestId", &client_request_id)],
+                    conn,
+                    "foundation:WhatsAppMessage",
+                    &[(
+                        "foundation:whatsappMessageClientRequestId",
+                        &client_request_id,
+                    )],
                 )
                 .map_err(|e| e.to_string())?;
                 if let Some(existing) = matches.first() {
@@ -10292,7 +10471,12 @@ pub(crate) async fn persist_outgoing_whatsapp_text(
 
                 let entity = crate::owl::Individual::new(&message_iri);
                 entity
-                    .assert_without_icon(conn, "foundation:WhatsAppMessage", &text, "whatsapp_outgoing")
+                    .assert_without_icon(
+                        conn,
+                        "foundation:WhatsAppMessage",
+                        &text,
+                        "whatsapp_outgoing",
+                    )
                     .map_err(|e| e.to_string())?;
                 for (property, value) in [
                     (
@@ -14341,6 +14525,126 @@ impl OntologyWhatsAppBackend {
         )
     }
 
+    fn pending_legacy_stanza_is_covered_by_attempt_at(
+        conn: &crate::owl::Connection,
+        legacy_record: &str,
+        logical: &str,
+        scope: Option<&str>,
+        attempt_record: &str,
+        attempt_jobs: &[String],
+        snapshot: i64,
+    ) -> Result<Option<&'static str>, String> {
+        if attempt_record.is_empty() || attempt_jobs.is_empty() {
+            return Ok(Some("attempt_empty"));
+        }
+        let iri = |subject: &str, property: &str| {
+            crate::owl::get_iri_property(conn, subject, property).map_err(|error| error.to_string())
+        };
+        let literal = |subject: &str, property: &str| {
+            crate::owl::get_literal_property(conn, subject, property)
+                .map_err(|error| error.to_string())
+        };
+
+        let legacy_version = literal(legacy_record, "foundation:inboundStanzaVersion")?;
+        let legacy_key = literal(legacy_record, "foundation:inboundStanzaKey")?;
+        let legacy_session = iri(legacy_record, "foundation:inboundStanzaSession")?;
+        let legacy_scope = iri(legacy_record, "foundation:whatsappRawStanzaScope")?;
+        let attempt_logical = literal(attempt_record, "foundation:inboundStanzaLogicalKey")?;
+        let attempt_scope = iri(attempt_record, "foundation:whatsappRawStanzaScope")?;
+
+        let fingerprint = literal(attempt_record, "foundation:inboundStanzaCipherFingerprint")?
+            .ok_or("Inbound duplicate cipher fingerprint missing")?;
+        let fingerprint_bytes: [u8; 32] = hex::decode(&fingerprint)
+            .map_err(|_| "Inbound duplicate cipher fingerprint invalid")?
+            .try_into()
+            .map_err(|_| "Inbound duplicate cipher fingerprint invalid")?;
+        let expected_attempt = scope.map_or_else(
+            || inbound_attempt_record(logical, &fingerprint_bytes),
+            |scope| inbound_attempt_record_scoped(scope, logical, &fingerprint_bytes),
+        );
+        if expected_attempt != attempt_record {
+            return Err("Inbound duplicate attempt identity conflict".into());
+        }
+        let attempt_key = scope.map_or_else(
+            || inbound_attempt_key(logical, &fingerprint_bytes),
+            |scope| inbound_attempt_key_scoped(scope, logical, &fingerprint_bytes),
+        )?;
+        let marker = Self::verified_inbound_stanza(conn, &attempt_key)?
+            .ok_or("Inbound duplicate marker missing")?;
+        let marker_jobs = marker
+            .jobs
+            .iter()
+            .map(|(_, job, _, _, _, _)| job.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        let candidate_jobs = attempt_jobs
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        if marker_jobs != candidate_jobs {
+            return Err("Inbound duplicate attempt jobs conflict".into());
+        }
+
+        let legacy_jobs = crate::owl::get_property_values_page(
+            conn,
+            legacy_record,
+            "foundation:inboundStanzaJob",
+            attempt_jobs.len().saturating_add(1),
+            snapshot,
+            None,
+        )?;
+        if legacy_jobs.has_more {
+            return Ok(Some("legacy_job_set_too_large"));
+        }
+        let legacy_jobs = legacy_jobs
+            .items
+            .into_iter()
+            .map(|item| {
+                item.object
+                    .as_iri()
+                    .map(str::to_string)
+                    .ok_or_else(|| "Inbound duplicate legacy job reference invalid".to_string())
+            })
+            .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+        let raw_digest = |raw: &str, expected_prefix: &str| -> Result<Option<String>, String> {
+            let file = match iri(raw, "foundation:rawFile")? {
+                Some(file) => file,
+                None => return Ok(None),
+            };
+            let digest = match literal(&file, "foundation:fileHash")? {
+                Some(digest) => digest,
+                None => return Ok(None),
+            };
+            let source = literal(raw, "foundation:rawSourceRef")?;
+            let external_id = literal(raw, "foundation:externalId")?;
+            if source.as_deref() != Some(crate::core_ontology::whatsapp::SESSION_IRI)
+                || external_id.as_deref() != Some(format!("{expected_prefix}{digest}").as_str())
+            {
+                return Ok(None);
+            }
+            Ok(Some(digest))
+        };
+        let Some(legacy_raw_record) = iri(legacy_record, "foundation:inboundStanzaRawRecord")?
+        else {
+            return Ok(Some("legacy_raw_record_missing"));
+        };
+        let legacy_digest = raw_digest(&legacy_raw_record, "inbound-stanza-unclassified-v1:")?;
+        let attempt_digest = raw_digest(&marker.envelope_record, "inbound-node-v1:")?;
+        Ok(legacy_duplicate_mismatch_reason(
+            legacy_version.as_deref(),
+            legacy_key.as_deref(),
+            legacy_session.as_deref(),
+            legacy_scope.as_deref(),
+            attempt_logical.as_deref(),
+            attempt_scope.as_deref(),
+            logical,
+            scope,
+            &legacy_jobs,
+            &candidate_jobs,
+            legacy_digest.as_deref(),
+            attempt_digest.as_deref(),
+        ))
+    }
+
     fn inbound_attempts_allowing_bots_at(
         conn: &crate::owl::Connection,
         logical: &str,
@@ -14355,7 +14659,8 @@ impl OntologyWhatsAppBackend {
                     stable_iri("WhatsAppImportScope", &format!("account-v1\0{account}"))
                 });
         let mut cursor = None;
-        let mut attempts = Vec::new();
+        let mut attempts: Vec<(String, Vec<String>)> = Vec::new();
+        let mut pending_legacy = Vec::new();
         loop {
             let page = crate::owl::literal_subjects_page_as_of(
                 conn,
@@ -14395,9 +14700,7 @@ impl OntologyWhatsAppBackend {
                     {
                         Some("processed") => {}
                         Some("pending") if allowed_bots.contains(record) => {}
-                        Some("pending") => {
-                            return Err("Unclassified legacy stanza requires reconciliation".into())
-                        }
+                        Some("pending") => pending_legacy.push(record.clone()),
                         _ => return Err("Legacy inbound stanza state invalid".into()),
                     },
                     Some("2" | "3") => {}
@@ -14497,6 +14800,33 @@ impl OntologyWhatsAppBackend {
                     .ok_or("Inbound attempt cursor invalid")?
                     .clone(),
             );
+        }
+        for legacy in pending_legacy {
+            let mut covered = false;
+            let mut mismatch_reason = None;
+            for (attempt, jobs) in &attempts {
+                match Self::pending_legacy_stanza_is_covered_by_attempt_at(
+                    conn,
+                    &legacy,
+                    logical,
+                    current_scope.as_deref(),
+                    attempt,
+                    jobs,
+                    snapshot,
+                )? {
+                    None => {
+                        covered = true;
+                        break;
+                    }
+                    Some(reason) => mismatch_reason = Some(reason),
+                }
+            }
+            if !covered && !allowed_bots.contains(&legacy) {
+                return Err(format!(
+                    "Unclassified legacy stanza requires reconciliation ({})",
+                    mismatch_reason.unwrap_or("no_matching_attempt")
+                ));
+            }
         }
         Ok(attempts)
     }
@@ -15065,6 +15395,24 @@ impl OntologyWhatsAppBackend {
         } else {
             None
         };
+        // Reaction-target discovery can involve several ontology lookups. Keep
+        // that read out of the serialized writer so a missing or ambiguous
+        // target remains pending without blocking interactive writes.
+        let resolved_reaction_target = match &meaning {
+            LiveNonMessage::Reaction { target, .. } => {
+                let target = target.clone();
+                Some(
+                    self.executor
+                        .read(move |conn| {
+                            crate::owl::with_read_snapshot(conn, |conn, snapshot| {
+                                resolve_history_reaction_target(conn, &target, snapshot)
+                            })
+                        })
+                        .await?,
+                )
+            }
+            _ => None,
+        };
         self.executor
             .write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
                 crate::owl::with_transaction(conn, |conn| {
@@ -15074,14 +15422,53 @@ impl OntologyWhatsAppBackend {
                     }
                     let snapshot =
                         crate::owl::current_snapshot_tx(conn).map_err(|error| error.to_string())?;
+                    let reaction_target_iri = match (&meaning, &resolved_reaction_target) {
+                        (
+                            LiveNonMessage::Reaction { target, .. },
+                            Some(resolved),
+                        ) => {
+                            if resolved.snapshot_tx != snapshot {
+                                let (canonical, candidate_keys, candidates_by_key) =
+                                    history_reaction_candidate_index(conn, target, snapshot)?;
+                                if canonical != resolved.canonical_participant
+                                    || candidate_keys != resolved.candidate_keys
+                                    || candidates_by_key != resolved.candidates_by_key
+                                {
+                                    return Err(
+                                        "Live RAW reaction target identity changed; retry required"
+                                            .into(),
+                                    );
+                                }
+                                let current_target = history_reaction_target_from_candidates(
+                                    conn,
+                                    target,
+                                    &canonical,
+                                    &candidates_by_key,
+                                )?;
+                                if current_target != resolved.message_iri {
+                                    return Err(
+                                        "Live RAW reaction target is no longer unique; retry required"
+                                            .into(),
+                                    );
+                                }
+                            }
+                            Some(resolved.message_iri.clone())
+                        }
+                        (LiveNonMessage::Reaction { .. }, None) => {
+                            return Err("Live RAW reaction target was not resolved".into());
+                        }
+                        _ => None,
+                    };
                     Self::mark_verified_inbound_attempts(conn, &logical, &attempts, snapshot)?;
                     match &meaning {
                         LiveNonMessage::Reaction {
                             envelope,
                             reaction,
-                            target,
+                            target: _,
                         } => {
-                            let target = find_history_reaction_target(conn, target)?;
+                            let target = reaction_target_iri
+                                .as_ref()
+                                .ok_or("Live RAW reaction target was not resolved")?;
                             let raw_record = crate::owl::get_iri_property(
                                 conn,
                                 &event,
@@ -15096,8 +15483,12 @@ impl OntologyWhatsAppBackend {
                                 envelope_key: Some(envelope.clone()),
                                 data: reaction.clone(),
                             };
-                            let observation_iri =
-                                persist_linked_reaction(conn, &scope, &observation, &target)?;
+                            let observation_iri = persist_linked_reaction(
+                                conn,
+                                &scope,
+                                &observation,
+                                target.as_str(),
+                            )?;
                             crate::core_ontology::data_sync::mark_raw_transformed(
                                 conn,
                                 &event,
@@ -15255,7 +15646,9 @@ impl OntologyWhatsAppBackend {
                         max_fields: 100_000,
                     },
                 )
-                .map_err(|error| format!("Inbound attempt protobuf not fully validated: {error:?}"))?;
+                .map_err(|error| {
+                    format!("Inbound attempt protobuf not fully validated: {error:?}")
+                })?;
                 let message = whatsapp_rust::waproto::whatsapp::Message::decode_from_slice(raw)
                     .map_err(|_| "Inbound attempt protobuf decode failed")?;
                 if !supports(
@@ -15372,7 +15765,9 @@ impl OntologyWhatsAppBackend {
                         max_fields: 100_000,
                     },
                 )
-                .map_err(|error| format!("Inbound attempt protobuf not fully validated: {error:?}"))?;
+                .map_err(|error| {
+                    format!("Inbound attempt protobuf not fully validated: {error:?}")
+                })?;
                 let message = whatsapp_rust::waproto::whatsapp::Message::decode_from_slice(raw)
                     .map_err(|_| "Inbound attempt protobuf decode failed")?;
                 if applied_group_distribution(&envelope, &info, &message)
@@ -17001,6 +17396,507 @@ impl OntologyWhatsAppBackend {
         Ok(envelope)
     }
 
+    pub(crate) async fn load_markerless_inbound_recovery_at(
+        &self,
+        event: String,
+        job: String,
+        scope: String,
+        directory: std::path::PathBuf,
+    ) -> Result<MarkerlessInboundRecovery, String> {
+        use whatsapp_rust::store::signal_overlay::{
+            SignalEnvelopeKind, SignalNotification, SignalStanzaEnvelope,
+        };
+        type FileRef = (String, String, i64);
+        let read_event = event.clone();
+        let read_job = job.clone();
+        let read_scope = scope.clone();
+        let (
+            event,
+            key,
+            identity,
+            own_jid,
+            envelope_ref,
+            envelope_file,
+            rows,
+            files,
+            event_revision,
+            event_source_record,
+        ) = self
+            .executor
+            .read(move |conn| {
+                crate::owl::with_read_snapshot(conn, |conn, snapshot| {
+                    let one = |subject: &str, predicate: &str| -> Result<Object, String> {
+                        let page = crate::owl::get_property_values_page(
+                            conn, subject, predicate, 2, snapshot, None,
+                        )?;
+                        if page.has_more || page.items.len() != 1 {
+                            return Err(format!(
+                                "Markerless RAW field missing or ambiguous: {predicate}"
+                            ));
+                        }
+                        Ok(page.items[0].object.clone())
+                    };
+                    let literal = |subject: &str, predicate: &str| -> Result<String, String> {
+                        match one(subject, predicate)? {
+                            Object::Literal {
+                                value,
+                                datatype: Some(datatype),
+                                language: None,
+                            } if datatype == "xsd:string" => Ok(value),
+                            _ => Err(format!("Markerless RAW literal invalid: {predicate}")),
+                        }
+                    };
+                    let iri = |subject: &str, predicate: &str| -> Result<String, String> {
+                        match one(subject, predicate)? {
+                            Object::Iri(value) if !value.is_empty() => Ok(value),
+                            _ => Err(format!("Markerless RAW reference invalid: {predicate}")),
+                        }
+                    };
+                    let event_types = crate::owl::match_instances_batch_as_of(
+                        conn,
+                        "foundation:WhatsAppRawEvent",
+                        &[read_event.clone()],
+                        snapshot,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if event_types.len() != 1
+                        || !event_types[0].matches
+                        || event_types[0].has_malformed_type
+                        || iri(&read_event, "foundation:hasStatus")? != "foundation:Pending"
+                        || iri(&read_event, "foundation:whatsappRawEventScope")? != read_scope
+                        || iri(&read_event, "foundation:whatsappRawEventSession")?
+                            != crate::core_ontology::whatsapp::SESSION_IRI
+                        || iri(&read_event, "foundation:whatsappRawEventInboundJob")? != read_job
+                    {
+                        return Err("Markerless RAW event identity or state conflict".into());
+                    }
+                    let event_revision = crate::owl::entity_last_tx(conn, &read_event)
+                        .map_err(|e| e.to_string())?
+                        .ok_or("Markerless RAW event revision missing")?;
+                    let event_source_record =
+                        iri(&read_event, "foundation:whatsappRawEventSourceRecord")?;
+                    let key = literal(&read_job, "foundation:inboundJobStanzaKey")?;
+                    let (account_scope, logical, _fingerprint) = inbound_attempt_parts(&key)?
+                        .ok_or("Markerless inbound job has no scoped attempt identity")?;
+                    if account_scope.as_deref() != Some(read_scope.as_str()) {
+                        return Err("Markerless inbound account scope conflict".into());
+                    }
+                    let device = Self::current::<whatsapp_rust::wacore::store::Device>(
+                        conn, "device", "active",
+                    )?
+                    .ok_or("Markerless inbound account unavailable")?;
+                    let own_jid = device.pn.ok_or("Markerless inbound account unavailable")?;
+                    let account =
+                        crate::commands::whatsapp::normalized_phone_from_pn_jid(own_jid.clone())
+                            .ok_or("Markerless inbound account unavailable")?;
+                    if stable_iri("WhatsAppImportScope", &format!("account-v1\0{account}"))
+                        != read_scope
+                    {
+                        return Err("Markerless inbound account changed".into());
+                    }
+                    let identity: (String, String, String) = serde_json::from_str(&logical)
+                        .map_err(|_| "Markerless inbound logical identity invalid")?;
+                    let identity = whatsapp_rust::store::signal_overlay::SignalStanzaIdentity {
+                        message_id: identity.0,
+                        chat: identity.1,
+                        sender: identity.2,
+                    };
+                    if atomic_stanza_key(&identity)? != logical {
+                        return Err("Markerless inbound logical identity conflict".into());
+                    }
+
+                    let page = crate::owl::literal_subjects_page_as_of(
+                        conn,
+                        "foundation:inboundJobStanzaKey",
+                        "xsd:string",
+                        &key,
+                        snapshot,
+                        None,
+                        101,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if page.has_incompatible_datatype || page.subjects.len() > 100 || page.has_more
+                    {
+                        return Err("Markerless inbound job set exceeds its verified limit".into());
+                    }
+                    let mut job_iris = page.subjects;
+                    job_iris.sort();
+                    job_iris.dedup();
+                    if job_iris.is_empty() || !job_iris.contains(&read_job) {
+                        return Err("Markerless inbound job set is incomplete".into());
+                    }
+                    let mut rows = Vec::with_capacity(job_iris.len());
+                    let mut files = Vec::new();
+                    let mut shared_envelope = None::<String>;
+                    let mut shared_envelope_file = None::<FileRef>;
+                    let mut ordinals = std::collections::BTreeSet::new();
+                    for candidate in job_iris {
+                        let types = crate::owl::match_instances_batch_as_of(
+                            conn,
+                            "foundation:WhatsAppInboundEnvelopeJob",
+                            &[candidate.clone()],
+                            snapshot,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let ordinal: u32 = match one(&candidate, "foundation:inboundJobOrdinal")? {
+                            Object::Literal {
+                                value,
+                                datatype: Some(datatype),
+                                language: None,
+                            } if datatype == "xsd:nonNegativeInteger" => value
+                                .parse()
+                                .map_err(|_| "Markerless inbound ordinal invalid")?,
+                            _ => return Err("Markerless inbound ordinal invalid".into()),
+                        };
+                        if types.len() != 1
+                            || !types[0].matches
+                            || types[0].has_malformed_type
+                            || !ordinals.insert(ordinal)
+                            || candidate
+                                != stable_iri(
+                                    "WhatsAppInboundEnvelopeJob",
+                                    &format!(
+                                        "inbound-v1\0{}\0{key}\0{ordinal}",
+                                        crate::core_ontology::whatsapp::SESSION_IRI
+                                    ),
+                                )
+                            || iri(&candidate, "foundation:inboundJobSession")?
+                                != crate::core_ontology::whatsapp::SESSION_IRI
+                            || iri(&candidate, "foundation:whatsappInboundJobScope")? != read_scope
+                            || literal(&candidate, "foundation:inboundJobVersion")? != "1"
+                            || literal(&candidate, "foundation:inboundJobState")? != "pending"
+                        {
+                            return Err(
+                                "Markerless inbound job identity, scope, or state conflict".into(),
+                            );
+                        }
+                        let kind = literal(&candidate, "foundation:inboundJobKind")?;
+                        if !matches!(kind.as_str(), "history" | "message" | "unknown") {
+                            return Err("Markerless inbound job kind invalid".into());
+                        }
+                        let padding: u8 =
+                            match one(&candidate, "foundation:inboundJobPaddingVersion")? {
+                                Object::Literal {
+                                    value,
+                                    datatype: Some(datatype),
+                                    language: None,
+                                } if datatype == "xsd:nonNegativeInteger" => value
+                                    .parse()
+                                    .map_err(|_| "Markerless inbound padding invalid")?,
+                                _ => return Err("Markerless inbound padding invalid".into()),
+                            };
+                        let plaintext = iri(&candidate, "foundation:inboundJobPlaintextRecord")?;
+                        let envelope = iri(&candidate, "foundation:inboundJobEnvelopeRecord")?;
+                        if shared_envelope
+                            .as_ref()
+                            .is_some_and(|value| value != &envelope)
+                        {
+                            return Err("Markerless inbound envelope linkage conflict".into());
+                        }
+                        shared_envelope = Some(envelope.clone());
+                        let raw_file = |record: &str, format: &str| -> Result<FileRef, String> {
+                            let record_types = crate::owl::match_instances_batch_as_of(
+                                conn,
+                                "foundation:RawDataRecord",
+                                &[record.to_owned()],
+                                snapshot,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            let file = iri(record, "foundation:rawFile")?;
+                            let file_types = crate::owl::match_instances_batch_as_of(
+                                conn,
+                                "foundation:File",
+                                &[file.clone()],
+                                snapshot,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            if record_types.len() != 1
+                                || !record_types[0].matches
+                                || record_types[0].has_malformed_type
+                                || file_types.len() != 1
+                                || !file_types[0].matches
+                                || file_types[0].has_malformed_type
+                                || literal(record, "foundation:rawSourceRef")?
+                                    != crate::core_ontology::whatsapp::SESSION_IRI
+                            {
+                                return Err("Markerless inbound RAW provenance conflict".into());
+                            }
+                            let hash = literal(&file, "foundation:fileHash")?;
+                            if literal(record, "foundation:externalId")?
+                                != format!("{format}:{hash}")
+                            {
+                                return Err("Markerless inbound RAW identity conflict".into());
+                            }
+                            let path = match one(&file, "foundation:filePath")? {
+                                Object::Literal {
+                                    value,
+                                    datatype: Some(datatype),
+                                    language: None,
+                                } if matches!(datatype.as_str(), "xsd:string" | "xsd:anyURI") => {
+                                    value
+                                }
+                                _ => return Err("Markerless inbound RAW locator invalid".into()),
+                            };
+                            let size: i64 = match one(&file, "foundation:fileSize")? {
+                                Object::Integer(value) => value,
+                                Object::Literal { value, .. } => value
+                                    .parse()
+                                    .map_err(|_| "Markerless inbound RAW size invalid")?,
+                                _ => return Err("Markerless inbound RAW size invalid".into()),
+                            };
+                            Ok((path, hash, size))
+                        };
+                        let plaintext_file = raw_file(&plaintext, "inbound-plaintext-v1")?;
+                        let envelope_file = raw_file(&envelope, "inbound-node-v1")?;
+                        if shared_envelope_file
+                            .as_ref()
+                            .is_some_and(|value| value != &envelope_file)
+                        {
+                            return Err("Markerless inbound envelope file conflict".into());
+                        }
+                        shared_envelope_file = Some(envelope_file.clone());
+                        if candidate == read_job
+                            && iri(&read_event, "foundation:whatsappRawEventSourceRecord")?
+                                != plaintext
+                        {
+                            return Err("Markerless inbound event source linkage conflict".into());
+                        }
+                        files.push(envelope_file.clone());
+                        files.push(plaintext_file.clone());
+                        rows.push((
+                            ordinal,
+                            candidate,
+                            kind,
+                            padding,
+                            plaintext,
+                            envelope,
+                            plaintext_file,
+                        ));
+                    }
+                    files.sort();
+                    files.dedup();
+                    let envelope = shared_envelope.ok_or("Markerless inbound envelope missing")?;
+                    let envelope_file =
+                        shared_envelope_file.ok_or("Markerless inbound envelope file missing")?;
+                    files.push(envelope_file.clone());
+                    Ok((
+                        read_event,
+                        key,
+                        identity,
+                        own_jid,
+                        envelope,
+                        envelope_file,
+                        rows,
+                        files,
+                        event_revision,
+                        event_source_record,
+                    ))
+                })
+            })
+            .await?;
+
+        let directory = directory
+            .canonicalize()
+            .map_err(|_| "Inbound RAW directory unavailable")?;
+        let read_directory = directory.clone();
+        let (loaded, guards) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            use std::io::Read;
+            let mut loaded = std::collections::HashMap::<FileRef, Vec<u8>>::new();
+            let mut guards = Vec::new();
+            for file_ref in files {
+                if loaded.contains_key(&file_ref) {
+                    continue;
+                }
+                let (path, hash, expected_size) = &file_ref;
+                let full = crate::paths::resolve_path(path);
+                let canonical = full
+                    .canonicalize()
+                    .map_err(|_| "Inbound file unavailable")?;
+                if canonical.parent() != Some(read_directory.as_path())
+                    && !crate::paths::is_whatsapp_private_path(
+                        &canonical,
+                        "whatsapp_inbound_envelopes",
+                    )
+                {
+                    return Err("Inbound file path conflict".into());
+                }
+                let epoch = crate::core_ontology::file_protection::read_epoch()?;
+                let mut file =
+                    std::fs::File::open(&canonical).map_err(|_| "Inbound file unavailable")?;
+                let guard = crate::core_ontology::file_protection::begin_file_read(&file, epoch)?;
+                if file
+                    .metadata()
+                    .map_err(|_| "Inbound file unavailable")?
+                    .len()
+                    > 64 * 1024 * 1024
+                {
+                    return Err("Inbound file exceeds limit".into());
+                }
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)
+                    .map_err(|_| "Inbound file read failed")?;
+                let expected_name = format!(
+                    "whatsapp_history_{}.bin",
+                    hash.trim_start_matches("sha256:")
+                );
+                if bytes.len() as i64 != *expected_size
+                    || crate::files::sha256_hex(&bytes) != *hash
+                    || canonical.file_name().and_then(|name| name.to_str())
+                        != Some(expected_name.as_str())
+                {
+                    return Err("Inbound file digest or size conflict".into());
+                }
+                loaded.insert(file_ref, bytes);
+                guards.push((guard, file));
+            }
+            Ok((loaded, guards))
+        })
+        .await
+        .map_err(|_| "Inbound RAW verification task failed")??;
+
+        let node_bytes = loaded
+            .get(&envelope_file)
+            .ok_or("Inbound envelope file not loaded")?;
+        let fingerprint = whatsapp_rust::message::isolated_decrypt::retry_envelope_fingerprint(
+            &bytes::Bytes::copy_from_slice(node_bytes),
+        )
+        .map_err(|e| e.to_string())?;
+        let (scoped, logical, expected_fingerprint) =
+            inbound_attempt_parts(&key)?.ok_or("Markerless inbound attempt identity missing")?;
+        if scoped.as_deref() != Some(scope.as_str()) || expected_fingerprint != fingerprint {
+            return Err("Markerless inbound account or cipher fingerprint conflict".into());
+        }
+        let (_, _, target_kind, _, _, _, target_plaintext_file) = rows
+            .iter()
+            .find(|row| row.1 == job)
+            .ok_or("Markerless inbound event job is outside the stanza")?;
+        if target_kind != "message" {
+            return Err("Markerless inbound event is not a message job".into());
+        }
+        let target_plaintext = loaded
+            .get(target_plaintext_file)
+            .ok_or("Inbound plaintext file not loaded")?;
+        let expected_event = stable_iri(
+            "WhatsAppRawEvent",
+            &format!(
+                "inbound-v1\0{scope}\0{job}\0{}",
+                crate::files::sha256_hex(target_plaintext)
+            ),
+        );
+        if expected_event != event {
+            return Err("Markerless inbound event identity is ambiguous".into());
+        }
+        let mut jobs = rows
+            .iter()
+            .map(|(ordinal, candidate, kind, padding, plaintext, _, _)| {
+                let encoding = inbound_signal_encoding_for_ordinal(
+                    node_bytes,
+                    *ordinal,
+                    *padding,
+                    Some(&own_jid),
+                )?;
+                Ok((
+                    *ordinal,
+                    candidate.clone(),
+                    kind.clone(),
+                    *padding,
+                    plaintext.clone(),
+                    encoding,
+                ))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        jobs.sort_by_key(|row| row.0);
+        let marker = AtomicInboundStanza {
+            version: 1,
+            envelope_record: envelope_ref,
+            jobs,
+        };
+        let mut notifications = Vec::with_capacity(rows.len());
+        for (ordinal, _, kind, padding, _, _, plaintext_file) in rows {
+            let plaintext = loaded
+                .get(&plaintext_file)
+                .ok_or("Inbound plaintext file not loaded")?;
+            notifications.push(SignalNotification {
+                ordinal,
+                plaintext: bytes::Bytes::copy_from_slice(plaintext),
+                padding_version: padding,
+                kind: match kind.as_str() {
+                    "history" => SignalEnvelopeKind::History,
+                    "message" => SignalEnvelopeKind::Message,
+                    "unknown" => SignalEnvelopeKind::Unknown,
+                    _ => return Err("Markerless inbound job kind invalid".into()),
+                },
+                enc_type: match marker
+                    .jobs
+                    .iter()
+                    .find(|row| row.0 == ordinal)
+                    .map(|row| row.5.as_str())
+                {
+                    Some("pkmsg") => {
+                        whatsapp_rust::store::signal_overlay::SignalEnvelopeEncoding::SessionPreKey
+                    }
+                    Some("msg") => {
+                        whatsapp_rust::store::signal_overlay::SignalEnvelopeEncoding::Session
+                    }
+                    Some("skmsg") => {
+                        whatsapp_rust::store::signal_overlay::SignalEnvelopeEncoding::Group
+                    }
+                    _ => return Err("Markerless inbound encoding invalid".into()),
+                },
+            });
+        }
+        notifications.sort_by_key(|notification| notification.ordinal);
+        let stanza = SignalStanzaEnvelope {
+            identity,
+            node_bytes: bytes::Bytes::copy_from_slice(node_bytes),
+        };
+        if atomic_stanza_key(&stanza.identity)? != logical {
+            return Err("Markerless inbound identity changed".into());
+        }
+        let expected_jobs = marker.jobs.iter().map(|row| row.1.clone()).collect();
+        Ok(MarkerlessInboundRecovery {
+            stanza,
+            notifications,
+            fingerprint,
+            expected_jobs,
+            event_proof: MarkerlessInboundEventProof {
+                event,
+                job,
+                scope,
+                source_record: event_source_record,
+                revision: event_revision,
+            },
+            directory,
+            _file_guards: guards,
+        })
+    }
+
+    pub(crate) async fn commit_markerless_inbound_recovery(
+        &self,
+        recovery: MarkerlessInboundRecovery,
+    ) -> Result<(), String> {
+        use whatsapp_rust::store::signal_overlay::{SignalCommitError, SignalOverlay};
+        let delta = SignalOverlay::new(self.signal_snapshot(Vec::new()).await?).delta();
+        match self
+            .commit_inbound_stanza_versioned_guarded_at(
+                delta,
+                recovery.stanza,
+                recovery.notifications,
+                recovery.directory,
+                Some(recovery.fingerprint),
+                Some(recovery.event_proof),
+            )
+            .await
+        {
+            Ok(jobs) if jobs == recovery.expected_jobs => Ok(()),
+            Err(SignalCommitError::StanzaCommitted(jobs)) if jobs == recovery.expected_jobs => {
+                Ok(())
+            }
+            Ok(_) => Err("Markerless inbound recovery job inventory conflict".into()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     async fn load_inbound_job_guarded_at(
         &self,
         job: String,
@@ -17370,7 +18266,7 @@ impl OntologyWhatsAppBackend {
                         Some(marker) => marker,
                         None => {
                             if INBOUND_MARKER_MISSING_LOG_BUDGET
-                                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                                .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                                     if left > 0 { Some(left - 1) } else { None }
                                 })
                                 .is_ok()
@@ -17745,9 +18641,29 @@ impl OntologyWhatsAppBackend {
         &self,
         delta: whatsapp_rust::store::signal_overlay::SignalDelta,
         stanza: whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope,
+        notifications: Vec<whatsapp_rust::store::signal_overlay::SignalNotification>,
+        directory: std::path::PathBuf,
+        fingerprint: Option<[u8; 32]>,
+    ) -> Result<Vec<String>, whatsapp_rust::store::signal_overlay::SignalCommitError> {
+        self.commit_inbound_stanza_versioned_guarded_at(
+            delta,
+            stanza,
+            notifications,
+            directory,
+            fingerprint,
+            None,
+        )
+        .await
+    }
+
+    async fn commit_inbound_stanza_versioned_guarded_at(
+        &self,
+        delta: whatsapp_rust::store::signal_overlay::SignalDelta,
+        stanza: whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope,
         mut notifications: Vec<whatsapp_rust::store::signal_overlay::SignalNotification>,
         directory: std::path::PathBuf,
         fingerprint: Option<[u8; 32]>,
+        markerless_event: Option<MarkerlessInboundEventProof>,
     ) -> Result<Vec<String>, whatsapp_rust::store::signal_overlay::SignalCommitError> {
         self.validate_plaintext_notifications(&notifications)
             .map_err(whatsapp_rust::store::signal_overlay::SignalCommitError::Storage)?;
@@ -17868,10 +18784,67 @@ impl OntologyWhatsAppBackend {
         };
         let conflict = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let tx_conflict = conflict.clone();
+        let tx_markerless_event = markerless_event;
         let result = self
             .executor
             .write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
                 crate::owl::with_transaction(conn, |conn| {
+                    if let Some(proof) = &tx_markerless_event {
+                        let snapshot =
+                            crate::owl::current_snapshot_tx(conn).map_err(|e| e.to_string())?;
+                        let types = crate::owl::match_instances_batch_as_of(
+                            conn,
+                            "foundation:WhatsAppRawEvent",
+                            &[proof.event.clone()],
+                            snapshot,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        if types.len() != 1
+                            || !types[0].matches
+                            || types[0].has_malformed_type
+                            || crate::owl::entity_last_tx(conn, &proof.event)
+                                .map_err(|e| e.to_string())?
+                                != Some(proof.revision)
+                            || crate::owl::get_iri_property(
+                                conn,
+                                &proof.event,
+                                "foundation:hasStatus",
+                            )
+                            .map_err(|e| e.to_string())?
+                            .as_deref()
+                                != Some("foundation:Pending")
+                            || crate::owl::get_iri_property(
+                                conn,
+                                &proof.event,
+                                "foundation:whatsappRawEventInboundJob",
+                            )
+                            .map_err(|e| e.to_string())?
+                            .as_deref()
+                                != Some(proof.job.as_str())
+                            || crate::owl::get_iri_property(
+                                conn,
+                                &proof.event,
+                                "foundation:whatsappRawEventScope",
+                            )
+                            .map_err(|e| e.to_string())?
+                            .as_deref()
+                                != Some(proof.scope.as_str())
+                            || crate::owl::get_iri_property(
+                                conn,
+                                &proof.event,
+                                "foundation:whatsappRawEventSourceRecord",
+                            )
+                            .map_err(|e| e.to_string())?
+                            .as_deref()
+                                != Some(proof.source_record.as_str())
+                            || scope.as_deref() != Some(proof.scope.as_str())
+                            || !marker.jobs.iter().any(|row| row.1 == proof.job)
+                        {
+                            return Err(
+                                "Markerless inbound event evidence changed before commit".into()
+                            );
+                        }
+                    }
                     if let Some(expected) = account.as_deref() {
                         let current = Self::current::<whatsapp_rust::wacore::store::Device>(
                             conn, "device", "active",
@@ -19538,9 +20511,7 @@ fn expected_whatsapp_person_iri(
         stable_iri("WhatsAppPerson", &canonical),
         stable_iri("WhatsAppPerson", identity),
     ] {
-        if crate::owl::Individual::exists(conn, &candidate)
-            .map_err(|error| error.to_string())?
-        {
+        if crate::owl::Individual::exists(conn, &candidate).map_err(|error| error.to_string())? {
             return Ok(candidate);
         }
     }
@@ -21485,7 +22456,13 @@ fn apply_whatsapp_member_label(
         return Ok(None);
     };
     apply_whatsapp_member_label_for_identity(
-        conn, protocol, group_key, member_key, active_status, phone_index, from_me,
+        conn,
+        protocol,
+        group_key,
+        member_key,
+        active_status,
+        phone_index,
+        from_me,
     )
 }
 
@@ -21526,8 +22503,8 @@ fn apply_whatsapp_member_label_for_identity(
         &format!("{group_iri}|{person_iri}"),
     );
     let membership = crate::owl::Individual::new(&membership_iri);
-    let existing_membership = crate::owl::Individual::exists(conn, &membership_iri)
-        .map_err(|error| error.to_string())?;
+    let existing_membership =
+        crate::owl::Individual::exists(conn, &membership_iri).map_err(|error| error.to_string())?;
     if !existing_membership {
         membership
             .assert_without_icon(
@@ -21585,28 +22562,31 @@ fn apply_raw_protocol_effect(
     {
         let active = crate::core_ontology::status::resolve_active_status(conn)?;
         return apply_whatsapp_member_label_for_identity(
-            conn, protocol, &effect.chat, &effect.actor, &active, people, true,
+            conn,
+            protocol,
+            &effect.chat,
+            &effect.actor,
+            &active,
+            people,
+            true,
         )?
         .ok_or_else(|| "RAW member label missing".into());
     }
-    let key = protocol
-        .key
-        .as_option()
-        .ok_or_else(|| {
-            format!(
-                "RAW control target missing: \
+    let key = protocol.key.as_option().ok_or_else(|| {
+        format!(
+            "RAW control target missing: \
                 protocol_type={:?} \
                 chat={} \
                 actor={} \
                 from_me={} \
                 member_label={:?}",
-                protocol.r#type,
-                effect.chat,
-                effect.actor,
-                effect.from_me,
-                protocol.member_label.as_option()
-            )
-        })?;
+            protocol.r#type,
+            effect.chat,
+            effect.actor,
+            effect.from_me,
+            protocol.member_label.as_option()
+        )
+    })?;
     if key.remote_jid.as_deref() != Some(effect.chat.as_str()) || effect.chat == "status@broadcast"
     {
         return Err("RAW control belongs to a different conversation".into());
@@ -22274,7 +23254,9 @@ pub(crate) fn supported_message_context(
         // These explicit protocol defaults do not describe a paired item or
         // change the image. Preserve their exact value in RAW provenance.
         if context.paired_media_type
-            == Some(whatsapp_rust::waproto::whatsapp::context_info::PairedMediaType::NOT_PAIRED_MEDIA)
+            == Some(
+                whatsapp_rust::waproto::whatsapp::context_info::PairedMediaType::NOT_PAIRED_MEDIA,
+            )
         {
             supported.paired_media_type = context.paired_media_type;
         }
@@ -22290,7 +23272,9 @@ pub(crate) fn supported_message_context(
             // understood signal in the authenticated RAW provenance without
             // deriving an expiration for this message.
             let understood = mode.initiator
-                == Some(whatsapp_rust::waproto::whatsapp::disappearing_mode::Initiator::CHANGED_IN_CHAT)
+                == Some(
+                    whatsapp_rust::waproto::whatsapp::disappearing_mode::Initiator::CHANGED_IN_CHAT,
+                )
                 && mode.trigger.is_none()
                 && mode.initiator_device_jid.is_none()
                 && mode.initiated_by_me.is_none();
@@ -22565,8 +23549,8 @@ fn persist_message_album_context(
         .parent_message_key
         .as_option()
         .ok_or("RAW album parent identity invalid")?;
-    let target = album_parent_target(conn, parent_key, chat)?
-        .ok_or("RAW album parent identity invalid")?;
+    let target =
+        album_parent_target(conn, parent_key, chat)?.ok_or("RAW album parent identity invalid")?;
     for (property, value) in [
         (
             "foundation:whatsappAlbumParentKey",
@@ -24196,9 +25180,7 @@ fn ensure_sender_person(
     ];
     let mut matched_person = None;
     for candidate in candidates {
-        if crate::owl::Individual::exists(conn, &candidate)
-            .map_err(|error| error.to_string())?
-        {
+        if crate::owl::Individual::exists(conn, &candidate).map_err(|error| error.to_string())? {
             matched_person = Some(candidate);
             break;
         }
@@ -26737,6 +27719,88 @@ impl DeviceStore for OntologyWhatsAppBackend {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_v1_duplicate_requires_exact_v3_scope_jobs_and_raw_digest() {
+        use super::legacy_duplicate_mismatch_reason;
+        use std::collections::BTreeSet;
+
+        let logical = "[\"message-id\",\"chat@lid\",\"sender@lid\"]";
+        let scope = "foundation:WhatsAppImportScope_fixture";
+        let session = crate::core_ontology::whatsapp::SESSION_IRI;
+        let jobs = BTreeSet::from(["foundation:WhatsAppInboundEnvelopeJob_fixture".to_string()]);
+        let other_jobs =
+            BTreeSet::from(["foundation:WhatsAppInboundEnvelopeJob_other".to_string()]);
+        let exact = || {
+            legacy_duplicate_mismatch_reason(
+                Some("1"),
+                Some(logical),
+                Some(session),
+                Some(scope),
+                Some(logical),
+                Some(scope),
+                logical,
+                Some(scope),
+                &jobs,
+                &jobs,
+                Some("sha256:matching"),
+                Some("sha256:matching"),
+            )
+        };
+
+        assert_eq!(exact(), None);
+        assert_eq!(
+            legacy_duplicate_mismatch_reason(
+                Some("1"),
+                Some(logical),
+                Some(session),
+                Some("foundation:WhatsAppImportScope_other"),
+                Some(logical),
+                Some(scope),
+                logical,
+                Some(scope),
+                &jobs,
+                &jobs,
+                Some("sha256:matching"),
+                Some("sha256:matching"),
+            ),
+            Some("identity_or_scope_mismatch")
+        );
+        assert_eq!(
+            legacy_duplicate_mismatch_reason(
+                Some("1"),
+                Some(logical),
+                Some(session),
+                Some(scope),
+                Some(logical),
+                Some(scope),
+                logical,
+                Some(scope),
+                &other_jobs,
+                &jobs,
+                Some("sha256:matching"),
+                Some("sha256:matching"),
+            ),
+            Some("legacy_job_set_mismatch")
+        );
+        assert_eq!(
+            legacy_duplicate_mismatch_reason(
+                Some("1"),
+                Some(logical),
+                Some(session),
+                Some(scope),
+                Some(logical),
+                Some(scope),
+                logical,
+                Some(scope),
+                &jobs,
+                &jobs,
+                Some("sha256:legacy"),
+                Some("sha256:v3"),
+            ),
+            Some("raw_digest_mismatch")
+        );
+    }
+
     #[test]
     fn inbound_manifest_structure_is_deterministic_and_rejects_ambiguous_paths() {
         use super::inbound_manifest_structure;
@@ -30203,27 +31267,76 @@ mod tests {
         let executor = fixture_executor(&path);
         let chat = "123456789@g.us";
         let conversation = stable_iri("WhatsAppConversation", chat);
-        executor.write(move |conn| {
-            crate::owl::with_transaction(conn, |conn| {
-                let status = crate::core_ontology::status::resolve_active_status(conn)?;
-                ensure_conversation(conn, chat, None, &status)?;
-                Ok(String::new())
+        executor
+            .write(move |conn| {
+                crate::owl::with_transaction(conn, |conn| {
+                    let status = crate::core_ontology::status::resolve_active_status(conn)?;
+                    ensure_conversation(conn, chat, None, &status)?;
+                    Ok(String::new())
+                })
             })
-        }).await.unwrap();
-        let persist = |text: &str| persist_outgoing_whatsapp_text(
-            &executor, conversation.clone(), chat.into(), "self".into(),
-            "request-1".into(), "message-1".into(), text.into(),
-        );
+            .await
+            .unwrap();
+        let persist = |text: &str| {
+            persist_outgoing_whatsapp_text(
+                &executor,
+                conversation.clone(),
+                chat.into(),
+                "self".into(),
+                "request-1".into(),
+                "message-1".into(),
+                text.into(),
+            )
+        };
         let first = persist("Olá").await.unwrap();
         assert_eq!(persist("Olá").await.unwrap(), first);
-        assert_eq!(persist_outgoing_whatsapp_text(&executor, conversation.clone(), chat.into(), "self".into(), "request-1".into(), "message-2".into(), "Olá".into()).await.unwrap(), first);
+        assert_eq!(
+            persist_outgoing_whatsapp_text(
+                &executor,
+                conversation.clone(),
+                chat.into(),
+                "self".into(),
+                "request-1".into(),
+                "message-2".into(),
+                "Olá".into()
+            )
+            .await
+            .unwrap(),
+            first
+        );
         assert!(persist("Outra mensagem").await.is_err());
-        executor.read(move |conn| {
-            assert_eq!(crate::owl::get_iri_property(conn, &first, "foundation:hasStatus").map_err(|e| e.to_string())?.as_deref(), Some("foundation:WhatsAppMessageSending"));
-            assert_eq!(crate::owl::get_iri_property(conn, &first, "foundation:whatsappMessageConversation").map_err(|e| e.to_string())?.as_deref(), Some(conversation.as_str()));
-            assert_eq!(crate::owl::get_literal_property(conn, &first, "foundation:whatsappMessageContent").map_err(|e| e.to_string())?.as_deref(), Some("Olá"));
-            Ok(())
-        }).await.unwrap();
+        executor
+            .read(move |conn| {
+                assert_eq!(
+                    crate::owl::get_iri_property(conn, &first, "foundation:hasStatus")
+                        .map_err(|e| e.to_string())?
+                        .as_deref(),
+                    Some("foundation:WhatsAppMessageSending")
+                );
+                assert_eq!(
+                    crate::owl::get_iri_property(
+                        conn,
+                        &first,
+                        "foundation:whatsappMessageConversation"
+                    )
+                    .map_err(|e| e.to_string())?
+                    .as_deref(),
+                    Some(conversation.as_str())
+                );
+                assert_eq!(
+                    crate::owl::get_literal_property(
+                        conn,
+                        &first,
+                        "foundation:whatsappMessageContent"
+                    )
+                    .map_err(|e| e.to_string())?
+                    .as_deref(),
+                    Some("Olá")
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -30252,14 +31365,34 @@ mod tests {
                 let second = apply_raw_protocol_effect(conn, &effect, &Default::default())?;
                 assert_eq!(first, second);
                 assert_eq!(
-                    crate::owl::get_iri_property(conn, &first, "foundation:whatsappGroupMembershipPerson")
-                        .map_err(|error| error.to_string())?
-                        .as_deref(),
+                    crate::owl::get_iri_property(
+                        conn,
+                        &first,
+                        "foundation:whatsappGroupMembershipPerson"
+                    )
+                    .map_err(|error| error.to_string())?
+                    .as_deref(),
                     Some("foundation:ThisUser")
                 );
-                assert_eq!(crate::owl::Class::get_instances(conn, "foundation:WhatsAppGroupMemberLabelObservation").map_err(|error| error.to_string())?.len(), 1);
-                assert!(crate::owl::Class::get_instances(conn, "foundation:WhatsAppMessage").map_err(|error| error.to_string())?.is_empty());
-                assert!(crate::owl::Class::get_instances(conn, "foundation:IngestionItem").map_err(|error| error.to_string())?.is_empty());
+                assert_eq!(
+                    crate::owl::Class::get_instances(
+                        conn,
+                        "foundation:WhatsAppGroupMemberLabelObservation"
+                    )
+                    .map_err(|error| error.to_string())?
+                    .len(),
+                    1
+                );
+                assert!(
+                    crate::owl::Class::get_instances(conn, "foundation:WhatsAppMessage")
+                        .map_err(|error| error.to_string())?
+                        .is_empty()
+                );
+                assert!(
+                    crate::owl::Class::get_instances(conn, "foundation:IngestionItem")
+                        .map_err(|error| error.to_string())?
+                        .is_empty()
+                );
                 effect.from_me = false;
                 effect.actor = "456@lid".into();
                 assert!(apply_raw_protocol_effect(conn, &effect, &Default::default()).is_err());
@@ -30284,7 +31417,13 @@ mod tests {
             ..Default::default()
         };
         assert!(supported_message_context(&source).is_ok());
-        source.image_message.as_option_mut().unwrap().context_info.as_option_mut().unwrap()
+        source
+            .image_message
+            .as_option_mut()
+            .unwrap()
+            .context_info
+            .as_option_mut()
+            .unwrap()
             .paired_media_type = Some(wa::context_info::PairedMediaType::HD_IMAGE_CHILD);
         assert!(supported_message_context(&source).is_err());
     }
@@ -30294,30 +31433,50 @@ mod tests {
         use whatsapp_rust::waproto::whatsapp as wa;
         let (_directory, path) = fixture_path();
         let executor = fixture_executor(&path);
-        executor.write(|conn| crate::owl::with_transaction(conn, |conn| {
-            let status = crate::core_ontology::status::resolve_active_status(conn)?;
-            let person = crate::owl::Individual::new("test:album-alias-person");
-            person.assert_without_icon(conn, "foundation:Person", "Pessoa", ORIGIN)
-                .map_err(|error| error.to_string())?;
-            ensure_structured_fact(conn, "test:album-alias-person", "foundation:hasStatus", Object::Iri(status))?;
-            person.add_property(conn, "foundation:whatsappParticipantKey", vec![
-                history_event_text("5511983316729@s.whatsapp.net"),
-                history_event_text("57870422954109@lid"),
-            ], ORIGIN).map_err(|error| error.to_string())?;
-            let mut key = wa::MessageKey {
-                remote_jid: Some("57870422954109@lid".into()),
-                from_me: Some(false),
-                id: Some("album-parent".into()),
-                ..Default::default()
-            };
-            let target = album_parent_target(conn, &key, "5511983316729@s.whatsapp.net")?
-                .expect("proven alias");
-            assert_eq!(target.conversation, "5511983316729@s.whatsapp.net");
-            assert_eq!(target.participant, "5511983316729@s.whatsapp.net");
-            key.remote_jid = Some("999@lid".into());
-            assert!(album_parent_target(conn, &key, "5511983316729@s.whatsapp.net")?.is_none());
-            Ok(String::new())
-        })).await.unwrap();
+        executor
+            .write(|conn| {
+                crate::owl::with_transaction(conn, |conn| {
+                    let status = crate::core_ontology::status::resolve_active_status(conn)?;
+                    let person = crate::owl::Individual::new("test:album-alias-person");
+                    person
+                        .assert_without_icon(conn, "foundation:Person", "Pessoa", ORIGIN)
+                        .map_err(|error| error.to_string())?;
+                    ensure_structured_fact(
+                        conn,
+                        "test:album-alias-person",
+                        "foundation:hasStatus",
+                        Object::Iri(status),
+                    )?;
+                    person
+                        .add_property(
+                            conn,
+                            "foundation:whatsappParticipantKey",
+                            vec![
+                                history_event_text("5511983316729@s.whatsapp.net"),
+                                history_event_text("57870422954109@lid"),
+                            ],
+                            ORIGIN,
+                        )
+                        .map_err(|error| error.to_string())?;
+                    let mut key = wa::MessageKey {
+                        remote_jid: Some("57870422954109@lid".into()),
+                        from_me: Some(false),
+                        id: Some("album-parent".into()),
+                        ..Default::default()
+                    };
+                    let target = album_parent_target(conn, &key, "5511983316729@s.whatsapp.net")?
+                        .expect("proven alias");
+                    assert_eq!(target.conversation, "5511983316729@s.whatsapp.net");
+                    assert_eq!(target.participant, "5511983316729@s.whatsapp.net");
+                    key.remote_jid = Some("999@lid".into());
+                    assert!(
+                        album_parent_target(conn, &key, "5511983316729@s.whatsapp.net")?.is_none()
+                    );
+                    Ok(String::new())
+                })
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -32550,6 +33709,112 @@ mod tests {
             identity,
             node_bytes: bytes::Bytes::copy_from_slice(&bytes[1..]),
         }
+    }
+
+    #[test]
+    fn markerless_inbound_metadata_is_rebuilt_only_from_matching_ordinal_and_padding() {
+        use super::inbound_signal_encoding_for_ordinal;
+        let stanza = fixture_signal_stanza(
+            whatsapp_rust::store::signal_overlay::SignalStanzaIdentity {
+                message_id: "markerless-recovery".into(),
+                chat: "chat@s.whatsapp.net".into(),
+                sender: "sender@s.whatsapp.net".into(),
+            },
+            vec![
+                ("pkmsg", bytes::Bytes::from_static(b"cipher-0")),
+                ("skmsg", bytes::Bytes::from_static(b"cipher-1")),
+            ],
+        );
+
+        assert_eq!(
+            inbound_signal_encoding_for_ordinal(&stanza.node_bytes, 0, 2, None).unwrap(),
+            "pkmsg"
+        );
+        assert_eq!(
+            inbound_signal_encoding_for_ordinal(&stanza.node_bytes, 1, 2, None).unwrap(),
+            "skmsg"
+        );
+        assert!(inbound_signal_encoding_for_ordinal(&stanza.node_bytes, 2, 2, None).is_err());
+        assert!(inbound_signal_encoding_for_ordinal(&stanza.node_bytes, 0, 3, None).is_err());
+    }
+
+    #[test]
+    fn markerless_inbound_metadata_uses_encrypted_node_ordinal_after_meta() {
+        use super::inbound_signal_encoding_for_ordinal;
+        let meta = whatsapp_rust::NodeBuilder::new("meta")
+            .attr("kind", "test")
+            .build();
+        let encrypted = whatsapp_rust::NodeBuilder::new("enc")
+            .attr("type", "msg")
+            .attr("v", "2")
+            .bytes(b"ciphertext".to_vec())
+            .build();
+        let root = whatsapp_rust::NodeBuilder::new("message")
+            .children(vec![meta, encrypted])
+            .build();
+        let bytes =
+            whatsapp_rust::wacore_binary::marshal::marshal_ref(&root.as_node_ref()).unwrap();
+        assert_eq!(bytes.first(), Some(&0));
+        let encoded = bytes::Bytes::copy_from_slice(&bytes[1..]);
+
+        assert_eq!(
+            inbound_signal_encoding_for_ordinal(&encoded, 0, 2, None).unwrap(),
+            "msg"
+        );
+        assert!(inbound_signal_encoding_for_ordinal(&encoded, 1, 2, None).is_err());
+    }
+
+    #[test]
+    fn markerless_inbound_metadata_filters_participant_enc_by_local_pn() {
+        use super::inbound_signal_encoding_for_ordinal;
+        let root_encrypted = whatsapp_rust::NodeBuilder::new("enc")
+            .attr("type", "msg")
+            .attr("v", "2")
+            .bytes(b"root-ciphertext".to_vec())
+            .build();
+        let other = whatsapp_rust::NodeBuilder::new("to")
+            .attr("jid", "other@s.whatsapp.net")
+            .children(vec![whatsapp_rust::NodeBuilder::new("enc")
+                .attr("type", "pkmsg")
+                .attr("v", "2")
+                .bytes(b"other-ciphertext".to_vec())
+                .build()])
+            .build();
+        let own = whatsapp_rust::NodeBuilder::new("to")
+            .attr("jid", "own@s.whatsapp.net")
+            .children(vec![whatsapp_rust::NodeBuilder::new("enc")
+                .attr("type", "skmsg")
+                .attr("v", "2")
+                .bytes(b"own-ciphertext".to_vec())
+                .build()])
+            .build();
+        let participants = whatsapp_rust::NodeBuilder::new("participants")
+            .children(vec![other, own])
+            .build();
+        let root = whatsapp_rust::NodeBuilder::new("message")
+            .children(vec![root_encrypted, participants])
+            .build();
+        let bytes =
+            whatsapp_rust::wacore_binary::marshal::marshal_ref(&root.as_node_ref()).unwrap();
+        assert_eq!(bytes.first(), Some(&0));
+        let encoded = bytes::Bytes::copy_from_slice(&bytes[1..]);
+        let own_jid: whatsapp_rust::Jid = "own@s.whatsapp.net".parse().unwrap();
+        let other_jid: whatsapp_rust::Jid = "other@s.whatsapp.net".parse().unwrap();
+
+        assert_eq!(
+            inbound_signal_encoding_for_ordinal(&encoded, 0, 2, Some(&own_jid)).unwrap(),
+            "msg"
+        );
+        assert_eq!(
+            inbound_signal_encoding_for_ordinal(&encoded, 1, 2, Some(&own_jid)).unwrap(),
+            "skmsg"
+        );
+        assert!(inbound_signal_encoding_for_ordinal(&encoded, 2, 2, Some(&own_jid)).is_err());
+        assert_eq!(
+            inbound_signal_encoding_for_ordinal(&encoded, 1, 2, Some(&other_jid)).unwrap(),
+            "pkmsg"
+        );
+        assert!(inbound_signal_encoding_for_ordinal(&encoded, 1, 2, None).is_err());
     }
 
     struct IsolatedSignalTestStore {
@@ -37054,6 +38319,68 @@ mod tests {
         assert!(backend.is_inbound_job_complete(reaction_job).await.unwrap());
         drop(lease);
 
+        let missing_reaction_message = wa::Message {
+            reaction_message: MessageField::some(wa::message::ReactionMessage {
+                key: MessageField::some(wa::MessageKey {
+                    remote_jid: Some(chat.into()),
+                    id: Some("missing-target".into()),
+                    from_me: Some(false),
+                    ..Default::default()
+                }),
+                text: Some("👍".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (missing_reaction_job, missing_reaction_raw, missing_reaction_lease) = stage(
+            "fixture-live-reaction-missing-target",
+            missing_reaction_message,
+        )
+        .await;
+        assert!(backend
+            .persist_live_non_message_at(
+                &client,
+                &missing_reaction_lease,
+                missing_reaction_raw,
+                missing_reaction_job.clone(),
+                scope.clone(),
+                LiveNonMessage::Reaction {
+                    envelope: HistoryEventKey {
+                        id: Some("fixture-live-reaction-missing-target".into()),
+                        remote_jid: Some(chat.into()),
+                        from_me: Some(false),
+                        participant: Some(chat.into()),
+                    },
+                    reaction: HistoryEventData::Reaction {
+                        key: Some(HistoryEventKey {
+                            id: Some("missing-target".into()),
+                            remote_jid: Some(chat.into()),
+                            from_me: Some(false),
+                            ..Default::default()
+                        }),
+                        text: Some("👍".into()),
+                        grouping_key: None,
+                        timestamp_ms: None,
+                        unread: None,
+                    },
+                    target: HistoryReactionTarget {
+                        conversation: chat.into(),
+                        message_id: "missing-target".into(),
+                        participant: chat.into(),
+                        from_me: false,
+                    },
+                },
+                |_, message, _| message.reaction_message.is_set(),
+                dir.clone(),
+            )
+            .await
+            .is_err());
+        assert!(!backend
+            .is_inbound_job_complete(missing_reaction_job)
+            .await
+            .unwrap());
+        drop(missing_reaction_lease);
+
         let page = wa::HistorySync {
             conversations: vec![wa::Conversation {
                 id: chat.into(),
@@ -39596,12 +40923,15 @@ mod tests {
                 )
                 .is_none()
             );
-            client_backend
-                .complete_uninterpreted_stanza(raw, &client_envelope)
-                .await
-                .unwrap();
+            assert_eq!(
+                client_backend
+                    .complete_uninterpreted_stanza(raw, &client_envelope)
+                    .await
+                    .unwrap_err(),
+                "Inbound stanza outputs lack durable settlement proof"
+            );
             drop(lease);
-            assert!(!client_backend
+            assert!(client_backend
                 .inbound_job_has_pending_raw(saved_jobs[0].clone())
                 .await
                 .unwrap());
@@ -39929,10 +41259,13 @@ mod tests {
                     },
                 ))
                 .unwrap();
-            client
-                .replay_stored_inbound_message(store.as_ref(), &jobs[0])
-                .await
-                .unwrap();
+            assert_eq!(
+                client
+                    .replay_stored_inbound_message(store.as_ref(), &jobs[0])
+                    .await
+                    .unwrap_err(),
+                "replay requires a verified domain baseline"
+            );
             assert!(store
                 .backend
                 .pending_inbound_jobs(None)
@@ -39940,7 +41273,7 @@ mod tests {
                 .unwrap()
                 .0
                 .iter()
-                .all(|job| job != &jobs[0]));
+                .any(|job| job == &jobs[0]));
             let dm_group: whatsapp_rust::Jid = "120363000000000002@g.us".parse().unwrap();
             let dm_name =
                 make_sender_key_name(&dm_group, &stage_sender.to_non_ad().to_protocol_address());
@@ -40142,10 +41475,63 @@ mod tests {
                 .inbound_job_has_pending_raw(first_jobs[0].clone())
                 .await
                 .unwrap());
+            let logical = atomic_stanza_key(&stanza.identity).unwrap();
+            let attempts = client_backend
+                .inbound_attempts_for_gate(logical.clone())
+                .await
+                .unwrap();
+            let (attempt_record, attempt_jobs) = attempts
+                .iter()
+                .find(|(record, jobs)| !record.is_empty() && jobs == &first_jobs)
+                .cloned()
+                .expect("the matching v3 attempt must be present");
             let raw_record = client_backend
                 .persist_uninterpreted_stanza_at(stanza.clone(), client_dir.path().join("raw"))
                 .await
                 .unwrap();
+            client_backend
+                .executor
+                .write({
+                    let raw_record = raw_record.clone();
+                    let matching_job = first_jobs[0].clone();
+                    move |conn| {
+                        crate::owl::Individual::new(&raw_record)
+                            .add_property(
+                                conn,
+                                "foundation:inboundStanzaJob",
+                                vec![Object::Iri(matching_job)],
+                                "test",
+                            )
+                            .map_err(|error| error.to_string())?;
+                        Ok(String::new())
+                    }
+                })
+                .await
+                .unwrap();
+            let coverage_record = raw_record.clone();
+            let coverage_logical = logical.clone();
+            let coverage_attempt = attempt_record.clone();
+            let coverage_jobs = attempt_jobs.clone();
+            assert_eq!(
+                client_backend
+                    .executor
+                    .read(move |conn| {
+                        crate::owl::with_read_snapshot(conn, |conn, snapshot| {
+                            OntologyWhatsAppBackend::pending_legacy_stanza_is_covered_by_attempt_at(
+                                conn,
+                                &coverage_record,
+                                &coverage_logical,
+                                Some("foundation:WhatsAppImportScope_mismatched"),
+                                &coverage_attempt,
+                                &coverage_jobs,
+                                snapshot,
+                            )
+                        })
+                    })
+                    .await,
+                Err("Inbound duplicate attempt identity conflict".to_string()),
+                "a different account scope cannot cover the legacy stanza"
+            );
             assert!(
                 client_backend
                     .gate_inbound_attempts_at(
@@ -40155,22 +41541,137 @@ mod tests {
                         client_dir.path().join("raw")
                     )
                     .await
-                    .is_err(),
-                "unclassified legacy raw must block the gate"
+                    .is_ok(),
+                "an exact same-scope, same-digest, same-job v3 attempt covers the legacy duplicate"
             );
-            client_backend
-                .complete_uninterpreted_stanza(raw_record, &stanza)
-                .await
-                .unwrap();
-            client_backend
-                .gate_inbound_attempts_at(
-                    &client,
-                    &lease,
-                    |_, message, _| message.conversation.as_deref() == Some("retry stage"),
+            assert_eq!(
+                client_backend
+                    .executor
+                    .read({
+                        let raw_record = raw_record.clone();
+                        move |conn| {
+                            crate::owl::get_literal_property(
+                                conn,
+                                &raw_record,
+                                "foundation:inboundStanzaState",
+                            )
+                            .map_err(|error| error.to_string())
+                        }
+                    })
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("pending"),
+                "duplicate coverage must not mark the legacy raw processed"
+            );
+            let different_node = invalid_retry.original_bytes();
+            let different_stanza = whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope {
+                identity: stanza.identity.clone(),
+                node_bytes: different_node,
+            };
+            let different_raw_record = client_backend
+                .persist_uninterpreted_stanza_at(
+                    different_stanza.clone(),
                     client_dir.path().join("raw"),
                 )
                 .await
                 .unwrap();
+            client_backend
+                .executor
+                .write({
+                    let different_raw_record = different_raw_record.clone();
+                    let matching_job = first_jobs[0].clone();
+                    move |conn| {
+                        crate::owl::Individual::new(&different_raw_record)
+                            .add_property(
+                                conn,
+                                "foundation:inboundStanzaJob",
+                                vec![Object::Iri(matching_job)],
+                                "test",
+                            )
+                            .map_err(|error| error.to_string())?;
+                        Ok(String::new())
+                    }
+                })
+                .await
+                .unwrap();
+            assert!(
+                client_backend
+                    .gate_inbound_attempts_at(
+                        &client,
+                        &lease,
+                        |_, message, _| message.conversation.as_deref() == Some("retry stage"),
+                        client_dir.path().join("raw"),
+                    )
+                    .await
+                    .is_err(),
+                "a different encrypted digest must keep the legacy record blocking"
+            );
+            client_backend
+                .executor
+                .write({
+                    let raw_record = raw_record.clone();
+                    let mismatched_job = second_jobs[0].clone();
+                    move |conn| {
+                        crate::owl::Individual::new(&raw_record)
+                            .add_property(
+                                conn,
+                                "foundation:inboundStanzaJob",
+                                vec![Object::Iri(mismatched_job)],
+                                "test",
+                            )
+                            .map_err(|error| error.to_string())?;
+                        Ok(String::new())
+                    }
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                client_backend
+                    .complete_uninterpreted_stanza(different_raw_record.clone(), &different_stanza,)
+                    .await
+                    .unwrap_err(),
+                "Inbound stanza outputs lack durable settlement proof"
+            );
+            assert_eq!(
+                client_backend
+                    .complete_uninterpreted_stanza(raw_record.clone(), &stanza)
+                    .await
+                    .unwrap_err(),
+                "Inbound stanza outputs lack durable settlement proof"
+            );
+            client_backend
+                .executor
+                .write({
+                    let records = [different_raw_record, raw_record.clone()];
+                    move |conn| {
+                        for record in records {
+                            crate::owl::Individual::new(&record)
+                                .replace_property_literals(
+                                    conn,
+                                    "foundation:inboundStanzaState",
+                                    vec![history_event_text("processed")],
+                                    "test",
+                                )
+                                .map_err(|error| error.to_string())?;
+                        }
+                        Ok(String::new())
+                    }
+                })
+                .await
+                .unwrap();
+            assert!(
+                client_backend
+                    .gate_inbound_attempts_at(
+                        &client,
+                        &lease,
+                        |_, message, _| message.conversation.as_deref() == Some("retry stage"),
+                        client_dir.path().join("raw"),
+                    )
+                    .await
+                    .is_ok(),
+                "processed legacy records no longer block retry validation"
+            );
             let existing = stable_iri(
                 "WhatsAppMessage",
                 &format!(
@@ -44553,9 +46054,7 @@ mod tests {
                     context_info: MessageField::some(wa::ContextInfo {
                         is_forwarded: Some(true),
                         disappearing_mode: MessageField::some(wa::DisappearingMode {
-                            initiator: Some(
-                                wa::disappearing_mode::Initiator::CHANGED_IN_CHAT,
-                            ),
+                            initiator: Some(wa::disappearing_mode::Initiator::CHANGED_IN_CHAT),
                             ..Default::default()
                         }),
                         ..Default::default()
@@ -44720,10 +46219,14 @@ mod tests {
             ..Default::default()
         };
         stage(executor.clone(), first_page, scope.clone(), account.into()).await;
-        use crate::commands::whatsapp::history_transform::{scan, scan_before_conversation_support};
-        assert!(!scan_before_conversation_support(&executor, account, &scope)
-            .await
-            .unwrap());
+        use crate::commands::whatsapp::history_transform::{
+            scan, scan_before_conversation_support,
+        };
+        assert!(
+            !scan_before_conversation_support(&executor, account, &scope)
+                .await
+                .unwrap()
+        );
         let pending_scope = scope.clone();
         let previously_unsupported_text = executor
             .read(move |conn| {
@@ -44983,8 +46486,7 @@ mod tests {
                     )
                     .unwrap();
                     assert_eq!(
-                        target,
-                        expected_group,
+                        target, expected_group,
                         "both reaction records target the group message"
                     );
                     reaction_texts.push(content.unwrap_or_default());

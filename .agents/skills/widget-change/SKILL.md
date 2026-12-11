@@ -5,6 +5,12 @@ description: "Use when modifying an existing Foundation widget — updating its 
 
 # Widget Change
 
+## Entry point and approval
+
+For a reusable Foundation widget change, the primary agent resolves the Feature and delivery set in MCP. Use `$feature-plan` or `$userstory-plan` for missing PO scope and AC, applicable UX, or architecture approvals. Reuse recorded approvals only when the shared Feature contracts cover the requested change. Apply the steps below only inside the approved execution assigned to one `developer-fullstack` through `$feature-implement` or `$userstory-implement`. The primary agent owns plan records, final validation, and reconciliation with code. Read `.agents/guidance/product-workflow.md` and `.agents/guidance/ontology-modeling.md`.
+
+For a widget change confined to one configured application, edit that application's ontology or semantic widget configuration.
+
 ## Specialist guidance
 
 Include `.agents/guidance/developer-fullstack.md` and its frontend technical reference in component briefs; include its backend technical reference and `ontology-modeling.md` for ontology or Rust work, and `ingestion.md` for conversation/import widgets.
@@ -18,16 +24,17 @@ Include `.agents/guidance/developer-fullstack.md` and its frontend technical ref
 1. Find the WidgetType individual: `search(class_iri: "foundation:WidgetType", filters: [{detail: "rdfs:label", value: "<name>"}])`.
 2. Use `replace_property_values` on the IRI to update fields like:
    - `foundation:hasIcon`
-   - `foundation:widgetDefaultWidth` / `foundation:widgetDefaultHeight`
+   - `foundation:widgetDefaultWidthRole` and its corresponding positive `foundation:widgetDefaultWidth` (196 × the numerator of the role, `1/6` through `6/6`), plus `foundation:widgetDefaultHeight` as applicable
    - `foundation:widgetSupportedClass`
    - `foundation:widgetUsageNote`
-3. Changes take effect immediately — no recompile needed.
+3. Update width role and compatibility width together when sizing changes. Read back changed metadata. Metadata-only changes take effect without recompilation.
 
 ## Steps for component change
 - Edit the existing `.svelte` file in `src/lib/components/widgets/`. Two contracts must remain intact:
   - `widget-header` class child must exist (drag listener target).
   - Close button must call `invoke('widget_blackboard__remove_widget', { widgetId })`.
 - ALWAYS run `cargo check --manifest-path src-tauri/Cargo.toml` after if anything touched Tauri commands.
+- For component changes, run `npm run check`. Inspect the affected behavior in the integrated browser and return the observed evidence to the primary agent.
 
 ## Rules
 - NEVER rename `widget_type` ID without also updating the dispatch branch in `WidgetManager.svelte`.

@@ -1,31 +1,31 @@
 ---
 name: release-create
-description: "Creates a new FOUNDATION release — bumps version, updates CHANGELOG, SoftwareRelease.ttl, README, commits, tags, and publishes a GitHub release."
+description: "Creates a Foundation Desktop release by bumping the version, updating CHANGELOG and README, recording the release in Foundation MCP, and committing, tagging, and publishing it on GitHub."
 ---
 
-# Release FOUNDATION
+# Release Foundation Desktop
 
 ## Specialist guidance
 
 Follow `.agents/guidance/devops.md` for branch, tag, build, and deployment constraints.
 
-## Current Version
-Execute `grep '^version' src-tauri/Cargo.toml | head -1`.
-## Recent Commits (since last tag)
-Execute `git log $(git describe --tags --abbrev=0 2>/dev/null || echo "HEAD~20")..HEAD --oneline 2>/dev/null || git log --oneline -15`.
-## Last Release Entry
-Execute `sqlite3 ~/Documents/Foundation/FOUNDATION.db "SELECT t_ver.object_value, t_date.object_value, t_log.object_value FROM triples t_ver JOIN triples t_date ON t_date.subject = t_ver.subject AND t_date.predicate = 'foundation:releaseDate' AND t_date.retracted = 0 LEFT JOIN triples t_log ON t_log.subject = t_ver.subject AND t_log.predicate = 'foundation:changelog' AND t_log.retracted = 0 WHERE t_ver.predicate = 'foundation:versionNumber' AND t_ver.retracted = 0 AND t_ver.subject LIKE 'foundation:FoundationRelease_%' ORDER BY t_date.object_value DESC LIMIT 1;" 2>/dev/null || echo "(no releases found)"`.
+## Release baseline
+
+Read the current Desktop version in `src-tauri/Cargo.toml` and `package.json`. Resolve Foundation Desktop (`foundation:SoftwareProduct_1780673643997`) and enumerate its linked `foundation:SoftwareRelease` records through Foundation MCP. Verify the latest applicable Desktop release against published GitHub release history and the corresponding Desktop Git tag, then inspect the commits from that tag to the release candidate.
+
+When Desktop has no linked release records, use the verified published or tagged Desktop history as the baseline. Legacy releases linked to Foundation CORE (`foundation:FoundationProduct`) may corroborate the baseline when their version matches the Desktop release artifacts or tag. Preserve the historical records and continue Desktop versioning from the verified baseline.
+
 ---
 
 ## Instructions
 
 ### Step 0 — Product status integrity gate
 
-Run `$product-integrity-audit` against `foundation:FoundationProduct` before changing release files. The audit is read-only. Stop release preparation while it reports any Blocker; route code/criteria drift through `$feature-code-sync`, planning through `$userstory-plan`, and incomplete validation through the primary agent. Resolve scope questions explicitly and retain the audit report with the release work notes.
+Before changing release files, run `$product-integrity-audit` for Foundation Desktop (`foundation:SoftwareProduct_1780673643997`). If the release changes the Core pin or ships affected Core capability or seed changes, audit that applicable Foundation CORE slice (`foundation:FoundationProduct`) at the Core revision that Desktop will use. Compare to the previous release's pin where applicable. Stop release preparation while an applicable audit reports a Blocker. Route code or criteria drift through `$feature-code-sync`, planning through `$feature-plan`, and incomplete validation through the primary agent. Resolve scope questions explicitly and retain the audit reports with the release work notes.
 
 ### Step 1 — Determine the next version
 
-Analyze the commits since the last tag:
+Analyze the commits since the verified Desktop release tag:
 - Any `feat:` commit → **minor** bump (e.g. `0.4.1` → `0.5.0`)
 - Only `fix:` / `refactor:` / `chore:` commits → **patch** bump (e.g. `0.5.0` → `0.5.1`)
 - Breaking changes → **major** bump
@@ -60,14 +60,7 @@ Prepend a new entry at the top of `CHANGELOG.md` (after the header), following K
 
 Only include sections that have content. Derive entries from the commit list.
 
-### Step 4 — Verify, Dump, and Verify Ontology
-
-1. `cargo run --manifest-path scripts/verify-code-iris/Cargo.toml` — must pass with zero missing IRIs; if it fails, create missing entities via MCP before proceeding
-2. `cargo run --manifest-path scripts/dump-ontology/Cargo.toml`
-3. `cargo run --manifest-path scripts/verify-ontology/Cargo.toml` — must pass with zero differences
-4. Include `src-tauri/crates/foundation-core/assets/ontology.sql` in the `git add` on Step 8
-
-### Step 5 — Create SoftwareRelease individual via MCP
+### Step 4 — Create SoftwareRelease individual via MCP
 
 Use `assert_individual` to create the release, then `add_property_values` to set each property:
 
@@ -77,9 +70,9 @@ assert_individual(operations: [{
   label: "FOUNDATION vX.Y.Z",
   comment: "<one-line summary>",
   properties: [
-    {property_iri: "foundation:releaseOf",    values: ["foundation:FoundationProduct"]},
+    {property_iri: "foundation:releaseOf",    values: ["foundation:SoftwareProduct_1780673643997"]},
     {property_iri: "foundation:versionNumber", values: ["X.Y.Z"]},
-    {property_iri: "foundation:licenseType",   values: ["MIT"]},
+    {property_iri: "foundation:licenseType",   values: ["<verified license for this release>"]},
     {property_iri: "foundation:releaseDate",   values: ["YYYY-MM-DD"]},
     {property_iri: "foundation:changelog",     values: ["<semicolon-separated list of commit subjects>"]},
     {property_iri: "foundation:hasStatus",     values: ["foundation:Completed"]}
@@ -89,23 +82,24 @@ assert_individual(operations: [{
 
 Use today's date from the system context (`currentDate`).
 
-### Step 5b — Sync MCPTool records
+### Step 5 — Reconcile and verify the ontology seed
 
-Ensure Foundation MCPTool records match the current implementation in `src-tauri/src/ai/functions/definitions.rs`:
+1. Use Foundation MCP to verify tool records against the runtime registry and confirm that the release's code-referenced ontology IRIs resolve. Route missing, retired, and changed product contracts through the corresponding approved Feature workflow. Resume after reconciliation and readback.
+2. When the approved release changes the shared Feature-plan schema, verify that its required vocabulary is available through the owning Core seed or Desktop ontology installer. Keep individual plans and approval records in the live ontology.
+3. For an applicable Core seed change, generate the seed from the tracked Core Turtle and verify it against the reviewed allowlist. Run these commands from the Desktop repository root, with the sibling Core checkout on the revision under review, following [the ontology base pipeline](../../../scripts/ontology-base-pipeline/README.md):
 
-1. Call `search(concept_iri: "foundation:MCPTool", limit: 50)` to list all existing records.
-2. Compare against the tools returned by `get_available_tools()` in definitions.rs.
-3. For each tool that is **new** (exists in code but not in Foundation):
-   - Call `assert_individual` with `class_iri: "foundation:MCPTool"`, correct `toolDescription`, `inputSchema`, `outputSchema`, `implementedBy`, `functionName` (exact tool name string), `hasStatus: foundation:Completed`.
-4. For each tool that is **renamed** (label mismatch): call `replace_property_values` to update `rdfs:label`, `foundation:functionName`, `toolDescription`, `inputSchema`, `outputSchema`.
-5. For each tool that is **removed** (exists in Foundation but not in code): call `retract_individual`.
-6. For each tool with **stale schemas**: call `replace_property_values` to update `toolDescription`, `inputSchema`, `outputSchema`.
+   ```sh
+   cargo run --manifest-path scripts/ontology-base-pipeline/Cargo.toml -- export-sql
+   cargo run --manifest-path scripts/ontology-base-pipeline/Cargo.toml -- verify
+   ```
 
-### Step 6 — Query features from Foundation
+4. Review `../foundation-core/assets/ontology.sql` in the sibling Core repository. Verify that the Desktop pin references the reviewed Core revision in the authorized release delivery.
+
+### Step 6 — Query Foundation Desktop features
 
 Start from the product to get only features actually linked to it:
 
-1. Call `describe_individual(iris: ["foundation:FoundationProduct"])` to get all `foundation:hasFeature` values.
+1. Enumerate `SoftwareFeature` individuals whose `foundation:partOfProduct` is `foundation:SoftwareProduct_1780673643997`. Follow search pagination and preserve project-specific scope.
 2. For each feature IRI, call `describe_individual` to get its label, comment, and status.
 3. Include features with status `foundation:Completed` or `foundation:InProgress`. Skip `foundation:Pending`.
 4. Use the `comment` field as the one-line description (truncate/summarize if too long).
@@ -120,7 +114,7 @@ Start from the product to get only features actually linked to it:
 - Update download badge URLs to the new version
 - Update the Changelog badge version label
 - If installers are not yet built, keep the download badges commented out
-- Replace (or create) the `## Features` section **between the badges and `## Quick Start`** with the list from Step 5:
+- Replace (or create) the `## Features` section **between the badges and `## Quick Start`** with the list from Step 6:
 
 ```markdown
 ## Features
@@ -135,7 +129,7 @@ One entry per feature, single sentence, status tag at the end.
 
 Stage all changed files **by name** (never `git add -A`):
 ```
-git add src-tauri/Cargo.toml src-tauri/Cargo.lock package.json CHANGELOG.md src-tauri/crates/foundation-core/assets/ontology.sql README.md
+git add src-tauri/Cargo.toml src-tauri/Cargo.lock package.json CHANGELOG.md README.md
 ```
 
 Commit with:

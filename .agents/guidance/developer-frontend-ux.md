@@ -30,7 +30,7 @@ Open the integrated browser in the background for Foundation work. Keep it hidde
 - Use keyboard-operable controls, visible focus, WCAG AA text contrast, accessible names for icon-only actions, and never communicate state through color alone.
 
 ## Semantic widgets and ontology data
-- Keep UI schemas/catalogs and renderer in the Foundation app; `foundation-core` stays independent of visual presentation.
+- Keep Desktop UI schemas, catalogs, and renderers in Desktop. When a Desktop interaction consumes a Core capability, describe the end-user interaction in the Desktop Feature plan and identify the Core dependency.
 - Custom widgets use the semantic json-render catalog. Their specs express intent, context, and bindings to persisted ontology entities/properties; never freeze database values into a widget spec.
 - For durable user actions, render the committed ontology entity immediately with its persisted initial state, then react to ontology/realtime updates for progress and outcome. Do not keep a second client-only copy as the authoritative item or wait for an external echo before showing a successfully persisted entity.
 - External side effects are initiated by the backend worker reacting to the persisted ontology change. The UI creates/requests the durable intent and observes its ontology lifecycle; it does not call the external transport as the sole send path.
@@ -62,7 +62,7 @@ Open the integrated browser in the background for Foundation work. Keep it hidde
 - Keep the Startup screen visible only while a concrete prerequisite prevents the blackboard or its widgets from being usable. Show the actual current step there; do not leave a vague or stale startup label while unrelated maintenance runs.
 - Open the current blackboard as soon as the database and executor are ready. Continue independent cleanup, recalculation, schema preparation, chat history, provider preferences, notifications, and other secondary work asynchronously.
 - After the UI opens, show independent ongoing work through the shared toast pattern. Do not block the blackboard for work that does not prevent it from functioning; show only the real stage and terminal state.
-- Closing chat restores the default board and its saved widgets. Resolve board operations from the conversation actually open in the UI; never assume a fixed/main conversation or infer active conversation from `InProgress` status.
+- Hiding or showing chat preserves the selected board and its widgets. Switch to the default board through the explicit “Lousa padrão” selection. Resolve board operations from the selected board and its associated conversation, if any. Never assume a fixed or main conversation or infer it from `InProgress` status.
 
 ## Chat, notifications, and realtime
 - Conversation transcripts are chronological chat layouts, not generic record lists: latest messages at bottom, incoming/outgoing sides distinct, group author visible, and avatar, timestamp, and media attached to each message. Reuse the semantic `Transcription` component, preserving Foundation tokens instead of copying WhatsApp's colors/layout wholesale.

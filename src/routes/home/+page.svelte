@@ -31,6 +31,7 @@
   let activeBoardConversationIri = $state(null);
   let boardSelectionError = $state(null);
   let boardSelectionLoading = $state(false);
+  let pendingBoardSelection = $state(null);
   const BOARD_SELECTION_KEY = 'selectedBoardConversationIri';
   const DEFAULT_BOARD = '__default__';
   let activeBlackboardIri = $state(null);
@@ -43,26 +44,71 @@
   let showSettings = $state(false);
   let startupTasksStartRequested = false;
 
+  function boardResolutionErrorDetail(error) {
+    if (error instanceof Error) return { name: error.name, message: error.message, stack: error.stack };
+    if (typeof error === 'string') return { message: error };
+    try {
+      return { value: JSON.stringify(error) };
+    } catch {
+      return { message: String(error) };
+    }
+  }
+
   async function resolveBlackboard(conversationIri) {
     const resolutionId = ++blackboardResolutionId;
+    const startedAt = performance.now();
     boardSelectionLoading = true;
+    boardSelectionError = null;
     let timeoutId;
+    let timedOut = false;
+    const request = invoke('widget_blackboard__resolve_blackboard', { conversationId: conversationIri ?? null });
+    void request.then(
+      () => {
+        if (!timedOut) return;
+        console.info('[home] Blackboard resolution completed after timeout', {
+          conversationId: conversationIri,
+          durationMs: Math.round(performance.now() - startedAt),
+        });
+      },
+      (error) => {
+        if (!timedOut) return;
+        console.error('[home] Blackboard resolution failed after timeout', {
+          conversationId: conversationIri,
+          durationMs: Math.round(performance.now() - startedAt),
+          error: boardResolutionErrorDetail(error),
+        });
+      },
+    );
     try {
       const blackboardIri = await Promise.race([
-        invoke('widget_blackboard__resolve_blackboard', { conversationId: conversationIri ?? null }),
+        request,
         new Promise((_, reject) => {
-          timeoutId = setTimeout(() => reject(new Error('A abertura da lousa demorou demais.')), 8000);
+          timeoutId = setTimeout(() => {
+            timedOut = true;
+            reject(new Error('Tempo limite de abertura excedido (8000 ms).'));
+          }, 8000);
         })
       ]);
       if (resolutionId !== blackboardResolutionId) return false;
       activeBlackboardIri = blackboardIri;
       activeBoardConversationIri = conversationIri;
-      boardSelectionError = null;
+      console.info('[home] Blackboard resolved', {
+        conversationId: conversationIri,
+        durationMs: Math.round(performance.now() - startedAt),
+      });
       return true;
     } catch (e) {
-      if (resolutionId !== blackboardResolutionId) return false;
-      console.error('Failed to resolve blackboard:', e);
-      boardSelectionError = 'Não foi possível abrir a lousa selecionada. Tente novamente.';
+      const stale = resolutionId !== blackboardResolutionId;
+      console.error(stale ? '[home] Failed to resolve stale blackboard request' : '[home] Failed to resolve blackboard', {
+        conversationId: conversationIri,
+        durationMs: Math.round(performance.now() - startedAt),
+        stale,
+        error: boardResolutionErrorDetail(e),
+      });
+      if (stale) return false;
+      boardSelectionError = activeBlackboardIri
+        ? 'Não foi possível abrir a lousa selecionada. A lousa atual foi mantida.'
+        : 'Não foi possível abrir a lousa selecionada.';
       return false;
     } finally {
       clearTimeout(timeoutId);
@@ -87,7 +133,7 @@
     // The default blackboard must not wait for AI preferences or full chat history.
     // Those are secondary state and can hydrate after the canvas is already usable.
     homeInitialized = true;
-    void resolveBlackboard(null);
+    void runBoardSelection({ kind: 'restore', conversationIri: null });
     void checkSetupAfterBoardRelease();
     void hydrateHomeState();
   }
@@ -128,7 +174,9 @@
       restoreActiveConversation();
       const savedBoard = localStorage.getItem(BOARD_SELECTION_KEY);
       const boardConversation = savedBoard === DEFAULT_BOARD ? null : (savedBoard ?? (isChatOpen ? activeConversationIri : null));
-      if (boardConversation && restoredSelectionVersion === boardSelectionVersion) void resolveBlackboard(boardConversation);
+      if (boardConversation && restoredSelectionVersion === boardSelectionVersion) {
+        void runBoardSelection({ kind: 'restore', conversationIri: boardConversation });
+      }
       void loadConversations({ all: false });
     } else {
       activeConversationIri = null;
@@ -216,21 +264,40 @@
   }
 
   async function selectConversation(iri) {
-    boardSelectionVersion++;
-    if (!await resolveBlackboard(iri)) return;
-    const previousVisibility = isChatOpen;
-    activeConversationIri = iri;
-    localStorage.setItem('activeConversationIri', iri);
-    localStorage.setItem(BOARD_SELECTION_KEY, iri);
-    isChatOpen = true;
-    chatVisibilityReady = true;
-    chatVisibilitySaveError = null;
-    await persistChatVisibility('open', previousVisibility, ++chatVisibilityRequestId);
+    return runBoardSelection({ kind: 'conversation', conversationIri: iri });
   }
 
   async function selectDefaultBoard() {
-    boardSelectionVersion++;
-    if (await resolveBlackboard(null)) localStorage.setItem(BOARD_SELECTION_KEY, DEFAULT_BOARD);
+    return runBoardSelection({ kind: 'default', conversationIri: null });
+  }
+
+  async function runBoardSelection(selection) {
+    const selectionVersion = ++boardSelectionVersion;
+    pendingBoardSelection = selection;
+    if (!await resolveBlackboard(selection.conversationIri) || selectionVersion !== boardSelectionVersion) return false;
+
+    if (selection.kind === 'conversation') {
+      const previousVisibility = isChatOpen;
+      activeConversationIri = selection.conversationIri;
+      localStorage.setItem('activeConversationIri', selection.conversationIri);
+      localStorage.setItem(BOARD_SELECTION_KEY, selection.conversationIri);
+      isChatOpen = true;
+      chatVisibilityReady = true;
+      chatVisibilitySaveError = null;
+      pendingBoardSelection = null;
+      await persistChatVisibility('open', previousVisibility, ++chatVisibilityRequestId);
+    } else if (selection.kind === 'default') {
+      localStorage.setItem(BOARD_SELECTION_KEY, DEFAULT_BOARD);
+      pendingBoardSelection = null;
+    } else {
+      pendingBoardSelection = null;
+    }
+    return true;
+  }
+
+  async function retryBoardSelection() {
+    if (!pendingBoardSelection || boardSelectionLoading) return;
+    await runBoardSelection(pendingBoardSelection);
   }
 
   async function createConversation(subject) {
@@ -391,7 +458,13 @@
     <div class="workspace-layer" class:workspace-suspended={showSettings} aria-hidden={showSettings} inert={showSettings}>
       {#if chatVisibilityError || chatVisibilitySaveError || conversationsError || boardSelectionError || providerState === 'error'}
         <div class="chat-visibility-error" role="alert" aria-live="assertive">
-          {chatVisibilityError ?? chatVisibilitySaveError ?? conversationsError ?? boardSelectionError ?? 'Não foi possível verificar o provedor de IA.'}
+          <span>{chatVisibilityError ?? chatVisibilitySaveError ?? conversationsError ?? boardSelectionError ?? 'Não foi possível verificar o provedor de IA.'}</span>
+          {#if boardSelectionError && pendingBoardSelection}
+            <Button variant="outline" size="sm" onclick={retryBoardSelection} disabled={boardSelectionLoading}>
+              <span class="material-symbols-outlined" aria-hidden="true">refresh</span>
+              Tentar novamente
+            </Button>
+          {/if}
         </div>
       {/if}
       <div class="canvas-area">
@@ -489,11 +562,18 @@
     max-width: min(42rem, calc(100% - 2 * var(--space-4)));
     padding: var(--space-3) var(--space-4);
     transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-inline-related);
     border: 1px solid color-mix(in srgb, var(--color-error) 55%, transparent);
     border-radius: var(--radius);
     background: var(--color-surface-2);
     color: var(--color-error);
     font-size: var(--type-body-compact);
+  }
+
+  .chat-visibility-error > span {
+    min-width: 0;
   }
 
   :global(.chat-slot .chat-panel) {

@@ -2,6 +2,12 @@
 
 Script Rust automatizado para gerenciar releases do FOUNDATION seguindo [Semantic Versioning](https://semver.org/).
 
+## Foundation Desktop release workflow
+
+Use the [Foundation Desktop release workflow](../../.agents/skills/release-create/SKILL.md) for official releases. It records new `foundation:SoftwareRelease` individuals through Foundation MCP with `foundation:releaseOf` set to `foundation:SoftwareProduct_1780673643997` and lists Desktop-owned Features in the product README.
+
+If Desktop has no linked release records, use verified Desktop GitHub release or tag history as the version baseline. Historical records linked to `foundation:FoundationProduct` can corroborate the baseline when they match the Desktop publication. Keep their original links. The legacy version bump script described below commits, tags, and pushes directly. Release records are managed through Foundation MCP in the official workflow.
+
 ## O que o script faz
 
 1. 📖 Lê a versão atual do `package.json`
@@ -9,7 +15,6 @@ Script Rust automatizado para gerenciar releases do FOUNDATION seguindo [Semanti
 3. 📝 Atualiza versão em:
    - `package.json`
    - `src-tauri/Cargo.toml`
-   - `core-ontology/SoftwareRelease.ttl` (adiciona nova entrada)
 4. 🤖 Atualiza modelos da Claude API (via script `update-models`)
 5. 🔧 Operações Git:
    - Verifica se working tree está limpo (exceto arquivos de versão)
@@ -95,7 +100,6 @@ npm run build:release
 📝 Updating version in files...
    ✅ package.json
    ✅ src-tauri/Cargo.toml
-   ✅ core-ontology/SoftwareRelease.ttl
 
 🤖 Updating AI models from Claude API...
    ✅ Models updated
@@ -159,17 +163,4 @@ git push origin :refs/tags/v0.4.0
 ```toml
 [package]
 version = "0.4.0"
-```
-
-### core-ontology/SoftwareRelease.ttl
-```turtle
-# Version 0.4.0 - 2026-02-28
-foundation:FoundationRelease_0_4_0 a foundation:SoftwareRelease ;
-    rdfs:label "FOUNDATION v0.4.0" ;
-    rdfs:comment "Release version 0.4.0" ;
-    foundation:icon "new_releases" ;
-    foundation:releaseOf foundation:FoundationProduct ;
-    foundation:versionNumber "0.4.0" ;
-    foundation:licenseType "MIT" ;
-    foundation:releaseDate "2026-02-28"^^xsd:date .
 ```

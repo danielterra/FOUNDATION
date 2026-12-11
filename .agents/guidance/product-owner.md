@@ -3,9 +3,10 @@
 Read before product discovery, ontology-backed product planning, feature/story/criterion changes, or public-facing product copy.
 
 ## Product scope and ontology
-- NEVER create Foundation backlog, bug, task, or test-case records for an application built on Foundation; configure application-specific behavior directly in that application's ontology, automations, and semantic widgets. Create Foundation work items only for reusable platform capabilities.
+- NEVER create Foundation backlog, bug, task, or test-case records for an application built on Foundation; configure application-specific behavior directly in that application's ontology, automations, and semantic widgets. Create Foundation work items only for capabilities of Foundation Core or Foundation Desktop.
 - ALWAYS `foundation:Project` / `foundation:SoftwareFeature` / `foundation:UserStory` / `foundation:ArchitectureDecisionRecord` (ADR) — work planning.
-- ALWAYS `foundation:SoftwareAgent` — product-side agent personas only: NOVA (`foundation:LocalAIAssistant`), Automator, etc. **Dev-process personas (architect, support, ux, developer-fullstack, devops) live in [.codex/agents/](.codex/agents/) — NEVER in the ontology**. Process roles are tooling, not product.
+- Set `foundation:partOfProduct` based on whose problem the Feature solves. Foundation CORE (`foundation:FoundationProduct`) serves software developers such as Daniel in his developer role through reusable APIs and contracts. Foundation Desktop (`foundation:SoftwareProduct_1780673643997`) serves daily work for João by default, Daniel as a power user, or the AI Agent acting directly on an end user's behalf. Use observable outcomes and verified delivery to decide ownership. Repository location and the presence of a UI are supporting evidence. Record a future topology in the ADR until it is delivered and retain source and contract links to dependencies in either repository.
+- ALWAYS `foundation:SoftwareAgent` — product-side agent personas only: NOVA (`foundation:LocalAIAssistant`), Automator, etc. **Dev-process personas (architect, support, ux, developer-fullstack, devops) live in [.codex/agents/](../../.codex/agents/) — NEVER in the ontology**. Process roles are tooling, not product.
 - ALWAYS distinguish a defect that violates a defined Acceptance Criterion from a capability the story never specified; route scope gaps to product planning, not bug triage.
 
 ## Refactor requests
@@ -25,7 +26,7 @@ Define the Feature, User Story, and Acceptance Criteria in one conversation. Rev
 - Record each approval in the relevant story changelog. If a later stage requires changing the approved PO scope, return to the PO gate and obtain approval again before continuing.
 
 1. **Feature.** Reuse the Feature that covers the capability. If one is missing, use a noun-based name of at most three words and describe the capability in one sentence.
-2. **User Story.** Define one outcome that can be verified end to end. Use “As [persona], I want [capability] so that [benefit]”. State scope boundaries when they affect delivery. Capture resilience, retry, performance, observability, and error handling in the criteria of the story that delivers the user benefit.
+2. **User Story.** Define one outcome that can be verified end to end. Use a concise persona-and-action label, such as “João opens the Feature diagram”. Record what the persona wants in `foundation:capability` and why it matters in `foundation:benefit`. When presenting the narrative for review, use “As [persona], I want [capability] so that [benefit]”. State scope boundaries when they affect delivery. Capture resilience, retry, performance, observability, and error handling in the criteria of the story that delivers the user benefit.
 3. **Acceptance Criteria.** State the situation and observable result the primary agent can verify for each required behavior. Attach constraints and expected responses to the existing story that delivers the capability. For example, keeping an oversized diagram inside its widget during zoom or pan is a criterion for viewing diagrams. Create a new story only when the request introduces a distinct user outcome. Consolidate criteria that prove the same outcome and add test detail when verification requires it.
 
 ### User outcomes and criteria
@@ -33,7 +34,7 @@ Define the Feature, User Story, and Acceptance Criteria in one conversation. Rev
 - ALWAYS write ACs as observable system responses and results after the story's action. For example, “the connection state is confirmed and shown clearly” is an AC; “the user disconnects” is a User Story.
 - ALWAYS record `foundation:dependsOn` between User Stories when one must be delivered before another can work or be meaningfully validated. Explain the prerequisite in the story/plan and keep unrelated stories independent; do not use backlog order as an implicit dependency.
 
-Before handoff, the PO resolves the record in Foundation and verifies scope, links, status, and the applicable plan. New or changed criteria stay **Pending** until the primary agent records validation evidence. Follow the [product workflow](product-workflow.md) for discovery, checks, and transitions.
+Before handoff, the PO resolves the record in Foundation and verifies scope, links, status, and the applicable plan. New or changed criteria start as **Pending**. The assigned developer records implementation progress, and the primary agent records independent validation evidence and determines the final outcome. Follow the [product workflow](product-workflow.md) for discovery, checks, and transitions.
 
 ## Product communication and positioning
 ### Product facts and terminology

@@ -7,15 +7,15 @@ description: "Run a read-only integrity audit of Foundation Features, User Stori
 
 ## Specialist guidance
 
-Include `.agents/guidance/architect.md`, `.agents/guidance/product-owner.md` as a product-language reference, `.agents/guidance/product-workflow.md`, and when reviewing feature scope, statuses, criteria, or evidence; include `ontology-modeling.md` when reviewing class/property semantics. The primary Codex agent owns product-scope decisions; no Product Owner subagent is used.
+Use `.agents/guidance/architect.md`, `.agents/guidance/product-owner.md`, and `.agents/guidance/product-workflow.md` for Feature scope, statuses, criteria, and evidence. Use `.agents/guidance/ontology-modeling.md` for class and property semantics. The primary Codex agent owns product-scope decisions.
 
 Run a read-only audit of the product graph. This procedure reports inconsistencies; it never changes status, criteria, scope, or changelog values.
 
 ## Data sources
 
 - Use Foundation MCP only for ontology reads. Never use raw SQL or direct database access.
-- Start from the requested product IRI. If omitted for Foundation, use `foundation:FoundationProduct`.
-- Traverse Product → Features → User Stories → Acceptance Criteria using current object-property values.
+- Resolve and verify the requested product in Foundation MCP. For a whole-Foundation audit without a product filter, use both Foundation CORE (`foundation:FoundationProduct`) and Foundation Desktop (`foundation:SoftwareProduct_1780673643997`). For an explicitly requested single product, keep findings scoped to that product.
+- Enumerate Features using the incoming `foundation:partOfProduct` link for each root. When the request identifies a project, check its linked Features against that product scope. Follow incoming `foundation:partOfFeature` to stories and each story’s `foundation:hasAcceptanceCriterion` to criteria. Page every collection and retain shared links when reporting totals.
 - Read each entity's current `foundation:hasStatus`, parent link, relevant `successCriteria` / `capability`, and available AC validation evidence and approval decisions in the current records and changelogs.
 - Read code or test artifacts only to investigate a reported graph-to-code mismatch. Do not treat code presence or a changelog summary alone as proof that an AC passed.
 - If a collection response is truncated or the complete child set cannot be established, report the audit as incomplete and do not certify the product.
@@ -30,7 +30,8 @@ Run a read-only audit of the product graph. This procedure reports inconsistenci
 6. An AC added or changed after its User Story was validated or reached Completed requires the User Story to return to Mudança Pendente before re-planning. Reopen its Feature only when the change proves a gap in delivered `successCriteria`.
 7. Flag statuses that cannot be reconciled with the available code, test, or validation evidence. Do not infer a replacement status.
 
-8. For a commit-scoped audit, verify the inventory against the requested Git revisions, including repository/path identity, hashes, and verified renames or removals. Read back changed structured Feature contracts, owners, and source links. Report shared infrastructure with unresolved ownership when its relationship matters to the audited scope.
+8. Verify Feature ownership by the recipient of the capability. Foundation CORE serves software developers such as Daniel in that role through reusable APIs and contracts. Foundation Desktop serves daily work for João by default, Daniel as a power user, or the AI Agent acting directly on an end user's behalf. Use runtime location and UI as supporting evidence, and retain shared source links across products. For a commit-scoped audit, verify the inventory against the requested Git revisions, including repository/path identity, hashes, and verified renames or removals. Read back changed structured Feature contracts, owners, and source links. Treat ADR target topology as planned until delivered.
+9. When the audited inventory includes a checked-in vendor package or fork built by Foundation, verify coverage of locally adapted production paths. Compare with the exact upstream package version when available and distinguish differences present at import from Git-backed post-import edits. Exclude byte-identical upstream copies and test-only paths. Identify the build features or targets that include each optional path.
 
 ## Severity
 
@@ -40,4 +41,4 @@ Run a read-only audit of the product graph. This procedure reports inconsistenci
 
 ## Report
 
-Return the product IRI, audit timestamp, whether the traversal was complete, totals by entity type and status, and each finding with entity IRI, current status, parent, evidence inspected, severity, and the next workflow (`$feature-code-sync`, `$userstory-plan`, or primary-agent validation). Do not mutate the graph. Release preparation stops while any Blocker remains; resolve Review needed findings or record the explicit scope decision before release.
+Return the audited product IRIs and revisions when scoped, audit timestamp, whether the traversal was complete, totals by entity type and status for each product, and each finding with entity IRI, current status, parent, evidence inspected, severity, and the next workflow (`$feature-code-sync`, `$userstory-plan`, or primary-agent validation). Do not mutate the graph. Release preparation stops while any Blocker remains; resolve Review needed findings or record the explicit scope decision before release.

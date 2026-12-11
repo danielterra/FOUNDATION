@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use whatsapp_rust::prelude::MessageExt;
 use whatsapp_rust::store::signal_overlay::{
     SignalAtomicStore, SignalEnvelopeKind, SignalStanzaEnvelope, SignalStanzaResult,
-    UninterpretedStanzaLease,
+    SignalStoredEnvelope, UninterpretedStanzaLease,
 };
 use whatsapp_rust::types::durability_hook::ReplayDomainContext;
 use whatsapp_rust::wacore::{messages::MessageUtils, types::events::InboundMessage};
@@ -23,6 +23,8 @@ use super::history_transform::{is_operational_message, reaction_target};
 
 static INVALID_STANZA_ROOT_LOG_BUDGET: AtomicUsize = AtomicUsize::new(10);
 static MISSING_INBOUND_MARKER_LOG_BUDGET: AtomicUsize = AtomicUsize::new(10);
+static MARKERLESS_RECOVERY_LOG_BUDGET: AtomicUsize = AtomicUsize::new(20);
+static MARKERLESS_POST_RECOVERY_LOG_BUDGET: AtomicUsize = AtomicUsize::new(100);
 
 pub(super) struct LiveTransform<'a> {
     pub(super) executor: &'a DbExecutor,
@@ -112,9 +114,7 @@ impl CaptureScan {
         if !self.captures.is_empty() {
             return false;
         }
-        if self.snapshot.is_some()
-            && (self.newest_page_only || !self.more_pages)
-        {
+        if self.snapshot.is_some() && (self.newest_page_only || !self.more_pages) {
             self.finish_pass();
             return true;
         }
@@ -256,7 +256,11 @@ impl LiveTransform<'_> {
                 if error.to_string().contains("invalid stanza root")
                     && INVALID_STANZA_ROOT_LOG_BUDGET
                         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                            if left > 0 { Some(left - 1) } else { None }
+                            if left > 0 {
+                                Some(left - 1)
+                            } else {
+                                None
+                            }
                         })
                         .is_ok()
                 {
@@ -353,16 +357,185 @@ impl LiveTransform<'_> {
         if !self.account_is_current() {
             return Err("WhatsApp account changed".into());
         }
-        let envelope = self.backend.load_signal_notification(&job).await?;
-        if envelope.notification.kind != SignalEnvelopeKind::Message {
-            return Err("Live RAW output requires a different interpreter".into());
-        }
-        let identity = match self.backend.inbound_job_stanza_identity(job.clone()).await {
+        let mut marker_recovered = false;
+        let envelope = match self.backend.load_signal_notification(&job).await {
+            Ok(envelope) => envelope,
+            Err(error) if error == "Inbound stanza marker missing" => {
+                if MARKERLESS_RECOVERY_LOG_BUDGET
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                        if left > 0 {
+                            Some(left - 1)
+                        } else {
+                            None
+                        }
+                    })
+                    .is_ok()
+                {
+                    crate::diagnostics::log_backend(
+                        "info",
+                        &format!("[whatsapp] markerless recovery attempt event={event} job={job}"),
+                    );
+                }
+                let recovery = match self
+                    .backend
+                    .load_markerless_inbound_recovery_at(
+                        event.clone(),
+                        job.clone(),
+                        self.scope.to_owned(),
+                        crate::paths::whatsapp_private_dir("whatsapp_inbound_envelopes"),
+                    )
+                    .await
+                {
+                    Ok(recovery) => recovery,
+                    Err(error) => {
+                        if MARKERLESS_RECOVERY_LOG_BUDGET
+                            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                                if left > 0 {
+                                    Some(left - 1)
+                                } else {
+                                    None
+                                }
+                            })
+                            .is_ok()
+                        {
+                            crate::diagnostics::log_backend(
+                                "warn",
+                                &format!(
+                                    "[whatsapp] markerless recovery deferred event={event} job={job} prerequisite={error}"
+                                ),
+                            );
+                        }
+                        return Err(error);
+                    }
+                };
+                for notification in &recovery.notifications {
+                    let candidate = SignalStoredEnvelope {
+                        node_bytes: recovery.stanza.node_bytes.clone(),
+                        notification: notification.clone(),
+                    };
+                    let info = match self.client.validate_stored_inbound(&candidate).await {
+                        Ok(info) => info,
+                        Err(error) => {
+                            if MARKERLESS_RECOVERY_LOG_BUDGET
+                                .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                                    if left > 0 {
+                                        Some(left - 1)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .is_ok()
+                            {
+                                crate::diagnostics::log_backend(
+                                    "warn",
+                                    &format!(
+                                        "[whatsapp] markerless recovery deferred event={event} job={job} prerequisite=notification_validation:{error}"
+                                    ),
+                                );
+                            }
+                            return Err(error);
+                        }
+                    };
+                    if info.id.to_string() != recovery.stanza.identity.message_id
+                        || info.source.chat.to_string() != recovery.stanza.identity.chat
+                        || info.source.sender.to_string() != recovery.stanza.identity.sender
+                    {
+                        let error = "Markerless inbound notification identity conflict";
+                        if MARKERLESS_RECOVERY_LOG_BUDGET
+                            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                                if left > 0 {
+                                    Some(left - 1)
+                                } else {
+                                    None
+                                }
+                            })
+                            .is_ok()
+                        {
+                            crate::diagnostics::log_backend(
+                                "warn",
+                                &format!(
+                                    "[whatsapp] markerless recovery deferred event={event} job={job} prerequisite=notification_identity"
+                                ),
+                            );
+                        }
+                        return Err(error.into());
+                    }
+                }
+                if !self.account_is_current() {
+                    return Err("WhatsApp account changed".into());
+                }
+                if let Err(error) = self
+                    .backend
+                    .commit_markerless_inbound_recovery(recovery)
+                    .await
+                {
+                    if MARKERLESS_RECOVERY_LOG_BUDGET
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                            if left > 0 {
+                                Some(left - 1)
+                            } else {
+                                None
+                            }
+                        })
+                        .is_ok()
+                    {
+                        crate::diagnostics::log_backend(
+                            "warn",
+                            &format!(
+                                "[whatsapp] markerless recovery deferred event={event} job={job} prerequisite=atomic_marker_commit:{error}"
+                            ),
+                        );
+                    }
+                    return Err(error);
+                }
+                crate::diagnostics::log_backend(
+                    "info",
+                    &format!(
+                        "[whatsapp] recovered missing inbound stanza marker event={event} job={job}"
+                    ),
+                );
+                let envelope = match self.backend.load_signal_notification(&job).await {
+                    Ok(envelope) => envelope,
+                    Err(error) => {
+                        if MARKERLESS_POST_RECOVERY_LOG_BUDGET
+                            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                                if left > 0 {
+                                    Some(left - 1)
+                                } else {
+                                    None
+                                }
+                            })
+                            .is_ok()
+                        {
+                            crate::diagnostics::log_backend(
+                                "error",
+                                &format!(
+                                    "[whatsapp] marker-recovered transform failed event={event} job={job} stage=reload_notification error={error}"
+                                ),
+                            );
+                        }
+                        return Err(error);
+                    }
+                };
+                marker_recovered = true;
+                envelope
+            }
+            Err(error) => return Err(error),
+        };
+        let mut stage = "validate_notification_kind";
+        let log_event = event.clone();
+        let log_job = job.clone();
+        let result = async {
+            if envelope.notification.kind != SignalEnvelopeKind::Message {
+                return Err("Live RAW output requires a different interpreter".into());
+            }
+            stage = "load_stanza_identity";
+            let identity = match self.backend.inbound_job_stanza_identity(job.clone()).await {
             Ok(identity) => identity,
             Err(error) => {
                 if error == "Inbound stanza marker missing"
                     && MISSING_INBOUND_MARKER_LOG_BUDGET
-                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                             if left > 0 { Some(left - 1) } else { None }
                         })
                         .is_ok()
@@ -377,29 +550,33 @@ impl LiveTransform<'_> {
                 return Err(error);
             }
         };
-        let scope = self.scope.to_owned();
-        let strand = SignalStanzaEnvelope {
-            identity: identity.clone(),
-            node_bytes: envelope.node_bytes.clone(),
-        };
-        let lease = UninterpretedStanzaLease::acquire(self.backend.clone(), strand)
-            .ok_or("Live RAW message already being processed")?;
-        let info = self.client.validate_stored_inbound(&envelope).await?;
-        if info.id.to_string() != identity.message_id
-            || info.source.chat.to_string() != identity.chat
-            || info.source.sender.to_string() != identity.sender
-        {
-            return Err("Live RAW text identity conflict".into());
-        }
-        let plaintext = MessageUtils::unpad_message_ref(
-            &envelope.notification.plaintext,
-            envelope.notification.padding_version,
-        )
-        .map_err(|_| "Live RAW text padding invalid")?;
-        let message =
-            wa::Message::decode_from_slice(plaintext).map_err(|_| "Live RAW text decode failed")?;
-        let chat = info.source.chat.to_string();
-        if supports_non_message(plaintext, &message, chat == "status@broadcast") {
+            stage = "acquire_stanza_lease";
+            let scope = self.scope.to_owned();
+            let strand = SignalStanzaEnvelope {
+                identity: identity.clone(),
+                node_bytes: envelope.node_bytes.clone(),
+            };
+            let lease = UninterpretedStanzaLease::acquire(self.backend.clone(), strand)
+                .ok_or("Live RAW message already being processed")?;
+            stage = "validate_stored_notification";
+            let info = self.client.validate_stored_inbound(&envelope).await?;
+            if info.id.to_string() != identity.message_id
+                || info.source.chat.to_string() != identity.chat
+                || info.source.sender.to_string() != identity.sender
+            {
+                return Err("Live RAW text identity conflict".into());
+            }
+            stage = "decode_message";
+            let plaintext = MessageUtils::unpad_message_ref(
+                &envelope.notification.plaintext,
+                envelope.notification.padding_version,
+            )
+            .map_err(|_| "Live RAW text padding invalid")?;
+            let message = wa::Message::decode_from_slice(plaintext)
+                .map_err(|_| "Live RAW text decode failed")?;
+            let chat = info.source.chat.to_string();
+            stage = "interpret_non_message";
+            if supports_non_message(plaintext, &message, chat == "status@broadcast") {
             let meaning = if let Some(call) = supported_call_log(&message) {
                 LiveNonMessage::Call {
                     envelope: HistoryEventKey {
@@ -434,6 +611,7 @@ impl LiveTransform<'_> {
                     target,
                 }
             } else if let Some(update) = supported_encrypted_event_response(&message) {
+                stage = "decrypt_event_response";
                 let target = reaction_target(
                     update
                         .event_creation_message_key
@@ -453,6 +631,7 @@ impl LiveTransform<'_> {
                     .await?;
                 LiveNonMessage::EventResponse { target, response }
             } else if let Some(update) = supported_encrypted_vote(&message) {
+                stage = "decrypt_poll_vote";
                 let target = reaction_target(
                     update
                         .poll_creation_message_key
@@ -489,6 +668,7 @@ impl LiveTransform<'_> {
             if !self.account_is_current() {
                 return Err("WhatsApp account changed".into());
             }
+            stage = "persist_non_message";
             return self
                 .backend
                 .persist_live_non_message(
@@ -501,76 +681,112 @@ impl LiveTransform<'_> {
                     supports_non_message,
                 )
                 .await;
-        }
-        if !supports_domain(
-            plaintext,
-            &message,
-            info.source.chat.to_string() == "status@broadcast",
-        ) {
-            return Err("Live RAW output requires a different interpreter".into());
-        }
-        let baseline = self
-            .backend
-            .gate_inbound_attempts(self.client, &lease, supports_domain)
-            .await?;
-        let inbound = InboundMessage::builder()
-            .message(Arc::new(message))
-            .info(Arc::new(info))
-            .build();
-        if !self.account_is_current() {
-            return Err("WhatsApp account changed".into());
-        }
-        let context = ReplayDomainContext {
-            job_iri: job.clone(),
-            baseline,
-            stanza: None,
-        };
-        if inbound.info.source.chat.to_string() == "status@broadcast" {
-            let mut status = super::normalize_live_status(&inbound)
-                .ok_or("Live RAW status cannot be normalized")?;
-            if status.media.is_none() {
-                status.raw_payload = None;
             }
-            return store::persist_verified_live_status(
-                self.executor,
-                event,
-                scope,
-                status,
-                context,
-            )
-            .await;
+            stage = "classify_domain_message";
+            if !supports_domain(
+                plaintext,
+                &message,
+                info.source.chat.to_string() == "status@broadcast",
+            ) {
+                return Err("Live RAW output requires a different interpreter".into());
+            }
+            stage = "authenticate_inbound_attempt";
+            let baseline = self
+                .backend
+                .gate_inbound_attempts(self.client, &lease, supports_domain)
+                .await?;
+            let inbound = InboundMessage::builder()
+                .message(Arc::new(message))
+                .info(Arc::new(info))
+                .build();
+            if !self.account_is_current() {
+                return Err("WhatsApp account changed".into());
+            }
+            let context = ReplayDomainContext {
+                job_iri: job.clone(),
+                baseline,
+                stanza: None,
+            };
+            if inbound.info.source.chat.to_string() == "status@broadcast" {
+                stage = "normalize_status";
+                let mut status = super::normalize_live_status(&inbound)
+                    .ok_or("Live RAW status cannot be normalized")?;
+                if status.media.is_none() {
+                    status.raw_payload = None;
+                }
+                stage = "persist_status";
+                return store::persist_verified_live_status(
+                    self.executor,
+                    event,
+                    scope,
+                    status,
+                    context,
+                )
+                .await;
+            }
+            stage = "normalize_message";
+            let mut message = super::normalize_live_message(&inbound)
+                .ok_or("Live RAW content cannot be normalized")?;
+            let structured = supported_structured_message(inbound.message.as_ref());
+            let temporary = protected_temporary_kind(inbound.message.as_ref());
+            if let Some(kind) = temporary {
+                message.payload_type = kind.into();
+                message.content.clear();
+                message.media = None;
+                message.media_type = None;
+                message.extraction_status = "restricted".into();
+            } else if let Some(kind) = structured {
+                message.payload_type = kind.into();
+                message.extraction_status = "available".into();
+            } else if let Some((kind, contents)) = supported_media(inbound.message.as_ref()) {
+                message.payload_type = kind.into();
+                message.media = super::media_source(contents);
+                message.media_type = super::media_type(contents, message.media.as_ref());
+                if let Some(caption) = contents.get_caption() {
+                    message.content = caption.into();
+                }
+            }
+            if temporary.is_none()
+                && structured.is_none()
+                && message.media.is_none()
+                && store::album_association(inbound.message.as_ref())?.is_none()
+                && store::supported_message_context(inbound.message.as_ref())?.is_none()
+            {
+                message.raw_payload = None;
+            }
+            message.direction_observed = Some(message.sender_is_self);
+            stage = "persist_message";
+            store::persist_verified_live_text(self.executor, event, scope, message, context).await
         }
-        let mut message = super::normalize_live_message(&inbound)
-            .ok_or("Live RAW content cannot be normalized")?;
-        let structured = supported_structured_message(inbound.message.as_ref());
-        let temporary = protected_temporary_kind(inbound.message.as_ref());
-        if let Some(kind) = temporary {
-            message.payload_type = kind.into();
-            message.content.clear();
-            message.media = None;
-            message.media_type = None;
-            message.extraction_status = "restricted".into();
-        } else if let Some(kind) = structured {
-            message.payload_type = kind.into();
-            message.extraction_status = "available".into();
-        } else if let Some((kind, contents)) = supported_media(inbound.message.as_ref()) {
-            message.payload_type = kind.into();
-            message.media = super::media_source(contents);
-            message.media_type = super::media_type(contents, message.media.as_ref());
-            if let Some(caption) = contents.get_caption() {
-                message.content = caption.into();
+        .await;
+        if marker_recovered {
+            if MARKERLESS_POST_RECOVERY_LOG_BUDGET
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    if left > 0 {
+                        Some(left - 1)
+                    } else {
+                        None
+                    }
+                })
+                .is_ok()
+            {
+                match &result {
+                    Ok(()) => crate::diagnostics::log_backend(
+                        "info",
+                        &format!(
+                            "[whatsapp] marker-recovered transform completed event={log_event} job={log_job} stage=domain_persisted"
+                        ),
+                    ),
+                    Err(error) => crate::diagnostics::log_backend(
+                        "error",
+                        &format!(
+                            "[whatsapp] marker-recovered transform failed event={log_event} job={log_job} stage={stage} error={error}"
+                        ),
+                    ),
+                }
             }
         }
-        if temporary.is_none()
-            && structured.is_none()
-            && message.media.is_none()
-            && store::album_association(inbound.message.as_ref())?.is_none()
-            && store::supported_message_context(inbound.message.as_ref())?.is_none()
-        {
-            message.raw_payload = None;
-        }
-        message.direction_observed = Some(message.sender_is_self);
-        store::persist_verified_live_text(self.executor, event, scope, message, context).await
+        result
     }
 
     pub(super) async fn decrypt_event_response(
@@ -618,9 +834,8 @@ mod tests {
         let limit = crate::whatsapp_store::LIVE_RAW_CAPTURE_PAGE_SIZE;
         let mut scan = CaptureScan::default();
         for page in 0..1_000 {
-            scan.captures.extend(
-                (0..limit).map(|index| format!("capture-{page}-{index}")),
-            );
+            scan.captures
+                .extend((0..limit).map(|index| format!("capture-{page}-{index}")));
             while let Some(record) = scan.take_ready_capture() {
                 scan.remember_failed_capture(record);
             }
@@ -659,16 +874,16 @@ mod tests {
         for index in 0..10 {
             assert!(scan.begin_pass(true));
             assert!(scan.newest_page_only);
-            scan.captures.extend([
-                format!("new-{index}"),
-                "stuck".to_string(),
-            ]);
+            scan.captures
+                .extend([format!("new-{index}"), "stuck".to_string()]);
             let new_capture = scan.take_ready_capture().unwrap();
             scan.remember_failed_capture(new_capture);
             assert_eq!(scan.take_ready_capture(), None);
             scan.finish_pass();
             assert_eq!(scan.next_revisit, retry_at);
-            assert!(scan.recently_failed.len() <= crate::whatsapp_store::LIVE_RAW_CAPTURE_PAGE_SIZE);
+            assert!(
+                scan.recently_failed.len() <= crate::whatsapp_store::LIVE_RAW_CAPTURE_PAGE_SIZE
+            );
         }
     }
 
@@ -700,7 +915,8 @@ mod tests {
         assert!(scan.begin_pass(false));
         scan.snapshot = Some(20);
         scan.more_pages = true;
-        scan.captures.extend(["history-1".into(), "history-2".into()]);
+        scan.captures
+            .extend(["history-1".into(), "history-2".into()]);
         assert_eq!(scan.take_ready_capture().as_deref(), Some("history-1"));
         assert_eq!(scan.take_ready_capture().as_deref(), Some("history-2"));
         assert!(!scan.finish_if_page_exhausted());

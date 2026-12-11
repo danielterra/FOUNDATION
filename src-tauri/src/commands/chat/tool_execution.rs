@@ -1,6 +1,8 @@
 use super::super::log_backend;
 use super::trace::{make_step, TraceStep};
-use crate::ai::functions::{execute_async_tool, is_async_tool, ToolCall};
+use crate::ai::functions::{
+    execute_async_tool, execute_read_only_tool, is_async_tool, is_read_only_tool, ToolCall,
+};
 use crate::commands::chat_storage::{create_message, AIConversationMessage, ContentBlock};
 use crate::owl::DbExecutor;
 use tauri::Emitter;
@@ -201,6 +203,41 @@ async fn execute_tool(
     let conv_id = conversation_id.to_string();
     let result_json = if is_async_tool(name) {
         match serde_json::to_string(&execute_async_tool(&call, Some(&app_clone)).await) {
+            Ok(json) => json,
+            Err(e) => return (format!("{{\"success\":false,\"error\":\"{}\"}}", e), true),
+        }
+    } else if is_read_only_tool(name) {
+        // Chat tool calls used to send every synchronous tool through the
+        // serialized writer, including searches and other read-only tools.
+        // A slow read could then block a user-priority write such as Retry.
+        // Match the MCP path: prepare global search candidates outside the DB
+        // read closure, then execute the read tool on the concurrent read pool.
+        let candidates = if name == "search" {
+            crate::ai::functions::individual::prepare_search_candidates(&call.arguments).await
+        } else {
+            None
+        };
+        let tool_name = name.to_string();
+        match executor
+            .read(move |conn| -> Result<String, String> {
+                let result = if tool_name == "search" {
+                    match candidates {
+                        Some(candidates) => {
+                            crate::ai::functions::individual::search_with_candidates(
+                                conn,
+                                &call.arguments,
+                                Some(candidates),
+                            )
+                        }
+                        None => execute_read_only_tool(conn, &call),
+                    }
+                } else {
+                    execute_read_only_tool(conn, &call)
+                };
+                serde_json::to_string(&result).map_err(|e| e.to_string())
+            })
+            .await
+        {
             Ok(json) => json,
             Err(e) => return (format!("{{\"success\":false,\"error\":\"{}\"}}", e), true),
         }

@@ -98,7 +98,8 @@
   });
   let statuses = $state<StatusSummary[]>([]);
   let failedStatusImages = $state<Record<string, boolean>>({});
-  let collectionSnapshotTx = $state<number | null>(null);
+  let conversationSnapshotTx = $state<number | null>(null);
+  let statusSnapshotTx = $state<number | null>(null);
   let conversationCursor = $state<PageCursor | null>(null);
   let statusCursor = $state<PageCursor | null>(null);
   let conversationHasMore = $state(false);
@@ -302,6 +303,8 @@
     statusPageError = false;
     loadingConversations = true;
     loadingStatuses = true;
+    conversationSnapshotTx = null;
+    statusSnapshotTx = null;
     const hubRevisionAtStart = hubSnapshotRevision;
     const snapshotValue = await withRequestTimeout(invokeHubRead<unknown>(
       'whatsapp__get_hub_snapshot', { firstPagesLimit: PAGE_SIZE }
@@ -343,16 +346,14 @@
       return;
     }
 
-    const snapshotTx = snapshot.snapshotTx ?? null;
-    collectionSnapshotTx = snapshotTx;
     loadingConversations = true;
     loadingStatuses = true;
     conversationLoadError = false;
     statusLoadError = false;
 
     await Promise.all([
-      loadFirstConversationPage(requestGeneration, snapshotTx, firstPages?.conversations),
-      loadFirstStatusPage(requestGeneration, snapshotTx, firstPages?.statuses),
+      loadFirstConversationPage(requestGeneration, firstPages?.conversations ? snapshot.snapshotTx ?? null : null, firstPages?.conversations),
+      loadFirstStatusPage(requestGeneration, firstPages?.statuses ? snapshot.snapshotTx ?? null : null, firstPages?.statuses),
     ]);
   }
 
@@ -364,6 +365,7 @@
           'whatsapp__get_hub_conversations_page', { limit: PAGE_SIZE, snapshotTx }, snapshotTx != null
         ));
       if (!mounted || requestGeneration !== generation) return;
+      conversationSnapshotTx = page.snapshotTx;
       conversations = page.items ?? [];
       identityLoader.setTargets(conversations.map(item => item.iri));
       profileImages = {};
@@ -411,6 +413,7 @@
           'whatsapp__get_hub_statuses_page', { limit: PAGE_SIZE, snapshotTx }, snapshotTx != null
         )));
       if (!mounted || requestGeneration !== generation) return;
+      statusSnapshotTx = page.snapshotTx;
       statuses = page.items ?? [];
       statusCursor = page.nextCursor ?? null;
       statusHasMore = Boolean(page.hasMore);
@@ -477,24 +480,22 @@
 
   async function retryConversations() {
     if (loadingConversations) return;
-    const snapshotTx = collectionSnapshotTx ?? hub.snapshotTx;
-    if (snapshotTx == null) { void refresh(); return; }
+    conversationSnapshotTx = null;
     loadingConversations = true;
     conversationLoadError = false;
     conversationPageError = false;
     const requestGeneration = generation;
-    await loadFirstConversationPage(requestGeneration, snapshotTx);
+    await loadFirstConversationPage(requestGeneration, null);
   }
 
   async function retryStatuses() {
     if (loadingStatuses) return;
-    const snapshotTx = collectionSnapshotTx ?? hub.snapshotTx;
-    if (snapshotTx == null) { void refresh(); return; }
+    statusSnapshotTx = null;
     loadingStatuses = true;
     statusLoadError = false;
     statusPageError = false;
     const requestGeneration = generation;
-    await loadFirstStatusPage(requestGeneration, snapshotTx);
+    await loadFirstStatusPage(requestGeneration, null);
   }
 
 
@@ -545,9 +546,9 @@
       const page = parseResult<Page<ConversationSummary>>(await invokeHubRead<unknown>(
         'whatsapp__get_hub_conversations_page', {
           limit: PAGE_SIZE,
-          snapshotTx: collectionSnapshotTx ?? hub.snapshotTx ?? null,
+          snapshotTx: conversationSnapshotTx,
           after: { sortValue: conversationCursor.sortValue, subject: conversationCursor.subject },
-        }, (collectionSnapshotTx ?? hub.snapshotTx) != null
+        }, conversationSnapshotTx != null
       ));
       if (!mounted || requestGeneration !== generation) return;
       const existing = new Set(conversations.map(item => item.iri));
@@ -575,9 +576,9 @@
       const page = parseResult<Page<StatusSummary>>(await withRequestTimeout(invokeHubRead<unknown>(
         'whatsapp__get_hub_statuses_page', {
           limit: PAGE_SIZE,
-          snapshotTx: collectionSnapshotTx ?? hub.snapshotTx ?? null,
+          snapshotTx: statusSnapshotTx,
           after: { sortValue: statusCursor.sortValue, subject: statusCursor.subject },
-        }, (collectionSnapshotTx ?? hub.snapshotTx) != null
+        }, statusSnapshotTx != null
       )));
       if (!mounted || requestGeneration !== generation) return;
       const existing = new Set(statuses.map(item => item.iri));
