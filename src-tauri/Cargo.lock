@@ -109,6 +109,7 @@ checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
 dependencies = [
  "cfg-if",
  "const-random",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -2268,7 +2269,7 @@ dependencies = [
 [[package]]
 name = "foundation-core"
 version = "0.1.0"
-source = "git+https://github.com/danielterra/foundation-core.git?rev=5e528883d807e95d35bf5bbf615148cf00d9da12#5e528883d807e95d35bf5bbf615148cf00d9da12"
+source = "git+https://github.com/danielterra/foundation-core.git?rev=b30ace1fd9e4c1d953b33dda201afe577eb102fa#b30ace1fd9e4c1d953b33dda201afe577eb102fa"
 dependencies = [
  "chrono",
  "dirs 5.0.1",
@@ -7348,7 +7349,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",

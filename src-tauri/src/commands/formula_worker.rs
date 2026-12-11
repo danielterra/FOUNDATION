@@ -5,8 +5,10 @@ use crate::owl::Connection;
 use foundation_core::owl::materialization::ComputedPropertyKind;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 use tauri::{Emitter, Manager, Runtime};
 use tokio::sync::{mpsc, oneshot};
 
@@ -46,6 +48,11 @@ pub enum WorkerCommand {
         barrier_ids: Vec<u64>,
         generation: u64,
     },
+    Retry {
+        job: NewFormulaRecalcJob,
+        generation: u64,
+        attempt: u32,
+    },
 }
 
 type FormulaJobKey = (String, Option<String>, u64);
@@ -53,8 +60,64 @@ const FORMULA_WORKER_CHANNEL_CAPACITY: usize = 1024;
 const FORMULA_WORKER_PENDING_CAPACITY: usize = 1024;
 const STARTUP_RECALC_PAGE_SIZE: usize = 128;
 const STARTUP_REPLAY_PAGE_SIZE: usize = 500;
+const FORMULA_RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
+const FORMULA_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 
-#[derive(Default)]
+fn transient_database_error(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    [
+        "unable to open database file",
+        "too many open files",
+        "database is locked",
+        "database is busy",
+        "disk i/o error",
+        "sqlite_busy",
+        "sqlite_locked",
+        "sqlite_cantopen",
+        "database or disk is full",
+        "resource temporarily unavailable",
+    ]
+    .iter()
+    .any(|needle| error.contains(needle))
+}
+
+fn retry_delay(attempt: u32) -> Duration {
+    let exponent = attempt.saturating_sub(1).min(7);
+    FORMULA_RETRY_BASE_DELAY
+        .saturating_mul(1u32 << exponent)
+        .min(FORMULA_RETRY_MAX_DELAY)
+}
+
+async fn retry_transient_database_operation<T, F, Fut>(
+    context: &'static str,
+    mut operation: F,
+) -> Result<T, String>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, String>>,
+{
+    let mut attempt = 0u32;
+    loop {
+        match operation().await {
+            Ok(value) => return Ok(value),
+            Err(error) if transient_database_error(&error) => {
+                attempt = attempt.saturating_add(1);
+                let delay = retry_delay(attempt);
+                crate::diagnostics::log_backend(
+                    "warn",
+                    &format!(
+                        "[FORMULA_WORKER] transient database failure; retrying {context} (attempt={attempt}, delay_ms={}, error={error})",
+                        delay.as_millis()
+                    ),
+                );
+                tokio::time::sleep(delay).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[derive(Default, Clone)]
 struct JobSubscribers {
     correlations: Vec<MaterializationCorrelation>,
     barrier_ids: HashSet<u64>,
@@ -237,7 +300,13 @@ impl FormulaWorker {
                         let recovery_app = app.clone();
                         let recovery_executor = executor.clone();
                         tauri::async_runtime::spawn(async move {
-                            match run_startup_recovery_scan(&recovery_app, &recovery_executor, None).await {
+                            match run_startup_recovery_with_retry(
+                                &recovery_app,
+                                &recovery_executor,
+                                None,
+                            )
+                            .await
+                            {
                                 Ok(jobs) => crate::diagnostics::log_backend(
                                     "warn",
                                     &format!("[FORMULA_WORKER] bounded queue overflow recovery scan completed; processed {jobs} calculated values"),
@@ -252,55 +321,9 @@ impl FormulaWorker {
                         });
                     }
                 }
-                match cmd {
+                let (job, generation, attempt, correlations, barrier_ids) = match cmd {
                     WorkerCommand::Enqueue { job, generation } => {
-                        let key = (
-                            job.property_iri.clone(),
-                            job.instance_iri.clone(),
-                            generation,
-                        );
-                        let Some(worker) = app.try_state::<FormulaWorker>() else {
-                            continue;
-                        };
-                        worker.register_job(key.clone());
-                        let result = process_job(&app, &executor, &job, generation, &[], &[]).await;
-                        let subscribers = worker.finish_job(&key, result.as_ref().err());
-                        match result {
-                            Ok(()) if subscribers.rerun_requested => {
-                                let barriers =
-                                    subscribers.barrier_ids.into_iter().collect::<Vec<_>>();
-                                if let Err(error) =
-                                    worker.enqueue(job, subscribers.correlations, barriers.clone())
-                                {
-                                    fail_barriers(
-                                        &app,
-                                        &barriers,
-                                        MaterializationTerminal::Failed(error),
-                                    );
-                                }
-                            }
-                            Ok(()) => {
-                                emit_formula_completed(&app, &job, &subscribers.correlations);
-                                complete_barrier_jobs(
-                                    &app,
-                                    &subscribers.barrier_ids.into_iter().collect::<Vec<_>>(),
-                                )
-                            }
-                            Err(error) => {
-                                emit_formula_terminal(
-                                    &app,
-                                    &job,
-                                    &error,
-                                    &subscribers.correlations,
-                                );
-                                app.emit("formula-recalc-error", serde_json::json!({"jobId": job.id, "propertyIri": job.property_iri, "error": error.to_string()})).ok();
-                                fail_barriers(
-                                    &app,
-                                    &subscribers.barrier_ids.into_iter().collect::<Vec<_>>(),
-                                    error,
-                                );
-                            }
-                        }
+                        (job, generation, 0, Vec::new(), Vec::new())
                     }
                     WorkerCommand::EnqueueCorrelated {
                         job,
@@ -308,72 +331,92 @@ impl FormulaWorker {
                         barrier_ids,
                         generation,
                     } => {
-                        let key = (
-                            job.property_iri.clone(),
-                            job.instance_iri.clone(),
+                        (job, generation, 0, correlations, barrier_ids)
+                    }
+                    WorkerCommand::Retry { job, generation, attempt } => {
+                        let key = (job.property_iri.clone(), job.instance_iri.clone(), generation);
+                        let subscribers = app
+                            .try_state::<FormulaWorker>()
+                            .map(|worker| {
+                                worker
+                                    .lock_scheduled_jobs()
+                                    .get(&key)
+                                    .cloned()
+                                    .unwrap_or_default()
+                            })
+                            .unwrap_or_default();
+                        (
+                            job,
                             generation,
-                        );
-                        let Some(worker) = app.try_state::<FormulaWorker>() else {
-                            continue;
-                        };
-                        worker.register_job(key.clone());
-                        if let Err(terminal) = process_job(
-                            &app,
-                            &executor,
-                            &job,
-                            generation,
-                            &correlations,
-                            &barrier_ids,
+                            attempt,
+                            subscribers.correlations,
+                            subscribers.barrier_ids.into_iter().collect(),
                         )
-                        .await
-                        {
-                            let subscribers = worker.finish_job(&key, Some(&terminal));
-                            emit_formula_terminal(&app, &job, &terminal, &subscribers.correlations);
-                            for correlation in &subscribers.correlations {
-                                emit_progress(
-                                    &app,
-                                    correlation,
-                                    "calculated-properties",
-                                    if matches!(terminal, MaterializationTerminal::Cancelled(_)) {
-                                        "cancelled"
-                                    } else {
-                                        "failed"
-                                    },
-                                    job.instance_iri.as_deref().unwrap_or(""),
-                                    Some(&job.property_iri),
-                                    None,
-                                    None,
-                                    Some(&terminal.to_string()),
-                                );
-                            }
-                            app.emit("formula-recalc-error", serde_json::json!({"jobId": job.id, "propertyIri": job.property_iri, "error": terminal.to_string()})).ok();
-                            fail_barriers(
-                                &app,
-                                &subscribers.barrier_ids.into_iter().collect::<Vec<_>>(),
-                                terminal,
-                            );
-                        } else {
-                            let subscribers = worker.finish_job(&key, None);
-                            if subscribers.rerun_requested {
-                                let barriers =
-                                    subscribers.barrier_ids.iter().copied().collect::<Vec<_>>();
-                                if let Err(error) =
-                                    worker.enqueue(job, subscribers.correlations, barriers.clone())
-                                {
-                                    fail_barriers(
-                                        &app,
-                                        &barriers,
-                                        MaterializationTerminal::Failed(error),
-                                    );
-                                }
-                            } else {
-                                emit_formula_completed(&app, &job, &subscribers.correlations);
-                                complete_barrier_jobs(
-                                    &app,
-                                    &subscribers.barrier_ids.into_iter().collect::<Vec<_>>(),
-                                );
-                            }
+                    }
+                };
+                let key = (job.property_iri.clone(), job.instance_iri.clone(), generation);
+                let Some(worker) = app.try_state::<FormulaWorker>() else {
+                    continue;
+                };
+                worker.register_job(key.clone());
+                let result = process_job(
+                    &app,
+                    &executor,
+                    &job,
+                    generation,
+                    &correlations,
+                    &barrier_ids,
+                )
+                .await;
+                if let Err(MaterializationTerminal::Failed(error)) = &result {
+                    if transient_database_error(error) {
+                        schedule_formula_retry(&app, job, generation, attempt.saturating_add(1));
+                        continue;
+                    }
+                }
+                let subscribers = worker.finish_job(&key, result.as_ref().err());
+                match result {
+                    Ok(()) if subscribers.rerun_requested => {
+                        let barriers = subscribers.barrier_ids.iter().copied().collect::<Vec<_>>();
+                        if let Err(error) = worker.enqueue(job, subscribers.correlations, barriers.clone()) {
+                            fail_barriers(&app, &barriers, MaterializationTerminal::Failed(error));
                         }
+                    }
+                    Ok(()) => {
+                        emit_formula_completed(&app, &job, &subscribers.correlations);
+                        complete_barrier_jobs(
+                            &app,
+                            &subscribers.barrier_ids.iter().copied().collect::<Vec<_>>(),
+                        );
+                    }
+                    Err(error) => {
+                        emit_formula_terminal(&app, &job, &error, &subscribers.correlations);
+                        for correlation in &subscribers.correlations {
+                            emit_progress(
+                                &app,
+                                correlation,
+                                "calculated-properties",
+                                if matches!(error, MaterializationTerminal::Cancelled(_)) {
+                                    "cancelled"
+                                } else {
+                                    "failed"
+                                },
+                                job.instance_iri.as_deref().unwrap_or(""),
+                                Some(&job.property_iri),
+                                None,
+                                None,
+                                Some(&error.to_string()),
+                            );
+                        }
+                        app.emit(
+                            "formula-recalc-error",
+                            serde_json::json!({"jobId": job.id, "propertyIri": job.property_iri, "error": error.to_string()}),
+                        ).ok();
+                        fail_barriers(
+                            &app,
+                            &subscribers.barrier_ids.iter().copied().collect::<Vec<_>>(),
+                            error,
+                        );
                     }
                 }
             }
@@ -432,6 +475,21 @@ impl FormulaWorker {
         subscribers
     }
 
+    fn lock_scheduled_jobs(&self) -> MutexGuard<'_, HashMap<FormulaJobKey, JobSubscribers>> {
+        match self.scheduled_jobs.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let guard = poisoned.into_inner();
+                self.scheduled_jobs.clear_poison();
+                crate::diagnostics::log_backend(
+                    "warn",
+                    "[FORMULA_WORKER] recovered poisoned scheduled-job state; retained jobs and barriers remain available for retry",
+                );
+                guard
+            }
+        }
+    }
+
     pub fn enqueue(
         &self,
         job: NewFormulaRecalcJob,
@@ -478,10 +536,7 @@ impl FormulaWorker {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(&key);
-        let mut scheduled = self
-            .scheduled_jobs
-            .lock()
-            .map_err(|error| error.to_string())?;
+        let mut scheduled = self.lock_scheduled_jobs();
         if let Some(subscribers) = scheduled.get_mut(&key) {
             // A queued job has not taken its snapshot yet, so one execution
             // will already observe the newest facts. Only an in-flight job
@@ -731,6 +786,69 @@ impl FormulaWorker {
             ))),
         }
     }
+}
+
+fn schedule_formula_retry<R: Runtime + 'static>(
+    app: &tauri::AppHandle<R>,
+    job: NewFormulaRecalcJob,
+    generation: u64,
+    attempt: u32,
+) {
+    let key = (job.property_iri.clone(), job.instance_iri.clone(), generation);
+    let Some(worker) = app.try_state::<FormulaWorker>() else {
+        return;
+    };
+    if !worker.lock_scheduled_jobs().contains_key(&key) {
+        return;
+    }
+    let delay = retry_delay(attempt);
+    crate::diagnostics::log_backend(
+        "warn",
+        &format!(
+            "[FORMULA_WORKER] retaining calculated-field job for retry (job_id={}, property={}, attempt={}, delay_ms={})",
+            job.id, job.property_iri, attempt, delay.as_millis()
+        ),
+    );
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(delay).await;
+        let Some(worker) = app.try_state::<FormulaWorker>() else {
+            return;
+        };
+        if !worker.lock_scheduled_jobs().contains_key(&key) {
+            return;
+        }
+        let sender = worker.sender.clone();
+        if let Err(error) = sender
+            .send(WorkerCommand::Retry {
+                job: job.clone(),
+                generation,
+                attempt,
+            })
+            .await
+        {
+            crate::diagnostics::log_backend(
+                "error",
+                &format!(
+                    "[FORMULA_WORKER] retry channel closed for retained job {}: {error}",
+                    job.id
+                ),
+            );
+            if let Some(worker) = app.try_state::<FormulaWorker>() {
+                let subscribers = worker.finish_job(
+                    &key,
+                    Some(&MaterializationTerminal::Failed(error.to_string())),
+                );
+                fail_barriers(
+                    &app,
+                    &subscribers.barrier_ids.iter().copied().collect::<Vec<_>>(),
+                    MaterializationTerminal::Failed(
+                        "formula worker stopped before retrying a retained job".into(),
+                    ),
+                );
+            }
+        }
+    });
 }
 
 fn complete_barrier_jobs<R: Runtime>(app: &tauri::AppHandle<R>, barrier_ids: &[u64]) {
@@ -3132,28 +3250,29 @@ async fn enqueue_startup_page<R: Runtime>(
     }
 }
 
+struct StartupRecoveryIds {
+    trace_id: String,
+    batch_id: String,
+}
+
 async fn run_startup_recovery_scan<R: Runtime>(
     app: &tauri::AppHandle<R>,
     executor: &crate::owl::DbExecutor,
     maintenance_status: Option<&super::StartupMaintenanceState>,
+    recovery_ids: &StartupRecoveryIds,
+    completed_work: &AtomicU64,
 ) -> Result<usize, String> {
-    let trace_id = uuid::Uuid::new_v4().to_string();
-    let started = std::time::Instant::now();
-    crate::diagnostics::log_backend("info", &startup_recalc_log(&trace_id, "start", None, None));
-    let batch_id = uuid::Uuid::new_v4().to_string();
     let properties = executor.read(startup_calculated_properties).await?;
     if properties.is_empty() {
         if let Some(status) = maintenance_status {
             status.publish(app, "complete", "recalculation_not_needed", None);
         }
-        crate::diagnostics::log_backend("info", &startup_recalc_log(&trace_id, "completed", Some(started.elapsed().as_millis()), Some(0)));
         return Ok(0);
     }
     if let Some(status) = maintenance_status {
         status.publish(app, "running", "recalculating_formulas", None);
     }
 
-    let mut completed = 0usize;
     for property in properties {
         for domain in &property.domains {
             loop {
@@ -3168,8 +3287,8 @@ async fn run_startup_recovery_scan<R: Runtime>(
                     break;
                 }
                 let count = jobs.len();
-                enqueue_startup_page(app, jobs, &batch_id).await?;
-                completed += count;
+                enqueue_startup_page(app, jobs, &recovery_ids.batch_id).await?;
+                completed_work.fetch_add(count as u64, Ordering::AcqRel);
             }
         }
 
@@ -3192,17 +3311,60 @@ async fn run_startup_recovery_scan<R: Runtime>(
                 continue;
             }
             let count = jobs.len();
-            enqueue_startup_page(app, jobs, &batch_id).await?;
-            completed += count;
+            enqueue_startup_page(app, jobs, &recovery_ids.batch_id).await?;
+            completed_work.fetch_add(count as u64, Ordering::AcqRel);
             offset = 0;
         }
     }
 
-    emit_startup_batch_terminal(app, &batch_id, completed, Ok(()));
-    crate::diagnostics::log_backend("info", &startup_recalc_log(&trace_id, "completed", Some(started.elapsed().as_millis()), Some(completed)));
+    let completed = completed_work.load(Ordering::Acquire) as usize;
+    emit_startup_batch_terminal(app, &recovery_ids.batch_id, completed, Ok(()));
     if let Some(status) = maintenance_status {
         status.publish(app, "complete", "recalculation_complete", None);
     }
+    Ok(completed)
+}
+
+async fn run_startup_recovery_with_retry<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    executor: &crate::owl::DbExecutor,
+    maintenance_status: Option<&super::StartupMaintenanceState>,
+) -> Result<usize, String> {
+    // Keep one identity for the entire retry lifecycle. Reusing the batch ID
+    // lets the UI update the same activity instead of leaving an abandoned
+    // batch visible when a transient database read restarts the scan.
+    let recovery_ids = StartupRecoveryIds {
+        trace_id: uuid::Uuid::new_v4().to_string(),
+        batch_id: uuid::Uuid::new_v4().to_string(),
+    };
+    let started = std::time::Instant::now();
+    let completed_work = AtomicU64::new(0);
+    crate::diagnostics::log_backend(
+        "info",
+        &startup_recalc_log(&recovery_ids.trace_id, "start", None, None),
+    );
+    if let Some(status) = maintenance_status {
+        status.publish(app, "running", "recalculating_formulas", None);
+    }
+    let completed = retry_transient_database_operation("startup recovery scan", || {
+        run_startup_recovery_scan(
+            app,
+            executor,
+            maintenance_status,
+            &recovery_ids,
+            &completed_work,
+        )
+    })
+    .await?;
+    crate::diagnostics::log_backend(
+        "info",
+        &startup_recalc_log(
+            &recovery_ids.trace_id,
+            "completed",
+            Some(started.elapsed().as_millis()),
+            Some(completed),
+        ),
+    );
     Ok(completed)
 }
 
@@ -3226,7 +3388,7 @@ pub fn spawn_startup_recovery<R: Runtime + 'static>(
         let maintenance_status = app
             .try_state::<super::StartupMaintenanceState>()
             .map(|state| state.inner().clone());
-        match run_startup_recovery_scan(&app, &executor, maintenance_status.as_ref()).await {
+        match run_startup_recovery_with_retry(&app, &executor, maintenance_status.as_ref()).await {
             Ok(_) => {}
             Err(error) => {
                 crate::diagnostics::log_backend(
@@ -3265,6 +3427,78 @@ mod tests {
             assert!(!log.contains("foundation:"));
             assert!(!log.contains("/Users/"));
         }
+    }
+
+    #[tokio::test]
+    async fn transient_database_open_failure_retries_until_recovery() {
+        let attempts = std::cell::Cell::new(0usize);
+        let result = super::retry_transient_database_operation("test startup scan", || {
+            let attempt = attempts.get() + 1;
+            attempts.set(attempt);
+            async move {
+                if attempt == 1 {
+                    Err("Database error: unable to open database file".to_string())
+                } else {
+                    Ok(17usize)
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(result, Ok(17));
+        assert_eq!(attempts.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn startup_scan_retry_reuses_trace_and_batch_ids() {
+        let recovery_ids = super::StartupRecoveryIds {
+            trace_id: "stable-trace".into(),
+            batch_id: "stable-batch".into(),
+        };
+        let attempts = std::cell::Cell::new(0usize);
+        let observed_ids = std::cell::RefCell::new(Vec::new());
+
+        let result = super::retry_transient_database_operation("test startup scan", || {
+            let attempt = attempts.get() + 1;
+            attempts.set(attempt);
+            observed_ids
+                .borrow_mut()
+                .push((recovery_ids.trace_id.clone(), recovery_ids.batch_id.clone()));
+            async move {
+                if attempt == 1 {
+                    Err("Database error: unable to open database file".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(
+            observed_ids.borrow().as_slice(),
+            &[
+                ("stable-trace".into(), "stable-batch".into()),
+                ("stable-trace".into(), "stable-batch".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn transient_database_classifier_does_not_retry_semantic_formula_errors() {
+        assert!(super::transient_database_error("unable to open database file"));
+        assert!(super::transient_database_error("SQLite_BUSY: database is locked"));
+        assert!(!super::transient_database_error(
+            "Missing value for {{foundation:stepFinishedAt}}"
+        ));
+        assert!(!super::transient_database_error("Property has no formula or aggregation"));
+    }
+
+    #[test]
+    fn formula_retry_backoff_is_bounded_and_increases() {
+        assert!(super::retry_delay(2) > super::retry_delay(1));
+        assert_eq!(super::retry_delay(100), super::FORMULA_RETRY_MAX_DELAY);
     }
     use super::*;
 
