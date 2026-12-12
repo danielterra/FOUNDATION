@@ -14,6 +14,8 @@ fn config_file_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
         .map_err(|e| format!("Could not determine the configuration directory: {}", e))
 }
 
+// @story foundation:UserStory_1796701885058
+// @ac foundation:AcceptanceCriterion_1796701856267
 pub fn get_foundation_dir(app: &tauri::AppHandle) -> PathBuf {
     if let Ok(config_path) = config_file_path(app) {
         if let Ok(contents) = std::fs::read_to_string(&config_path) {
@@ -30,6 +32,8 @@ pub fn get_foundation_dir(app: &tauri::AppHandle) -> PathBuf {
         .join("Foundation")
 }
 
+// @story foundation:UserStory_1796701885058
+// @ac foundation:AcceptanceCriterion_1796701856267
 pub fn set_foundation_dir(app: &tauri::AppHandle, path: PathBuf) -> Result<(), String> {
     let config_path = config_file_path(app)?;
     if let Some(parent) = config_path.parent() {

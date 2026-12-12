@@ -1,3 +1,9 @@
+// @story foundation:UserStory_1774310553229
+// @ac foundation:AcceptanceCriterion_1780759469975
+// @ac foundation:AcceptanceCriterion_1780759470012
+// @ac foundation:AcceptanceCriterion_1780759470049
+// @ac foundation:AcceptanceCriterion_1780759470091
+
 use super::{
     resolve_entity_status, resolve_unit_label, BacklinkCursor, EntityData, FileInfo, GraphLink,
     GraphNode, PropertyValue, StatusInfo,
@@ -332,6 +338,8 @@ pub(super) fn get_individual_data(
             (None, None, effective_dt, None)
         };
 
+        // @story foundation:UserStory_1797091167719
+        // @ac foundation:AcceptanceCriterion_1797091225840
         let is_property_picker = if is_object_property {
             matches!(
                 prop_ranges.first().map(|s| s.as_str()),
@@ -526,6 +534,8 @@ pub(super) fn get_individual_data(
                         (None, None)
                     };
 
+                    // @story foundation:UserStory_1797091167719
+                    // @ac foundation:AcceptanceCriterion_1797091225840
                     let is_property_picker = if is_object_property {
                         matches!(
                             prop.ranges.first().map(|s| s.as_str()),

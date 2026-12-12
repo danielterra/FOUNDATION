@@ -1312,6 +1312,12 @@ pub async fn setup__reset(
 /// Should only be called when setup__check returns false
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1775262469636
+// @ac foundation:AcceptanceCriterion_1780780159065
+// @ac foundation:AcceptanceCriterion_1780780159108
+// @ac foundation:AcceptanceCriterion_1780780159145
+// @ac foundation:AcceptanceCriterion_1780780159181
+// @ac foundation:AcceptanceCriterion_1780780159219
 pub async fn setup__init(
     user_name: String,
     email: Option<String>,

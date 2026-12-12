@@ -82,6 +82,8 @@ pub fn formula_materialization_facts(
 /// Atomically stores a formula output and its read-snapshot provenance. `None`
 /// dependency subjects mean that any change to the predicate invalidates this
 /// snapshot; `Some(subject)` narrows validation to one source instance.
+// @story foundation:UserStory_1797027681280
+// @ac foundation:AcceptanceCriterion_1797027698759
 pub async fn append_formula_result_if_fresh(
     executor: &crate::owl::DbExecutor,
     instance: String,
@@ -112,6 +114,8 @@ pub async fn append_formula_result_if_fresh(
     ).await
 }
 
+// @story foundation:UserStory_1797027681280
+// @ac foundation:AcceptanceCriterion_1797027698852
 pub async fn append_formula_waiting_if_fresh(
     executor: &crate::owl::DbExecutor,
     instance: String,
