@@ -14,7 +14,6 @@ const types = {
   MetaClass: common,
   MetaField: {
     ...common,
-    type: 'foundation:designFieldType',
     reference: 'foundation:designReferencedType',
   },
   MetaFunction: {
@@ -115,6 +114,8 @@ function diagramSource(nodes: DiagramNode[], links: DiagramLink[]) {
   }), ...links.map(link => `${ids.get(link.source)} --> ${ids.get(link.target)} : ${diagramText(link.label)}`)].join('\n');
 }
 
+// @story foundation:UserStory_1796701161051
+// @ac foundation:AcceptanceCriterion_1796701124983
 export async function readFeatureArchitecture(featureIri: string): Promise<FeatureArchitecture> {
   const { rows: classes, snapshotTx } = await readRelation(featureIri, featurePredicate, 'MetaClass', null);
   const standalone = (await readRelation(featureIri, featurePredicate, 'MetaFunction', snapshotTx)).rows;
@@ -153,8 +154,7 @@ export async function readFeatureArchitecture(featureIri: string): Promise<Featu
       if (!active(row)) continue;
       if (kind === 'MetaFunction') functions.set(row.entityIri, { row, owner });
       else {
-        const type = value(row, 'type');
-        addMember(owner, row, type ? `${label(row)}: ${type}` : label(row));
+        addMember(owner, row, label(row));
         addReferences(owner, row, label(row));
       }
     }

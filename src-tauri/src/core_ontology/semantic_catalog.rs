@@ -19,6 +19,7 @@ const CONTRACT_VERSION: &str = "foundation:componentContractVersion";
 const CONTRACT_HASH: &str = "foundation:componentContractHash";
 const SPEC_CLASS: &str = "foundation:JsonRenderSpec";
 const SEMANTIC_WIDGET_TYPE: &str = "foundation:WidgetType_1793923655031";
+const FEATURE_WIDGET_TYPE: &str = "foundation:WidgetType_1796701909586";
 const WIDGET_TYPE_CLASS: &str = "foundation:WidgetType";
 const WIDGET_DEFAULT_WIDTH_ROLE: &str = "foundation:widgetDefaultWidthRole";
 const SEMANTIC_WIDGET_USAGE_NOTE: &str = "Before composing or editing a semantic widget, search for foundation:SemanticComponentDefinition by componentId and use its highest componentContractVersion; read intent, schemas, actions, and examples with describe_individual. Every generated or updated JsonRenderSpec is linked automatically to the exact component contract versions used. When a contract hash changes, find specs linked to the old version through foundation:usesComponentContract and adapt only those, preserving intent and entity/property bindings; leave unaffected specs untouched. Specs are declarative data only: no JavaScript, HTML, callbacks, external modules, direct graph mutations, or destructive actions.";
@@ -604,20 +605,157 @@ fn sync_manifest_in_transaction(
 /// Install the editable application-owned template once; never overwrite a user's changes.
 fn ensure_feature_view_template(conn: &mut Connection) -> Result<(), String> {
     const IRI: &str = "foundation:JsonRenderSpec_SoftwareFeature";
-    if Individual::exists(conn, IRI).map_err(|error| error.to_string())? { return Ok(()); }
-    let spec = Individual::new(IRI);
-    spec.assert_without_icon(conn, SPEC_CLASS, "Visão da funcionalidade", SYNC_ORIGIN)
+    if !Individual::exists(conn, IRI).map_err(|error| error.to_string())? {
+        let spec = Individual::new(IRI);
+        spec.assert_without_icon(conn, SPEC_CLASS, "Visão da funcionalidade", SYNC_ORIGIN)
+            .map_err(|error| error.to_string())?;
+        let active = crate::core_ontology::status::resolve_active_status(conn)?;
+        for (predicate, values) in [
+            ("foundation:hasStatus", vec![Object::Iri(active)]),
+            (
+                SPEC_RENDERS_ENTITY,
+                vec![Object::Iri("foundation:SoftwareFeature".into())],
+            ),
+            (
+                SPEC_SOURCE,
+                vec![Object::Literal {
+                    value: include_str!("../../../src/lib/json-render/semantic/feature-view.json")
+                        .into(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                }],
+            ),
+            (
+                SPEC_CONTRACT,
+                ["Information_v1", "Records_v3", "RelationshipDiagram_v1"]
+                    .into_iter()
+                    .map(|id| Object::Iri(format!("foundation:SemanticComponentDefinition_{id}")))
+                    .collect(),
+            ),
+        ] {
+            spec.add_property(conn, predicate, values, SYNC_ORIGIN)
+                .map_err(|error| error.to_string())?;
+        }
+    }
+
+    // @story foundation:UserStory_1796701161051
+    // @ac foundation:AcceptanceCriterion_1796701124924
+    // @ac foundation:AcceptanceCriterion_1796701124983
+    ensure_feature_view_widget_type(conn)?;
+
+    // A fresh ontology must make opening a SoftwareFeature resolve to this view.
+    // Keep the renderer choice and editable spec in the class-level defaults so
+    // Inspector, search, and other generic open paths all behave consistently.
+    let feature_class = Individual::new("foundation:SoftwareFeature");
+    let current_widget_type = owl::get_literal_property(
+        conn,
+        "foundation:SoftwareFeature",
+        "foundation:defaultWidgetType",
+    )
+    .map_err(|error| error.to_string())?;
+    if current_widget_type.is_none() {
+        feature_class
+            .replace_property_literals(
+                conn,
+                "foundation:defaultWidgetType",
+                vec![Object::Literal {
+                    value: "software_feature".into(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                }],
+                SYNC_ORIGIN,
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    let current_spec = owl::get_iri_property(
+        conn,
+        "foundation:SoftwareFeature",
+        CLASS_DEFAULT_WIDGET_SPEC,
+    )
+    .map_err(|error| error.to_string())?;
+    if current_spec.is_none() {
+        owl::replace_all_property_iris(
+            conn,
+            "foundation:SoftwareFeature",
+            CLASS_DEFAULT_WIDGET_SPEC,
+            &[IRI],
+            SYNC_ORIGIN,
+        )
         .map_err(|error| error.to_string())?;
-    let active = crate::core_ontology::status::resolve_active_status(conn)?;
-    for (predicate, values) in [
-        ("foundation:hasStatus", vec![Object::Iri(active)]),
-        (SPEC_RENDERS_ENTITY, vec![Object::Iri("foundation:SoftwareFeature".into())]),
-        ("foundation:widgetTypeId", vec![Object::Literal { value: "software_feature".into(), datatype: Some("xsd:string".into()), language: None }]),
-        (SPEC_SOURCE, vec![Object::Literal { value: include_str!("../../../src/lib/json-render/semantic/feature-view.json").into(), datatype: Some("xsd:string".into()), language: None }]),
-        (SPEC_CONTRACT, ["Information_v1", "Records_v3", "RelationshipDiagram_v1"].into_iter()
-            .map(|id| Object::Iri(format!("foundation:SemanticComponentDefinition_{id}"))).collect()),
+    }
+    Ok(())
+}
+
+fn ensure_feature_view_widget_type(conn: &mut Connection) -> Result<(), String> {
+    if Individual::exists(conn, FEATURE_WIDGET_TYPE).map_err(|error| error.to_string())? {
+        return Ok(());
+    }
+
+    let status = crate::core_ontology::status::resolve_active_status(conn)?;
+    let widget = Individual::new(FEATURE_WIDGET_TYPE);
+    widget
+        .assert(
+            conn,
+            WIDGET_TYPE_CLASS,
+            "Visão da funcionalidade",
+            "foundation:icon-material-symbols-name-account_tree",
+            SCHEMA_SYNC_ORIGIN,
+        )
+        .map_err(|error| error.to_string())?;
+    for (predicate, object) in [
+        (
+            "foundation:widgetTypeId",
+            Object::Literal {
+                value: "software_feature".into(),
+                datatype: Some("xsd:string".into()),
+                language: None,
+            },
+        ),
+        (
+            "foundation:widgetSupportedClass",
+            Object::Literal {
+                value: "foundation:SoftwareFeature".into(),
+                datatype: Some("xsd:string".into()),
+                language: None,
+            },
+        ),
+        (
+            "foundation:widgetDefaultWidth",
+            Object::Literal {
+                value: "784".into(),
+                datatype: Some("xsd:decimal".into()),
+                language: None,
+            },
+        ),
+        (
+            "foundation:widgetDefaultHeight",
+            Object::Literal {
+                value: "600".into(),
+                datatype: Some("xsd:decimal".into()),
+                language: None,
+            },
+        ),
+        (
+            WIDGET_DEFAULT_WIDTH_ROLE,
+            Object::Literal {
+                value: "4/6".into(),
+                datatype: Some("xsd:string".into()),
+                language: None,
+            },
+        ),
+        (
+            "foundation:widgetUsageNote",
+            Object::Literal {
+                value: "Use to review a SoftwareFeature's scope, linked stories, and live class diagram together. Open the SoftwareFeature IRI on the active blackboard with widget_type software_feature, or use the SoftwareFeature Inspector's widget chooser.".into(),
+                datatype: Some("xsd:string".into()),
+                language: None,
+            },
+        ),
+        ("foundation:hasStatus", Object::Iri(status)),
     ] {
-        spec.add_property(conn, predicate, values, SYNC_ORIGIN).map_err(|error| error.to_string())?;
+        widget
+            .add_property(conn, predicate, vec![object], SCHEMA_SYNC_ORIGIN)
+            .map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -2573,6 +2711,11 @@ mod tests {
                 "Widget Type",
                 Some("foundation:AbstractContinuant"),
             ),
+            (
+                "foundation:SoftwareFeature",
+                "Software Feature",
+                Some("foundation:AbstractContinuant"),
+            ),
             ("foundation:Status", "Status", None),
         ] {
             if !Class::exists(conn, iri) {
@@ -2593,6 +2736,23 @@ mod tests {
                     None,
                     &["foundation:Continuant"],
                     Some("foundation:Status"),
+                    None,
+                    "test",
+                )
+                .unwrap();
+        }
+        if Property::get(conn, "foundation:defaultWidgetType")
+            .unwrap()
+            .is_none()
+        {
+            Property::new("foundation:defaultWidgetType")
+                .assert(
+                    conn,
+                    PropertyType::DatatypeProperty,
+                    "Default Widget Type",
+                    None,
+                    &["owl:Class"],
+                    Some("xsd:string"),
                     None,
                     "test",
                 )
@@ -2646,6 +2806,14 @@ mod tests {
             ),
         ] {
             if Property::get(conn, iri).unwrap().is_none() {
+                let unit = if matches!(
+                    iri,
+                    "foundation:widgetDefaultWidth" | "foundation:widgetDefaultHeight"
+                ) {
+                    Some("unit:PX")
+                } else {
+                    None
+                };
                 Property::new(iri)
                     .assert(
                         conn,
@@ -2654,7 +2822,7 @@ mod tests {
                         None,
                         &[WIDGET_TYPE_CLASS],
                         Some(range),
-                        None,
+                        unit,
                         "test",
                     )
                     .unwrap();
@@ -3237,6 +3405,60 @@ mod tests {
             owl::get_all_iri_properties(&conn, CORE_REGISTRY, CORE_INDIVIDUAL).unwrap();
         assert_eq!(registered.len(), expected_contract_count);
         assert!(contracts.iter().all(|iri| registered.contains(iri)));
+    }
+
+    #[test]
+    fn startup_sync_registers_feature_view_and_default_open_path_idempotently() {
+        let mut conn = crate::eavto::test_helpers::setup_test_db();
+        seed_catalog_test_ontology(&mut conn);
+        crate::owl::seed_icon_library(&mut conn);
+        sync_schema(&mut conn).unwrap();
+
+        sync(&mut conn).unwrap();
+        sync(&mut conn).unwrap();
+
+        assert_eq!(
+            owl::get_literal_property(
+                &conn,
+                "foundation:SoftwareFeature",
+                "foundation:defaultWidgetType",
+            )
+            .unwrap()
+            .as_deref(),
+            Some("software_feature")
+        );
+        assert_eq!(
+            owl::get_iri_property(
+                &conn,
+                "foundation:SoftwareFeature",
+                CLASS_DEFAULT_WIDGET_SPEC,
+            )
+            .unwrap()
+            .as_deref(),
+            Some("foundation:JsonRenderSpec_SoftwareFeature")
+        );
+
+        let widget_types = Class::get_instances(&conn, WIDGET_TYPE_CLASS).unwrap();
+        assert_eq!(
+            widget_types
+                .iter()
+                .filter(|iri| iri.as_str() == FEATURE_WIDGET_TYPE)
+                .count(),
+            1
+        );
+        assert_eq!(
+            owl::get_literal_property(&conn, FEATURE_WIDGET_TYPE, "foundation:widgetTypeId")
+                .unwrap()
+                .as_deref(),
+            Some("software_feature")
+        );
+        assert_eq!(
+            owl::get_literal_property(&conn, FEATURE_WIDGET_TYPE, WIDGET_DEFAULT_WIDTH_ROLE,)
+                .unwrap()
+                .as_deref(),
+            Some("4/6")
+        );
+        assert!(Individual::exists(&conn, "foundation:JsonRenderSpec_SoftwareFeature").unwrap());
     }
 
     #[test]
