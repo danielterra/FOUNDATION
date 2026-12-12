@@ -58,7 +58,7 @@ reqwest = { version = "0.13", features = ["blocking", "json", "stream", "form"] 
 futures-util = "0.3"  # For SSE stream processing
 async-trait = "0.1"  # For async trait definitions
 bytes = "1"
-jsonwebtoken = "12"
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 rand = "0.10"
 hex = "0.4"
 uuid = { version = "1", features = ["v4"] }

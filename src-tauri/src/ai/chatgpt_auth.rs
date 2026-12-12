@@ -1,11 +1,14 @@
 use crate::owl::{self, DbExecutor, Individual, Object};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use futures_util::FutureExt;
 use jsonwebtoken::{decode, decode_header, DecodingKey, Validation};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::Manager;
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -20,6 +23,7 @@ const RESOURCE: &str = "https://api.openai.com/v1";
 const CHATGPT_SCOPE: &str =
     "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 const CALLBACK_PATH: &str = "/auth/callback";
+const AUTH_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -693,7 +697,7 @@ pub async fn start_auth(
     let callback_session_id = session_id.clone();
     let callback_state_for_auth = state.clone();
     let handle = tokio::spawn(async move {
-        match complete_auth(
+        let auth_result = complete_auth_without_panicking(complete_auth(
             listener,
             &redirect_uri,
             &client_id,
@@ -704,9 +708,9 @@ pub async fn start_auth(
             &host_id,
             &callback_state_for_auth,
             &callback_session_id,
-        )
-        .await
-        {
+        ))
+        .await;
+        match auth_result {
             Ok(credential) => {
                 let _finalization_guard = callback_state.finalization_lock.lock().await;
                 if callback_state
@@ -851,7 +855,7 @@ async fn complete_auth(
     if !state.set_stage(session_id, "exchanging_code") {
         return Err("__CHATGPT_AUTH_CANCELLED__".to_string());
     }
-    let client = reqwest::Client::new();
+    let client = build_auth_http_client()?;
     let response = client
         .post(TOKEN_ENDPOINT)
         .form(&[
@@ -962,6 +966,29 @@ async fn load_openid_configuration(
         .json::<OpenIdConfiguration>()
         .await
         .map_err(|error| format!("OpenAI returned invalid sign-in verification metadata: {error}"))
+}
+
+fn build_auth_http_client() -> Result<reqwest::Client, String> {
+    build_auth_http_client_with_timeout(AUTH_HTTP_TIMEOUT)
+}
+
+fn build_auth_http_client_with_timeout(timeout: Duration) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|error| format!("Unable to prepare ChatGPT account verification: {error}"))
+}
+
+async fn complete_auth_without_panicking<F>(future: F) -> Result<ChatGptCredential, String>
+where
+    F: Future<Output = Result<ChatGptCredential, String>>,
+{
+    std::panic::AssertUnwindSafe(future)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| {
+            Err("ChatGPT account verification could not be completed. Start again.".to_string())
+        })
 }
 
 async fn validate_id_token(
@@ -1229,12 +1256,20 @@ pub async fn disconnect(executor: &DbExecutor) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        linked_credential_iri, parse_model_catalog, pkce_challenge, Audience, ChatGptAuthSession,
-        ChatGptAuthState,
+        build_auth_http_client_with_timeout, complete_auth_without_panicking,
+        linked_credential_iri, parse_model_catalog, pkce_challenge, validate_id_token, Audience,
+        ChatGptAuthSession, ChatGptAuthState, ChatGptCredential, OpenIdConfiguration,
     };
     use crate::eavto::test_helpers::setup_test_db;
     use crate::owl::{self, Object};
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+    use serde::Serialize;
     use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn model_catalog_maps_visible_siwc_models_in_server_order() {
@@ -1458,5 +1493,163 @@ mod tests {
         assert!(
             Audience::Multiple(vec!["other".to_string(), "client".to_string()]).contains("client")
         );
+    }
+
+    #[derive(Serialize)]
+    struct TestIdTokenClaims<'a> {
+        iss: &'a str,
+        sub: &'a str,
+        aud: &'a str,
+        exp: usize,
+        nonce: &'a str,
+    }
+
+    async fn serve_jwks(body: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(), body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        format!("http://{address}/jwks")
+    }
+
+    fn test_signed_id_token(nonce: &str) -> (String, String) {
+        let secret = b"fixture-only-signing-secret";
+        let secret_encoded = URL_SAFE_NO_PAD.encode(secret);
+        let mut header = Header::new(Algorithm::HS256);
+        header.kid = Some("fixture-key".to_string());
+        let token = encode(
+            &header,
+            &TestIdTokenClaims {
+                iss: "https://auth.openai.com",
+                sub: "fixture-subject",
+                aud: "fixture-client",
+                exp: (chrono::Utc::now().timestamp() + 120) as usize,
+                nonce,
+            },
+            &EncodingKey::from_secret(secret).unwrap(),
+        )
+        .unwrap();
+        let jwks = serde_json::json!({
+            "keys": [{
+                "kty": "oct",
+                "kid": "fixture-key",
+                "alg": "HS256",
+                "k": secret_encoded
+            }]
+        })
+        .to_string();
+        (token, jwks)
+    }
+
+    #[tokio::test]
+    async fn validates_a_signed_fixture_token_with_the_configured_crypto_provider() {
+        let (token, jwks) = test_signed_id_token("fixture-nonce");
+        let jwks_uri = serve_jwks(jwks).await;
+        let configuration = OpenIdConfiguration {
+            issuer: "https://auth.openai.com".to_string(),
+            jwks_uri,
+            revocation_endpoint: None,
+        };
+
+        let claims = validate_id_token(
+            &build_auth_http_client_with_timeout(Duration::from_secs(2)).unwrap(),
+            &configuration,
+            &token,
+            "fixture-client",
+            "fixture-nonce",
+        )
+        .await
+        .expect("fixture token passes cryptographic and claim validation");
+
+        assert_eq!(claims.sub, "fixture-subject");
+    }
+
+    #[tokio::test]
+    async fn stalled_jwks_request_returns_a_recoverable_validation_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).await;
+            std::future::pending::<()>().await;
+        });
+        let (token, _) = test_signed_id_token("fixture-nonce");
+        let configuration = OpenIdConfiguration {
+            issuer: "https://auth.openai.com".to_string(),
+            jwks_uri: format!("http://{address}/jwks"),
+            revocation_endpoint: None,
+        };
+        let result = validate_id_token(
+            &build_auth_http_client_with_timeout(Duration::from_millis(40)).unwrap(),
+            &configuration,
+            &token,
+            "fixture-client",
+            "fixture-nonce",
+        )
+        .await;
+        server.abort();
+
+        assert!(result
+            .unwrap_err()
+            .contains("Unable to load OpenAI signing keys"));
+    }
+
+    #[tokio::test]
+    async fn panic_during_validation_becomes_a_terminal_recoverable_error() {
+        let state = ChatGptAuthState::default();
+        state.set_session(ChatGptAuthSession {
+            auth_session_id: "fixture-session".to_string(),
+            status: "authorizing".to_string(),
+            stage: "validating_identity".to_string(),
+            email: None,
+            error: None,
+        });
+        let result = complete_auth_without_panicking(async {
+            panic!("simulated verifier panic");
+            #[allow(unreachable_code)]
+            Ok::<ChatGptCredential, String>(unreachable!())
+        })
+        .await;
+
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("panic is converted into a recoverable failure"),
+        };
+        let session = state
+            .fail_session("fixture-session", "validating_identity", error)
+            .await
+            .expect("active fixture session can be finalized as error");
+        assert_eq!(session.status, "error");
+        assert_eq!(session.stage, "validating_identity");
+    }
+
+    #[tokio::test]
+    async fn rejects_a_fixture_token_with_the_wrong_nonce() {
+        let (token, jwks) = test_signed_id_token("correct-fixture-nonce");
+        let configuration = OpenIdConfiguration {
+            issuer: "https://auth.openai.com".to_string(),
+            jwks_uri: serve_jwks(jwks).await,
+            revocation_endpoint: None,
+        };
+        let error = validate_id_token(
+            &build_auth_http_client_with_timeout(Duration::from_secs(2)).unwrap(),
+            &configuration,
+            &token,
+            "fixture-client",
+            "wrong-fixture-nonce",
+        )
+        .await
+        .expect_err("nonce mismatch remains rejected");
+
+        assert!(error.contains("claims did not match"));
     }
 }
