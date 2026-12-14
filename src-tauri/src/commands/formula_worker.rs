@@ -1720,6 +1720,20 @@ async fn process_job<R: Runtime>(
     correlations: &[MaterializationCorrelation],
     barrier_ids: &[u64],
 ) -> Result<(), MaterializationTerminal> {
+    // A cancelled job must not complete its barrier even when its class has no instances.
+    let ensure_current_generation = || {
+        let worker = app.try_state::<FormulaWorker>().ok_or_else(|| {
+            MaterializationTerminal::Failed("formula worker state disappeared".into())
+        })?;
+        if !worker.is_generation_current(&job.property_iri, generation) {
+            return Err(MaterializationTerminal::Cancelled(format!(
+                "formula job for {} cancelled by a newer write",
+                job.property_iri
+            )));
+        }
+        Ok(())
+    };
+    ensure_current_generation()?;
     // Emit immediately so recovery/startup jobs are visible even before their
     // class-wide snapshot has been loaded. No percentage is claimed yet.
     emit_formula_progress(
@@ -2025,6 +2039,7 @@ async fn process_job<R: Runtime>(
             );
         }
     }
+    ensure_current_generation()?;
     Ok(())
 }
 
@@ -4253,6 +4268,36 @@ mod tests {
         assert!(payload.get("percent").is_none());
         assert_eq!(payload["status"], "failed");
         assert_eq!(payload["error"], "Calculation failed");
+    }
+
+    #[tokio::test]
+    async fn cancelled_empty_class_job_propagates_to_waiter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cancelled-job.sqlite");
+        let conn = foundation_core::eavto::initialize_db(&path).unwrap();
+        let executor = crate::owl::DbExecutor::new(conn, path);
+        let app = tauri::test::mock_app();
+        let (sender, _) = mpsc::channel(1);
+        let (waiter, receiver) = oneshot::channel();
+        let worker = FormulaWorker {
+            sender,
+            pending_commands: Mutex::new(VecDeque::new()),
+            recovery_requested: AtomicBool::new(false),
+            waiters: Mutex::new(HashMap::from([(1, waiter)])),
+            remaining_jobs: Mutex::new(HashMap::from([(1, 1)])),
+            next_barrier_id: AtomicU64::new(2),
+            active_jobs: Mutex::new(HashSet::new()),
+            property_generations: Mutex::new(HashMap::new()),
+            formula_errors: Mutex::new(HashMap::new()),
+            scheduled_jobs: Mutex::new(HashMap::new()),
+        };
+        worker.cancel_property("test:total");
+        app.manage(worker);
+        let job = cancel_and_create_property_job(&executor, "test:total").await.unwrap();
+        let result = process_job(app.handle(), &executor, &job, 0, &[], &[1]).await;
+        let terminal = result.expect_err("cancelled job must not complete");
+        fail_barriers(app.handle(), &[1], terminal);
+        assert!(matches!(receiver.await.unwrap(), Err(MaterializationTerminal::Cancelled(_))));
     }
 
     #[tokio::test]
