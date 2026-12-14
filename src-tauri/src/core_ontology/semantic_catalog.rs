@@ -2618,6 +2618,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fresh_install_initializes_semantic_widgets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn =
+            foundation_core::eavto::initialize_db(&dir.path().join("fresh.sqlite")).unwrap();
+        owl::seed_icon_library(&mut conn);
+        sync_schema(&mut conn).unwrap();
+        sync(&mut conn).unwrap();
+        sync_legacy_specs(&mut conn).unwrap();
+        assert_eq!(
+            owl::get_literal_property(&conn, FEATURE_WIDGET_TYPE, WIDGET_DEFAULT_WIDTH_ROLE)
+                .unwrap()
+                .as_deref(),
+            Some("4/6")
+        );
+        assert!(Individual::exists(&conn, "foundation:JsonRenderSpec_SoftwareFeature").unwrap());
+        sync_schema(&mut conn).unwrap();
+        sync(&mut conn).unwrap();
+    }
+
+    #[test]
     fn transcription_manifest_hash_matches_shared_golden_vector() {
         let manifest: SemanticCatalogManifest = serde_json::from_str(MANIFEST).unwrap();
         let component = manifest

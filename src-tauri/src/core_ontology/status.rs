@@ -5,13 +5,15 @@ use crate::owl::{
 };
 use std::collections::HashSet;
 
+// @story foundation:UserStory_1780778158388
+// @ac foundation:AcceptanceCriterion_1794437244356
 pub fn resolve_active_status(conn: &Connection) -> std::result::Result<String, String> {
-    resolve_status_by_label(conn, "Ativo")
+    resolve_status_by_labels(conn, &["Active", "Ativo"])
 }
 
-fn resolve_status_by_label(
+fn resolve_status_by_labels(
     conn: &Connection,
-    expected_label: &str,
+    expected_labels: &[&str],
 ) -> std::result::Result<String, String> {
     let candidates =
         Class::get_instances(conn, "foundation:Status").map_err(|error| error.to_string())?;
@@ -20,7 +22,7 @@ fn resolve_status_by_label(
         if get_literal_property(conn, &iri, "rdfs:label")
             .map_err(|error| error.to_string())?
             .as_deref()
-            == Some(expected_label)
+            .is_some_and(|label| expected_labels.contains(&label))
         {
             matches.push(iri);
         }
@@ -29,10 +31,10 @@ fn resolve_status_by_label(
     match matches.as_slice() {
         [status_iri] => Ok(status_iri.clone()),
         [] => Err(format!(
-            "Ontology has no foundation:Status individual labeled '{expected_label}'"
+            "Ontology has no foundation:Status individual labeled any of {expected_labels:?}"
         )),
         _ => Err(format!(
-            "Ontology has multiple foundation:Status individuals labeled '{expected_label}': {}",
+            "Ontology has multiple foundation:Status individuals labeled any of {expected_labels:?}: {}",
             matches.join(", ")
         )),
     }
@@ -250,11 +252,23 @@ mod tests {
     }
 
     #[test]
+    fn resolves_canonical_active_and_rejects_ambiguous_legacy_status() {
+        let mut conn = setup_test_db();
+        seed_status_class(&mut conn);
+        seed_status(&mut conn, "test:CanonicalActive", "Active");
+        assert_eq!(resolve_active_status(&conn).unwrap(), "test:CanonicalActive");
+        seed_status(&mut conn, "test:LegacyActive", "Ativo");
+        let error = resolve_active_status(&conn).unwrap_err();
+        assert!(error.contains("test:CanonicalActive"));
+        assert!(error.contains("test:LegacyActive"));
+    }
+
+    #[test]
     fn reports_missing_status_label() {
         let mut conn = setup_test_db();
         seed_status_class(&mut conn);
 
-        let error = resolve_status_by_label(&conn, "Missing test status").unwrap_err();
+        let error = resolve_status_by_labels(&conn, &["Missing test status"]).unwrap_err();
         assert!(error.contains("no foundation:Status individual"));
     }
 
