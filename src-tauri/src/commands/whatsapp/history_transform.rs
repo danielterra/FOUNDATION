@@ -1641,16 +1641,64 @@ async fn scan_supported(
         for source in sources {
             let source = match source {
                 PendingWhatsAppTransform::History(source) => source,
-                PendingWhatsAppTransform::Live { event, settled, .. } => {
-                    let _ = (event, settled);
-                    deferred += 1;
-                    *deferred_reasons
-                        .entry(if settled {
-                            "legacy_signal_settled_missing_linkage".to_string()
-                        } else {
-                            "legacy_signal_replay_unavailable".to_string()
-                        })
-                        .or_insert(0usize) += 1;
+                PendingWhatsAppTransform::Live {
+                    event,
+                    job,
+                    settled,
+                } => {
+                    let event_for_count = event.clone();
+                    if settled {
+                        let result = match live.as_ref() {
+                            Some((live, _)) => async {
+                                live.repair_marker_for_settled_live_raw(&event, &job)
+                                    .await?;
+                                store::link_live_domain_transform(
+                                    executor,
+                                    event,
+                                    job,
+                                    scope.to_owned(),
+                                )
+                                .await
+                            }
+                            .await,
+                            None => {
+                                store::link_live_domain_transform(
+                                    executor,
+                                    event,
+                                    job,
+                                    scope.to_owned(),
+                                )
+                                .await
+                            }
+                        };
+                        match result {
+                            Ok(()) => {
+                                transformed += 1;
+                                schedule_import_scope_counts(
+                                    app,
+                                    executor,
+                                    &event_for_count,
+                                )
+                                .await;
+                            }
+                            Err(error) => {
+                                deferred += 1;
+                                log_raw_sample(
+                                    &event_for_count,
+                                    &deferred_reason(&error),
+                                    Some(&error),
+                                );
+                                *deferred_reasons
+                                    .entry(deferred_reason(&error))
+                                    .or_insert(0usize) += 1;
+                            }
+                        }
+                    } else {
+                        deferred += 1;
+                        *deferred_reasons
+                            .entry("legacy_signal_replay_unavailable".to_string())
+                            .or_insert(0usize) += 1;
+                    }
                     continue;
                 }
             };
