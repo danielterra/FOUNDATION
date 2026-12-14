@@ -693,6 +693,10 @@ fn classify(
     source_path: &str,
     account: &str,
 ) -> Option<Action> {
+    // @story foundation:UserStory_1796129943147
+    // @ac foundation:AcceptanceCriterion_1796129963253
+    // @ac foundation:AcceptanceCriterion_1796129973026
+    // @ac foundation:AcceptanceCriterion_1796129973119
     if chat == "status@broadcast" {
         return classify_status(info, account).map(Action::Status);
     }
@@ -986,6 +990,9 @@ fn classify(
 }
 
 fn classify_status(info: &wa::WebMessageInfo, account: &str) -> Option<IncomingWhatsAppStatus> {
+    // @story foundation:UserStory_1796129943147
+    // @ac foundation:AcceptanceCriterion_1796129973026
+    // @ac foundation:AcceptanceCriterion_1796129973119
     let key = info.key.as_option()?;
     let message = info.message.as_option()?;
     if key

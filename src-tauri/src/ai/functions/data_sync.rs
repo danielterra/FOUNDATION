@@ -43,6 +43,9 @@ pub fn datasync_status(conn: &Connection, args: &Value) -> ToolResult {
 }
 
 pub fn datasync_list_raw(conn: &Connection, args: &Value) -> ToolResult {
+    // @story foundation:UserStory_1780503991532
+    // @ac foundation:AcceptanceCriterion_1780782436915
+    // @ac foundation:AcceptanceCriterion_1780782436948
     let ds_iri = match args["data_source_iri"].as_str() {
         Some(s) if !s.is_empty() => s,
         _ => {
@@ -104,6 +107,8 @@ pub fn datasync_list_raw(conn: &Connection, args: &Value) -> ToolResult {
 }
 
 pub fn datasync_inspect_raw(conn: &Connection, args: &Value) -> ToolResult {
+    // @story foundation:UserStory_1780503991532
+    // @ac foundation:AcceptanceCriterion_1780782436948
     let raw_iri = match args["raw_record_iri"].as_str() {
         Some(s) if !s.is_empty() => s,
         _ => {
@@ -331,6 +336,10 @@ pub fn datasync_list_runs(conn: &Connection, args: &Value) -> ToolResult {
 /// DataSource it belongs to. Shared by the MCP tool and the Tauri command so both
 /// enforce the same two guards: it must be a RawDataRecord, and it must be in Error.
 pub async fn datasync_retry_transform_tool(args: &Value, app: Option<&AppHandle>) -> ToolResult {
+    // @story foundation:UserStory_1780503991532
+    // @ac foundation:AcceptanceCriterion_1780782436979
+    // @ac foundation:AcceptanceCriterion_1780782437021
+    // @ac foundation:AcceptanceCriterion_1780782437058
     let app = match app {
         Some(a) => a,
         None => {
@@ -506,6 +515,11 @@ use crate::owl::{Individual, Object};
 /// like `usesModel`). Runs `upsert_sync_record` and `mark_raw_transformed` in the same
 /// write — all inside DbExecutor::write so the notify path fires normally.
 pub async fn datasync_upsert_item_tool(args: &Value, app: Option<&AppHandle>) -> ToolResult {
+    // @story foundation:UserStory_1773780719015
+    // @ac foundation:AcceptanceCriterion_1780671708586
+    // @ac foundation:AcceptanceCriterion_1780671708631
+    // @ac foundation:AcceptanceCriterion_1780671708675
+    // @ac foundation:AcceptanceCriterion_1780671708715
     let app = match app {
         Some(a) => a,
         None => {
@@ -740,6 +754,11 @@ pub async fn datasync_upsert_item_tool(args: &Value, app: Option<&AppHandle>) ->
 ///   4. No `dry_run` → persist the new script via `DbExecutor::write` so the
 ///      notify path fires `foundation:script` and `script_validator` revalidates.
 pub async fn datasync_set_transform_tool(args: &Value, app: Option<&AppHandle>) -> ToolResult {
+    // @story foundation:UserStory_1780503991654
+    // @ac foundation:AcceptanceCriterion_1780782437094
+    // @ac foundation:AcceptanceCriterion_1780782437134
+    // @ac foundation:AcceptanceCriterion_1780782437170
+    // @ac foundation:AcceptanceCriterion_1780782437206
     let app = match app {
         Some(a) => a,
         None => {

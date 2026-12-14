@@ -639,6 +639,8 @@ pub async fn widget_inspector__get_entity_records_page(
         .await
 }
 
+// @story foundation:UserStory_1797091167719
+// @ac foundation:AcceptanceCriterion_1797091225840
 /// Returns the properties applicable to the outputProperty picker of a FlowNode.
 ///
 /// Resolution chain:

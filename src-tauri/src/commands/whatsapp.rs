@@ -4066,6 +4066,8 @@ mod conversation_identity_tests {
 }
 
 #[tauri::command]
+// @story foundation:UserStory_1796183479866
+// @ac foundation:AcceptanceCriterion_1796129963134
 pub async fn whatsapp__get_conversation_identities(
     conversation_iris: Vec<String>,
     executor: State<'_, DbExecutor>,
@@ -4843,6 +4845,8 @@ fn profile_image_owner(
 /// Returns profile images for one already-loaded Hub page. Every ontology lookup here is
 /// batched: conversation facts, exact participant keys, person facts, image links and file paths.
 #[tauri::command]
+// @story foundation:UserStory_1796183479866
+// @ac foundation:AcceptanceCriterion_1796129963037
 pub async fn whatsapp__get_hub_profile_images(
     conversation_iris: Vec<String>,
     executor: State<'_, DbExecutor>,
@@ -5318,6 +5322,8 @@ pub(crate) fn whatsapp_hub_conversations_page_read(
 
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1796183479866
+// @ac foundation:AcceptanceCriterion_1796129962904
 pub async fn whatsapp__get_hub_conversations_page(
     snapshot_tx: Option<i64>,
     after: Option<WhatsAppHubCursor>,
@@ -7655,6 +7661,9 @@ fn may_apply_pair_success(state: &SessionState, lifecycle_id: &str) -> bool {
 }
 
 #[tauri::command]
+// @story foundation:UserStory_1796129953629
+// @ac foundation:AcceptanceCriterion_1796129962474
+// @ac foundation:AcceptanceCriterion_1796183185628
 pub async fn whatsapp__get_connection_snapshot(
     service: State<'_, WhatsAppService>,
 ) -> Result<String, String> {
@@ -11113,6 +11122,8 @@ async fn persist_history_sync(
 }
 
 #[tauri::command]
+// @story foundation:UserStory_1796183418929
+// @ac foundation:AcceptanceCriterion_1796414655983
 pub async fn whatsapp__get_status(
     service: State<'_, WhatsAppService>,
     executor: State<'_, DbExecutor>,
@@ -11529,6 +11540,8 @@ pub async fn whatsapp__retry_restore(
 }
 
 #[tauri::command]
+// @story foundation:UserStory_1796129953629
+// @ac foundation:AcceptanceCriterion_1796129962474
 pub async fn whatsapp__connect(
     app: AppHandle,
     service: State<'_, WhatsAppService>,
@@ -11539,6 +11552,9 @@ pub async fn whatsapp__connect(
 }
 
 #[tauri::command]
+// @story foundation:UserStory_1796129953629
+// @ac foundation:AcceptanceCriterion_1796129962474
+// @ac foundation:AcceptanceCriterion_1796183185628
 pub async fn whatsapp__regenerate_qr(
     app: AppHandle,
     service: State<'_, WhatsAppService>,
@@ -11549,6 +11565,8 @@ pub async fn whatsapp__regenerate_qr(
 }
 
 #[tauri::command]
+// @story foundation:UserStory_1796183135903
+// @ac foundation:AcceptanceCriterion_1796183152822
 pub async fn whatsapp__disconnect(
     app: AppHandle,
     service: State<'_, WhatsAppService>,

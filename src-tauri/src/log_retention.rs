@@ -83,6 +83,8 @@ fn rotate_active_log(active_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+// @story foundation:UserStory_1775262472844
+// @ac foundation:AcceptanceCriterion_1797093901271
 fn cleanup_archives(directory: &Path) {
     if let Err(error) = recover_archive_artifacts(directory) {
         eprintln!("failed to recover interrupted log cleanup: {error}");

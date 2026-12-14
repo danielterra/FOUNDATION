@@ -1535,6 +1535,12 @@ fn load_message_from_batch(
 }
 
 /// Load conversation history with token budget
+// @story foundation:UserStory_1780000673591
+// @ac foundation:AcceptanceCriterion_1780782290269
+// @ac foundation:AcceptanceCriterion_1780782290327
+// @ac foundation:AcceptanceCriterion_1780782290390
+// @ac foundation:AcceptanceCriterion_1780782290476
+// @ac foundation:AcceptanceCriterion_1780782290568
 pub async fn load_conversation_history(
     executor: &DbExecutor,
     conversation_id: &str,

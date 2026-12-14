@@ -1,4 +1,6 @@
 <script lang="ts">
+  // @story foundation:UserStory_1776022734934
+  // @ac foundation:AcceptanceCriterion_1780672137859
   import type { Snippet } from 'svelte';
   import OntologyEntityIdentity from './OntologyEntityIdentity.svelte';
 

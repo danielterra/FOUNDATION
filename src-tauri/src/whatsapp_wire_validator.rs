@@ -72,6 +72,7 @@ pub struct Limits {
 
 /// Validate the entire original zlib HistorySync block, not just conversations.
 /// Successful structural validation alone never authorizes acknowledgement.
+// @story foundation:UserStory_1794857495179
 pub fn validate_history_sync_zlib(
     compressed: &[u8],
     max_compressed_bytes: usize,
@@ -84,10 +85,12 @@ pub fn validate_history_sync_zlib(
 
 /// Check every field in the original decoded Message payload against the linked descriptor.
 /// This verifies structure, not whether each known field has been interpreted.
+// @story foundation:UserStory_1794857495179
 pub fn validate_message_payload(bytes: &[u8], limits: Limits) -> Result<(), ValidationError> {
     validate(cached_schema()?, "whatsapp.Message", bytes, limits)
 }
 
+// @story foundation:UserStory_1794857495179
 pub fn validate_message_without_secret(bytes: &[u8], limits: Limits) -> Result<(), ValidationError> {
     if bytes.len() > limits.max_bytes { return Err(ValidationError::SizeLimit); }
     let mut fields = 0;

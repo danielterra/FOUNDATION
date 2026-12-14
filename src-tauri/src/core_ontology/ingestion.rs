@@ -311,6 +311,11 @@ pub fn enqueue_source_item_with_descriptor(
     source_item_entity: &str,
     stable_key: &str,
 ) -> Result<bool, String> {
+    // @story foundation:UserStory_1794857790492
+    // @ac foundation:AcceptanceCriterion_1794857802246
+    // @ac foundation:AcceptanceCriterion_1794857802302
+    // @ac foundation:AcceptanceCriterion_1794857802353
+    // @ac foundation:AcceptanceCriterion_1794886594132
     let mut timing = EnqueueTiming::new();
     let session_iri = stable_iri("IngestionSession", &[source.source_kind, source.source_key]);
     let item_iri = stable_iri("IngestionItem", &[source.source_kind, stable_key]);
@@ -696,6 +701,8 @@ pub(crate) fn enqueue_next_revision(
     item_iri: &str,
     session_iri: &str,
 ) -> Result<(), String> {
+    // @story foundation:UserStory_1794857790492
+    // @ac foundation:AcceptanceCriterion_1794886594132
     let session = Individual::get(conn, session_iri)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("Ingestion session {session_iri} not found"))?;

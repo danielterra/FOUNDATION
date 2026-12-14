@@ -173,6 +173,8 @@ pub fn read_epoch() -> Result<u64, String> {
     registry().lock().map(|registry| registry.epoch).map_err(|_| "File protection unavailable".into())
 }
 
+// @story foundation:UserStory_1794857495179
+// @ac foundation:AcceptanceCriterion_1796109836556
 pub fn begin_file_read(file: &File, _expected_epoch: u64) -> Result<FileReadLease, String> {
     let identity = physical_identity(file)?;
     let mut registry = registry().lock().map_err(|_| "File protection unavailable")?;

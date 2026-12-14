@@ -1,4 +1,6 @@
 <script lang="ts">
+  // @story foundation:UserStory_1777574458893
+  // @ac foundation:AcceptanceCriterion_1780781396353
   import { onMount, onDestroy } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { createEntitySubscription } from '#lib/realtime/subscriptions';

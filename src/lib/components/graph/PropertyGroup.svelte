@@ -1,3 +1,6 @@
+<!-- @story foundation:UserStory_1774129546324 -->
+<!-- @ac foundation:AcceptanceCriterion_1780759287832 -->
+<!-- @ac foundation:AcceptanceCriterion_1780759287941 -->
 <script>
 	import PropertyRow from './PropertyRow.svelte';
 

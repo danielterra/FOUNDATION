@@ -63,6 +63,8 @@ pub struct FileMetadata<'a> {
     pub origin: &'a str,
 }
 
+// @story foundation:UserStory_1778074850125
+// @ac foundation:AcceptanceCriterion_1780781396947
 pub fn assert_file_individual(
     conn: &mut Connection,
     meta: &FileMetadata<'_>,

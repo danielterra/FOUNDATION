@@ -10,6 +10,10 @@ const STATUS_PENDING: &str = "foundation:Pending";
 
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1777574458893
+// @ac foundation:AcceptanceCriterion_1780781396495
+// @story foundation:UserStory_1777574459082
+// @ac foundation:AcceptanceCriterion_1780781396846
 pub async fn notification__count_pending(executor: State<'_, DbExecutor>) -> Result<usize, String> {
     executor
         .read(move |conn| {
@@ -31,6 +35,13 @@ pub async fn notification__count_pending(executor: State<'_, DbExecutor>) -> Res
 
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1777574458893
+// @ac foundation:AcceptanceCriterion_1780781396386
+// @ac foundation:AcceptanceCriterion_1780781396455
+// @story foundation:UserStory_1777574459082
+// @ac foundation:AcceptanceCriterion_1780781396736
+// @ac foundation:AcceptanceCriterion_1780781396771
+// @ac foundation:AcceptanceCriterion_1780781396809
 pub async fn notification__list_iris(
     status_iri: Option<String>,
     limit: Option<usize>,

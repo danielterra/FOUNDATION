@@ -146,6 +146,8 @@ pub fn run_subconscious(
     exclude_iri: Option<&str>,
     conn: &Connection,
 ) -> Vec<SubconsciousEntity> {
+    // @story foundation:UserStory_1773680943014
+    // @ac foundation:AcceptanceCriterion_1780671086088
     let mut entities: Vec<SubconsciousEntity> = Vec::new();
     let mut seen_iris: std::collections::HashSet<String> = std::collections::HashSet::new();
 

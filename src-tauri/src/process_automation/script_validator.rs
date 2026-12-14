@@ -41,6 +41,8 @@ fn parse_payload(payload: &str) -> Option<(String, Vec<String>)> {
     Some((entity_id, written_predicates))
 }
 
+// @story foundation:UserStory_1776642878427
+// @ac foundation:AcceptanceCriterion_1780780685023
 async fn validate_code_task(app: &AppHandle, entity_id: &str) {
     let executor = match app.try_state::<DbExecutor>() {
         Some(e) => e,

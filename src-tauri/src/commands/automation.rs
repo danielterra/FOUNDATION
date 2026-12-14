@@ -603,6 +603,8 @@ pub fn build_automation_graph(
 
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1773785262708
+// @ac foundation:AcceptanceCriterion_1780672048243
 pub async fn automation__get_graph(
     process_iri: String,
     executor: State<'_, DbExecutor>,
@@ -962,6 +964,10 @@ pub async fn automation__get_execution(
 
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1773785292592
+// @ac foundation:AcceptanceCriterion_1780672049351
+// @ac foundation:AcceptanceCriterion_1780672049399
+// @ac foundation:AcceptanceCriterion_1780672049449
 pub async fn automation__list_executions(
     automation_iri: String,
     range_start: Option<String>,

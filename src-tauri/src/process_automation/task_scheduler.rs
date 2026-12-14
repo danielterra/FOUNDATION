@@ -48,6 +48,10 @@ pub fn is_status_descendant_of(
         > 0
 }
 
+// @story foundation:UserStory_1775854063865
+// @ac foundation:AcceptanceCriterion_1780780479148
+// @ac foundation:AcceptanceCriterion_1780780479181
+// @ac foundation:AcceptanceCriterion_1780780479283
 fn collect_scheduled_tasks(conn: &rusqlite::Connection) -> Result<Vec<(String, String)>, String> {
     let task_iris =
         find_entities_with_predicate(conn, "foundation:scheduledAt").map_err(|e| e.to_string())?;
@@ -224,6 +228,8 @@ pub async fn start(app: AppHandle) {
     schedule(app).await;
 }
 
+// @story foundation:UserStory_1775854063865
+// @ac foundation:AcceptanceCriterion_1780780479215
 async fn schedule(app: AppHandle) {
     let executor = match app.try_state::<DbExecutor>() {
         Some(e) => e,

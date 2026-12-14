@@ -37,6 +37,9 @@ fn read_literal(conn: &rusqlite::Connection, iri: &str, predicate: &str) -> Opti
 /// Export a connector and its capabilities as a portable JSON package.
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1796701884472
+// @ac foundation:AcceptanceCriterion_1796701856157
+// @ac foundation:AcceptanceCriterion_1796701856165
 pub async fn connector__export_package(
     connector_iri: String,
     author: Option<String>,
@@ -95,6 +98,9 @@ pub async fn connector__export_package(
 /// Import a connector package JSON, creating or updating the connector and its capabilities.
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1796701884575
+// @ac foundation:AcceptanceCriterion_1796701856173
+// @ac foundation:AcceptanceCriterion_1796701856181
 pub async fn connector__import_package(
     _app: AppHandle,
     package: ConnectorPackageJson,

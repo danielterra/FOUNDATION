@@ -21,6 +21,8 @@ pub struct IngestionProgressSnapshot {
 }
 
 #[tauri::command]
+// @story foundation:UserStory_1797093095281
+// @ac foundation:AcceptanceCriterion_1797093100737
 pub async fn ingestion__get_active_progress(
     app: AppHandle,
 ) -> Result<Vec<IngestionProgressSnapshot>, String> {

@@ -16,9 +16,10 @@ Read before planning or coordinating reusable Foundation platform work. The orch
 
 ## Refactor discovery
 
-- For a refactor or performance request whose cause or implementation scope is not established, run evidence-only discovery before drafting implementation architecture. Inspect current code/contracts and use focused existing tests, comparable benchmarks, or isolated non-shipping probes to verify the cause and establish a baseline.
-- Do not change production code, ontology scope, User Story/AC wording, or the implementation plan during discovery. Return reproducible evidence, affected paths, constraints, viable options, risks, and likely user-visible results to the primary agent.
-- After the primary agent clarifies and updates the applicable Feature/User Story/AC scope, plan implementation against that scope. If evidence shows no code change is needed, report the result and stop.
+- For an implementation-only refactor whose cause or scope is uncertain, support `$refactor-plan` with evidence-only discovery before drafting an implementation plan. Inspect current code/contracts and use focused existing checks, comparable benchmarks, or isolated non-shipping probes to establish the cause and a baseline where measurable.
+- During discovery, do not change production code or Feature/User Story/AC wording or status. Return reproducible evidence, affected paths, constraints, viable options, risks, and behavior that must remain unchanged to the primary agent.
+- Plan each approved slice in its `foundation:SoftwareRefactoring` record under the Project. Link the existing User Stories and affected source files. Specify component/module ownership, contracts, compatibility and migration risks, sequence, recovery/rollback where relevant, and how the linked existing ACs will be revalidated. Record a material technical choice in a linked ADR.
+- If a material implementation area has no clear User Story, report the evidence and mapping gap to the primary agent; do not create an unlinked record or broaden product scope. The primary agent obtains the PO's decision before approving that slice. If evidence shows no code change is needed, report the result and stop.
 
 ## Foundation platform boundaries
 
@@ -39,6 +40,7 @@ Read before planning or coordinating reusable Foundation platform work. The orch
 - **Idempotence:** repeating an operation after retry, restart, remount, or development reload converges on the same correct state without duplicating facts or losing progress. Design one authoritative persisted state and make recovery possible from it.
 - **Local-first:** the owner's data and control remain on their machine. Do not introduce required cloud services, centralized storage, telemetry, or data exfiltration without explicit approved scope.
 - **Open source:** preserve the project's AGPL-3.0 licensing and compatibility; do not design a closed hosted fork or add dependencies whose license conflicts with project distribution.
+- **External dependencies:** never vendor third-party source. Prefer upstream Cargo releases; use an immutable upstream Git revision when the required release is not published. Design an adapter at the Foundation boundary before considering an upstream fork, and propose a fork only when essential behavior cannot be implemented without upstream internals. Consume any approved fork through a pinned Cargo Git dependency, never a local copy; document its concrete blocker and re-evaluate it as upstream evolves.
 - **Semantic integrity:** use ontology concepts for domain meaning and reusable generic platform contracts. Keep configured-application behavior separate from Foundation capabilities and keep UI concerns out of `foundation-core`.
 - **Reactive consistency:** a durable domain change must reach the established automation and realtime paths; avoid hidden duplicate state that can diverge from the ontology.
 - **Lazy computation for reads.** Across Foundation and Foundation Core, design each read around the data its caller needs for the current interaction. Keep optional grouping, exact totals, and expensive graph traversal behind explicit requests so the initial response can complete independently. Preserve guarantees that existing callers rely on. A change to what users see or when they see it requires a product decision.

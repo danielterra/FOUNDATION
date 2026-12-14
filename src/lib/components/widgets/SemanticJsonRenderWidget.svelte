@@ -14,6 +14,7 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createSemantic
   import { onDevInvokeReady } from '#lib/devInvokeReadiness';
   import { createWhatsAppIdentityLoader, identityLabel, type WhatsAppConversationIdentity } from '#lib/whatsappConversationIdentities';
   import { createWhatsAppGroupMemberLoader, type WhatsAppGroupMemberName } from '#lib/whatsappGroupMemberNames';
+  import { persistAndRefreshWhatsAppMessage } from '#lib/whatsappOutgoingMessage.js';
   import {
     ENTITY_BINDING_CONTEXT,
     type BoundPropertyItem,
@@ -136,7 +137,10 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createSemantic
   let discoveredWhatsAppConversation = $state(false);
   let isWhatsAppConversation = $derived(isWhatsAppConversationWidget || discoveredWhatsAppConversation);
   async function sendWhatsAppText(text: string, clientRequestId: string) {
-    await invoke<string>('whatsapp__send_text', { conversationIri: sourceEntityIri || entityId, clientRequestId, text });
+    await persistAndRefreshWhatsAppMessage(
+      () => invoke<string>('whatsapp__send_text', { conversationIri: sourceEntityIri || entityId, clientRequestId, text }),
+      () => refreshSourceSnapshot(),
+    );
   }
   const conversationIdentityLoader = createWhatsAppIdentityLoader((values, error) => {
     conversationIdentity = values[identityTargetIri];

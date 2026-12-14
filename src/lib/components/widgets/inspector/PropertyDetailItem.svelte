@@ -500,6 +500,8 @@
   }
 </script>
 
+<!-- @story foundation:UserStory_1774129547148 -->
+<!-- @ac foundation:AcceptanceCriterion_1780759288101 -->
 {#snippet dateEditor(propertyIri, inputType)}
   <div class="date-edit-container">
     {#if inputType === 'datetime-local'}
@@ -731,6 +733,8 @@
       selectedValues={currentReferenceValues()}
     >
       {#snippet children()}
+        <!-- @story foundation:UserStory_1797091167719 -->
+        <!-- @ac foundation:AcceptanceCriterion_1797091225840 -->
         {#if detailGroup.isPropertyPicker}
           <PropertySelect
             nodeIri={entityId}
@@ -871,6 +875,8 @@
   {/if}
 
   {#if !isGlobalReferenceEditable && editingRefKey === detailGroup.property}
+    <!-- @story foundation:UserStory_1797091167719 -->
+    <!-- @ac foundation:AcceptanceCriterion_1797091225840 -->
     {#if detailGroup.isPropertyPicker}
       <PropertySelect
         nodeIri={entityId}

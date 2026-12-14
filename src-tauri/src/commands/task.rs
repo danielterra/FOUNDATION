@@ -4,6 +4,8 @@ use crate::owl::{get_iri_property, DbExecutor};
 use crate::process_automation::task_manager;
 
 #[tauri::command]
+// @story foundation:UserStory_1775854032702
+// @ac foundation:AcceptanceCriterion_1780780478973
 pub async fn task__delegate(
     task_iri: String,
     app: AppHandle,

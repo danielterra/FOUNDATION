@@ -1487,6 +1487,12 @@ pub async fn ai__save_service_base_url(
 
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1775262446927
+// @ac foundation:AcceptanceCriterion_1780780158793
+// @ac foundation:AcceptanceCriterion_1780780158829
+// @story foundation:UserStory_1775265802319
+// @ac foundation:AcceptanceCriterion_1780780300254
+// @ac foundation:AcceptanceCriterion_1780780300288
 pub async fn ai__save_api_key(
     _app: AppHandle,
     api_key: String,
@@ -1565,6 +1571,8 @@ pub async fn ai__save_api_key(
 
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1775265802319
+// @ac foundation:AcceptanceCriterion_1780780300254
 pub async fn ai__delete_api_key(
     service_iri: String,
     executor: State<'_, DbExecutor>,

@@ -907,6 +907,9 @@ fn build_openai_tools(tools: &[ToolDefinition]) -> Vec<serde_json::Value> {
 // server-side and work with any model (per official docs). Full override when the
 // provider is OpenRouter — regardless of the model's capability.
 fn inject_openrouter_web_tools(body: &mut serde_json::Value, base_url: &str) {
+    // @story foundation:UserStory_1780683854083
+    // @ac foundation:AcceptanceCriterion_1780782616795
+    // @ac foundation:AcceptanceCriterion_1780782616868
     if !base_url.contains("openrouter.ai") {
         return;
     }
@@ -917,6 +920,16 @@ fn inject_openrouter_web_tools(body: &mut serde_json::Value, base_url: &str) {
 }
 
 impl OpenRouterProvider {
+    // @story foundation:UserStory_1779386684841
+    // @ac foundation:AcceptanceCriterion_1780781584490
+    // @ac foundation:AcceptanceCriterion_1780781584526
+    // @ac foundation:AcceptanceCriterion_1780781584564
+    // @ac foundation:AcceptanceCriterion_1780781584640
+    // @story foundation:UserStory_1779386710154
+    // @ac foundation:AcceptanceCriterion_1780781585161
+    // @ac foundation:AcceptanceCriterion_1780781585314
+    // @story foundation:UserStory_1780683854083
+    // @ac foundation:AcceptanceCriterion_1780782616832
     pub async fn generate_stream(
         &self,
         request: crate::ai::GenerateRequest,
@@ -1246,6 +1259,14 @@ impl OpenRouterProvider {
         })
     }
 
+    // @story foundation:UserStory_1779386684841
+    // @ac foundation:AcceptanceCriterion_1780781584526
+    // @ac foundation:AcceptanceCriterion_1780781584564
+    // @ac foundation:AcceptanceCriterion_1780781584640
+    // @story foundation:UserStory_1779386710154
+    // @ac foundation:AcceptanceCriterion_1780781585161
+    // @story foundation:UserStory_1780683854083
+    // @ac foundation:AcceptanceCriterion_1780782616832
     pub async fn generate(
         &self,
         request: crate::ai::GenerateRequest,

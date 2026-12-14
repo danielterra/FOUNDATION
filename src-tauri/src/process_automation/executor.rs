@@ -1247,6 +1247,9 @@ async fn execute_nodes(
             "SubProcess" => run_sub_process(app, process_iri, &node_iri, ctx)
                 .await
                 .map(|_| String::new()),
+            // @story foundation:UserStory_1773785262881
+            // @ac foundation:AcceptanceCriterion_1797091134845
+            // @ac foundation:AcceptanceCriterion_1797091134880
             "Gateway" => {
                 let outgoing = adjacency.get(&node_iri).cloned().unwrap_or_default();
 

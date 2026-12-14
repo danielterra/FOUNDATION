@@ -335,6 +335,8 @@ export function resolveSemanticWidgetSource({ entityId, specTemplateIri, templat
   return { templateEntityIri: entityId, targetEntityIri: templateSourceEntityIri ?? '' };
 }
 
+// @story foundation:UserStory_1780778158501
+// @ac foundation:AcceptanceCriterion_1780777987649
 export function semanticWidgetEventAction({
   eventType,
   eventEntityIri,

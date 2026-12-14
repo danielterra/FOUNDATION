@@ -5,6 +5,8 @@ use crate::core_ontology::qa_evidence::{
 use crate::owl::DbExecutor;
 use tauri::State;
 
+// @story foundation:UserStory_1793791356591
+// @ac foundation:AcceptanceCriterion_1793791371481
 #[tauri::command]
 pub async fn inspector__record_criterion_validation(
     request: RecordCriterionValidation,
@@ -19,6 +21,8 @@ pub async fn inspector__record_criterion_validation(
     serde_json::from_str(&response).map_err(|error| error.to_string())
 }
 
+// @story foundation:UserStory_1793791356591
+// @ac foundation:AcceptanceCriterion_1793791371400
 #[tauri::command]
 pub async fn inspector__list_criterion_validations(
     request: ListCriterionValidations,

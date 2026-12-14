@@ -150,6 +150,8 @@ pub(super) fn parse_timestamp(obj: &Object) -> Option<i64> {
 }
 
 #[tauri::command]
+// @story foundation:UserStory_1796701884929
+// @ac foundation:AcceptanceCriterion_1796701856234
 pub async fn chat__cancel(
     conversation_id: String,
     cancellation: State<'_, CancellationState>,

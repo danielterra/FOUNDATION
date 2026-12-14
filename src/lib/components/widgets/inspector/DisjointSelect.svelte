@@ -1,4 +1,6 @@
 <script lang="ts">
+  // @story foundation:UserStory_1778169295485
+  // @ac foundation:AcceptanceCriterion_1780781583313
   import { invoke } from '@tauri-apps/api/core'
   import EntitySearchCombobox from './EntitySearchCombobox.svelte'
   import { Button } from '#lib/components/ui/button'

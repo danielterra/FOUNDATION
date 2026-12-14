@@ -208,6 +208,10 @@ pub fn inject_file_binaries_into_placeholders(
 /// Inject camera frames and the files-needing-summary hint into the last user message.
 /// Called only on the first loop iteration. File binary injection is handled separately
 /// by `inject_file_binaries_into_placeholders` which runs on every iteration.
+// @story foundation:UserStory_1775569410528
+// @ac foundation:AcceptanceCriterion_1780780478585
+// @story foundation:UserStory_1773711427780
+// @ac foundation:AcceptanceCriterion_1780671490283
 pub fn inject_attachments_for_current_turn(
     messages: &mut Vec<ChatMessage>,
     camera_frames: Option<&[String]>,
@@ -565,6 +569,11 @@ pub fn response_content_to_blocks(
 
 /// Parse `<filesummary file="iri">text</filesummary>` tags from assistant response text blocks,
 /// save the summaries to the DB, and strip the tags from the stored content.
+// @story foundation:UserStory_1773716337666
+// @ac foundation:AcceptanceCriterion_1780671492309
+// @ac foundation:AcceptanceCriterion_1780671492352
+// @ac foundation:AcceptanceCriterion_1780671492404
+// @ac foundation:AcceptanceCriterion_1780671492448
 pub async fn extract_and_save_file_summaries(
     mut blocks: Vec<ContentBlock>,
     executor: &DbExecutor,

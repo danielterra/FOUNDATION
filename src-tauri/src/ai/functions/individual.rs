@@ -367,6 +367,11 @@ pub(crate) fn search_with_candidates(
 }
 
 pub fn read_property_page(conn: &Connection, args: &Value) -> ToolResult {
+    // @story foundation:UserStory_1780416421627
+    // @ac foundation:AcceptanceCriterion_1780782291688
+    // @ac foundation:AcceptanceCriterion_1780782291721
+    // @ac foundation:AcceptanceCriterion_1780782291762
+    // @ac foundation:AcceptanceCriterion_1780782291802
     let individual_iri = match args.get("individual_iri").and_then(|v| v.as_str()) {
         Some(s) => s,
         None => {
@@ -505,6 +510,17 @@ pub fn read_property_page(conn: &Connection, args: &Value) -> ToolResult {
 }
 
 pub fn describe_individual(conn: &Connection, args: &Value) -> ToolResult {
+    // @story foundation:UserStory_1774129465391
+    // @ac foundation:AcceptanceCriterion_1780759089110
+    // @ac foundation:AcceptanceCriterion_1780759089147
+    // @ac foundation:AcceptanceCriterion_1780759089184
+    // @ac foundation:AcceptanceCriterion_1780759089226
+    // @ac foundation:AcceptanceCriterion_1780759089262
+    // @story foundation:UserStory_1780416415543
+    // @ac foundation:AcceptanceCriterion_1780782291508
+    // @ac foundation:AcceptanceCriterion_1780782291548
+    // @ac foundation:AcceptanceCriterion_1780782291582
+    // @ac foundation:AcceptanceCriterion_1780782291617
     let continuation_fields = ["individual_iri", "property_iri", "snapshot_tx", "cursor"];
     let continuation_values = continuation_fields
         .iter()

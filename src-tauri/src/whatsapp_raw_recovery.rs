@@ -662,6 +662,8 @@ async fn list_backlog_page(executor: &DbExecutor, lookup_scope: String, snapshot
     })).await
 }
 
+// @story foundation:UserStory_1794857495179
+// @ac foundation:AcceptanceCriterion_1794898585962
 pub(crate) async fn retry_backlog_page(executor: &DbExecutor, client: &Arc<whatsapp_rust::Client>, scope: String, snapshot_tx: Option<i64>, cursor: Option<RecordListCursor>) -> Result<RawSchedulePage, String> {
     if client.history_processing_paused() { return Err("history processing is paused".into()); }
     if authenticated_scope(executor, client).await? != scope { return Err("WhatsApp account changed".into()); }

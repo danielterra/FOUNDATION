@@ -27,6 +27,13 @@ lazy_static::lazy_static! {
 }
 
 #[tauri::command]
+// @story foundation:UserStory_1775569410528
+// @ac foundation:AcceptanceCriterion_1780780478478
+// @ac foundation:AcceptanceCriterion_1780780478549
+// @ac foundation:AcceptanceCriterion_1780780478585
+// @story foundation:UserStory_1773711426877
+// @ac foundation:AcceptanceCriterion_1780671242463
+// @ac foundation:AcceptanceCriterion_1780671242542
 pub async fn chat__attach_file(
     file_path: String,
     file_name: String,

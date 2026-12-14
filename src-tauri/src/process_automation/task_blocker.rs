@@ -63,6 +63,8 @@ pub fn check_and_block(conn: &mut rusqlite::Connection, task_iri: &str) {
 
 /// Finds all tasks blocked by `completed_task_iri` and unblocks those
 /// whose remaining blockers are all Completed.
+// @story foundation:UserStory_1775854082146
+// @ac foundation:AcceptanceCriterion_1780672136337
 pub fn check_and_unblock(conn: &mut rusqlite::Connection, completed_task_iri: &str) {
     let blocked_tasks =
         match find_entities_with_property(conn, "foundation:blockedBy", completed_task_iri) {

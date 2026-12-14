@@ -13,6 +13,10 @@ pub fn start_request_worker(_app: AppHandle) {}
 /// Triggered by `datasync_run` or scheduled extract: performs an HTTP GET
 /// against the DataSource endpoint, persists the HTTPResponse via the motor
 /// (handled by request_task.rs), and then slices the body here.
+// @story foundation:UserStory_1780503991296
+// @ac foundation:AcceptanceCriterion_1780782436774
+// @ac foundation:AcceptanceCriterion_1780782436808
+// @ac foundation:AcceptanceCriterion_1780782436882
 pub async fn run_extract_cycle(
     app: &AppHandle,
     data_source_iri: &str,

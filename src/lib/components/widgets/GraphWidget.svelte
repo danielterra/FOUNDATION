@@ -1,4 +1,11 @@
 <script>
+  // @story foundation:UserStory_1774129561479
+  // @ac foundation:AcceptanceCriterion_1780759288707
+  // @ac foundation:AcceptanceCriterion_1780759288752
+  // @ac foundation:AcceptanceCriterion_1780759288792
+  // @ac foundation:AcceptanceCriterion_1780759288842
+  // @ac foundation:AcceptanceCriterion_1780759288887
+  // @ac foundation:AcceptanceCriterion_1780759288927
   import { onMount, onDestroy } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { createEntitySubscription } from '#lib/realtime/subscriptions';
@@ -11,6 +18,8 @@
   let graphData = $state(null);
 
   let graphComponent = $state();
+  // @story foundation:UserStory_1774129561479
+  // @ac foundation:AcceptanceCriterion_1797081645896
   // Snapshot tx cursor: max(tx) at the last loadGraph call.
   let snapshotTx = 0;
   // Flat set of entity IRIs currently in the graph.

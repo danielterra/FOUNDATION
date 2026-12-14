@@ -89,6 +89,9 @@ pub struct CriterionValidationPage {
     pub snapshot_tx: i64,
 }
 
+// @story foundation:UserStory_1793791356591
+// @ac foundation:AcceptanceCriterion_1793791371400
+// @ac foundation:AcceptanceCriterion_1793791371481
 pub fn record_criterion_validation(
     conn: &mut Connection,
     request: RecordCriterionValidation,
@@ -201,6 +204,9 @@ pub fn record_criterion_validation(
     })
 }
 
+// @story foundation:UserStory_1793791356591
+// @ac foundation:AcceptanceCriterion_1793791371333
+// @ac foundation:AcceptanceCriterion_1793791371440
 pub fn list_criterion_validations(
     conn: &Connection,
     request: ListCriterionValidations,

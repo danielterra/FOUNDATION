@@ -13,6 +13,14 @@ pub(super) fn load_class_context(conn: &Connection, iri: &str) -> Option<Value> 
 }
 
 pub fn describe_class(conn: &Connection, args: &Value) -> ToolResult {
+    // @story foundation:UserStory_1774129466500
+    // @ac foundation:AcceptanceCriterion_1780759089336
+    // @ac foundation:AcceptanceCriterion_1780759089376
+    // @ac foundation:AcceptanceCriterion_1780759089409
+    // @ac foundation:AcceptanceCriterion_1780759089443
+    // @ac foundation:AcceptanceCriterion_1780759089478
+    // @story foundation:UserStory_1774313692980
+    // @ac foundation:AcceptanceCriterion_1780779685364
     let iris = match args.get("iris").and_then(|v| v.as_array()) {
         Some(arr) => arr,
         None => {
@@ -312,6 +320,12 @@ pub fn define_class(
     args: &Value,
     app: Option<&tauri::AppHandle>,
 ) -> ToolResult {
+    // @story foundation:UserStory_1775152896820
+    // @ac foundation:AcceptanceCriterion_1780779963345
+    // @ac foundation:AcceptanceCriterion_1780779963374
+    // @ac foundation:AcceptanceCriterion_1780779963405
+    // @ac foundation:AcceptanceCriterion_1780779963435
+    // @ac foundation:AcceptanceCriterion_1780779963464
     super::batch::run_atomic(conn, args, app, define_class_one)
 }
 

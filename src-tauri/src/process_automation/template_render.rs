@@ -115,6 +115,10 @@ async fn expand_one_level(iri: &str, executor: &DbExecutor) -> Value {
 ///
 /// HTML escaping is disabled via `no_escape`: templates produce URLs, JSON and
 /// chat text — the default `&`→`&amp;` escaping would corrupt those outputs.
+// @story foundation:UserStory_1780759565315
+// @ac foundation:AcceptanceCriterion_1780759546740
+// @ac foundation:AcceptanceCriterion_1780759546813
+// @ac foundation:AcceptanceCriterion_1780796961631
 pub async fn render(template: &str, ctx: &ExecutionContext, executor: &DbExecutor) -> String {
     let self_iri = ctx.get("self").cloned().unwrap_or_default();
 

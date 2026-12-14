@@ -1,4 +1,6 @@
 <script>
+  // @story foundation:UserStory_1774134013919
+  // @ac foundation:AcceptanceCriterion_1797088756128
   import { untrack } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { Button } from '#lib/components/ui/button';

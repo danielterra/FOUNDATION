@@ -128,6 +128,19 @@ pub struct CompletionResult {
 
 /// Pure tool execution loop — no streaming, no persistence, no side effects beyond tool calls.
 /// The caller is responsible for persisting messages and emitting events.
+// @story foundation:UserStory_1773804133994
+// @ac foundation:AcceptanceCriterion_1780672186359
+// @ac foundation:AcceptanceCriterion_1780672186393
+// @ac foundation:AcceptanceCriterion_1780672186428
+// @story foundation:UserStory_1773806491976
+// @ac foundation:AcceptanceCriterion_1780672186537
+// @ac foundation:AcceptanceCriterion_1780672186571
+// @story foundation:UserStory_1780416429218
+// @ac foundation:AcceptanceCriterion_1780782291878
+// @ac foundation:AcceptanceCriterion_1780782291910
+// @ac foundation:AcceptanceCriterion_1780782291942
+// @ac foundation:AcceptanceCriterion_1780782291974
+// @ac foundation:AcceptanceCriterion_1780782292004
 pub async fn run_tool_loop(
     executor: &DbExecutor,
     app: Option<&tauri::AppHandle>,

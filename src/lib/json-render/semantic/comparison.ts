@@ -36,6 +36,8 @@ export function canCalculateComparison(
   return current !== null && reference !== null && reference !== 0;
 }
 
+// @story foundation:UserStory_1780778111392
+// @traceability-gap missing-ac
 export function calculateComparison(
   currentValue: string | number,
   referenceValue: string | number,
@@ -76,6 +78,8 @@ export function comparisonBarGeometry(current: number, reference: number) {
   return { current: geometry(current), reference: geometry(reference), zero };
 }
 
+// @story foundation:UserStory_1780778111392
+// @ac foundation:AcceptanceCriterion_1793923269993
 export function formatSemanticAmount(value: number, unitLabel?: string | null, locale = Intl.DateTimeFormat().resolvedOptions().locale): string {
   if (unitLabel && /^[A-Z]{3}$/.test(unitLabel) && Intl.supportedValuesOf('currency').includes(unitLabel)) {
     return new Intl.NumberFormat(locale, { style: 'currency', currency: unitLabel }).format(value);
@@ -84,6 +88,8 @@ export function formatSemanticAmount(value: number, unitLabel?: string | null, l
   return unitLabel ? `${formatted} ${unitLabel}` : formatted;
 }
 
+// @story foundation:UserStory_1780778111392
+// @ac foundation:AcceptanceCriterion_1793923269993
 export function formatSemanticPercent(value: number | null, locale = Intl.DateTimeFormat().resolvedOptions().locale) {
   if (value === null) return null;
   return new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 1 }).format(value / 100);

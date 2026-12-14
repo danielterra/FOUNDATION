@@ -1,4 +1,6 @@
 <script>
+  // @story foundation:UserStory_1797089085766
+  // @ac foundation:AcceptanceCriterion_1797089098599
   import { convertFileSrc } from '@tauri-apps/api/core';
   import { openPath } from '@tauri-apps/plugin-opener';
   import { Button } from '#lib/components/ui/button';

@@ -63,6 +63,8 @@ pub struct StagingInput<'a> {
 /// the DB consistent (no dangling rawFile reference).
 ///
 /// Returns the IRI of the created `RawDataRecord`.
+// @story foundation:UserStory_1780503991296
+// @ac foundation:AcceptanceCriterion_1780782436844
 pub async fn stage_raw_record(
     executor: &DbExecutor,
     input: StagingInput<'_>,

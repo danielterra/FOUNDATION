@@ -1,4 +1,6 @@
 <script>
+  // @story foundation:UserStory_1773785262796
+  // @ac foundation:AcceptanceCriterion_1780672048345
   import { Handle, Position } from '@xyflow/svelte'
   import StatusBadge from './StatusBadge.svelte'
   import IoHandleLabel from './IoHandleLabel.svelte'

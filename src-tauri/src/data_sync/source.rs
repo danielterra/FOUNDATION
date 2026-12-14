@@ -37,6 +37,8 @@ pub struct CreateDataSourceParams {
 ///       via `foundation:transformAutomation` on the DataSource.
 ///
 /// Returns the IRI of the created DataSource.
+// @story foundation:UserStory_1780503991296
+// @ac foundation:AcceptanceCriterion_1780782436739
 pub async fn create_data_source(
     executor: &DbExecutor,
     params: CreateDataSourceParams,

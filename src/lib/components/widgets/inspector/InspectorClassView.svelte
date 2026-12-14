@@ -86,6 +86,8 @@
   </div>
 {/if}
 
+<!-- @story foundation:UserStory_1797091167685 -->
+<!-- @ac foundation:AcceptanceCriterion_1797091217266 -->
 {#if entityData.isClass && ((entityData.relatedProcesses?.length ?? 0) > 0 || (!isLocked && onAddRelatedProcess))}
   <div class="section-group">
     <div class="semantic-label section-label-row">
@@ -131,6 +133,8 @@
   </div>
 {/if}
 
+<!-- @story foundation:UserStory_1797091167685 -->
+<!-- @ac foundation:AcceptanceCriterion_1797091217303 -->
 {#if entityData.isClass && ((entityData.applicableAutomations?.length ?? 0) > 0 || (!isLocked && onAddInputAutomation))}
   <div class="section-group">
     <div class="semantic-label section-label-row">
@@ -177,6 +181,12 @@
   </div>
 {/if}
 
+<!-- @story foundation:UserStory_1778169295485 -->
+<!-- @ac foundation:AcceptanceCriterion_1780781583134 -->
+<!-- @ac foundation:AcceptanceCriterion_1780781583232 -->
+<!-- @ac foundation:AcceptanceCriterion_1780781583385 -->
+<!-- @ac foundation:AcceptanceCriterion_1780781583436 -->
+<!-- @ac foundation:AcceptanceCriterion_1780781583622 -->
 {#if entityData.isClass && (disjointGroups.length > 0 || (!isLocked && onAddDisjoint))}
   <div class="section-group">
     <div class="semantic-label section-label-row">

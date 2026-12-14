@@ -218,6 +218,12 @@ fn pdf_fingerprint(conn: &Connection, file_iri: &str, file_path: &str) -> String
 }
 
 pub fn read_pdf_page(conn: &Connection, args: &Value) -> ToolResult {
+    // @story foundation:UserStory_1775358937174
+    // @ac foundation:AcceptanceCriterion_1780780300399
+    // @ac foundation:AcceptanceCriterion_1780780300434
+    // @ac foundation:AcceptanceCriterion_1780780300472
+    // @ac foundation:AcceptanceCriterion_1780780300507
+    // @ac foundation:AcceptanceCriterion_1780780300542
     let file_iri = match args.get("file_iri").and_then(|v| v.as_str()) {
         Some(iri) if !iri.is_empty() => iri,
         _ => {
@@ -332,6 +338,11 @@ pub fn read_pdf_page(conn: &Connection, args: &Value) -> ToolResult {
 }
 
 pub fn head_text_file(conn: &Connection, args: &Value) -> ToolResult {
+    // @story foundation:UserStory_1775241082110
+    // @ac foundation:AcceptanceCriterion_1780780158308
+    // @ac foundation:AcceptanceCriterion_1780780158348
+    // @ac foundation:AcceptanceCriterion_1780780158389
+    // @ac foundation:AcceptanceCriterion_1780780158425
     let file_iri = match args.get("file_iri").and_then(|v| v.as_str()) {
         Some(iri) if !iri.is_empty() => iri,
         _ => {
@@ -400,6 +411,12 @@ pub fn head_text_file(conn: &Connection, args: &Value) -> ToolResult {
 }
 
 pub fn read_text_lines(conn: &Connection, args: &Value) -> ToolResult {
+    // @story foundation:UserStory_1775241079071
+    // @ac foundation:AcceptanceCriterion_1780780157971
+    // @ac foundation:AcceptanceCriterion_1780780158011
+    // @ac foundation:AcceptanceCriterion_1780780158045
+    // @ac foundation:AcceptanceCriterion_1780780158082
+    // @ac foundation:AcceptanceCriterion_1780780158118
     let file_iri = match args.get("file_iri").and_then(|v| v.as_str()) {
         Some(iri) if !iri.is_empty() => iri,
         _ => {
@@ -539,6 +556,10 @@ fn decode_text(bytes: &[u8]) -> (String, &'static str) {
 }
 
 pub fn unzip_file(conn: &Connection, args: &Value) -> ToolResult {
+    // @story foundation:UserStory_1787605132393
+    // @ac foundation:AcceptanceCriterion_1787607880154
+    // @ac foundation:AcceptanceCriterion_1787607880185
+    // @ac foundation:AcceptanceCriterion_1787607880196
     let file_iri = match args.get("file_iri").and_then(|v| v.as_str()) {
         Some(iri) if !iri.is_empty() => iri,
         _ => return err("Missing required parameter: file_iri".to_string()),
@@ -736,6 +757,12 @@ fn log_step(stage: &str, _file_name: &str, detail: &str) {
 }
 
 pub fn attach_file_to_individual(conn: &mut Connection, args: &Value) -> ToolResult {
+    // @story foundation:UserStory_1778074850125
+    // @ac foundation:AcceptanceCriterion_1780781396913
+    // @ac foundation:AcceptanceCriterion_1780781396947
+    // @ac foundation:AcceptanceCriterion_1780781396986
+    // @ac foundation:AcceptanceCriterion_1780781397021
+    // @ac foundation:AcceptanceCriterion_1780781397060
     let target_iri = match args.get("target_iri").and_then(|v| v.as_str()) {
         Some(s) if !s.is_empty() => s.to_string(),
         _ => return err("Missing required parameter: target_iri".to_string()),

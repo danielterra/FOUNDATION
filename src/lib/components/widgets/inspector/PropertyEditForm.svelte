@@ -32,6 +32,8 @@
   {#if codeLanguage}
     <CodeEditor bind:value={draftValue} language={codeLanguage} {fieldLabel} onblur={saveOnBlur} onkeydown={handleCodeKeydown} />
   {:else}
+    <!-- @story foundation:UserStory_1774129547148 -->
+    <!-- @ac foundation:AcceptanceCriterion_1780759288060 -->
     <Textarea
       class={cn('edit-textarea', mono && 'mono')}
       bind:value={draftValue}

@@ -45,6 +45,10 @@ pub fn secret_property_iris(conn: &Connection) -> owl::Result<HashSet<String>> {
     Ok(properties)
 }
 
+// @story foundation:UserStory_1781294947344
+// @ac foundation:AcceptanceCriterion_1781294996523
+// @ac foundation:AcceptanceCriterion_1781294996564
+// @ac foundation:AcceptanceCriterion_1781294996607
 pub fn property_dependencies(conn: &Connection) -> owl::Result<HashMap<String, String>> {
     let mut dependencies = HashMap::new();
     for property_iri in owl::find_entities_with_predicate(conn, "foundation:dependsOnProperty")? {

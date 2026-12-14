@@ -33,14 +33,20 @@
 
   onDestroy(() => { unlisten?.(); });
 
+  // @story foundation:UserStory_1796701885036
+  // @ac foundation:AcceptanceCriterion_1796701856256
   async function minimizeWindow() {
     await runWindowAction('minimize', () => win?.minimize());
   }
 
+  // @story foundation:UserStory_1796701885036
+  // @ac foundation:AcceptanceCriterion_1796701856256
   async function toggleWindowMaximize() {
     await runWindowAction('toggle maximize', () => win?.toggleMaximize());
   }
 
+  // @story foundation:UserStory_1796701885036
+  // @ac foundation:AcceptanceCriterion_1796701856256
   async function hideWindow() {
     await runWindowAction(isMac ? 'hide' : 'close', () =>
       isMac ? win?.hide() : win?.close()

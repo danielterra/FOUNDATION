@@ -77,6 +77,11 @@ fn spawn_account_sync(executor: DbExecutor, app: AppHandle, account: AccountConf
     });
 }
 
+// @story foundation:UserStory_1776972972770
+// @ac foundation:AcceptanceCriterion_1780781150128
+// @ac foundation:AcceptanceCriterion_1780781150164
+// @ac foundation:AcceptanceCriterion_1780781150205
+// @ac foundation:AcceptanceCriterion_1780781150286
 async fn run_account_loop(executor: DbExecutor, app: AppHandle, account: AccountConfig) {
     const BACKOFFS: [u64; 3] = [5, 30, 120];
     let mut failure_count: usize = 0;
@@ -304,6 +309,11 @@ fn datetime_lit(v: &str) -> Object {
     }
 }
 
+// @story foundation:UserStory_1776972953912
+// @ac foundation:AcceptanceCriterion_1780781149965
+// @ac foundation:AcceptanceCriterion_1780781150004
+// @ac foundation:AcceptanceCriterion_1780781150046
+// @ac foundation:AcceptanceCriterion_1780781150084
 fn record_connection_error(
     conn: &mut crate::eavto::Connection,
     account_iri: &str,

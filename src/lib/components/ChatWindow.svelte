@@ -24,7 +24,7 @@
 	const CAMERA_INACTIVITY_TIMEOUT_MS = 3000;
 
 	// Props
-	let { isOpen = $bindable(false), activeConversationIri = $bindable(null), activeBoardConversationIri = null, activeConversationLabel = null } = $props();
+	let { isOpen = $bindable(false), activeConversationIri = $bindable(null), activeBoardConversationIri = null, activeConversationLabel = null, onCloseConversation = null } = $props();
 
 	// State
 	let messages = $state([]);
@@ -673,6 +673,8 @@
 		if (chatContainer) chatContainer.scrollTop = 0;
 	}
 
+	// @story foundation:UserStory_1796701884929
+	// @ac foundation:AcceptanceCriterion_1796701856234
 	function cancelAI() {
 		if (!isLoading) return;
 		const convIri = activeConversationIri;
@@ -936,6 +938,7 @@
 		{thinkingEnabled}
 		onToggleThinking={toggleThinking}
 		{activeModelInfo}
+		{onCloseConversation}
 	/>
 	<div class="chat-content">
 		<ChatErrorBanner {errorMessage} onDismiss={dismissError} />

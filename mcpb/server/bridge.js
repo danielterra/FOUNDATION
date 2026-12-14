@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// @story foundation:UserStory_1797091002343
+// @ac foundation:AcceptanceCriterion_1797091013179
 
 const url = process.env.FOUNDATION_MCP_URL || "http://127.0.0.1:47178/mcp";
 

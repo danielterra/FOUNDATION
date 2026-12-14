@@ -215,6 +215,12 @@ pub(super) fn search_structured(
     Ok((results, total))
 }
 
+// @story foundation:UserStory_1774129503369
+// @ac foundation:AcceptanceCriterion_1780759287628
+// @ac foundation:AcceptanceCriterion_1780759287681
+// @ac foundation:AcceptanceCriterion_1780759287716
+// @ac foundation:AcceptanceCriterion_1780759287758
+// @ac foundation:AcceptanceCriterion_1780759287799
 fn search_global_sql_fallback(
     conn: &Connection,
     tokens: &[String],

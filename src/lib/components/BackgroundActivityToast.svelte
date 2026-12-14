@@ -1,4 +1,6 @@
 <script lang="ts">
+  // @story foundation:UserStory_1796612332123
+  // @ac foundation:AcceptanceCriterion_1796612368985
   import { siWhatsapp } from 'simple-icons';
   import ThinkingDots from './ThinkingDots.svelte';
 

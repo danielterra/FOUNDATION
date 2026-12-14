@@ -178,6 +178,8 @@
   </div>
 {/snippet}
 
+<!-- @story foundation:UserStory_1774129547148 -->
+<!-- @ac foundation:AcceptanceCriterion_1780759288101 -->
 {#snippet dateEditor(propertyIri, inputType)}
   <div class="date-edit-container">
     {#if inputType === 'datetime-local'}
@@ -245,6 +247,8 @@
 {/snippet}
 
 <div class="detail-values-group">
+  <!-- @story foundation:UserStory_1773712347501 -->
+  <!-- @ac foundation:AcceptanceCriterion_1796577915777 -->
   {#if detailGroup.calculationState === 'awaiting_input'}
     <div class="detail-value calculation-unknown">
       <StatusIndicator
@@ -254,6 +258,8 @@
     </div>
   {/if}
   {#each [...detailGroup.values, ...extraValues] as val, idx (detailGroup.property + '_' + val.value + '_' + idx)}
+    <!-- @story foundation:UserStory_1774129547914 -->
+    <!-- @ac foundation:AcceptanceCriterion_1780759288274 -->
     {#if detailGroup.isObjectProperty}
       <OntologyEntityReferenceChip
         kind={val.valueEntityKind}

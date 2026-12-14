@@ -1,4 +1,7 @@
 <script>
+	// @story foundation:UserStory_1797039832661
+	// @ac foundation:AcceptanceCriterion_1797039840834
+	// @ac foundation:AcceptanceCriterion_1797039840933
 	import { Button } from '#lib/components/ui/button';
 	import chatgptLogo from '#lib/assets/providers/chatgpt-logo-white.svg';
 

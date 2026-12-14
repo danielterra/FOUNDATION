@@ -1,4 +1,6 @@
 /** Merge a snapshot with widgets explicitly reopened while it was loading. */
+// @story foundation:UserStory_1795726284988
+// @ac foundation:AcceptanceCriterion_1795726296678
 export function mergeWidgetSnapshot(snapshot, current, reopened, pendingRemovals, board, baseZIndex) {
   const merged = snapshot
     .filter((widget) => pendingRemovals.get(widget.id)?.blackboardIri !== board)

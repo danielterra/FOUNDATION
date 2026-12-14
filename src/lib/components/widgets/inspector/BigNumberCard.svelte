@@ -22,6 +22,8 @@
   const isCurrency = $derived(isCurrencyCode(val?.unitLabel));
 </script>
 
+<!-- @story foundation:UserStory_1797091167593 -->
+<!-- @ac foundation:AcceptanceCriterion_1797091217193 -->
 <div class="big-number-card">
   <div class="card-label">{detailGroup.propertyLabel}</div>
   <div class="card-value-row">

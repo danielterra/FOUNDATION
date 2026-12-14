@@ -1,4 +1,7 @@
 <script lang="ts">
+  // @story foundation:UserStory_1796701161051
+  // @ac foundation:AcceptanceCriterion_1796701124983
+  // @ac foundation:AcceptanceCriterion_1796701125000
   import { getContext, onMount } from 'svelte';
   import { Button } from '#lib/components/ui/button';
   import { onDevInvokeReady } from '#lib/devInvokeReadiness';

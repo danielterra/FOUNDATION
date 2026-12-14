@@ -29,6 +29,8 @@ A quick fix may reuse existing approvals when the approved Feature contracts and
 
 Do not use this skill to investigate a refactor/performance request whose cause or implementation scope is unknown. Complete the evidence-only discovery gate in `product-workflow.md` first, then dispatch only against the clarified and approved Feature/User Story/AC scope and plan.
 
+For a behavior-preserving implementation refactor tracked by `foundation:SoftwareRefactoring`, use `$refactor-execute` even when that record links existing User Stories. Keep this skill for deliveries that implement approved User Story or Feature requirements.
+
 ## Execution
 
 1. Resolve the approved plan IRIs, covered ACs, and planned contract changes from the Feature. Request a consolidated Architect handoff only when needed to brief the developer against those approvals.

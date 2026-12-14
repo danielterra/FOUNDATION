@@ -1,4 +1,6 @@
 <script lang="ts">
+  // @story foundation:UserStory_1773712347501
+  // @ac foundation:AcceptanceCriterion_1796577915777
   import * as Tooltip from '#lib/components/ui/tooltip';
 
   let {

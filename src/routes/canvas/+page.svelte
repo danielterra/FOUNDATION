@@ -1,4 +1,8 @@
 <script>
+	// @story foundation:UserStory_1797089121098
+	// @ac foundation:AcceptanceCriterion_1797089133362
+	// @ac foundation:AcceptanceCriterion_1797089133411
+	// @ac foundation:AcceptanceCriterion_1797089133434
 	import { onMount } from 'svelte';
 	import { invoke } from '@tauri-apps/api/core';
 	import InfiniteCanvas from '#lib/components/canvas/InfiniteCanvas.svelte';

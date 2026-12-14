@@ -59,6 +59,8 @@ pub fn parse_rrule(s: &str) -> Option<Rrule> {
     })
 }
 
+// @story foundation:UserStory_1775854098404
+// @ac foundation:AcceptanceCriterion_1780672136414
 pub fn next_occurrence(rrule: &Rrule, from: NaiveDateTime) -> Option<NaiveDateTime> {
     match rrule.freq {
         Freq::Minutely => Some(from + Duration::minutes(rrule.interval as i64)),

@@ -49,6 +49,8 @@
 			<span class="ai-status-text">{aiStatus.status} ({elapsedSeconds}s)</span>
 		</div>
 		{#if onCancelAI}
+			<!-- @story foundation:UserStory_1796701884929 -->
+			<!-- @ac foundation:AcceptanceCriterion_1796701856234 -->
 			<Button variant="ghost" size="icon" onclick={onCancelAI} title="Stop (ESC)" aria-label="Stop AI">
 				<span class="material-symbols-outlined">stop_circle</span>
 			</Button>

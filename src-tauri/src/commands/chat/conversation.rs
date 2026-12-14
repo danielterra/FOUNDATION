@@ -84,6 +84,11 @@ pub async fn chat__create_conversation(
 
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1774440781200
+// @ac foundation:AcceptanceCriterion_1780779688196
+// @ac foundation:AcceptanceCriterion_1780779688280
+// @ac foundation:AcceptanceCriterion_1780779688363
+// @ac foundation:AcceptanceCriterion_1780779688454
 pub async fn chat__list_conversations(
     limit: Option<i64>,
     after_cursor_tx: Option<i64>,
@@ -414,6 +419,10 @@ pub async fn chat__list_agents(
 }
 
 #[tauri::command]
+// @story foundation:UserStory_1775233635600
+// @ac foundation:AcceptanceCriterion_1780780157566
+// @ac foundation:AcceptanceCriterion_1780780157608
+// @ac foundation:AcceptanceCriterion_1780780157642
 pub async fn chat__set_conversation_agent(
     conversation_id: String,
     agent_iri: String,

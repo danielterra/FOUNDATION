@@ -145,6 +145,8 @@ pub fn build_conversation_tools() -> Vec<ToolDefinition> {
     tools
 }
 
+// @story foundation:UserStory_1797093491641
+// @ac foundation:AcceptanceCriterion_1797093497043
 pub fn build_system_prompt(
     agent_config: &AgentConfig,
     foundation_context: &str,

@@ -826,6 +826,12 @@ async fn pending_sessions(executor: &DbExecutor) -> Result<Vec<String>, String> 
     Ok(ready)
 }
 
+// @story foundation:UserStory_1794857790492
+// @ac foundation:AcceptanceCriterion_1794857802246
+// @ac foundation:AcceptanceCriterion_1794857802302
+// @ac foundation:AcceptanceCriterion_1794857802353
+// @ac foundation:AcceptanceCriterion_1794857802403
+// @ac foundation:AcceptanceCriterion_1794886594132
 async fn process_session(
     app: &AppHandle,
     executor: &DbExecutor,

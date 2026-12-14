@@ -4,6 +4,8 @@ use crate::commands::log_backend;
 use crate::eavto::query;
 use crate::owl::DbExecutor;
 
+// @story foundation:UserStory_1773785262708
+// @ac foundation:AcceptanceCriterion_1797091134765
 /// Registers listeners for internal FOUNDATION events that can trigger reactive processes.
 /// For each event key, queries MessageEventDefinitions whose eventType matches, then runs the
 /// linked process via the executor.

@@ -5,6 +5,12 @@ use serde_json::Value;
 
 const MAX_DEPTH_CAP: usize = 5;
 
+// @story foundation:UserStory_1774129468153
+// @ac foundation:AcceptanceCriterion_1780759089730
+// @ac foundation:AcceptanceCriterion_1780759089771
+// @ac foundation:AcceptanceCriterion_1780759089810
+// @ac foundation:AcceptanceCriterion_1780759089844
+// @ac foundation:AcceptanceCriterion_1780759089878
 pub fn get_class_graph(conn: &Connection, args: &Value) -> ToolResult {
     let class_iri = match args.get("class_iri").and_then(|v| v.as_str()) {
         Some(iri) if !iri.is_empty() => iri,

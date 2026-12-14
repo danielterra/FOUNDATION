@@ -963,6 +963,8 @@ fn setup_ai_service_literal(service: &Individual, property: &str) -> Option<Stri
 
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1775262448470
+// @ac foundation:AcceptanceCriterion_1780780158869
 pub async fn setup__list_ai_services(
     limit: Option<i64>,
     offset: Option<i64>,
@@ -1033,6 +1035,8 @@ pub async fn setup__list_ai_services(
 
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1775262448470
+// @ac foundation:AcceptanceCriterion_1780780158910
 pub async fn setup__list_ai_models(
     app: AppHandle,
     service_iri: Option<String>,
@@ -1241,6 +1245,8 @@ pub async fn setup__get_current_ai_model(
 
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1776020471035
+// @ac foundation:AcceptanceCriterion_1780672137129
 pub async fn setup__get_active_model_info(
     executor: State<'_, DbExecutor>,
 ) -> Result<serde_json::Value, String> {
@@ -1414,6 +1420,9 @@ pub async fn setup__save_ai_model(
 
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1776021428165
+// @ac foundation:AcceptanceCriterion_1780672137309
+// @ac foundation:AcceptanceCriterion_1780672137392
 pub async fn setup__save_ai_configuration(
     service_iri: String,
     model_iri: String,

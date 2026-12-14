@@ -42,6 +42,8 @@ fn oauth2_client_secret_for_save(
 /// Save or replace authentication credentials for an external service connector.
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1773785323797
+// @ac foundation:AcceptanceCriterion_1780672185261
 pub async fn connector__save_credential(
     app: AppHandle,
     connector_iri: String,
@@ -239,6 +241,8 @@ pub async fn connector__save_credential(
 /// Returns a summary of credential configuration for a connector (no secret values exposed).
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1773785323797
+// @ac foundation:AcceptanceCriterion_1780672185361
 pub async fn connector__get_credential_summary(
     connector_iri: String,
     executor: State<'_, DbExecutor>,
@@ -394,6 +398,8 @@ fn reveal_oauth2_client_secret(
 /// Returns a summary of an OAuth2Credential (no secret values exposed).
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1773785323797
+// @ac foundation:AcceptanceCriterion_1780672185361
 pub async fn connector__get_oauth2_summary(
     cred_iri: String,
     executor: State<'_, DbExecutor>,

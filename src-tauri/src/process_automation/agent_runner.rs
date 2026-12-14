@@ -36,6 +36,11 @@ async fn resolve_agent_config_inner(
     agent_iri: &str,
     without_request_deadline: bool,
 ) -> Result<AgentConfig> {
+    // @story foundation:UserStory_1774329094232
+    // @ac foundation:AcceptanceCriterion_1780779687213
+    // @ac foundation:AcceptanceCriterion_1780779687291
+    // @ac foundation:AcceptanceCriterion_1780779687448
+    // @ac foundation:AcceptanceCriterion_1780779687576
     let agent_iri = agent_iri.to_string();
     let (
         mut api_key,
@@ -239,6 +244,11 @@ fn build_provider(
     fallback_models: &[String],
     timeout_secs: u64,
 ) -> AiProvider {
+    // @story foundation:UserStory_1779386702222
+    // @ac foundation:AcceptanceCriterion_1780781584916
+    // @ac foundation:AcceptanceCriterion_1780781584970
+    // @ac foundation:AcceptanceCriterion_1780781585025
+    // @ac foundation:AcceptanceCriterion_1780781585074
     if base_url.contains("openai.com") {
         AiProvider::OpenAIResponses(crate::ai::openai_responses::OpenAIResponsesProvider::new(
             api_key.to_string(),

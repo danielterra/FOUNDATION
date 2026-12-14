@@ -1,4 +1,8 @@
 <script lang="ts">
+  // @story foundation:UserStory_1774129547914
+  // @ac foundation:AcceptanceCriterion_1780759288310
+  // @ac foundation:AcceptanceCriterion_1780759288425
+  // @ac foundation:AcceptanceCriterion_1780759288464
   import { untrack } from 'svelte'
   import { invoke } from '@tauri-apps/api/core'
   import { inspectorIconSource, inspectorIconSymbol } from './iconSource'

@@ -22,6 +22,8 @@ struct ContextualLabel {
     read_tx: i64,
 }
 
+// @story foundation:UserStory_1796129943147
+// @ac foundation:AcceptanceCriterion_1796129963195
 #[tauri::command]
 pub async fn whatsapp__get_group_member_names(
     conversation_iri: String,

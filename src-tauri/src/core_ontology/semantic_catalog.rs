@@ -2617,6 +2617,39 @@ fn json_value_has_type(value: &Value, expected: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn transcription_manifest_hash_matches_shared_golden_vector() {
+        let manifest: SemanticCatalogManifest = serde_json::from_str(MANIFEST).unwrap();
+        let component = manifest
+            .components
+            .iter()
+            .find(|component| component.id == "Transcription")
+            .unwrap();
+        let actions_schema = canonical_json(&Value::Array(manifest.actions.clone())).unwrap();
+        let contract = make_contract(
+            component.id.clone(),
+            component.description.clone(),
+            component.props_schema.clone(),
+            component.slots.clone(),
+            actions_schema,
+            manifest.examples.get(&component.id).unwrap().clone(),
+            manifest.version.to_string(),
+        )
+        .unwrap();
+        let golden: Value = serde_json::from_str(include_str!(
+            "../../../scripts/ontology-base-pipeline/contract-hash-golden.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            golden["hashes"]["Transcription"]["contractVersion"],
+            component.contract_version
+        );
+        assert_eq!(
+            golden["hashes"]["Transcription"]["hash"],
+            contract.hash
+        );
+    }
+
     fn semantic_component(id: &str, version: u64, description: &str) -> SemanticComponent {
         SemanticComponent {
             id: id.to_string(),

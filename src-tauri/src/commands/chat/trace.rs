@@ -11,6 +11,8 @@ pub struct TraceStep {
     pub duration_ms: u64,
 }
 
+// @story foundation:UserStory_1797081934026
+// @ac foundation:AcceptanceCriterion_1797081892679
 pub async fn save_trace(
     executor: &DbExecutor,
     conversation_id: &str,

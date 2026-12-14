@@ -30,6 +30,8 @@
   import { getDevInvokeConnectionGeneration, isDevInvokeConnected, onDevInvokeReady } from '#lib/devInvokeReadiness';
   import { restoreRemovedWidget } from '#lib/widgetRemoval';
   import { resolveEntityIris, watchEntityResolutions } from '#lib/ontologyReadRequests';
+  import { canvasElementId, canvasElementSizes, fitCameraToWidgets, getCanvasZoomShortcutAction, MAX_CANVAS_SCALE, MIN_CANVAS_SCALE, restoreCameraZoom } from '#lib/utils/canvasCamera.js';
+  import { changeGroupMember, layoutWidgetGroup, parseWidgetGroupContent, resolveWidgetGroupDropTarget, serializeWidgetGroupContent, widgetGroupWidth, WIDGET_GROUP_WIDTH_ROLES } from '#lib/widgetGroups.js';
 
   let { activeBlackboardIri = null, activeConversationIri = null } = $props();
 
@@ -37,12 +39,11 @@
   const BASE_WIDGET_Z_INDEX = 100;
   const MAX_WIDGET_Z_INDEX = 9000;
   const WIDGET_FLY_DURATION = 600;
-  const MIN_CANVAS_SCALE = 0.1;
-  const MAX_CANVAS_SCALE = 1;
   const CANVAS_SCALE_BOUNDARY_EPSILON = 1e-6;
   const CANVAS_SCALE_STEP = 0.1;
 
   let widgets = $state([]);
+  let groupLayouts = $state({});
   $effect(() => {
     const blackboardIri = activeBlackboardIri;
     untrack(() => {
@@ -126,6 +127,8 @@
   }
   let managerDestroyed = false;
   let draggedWidget = $state(null);
+  let draggedGroupId = $state(null);
+  let groupDragOrigin = null;
   let dragOrigin = null;
   let dragOffset = $state({ x: 0, y: 0 });
   let panningCanvas = $state(false);
@@ -141,6 +144,11 @@
   const pendingWidgetPlacements = new Set();
   let widgetPlacementQueue = Promise.resolve();
   let widgetAnnouncement = $state('');
+  let editingGroupLabelId = $state(null);
+  // @story foundation:UserStory_1793817924820
+  // @ac foundation:AcceptanceCriterion_1793817855321
+  let widgetSidebarExpanded = $state(false);
+  const showOpenWidgetsSidebar = () => { widgetSidebarExpanded = true; };
 
   setContext(widgetCloseContextKey, requestWidgetClose);
 
@@ -163,6 +171,7 @@
         };
       })
   );
+  const widgetGroups = $derived(widgets.filter((widget) => widget.widget_type === 'widget_group' && widget.window_state !== 'minimized'));
 
   const hasOpenWidgets = $derived(widgets.some(w => w.window_state !== 'minimized'));
   const hasMinimizedWidgets = $derived(widgets.some(w => w.window_state === 'minimized'));
@@ -211,6 +220,10 @@
       waitingForWidgetLoad = false;
       widgetLoadRetryGenerationByBoard.delete(blackboardIri);
       widgets = mergePendingWidgetSnapshot(result, widgets, pendingWidgetSnapshotEvents, pendingWidgetRemovals, blackboardIri, BASE_WIDGET_Z_INDEX);
+      await tick();
+      for (const group of widgets.filter((widget) => widget.widget_type === 'widget_group')) {
+        await reflowWidgetGroup(group.id, true);
+      }
       if (afterDevInvokeReady) {
         console.info('Blackboard widgets reloaded after the dev bridge connected:', { blackboardIri, count: widgets.length });
       }
@@ -293,8 +306,8 @@
 
     if (blackboardIri !== activeBlackboardIri) return;
 
-    const element = [...(canvasElement?.querySelectorAll('.widget-container') ?? [])]
-      .find(candidate => candidate.dataset.widgetId === widgetId);
+    const element = [...(canvasElement?.querySelectorAll('.widget-container, .widget-group-shell') ?? [])]
+      .find(candidate => canvasElementId(candidate) === widgetId);
     const canvasRect = canvasElement?.getBoundingClientRect();
     if (!element || !canvasRect) return;
 
@@ -400,6 +413,20 @@
       };
       return;
     }
+    if (draggedGroupId && groupDragOrigin) {
+      const delta = { x: (event.clientX - groupDragOrigin.x) / camera.scale, y: (event.clientY - groupDragOrigin.y) / camera.scale };
+      widgets = widgets.map((widget) => {
+        const origin = groupDragOrigin.positions[widget.id];
+        return origin ? { ...widget, position: { x: origin.x + delta.x, y: origin.y + delta.y } } : widget;
+      });
+      const group = widgets.find((widget) => widget.id === draggedGroupId);
+      if (group) {
+        const settings = widgetGroupSettings(group);
+        const layout = layoutWidgetGroup({ groupPosition: group.position, widthRole: settings.widthRole, memberIds: settings.memberIds, widgets });
+        groupLayouts = { ...groupLayouts, [group.id]: layout };
+      }
+      return;
+    }
     if (!draggedWidget) return;
 
     const newX = (event.clientX - camera.x) / camera.scale - dragOffset.x;
@@ -412,9 +439,19 @@
     );
   }
 
-  function stopDrag() {
+  // @story foundation:UserStory_1797077399942
+  // @ac foundation:AcceptanceCriterion_1797077408297
+  function stopDrag(event) {
     if (panningCanvas) {
       panningCanvas = false;
+      return;
+    }
+    if (draggedGroupId) {
+      const groupId = draggedGroupId;
+      const originalPositions = groupDragOrigin?.positions ?? null;
+      draggedGroupId = null;
+      groupDragOrigin = null;
+      void persistGroupPositions(groupId, originalPositions);
       return;
     }
     if (!draggedWidget) return;
@@ -424,6 +461,12 @@
 
     if (widget && dragOrigin && (widget.position.x !== dragOrigin.x || widget.position.y !== dragOrigin.y)) {
       moveWidget(widget.id, widget.position);
+      const dropPoint = {
+        x: (event.clientX - camera.x) / camera.scale,
+        y: (event.clientY - camera.y) / camera.scale,
+      };
+      const target = resolveWidgetGroupDropTarget(widgetGroups, groupLayouts, dropPoint);
+      void updateWidgetGroupMembership(widget.id, target?.id ?? null);
     }
     dragOrigin = null;
   }
@@ -468,9 +511,188 @@
     }
   }
 
+  function widgetGroupSettings(group) {
+    return parseWidgetGroupContent(group?.content);
+  }
+
+  async function saveWidgetGroupSettings(groupId, settings) {
+    const group = widgets.find((widget) => widget.id === groupId && widget.widget_type === 'widget_group');
+    if (!group) return false;
+    const previousContent = group.content;
+    const content = serializeWidgetGroupContent(settings);
+    widgets = widgets.map((widget) => widget.id === groupId ? { ...widget, content } : widget);
+    try {
+      await invoke('widget_blackboard__update_widget_content', { widgetId: groupId, content });
+      return true;
+    } catch (error) {
+      widgets = widgets.map((widget) => widget.id === groupId ? { ...widget, content: previousContent } : widget);
+      widgetAnnouncement = 'Não foi possível salvar as alterações do grupo. O valor anterior foi restaurado.';
+      console.error('Failed to save widget group settings:', error);
+      return false;
+    }
+  }
+
+  async function persistWidgetGroupPositions(groupId, positions, rollbackPositions = null) {
+    const entries = Object.entries(positions);
+    try {
+      await Promise.all(entries.map(([widgetId, position]) =>
+        invoke('widget_blackboard__update_widget_position', { widgetId, position })
+      ));
+      return true;
+    } catch (error) {
+      if (rollbackPositions) {
+        widgets = widgets.map((widget) => rollbackPositions[widget.id]
+          ? { ...widget, position: { ...rollbackPositions[widget.id] } }
+          : widget);
+        const rollbackResults = await Promise.allSettled(Object.entries(rollbackPositions).map(([widgetId, position]) =>
+          invoke('widget_blackboard__update_widget_position', { widgetId, position })
+        ));
+        const rollbackFailed = rollbackResults.some((result) => result.status === 'rejected');
+        widgetAnnouncement = rollbackFailed
+          ? 'Não foi possível salvar o layout do grupo. Algumas posições podem precisar ser conferidas ao recarregar a lousa.'
+          : 'Não foi possível salvar o layout do grupo. As posições anteriores foram restauradas.';
+      } else {
+        widgetAnnouncement = 'Não foi possível salvar o layout do grupo. Tente novamente.';
+      }
+      console.error('Failed to persist widget group positions:', error);
+      return false;
+    }
+  }
+
+  // @story foundation:UserStory_1797077399942
+  // @ac foundation:AcceptanceCriterion_1797077408308
+  // @ac foundation:AcceptanceCriterion_1797077408318
+  async function reflowWidgetGroup(groupId, persist = true) {
+    const group = widgets.find((widget) => widget.id === groupId && widget.widget_type === 'widget_group');
+    if (!group) return;
+    const previousWidgets = widgets;
+    const previousLayout = groupLayouts[groupId];
+    const settings = widgetGroupSettings(group);
+    const layout = layoutWidgetGroup({ groupPosition: group.position, widthRole: settings.widthRole, memberIds: settings.memberIds, widgets });
+    groupLayouts = { ...groupLayouts, [groupId]: layout };
+    const changed = [];
+    widgets = widgets.map((widget) => {
+      const position = layout.positions[widget.id];
+      if (!position || (widget.position.x === position.x && widget.position.y === position.y)) return widget;
+      changed.push([widget.id, position]);
+      return { ...widget, position, group_id: groupId };
+    });
+    if (persist && changed.length) {
+      const previousPositions = Object.fromEntries(changed.map(([widgetId]) => {
+        return [widgetId, previousWidgets.find((widget) => widget.id === widgetId)?.position];
+      }));
+      const persisted = await persistWidgetGroupPositions(groupId, Object.fromEntries(changed), previousPositions);
+      if (!persisted) {
+        groupLayouts = { ...groupLayouts };
+        if (previousLayout) groupLayouts[groupId] = previousLayout;
+        else delete groupLayouts[groupId];
+      }
+      return persisted;
+    }
+    return true;
+  }
+
+  // @story foundation:UserStory_1797077399942
+  // @ac foundation:AcceptanceCriterion_1797077408268
+  async function createWidgetGroup() {
+    if (!activeBlackboardIri) return;
+    const groupEntityIri = `foundation:WidgetGroup_${crypto.randomUUID().replaceAll('-', '')}`;
+    try {
+      const created = await invoke('widget_blackboard__add_widget', {
+        widgetType: 'widget_group',
+        entityId: groupEntityIri,
+        position: initialWidgetPosition(),
+        blackboardId: activeBlackboardIri,
+        conversationId: activeConversationIri,
+      });
+      const group = created.widget ?? created;
+      handleWidgetAdded({ payload: created });
+      if (!await saveWidgetGroupSettings(group.id, { version: 1, label: 'Grupo', memberIds: [], widthRole: '6/6' })) return;
+      groupLayouts = { ...groupLayouts, [group.id]: { width: widgetGroupWidth('6/6') + 48, height: 128, positions: {}, memberCount: 0 } };
+    } catch (error) {
+      widgetAnnouncement = 'Não foi possível criar o grupo de widgets.';
+      console.error('Failed to create widget group:', error);
+    }
+  }
+
+  // @story foundation:UserStory_1797077399942
+  // @ac foundation:AcceptanceCriterion_1797077408318
+  async function changeWidgetGroupWidth(groupId, direction) {
+    const group = widgets.find((widget) => widget.id === groupId);
+    if (!group) return;
+    const settings = widgetGroupSettings(group);
+    const currentIndex = WIDGET_GROUP_WIDTH_ROLES.indexOf(settings.widthRole);
+    const nextRole = WIDGET_GROUP_WIDTH_ROLES[Math.max(0, Math.min(WIDGET_GROUP_WIDTH_ROLES.length - 1, currentIndex + direction))];
+    if (nextRole === settings.widthRole) return;
+    if (!await saveWidgetGroupSettings(groupId, { ...settings, widthRole: nextRole })) return;
+    if (!await reflowWidgetGroup(groupId)) {
+      await saveWidgetGroupSettings(groupId, settings);
+    }
+  }
+
+  // @story foundation:UserStory_1797077399942
+  // @ac foundation:AcceptanceCriterion_1797077408330
+  async function updateWidgetGroupLabel(groupId, label) {
+    const group = widgets.find((widget) => widget.id === groupId);
+    if (!group) return;
+    const settings = widgetGroupSettings(group);
+    const nextLabel = label.trim();
+    if (settings.label === nextLabel) return;
+    await saveWidgetGroupSettings(groupId, { ...settings, label: nextLabel });
+  }
+
+  // @story foundation:UserStory_1797077399942
+  // @ac foundation:AcceptanceCriterion_1797077408297
+  async function updateWidgetGroupMembership(widgetId, targetGroupId) {
+    const groups = widgets.filter((widget) => widget.widget_type === 'widget_group');
+    const sourceGroup = groups.find((group) => widgetGroupSettings(group).memberIds.includes(widgetId));
+    if (sourceGroup?.id === targetGroupId) {
+      if (sourceGroup) await reflowWidgetGroup(sourceGroup.id);
+      return;
+    }
+    if (sourceGroup && !await saveWidgetGroupSettings(sourceGroup.id, changeGroupMember(widgetGroupSettings(sourceGroup), widgetId, false))) return;
+    if (targetGroupId) {
+      const target = groups.find((group) => group.id === targetGroupId);
+      if (target) {
+        if (!await saveWidgetGroupSettings(target.id, changeGroupMember(widgetGroupSettings(target), widgetId, true))) {
+          if (sourceGroup) await saveWidgetGroupSettings(sourceGroup.id, changeGroupMember(widgetGroupSettings(sourceGroup), widgetId, true));
+          return;
+        }
+        await reflowWidgetGroup(target.id);
+      }
+    } else if (sourceGroup) {
+      widgets = widgets.map((widget) => widget.id === widgetId ? { ...widget, group_id: undefined } : widget);
+    }
+    if (sourceGroup) await reflowWidgetGroup(sourceGroup.id);
+  }
+
+  // @story foundation:UserStory_1797077399942
+  // @ac foundation:AcceptanceCriterion_1797077729443
+  function startGroupDrag(event, group) {
+    if (event.button !== 0 || event.target.closest('button, input, a, [contenteditable="true"]')) return;
+    draggedGroupId = group.id;
+    const memberIds = widgetGroupSettings(group).memberIds;
+    groupDragOrigin = {
+      x: event.clientX,
+      y: event.clientY,
+      positions: Object.fromEntries(widgets.filter((widget) => widget.id === group.id || memberIds.includes(widget.id)).map((widget) => [widget.id, { ...widget.position }])),
+    };
+    bringToFront(group.id);
+    event.preventDefault();
+  }
+
+  async function persistGroupPositions(groupId, originalPositions) {
+    const group = widgets.find((widget) => widget.id === groupId);
+    if (!group) return;
+    const memberIds = widgetGroupSettings(group).memberIds;
+    const affected = widgets.filter((widget) => widget.id === groupId || memberIds.includes(widget.id));
+    const positions = Object.fromEntries(affected.map((widget) => [widget.id, widget.position]));
+    await persistWidgetGroupPositions(groupId, positions, originalPositions);
+  }
+
   function startCanvasPan(event) {
     if (event.button === 0 && event.target.closest('.canvas-controls')) return;
-    if (event.button === 0 && event.target.closest('.widget-container')) return;
+    if (event.button === 0 && event.target.closest('.widget-container, .widget-group-shell')) return;
     if (event.button !== 0 && event.button !== 1) return;
     panningCanvas = true;
     panStart = { mouseX: event.clientX, mouseY: event.clientY, cameraX: camera.x, cameraY: camera.y };
@@ -492,6 +714,30 @@
     const rect = canvasElement?.getBoundingClientRect();
     if (!rect) return;
     zoomAt(rect.left + rect.width / 2, rect.top + rect.height / 2, camera.scale + direction * CANVAS_SCALE_STEP);
+  }
+
+  // @story foundation:UserStory_1796682443631
+  // @ac foundation:AcceptanceCriterion_1797080588897
+  function resetCanvasZoom() {
+    const restored = restoreCameraZoom(camera);
+    if (restored) camera = restored;
+  }
+
+  // @story foundation:UserStory_1796682443631
+  // @ac foundation:AcceptanceCriterion_1797080588970
+  function fitCanvasToWidgets() {
+    if (!canvasElement) return;
+    const sizes = canvasElementSizes(canvasElement.querySelectorAll('.widget-container, .widget-group-shell'));
+    const bounds = widgets.map(widget => ({
+      ...widget.position,
+      ...sizes.get(widget.id),
+      window_state: widget.window_state,
+    }));
+    const fitted = fitCameraToWidgets(bounds, {
+      width: canvasElement.clientWidth,
+      height: canvasElement.clientHeight,
+    });
+    if (fitted) camera = fitted;
   }
 
   function wheelDeltaInPixels(delta, deltaMode, region = null) {
@@ -536,6 +782,19 @@
   }
 
   function onCanvasKeydown(event) {
+    const target = event.target instanceof Element ? event.target : null;
+    if (target?.closest('input, textarea, select, [contenteditable="true"], [role="textbox"]')) return;
+    const zoomShortcut = getCanvasZoomShortcutAction(event);
+    if (zoomShortcut === 'restore') {
+      resetCanvasZoom();
+      event.preventDefault();
+      return;
+    }
+    if (zoomShortcut === 'fit') {
+      fitCanvasToWidgets();
+      event.preventDefault();
+      return;
+    }
     if (event.target !== event.currentTarget) return;
     const panStep = event.shiftKey ? 48 : 16;
     const movement = {
@@ -828,6 +1087,7 @@
 
   async function initializeWidgetManager() {
     unregisterActiveBlackboardEntityOpener = registerActiveBlackboardEntityOpener(openEntityOnCurrentBlackboard);
+    window.addEventListener('foundation:show-open-widgets-sidebar', showOpenWidgetsSidebar);
     motionPreference = window.matchMedia('(prefers-reduced-motion: reduce)');
     updateMotionPreference();
     motionPreference.addEventListener('change', updateMotionPreference);
@@ -849,6 +1109,7 @@
 
   function cleanupWidgetManager() {
     managerDestroyed = true;
+    window.removeEventListener('foundation:show-open-widgets-sidebar', showOpenWidgetsSidebar);
     if (migrationRefreshTimer !== null) clearTimeout(migrationRefreshTimer);
     migrationRefreshTimer = null;
     motionPreference?.removeEventListener('change', updateMotionPreference);
@@ -867,6 +1128,7 @@
 <div class="widget-manager-layout">
   {#if widgets.length > 0}
     <WidgetSidebar
+      bind:expanded={widgetSidebarExpanded}
       entries={sidebarEntries}
       onSelect={onSidebarSelect}
       onMinimizeAll={minimizeAll}
@@ -891,6 +1153,9 @@
   >
     <div class="sr-only" aria-live="polite" aria-atomic="true">{widgetAnnouncement}</div>
     <div class="canvas-controls" aria-label="Controles da lousa">
+      <Button variant="ghost" size="icon-touch" class="canvas-control" aria-label="Criar grupo de widgets" title="Criar grupo de widgets" onclick={createWidgetGroup}>
+        <span class="material-symbols-outlined">grid_view</span>
+      </Button>
       <Button variant="ghost" size="icon-touch" class="canvas-control" aria-label="Diminuir zoom" title="Diminuir zoom" disabled={camera.scale <= MIN_CANVAS_SCALE + CANVAS_SCALE_BOUNDARY_EPSILON} onclick={() => changeZoom(-1)}>
         <span class="material-symbols-outlined">remove</span>
       </Button>
@@ -898,12 +1163,58 @@
       <Button variant="ghost" size="icon-touch" class="canvas-control" aria-label="Aumentar zoom" title="Aumentar zoom" disabled={camera.scale >= MAX_CANVAS_SCALE - CANVAS_SCALE_BOUNDARY_EPSILON} onclick={() => changeZoom(1)}>
         <span class="material-symbols-outlined">add</span>
       </Button>
-      <Button variant="ghost" size="icon-touch" class="canvas-control" aria-label="Restaurar zoom" title="Restaurar zoom" onclick={() => { camera = { ...camera, x: 0, y: 0, scale: 1 }; }}>
+      <Button variant="ghost" size="icon-touch" class="canvas-control" aria-label="Restaurar zoom" title="Restaurar zoom (Ctrl/Cmd+0)" onclick={resetCanvasZoom}>
         <span class="material-symbols-outlined">center_focus_strong</span>
+      </Button>
+      <Button variant="ghost" size="icon-touch" class="canvas-control" aria-label="Ver tudo" title="Ver tudo (Alt/Option+1)" onclick={fitCanvasToWidgets}>
+        <span class="material-symbols-outlined">fit_screen</span>
       </Button>
     </div>
     <div class="widget-world" style="--canvas-scale: {camera.scale}; transform: translate({camera.x}px, {camera.y}px) scale({camera.scale});">
-{#each widgets.filter(w => w.window_state !== 'minimized') as widget (widget.id)}
+<!-- @story foundation:UserStory_1797077399942 -->
+<!-- @ac foundation:AcceptanceCriterion_1797077408330 -->
+{#each widgetGroups as group (group.id)}
+  {@const settings = widgetGroupSettings(group)}
+  {@const layout = groupLayouts[group.id] ?? { width: widgetGroupWidth(settings.widthRole) + 48, height: 128 }}
+  <section
+    class="widget-group-shell"
+    data-widget-group-id={group.id}
+    style:left="{group.position.x}px"
+    style:top="{group.position.y}px"
+    style:width="{layout.width}px"
+    style:height="{layout.height}px"
+    onmousedown={(event) => startGroupDrag(event, group)}
+    aria-label={settings.label || 'Grupo de widgets'}
+    role="group"
+  >
+    <header class="widget-group-header">
+      <div class="widget-group-title" style:transform="scale({1 / camera.scale})">
+        {#if editingGroupLabelId === group.id}
+          <input
+            class="widget-group-label-input"
+            value={settings.label}
+            aria-label="Nome do grupo"
+            placeholder="Nome do grupo (opcional)"
+            onblur={(event) => { void updateWidgetGroupLabel(group.id, event.currentTarget.value); editingGroupLabelId = null; }}
+            onkeydown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); if (event.key === 'Escape') { editingGroupLabelId = null; } }}
+          />
+        {:else if settings.label}
+          <button class="widget-group-label" type="button" title="Editar nome do grupo" onclick={() => editingGroupLabelId = group.id}>{settings.label}</button>
+        {:else}
+          <button class="widget-group-label is-empty" type="button" title="Adicionar nome ao grupo" onclick={() => editingGroupLabelId = group.id}>Adicionar nome</button>
+        {/if}
+      </div>
+      <div class="widget-group-actions" style:transform="scale({1 / camera.scale})">
+        <Button variant="ghost" size="icon" aria-label="Diminuir largura do grupo" title="Diminuir largura" disabled={settings.widthRole === '1/6'} onclick={() => changeWidgetGroupWidth(group.id, -1)}><span class="material-symbols-outlined">chevron_left</span></Button>
+        <span>{settings.widthRole}</span>
+        <Button variant="ghost" size="icon" aria-label="Aumentar largura do grupo" title="Aumentar largura" disabled={settings.widthRole === '6/6'} onclick={() => changeWidgetGroupWidth(group.id, 1)}><span class="material-symbols-outlined">chevron_right</span></Button>
+        <Button variant="ghost" size="icon" aria-label="Remover grupo" title="Remover grupo, mantendo widgets" onclick={() => requestWidgetClose(group.id)}><span class="material-symbols-outlined">delete</span></Button>
+      </div>
+    </header>
+    {#if !settings.memberIds.length}<p class="widget-group-empty" style:transform="scale({1 / camera.scale})">Arraste widgets para este grupo</p>{/if}
+  </section>
+{/each}
+{#each widgets.filter(w => w.window_state !== 'minimized' && w.widget_type !== 'widget_group') as widget (widget.id)}
   <div
     class="widget-container"
     data-widget-id={widget.id}
@@ -1053,6 +1364,41 @@
     will-change: transform;
     pointer-events: none;
   }
+
+  .widget-group-shell {
+    position: absolute;
+    z-index: 40;
+    box-sizing: border-box;
+    min-height: 96px;
+    pointer-events: none;
+    border: var(--size-hud-frame-line) solid var(--color-hud-line-subtle);
+    background: color-mix(in srgb, var(--color-surface-1) 28%, transparent);
+    box-shadow: inset 0 0 0 var(--size-hud-frame-line) color-mix(in srgb, var(--color-selection) 10%, transparent);
+  }
+
+  .widget-group-header {
+    position: absolute;
+    inset: 0 0 auto;
+    height: 48px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--spacing-inline-related);
+    padding: 0 var(--spacing-control-internal);
+    border-bottom: var(--size-hud-frame-line) solid color-mix(in srgb, var(--color-hud-line-subtle) 70%, transparent);
+    background: color-mix(in srgb, var(--color-surface-1) 82%, transparent);
+    pointer-events: auto;
+    cursor: grab;
+    user-select: none;
+  }
+
+  .widget-group-header:active { cursor: grabbing; }
+  .widget-group-title, .widget-group-actions { transform-origin: left center; display: flex; align-items: center; flex: 0 0 auto; }
+  .widget-group-label { border: 0; padding: var(--spacing-inline-tight); color: var(--text-primary); background: transparent; font: inherit; font-weight: 600; white-space: nowrap; cursor: text; }
+  .widget-group-label.is-empty { color: var(--text-secondary); font-weight: 400; }
+  .widget-group-label-input { width: 220px; min-width: 120px; padding: var(--spacing-inline-tight); color: var(--text-primary); background: var(--color-surface-2); border: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); font: inherit; }
+  .widget-group-actions { gap: var(--spacing-inline-tight); color: var(--text-secondary); font-size: var(--type-caption); pointer-events: auto; }
+  .widget-group-empty { position: absolute; top: 56px; left: 24px; transform-origin: top left; margin: 0; color: var(--text-secondary); font-size: var(--type-caption); white-space: nowrap; }
 
   .widget-container {
     position: absolute;

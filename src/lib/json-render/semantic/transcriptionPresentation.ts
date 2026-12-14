@@ -1,12 +1,16 @@
 export type TranscriptionMediaPresentation = { label: string; icon: string };
 export type TranscriptionIngestionPresentation = { label: string; icon: string; state: 'pending' | 'processing' | 'completed' | 'failed' };
 
+// @story foundation:UserStory_1796654908738
+// @ac foundation:AcceptanceCriterion_1796654908887
 export function transcriptionAvatarInitials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
   if (!parts.length) return '';
   return (parts.length === 1 ? parts[0].slice(0, 2) : `${parts[0][0]}${parts.at(-1)?.[0] ?? ''}`).toLocaleUpperCase();
 }
 
+// @story foundation:UserStory_1796618839514
+// @traceability-gap missing-ac
 export function transcriptionIngestionPresentation(value: string | undefined): TranscriptionIngestionPresentation | null {
   switch (value?.trim().toLocaleLowerCase()) {
     case 'pending': return { label: 'Aguardando ingestão', icon: 'schedule', state: 'pending' };
@@ -74,10 +78,18 @@ const mediaPayloadTypes = new Set([
   'documentMessage', 'documentWithCaptionMessage',
 ]);
 
+// @story foundation:UserStory_1796618839514
+// @ac foundation:AcceptanceCriterion_1796618852729
+// @story foundation:UserStory_1796654908738
+// @ac foundation:AcceptanceCriterion_1796654908887
 export function transcriptionMediaPresentation(value: string | undefined): TranscriptionMediaPresentation | null {
   return value ? mediaPresentation[value.toLocaleLowerCase()] ?? null : null;
 }
 
+// @story foundation:UserStory_1796618839514
+// @ac foundation:AcceptanceCriterion_1796618852729
+// @story foundation:UserStory_1796654908738
+// @ac foundation:AcceptanceCriterion_1796654908887
 export function transcriptionPayloadPresentation(value: string | undefined): TranscriptionMediaPresentation | null {
   return value ? payloadPresentation[value] ?? null : null;
 }

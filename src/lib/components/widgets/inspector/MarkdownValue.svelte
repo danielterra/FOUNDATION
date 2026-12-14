@@ -1,4 +1,12 @@
 <script module>
+  // @story foundation:UserStory_1776022667641
+  // @ac foundation:AcceptanceCriterion_1780672137751
+  // @ac foundation:AcceptanceCriterion_1780672137786
+  // @story foundation:UserStory_1776022734934
+  // @ac foundation:AcceptanceCriterion_1780672137859
+  // @story foundation:UserStory_1776022844336
+  // @ac foundation:AcceptanceCriterion_1780672138078
+  // @ac foundation:AcceptanceCriterion_1780672138190
   import MarkdownWorker from '../../../workers/markdown.worker.js?worker';
 
   let worker = null;

@@ -264,6 +264,7 @@ test('Transcription validates a live chronological message collection with sende
 
 test('WhatsApp conversation specs receive an idempotent lifecycle projection at runtime', () => {
   const spec = structuredClone(semanticExamples.Transcription) as any;
+  spec.elements.conversation.bindings.messages.sources[0].propertyIri = 'foundation:whatsappMessageConversation';
   addWhatsAppDeliveryProjection(spec);
   assert.equal(spec.elements.conversation.props.messageStatusColumn, 'messageStatus');
   assert.equal(spec.elements.conversation.props.columns.find((column: any) => column.id === 'messageStatus').valueType, 'reference');

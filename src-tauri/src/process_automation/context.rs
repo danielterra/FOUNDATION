@@ -61,6 +61,8 @@ async fn resolve_entity_property(
         .flatten()
 }
 
+// @story foundation:UserStory_1773785262881
+// @ac foundation:AcceptanceCriterion_1797091134845
 pub(super) async fn evaluate_condition(
     expr: &str,
     ctx: &ExecutionContext,

@@ -8,6 +8,8 @@ const HISTORY_RETENTION_DAYS_SETTING_IRI: &str = "foundation:SoftwareSetting_178
 const CHAT_PANEL_VISIBILITY_SETTING_IRI: &str = "foundation:SoftwareSetting_1793731193659";
 
 #[tauri::command]
+// @story foundation:UserStory_1793730706274
+// @ac foundation:AcceptanceCriterion_1793730700254
 pub async fn settings__get_chat_panel_visibility(
     executor: State<'_, DbExecutor>,
 ) -> Result<String, String> {
@@ -31,6 +33,8 @@ pub async fn settings__get_chat_panel_visibility(
 }
 
 #[tauri::command]
+// @story foundation:UserStory_1793730706274
+// @ac foundation:AcceptanceCriterion_1793730700254
 pub async fn settings__set_chat_panel_visibility(
     visibility: String,
     executor: State<'_, DbExecutor>,

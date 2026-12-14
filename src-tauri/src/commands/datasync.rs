@@ -12,6 +12,8 @@ const STATUS_PENDING: &str = "foundation:Pending";
 /// replay cursor for the frontend subscription window, NOT a pagination cursor.
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1780503992101
+// @ac foundation:AcceptanceCriterion_1780782437511
 pub async fn datasync__list_sources(
     limit: Option<i64>,
     offset: Option<i64>,
@@ -44,6 +46,9 @@ pub async fn datasync__list_sources(
 /// window, distinct from `next_cursor` which is the keyset pagination cursor.
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1780503992254
+// @ac foundation:AcceptanceCriterion_1780782437616
+// @ac foundation:AcceptanceCriterion_1780782437662
 pub async fn datasync__list_raw(
     data_source_iri: String,
     transform_status: Option<String>,
@@ -106,6 +111,8 @@ pub async fn datasync__list_raw(
 /// Fetch full detail of a single RawDataRecord including payload and transform error.
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1780503992254
+// @ac foundation:AcceptanceCriterion_1780782437662
 pub async fn datasync__inspect_raw(
     raw_record_iri: String,
     executor: State<'_, DbExecutor>,
@@ -129,6 +136,8 @@ pub async fn datasync__inspect_raw(
 /// already-transformed or pending records.
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1780503992254
+// @ac foundation:AcceptanceCriterion_1780782437702
 pub async fn datasync__retry_raw(
     app: AppHandle,
     raw_record_iri: String,
@@ -184,6 +193,8 @@ pub async fn datasync__retry_raw(
 /// result, not just staged records.
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1780503992101
+// @ac foundation:AcceptanceCriterion_1780782437548
 pub async fn datasync__run(app: AppHandle, data_source_iri: String) -> Result<String, String> {
     if data_source_iri.is_empty() {
         return Err("data_source_iri is required".to_string());

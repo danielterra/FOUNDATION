@@ -28,6 +28,8 @@ export function formatRelativeCalendarDate(
 	return new Intl.RelativeTimeFormat(getSystemLocale(), { numeric: 'auto', style }).format(days, 'day');
 }
 
+// @story foundation:UserStory_1774441958106
+// @ac foundation:AcceptanceCriterion_1780779962463
 export function formatRelativeTime(
 	value: TimestampInput,
 	referenceTime = Date.now(),
@@ -70,6 +72,9 @@ export function formatLocalizedDate(value: TimestampInput, options?: Intl.DateTi
 	return new Intl.DateTimeFormat(getSystemLocale(), options).format(date);
 }
 
+// @story foundation:UserStory_1774441958106
+// @ac foundation:AcceptanceCriterion_1780779962495
+// @ac foundation:AcceptanceCriterion_1780779962581
 export function formatLocalizedDateTime(value: TimestampInput): string {
 	const date = toDate(value);
 	if (!Number.isFinite(date.getTime())) return '';

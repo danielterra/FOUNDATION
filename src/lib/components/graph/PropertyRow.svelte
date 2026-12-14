@@ -1,3 +1,7 @@
+<!-- @story foundation:UserStory_1774129546324 -->
+<!-- @ac foundation:AcceptanceCriterion_1780759287832 -->
+<!-- @ac foundation:AcceptanceCriterion_1780759287870 -->
+<!-- @ac foundation:AcceptanceCriterion_1780759287903 -->
 <script>
 	import { Button } from '#lib/components/ui/button';
 	import { isIconUrl, resolveIconSrc } from '#lib/utils/icon';

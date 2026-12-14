@@ -121,6 +121,10 @@ fn page(
     ))
 }
 
+// @story foundation:UserStory_1773785292592
+// @ac foundation:AcceptanceCriterion_1780672049351
+// @ac foundation:AcceptanceCriterion_1780672049399
+// @ac foundation:AcceptanceCriterion_1780672049449
 pub fn list_workflow_executions(
     conn: &Connection,
     automation_iri: &str,
@@ -163,6 +167,8 @@ pub fn list_workflow_executions(
     })
 }
 
+// @story foundation:UserStory_1773785292592
+// @ac foundation:AcceptanceCriterion_1793737787586
 pub fn list_step_executions(
     conn: &Connection,
     execution_iri: &str,

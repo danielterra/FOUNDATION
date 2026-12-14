@@ -1,3 +1,5 @@
+// @story foundation:UserStory_1796618839514
+// @ac foundation:AcceptanceCriterion_1796618852719
 import { invoke } from '@tauri-apps/api/core';
 import { createEntitySubscription, type EntityEvent, type EntitySubscription } from '#lib/realtime/subscriptions';
 

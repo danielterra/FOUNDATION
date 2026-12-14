@@ -13,6 +13,11 @@ export type WhatsAppConversationIdentity = {
 
 type IdentityMap = Record<string, WhatsAppConversationIdentity>;
 
+// @story foundation:UserStory_1796183479866
+// @ac foundation:AcceptanceCriterion_1796129962962
+// @ac foundation:AcceptanceCriterion_1796129963134
+// @story foundation:UserStory_1796654908738
+// @ac foundation:AcceptanceCriterion_1796654908839
 export function identityLabel(identity: WhatsAppConversationIdentity | undefined): string {
   if (identity?.state === 'resolved' && identity.label) return identity.label;
   if (identity?.state === 'ambiguous') return 'Identificação ambígua';
@@ -36,6 +41,11 @@ const IDENTITY_PREDICATES = [
 ];
 
 /** Enrich a bounded collection without changing its historical ordering or snapshot. */
+// @story foundation:UserStory_1796183479866
+// @ac foundation:AcceptanceCriterion_1796129962962
+// @ac foundation:AcceptanceCriterion_1796129963134
+// @story foundation:UserStory_1796654908738
+// @ac foundation:AcceptanceCriterion_1796654908839
 export function createWhatsAppIdentityLoader(
   onChange: (values: IdentityMap, error: boolean, degraded: boolean) => void,
   dependencies: {

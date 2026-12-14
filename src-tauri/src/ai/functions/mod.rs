@@ -541,6 +541,8 @@ fn validate_automation_invocation(
     conn: &Connection,
     args: &Value,
 ) -> Result<AutomationInvocation, String> {
+    // @story foundation:UserStory_1775163742776
+    // @ac foundation:AcceptanceCriterion_1780779963828
     use crate::owl::{
         find_entities_with_property, get_iri_property, get_literal_property, Individual,
     };
@@ -716,6 +718,11 @@ fn list_blackboard_widgets_tool(
     args: &Value,
     conversation_id: Option<&str>,
 ) -> ToolResult {
+    // @story foundation:UserStory_1776965080707
+    // @ac foundation:AcceptanceCriterion_1780780685971
+    // @ac foundation:AcceptanceCriterion_1780780686044
+    // @ac foundation:AcceptanceCriterion_1780780686154
+    // @ac foundation:AcceptanceCriterion_1780780686223
     let bb_iri = match resolve_blackboard_iri_for_tool(conn, args, conversation_id) {
         Ok(b) => b,
         Err(e) => {
@@ -779,6 +786,12 @@ fn add_widget_to_blackboard_tool(
     app: Option<&tauri::AppHandle>,
     conversation_id: Option<&str>,
 ) -> ToolResult {
+    // @story foundation:UserStory_1776965080780
+    // @ac foundation:AcceptanceCriterion_1780780686277
+    // @ac foundation:AcceptanceCriterion_1780780686335
+    // @ac foundation:AcceptanceCriterion_1780780686389
+    // @ac foundation:AcceptanceCriterion_1780780686458
+    // @ac foundation:AcceptanceCriterion_1780780686524
     use crate::commands::widget::{
         owl_get_widgets_for_blackboard, owl_insert_widget,
         resolve_widget_type, Position, Widget, WindowState,
@@ -881,6 +894,7 @@ fn add_widget_to_blackboard_tool(
         blackboard_iri: bb_iri,
         system_managed: false,
         spec_template_iri,
+        content: None,
     };
 
     if let Err(e) = owl_insert_widget(conn, &widget) {
@@ -911,6 +925,12 @@ fn remove_widget_from_blackboard_tool(
     args: &Value,
     app: Option<&tauri::AppHandle>,
 ) -> ToolResult {
+    // @story foundation:UserStory_1776965080806
+    // @ac foundation:AcceptanceCriterion_1780780686697
+    // @ac foundation:AcceptanceCriterion_1780780686741
+    // @ac foundation:AcceptanceCriterion_1780780686782
+    // @ac foundation:AcceptanceCriterion_1780780686821
+    // @ac foundation:AcceptanceCriterion_1780780686861
     use crate::commands::widget::owl_delete_widget;
     use tauri::Emitter;
 

@@ -1,5 +1,7 @@
 use crate::core_ontology::whatsapp::is_internal_payload_property;
 
+// @story foundation:UserStory_1774128781761
+// @ac foundation:AcceptanceCriterion_1780758903811
 pub(super) fn score_entity_against_tokens(
     iri: &str,
     triples: &[crate::eavto::Triple],

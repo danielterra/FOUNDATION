@@ -10,10 +10,11 @@
   import { Button } from '#lib/components/ui/button';
   import NotificationBell from '#lib/components/NotificationBell.svelte';
   import HeaderActions from '#lib/components/HeaderActions.svelte';
-  import ConversationBar from '#lib/components/ConversationBar.svelte';
+  import HomeNavigationMenu from '#lib/components/HomeNavigationMenu.svelte';
   import { createEntitySubscription } from '#lib/realtime/subscriptions';
   import { appState } from '#lib/appState.svelte';
   import { openEntity } from '#lib/blackboard';
+  import { createBlackboardSelectionFlow } from '#lib/blackboardSelectionFlow.js';
   import { fly } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
 
@@ -36,7 +37,6 @@
   const DEFAULT_BOARD = '__default__';
   let activeBlackboardIri = $state(null);
   let blackboardResolutionId = 0;
-  let boardSelectionVersion = 0;
   let chatVisibilityRequestId = 0;
   let conversationsSnapshotTx = 0;
   let conversationsLoadId = 0;
@@ -89,14 +89,12 @@
           }, 8000);
         })
       ]);
-      if (resolutionId !== blackboardResolutionId) return false;
-      activeBlackboardIri = blackboardIri;
-      activeBoardConversationIri = conversationIri;
+      if (resolutionId !== blackboardResolutionId) return null;
       console.info('[home] Blackboard resolved', {
         conversationId: conversationIri,
         durationMs: Math.round(performance.now() - startedAt),
       });
-      return true;
+      return blackboardIri;
     } catch (e) {
       const stale = resolutionId !== blackboardResolutionId;
       console.error(stale ? '[home] Failed to resolve stale blackboard request' : '[home] Failed to resolve blackboard', {
@@ -105,16 +103,21 @@
         stale,
         error: boardResolutionErrorDetail(e),
       });
-      if (stale) return false;
+      if (stale) return null;
       boardSelectionError = activeBlackboardIri
         ? 'Não foi possível abrir a lousa selecionada. A lousa atual foi mantida.'
         : 'Não foi possível abrir a lousa selecionada.';
-      return false;
+      return null;
     } finally {
       clearTimeout(timeoutId);
       if (resolutionId === blackboardResolutionId) boardSelectionLoading = false;
     }
   }
+
+  const boardSelectionFlow = createBlackboardSelectionFlow({
+    resolve: (selection) => resolveBlackboard(selection.conversationIri),
+    commit: commitBoardSelection,
+  });
 
   onMount(() => {
     initializeHome();
@@ -167,14 +170,14 @@
   }
 
   async function hydrateHomeState() {
-    const restoredSelectionVersion = boardSelectionVersion;
+    const restoredSelectionVersion = boardSelectionFlow.currentGeneration();
     await checkChatEnabled();
     if (providerState === 'configured') {
       await loadChatVisibility();
       restoreActiveConversation();
       const savedBoard = localStorage.getItem(BOARD_SELECTION_KEY);
       const boardConversation = savedBoard === DEFAULT_BOARD ? null : (savedBoard ?? (isChatOpen ? activeConversationIri : null));
-      if (boardConversation && restoredSelectionVersion === boardSelectionVersion) {
+      if (boardConversation && restoredSelectionVersion === boardSelectionFlow.currentGeneration()) {
         void runBoardSelection({ kind: 'restore', conversationIri: boardConversation });
       }
       void loadConversations({ all: false });
@@ -185,6 +188,8 @@
     }
   }
 
+  // @story foundation:UserStory_1793730706274
+  // @ac foundation:AcceptanceCriterion_1793730700254
   async function loadChatVisibility() {
     try {
       const visibility = await invoke('settings__get_chat_panel_visibility');
@@ -253,6 +258,8 @@
     if (searchComponent) searchComponent.open();
   }
 
+  // @story foundation:UserStory_1793730706274
+  // @ac foundation:AcceptanceCriterion_1793772427626
   function toggleChat() {
     if (providerState !== 'configured' || !chatVisibilityReady) return;
     chatVisibilitySaveError = null;
@@ -272,10 +279,15 @@
   }
 
   async function runBoardSelection(selection) {
-    const selectionVersion = ++boardSelectionVersion;
     pendingBoardSelection = selection;
-    if (!await resolveBlackboard(selection.conversationIri) || selectionVersion !== boardSelectionVersion) return false;
+    return boardSelectionFlow.run(selection);
+  }
 
+  // @story foundation:UserStory_1793817924820
+  // @ac foundation:AcceptanceCriterion_1793817916310
+  async function commitBoardSelection(selection, blackboardIri) {
+    activeBlackboardIri = blackboardIri;
+    activeBoardConversationIri = selection.conversationIri;
     if (selection.kind === 'conversation') {
       const previousVisibility = isChatOpen;
       activeConversationIri = selection.conversationIri;
@@ -293,6 +305,19 @@
       pendingBoardSelection = null;
     }
     return true;
+  }
+
+  // @story foundation:UserStory_1793817924820
+  // @ac foundation:AcceptanceCriterion_1793817916310
+  function closeConversationToDefault() {
+    if (providerState !== 'configured') return;
+    const requestId = ++chatVisibilityRequestId;
+    chatVisibilitySaveError = null;
+    isChatOpen = false;
+    activeConversationIri = null;
+    localStorage.removeItem('activeConversationIri');
+    void persistChatVisibility('closed', false, requestId);
+    void selectDefaultBoard();
   }
 
   async function retryBoardSelection() {
@@ -385,6 +410,8 @@
     }
   }
 
+  // @story foundation:UserStory_1793730706274
+  // @ac foundation:AcceptanceCriterion_1793730700254
   async function persistChatVisibility(visibility, previousVisibility, requestId) {
     try {
       await invoke('settings__set_chat_panel_visibility', { visibility });
@@ -437,10 +464,20 @@
 <svelte:window onkeydown={handleKeydown} />
 
 <HeaderActions>
-  <Button variant="ghost" size="icon" title="Buscar (/)" onclick={openSearch}><span class="material-symbols-outlined">search</span></Button>
+  <HomeNavigationMenu
+    bind:conversations
+    {activeBoardConversationIri}
+    chatConfigured={providerState === 'configured'}
+    onSelectConversation={selectConversation}
+    onSelectDefault={selectDefaultBoard}
+    onCreateConversation={createConversation}
+    onDeleteConversation={handleConversationDeleted}
+    onRefreshConversations={loadConversations}
+    {conversationsLoading}
+    onSearch={openSearch}
+  />
   <span class="header-spacer"></span>
   {#if providerState === 'configured'}
-    <ConversationBar bind:conversations {activeBoardConversationIri} onSwitch={selectConversation} onSelectDefault={selectDefaultBoard} onDelete={handleConversationDeleted} onCreate={createConversation} onRefresh={loadConversations} {conversationsLoading} />
     {#if boardSelectionLoading}<span class="semantic-metadata" role="status">Abrindo lousa…</span>{/if}
     {#if chatVisibilityReady}
       <Button variant="ghost" size="icon" title={isChatOpen ? 'Ocultar chat (Ctrl+S)' : 'Mostrar chat (Ctrl+S)'} aria-label={isChatOpen ? 'Ocultar chat' : 'Mostrar chat'} aria-expanded={isChatOpen} aria-controls="home-chat-panel" onclick={toggleChat}><span class="material-symbols-outlined">forum</span></Button>
@@ -455,7 +492,7 @@
   <Search bind:this={searchComponent} onSelectResult={handleSearchResult} />
 
   <div class="content-area">
-    <div class="workspace-layer" class:workspace-suspended={showSettings} aria-hidden={showSettings} inert={showSettings}>
+    <div class="workspace-layer" class:workspace-suspended={showSettings} class:chat-open={providerState === 'configured' && chatVisibilityReady && isChatOpen} aria-hidden={showSettings} inert={showSettings}>
       {#if chatVisibilityError || chatVisibilitySaveError || conversationsError || boardSelectionError || providerState === 'error'}
         <div class="chat-visibility-error" role="alert" aria-live="assertive">
           <span>{chatVisibilityError ?? chatVisibilitySaveError ?? conversationsError ?? boardSelectionError ?? 'Não foi possível verificar o provedor de IA.'}</span>
@@ -467,7 +504,7 @@
           {/if}
         </div>
       {/if}
-      <div class="canvas-area">
+      <div class="canvas-area" class:hud-corners={isChatOpen}>
         {#if homeInitialized}
           <WidgetManager {activeBlackboardIri} activeConversationIri={activeBoardConversationIri} />
         {:else}
@@ -479,8 +516,8 @@
       </div>
 
       {#if providerState === 'configured' && chatVisibilityReady && isChatOpen}
-        <div id="home-chat-panel" class="chat-slot" role="region" aria-label="Conversa" transition:fly={{ x: 500, duration: 250, easing: cubicOut }}>
-          <ChatWindow bind:activeConversationIri {activeBoardConversationIri} activeConversationLabel={conversations.find(c => c.iri === activeConversationIri)?.label ?? (activeConversationIri ? 'Conversa selecionada' : null)} />
+        <div id="home-chat-panel" class="chat-slot" class:hud-corners={isChatOpen} role="region" aria-label="Conversa" transition:fly={{ x: 500, duration: 250, easing: cubicOut }}>
+          <ChatWindow bind:activeConversationIri {activeBoardConversationIri} onCloseConversation={activeConversationIri ? closeConversationToDefault : undefined} activeConversationLabel={conversations.find(c => c.iri === activeConversationIri)?.label ?? (activeConversationIri ? 'Conversa selecionada' : null)} />
         </div>
       {/if}
     </div>
@@ -516,6 +553,15 @@
     inset: 0;
   }
 
+  /* @story foundation:UserStory_1793817924820 */
+  /* @ac foundation:AcceptanceCriterion_1797079845283 */
+  .workspace-layer.chat-open {
+    display: flex;
+    gap: var(--spacing-section);
+    padding: var(--spacing-widget-inset);
+    box-sizing: border-box;
+  }
+
   .workspace-suspended {
     visibility: hidden;
   }
@@ -525,6 +571,13 @@
     inset: 0;
     overflow: hidden;
     background: var(--color-black);
+  }
+
+  .workspace-layer.chat-open .canvas-area {
+    position: relative;
+    inset: auto;
+    flex: 1 1 0;
+    min-width: 0;
   }
 
   .home-initializing {
@@ -554,6 +607,13 @@
     z-index: calc(var(--z-widget-max) + 1);
   }
 
+  .workspace-layer.chat-open .chat-slot {
+    position: relative;
+    inset: auto;
+    align-self: stretch;
+    max-height: 100%;
+  }
+
   .chat-visibility-error {
     position: absolute;
     z-index: calc(var(--z-widget-max) + 2);
@@ -578,5 +638,9 @@
 
   :global(.chat-slot .chat-panel) {
     box-shadow: 0 8px 32px color-mix(in srgb, var(--color-black) 40%, transparent);
+  }
+
+  .chat-slot::before {
+    z-index: 1;
   }
 </style>

@@ -218,6 +218,9 @@ fn is_valid_gguf_model(path: &Path, size_bytes: u64, expected_size: u64) -> bool
         && &header == b"GGUF"
 }
 
+// @story foundation:UserStory_1796920790716
+// @ac foundation:AcceptanceCriterion_1796920800024
+// @ac foundation:AcceptanceCriterion_1796920800130
 fn assess_local_model_memory(physical_memory: Option<u64>, estimated_memory: u64) -> Option<bool> {
     physical_memory
         .filter(|bytes| *bytes > 0)
@@ -226,6 +229,9 @@ fn assess_local_model_memory(physical_memory: Option<u64>, estimated_memory: u64
 
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1776020468695
+// @ac foundation:AcceptanceCriterion_1780672136584
+// @ac foundation:AcceptanceCriterion_1780672136616
 pub async fn setup__get_local_model_status(
     app: AppHandle,
     model_identifier: String,
@@ -261,6 +267,9 @@ pub async fn setup__get_local_model_status(
 
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1776020468695
+// @ac foundation:AcceptanceCriterion_1780672136616
+// @ac foundation:AcceptanceCriterion_1780672136648
 pub async fn setup__download_local_model(
     app: AppHandle,
     model_identifier: String,
@@ -501,6 +510,8 @@ fn verify_downloaded_model(
 
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1776020468695
+// @ac foundation:AcceptanceCriterion_1780672136683
 pub async fn setup__cancel_local_model_download(
     model_identifier: String,
     download_state: State<'_, LocalModelDownloadState>,

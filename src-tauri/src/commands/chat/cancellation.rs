@@ -11,6 +11,8 @@ pub struct AiCancellationState {
     convs: Mutex<HashMap<String, ConvCancel>>,
 }
 
+// @story foundation:UserStory_1796701884929
+// @ac foundation:AcceptanceCriterion_1796701856234
 impl AiCancellationState {
     pub fn new() -> Self {
         Self {

@@ -210,6 +210,8 @@ pub async fn run_conversation_from_current_state(
     .await
 }
 
+// @story foundation:UserStory_1776084579676
+// @ac foundation:AcceptanceCriterion_1797075982426
 /// Process a conversation until no more pending user messages remain.
 /// Must be called only after `queue_state.try_acquire(conv_id)` returned true.
 pub async fn process_conversation_queue(

@@ -25,6 +25,9 @@
 - ALWAYS surface material data, security, migration, or fallback decisions before implementing them.
 - ALWAYS distinguish reusable Foundation platform work from a configured application's behavior; keep app-specific changes in its ontology, automations, or widgets and NEVER create Foundation Features/User Stories for those changes.
 
+## Third-party dependency principle
+- NEVER vendor third-party source. ALWAYS consume external Rust projects through Cargo registry releases or direct Cargo Git dependencies pinned to immutable revisions. Adapt Foundation at its integration boundary first. Fork an upstream project only as a last resort when required behavior cannot be implemented without changing upstream internals; consume the fork through Cargo and never copy it into this repository. Record the concrete blocker, upstream base, and pinned fork revision, and re-evaluate the fork as upstream evolves. Treat existing `vendor/` trees as migration work, not an acceptable steady state.
+
 ## Role guides
 - ALWAYS give architects `.agents/guidance/architect.md`.
 - ALWAYS give UX specialists `.agents/guidance/developer-frontend-ux.md` and `.agents/guidance/product-workflow.md`.

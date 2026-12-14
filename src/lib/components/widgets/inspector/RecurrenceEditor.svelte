@@ -74,6 +74,8 @@
   let yearlyMonth = $state(init.yearlyMonth);
   let yearlyUseOrdinal = $state(init.yearlyUseOrdinal);
 
+  // @story foundation:UserStory_1775854098404
+  // @ac foundation:AcceptanceCriterion_1780672136414
   function buildRrule() {
     if (mode === 'none') return '';
     if (mode === 'minutely') {

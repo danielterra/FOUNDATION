@@ -17,6 +17,8 @@
 	let selectedOptions = $state([]);
 	let textInput = $state('');
 
+  // @story foundation:UserStory_1774328976014
+  // @ac foundation:AcceptanceCriterion_1780779687061
 	async function answerQuestion(toolUseId, answer) {
 		try {
 			await invoke('chat__answer_question', { conversationId, toolUseId, answer });
@@ -25,6 +27,8 @@
 		}
 	}
 
+  // @story foundation:UserStory_1774328976014
+  // @traceability-gap missing-ac
 	async function dismissQuestion(toolUseId) {
 		try {
 			await invoke('chat__dismiss_question', { conversationId, toolUseId });
@@ -34,6 +38,11 @@
 	}
 </script>
 
+<!-- @story foundation:UserStory_1774328976014 -->
+<!-- @ac foundation:AcceptanceCriterion_1780779686984 -->
+<!-- @ac foundation:AcceptanceCriterion_1780779686759 -->
+<!-- @ac foundation:AcceptanceCriterion_1780779686833 -->
+<!-- @ac foundation:AcceptanceCriterion_1780779686913 -->
 <div class="question-block">
 	<div class="question-header">
 		<span class="material-symbols-outlined question-icon">help_outline</span>

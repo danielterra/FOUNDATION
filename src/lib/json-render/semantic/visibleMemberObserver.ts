@@ -1,6 +1,8 @@
 type MemberTarget = { iri: string; groupIri: string };
 type ObservedMember = MemberTarget & { visible: boolean; release?: () => void };
 
+// @story foundation:UserStory_1796618839514
+// @ac foundation:AcceptanceCriterion_1796618852719
 /** Track only senders whose messages intersect the transcript viewport. */
 export function createVisibleMemberObserver(
   retain: (personIri: string) => (() => void) | undefined,

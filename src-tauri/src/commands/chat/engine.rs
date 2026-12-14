@@ -38,6 +38,8 @@ pub struct FirstTurnContext {
 ///
 /// Callers must call `cancellation.begin(conversation_id)` before calling this function
 /// so that the cancel_rx is registered. This function retrieves it internally.
+// @story foundation:UserStory_1796701884929
+// @ac foundation:AcceptanceCriterion_1796701856234
 pub async fn run_conversation_loop(
     app: &tauri::AppHandle,
     executor: &DbExecutor,
@@ -102,6 +104,8 @@ pub async fn run_conversation_loop(
     let mut termination_reason = "end_turn";
     let mut loop_error: Option<String> = None;
 
+    // @story foundation:UserStory_1797093491641
+    // @ac foundation:AcceptanceCriterion_1797093497043
     // Foundation architecture and widget type context are static for the entire lifetime
     // of a conversation — loading them once here avoids one executor.read() per iteration.
     let context_started = std::time::Instant::now();

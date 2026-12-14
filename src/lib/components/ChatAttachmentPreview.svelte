@@ -1,4 +1,6 @@
 <script>
+	// @story foundation:UserStory_1775569410528
+	// @ac foundation:AcceptanceCriterion_1780780478515
 	import { Button } from '#lib/components/ui/button';
 
 	let { pendingAttachments, onRemove } = $props();

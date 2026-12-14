@@ -289,6 +289,11 @@ fn set_result(conn: &mut rusqlite::Connection, task_iri: &str, value: &str) -> R
     Ok(())
 }
 
+// @story foundation:UserStory_1775854032702
+// @ac foundation:AcceptanceCriterion_1780780478973
+// @ac foundation:AcceptanceCriterion_1780780479006
+// @ac foundation:AcceptanceCriterion_1780780479044
+// @ac foundation:AcceptanceCriterion_1780780479080
 pub async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     let executor = app.state::<DbExecutor>();
 
@@ -513,6 +518,8 @@ async fn inject_and_trigger_conversation(
     }
 }
 
+// @story foundation:UserStory_1775854098404
+// @ac foundation:AcceptanceCriterion_1780672136371
 pub fn check_and_recur(conn: &mut rusqlite::Connection, task_iri: &str) {
     use crate::eavto::{store, Object, Triple};
 

@@ -789,6 +789,9 @@ fn persist_catalog(
 
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1796701884343
+// @ac foundation:AcceptanceCriterion_1796701856141
+// @ac foundation:AcceptanceCriterion_1796701856148
 pub async fn ai__sync_openai_model_catalog(
     app: AppHandle,
     service_iri: String,

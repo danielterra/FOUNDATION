@@ -436,6 +436,9 @@ impl OpenAIResponsesProvider {
 /// supported, explicitly typed block. Tool results often contain JSON arrays
 /// as ordinary data (for example, a list of ontology widgets); passing those
 /// arrays through as content blocks makes the API reject objects without `type`.
+// @story foundation:UserStory_1796921202375
+// @ac foundation:AcceptanceCriterion_1796921202503
+// @ac foundation:AcceptanceCriterion_1796921202550
 fn response_tool_output(content: &Value) -> Value {
     let Value::Array(parts) = content else {
         return content.clone();

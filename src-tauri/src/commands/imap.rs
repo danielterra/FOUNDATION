@@ -69,6 +69,10 @@ pub struct ImapAccountSummary {
 
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1776972953845
+// @ac foundation:AcceptanceCriterion_1780781149125
+// @ac foundation:AcceptanceCriterion_1780781149265
+// @ac foundation:AcceptanceCriterion_1780781149543
 pub async fn imap__save_account(
     _app: AppHandle,
     account_iri: Option<String>,
@@ -254,6 +258,8 @@ pub async fn imap__get_accounts(
 
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1776972953845
+// @ac foundation:AcceptanceCriterion_1780781149396
 pub async fn imap__test_connection(
     host: String,
     port: u16,
@@ -364,6 +370,8 @@ pub fn list_imap_folders(
 
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1776972953892
+// @ac foundation:AcceptanceCriterion_1780781149750
 pub async fn imap__list_folders(
     host: String,
     port: u16,
@@ -381,6 +389,10 @@ pub async fn imap__list_folders(
 
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1776972953892
+// @ac foundation:AcceptanceCriterion_1780781149819
+// @ac foundation:AcceptanceCriterion_1780781149879
+// @ac foundation:AcceptanceCriterion_1780781149918
 pub async fn imap__save_monitored_folders(
     account_iri: String,
     folders: Vec<String>,
@@ -428,6 +440,10 @@ pub struct SyncHistoryPage {
 
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1776972972851
+// @ac foundation:AcceptanceCriterion_1780781150560
+// @ac foundation:AcceptanceCriterion_1780781150596
+// @ac foundation:AcceptanceCriterion_1780781150636
 pub async fn imap__get_sync_history(
     account_iri: String,
     after_tx: Option<i64>,

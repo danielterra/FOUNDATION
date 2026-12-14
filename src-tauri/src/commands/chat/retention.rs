@@ -23,6 +23,9 @@ fn classes_with_retention(conn: &Connection) -> Vec<(String, i64)> {
         .collect()
 }
 
+// @story foundation:UserStory_1781102986923
+// @ac foundation:AcceptanceCriterion_1781102967328
+// @ac foundation:AcceptanceCriterion_1781102967402
 pub fn apply_retention_policy(conn: &mut Connection) -> Result<usize, String> {
     let classes = classes_with_retention(conn);
     if classes.is_empty() {

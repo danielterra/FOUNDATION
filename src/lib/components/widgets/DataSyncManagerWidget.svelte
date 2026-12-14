@@ -1,4 +1,8 @@
 <script lang="ts">
+  // @story foundation:UserStory_1780503992101
+  // @ac foundation:AcceptanceCriterion_1780782437511
+  // @ac foundation:AcceptanceCriterion_1780782437548
+  // @ac foundation:AcceptanceCriterion_1780782437582
   import { onDestroy } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import WidgetContainer from './WidgetContainer.svelte';

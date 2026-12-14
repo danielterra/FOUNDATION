@@ -51,6 +51,8 @@ fn generate_or_load_cert(config_dir: &std::path::Path) -> Result<(Vec<u8>, Vec<u
     Ok((cert_pem.into_bytes(), key_pem.into_bytes()))
 }
 
+// @story foundation:UserStory_1797091002343
+// @ac foundation:AcceptanceCriterion_1797091013055
 pub async fn serve(app: AppHandle) {
     let config_dir = match app.path().app_config_dir() {
         Ok(dir) => dir,
@@ -108,6 +110,10 @@ pub async fn serve(app: AppHandle) {
         .await;
 }
 
+// @story foundation:UserStory_1797091002343
+// @ac foundation:AcceptanceCriterion_1797091013055
+// @ac foundation:AcceptanceCriterion_1797091013134
+// @ac foundation:AcceptanceCriterion_1797091013179
 async fn handle_mcp(State(state): State<McpState>, Json(req): Json<Value>) -> Response {
     let method = req["method"].as_str().unwrap_or("");
     let id = req.get("id").cloned().unwrap_or(Value::Null);

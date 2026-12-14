@@ -1,4 +1,8 @@
 <script>
+  // @story foundation:UserStory_1781294947344
+  // @ac foundation:AcceptanceCriterion_1781294996523
+  // @ac foundation:AcceptanceCriterion_1781294996564
+  // @ac foundation:AcceptanceCriterion_1781294996607
   import PropertyDetailItem from './PropertyDetailItem.svelte';
   import OntologyEntityIdentity from './OntologyEntityIdentity.svelte';
   import BigNumberCard from './BigNumberCard.svelte';
@@ -366,6 +370,8 @@
         {#if sections.allCount > 0}
           <div class="section-body">
             {#each sections.ordered as detailGroup (detailGroup._groupKey)}
+              <!-- @story foundation:UserStory_1797091167593 -->
+              <!-- @ac foundation:AcceptanceCriterion_1797091217193 -->
               {#if detailGroup.isCalculated && isNumericType(detailGroup.datatype)}
                 <BigNumberCard {detailGroup} />
               {:else}

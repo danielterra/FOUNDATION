@@ -354,6 +354,18 @@ pub fn retract_property(
 }
 
 pub fn describe_property(conn: &Connection, args: &Value) -> ToolResult {
+    // @story foundation:UserStory_1774129467392
+    // @ac foundation:AcceptanceCriterion_1780759089561
+    // @ac foundation:AcceptanceCriterion_1780759089594
+    // @ac foundation:AcceptanceCriterion_1780759089627
+    // @ac foundation:AcceptanceCriterion_1780759089661
+    // @ac foundation:AcceptanceCriterion_1780759089695
+    // @story foundation:UserStory_1775573595027
+    // @ac foundation:AcceptanceCriterion_1780780478669
+    // @ac foundation:AcceptanceCriterion_1780780478727
+    // @ac foundation:AcceptanceCriterion_1780780478766
+    // @ac foundation:AcceptanceCriterion_1780780478802
+    // @ac foundation:AcceptanceCriterion_1780780478844
     super::batch::run_multi_read(conn, args, describe_property_one)
 }
 

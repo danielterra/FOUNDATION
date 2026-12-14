@@ -29,12 +29,17 @@ pub fn log_frontend(level: String, message: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+// @story foundation:UserStory_1775262472844
+// @ac foundation:AcceptanceCriterion_1780780159259
+// @ac foundation:AcceptanceCriterion_1780780159399
 pub fn get_log_file_path_command() -> Result<String, String> {
     let path = crate::diagnostics::get_log_file_path()?;
     Ok(path.to_string_lossy().to_string())
 }
 
 #[tauri::command]
+// @story foundation:UserStory_1775262472844
+// @ac foundation:AcceptanceCriterion_1780780159303
 pub fn clear_logs() -> Result<(), String> {
     crate::log_retention::clear_logs()
 }

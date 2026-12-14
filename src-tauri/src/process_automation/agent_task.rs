@@ -62,6 +62,9 @@ pub(super) fn to_storage_blocks(
         .collect()
 }
 
+// @story foundation:UserStory_1773806491976
+// @ac foundation:AcceptanceCriterion_1780672186499
+// @ac foundation:AcceptanceCriterion_1780672186645
 fn task_complete_tool(output_class: Option<&str>) -> ToolDefinition {
     let (description, output_iri_description) = match output_class {
         Some(class) => (
@@ -182,6 +185,11 @@ pub async fn persist_messages(
     }
 }
 
+// @story foundation:UserStory_1773785292797
+// @ac foundation:AcceptanceCriterion_1780672049602
+// @ac foundation:AcceptanceCriterion_1780672049643
+// @ac foundation:AcceptanceCriterion_1780672049680
+// @ac foundation:AcceptanceCriterion_1780672049767
 pub async fn execute_agent_task(
     app: &AppHandle,
     node_iri: &str,

@@ -4941,6 +4941,8 @@ pub(crate) async fn persist_history_raw_occurrence_detailed(
     Ok((event.to_owned(), created == "1"))
 }
 
+// @story foundation:UserStory_1794857495179
+// @ac foundation:AcceptanceCriterion_1794898424801
 pub(crate) async fn persist_history_notification_job(
     executor: &DbExecutor,
     message_key: String,
@@ -11618,6 +11620,8 @@ async fn persist_raw_bot_stanza_at(
     Ok(events)
 }
 
+// @story foundation:UserStory_1794857495179
+// @ac foundation:AcceptanceCriterion_1794898585915
 async fn persist_live_raw_event_at(
     executor: &DbExecutor,
     job: String,
@@ -22551,26 +22555,35 @@ fn apply_raw_protocol_effect(
 ) -> Result<String, String> {
     use whatsapp_rust::waproto::whatsapp::message::protocol_message::Type;
     let protocol = &effect.protocol;
-    // A member-label change may omit its inner key. For self-authored group
-    // events the verified outer envelope already identifies both the group and
-    // the local member; never infer a target for an incoming keyless event.
+    // A member-label change may omit its inner key. The authenticated outer
+    // envelope identifies the group and the sender; WhatsApp member-label
+    // changes apply to the sender's own membership (the library emits these
+    // without a target key). Do not infer a target if either identity is
+    // incomplete or inconsistent.
     if protocol.r#type == Some(Type::GROUP_MEMBER_LABEL_CHANGE)
         && protocol.key.as_option().is_none()
         && effect.chat.ends_with("@g.us")
-        && effect.from_me
-        && effect.actor == "self"
     {
-        let active = crate::core_ontology::status::resolve_active_status(conn)?;
-        return apply_whatsapp_member_label_for_identity(
-            conn,
-            protocol,
-            &effect.chat,
-            &effect.actor,
-            &active,
-            people,
-            true,
-        )?
-        .ok_or_else(|| "RAW member label missing".into());
+        let member = if effect.from_me {
+            (effect.actor == "self").then_some(("self", true))
+        } else if is_whatsapp_user_participant(&effect.actor) {
+            Some((effect.actor.as_str(), false))
+        } else {
+            None
+        };
+        if let Some((member, from_me)) = member {
+            let active = crate::core_ontology::status::resolve_active_status(conn)?;
+            return apply_whatsapp_member_label_for_identity(
+                conn,
+                protocol,
+                &effect.chat,
+                member,
+                &active,
+                people,
+                from_me,
+            )?
+            .ok_or_else(|| "RAW member label missing".into());
+        }
     }
     let key = protocol.key.as_option().ok_or_else(|| {
         format!(
@@ -22704,6 +22717,11 @@ fn apply_raw_protocol_effect(
         }
         _ => Err("Unsupported RAW protocol effect".into()),
     }
+}
+
+fn is_whatsapp_user_participant(value: &str) -> bool {
+    (value.ends_with("@s.whatsapp.net") || value.ends_with("@lid"))
+        && value.parse::<whatsapp_rust::Jid>().is_ok()
 }
 
 pub(crate) async fn persist_strict_replay_edit(
@@ -31340,7 +31358,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn raw_member_label_without_inner_key_uses_verified_self_envelope() {
+    async fn raw_member_label_without_inner_key_uses_verified_envelope_sender() {
         use whatsapp_rust::waproto::{buffa::MessageField, whatsapp as wa};
 
         let (_directory, path) = fixture_path();
@@ -31395,7 +31413,41 @@ mod tests {
                 );
                 effect.from_me = false;
                 effect.actor = "456@lid".into();
+                let incoming_first = apply_raw_protocol_effect(conn, &effect, &Default::default())?;
+                let incoming_second =
+                    apply_raw_protocol_effect(conn, &effect, &Default::default())?;
+                assert_eq!(incoming_first, incoming_second);
+                assert_ne!(
+                    crate::owl::get_iri_property(
+                        conn,
+                        &incoming_first,
+                        "foundation:whatsappGroupMembershipPerson"
+                    )
+                    .map_err(|error| error.to_string())?
+                    .as_deref(),
+                    Some("foundation:ThisUser")
+                );
+                assert_eq!(
+                    crate::owl::Class::get_instances(
+                        conn,
+                        "foundation:WhatsAppGroupMemberLabelObservation"
+                    )
+                    .map_err(|error| error.to_string())?
+                    .len(),
+                    2
+                );
+
+                effect.actor = "not-a-whatsapp-jid".into();
                 assert!(apply_raw_protocol_effect(conn, &effect, &Default::default()).is_err());
+                assert_eq!(
+                    crate::owl::Class::get_instances(
+                        conn,
+                        "foundation:WhatsAppGroupMemberLabelObservation"
+                    )
+                    .map_err(|error| error.to_string())?
+                    .len(),
+                    2
+                );
                 Ok(String::new())
             })
             .await
@@ -48414,6 +48466,7 @@ mod tests {
                                         blackboard_iri: "foundation:BenchmarkBlackboard".into(),
                                         system_managed: false,
                                         spec_template_iri: None,
+                                        content: None,
                                     },
                                 )?;
                             }
@@ -48459,7 +48512,7 @@ mod tests {
                         position: crate::commands::widget::Position { x: 0.0, y: 0.0 },
                         width: 400.0, default_width_role: "2/6".into(), height: 600.0, window_state: crate::commands::widget::WindowState::Normal,
                         blackboard_iri: "foundation:BenchmarkWriteBlackboard".into(), system_managed: false,
-                        spec_template_iri: None,
+                        spec_template_iri: None, content: None,
                     })?;
                     Ok(String::new())
                 }).await.expect("warm synthetic writer");
@@ -48600,6 +48653,7 @@ mod tests {
                                             blackboard_iri: "foundation:BenchmarkWriteBlackboard".into(),
                                             system_managed: false,
                                             spec_template_iri: None,
+                                            content: None,
                                         })?;
                                         *timings_in_write.lock().unwrap() = Some((queue_wait, closure_started.elapsed()));
                                         Ok(String::new())

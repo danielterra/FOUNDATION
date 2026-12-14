@@ -41,6 +41,8 @@ struct TimerDef {
     last_run_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+// @story foundation:UserStory_1773785262972
+// @ac foundation:AcceptanceCriterion_1780672048659
 fn collect_timer_definitions(conn: &rusqlite::Connection) -> Result<Vec<TimerDef>, String> {
     crate::owl::with_read_snapshot(conn, collect_timer_definitions_at)
 }
@@ -174,6 +176,8 @@ async fn record_last_run(app: &AppHandle, timer_def_iri: &str) {
 /// Loads all active TimerEventDefinitions, runs any missed catch-up executions
 /// sequentially (rate-limited by `CATCHUP_INTER_DELAY_MS`), then spawns one
 /// long-running tokio task per timer for the recurring schedule.
+// @story foundation:UserStory_1773785262972
+// @ac foundation:AcceptanceCriterion_1780672048600
 pub async fn start(app: AppHandle) {
     let executor = match app.try_state::<DbExecutor>() {
         Some(e) => e,

@@ -10,12 +10,16 @@
 		<Card class="py-2 px-3 gap-0">
 			<header class="floating-header">
 				<span class="screen-indicator">{screenName}</span>
+				<!-- @story foundation:UserStory_1774128819015 -->
+				<!-- @ac foundation:AcceptanceCriterion_1780759088863 -->
 				<Button variant="ghost" size="icon" onclick={onOpenSearch} aria-label="Search (/)">
 					<span class="material-symbols-outlined">search</span>
 				</Button>
 			</header>
 		</Card>
 
+		<!-- @story foundation:UserStory_1774129561479 -->
+		<!-- @ac foundation:AcceptanceCriterion_1797104052977 -->
 		<Button variant="ghost" size="icon" title="Recenter graph (⌘0)" onclick={onRecenter}><span class="material-symbols-outlined">center_focus_strong</span></Button>
 	</div>
 </div>

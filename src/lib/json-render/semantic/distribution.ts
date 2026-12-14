@@ -15,12 +15,16 @@ export type DistributionGroup = {
   count: number;
 };
 
+// @story foundation:UserStory_1780778111392
+// @traceability-gap missing-ac
 export function resolveDistributionCoverage(hasMore: boolean) {
   return hasMore
     ? { kind: 'partial' as const, totalLabel: 'Subtotal carregado' }
     : { kind: 'complete' as const, totalLabel: 'Total' };
 }
 
+// @story foundation:UserStory_1780778111392
+// @traceability-gap missing-ac
 export function aggregateDistribution(
   items: DistributionItem[],
   measurePropertyIri: string,

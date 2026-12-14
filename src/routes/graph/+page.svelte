@@ -46,6 +46,11 @@
 		}
 	}
 
+	// @story foundation:UserStory_1774128819015
+	// @ac foundation:AcceptanceCriterion_1780759088863
+	// @story foundation:UserStory_1774129561479
+	// @ac foundation:AcceptanceCriterion_1797104052977
+	// @ac foundation:AcceptanceCriterion_1797104053172
 	// Handle keyboard shortcuts
 	function handleKeydown(event) {
 		// CMD+F or CTRL+F to focus search
@@ -191,6 +196,10 @@
 	{:else if error}
 		<div class="error">Error: {error}</div>
 	{:else}
+		<!-- @story foundation:UserStory_1774128819015 -->
+		<!-- @ac foundation:AcceptanceCriterion_1780759088863 -->
+		<!-- @story foundation:UserStory_1774129561479 -->
+		<!-- @ac foundation:AcceptanceCriterion_1797104052977 -->
 		<TopBar bind:this={topBarComponent} onRecenter={recenterGraph} onSearch={handleNodeClick} screenName="Ontology Graph" />
 
 		<div class="graph-layout">

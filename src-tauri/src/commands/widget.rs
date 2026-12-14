@@ -9,6 +9,7 @@ const BLACKBOARD_ICON: &str = "dashboard";
 const PRED_SYSTEM_MANAGED: &str = "foundation:widgetSystemManaged";
 const PRED_WIDGET_TYPE: &str = "foundation:widgetType";
 const PRED_ENTITY_ID: &str = "foundation:widgetEntityId";
+const PRED_WIDGET_CONTENT: &str = "foundation:widgetContent";
 const PRED_POSITION_X: &str = "foundation:widgetPositionX";
 const PRED_POSITION_Y: &str = "foundation:widgetPositionY";
 const WIDGET_ORIGIN: &str = "widget";
@@ -33,6 +34,8 @@ pub enum WindowState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+// @story foundation:UserStory_1797077399942
+// @ac foundation:AcceptanceCriterion_1797077408268
 pub struct Widget {
     pub id: String,
     pub widget_type: String,
@@ -47,6 +50,8 @@ pub struct Widget {
     pub system_managed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spec_template_iri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -153,6 +158,10 @@ fn prop_bool(ind: &Individual, pred: &str) -> bool {
         .is_some_and(|(_, value)| matches!(value, Object::Boolean(true)))
 }
 
+// @story foundation:UserStory_1774318520174
+// @ac foundation:AcceptanceCriterion_1780779686240
+// @ac foundation:AcceptanceCriterion_1780779686305
+// @ac foundation:AcceptanceCriterion_1780779686381
 pub fn resolve_widget_type(conn: &Connection, entity_id: &str, requested_type: &str) -> String {
     if !requested_type.is_empty() {
         return requested_type.to_string();
@@ -193,6 +202,8 @@ pub fn resolve_widget_spec_template(
         .flatten()
 }
 
+// @story foundation:UserStory_1797077399942
+// @ac foundation:AcceptanceCriterion_1797077408268
 fn individual_to_widget(
     ind: Individual,
     type_dimensions: &std::collections::HashMap<String, (f64, f64, String)>,
@@ -204,6 +215,7 @@ fn individual_to_widget(
     let (width, height, default_width_role) = type_dimensions.get(&widget_type)?.clone();
     let blackboard_iri = prop_iri(&ind, PRED_BLACKBOARD)?;
     let system_managed = prop_bool(&ind, PRED_SYSTEM_MANAGED);
+    let content = prop_str(&ind, PRED_WIDGET_CONTENT);
 
     let window_state = prop_str(&ind, PRED_WINDOW_STATE)
         .and_then(|s| match s.as_str() {
@@ -224,6 +236,7 @@ fn individual_to_widget(
         blackboard_iri,
         system_managed,
         spec_template_iri: None,
+        content,
     })
 }
 
@@ -369,6 +382,8 @@ fn ensure_widget_system_managed_property(conn: &mut Connection) -> Result<(), St
     }
 }
 
+// @story foundation:UserStory_1797077399942
+// @ac foundation:AcceptanceCriterion_1797077408268
 pub fn owl_insert_widget(conn: &mut Connection, widget: &Widget) -> Result<(), String> {
     if widget.system_managed {
         ensure_widget_system_managed_property(conn)?;
@@ -436,6 +451,10 @@ pub fn owl_insert_widget(conn: &mut Connection, widget: &Widget) -> Result<(), S
             WIDGET_ORIGIN,
         )
         .map_err(|e| e.to_string())?;
+    }
+    if let Some(content) = &widget.content {
+        ind.add_property(conn, PRED_WIDGET_CONTENT, vec![str_obj(content)], WIDGET_ORIGIN)
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -641,6 +660,7 @@ fn ensure_whatsapp_hub_widget_in_transaction(conn: &mut Connection, blackboard_i
         blackboard_iri: blackboard_iri.into(),
         system_managed: true,
         spec_template_iri: None,
+        content: None,
     };
     owl_insert_widget(conn, &widget)
 }
@@ -686,6 +706,9 @@ fn owl_update_widget_window_state(
     .map_err(|e| e.to_string())
 }
 
+// @story foundation:UserStory_1797077399942
+// @ac foundation:AcceptanceCriterion_1797077408268
+// @ac foundation:AcceptanceCriterion_1797077408318
 fn owl_update_widget_content(
     conn: &mut Connection,
     widget_id: &str,
@@ -695,6 +718,11 @@ fn owl_update_widget_content(
         Some(ind) => ind,
         None => return Ok(()),
     };
+    if prop_str(&ind, PRED_WIDGET_TYPE).as_deref() == Some("widget_group") {
+        return Individual::new(widget_id)
+            .add_property(conn, PRED_WIDGET_CONTENT, vec![str_obj(content)], WIDGET_ORIGIN)
+            .map_err(|e| e.to_string());
+    }
     let entity_id = match prop_str(&ind, PRED_ENTITY_ID) {
         Some(id) => id,
         None => return Ok(()),
@@ -778,6 +806,7 @@ mod tests {
             blackboard_iri: board.into(),
             system_managed: false,
             spec_template_iri: None,
+            content: None,
         };
         owl_insert_widget(&mut conn, &widget).unwrap();
         let dimensions = std::collections::HashMap::from([("inspector".into(), (500.0, 500.0, "3/6".into()))]);
@@ -787,6 +816,38 @@ mod tests {
         assert!(matches!(found.window_state, WindowState::Minimized));
         assert!(find_existing_widget_by_id(&conn, &widget.id, "foundation:different", board, &dimensions).is_err());
         assert!(find_existing_widget_by_id(&conn, "foundation:missing", &widget.entity_id, board, &dimensions).unwrap().is_none());
+    }
+
+    #[test]
+    fn widget_group_layout_content_roundtrips_through_existing_widget_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = foundation_core::eavto::initialize_db(&dir.path().join("widget-group.sqlite")).unwrap();
+        prepare_hub_fixture(&mut conn);
+        let board = "foundation:widget_group_board";
+        Individual::new(board).assert(&mut conn, BLACKBOARD_CLASS, board, BLACKBOARD_ICON, WIDGET_ORIGIN).unwrap();
+        let content = r#"{"version":1,"label":"Planning","memberIds":["foundation:widget-a"],"widthRole":"4/6"}"#;
+        let group = Widget {
+            id: "foundation:Widget_widget_group_fixture".into(),
+            widget_type: "widget_group".into(),
+            entity_id: "foundation:WidgetGroup_fixture".into(),
+            position: Position { x: 120.0, y: 240.0 },
+            width: width_for_role("6/6").unwrap(),
+            default_width_role: "6/6".into(),
+            height: 360.0,
+            window_state: WindowState::Normal,
+            blackboard_iri: board.into(),
+            system_managed: false,
+            spec_template_iri: None,
+            content: Some(content.into()),
+        };
+        owl_insert_widget(&mut conn, &group).unwrap();
+        let dimensions = try_blackboard__list_widget_types(&conn).unwrap()
+            .into_iter()
+            .filter_map(|widget_type| width_for_role(&widget_type.default_width_role).map(|width| (widget_type.id, (width, widget_type.default_height, widget_type.default_width_role))))
+            .collect::<std::collections::HashMap<_, _>>();
+        let loaded = individual_to_widget(Individual::get(&conn, &group.id).unwrap().unwrap(), &dimensions).unwrap();
+        assert_eq!(loaded.content.as_deref(), Some(content));
+        assert_eq!(loaded.widget_type, "widget_group");
     }
 
     fn prepare_hub_fixture(conn: &mut Connection) {
@@ -926,6 +987,7 @@ mod tests {
             blackboard_iri: board.into(),
             system_managed: false,
             spec_template_iri: None,
+            content: None,
         };
         owl_insert_widget(&mut conn, &old_widget).unwrap();
         let unrelated = Widget {
@@ -979,6 +1041,7 @@ mod tests {
             position: Position { x: 731.0, y: 89.0 }, width: 1200.0, default_width_role: "6/6".into(), height: 600.0,
             window_state: WindowState::Minimized, blackboard_iri: board_a.into(),
             system_managed: true, spec_template_iri: None,
+            content: None,
         };
         owl_insert_widget(&mut conn, &widget).unwrap();
         ensure_whatsapp_hub_widget(&mut conn, board_a).unwrap();
@@ -1028,6 +1091,7 @@ mod tests {
             position: Position { x: 81.0, y: 19.0 }, width: 1200.0, default_width_role: "6/6".into(), height: 600.0,
             window_state: WindowState::Normal, blackboard_iri: board.into(),
             system_managed: true, spec_template_iri: None,
+            content: None,
         };
         owl_insert_widget(&mut conn, &existing).unwrap();
         ensure_whatsapp_hub_widget(&mut conn, board).unwrap();
@@ -1163,6 +1227,8 @@ pub fn blackboard__list_widget_types(conn: &Connection) -> Vec<WidgetType> {
     }
 }
 
+// @story foundation:UserStory_1797077399942
+// @ac foundation:AcceptanceCriterion_1797077408268
 pub fn try_blackboard__list_widget_types(conn: &Connection) -> Result<Vec<WidgetType>, String> {
     let iris = Individual::find_by_class_with_date_range(
         conn,
@@ -1213,6 +1279,19 @@ pub fn try_blackboard__list_widget_types(conn: &Connection) -> Result<Vec<Widget
             });
         }
     }
+    // Canvas groups use the existing Widget class and its content property.
+    // They are local layout containers rather than a new domain class.
+    types.push(WidgetType {
+        id: "widget_group".into(),
+        name: "Grupo de widgets".into(),
+        description: "Agrupador de widgets".into(),
+        supported_class: "owl:Thing".into(),
+        default_width: width_for_role("6/6").unwrap_or(1176.0),
+        default_width_role: "6/6".into(),
+        default_height: 360.0,
+        icon: "view_quilt".into(),
+        usage_note: None,
+    });
     Ok(types)
 }
 
@@ -1290,6 +1369,10 @@ pub struct MultiGraphData {
 
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1774129561479
+// @ac foundation:AcceptanceCriterion_1780759288707
+// @ac foundation:AcceptanceCriterion_1780759288752
+// @ac foundation:AcceptanceCriterion_1780759288792
 pub async fn widget_blackboard__get_graph_data(
     entity_iris: Vec<String>,
     executor: State<'_, DbExecutor>,
@@ -1395,6 +1478,12 @@ pub async fn widget_blackboard__resolve_blackboard(
 
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1776965080707
+// @ac foundation:AcceptanceCriterion_1780780685902
+// @ac foundation:AcceptanceCriterion_1780780685971
+// @ac foundation:AcceptanceCriterion_1780780686044
+// @ac foundation:AcceptanceCriterion_1780780686154
+// @ac foundation:AcceptanceCriterion_1780780686223
 pub async fn widget_blackboard__get_widgets(
     blackboard_id: String,
     limit: Option<i64>,
@@ -1466,6 +1555,12 @@ fn semantic_spec_error_response(code: &str) -> String {
 
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1776965080780
+// @ac foundation:AcceptanceCriterion_1780780686277
+// @ac foundation:AcceptanceCriterion_1780780686335
+// @ac foundation:AcceptanceCriterion_1780780686389
+// @ac foundation:AcceptanceCriterion_1780780686458
+// @ac foundation:AcceptanceCriterion_1780780686524
 pub async fn widget_blackboard__add_widget(
     app: AppHandle,
     widget_type: String,
@@ -1528,6 +1623,7 @@ pub async fn widget_blackboard__add_widget(
         blackboard_iri: bb_iri,
         system_managed: false,
         spec_template_iri,
+        content: None,
     };
 
     let result = OpenWidgetResult { widget: widget.clone(), already_existed: false };
@@ -1557,6 +1653,12 @@ pub async fn widget_blackboard__add_widget(
 
 #[tauri::command]
 #[allow(non_snake_case)]
+// @story foundation:UserStory_1776965080806
+// @ac foundation:AcceptanceCriterion_1780780686697
+// @ac foundation:AcceptanceCriterion_1780780686741
+// @ac foundation:AcceptanceCriterion_1780780686782
+// @ac foundation:AcceptanceCriterion_1780780686821
+// @ac foundation:AcceptanceCriterion_1780780686861
 pub async fn widget_blackboard__remove_widget(
     app: AppHandle,
     widget_id: String,

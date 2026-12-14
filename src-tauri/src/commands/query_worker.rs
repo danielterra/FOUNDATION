@@ -607,6 +607,8 @@ fn load_cache_and_predicates(
     Ok((Arc::new(entries), Arc::new(predicates)))
 }
 
+// @story foundation:UserStory_1776703369882
+// @ac foundation:AcceptanceCriterion_1780780685385
 async fn process_entity_update(
     app: &AppHandle<impl Runtime>,
     executor: &DbExecutor,

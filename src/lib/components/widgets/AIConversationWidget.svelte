@@ -51,6 +51,8 @@
     scrollToBottom();
   }
 
+  // @story foundation:UserStory_1796672944662
+  // @ac foundation:AcceptanceCriterion_1796672961828
   function scrollToBottom() {
     if (messagesEl) messagesEl.scrollTop = messagesEl.scrollHeight;
   }

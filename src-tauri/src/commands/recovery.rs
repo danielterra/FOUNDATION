@@ -19,6 +19,8 @@ pub struct RecoveryResult {
 }
 
 fn emit_progress(app: &AppHandle, stage: &str, detail: &str) {
+    // @story foundation:UserStory_1797027797751
+    // @ac foundation:AcceptanceCriterion_1797027814846
     let _ = app.emit(
         "recovery-progress",
         serde_json::json!({ "stage": stage, "detail": detail }),
@@ -160,6 +162,13 @@ fn move_or_copy(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 #[tauri::command]
+// @story foundation:UserStory_1796701885093
+// @ac foundation:AcceptanceCriterion_1796701856297
+// @ac foundation:AcceptanceCriterion_1796701856307
+// @ac foundation:AcceptanceCriterion_1796701856314
+// @story foundation:UserStory_1797027797751
+// @ac foundation:AcceptanceCriterion_1797027814846
+// @ac foundation:AcceptanceCriterion_1797027814922
 pub async fn recover_database(app: AppHandle) -> Result<RecoveryResult, String> {
     let foundation_dir = crate::config::get_foundation_dir(&app);
     let db_path = foundation_dir.join("FOUNDATION.db");

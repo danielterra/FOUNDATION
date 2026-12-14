@@ -23,6 +23,12 @@ pub struct ParsedAttachment {
     pub content: Vec<u8>,
 }
 
+// @story foundation:UserStory_1776972972811
+// @ac foundation:AcceptanceCriterion_1780781150401
+// @ac foundation:AcceptanceCriterion_1780781150442
+// @ac foundation:AcceptanceCriterion_1780781150481
+// @ac foundation:AcceptanceCriterion_1780781150517
+// @ac foundation:AcceptanceCriterion_1780797033143
 pub fn store_email(
     conn: &mut Connection,
     account_iri: &str,

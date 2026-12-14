@@ -170,6 +170,8 @@
     }
   }
 
+  // @story foundation:UserStory_1793791356591
+  // @ac foundation:AcceptanceCriterion_1793791371481
   async function submitValidation(event: Event) {
     event.preventDefault();
     if (saving || savedButNotRefreshed) return;

@@ -5,6 +5,8 @@ const AUTOMATION_TASK_ROOT: &str = "foundation:automation_Task";
 const AUTOMATION_EVENT_ROOT: &str = "foundation:automation_Event";
 const AUTOMATION_GATEWAY_ROOT: &str = "foundation:automation_Gateway";
 
+// @story foundation:UserStory_1797093491641
+// @ac foundation:AcceptanceCriterion_1797093497043
 pub fn foundation_architecture_context(conn: &Connection) -> String {
     let task_types = list_subclasses_of(conn, AUTOMATION_TASK_ROOT);
     let event_types = list_subclasses_of(conn, AUTOMATION_EVENT_ROOT);

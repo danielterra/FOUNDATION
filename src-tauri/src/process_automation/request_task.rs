@@ -369,6 +369,8 @@ async fn apply_credential(
     Ok(req)
 }
 
+// @story foundation:UserStory_1773785323797
+// @ac foundation:AcceptanceCriterion_1780672185330
 async fn apply_oauth2_credential(
     app: &AppHandle,
     req: reqwest::RequestBuilder,

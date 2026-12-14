@@ -42,6 +42,8 @@
   }
 </script>
 
+<!-- @story foundation:UserStory_1797091167719 -->
+<!-- @ac foundation:AcceptanceCriterion_1797091225840 -->
 <div class="property-select">
   {#if currentValue}
     <div class="current-value">

@@ -633,6 +633,8 @@
     }
   }
 
+  // @story foundation:UserStory_1797091167685
+  // @ac foundation:AcceptanceCriterion_1797091217266
   async function addRelatedProcess(processIri) {
     try {
       await invoke('widget_inspector__add_property_value', {
@@ -659,6 +661,8 @@
     }
   }
 
+  // @story foundation:UserStory_1797091167685
+  // @ac foundation:AcceptanceCriterion_1797091217303
   async function addInputAutomation(automationIri) {
     try {
       await invoke('widget_inspector__add_property_value', {

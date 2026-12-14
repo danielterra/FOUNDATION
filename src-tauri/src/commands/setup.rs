@@ -5,7 +5,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tokio::sync::watch;
 
 use super::setup_system_info::{get_cpu_info, get_locale_info, get_memory_info, get_os_info};
@@ -56,6 +56,46 @@ impl StartupTasksState {
 #[derive(Clone)]
 pub struct StartupMaintenanceState {
     snapshot: Arc<Mutex<StartupMaintenanceSnapshot>>,
+}
+
+/// Register both materialization workers idempotently, keeping FormulaWorker available
+/// before QueryWorker can enqueue formula work for query-derived updates.
+pub(crate) fn ensure_materialization_workers_registered<R: Runtime + 'static>(
+    app: &AppHandle<R>,
+    executor: &DbExecutor,
+) -> bool {
+    if app
+        .try_state::<crate::commands::formula_worker::FormulaWorker>()
+        .is_none()
+    {
+        let worker =
+            crate::commands::formula_worker::FormulaWorker::spawn(app.clone(), executor.clone());
+        if !app.manage(worker)
+            && app
+                .try_state::<crate::commands::formula_worker::FormulaWorker>()
+                .is_none()
+        {
+            return false;
+        }
+    }
+
+    if app
+        .try_state::<crate::commands::query_worker::QueryWorker>()
+        .is_none()
+    {
+        let worker =
+            crate::commands::query_worker::QueryWorker::spawn(app.clone(), executor.clone());
+        if !app.manage(worker)
+            && app
+                .try_state::<crate::commands::query_worker::QueryWorker>()
+                .is_none()
+        {
+            return false;
+        }
+        crate::commands::query_worker::register_listener(app.clone());
+    }
+
+    true
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -119,14 +159,6 @@ async fn run_retraction_purge(
     status: &StartupMaintenanceState,
     app: &AppHandle,
 ) -> Result<(), String> {
-    executor
-        .write_with_priority(crate::write_priority::BACKGROUND, |conn| {
-            crate::core_ontology::calculated_checkpoint::sync_schema(conn)?;
-            crate::core_ontology::materialization::sync_schema(conn)?;
-            Ok(String::new())
-        })
-        .await?;
-
     let (retention_days, last_success) = executor
         .read(|conn| {
             let retention_days = Individual::get(conn, "foundation:SoftwareSetting_1781110491934")
@@ -569,7 +601,7 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
         return Ok(());
     }
 
-    let (conn, db_path) = owl::initialize_with_progress(app.clone()).map_err(|e| {
+    let (mut conn, db_path) = owl::initialize_with_progress(app.clone()).map_err(|e| {
         let error_msg = format!("Failed to initialize database: {:?}", e);
         super::log_backend("error", &error_msg);
         startup_maintenance.publish(
@@ -602,6 +634,24 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
             let _ = app.emit("import-error", message.clone());
             message
         })?;
+    }
+
+    // Prepare the query/formula materialization schema before DbExecutor is exposed to MCP.
+    // This keeps the UI startup gate limited to the small schema setup while allowing both
+    // workers to be registered before any automation can reach its eager barrier.
+    let materialization_schema_result =
+        crate::core_ontology::calculated_checkpoint::sync_schema(&mut conn)
+            .and_then(|_| crate::core_ontology::materialization::sync_schema(&mut conn));
+    if let Err(error) = materialization_schema_result {
+        let message = format!("Failed to initialize materialization worker schemas: {error}");
+        startup_maintenance.publish(
+            &app,
+            "failed",
+            "initializing_database",
+            Some(message.clone()),
+        );
+        let _ = app.emit("import-error", message.clone());
+        return Err(message);
     }
 
     // Capture foundation_dir for portable path resolution. Attachment helpers
@@ -663,6 +713,19 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
         Vec<crate::eavto::WrittenTriple>,
     )>();
     let executor = DbExecutor::new_with_notify(conn, db_path.clone(), Some(notify_tx));
+    // @story foundation:UserStory_1773785292423
+    // @ac foundation:AcceptanceCriterion_1797102313712
+    // Register FormulaWorker before QueryWorker: the latter enqueues formula recalculation
+    // after query-property updates, and the eager barrier waits for both stages.
+    if !ensure_materialization_workers_registered(&app, &executor) {
+        let error = "Failed to register query/formula materialization workers".to_string();
+        startup_maintenance.publish(&app, "failed", "initializing_database", Some(error.clone()));
+        let _ = app.emit("import-error", error.clone());
+        return Err(error);
+    }
+    // Publish the database entry point only after both workers are registered. MCP and
+    // automation callers can now observe either no database or a complete materialization
+    // service pair, never the gap that caused the barrier failure.
     app.manage(executor.clone());
     crate::commands::whatsapp::start_outgoing_message_worker(app.clone());
     app.manage(retention_gate.clone());
@@ -749,8 +812,6 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
     let migrated_conversation_widgets = executor
         .write(|conn| {
             crate::core_ontology::ingestion::sync_schema(conn)?;
-            crate::core_ontology::calculated_checkpoint::sync_schema(conn)?;
-            crate::core_ontology::materialization::sync_schema(conn)?;
             crate::core_ontology::file_protection::sync_schema(conn)?;
             crate::core_ontology::whatsapp::sync_schema(conn)?;
             let width_roles_migrated = crate::commands::widget::migrate_widget_width_roles(conn)?;
@@ -807,7 +868,6 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
         })
         .await
         .map_err(|error| format!("Failed to migrate active AI model configuration: {}", error))?;
-    let executor_for_worker = executor.clone();
     crate::core_ontology::file_protection::start_reconciliation(executor.clone());
     let reindex_executor = app.state::<DbExecutor>().inner().clone();
     if let Err(error) = reindex_executor
@@ -978,14 +1038,6 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
         }
     });
 
-    let worker =
-        crate::commands::formula_worker::FormulaWorker::spawn(app.clone(), executor_for_worker);
-    super::log_backend(
-        "debug",
-        &format!("[STARTUP] formula_worker={}ms", t0.elapsed().as_millis()),
-    );
-
-    app.manage(worker);
     let purge_ready = match purge_task.await {
         Ok(Ok(())) => true,
         Ok(Err(error)) => {
@@ -1026,16 +1078,6 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
     crate::commands::formula_worker::spawn_daily_clock_refresh(
         app.clone(),
         app.state::<DbExecutor>().inner().clone(),
-    );
-
-    let query_worker_executor = app.state::<DbExecutor>().inner().clone();
-    let query_worker =
-        crate::commands::query_worker::QueryWorker::spawn(app.clone(), query_worker_executor);
-    app.manage(query_worker);
-    crate::commands::query_worker::register_listener(app.clone());
-    super::log_backend(
-        "debug",
-        &format!("[STARTUP] query_worker={}ms", t0.elapsed().as_millis()),
     );
 
     app.manage(crate::process_automation::executor::ActiveExecutions::new());
@@ -1174,6 +1216,162 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn query_worker_registration_is_idempotent_and_serves_a_barrier() {
+        use tauri::Manager;
+
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("query-worker-registration-test.db");
+        let mut conn = crate::eavto::connection::initialize_db(&db_path).unwrap();
+        let control_class = "foundation:SyntheticControl_query_worker_registration_test";
+        let target_class = "foundation:SyntheticTarget_query_worker_registration_test";
+        let control = "foundation:SyntheticControl_query_worker_registration_test_one";
+        let target = "foundation:SyntheticTarget_query_worker_registration_test_one";
+        let query_property = "foundation:syntheticTargets_query_worker_registration_test";
+        let formula_property = "foundation:syntheticTargetCount_query_worker_registration_test";
+        let literal = |value: String| crate::eavto::Object::Literal {
+            value,
+            datatype: Some("xsd:string".into()),
+            language: None,
+        };
+        crate::eavto::store::assert_triples(
+            &mut conn,
+            &[
+                crate::eavto::Triple::new(
+                    control_class,
+                    "rdf:type",
+                    crate::eavto::Object::Iri("owl:Class".into()),
+                ),
+                crate::eavto::Triple::new(
+                    target_class,
+                    "rdf:type",
+                    crate::eavto::Object::Iri("owl:Class".into()),
+                ),
+                crate::eavto::Triple::new(
+                    control,
+                    "rdf:type",
+                    crate::eavto::Object::Iri(control_class.into()),
+                ),
+                crate::eavto::Triple::new(
+                    target,
+                    "rdf:type",
+                    crate::eavto::Object::Iri(target_class.into()),
+                ),
+                crate::eavto::Triple::new(
+                    query_property,
+                    "rdf:type",
+                    crate::eavto::Object::Iri("owl:ObjectProperty".into()),
+                ),
+                crate::eavto::Triple::new(
+                    query_property,
+                    "rdfs:domain",
+                    crate::eavto::Object::Iri(control_class.into()),
+                ),
+                crate::eavto::Triple::new(
+                    query_property,
+                    "rdfs:range",
+                    crate::eavto::Object::Iri(target_class.into()),
+                ),
+                crate::eavto::Triple::new(
+                    query_property,
+                    "foundation:queryConfig",
+                    literal(format!(
+                        r#"{{"targetClass":"{target_class}","filters":[]}}"#
+                    )),
+                ),
+                crate::eavto::Triple::new(
+                    formula_property,
+                    "rdf:type",
+                    crate::eavto::Object::Iri("owl:DatatypeProperty".into()),
+                ),
+                crate::eavto::Triple::new(
+                    formula_property,
+                    "rdfs:domain",
+                    crate::eavto::Object::Iri(control_class.into()),
+                ),
+                crate::eavto::Triple::new(
+                    formula_property,
+                    "rdfs:range",
+                    crate::eavto::Object::Iri("xsd:integer".into()),
+                ),
+                crate::eavto::Triple::new(
+                    formula_property,
+                    "foundation:aggregation",
+                    literal(["CONTAR({{", query_property, "}})"].concat()),
+                ),
+            ],
+            "synthetic_query_formula_worker_registration_test",
+        )
+        .unwrap();
+        crate::core_ontology::calculated_checkpoint::sync_schema(&mut conn).unwrap();
+        crate::core_ontology::materialization::sync_schema(&mut conn).unwrap();
+        let executor = crate::owl::DbExecutor::new(conn, db_path);
+        let app = tauri::test::mock_app();
+        let app_handle = app.handle().clone();
+
+        assert!(super::ensure_materialization_workers_registered(
+            &app_handle,
+            &executor,
+        ));
+        assert!(super::ensure_materialization_workers_registered(
+            &app_handle,
+            &executor,
+        ));
+
+        assert!(app_handle
+            .try_state::<crate::commands::formula_worker::FormulaWorker>()
+            .is_some());
+        app.manage(executor.clone());
+
+        let query_worker = app_handle.state::<crate::commands::query_worker::QueryWorker>();
+        query_worker
+            .await_drained(
+                &executor,
+                control,
+                "foundation:WorkflowExecution_query_worker_registration_test",
+                "foundation:StepExecution_query_worker_registration_test",
+                "foundation:CodeTask_query_worker_registration_test",
+                None,
+                None,
+            )
+            .await
+            .expect("registered worker should serve a synthetic materialization barrier");
+
+        crate::commands::formula_worker::FormulaWorker::await_drained(
+            &app_handle,
+            &executor,
+            control,
+            crate::owl::materialization::MaterializationCorrelation {
+                execution_iri: "foundation:WorkflowExecution_query_worker_registration_test".into(),
+                step_iri: "foundation:StepExecution_query_worker_registration_test".into(),
+                node_iri: "foundation:CodeTask_query_worker_registration_test".into(),
+                source_entity_iri: Some(control.into()),
+                source_update_id: None,
+                source_tx: None,
+            },
+        )
+        .await
+        .expect("formula work enqueued by the query worker should drain");
+
+        let query_property = query_property.to_string();
+        let formula_property = formula_property.to_string();
+        let control = control.to_string();
+        let materialized = executor
+            .read(move |conn| {
+                let query_values =
+                    crate::owl::get_all_property_values(conn, &control, &query_property)
+                        .map_err(|error| error.to_string())?;
+                let formula_value =
+                    crate::owl::get_all_property_values(conn, &control, &formula_property)
+                        .map_err(|error| error.to_string())?;
+                Ok((query_values, formula_value))
+            })
+            .await
+            .expect("synthetic query and formula values should be readable");
+        assert_eq!(materialized.0, vec![target]);
+        assert_eq!(materialized.1, vec!["1"]);
     }
 }
 

@@ -13,5 +13,6 @@ Relatório de atualizações disponíveis nas dependências do FOUNDATION (front
 
 ## Regras
 - NUNCA atualize dependências automaticamente — este relatório é apenas informativo.
+- Never add or retain third-party source inside this repository. Prefer Cargo registry releases; use an immutable upstream Git revision when the required release is not published. Use a Git fork only when the upstream API cannot provide essential behavior and a Foundation-side adapter is insufficient; never copy the fork into this repository. Flag Cargo `path` entries into `vendor/` as violations of this principle, but do not replace them automatically without validating API and behavior compatibility.
 - SEMPRE deixe a decisão de atualizar com o usuário; se ele pedir, lembre que bumps **major** podem quebrar a build e devem ser feitos com cuidado, verificando o que mudou de antemão (breaking changes)
 - O mesmo binário roda no hook `SessionStart` (modo `--hook`), automaticamente na primeira sessão de cada dia. Esta skill é o gatilho manual.

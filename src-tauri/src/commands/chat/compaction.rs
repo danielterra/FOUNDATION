@@ -20,6 +20,8 @@ pub async fn run_compaction_if_needed(
     cfg: CompactionConfig,
     total_tokens: usize,
 ) {
+    // @story foundation:UserStory_1780000661265
+    // @ac foundation:AcceptanceCriterion_1780782093307
     let threshold = (cfg.max_tokens as f64 * COMPACTION_THRESHOLD) as usize;
     if total_tokens < threshold {
         return;
@@ -72,6 +74,14 @@ async fn run_compaction(
     conversation_id: String,
     cfg: CompactionConfig,
 ) -> Result<(), String> {
+    // @story foundation:UserStory_1780000661265
+    // @ac foundation:AcceptanceCriterion_1780782093345
+    // @ac foundation:AcceptanceCriterion_1780782093383
+    // @ac foundation:AcceptanceCriterion_1780782093416
+    // @ac foundation:AcceptanceCriterion_1780782093450
+    // @story foundation:UserStory_1780000992879
+    // @ac foundation:AcceptanceCriterion_1780782290774
+    // @ac foundation:AcceptanceCriterion_1780782290909
     app.emit(
         "ai-status",
         serde_json::json!({

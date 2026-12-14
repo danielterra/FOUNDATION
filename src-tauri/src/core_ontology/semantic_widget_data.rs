@@ -168,6 +168,9 @@ struct EntityRecordsCriteria<'a> {
 }
 
 /// Reads configured record sources at one immutable revision and returns a stable page.
+// @story foundation:UserStory_1796701883751
+// @ac foundation:AcceptanceCriterion_1796701856063
+// @ac foundation:AcceptanceCriterion_1796701856091
 pub fn get_entity_records_page(
     conn: &Connection,
     request: &EntityRecordsPageRequest,

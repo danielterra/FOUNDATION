@@ -72,6 +72,8 @@ pub fn try_iri_direct_lookup(conn: &Connection, query: &str) -> Option<SearchRes
     Some(enrich_from_triples(conn, trimmed, triples, vec![]))
 }
 
+// @story foundation:UserStory_1774128781761
+// @ac foundation:AcceptanceCriterion_1780758903692
 pub fn search_instances(conn: &Connection, query: &str, limit: usize) -> Result<Vec<SearchResult>> {
     search_instances_with_candidates(conn, query, limit, None)
 }

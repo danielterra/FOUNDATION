@@ -171,6 +171,8 @@ fn emit_formula_progress<R: Runtime>(
     event: FormulaProgressEvent,
     correlations: &[MaterializationCorrelation],
 ) {
+    // @story foundation:UserStory_1796447679010
+    // @ac foundation:AcceptanceCriterion_1796447697984
     if correlations.is_empty() {
         app.emit("formula-recalc-progress", event).ok();
         return;
@@ -199,6 +201,8 @@ fn emit_formula_terminal<R: Runtime>(
     terminal: &MaterializationTerminal,
     correlations: &[MaterializationCorrelation],
 ) {
+    // @story foundation:UserStory_1796447679010
+    // @ac foundation:AcceptanceCriterion_1796577915861
     let (status, error) = match terminal {
         MaterializationTerminal::Failed(error) => ("failed", Some(error.clone())),
         MaterializationTerminal::Cancelled(reason) => ("cancelled", Some(reason.clone())),

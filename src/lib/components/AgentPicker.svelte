@@ -15,6 +15,8 @@
 		return icon;
 	}
 
+	// @story foundation:UserStory_1775233635600
+	// @ac foundation:AcceptanceCriterion_1780780157566
 	function handleSelect(agent) {
 		if (!agent.available) return;
 		onSelect(agent.iri);
@@ -34,6 +36,8 @@
 
 <div class="backdrop" onclick={handleBackdropClick} role="presentation"></div>
 
+<!-- @story foundation:UserStory_1775233635600 -->
+<!-- @ac foundation:AcceptanceCriterion_1780780157511 -->
 <div class="picker" role="listbox" aria-label="Select AI Assistant">
 	<div class="picker-title">Switch Assistant</div>
 	{#each agents as agent (agent.iri)}

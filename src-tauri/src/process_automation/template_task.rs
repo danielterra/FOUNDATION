@@ -15,6 +15,8 @@ type Result<T> = std::result::Result<T, String>;
 /// outputProperty is required. Without it the task logs a clear warning and returns Ok — this
 /// mirrors the behaviour of RequestTask/AgentTask (no write if not configured) and avoids
 /// orphaned properties on the ontology.
+// @story foundation:UserStory_1780759565315
+// @ac foundation:AcceptanceCriterion_1780759546977
 pub async fn execute_template_task(
     app: &AppHandle,
     node_iri: &str,

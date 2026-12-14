@@ -1,4 +1,10 @@
 <script>
+  // @story foundation:UserStory_1774129561479
+  // @ac foundation:AcceptanceCriterion_1780759288707
+  // @ac foundation:AcceptanceCriterion_1780759288752
+  // @ac foundation:AcceptanceCriterion_1780759288792
+  // @ac foundation:AcceptanceCriterion_1780759288887
+  // @ac foundation:AcceptanceCriterion_1780759288927
 	import { onMount, onDestroy } from 'svelte';
 	import * as d3 from 'd3';
 	import { invoke, convertFileSrc } from '@tauri-apps/api/core';

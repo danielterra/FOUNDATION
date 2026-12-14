@@ -1,4 +1,6 @@
 <script lang="ts">
+  // @story foundation:UserStory_1796655633213
+  // @ac foundation:AcceptanceCriterion_1796655633315
   import { Button } from '#lib/components/ui/button';
 
   let { widgetId, onsend }: { widgetId: string; onsend: (text: string, requestId: string) => Promise<void> } = $props();

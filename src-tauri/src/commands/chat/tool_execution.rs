@@ -16,6 +16,8 @@ pub async fn execute_tools_from_message(
     conversation_id: &str,
     assistant_message: &AIConversationMessage,
 ) -> Result<(String, AIConversationMessage, Vec<TraceStep>), String> {
+    // @story foundation:UserStory_1776116364666
+    // @ac foundation:AcceptanceCriterion_1780780684036
     let has_any_tool_use = assistant_message
         .content
         .iter()

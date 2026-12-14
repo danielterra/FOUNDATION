@@ -1,4 +1,8 @@
 <script>
+  // @story foundation:UserStory_1774129547148
+  // @ac foundation:AcceptanceCriterion_1780759288060
+  // @ac foundation:AcceptanceCriterion_1780759288144
+  // @ac foundation:AcceptanceCriterion_1780759288231
   import MarkdownValue from './MarkdownValue.svelte';
   import { Textarea } from '#lib/components/ui/textarea';
 

@@ -181,6 +181,9 @@ fn raw_record_query<'a>(
     }
 }
 
+// @story foundation:UserStory_1780503992254
+// @ac foundation:AcceptanceCriterion_1780782437616
+// @ac foundation:AcceptanceCriterion_1780782437662
 pub fn list_raw_records(
     conn: &Connection,
     data_source_iri: &str,
@@ -238,6 +241,8 @@ pub fn count_raw_by_status(
     Ok(list_raw_records(conn, data_source_iri, None, 1, None, None)?.counts_by_status)
 }
 
+// @story foundation:UserStory_1780503992254
+// @ac foundation:AcceptanceCriterion_1780782437662
 pub fn inspect_raw_record(conn: &Connection, raw_iri: &str) -> Result<RawRecordDetail, String> {
     let rdf_type = required_iri(conn, raw_iri, TYPE_PREDICATE)?;
     if rdf_type != RAW_RECORD_CLASS {
@@ -266,6 +271,8 @@ pub fn inspect_raw_record(conn: &Connection, raw_iri: &str) -> Result<RawRecordD
     })
 }
 
+// @story foundation:UserStory_1780503991532
+// @ac foundation:AcceptanceCriterion_1780782436979
 pub fn validate_retryable(conn: &Connection, raw_iri: &str) -> Result<String, String> {
     let rdf_type = required_iri(conn, raw_iri, TYPE_PREDICATE)?;
     if rdf_type != RAW_RECORD_CLASS {
@@ -537,6 +544,11 @@ fn sanitize_external_id(id: &str) -> String {
 ///
 /// The SyncRecord IRI is itself deterministic: `{namespace}_sync_{sanitized_external_id}`.
 /// If the record already exists the latest-TX write silently updates it.
+// @story foundation:UserStory_1773780719015
+// @ac foundation:AcceptanceCriterion_1780671708586
+// @ac foundation:AcceptanceCriterion_1780671708631
+// @ac foundation:AcceptanceCriterion_1780671708675
+// @ac foundation:AcceptanceCriterion_1780671708715
 pub fn upsert_sync_record(
     conn: &mut crate::owl::Connection,
     data_source_iri: &str,

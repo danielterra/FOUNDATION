@@ -15,6 +15,7 @@
 		thinkingEnabled = true,
 		onToggleThinking = null,
 		activeModelInfo = null,
+		onCloseConversation = null,
 	} = $props();
 
 	function resolveIcon(icon) {
@@ -91,6 +92,11 @@
 			</span>
 		{/if}
 		<Button variant="ghost" size="icon" title="Download chat" onclick={onDownloadChat}><span class="material-symbols-outlined">download</span></Button>
+		{#if onCloseConversation}
+			<!-- @story foundation:UserStory_1793817924820 -->
+			<!-- @ac foundation:AcceptanceCriterion_1793817916310 -->
+			<Button variant="ghost" size="icon" title="Fechar conversa e voltar à lousa padrão" aria-label="Fechar conversa e voltar à lousa padrão" onclick={onCloseConversation}><span class="material-symbols-outlined">close</span></Button>
+		{/if}
 	</div>
 </div>
 

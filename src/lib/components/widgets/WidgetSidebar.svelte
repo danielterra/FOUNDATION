@@ -6,7 +6,8 @@
   // instead of leaving an empty slot in the row.
   let brokenIcons = $state(new Set<string>());
   let sidebarElement: HTMLElement;
-  let isExpanded = $state(false);
+  // @story foundation:UserStory_1793817924820
+  // @ac foundation:AcceptanceCriterion_1793817855321
   let isPointerInside = $state(false);
   let isFocusInside = $state(false);
   let lastPointerType = '';
@@ -21,6 +22,7 @@
   }
 
   let {
+    expanded = $bindable(false),
     entries,
     onSelect,
     onMinimizeAll,
@@ -28,6 +30,7 @@
     hasOpenWidgets = false,
     hasMinimizedWidgets = false
   }: {
+    expanded?: boolean;
     entries: SidebarEntry[];
     onSelect: (id: string) => void;
     onMinimizeAll?: () => void;
@@ -35,6 +38,8 @@
     hasOpenWidgets?: boolean;
     hasMinimizedWidgets?: boolean;
   } = $props();
+
+  let isExpanded = $derived(expanded);
 
   function handlePointerDown(event: PointerEvent) {
     lastPointerType = event.pointerType;
@@ -52,13 +57,13 @@
   function handlePointerEnter(event: PointerEvent) {
     if (event.pointerType === 'touch') return;
     isPointerInside = true;
-    isExpanded = true;
+    expanded = true;
   }
 
   function handlePointerLeave(event: PointerEvent) {
     if (event.pointerType === 'touch') return;
     isPointerInside = false;
-    if (!isFocusInside) isExpanded = false;
+    if (!isFocusInside) expanded = false;
   }
 
   function handleFocusIn(event: FocusEvent) {
@@ -69,19 +74,19 @@
     isFocusInside = true;
     const target = event.target;
     if (target instanceof Element && target.closest('.sidebar-toggle')) return;
-    isExpanded = true;
+    expanded = true;
   }
 
   function handleFocusOut(event: FocusEvent) {
     const nextTarget = event.relatedTarget;
     if (nextTarget instanceof Node && sidebarElement.contains(nextTarget)) return;
     isFocusInside = false;
-    if (!isPointerInside) isExpanded = false;
+    if (!isPointerInside) expanded = false;
   }
 
   function handleToggleClick(event: MouseEvent) {
     if (togglePointerType === 'touch' || event.detail === 0) {
-      isExpanded = !isExpanded;
+      expanded = !expanded;
     }
     togglePointerType = '';
   }

@@ -55,8 +55,8 @@
       "hash": "sha256:aea5415bea9d7155a8440ceea1b9c832d6295321d67d92cb9142f6839c14fa81"
     },
     "Transcription": {
-      "contractVersion": 7,
-      "hash": "sha256:9a1ae1d49e8723ae7da0af702dc5b681a8ec1f48c51a297050c1171e4ae6804c"
+      "contractVersion": 8,
+      "hash": "sha256:53042639fdeebf3711a99cfccbd1bff4fa28292f5747fe4498ba532dcfa2fee8"
     },
     "MediaPreview": {
       "contractVersion": 2,

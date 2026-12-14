@@ -26,6 +26,9 @@ fn fingerprint(properties: &[String]) -> Result<String, String> {
     serde_json::to_string(properties).map_err(|error| error.to_string())
 }
 
+// @story foundation:UserStory_1774134013919
+// @ac foundation:AcceptanceCriterion_1794077496771
+// @ac foundation:AcceptanceCriterion_1794077496854
 pub fn for_class(conn: &Connection, class_iri: &str) -> Result<PropertyOrder, String> {
     let schema = schema_properties(conn, class_iri)?;
     let schema_fingerprint = fingerprint(&schema)?;
@@ -97,6 +100,9 @@ fn class_depth(conn: &Connection, class_iri: &str) -> usize {
     visit(conn, class_iri, &mut HashSet::new())
 }
 
+// @story foundation:UserStory_1774134013919
+// @ac foundation:AcceptanceCriterion_1794077496816
+// @ac foundation:AcceptanceCriterion_1794077496854
 pub fn save(
     conn: &mut crate::owl::Connection,
     class_iri: &str,

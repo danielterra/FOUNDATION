@@ -8,6 +8,8 @@ pub fn get_tool_definitions() -> Vec<crate::ai::providers::ToolDefinition> {
 }
 
 pub fn get_available_tools() -> Vec<ToolTemplate> {
+    // @story foundation:UserStory_1780416421627
+    // @ac foundation:AcceptanceCriterion_1780782291843
     vec![
         // ----------------------------------------------------------------
         // WRITE TOOLS (create / modify)
