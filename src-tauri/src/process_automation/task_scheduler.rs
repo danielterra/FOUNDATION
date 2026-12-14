@@ -109,8 +109,10 @@ fn collect_scheduled_tasks(conn: &rusqlite::Connection) -> Result<Vec<(String, S
     Ok(tasks)
 }
 
+// @story foundation:UserStory_1775854032702
+// @ac foundation:AcceptanceCriterion_1780780479080
 fn collect_interrupted_tasks(conn: &rusqlite::Connection) -> Result<Vec<String>, String> {
-    // Tasks with startedAt but no result were running when the app closed.
+    // Only in-progress tasks without a result can be resumed after a restart.
     let task_iris =
         find_entities_with_predicate(conn, "foundation:startedAt").map_err(|e| e.to_string())?;
 
@@ -124,6 +126,13 @@ fn collect_interrupted_tasks(conn: &rusqlite::Connection) -> Result<Vec<String>,
         if !assignee
             .map(|a| is_instance_of(conn, &a, "foundation:SoftwareAgent"))
             .unwrap_or(false)
+        {
+            continue;
+        }
+        if get_iri_property(conn, &task_iri, "foundation:hasStatus")
+            .map_err(|e| e.to_string())?
+            .as_deref()
+            != Some("foundation:InProgress")
         {
             continue;
         }
@@ -178,6 +187,14 @@ pub async fn start(app: AppHandle) {
         let reset_result = executor
             .write(move |conn| {
                 for task_iri in &interrupted {
+                    // The task may have changed after the read-pool snapshot.
+                    let status = get_iri_property(conn, task_iri, "foundation:hasStatus")
+                        .map_err(|error| error.to_string())?;
+                    let result = get_literal_property(conn, task_iri, "foundation:result")
+                        .map_err(|error| error.to_string())?;
+                    if status.as_deref() != Some("foundation:InProgress") || result.is_some() {
+                        continue;
+                    }
                     if let Err(e) = Individual::clear_property(
                         conn,
                         task_iri,
@@ -641,6 +658,11 @@ mod tests {
                 ),
                 Triple::new(
                     "foundation:Task_interrupted",
+                    "foundation:hasStatus",
+                    Object::Iri("foundation:InProgress".to_string()),
+                ),
+                Triple::new(
+                    "foundation:Task_interrupted",
                     "foundation:assignee",
                     Object::Iri("foundation:Agent_interrupted".to_string()),
                 ),
@@ -726,6 +748,43 @@ mod tests {
 
         let interrupted = collect_interrupted_tasks(&conn).unwrap();
         assert!(interrupted.is_empty());
+    }
+
+    #[test]
+    fn interrupted_recovery_preserves_halted_and_scheduled_tasks() {
+        let mut conn = setup_test_db();
+        let literal = |value: &str| Object::Literal {
+            value: value.into(),
+            datatype: Some("xsd:dateTime".into()),
+            language: None,
+        };
+        let mut triples = Vec::new();
+        for (task, status) in [
+            ("test:running", "foundation:InProgress"),
+            ("test:blocked", "foundation:Blocked"),
+            ("test:rejected", "foundation:Rejected"),
+            ("test:pending", "foundation:Pending"),
+            ("test:finished", "foundation:InProgress"),
+        ] {
+            triples.extend(agent_task_triples(task, "test:agent", Some("2099-01-01T10:00:00Z")));
+            triples.push(Triple::new(task, "foundation:startedAt", literal("2025-01-01T10:00:00Z")));
+            triples.push(Triple::new(task, "foundation:hasStatus", Object::Iri(status.into())));
+        }
+        triples.push(Triple::new(
+            "test:finished",
+            "foundation:result",
+            Object::Literal {
+                value: "done".into(),
+                datatype: Some("xsd:string".into()),
+                language: None,
+            },
+        ));
+        insert(&mut conn, &triples);
+        assert_eq!(collect_interrupted_tasks(&conn).unwrap(), vec!["test:running"]);
+        assert_eq!(
+            get_literal_property(&conn, "test:running", "foundation:scheduledAt").unwrap().as_deref(),
+            Some("2099-01-01T10:00:00+00:00")
+        );
     }
 
     #[test]
