@@ -86,6 +86,7 @@ pub(super) fn enrich_from_triples(
     }
 }
 
+// @ac foundation:AcceptanceCriterion_1797288527255
 pub(super) fn search_structured(
     conn: &Connection,
     tokens: &[String],
@@ -98,6 +99,7 @@ pub(super) fn search_structured(
 ) -> Result<(Vec<SearchResult>, usize)> {
     use crate::eavto::query;
 
+    let filters = filters.filter(|filters| class_iri.is_none() || !filters.is_empty());
     let candidate_iris: Vec<String> = if let Some(f) = filters {
         let constraint_refs: Vec<crate::eavto::query::PropertyFilter> = f
             .iter()

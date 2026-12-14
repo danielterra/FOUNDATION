@@ -308,6 +308,49 @@ pub(crate) fn search_with_candidates(
 }
 
 #[cfg(test)]
+mod class_browse_tests {
+    use crate::eavto::{store, test_helpers::setup_test_db, Object, Triple};
+
+    #[test]
+    fn empty_filters_browse_only_current_class_instances() {
+        let mut conn = setup_test_db();
+        let iri = |value: &str| Object::Iri(value.into());
+        let literal = |value: &str| Object::Literal {
+            value: value.into(), datatype: Some("xsd:string".into()), language: None,
+        };
+        store::assert_triples(&mut conn, &[
+            Triple::new("test:Target", "rdf:type", iri("owl:Class")),
+            Triple::new("test:Empty", "rdf:type", iri("owl:Class")),
+            Triple::new("test:A", "rdf:type", iri("test:Target")),
+            Triple::new("test:A", "rdfs:label", literal("A")),
+            Triple::new("test:B", "rdf:type", iri("test:Target")),
+            Triple::new("test:B", "rdfs:label", literal("B")),
+            Triple::new("test:Other", "rdf:type", iri("test:OtherClass")),
+            Triple::new("test:Other", "rdfs:label", literal("Other")),
+        ], "class-browse-test").unwrap();
+        let response = crate::ai::functions::individual::search(&conn, &serde_json::json!({
+            "class_iri": "test:Target", "query": "", "filters": [],
+            "type": "individual", "limit": 1, "offset": 1
+        }));
+        assert!(response.success, "{:?}", response.error);
+        let payload = response.result.unwrap();
+        assert_eq!(payload["total"], 2);
+        assert_eq!(payload["entities"][0]["id"], "test:B");
+        let empty = Vec::new();
+        let (results, total) = super::search(&conn, &[], Some("individual"), Some("test:Target"), Some(&empty), false, 1, 1).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "test:B");
+        let (_, total) = super::search(&conn, &[], Some("individual"), Some("test:Empty"), Some(&empty), false, 10, 0).unwrap();
+        assert_eq!(total, 0);
+        let filters = [("rdfs:label".into(), "A".into(), "=".into())];
+        let (results, total) = super::search(&conn, &[], Some("individual"), Some("test:Target"), Some(&filters), false, 10, 0).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(results[0].id, "test:A");
+    }
+}
+
+#[cfg(test)]
 mod secret_index_tests {
     #[test]
     fn search_matches_secret_literals_without_echoing_them() {
