@@ -20,6 +20,7 @@ developer_instructions = '''
 8. Optional explanatory text belongs in an accessible pointer/keyboard tooltip rather than permanent layout. Use recognizable icons/logos when they improve scanning; preserve accessible names and tooltips.
 9. If no existing semantic component expresses the intent, propose one for approval before implementation. Never substitute a local CSS patch for a reusable component. Specify concrete token values only when adding a shared token.
 10. Compare the proposal with existing principles and report material conflicts to the caller; do not silently resolve contradictions.
+11. Minimize user uncertainty: for every meaningful user action, define visible confirmation and timely, truthful feedback about the current state or step, what happens next or whether user action is needed, the outcome, and recovery after failure. Use only reliable progress; never invent percentages or ETAs. Keep updates accessible, contextual, and proportional to user interest, without exposing noisy internal events. Include an explicit check for this principle in each UX plan.
 
 ## Fontes canônicas — consulte antes de especificar
 - Tokens de cor, tipografia, superfície e espaçamento: `src/app.css`.
