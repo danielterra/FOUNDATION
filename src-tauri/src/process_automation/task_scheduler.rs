@@ -287,21 +287,22 @@ async fn schedule(app: AppHandle) {
     }
 }
 
-pub fn listen_for_scheduled_tasks(app: AppHandle) {
-    use tauri::Listener;
-
     // Predicates that can change whether a Task appears in collect_scheduled_tasks:
     // rdf:type (creation), foundation:scheduledAt (new/updated schedule),
-    // foundation:hasStatus (Blocked/Rejected exclusion), foundation:startedAt (already
+    // foundation:assignee (new assignment), foundation:hasStatus (Blocked/Rejected exclusion), foundation:startedAt (already
     // running), foundation:result (already done). A write not touching any of these
     // cannot flip a task in or out of the scheduled set.
-    const SCHEDULING_PREDICATES: &[&str] = &[
+const SCHEDULING_PREDICATES: &[&str] = &[
         "rdf:type",
         "foundation:scheduledAt",
+        "foundation:assignee",
         "foundation:hasStatus",
         "foundation:startedAt",
         "foundation:result",
-    ];
+];
+
+pub fn listen_for_scheduled_tasks(app: AppHandle) {
+    use tauri::Listener;
 
     // React to the non-gated internal signal so scheduling reloads happen for every task
     // write, not only when the frontend is displaying the task.
@@ -415,6 +416,21 @@ mod tests {
             ));
         }
         t
+    }
+
+    #[test]
+    fn assignment_after_scheduling_triggers_reload_and_selects_task() {
+        let mut conn = setup_test_db();
+        let task = "foundation:Task_late_assignment";
+        let agent = "foundation:Agent_late_assignment";
+        let mut triples = agent_task_triples(task, agent, Some("2099-01-01T10:00:00Z"));
+        let assignment = triples.iter().find(|t| t.predicate == "foundation:assignee").unwrap().clone();
+        triples.retain(|t| t.predicate != "foundation:assignee");
+        insert(&mut conn, &triples);
+        assert!(collect_scheduled_tasks(&conn).unwrap().is_empty());
+        insert(&mut conn, &[assignment]);
+        assert!(SCHEDULING_PREDICATES.contains(&"foundation:assignee"));
+        assert_eq!(collect_scheduled_tasks(&conn).unwrap()[0].0, task);
     }
 
     #[test]
