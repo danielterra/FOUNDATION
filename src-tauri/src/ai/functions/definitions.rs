@@ -1242,7 +1242,7 @@ Example — find all active Tasks whose due date is before this Project's deadli
         ToolTemplate {
             name: "datasync_status".to_string(),
             array_mode: false,
-            description: "Returns sync statistics for all DataSources or a specific one: count of RawDataRecords in Pending, Transformed, Error, Skipped states, plus DataSource connection status. When listing all DataSources, uses keyset pagination: pass `after_tx` from the previous response `next_cursor` to advance.".to_string(),
+            description: "Returns sync statistics for all DataSources or a specific one: count of RawDataRecords in Pending, Transformed, Error, Skipped states, plus DataSource connection status. When listing all DataSources, uses keyset pagination: Pass the complete `next_cursor` as `cursor` to advance.".to_string(),
             parameters: vec![
                 Parameter {
                     name: "data_source_iri".to_string(),
@@ -1259,9 +1259,9 @@ Example — find all active Tasks whose due date is before this Project's deadli
                     schema: None,
                 },
                 Parameter {
-                    name: "after_tx".to_string(),
-                    param_type: "integer".to_string(),
-                    description: "Keyset cursor: return DataSources with creation tx strictly less than this value. Use the `next_cursor` from the previous response to advance pages.".to_string(),
+                    name: "cursor".to_string(),
+                    param_type: "object".to_string(),
+                    description: "Complete next_cursor from the previous response, containing tx and iri.".to_string(),
                     required: false,
                     schema: None,
                 },

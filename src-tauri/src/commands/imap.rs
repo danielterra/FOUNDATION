@@ -560,12 +560,32 @@ pub struct SyncLogEntry {
 #[derive(Debug, Serialize)]
 pub struct SyncHistoryPage {
     pub items: Vec<SyncLogEntry>,
-    pub next_cursor: Option<i64>,
+    pub next_cursor: Option<crate::core_ontology::data_sync::EntityPageCursor>,
     pub has_more: bool,
-    /// Pinned on the first page (MAX(tx) at query time); echo on subsequent pages to keep
-    /// membership frozen. SyncLog entries are create-immutable, so creation_tx IS the domain
-    /// ordering key — same ADR exception as RawDataRecord (foundation:ArchitectureDecisionRecord_1781556688201).
+    /// Legacy snapshot marker echoed for compatibility. The current keyset API
+    /// does not enforce this snapshot on membership or property reads.
     pub snapshot_tx: i64,
+}
+
+fn sync_history_rows(
+    conn: &crate::owl::Connection,
+    account: &str,
+    cursor: Option<&crate::core_ontology::data_sync::EntityPageCursor>,
+    page_size: i64,
+) -> Result<(Vec<(String, i64)>, Option<crate::core_ontology::data_sync::EntityPageCursor>, bool), String> {
+    let rows = crate::owl::find_entities_with_property_keyset(
+        conn,
+        "foundation:syncForAccount",
+        account,
+        cursor.map(|c| crate::owl::EntityPropertyCursor { tx: c.tx, iri: c.iri.clone() }).as_ref(),
+        page_size + 1,
+    ).map_err(|e| e.to_string())?;
+    let has_more = rows.len() as i64 > page_size;
+    let rows: Vec<_> = rows.into_iter().take(page_size as usize).collect();
+    let next_cursor = if has_more {
+        rows.last().map(|(iri, tx)| crate::core_ontology::data_sync::EntityPageCursor { tx: *tx, iri: iri.clone() })
+    } else { None };
+    Ok((rows, next_cursor, has_more))
 }
 
 #[tauri::command]
@@ -576,7 +596,7 @@ pub struct SyncHistoryPage {
 // @ac foundation:AcceptanceCriterion_1780781150636
 pub async fn imap__get_sync_history(
     account_iri: String,
-    after_tx: Option<i64>,
+    cursor: Option<crate::core_ontology::data_sync::EntityPageCursor>,
     limit: Option<i64>,
     snapshot_tx: Option<i64>,
     executor: State<'_, DbExecutor>,
@@ -594,22 +614,8 @@ pub async fn imap__get_sync_history(
                     .map_err(|e| e.to_string())?,
             };
 
-            let rows = crate::owl::find_entities_with_property_keyset(
-                conn,
-                "foundation:syncForAccount",
-                &account_iri,
-                after_tx,
-                page_size + 1,
-            )
-            .map_err(|e| e.to_string())?;
-
-            let has_more = rows.len() as i64 > page_size;
-            let rows: Vec<(String, i64)> = rows.into_iter().take(page_size as usize).collect();
-            let next_cursor: Option<i64> = if has_more {
-                rows.last().map(|(_, tx)| *tx)
-            } else {
-                None
-            };
+            let (rows, next_cursor, has_more) =
+                sync_history_rows(conn, &account_iri, cursor.as_ref(), page_size)?;
 
             let items: Vec<SyncLogEntry> = rows
                 .into_iter()
@@ -675,4 +681,28 @@ pub async fn imap__delete_account(
         })
         .await
         .map(|_| ())
+}
+
+#[cfg(test)]
+mod sync_history_cursor_tests {
+    use super::sync_history_rows;
+    use crate::eavto::{store, Object, Triple};
+
+    #[test]
+    fn sync_history_pages_tied_transactions() {
+        let mut conn = crate::eavto::test_helpers::setup_test_db();
+        let triples: Vec<_> = ["test:A", "test:B", "test:C"].iter().map(|iri|
+            Triple::new(*iri, "foundation:syncForAccount", Object::Iri("test:account".into()))
+        ).collect();
+        store::assert_triples(&mut conn, &triples, "test").unwrap();
+        let mut cursor = None;
+        let mut all = Vec::new();
+        loop {
+            let (rows, next, more) = sync_history_rows(&conn, "test:account", cursor.as_ref(), 1).unwrap();
+            all.extend(rows.into_iter().map(|(iri, _)| iri));
+            if !more { break; }
+            cursor = next;
+        }
+        assert_eq!(all, ["test:A", "test:B", "test:C"]);
+    }
 }

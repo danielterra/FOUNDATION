@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::owl::{
     find_entities_with_property_bounded, find_entities_with_property_keyset, get_iri_property,
@@ -72,10 +72,16 @@ pub struct DataSourceStatusSummary {
     pub raw_records_by_status: HashMap<String, i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntityPageCursor {
+    pub tx: i64,
+    pub iri: String,
+}
+
 #[derive(Debug)]
 pub struct DataSourceStatusPage {
     pub items: Vec<DataSourceStatusSummary>,
-    pub next_cursor: Option<i64>,
+    pub next_cursor: Option<EntityPageCursor>,
     pub has_more: bool,
 }
 
@@ -330,7 +336,7 @@ pub fn get_data_source_status(
 pub fn list_data_source_statuses(
     conn: &Connection,
     limit: i64,
-    after_tx: Option<i64>,
+    cursor: Option<EntityPageCursor>,
 ) -> Result<DataSourceStatusPage, String> {
     if limit <= 0 {
         return Err("limit must be greater than zero".to_string());
@@ -342,7 +348,7 @@ pub fn list_data_source_statuses(
         conn,
         TYPE_PREDICATE,
         DATA_SOURCE_CLASS,
-        after_tx,
+        cursor.as_ref().map(|c| crate::owl::EntityPropertyCursor { tx: c.tx, iri: c.iri.clone() }).as_ref(),
         fetch_limit,
     )
     .map_err(|e| e.to_string())?;
@@ -350,7 +356,10 @@ pub fn list_data_source_statuses(
     if has_more {
         page.pop();
     }
-    let next_cursor = has_more.then(|| page.last().expect("non-empty page").1);
+    let next_cursor = has_more.then(|| {
+        let (iri, tx) = page.last().expect("non-empty page");
+        EntityPageCursor { tx: *tx, iri: iri.clone() }
+    });
     let items = page
         .into_iter()
         .map(|(iri, _)| get_data_source_status(conn, &iri))
@@ -946,5 +955,43 @@ mod retry_count_tests {
         conn.execute_batch("PRAGMA query_only=ON").unwrap();
         assert!(super::increment_retry_count(&mut conn, raw).is_err());
         assert_eq!(crate::owl::get_literal_property(&conn, raw, "foundation:retryCount").unwrap().as_deref(), Some("2"));
+    }
+}
+
+#[cfg(test)]
+mod entity_page_cursor_tests {
+    use super::EntityPageCursor;
+
+    #[test]
+    fn data_source_pages_tied_transactions() {
+        use crate::eavto::{store, Object, Triple};
+        let mut conn = crate::eavto::test_helpers::setup_test_db();
+        let mut triples = Vec::new();
+        for iri in ["test:A", "test:B", "test:C"] {
+            triples.push(Triple::new(iri, "rdf:type", Object::Iri("foundation:DataSource".into())));
+            triples.push(Triple::new(iri, "foundation:hasStatus", Object::Iri("foundation:Pending".into())));
+        }
+        store::assert_triples(&mut conn, &triples, "test").unwrap();
+        let mut cursor = None;
+        let mut all = Vec::new();
+        loop {
+            let page = super::list_data_source_statuses(&conn, 1, cursor).unwrap();
+            all.extend(page.items.into_iter().map(|item| item.data_source_iri));
+            if !page.has_more { break; }
+            cursor = page.next_cursor;
+        }
+        assert_eq!(all, ["test:A", "test:B", "test:C"]);
+    }
+
+    #[test]
+    fn cursor_round_trip_preserves_equal_transaction_tiebreaker() {
+        let first = EntityPageCursor { tx: 12, iri: "foundation:First".into() };
+        let second = EntityPageCursor { tx: 12, iri: "foundation:Second".into() };
+        for cursor in [first, second] {
+            let encoded = serde_json::to_value(&cursor).unwrap();
+            assert_eq!(serde_json::from_value::<EntityPageCursor>(encoded).unwrap(), cursor);
+        }
+        assert!(serde_json::from_str::<EntityPageCursor>("12").is_err());
+        assert!(serde_json::from_str::<EntityPageCursor>(r#"{"tx":12}"#).is_err());
     }
 }
