@@ -63,6 +63,10 @@ impl Default for CaptureScan {
 }
 
 impl CaptureScan {
+    pub(super) fn newest_pass() -> Self {
+        Self { newest_page_only: true, ..Self::default() }
+    }
+
     pub(super) fn begin_pass(&mut self, new_data_arrived: bool) -> bool {
         if !self.done {
             return false;
@@ -1434,4 +1438,24 @@ pub(crate) fn supports_text(raw: &[u8], message: &wa::Message, status: bool) -> 
         None
     };
     text.is_some_and(|value| !value.trim().is_empty()) && supported.encode_to_vec() == raw
+}
+
+#[cfg(test)]
+mod wake_during_full_scan_tests {
+    use super::*;
+
+    #[test]
+    fn wake_cannot_start_newest_pass_while_full_scan_is_active() {
+        let mut scan = CaptureScan::default();
+        scan.snapshot = Some(1);
+        scan.cursor = Some(("page-1".into(), "cursor".into()));
+        scan.more_pages = true;
+        assert!(!scan.begin_pass(true));
+        assert!(!scan.newest_page_only);
+        assert!(!scan.done);
+        assert_eq!(scan.snapshot, Some(1));
+        scan.finish_pass();
+        assert!(scan.begin_pass(true));
+        assert!(scan.newest_page_only);
+    }
 }

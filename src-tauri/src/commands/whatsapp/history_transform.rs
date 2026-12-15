@@ -1356,7 +1356,7 @@ async fn run(
                     crate::diagnostics::log_backend("warn", "[whatsapp] RAW call discovery will retry");
                 }
                 let scan_started = std::time::Instant::now();
-                let transformed = scan_supported(live.executor, live.account, live.scope, |_| true, Some((&live, &mut capture_scan)), Some(&app)).await?;
+                let transformed = scan_supported(live.executor, live.account, live.scope, |_| true, Some((&live, &mut capture_scan)), Some(&app), Some(wake)).await?;
                 let scan_ms = scan_started.elapsed().as_millis();
                 let cycle_ms = cycle_started.elapsed().as_millis();
                 if call_discovery_ms >= 50 || cycle_ms >= 1_000 {
@@ -1398,7 +1398,7 @@ pub(crate) async fn scan(
     account: &str,
     scope: &str,
 ) -> Result<bool, String> {
-    scan_supported(executor, account, scope, |_| true, None, None).await
+    scan_supported(executor, account, scope, |_| true, None, None, None).await
 }
 
 // Compare a worker release with fewer recognizers to the current one using
@@ -1420,8 +1420,31 @@ pub(crate) async fn scan_before_conversation_support(
         },
         None,
         None,
+        None,
     )
     .await
+}
+
+// Poll the notification without waiting for it, at each history page boundary.
+async fn consume_ready_wake(wake: &tokio::sync::Notify) -> bool {
+    tokio::select! {
+        biased;
+        _ = wake.notified() => true,
+        _ = std::future::ready(()) => false,
+    }
+}
+
+// Run a separate newest pass without mutating the full scan's cursor.
+async fn service_live_wake<F, Fut>(wake: &tokio::sync::Notify, promote: F) -> Result<bool, String>
+where
+    F: FnOnce(CaptureScan) -> Fut,
+    Fut: std::future::Future<Output = Result<bool, String>>,
+{
+    if consume_ready_wake(wake).await {
+        promote(CaptureScan::newest_pass()).await
+    } else {
+        Ok(false)
+    }
 }
 
 async fn scan_supported(
@@ -1431,6 +1454,7 @@ async fn scan_supported(
     supported: impl Fn(&Action) -> bool,
     mut live: Option<(&LiveTransform<'_>, &mut CaptureScan)>,
     app: Option<&tauri::AppHandle>,
+    wake: Option<&tokio::sync::Notify>,
 ) -> Result<bool, String> {
     let mut cursor = None;
     let mut page_cache = VecDeque::<Page>::new();
@@ -1472,6 +1496,16 @@ async fn scan_supported(
     let scan_started = std::time::Instant::now();
     loop {
         if let Some((live, capture_scan)) = &mut live {
+            if let Some(wake) = wake {
+                let live_for_wake = *live;
+                capture_progress |= service_live_wake(wake, |mut newest| async move {
+                    let mut progress = false;
+                    while !newest.done {
+                        progress |= live_for_wake.promote_page(&mut newest).await?;
+                    }
+                    Ok(progress)
+                }).await?;
+            }
             let promotion_started = std::time::Instant::now();
             capture_progress |= live.promote_page(capture_scan).await?;
             live_promotion_ms += promotion_started.elapsed().as_millis();
@@ -1962,5 +1996,49 @@ mod temporary_preview_tests {
             ..Default::default()
         });
         assert!(temporary_history_preview(&info, chat, 1_059).is_none());
+    }
+}
+
+#[cfg(test)]
+mod scheduling_wake_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wake_is_observed_at_page_boundary_without_waiting_for_full_scan() {
+        let wake = tokio::sync::Notify::new();
+        let full = CaptureScan::default();
+        assert!(!consume_ready_wake(&wake).await);
+        wake.notify_one();
+        assert!(consume_ready_wake(&wake).await);
+        let newest = CaptureScan::newest_pass();
+        assert!(!newest.done);
+        assert!(!full.done);
+        assert!(!consume_ready_wake(&wake).await);
+    }
+}
+
+#[cfg(test)]
+mod live_wake_service_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wake_runs_newest_pass_before_full_scan_finishes() {
+        let wake = tokio::sync::Notify::new();
+        let full = CaptureScan::default();
+        wake.notify_one();
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let ran_ref = &ran;
+        let progress = service_live_wake(&wake, |mut scan| async move {
+            assert!(!scan.begin_pass(false));
+            ran_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(true)
+        })
+        .await
+        .unwrap();
+        assert!(progress && ran.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!full.done);
+        assert!(!service_live_wake(&wake, |_| async { panic!("no wake") })
+            .await
+            .unwrap());
     }
 }

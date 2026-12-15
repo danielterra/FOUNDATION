@@ -48822,3 +48822,102 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod live_page_snapshot_regression {
+    use super::*;
+
+    #[tokio::test]
+    async fn newest_capture_after_snapshot_preserves_full_scan_cursor() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fixture.sqlite");
+        let executor = DbExecutor::new(foundation_core::eavto::initialize_db(&path).unwrap(), path);
+        let backend = OntologyWhatsAppBackend::with_secret_policy(
+            executor.clone(),
+            whatsapp_rust::cache_config::MsgSecretPolicy::Managed,
+        );
+        let seed = |executor: DbExecutor, record: String, time: String| async move {
+            executor
+                .write(move |conn| {
+                    let iri = |s: &str| Object::Iri(s.into());
+                    let lit = |s: &str| Object::Literal {
+                        value: s.into(),
+                        datatype: Some("xsd:string".into()),
+                        language: None,
+                    };
+                    crate::eavto::store::assert_triples(
+                        conn,
+                        &[
+                            crate::eavto::Triple::new(
+                                &record,
+                                "foundation:whatsappRawStanzaScope",
+                                iri("test:scope"),
+                            ),
+                            crate::eavto::Triple::new(
+                                &record,
+                                "foundation:inboundStanzaVersion",
+                                lit("1"),
+                            ),
+                            crate::eavto::Triple::new(
+                                &record,
+                                "foundation:inboundStanzaState",
+                                lit("pending"),
+                            ),
+                            crate::eavto::Triple::new(
+                                &record,
+                                "foundation:whatsappLastAuthenticatedNetworkReceiptAt",
+                                Object::DateTime(time.into()),
+                            ),
+                        ],
+                        "fixture",
+                    )
+                    .map(|_| String::new())
+                    .map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap();
+        };
+        for index in 0..40 {
+            seed(
+                executor.clone(),
+                format!("test:{index:02}"),
+                format!("2026-01-01T00:00:{index:02}Z"),
+            )
+            .await;
+        }
+        let (first, snapshot, cursor, more) = backend
+            .live_raw_capture_page("test:scope".into(), None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(first.len(), LIVE_RAW_CAPTURE_PAGE_SIZE);
+        assert!(more && cursor.is_some());
+        seed(
+            executor.clone(),
+            "test:new".into(),
+            "2026-01-01T00:00:50Z".into(),
+        )
+        .await;
+        let wake = tokio::sync::Notify::new();
+        wake.notify_one();
+        wake.notified().await;
+        let (newest, _, _, _) = backend
+            .live_raw_capture_page("test:scope".into(), None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(newest.first().map(String::as_str), Some("test:new"));
+        let (remaining, same_snapshot, _, _) = backend
+            .live_raw_capture_page("test:scope".into(), Some(snapshot), cursor, false)
+            .await
+            .unwrap();
+        assert_eq!(same_snapshot, snapshot);
+        assert_eq!(remaining.len(), 8);
+        assert!(remaining
+            .iter()
+            .all(|record| record != "test:new" && !first.contains(record)));
+        let mut all = first;
+        all.extend(remaining);
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), 40);
+    }
+}
