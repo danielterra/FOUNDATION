@@ -32,6 +32,7 @@ use uuid::Uuid;
 
 pub(crate) mod history_transform;
 pub(crate) mod live_transform;
+pub(crate) mod capture_metrics;
 
 #[derive(Clone)]
 struct HistoryNotificationPersistence {

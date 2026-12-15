@@ -261,8 +261,12 @@ impl LiveTransform<'_> {
             return Ok(false);
         }
         match self.promote(record.clone()).await {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                super::capture_metrics::record(super::capture_metrics::Stage::PromotionSucceeded);
+                Ok(true)
+            }
             Err(error) => {
+                super::capture_metrics::record(super::capture_metrics::Stage::PromotionDeferred);
                 // Keep the durable Pending capture discoverable, but defer it
                 // until the next scan pass so one bad stanza cannot starve
                 // other captures in this snapshot.
@@ -833,6 +837,11 @@ impl LiveTransform<'_> {
                 }
             }
         }
+        super::capture_metrics::record(if result.is_ok() {
+            super::capture_metrics::Stage::TransformSucceeded
+        } else {
+            super::capture_metrics::Stage::TransformDeferred
+        });
         result
     }
 

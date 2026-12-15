@@ -13099,14 +13099,17 @@ struct UninterpretedReceiptProof {
 #[async_trait::async_trait]
 impl whatsapp_rust::history_sync::RawHistoryReceiptGuard for UninterpretedReceiptProof {
     async fn validate(&self) -> Result<(), String> {
-        self.backend
+        let result = self.backend
             .verify_uninterpreted_receipt_at(
                 self.record.clone(),
                 self.scope.clone(),
                 &self.stanza,
                 &self.directory,
             )
-            .await
+            .await;
+        use crate::commands::whatsapp::capture_metrics::{record, Stage};
+        record(if result.is_ok() { Stage::ReceiptProofPassed } else { Stage::ReceiptProofFailed });
+        result
     }
 }
 
@@ -13440,6 +13443,20 @@ impl OntologyWhatsAppBackend {
     }
 
     async fn persist_uninterpreted_for_ack_observed_at(
+        &self,
+        stanza: whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope,
+        directory: std::path::PathBuf,
+        expected_account: String,
+        observed_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Box<dyn whatsapp_rust::history_sync::RawHistoryReceiptGuard>, String> {
+        use crate::commands::whatsapp::capture_metrics::{record, Stage};
+        record(Stage::PersistenceAttempt);
+        let result = self.persist_uninterpreted_for_ack_inner(stanza, directory, expected_account, observed_at).await;
+        record(if result.is_ok() { Stage::Persisted } else { Stage::PersistenceFailed });
+        result
+    }
+
+    async fn persist_uninterpreted_for_ack_inner(
         &self,
         stanza: whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope,
         directory: std::path::PathBuf,
@@ -39897,6 +39914,7 @@ mod tests {
         let raw_dir = directory.path().join("raw");
         let blocker = directory.path().join("not-a-directory");
         std::fs::write(&blocker, b"fixture").unwrap();
+        let before = crate::commands::whatsapp::capture_metrics::counts_for_test();
         assert!(
             backend
                 .persist_uninterpreted_for_ack_at(stanza.clone(), blocker, "+15551234567".into())
@@ -39904,6 +39922,10 @@ mod tests {
                 .is_err(),
             "failed RAW persistence cannot produce an ACK proof"
         );
+        let after = crate::commands::whatsapp::capture_metrics::counts_for_test();
+        use crate::commands::whatsapp::capture_metrics::Stage;
+        assert!(after[Stage::PersistenceAttempt as usize] > before[Stage::PersistenceAttempt as usize]);
+        assert!(after[Stage::PersistenceFailed as usize] > before[Stage::PersistenceFailed as usize]);
         assert!(
             backend
                 .persist_uninterpreted_for_ack_at(
@@ -39958,7 +39980,10 @@ mod tests {
             )
             .await
             .unwrap();
+        let before_proof = crate::commands::whatsapp::capture_metrics::counts_for_test();
         guard.validate().await.unwrap();
+        let after_proof = crate::commands::whatsapp::capture_metrics::counts_for_test();
+        assert!(after_proof[Stage::ReceiptProofPassed as usize] > before_proof[Stage::ReceiptProofPassed as usize]);
         drop(guard);
         let read_receipt = |executor: DbExecutor, record: String| async move {
             executor
