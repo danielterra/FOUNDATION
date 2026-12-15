@@ -5226,22 +5226,23 @@ pub(crate) fn whatsapp_hub_conversations_page_read(
     let latest_messages_assembly_ms = latest_messages_assembly_started.elapsed().as_millis();
 
     let senders_projection_started = Instant::now();
-    let sender_pages = if latest_message_iris.is_empty() {
+    let mut sender_parents = latest_message_iris.clone();
+    sender_parents.sort();
+    sender_parents.dedup();
+    let sender_rows = if sender_parents.is_empty() {
         Vec::new()
     } else {
-        crate::owl::get_related_collection_pages(
+        crate::owl::get_related_projection_page(
             conn,
-            &latest_message_iris,
+            &sender_parents,
             "foundation:whatsappMessageSender",
             "outgoing",
             "foundation:Person",
             "rdfs:label",
             "asc",
-            &[],
-            &[crate::owl::RelatedCollectionField {
+            &[crate::owl::RelatedProjectionField {
                 key: "label".into(),
                 predicate: "rdfs:label".into(),
-                kind: crate::owl::RelatedCollectionFieldKind::Literal,
             }],
             1,
             snapshot_tx,
@@ -5259,12 +5260,12 @@ pub(crate) fn whatsapp_hub_conversations_page_read(
             let latest = message_page.and_then(|page| page.items.first());
             let sender_label = latest
                 .and_then(|message| {
-                    sender_pages
+                    sender_rows
                         .iter()
-                        .find(|page| page.parent_iri == message.related_entity_iri)
+                        .find(|row| row.parent_iri == message.related_entity_iri)
                 })
-                .and_then(|page| page.items.first())
-                .and_then(|person| related_literal(person, "label"))
+                .and_then(|row| row.fields.get("label"))
+                .map(|value| value.value.clone())
                 .unwrap_or_else(|| "Remetente desconhecido".into());
             let latest_message = latest.map(|message| {
                 let preview = related_literal(message, "content")
@@ -5313,7 +5314,7 @@ pub(crate) fn whatsapp_hub_conversations_page_read(
                     serialization_started.elapsed().as_millis(),
                     response.items.len(),
                     latest_message_iris.len(),
-                    sender_pages.iter().map(|page| page.items.len()).sum::<usize>(),
+                    sender_rows.len(),
                     serialized.len()
                 ),
             );
@@ -15287,6 +15288,78 @@ mod tests {
         assert!(is_audio_sticker_mime(" AUDIO/MP4 "));
         assert!(!is_audio_sticker_mime("image/webp"));
         assert!(!is_audio_sticker_mime("application/octet-stream"));
+    }
+
+    #[test]
+    fn hub_preview_sql_statement_count_fixture() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn trace(
+            _: std::ffi::c_uint,
+            _: *mut std::ffi::c_void,
+            _: *mut std::ffi::c_void,
+            _: *mut std::ffi::c_void,
+        ) -> std::ffi::c_int {
+            COUNT.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let mut conn = foundation_core::eavto::initialize_db(&directory.path().join("hub-count.sqlite")).unwrap();
+        let iri = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        let lit = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Literal {
+            value: v.into(), datatype: Some("xsd:string".into()), language: None,
+        });
+        let mut triples = Vec::new();
+        for i in 0..20 {
+            let c = format!("test:conversation-{i}");
+            let m = format!("test:message-{i}");
+            let p = format!("test:person-{i}");
+            triples.extend([
+                iri(&c, "foundation:whatsappConversationSession", crate::core_ontology::whatsapp::SESSION_IRI),
+                iri(&c, "rdf:type", "foundation:WhatsAppConversation"),
+                lit(&c, "foundation:whatsappConversationLastActivity", "2026-01-01T00:00:00Z"),
+                lit(&c, "rdfs:label", "Conversation"),
+                iri(&m, "foundation:whatsappMessageConversation", &c),
+                iri(&m, "rdf:type", "foundation:WhatsAppMessage"),
+                lit(&m, "foundation:whatsappMessageTimestamp", "2026-01-01T00:00:00Z"),
+                lit(&m, "foundation:whatsappMessageContent", "Synthetic"),
+                iri(&m, "foundation:whatsappMessageSender", &p),
+                iri(&p, "rdf:type", "foundation:Person"),
+                lit(&p, "rdfs:label", "Sender"),
+            ]);
+        }
+        crate::eavto::store::assert_triples(&mut conn, &triples, "fixture").unwrap();
+        for n in [1, 5, 20] {
+            COUNT.store(0, Ordering::Relaxed);
+            unsafe { rusqlite::ffi::sqlite3_trace_v2(conn.handle(), rusqlite::ffi::SQLITE_TRACE_STMT as u32, Some(trace), std::ptr::null_mut()); }
+            let json = super::whatsapp_hub_conversations_page_read(&conn, None, None, Some(n), "fixture").unwrap();
+            unsafe { rusqlite::ffi::sqlite3_trace_v2(conn.handle(), 0, None, std::ptr::null_mut()); }
+            let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed["items"].as_array().unwrap().len(), n);
+            for item in parsed["items"].as_array().unwrap() {
+                assert_eq!(item["latestMessage"]["senderLabel"], "Sender");
+                assert_eq!(item["latestMessage"]["preview"], "Synthetic");
+                assert_eq!(item["importedMessageCount"], 1);
+            }
+            eprintln!("HUB_SQL_COUNT n={n} statements={}", COUNT.load(Ordering::Relaxed));
+        }
+        let snapshot = super::whatsapp_hub_snapshot_tx(&conn).unwrap();
+        let mut counts = Vec::new();
+        for n in [1, 20] {
+            let parents = (0..n).map(|i| format!("test:message-{i}")).collect::<Vec<_>>();
+            COUNT.store(0, Ordering::Relaxed);
+            unsafe { rusqlite::ffi::sqlite3_trace_v2(conn.handle(), rusqlite::ffi::SQLITE_TRACE_STMT as u32, Some(trace), std::ptr::null_mut()); }
+            let rows = crate::owl::get_related_projection_page(
+                &conn, &parents, "foundation:whatsappMessageSender", "outgoing",
+                "foundation:Person", "rdfs:label", "asc",
+                &[crate::owl::RelatedProjectionField { key: "label".into(), predicate: "rdfs:label".into() }],
+                1, snapshot,
+            ).unwrap();
+            unsafe { rusqlite::ffi::sqlite3_trace_v2(conn.handle(), 0, None, std::ptr::null_mut()); }
+            assert_eq!(rows.len(), n);
+            counts.push(COUNT.load(Ordering::Relaxed));
+        }
+        assert_eq!(counts[0], counts[1], "sender projection must use a bounded number of statements");
     }
 
     #[test]
