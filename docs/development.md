@@ -269,3 +269,7 @@ WHERE predicate = 'rdfs:domain'
 AND object = 'foundation:Person'
 AND retracted = 0;"
 ```
+
+## Ingestion parity planning
+
+See [V22.1 ingestion parity](v22-1-ingestion-parity.md) for the legacy baseline, planned Data Sync boundary and seed verification procedure.

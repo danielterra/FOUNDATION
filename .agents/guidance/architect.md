@@ -109,3 +109,7 @@ Use this concrete checklist instead of an abstract “four pillars” blocker; a
 - ALWAYS include `.agents/guidance/ingestion.md` for import/processing work.
 - Use `.agents/guidance/product-owner.md` as a reference for story language and user-facing scope; product discovery and ontology writes belong to the primary orchestrator.
 - ALWAYS check that the technical contracts support the approved UX interactions and information requirements.
+
+## V22.1 ingestion boundary
+
+Plan new external adapters around durable RAW admission and a single Data Sync transformation path. Review causal ordering, fairness and atomic multi-entity writes against the [parity baseline](../../docs/v22-1-ingestion-parity.md).

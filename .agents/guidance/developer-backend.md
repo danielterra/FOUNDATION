@@ -149,3 +149,6 @@ Read before changing Rust/Tauri, ontology commands, storage, or platform integra
 - If Cargo.toml, profiles, features, or dependencies change, use `cargo build` before the user runs `tauri dev` to avoid duplicate codegen. Warn before profile/feature changes that invalidate build cache.
 - Write project scripts in Rust; do not use Node, Python, or shell for product scripts.
 
+## V22.1 ingestion boundary
+
+Use the [parity baseline](../../docs/v22-1-ingestion-parity.md) for adapter responsibilities and recovery invariants. Keep legacy transformations in place until their replacement is validated.

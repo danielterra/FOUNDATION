@@ -87,3 +87,7 @@ Read for import, message/email processing, WhatsApp, media, queues, or ingestion
 - ALWAYS keep diagnostic logging relevant to the failure under investigation; credentials and authentication secrets remain protected.
 - ALWAYS validate ingestion with unit tests and representative real-content fixtures against expected ontology facts, using explicit tolerances for extracted numeric/date values; run provider-backed evaluations with the least-cost suitable model available to the configured account.
 - ALWAYS show the user concrete ontology entities and useful facts created from WhatsApp conversation ingestion after processing, with their source conversations for inspection.
+
+## V22.1 external ingestion
+
+For new adapters, submit durable RAW after authentication, transport and decoding. Data Sync owns transformation and graph writes; semantic AI ingestion remains separate. See [parity baseline](../../docs/v22-1-ingestion-parity.md) for legacy paths and planned migration.
