@@ -7705,6 +7705,18 @@ fn visible_connection_state(state: String, active_client: bool) -> String {
     }
 }
 
+fn send_client_readiness(supervisor_active: bool, receiver_active: bool, transport_connected: bool) -> Result<(), &'static str> {
+    if !supervisor_active {
+        Err("supervisor_stopped")
+    } else if !receiver_active {
+        Err("receiver_stopped")
+    } else if !transport_connected {
+        Err("transport_disconnected")
+    } else {
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WhatsAppHistorySyncSnapshot {
@@ -7928,6 +7940,7 @@ async fn process_outgoing_whatsapp_message<R: tauri::Runtime>(
         Err(_) => {
             // An error can occur after the remote server accepted the stanza.
             // Keep it reconcilable and never resend automatically.
+            crate::diagnostics::log_backend("warn", "[whatsapp] outgoing transport outcome=unconfirmed");
             let _ = crate::whatsapp_store::set_outgoing_whatsapp_message_status(executor, message_iri.to_string(), WHATSAPP_OUTGOING_STATUS_UNCONFIRMED).await;
             let _ = app.emit("whatsapp:status", service.connection_status_snapshot());
         }
@@ -8366,6 +8379,19 @@ impl WhatsAppService {
         let bot = self.bot.lock().unwrap_or_else(|error| error.into_inner());
         let active = bot.as_ref()?;
         (active.is_running() && active.client.is_connected()).then(|| active.client.clone())
+    }
+
+    // @story foundation:UserStory_1796655633213
+    // @ac foundation:AcceptanceCriterion_1796655633315
+    fn send_client(&self) -> Result<Arc<whatsapp_rust::Client>, &'static str> {
+        let bot = self.bot.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(active) = bot.as_ref() else { return Err("client_absent"); };
+        send_client_readiness(
+            !*active.finished.borrow(),
+            !*active.receiver_finished.borrow(),
+            active.client.is_connected(),
+        )?;
+        Ok(active.client.clone())
     }
 
     fn set_history_sync(&self, snapshot: WhatsAppHistorySyncSnapshot) {
@@ -11644,8 +11670,10 @@ pub async fn whatsapp__send_text(
     if conversation_key == "status@broadcast" || conversation_key.ends_with("@broadcast") {
         return Err("Não é possível enviar mensagens para Status do WhatsApp.".into());
     }
-    let client = service.connected_client()
-        .ok_or_else(|| "O WhatsApp não está conectado. Reconecte para enviar mensagens.".to_string())?;
+    let client = service.send_client().map_err(|reason| {
+        crate::diagnostics::log_backend("warn", &format!("[whatsapp] send readiness rejected reason={reason}"));
+        "O WhatsApp não está conectado. Reconecte para enviar mensagens.".to_string()
+    })?;
     let message_sender_key = client
         .pn()
         .or_else(|| client.lid())
@@ -13854,6 +13882,15 @@ mod tests {
         assert_eq!(super::visible_connection_state("connected".into(), false), "disconnected");
         assert_eq!(super::visible_connection_state("connected".into(), true), "connected");
         assert_eq!(super::visible_connection_state("disconnected".into(), false), "disconnected");
+    }
+
+    #[test]
+    fn send_readiness_distinguishes_local_runtime_failures() {
+        assert_eq!(super::WhatsAppService::default().send_client().err(), Some("client_absent"));
+        assert_eq!(super::send_client_readiness(false, true, true), Err("supervisor_stopped"));
+        assert_eq!(super::send_client_readiness(true, false, true), Err("receiver_stopped"));
+        assert_eq!(super::send_client_readiness(true, true, false), Err("transport_disconnected"));
+        assert_eq!(super::send_client_readiness(true, true, true), Ok(()));
     }
 
     #[test]
