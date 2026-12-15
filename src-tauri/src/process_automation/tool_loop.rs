@@ -42,10 +42,10 @@ pub struct ToolLoopConfig {
     pub progress_event: Option<ProgressEventConfig>,
     /// Enables durable idempotency for ontology write tools within one ingestion batch.
     pub idempotency_scope: Option<String>,
-    /// Compact the in-memory message history when input_tokens / context_window exceeds this ratio.
+    /// Compact the in-memory message history when input_tokens / max_tokens reaches this ratio.
     /// Set to 0.0 to disable. Defaults to 0.80.
     pub compaction_threshold: f32,
-    /// Model context window size in tokens. Used to determine when compaction is needed.
+    /// Model context window size in tokens. Used for context-full detection.
     /// Defaults to 180_000 (conservative for Claude models).
     pub context_window: u32,
     /// If set, each new message is persisted to this conversation as it is generated.
@@ -67,6 +67,10 @@ pub struct ToolLoopConfig {
 // @ac foundation:AcceptanceCriterion_1780782291910
 fn compaction_ratio(input_tokens: u32, max_tokens: u32) -> Option<f32> {
     (max_tokens > 0).then(|| input_tokens as f32 / max_tokens as f32)
+}
+
+fn take_compaction_usage(before: &mut Option<u32>, after: Option<u32>) -> Option<(u32, Option<u32>)> {
+    before.take().map(|before| (before, after))
 }
 
 pub struct PersistConfig {
@@ -156,6 +160,7 @@ pub async fn run_tool_loop(
     let mut messages = initial_messages;
     let mut last_text = String::new();
     let mut completion: Option<CompletionResult> = None;
+    let mut pending_compaction_before = None;
 
     let conv_label = config
         .persist_to
@@ -200,6 +205,14 @@ pub async fn run_tool_loop(
             ),
         );
         let response = call_with_empty_retry(provider, request, iteration, &config).await?;
+        if let Some((before, after)) = take_compaction_usage(
+            &mut pending_compaction_before,
+            response.usage.as_ref().map(|usage| usage.input_tokens),
+        ) {
+            crate::commands::log_backend("info", &format!(
+                "[TASK COMPACTION] input_tokens_before={before} input_tokens_after={after:?}"
+            ));
+        }
         crate::commands::log_backend(
             "debug",
             &format!(
@@ -223,7 +236,7 @@ pub async fn run_tool_loop(
                         messages.len()
                     ),
                 );
-                if let Some((compacted, post_tokens)) = compact_messages(
+                if let Some(compacted) = compact_messages(
                     provider,
                     &messages,
                     config.system.as_deref(),
@@ -234,10 +247,11 @@ pub async fn run_tool_loop(
                     crate::commands::log_backend(
                         "info",
                         &format!(
-                            "[TASK COMPACTION] input_tokens_before={} summary_output_tokens={:?} -> compacted to 1 summary message",
-                            input_tokens, post_tokens
+                            "[TASK COMPACTION] input_tokens_before={} input_tokens_after=unknown (awaiting next request)",
+                            input_tokens
                         ),
                     );
+                    pending_compaction_before = Some(input_tokens);
                     messages = compacted;
                 }
             }
@@ -779,7 +793,7 @@ async fn compact_messages(
     messages: &[ChatMessage],
     system: Option<&str>,
     max_tokens: u32,
-) -> Option<(Vec<ChatMessage>, Option<u32>)> {
+) -> Option<Vec<ChatMessage>> {
     let history: String = messages
         .iter()
         .map(|m| {
@@ -824,16 +838,15 @@ async fn compact_messages(
     };
 
     let response = provider.generate(req).await.ok()?;
-    let post_tokens = response.usage.as_ref().map(|usage| usage.output_tokens);
     let summary = response.content;
     if summary.is_empty() {
         return None;
     }
 
-    Some((vec![ChatMessage {
+    Some(vec![ChatMessage {
         role: "user".to_string(),
         content: MessageContent::Text(format!("[Resumo do progresso anterior]\n{}", summary)),
-    }], post_tokens))
+    }])
 }
 
 /// Issue one `provider.generate` call for the given `request`, retrying transparently
@@ -1479,6 +1492,15 @@ mod tests {
 
 #[cfg(test)]
 mod compaction_policy_tests {
+    #[test]
+    fn pairs_next_input_usage_once_and_preserves_unknown() {
+        let mut before = Some(120);
+        assert_eq!(super::take_compaction_usage(&mut before, Some(42)), Some((120, Some(42))));
+        assert_eq!(super::take_compaction_usage(&mut before, Some(40)), None);
+        before = Some(150);
+        assert_eq!(super::take_compaction_usage(&mut before, None), Some((150, None)));
+    }
+
     #[test]
     fn threshold_uses_max_tokens_and_handles_zero() {
         assert_eq!(super::compaction_ratio(80, 100), Some(0.8));
