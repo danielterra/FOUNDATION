@@ -3957,6 +3957,7 @@ fn finish_history_message_transform(
             source,
             reactions,
             poll_votes,
+            ..
         } => {
             let mut targets = vec![message.to_owned()];
             for reaction in reactions {
@@ -20871,6 +20872,7 @@ pub(crate) async fn persist_history_transform_message(
     message: IncomingWhatsAppMessage,
     reactions: Vec<HistoryEventObservation>,
     poll_votes: Vec<RawPollVote>,
+    ephemeral_duration: Option<u32>,
     phone_index: std::sync::Arc<std::collections::HashMap<String, Option<String>>>,
 ) -> Result<(), String> {
     let source_path = crate::paths::resolve_path(&source.proof.path);
@@ -20893,6 +20895,7 @@ pub(crate) async fn persist_history_transform_message(
             source,
             reactions,
             poll_votes,
+            ephemeral_duration,
         }),
     )
     .await
@@ -20951,6 +20954,7 @@ enum RawMessageTransform {
         source: HistoryTransformSource,
         reactions: Vec<HistoryEventObservation>,
         poll_votes: Vec<RawPollVote>,
+        ephemeral_duration: Option<u32>,
     },
     Live {
         event: String,
@@ -21246,6 +21250,13 @@ async fn persist_whatsapp_batch_chunk(
                     }
                     let message_exists = crate::owl::Individual::exists(conn, &message_iri)
                         .map_err(|error| error.to_string())?;
+                    if !message_exists
+                        && message.payload_type == "ephemeralMessage"
+                        && foundation_core::eavto::query::get_retraction_tx(conn, &message_iri)
+                            .map_err(|error| error.to_string())?.is_some()
+                    {
+                        return Err("Retracted WhatsApp message cannot be restored by replay".into());
+                    }
                     // An outgoing echo is transport evidence for the durable
                     // intent created by the composer. Keep the same entity and
                     // advance only an unresolved sending state; receipts may
@@ -21303,6 +21314,18 @@ async fn persist_whatsapp_batch_chunk(
                             source_identity.as_ref().ok_or("RAW message key invalid")?,
                             message.timestamp_seconds,
                         )?;
+                        persist_history_ephemeral_duration(conn, &message_iri, transform, &message)?;
+                        // @story foundation:UserStory_1796129943147
+                        // @ac foundation:AcceptanceCriterion_1797335080221
+                        // Recover previously restricted readable text on replay,
+                        // without replacing an edit or any existing content.
+                        if message.payload_type == "ephemeralMessage"
+                            && message.extraction_status == "available"
+                            && can_restore_ephemeral_content(conn, &message_iri, &message.content)?
+                        {
+                            ensure_message_content(conn, &message_iri, &message.content)?;
+                            ensure_message_literal(conn, &message_iri, "foundation:whatsappMessageExtractionStatus", "available")?;
+                        }
                         if let Some(payload) = raw_payload_files.get(&identity) {
                             if let Some(media) = message.media.as_ref() {
                                 persist_transform_media_metadata(conn, &message_iri, media)?;
@@ -21500,6 +21523,9 @@ async fn persist_whatsapp_batch_chunk(
                         // AI ingestion is scheduled after the durable write.
                         persisted += 1;
                     }
+                    if let Some(transform) = &history_transform {
+                        persist_history_ephemeral_duration(conn, &message_iri, transform, &message)?;
+                    }
                     if let Some(raw) = message.raw_payload.as_deref() {
                         let source =
                             whatsapp_rust::waproto::whatsapp::Message::decode_from_slice(raw)
@@ -21577,7 +21603,12 @@ async fn persist_whatsapp_batch_chunk(
                         }
                     }
                     let entity = crate::owl::Individual::new(&message_iri);
-                    if !source_message_is_older_than_edit {
+                    let restore_allowed = !message_exists
+                        || message.payload_type != "ephemeralMessage"
+                        || crate::owl::get_literal_property(conn, &message_iri, "foundation:whatsappMessageContent")
+                            .map_err(|error| error.to_string())?.is_some_and(|value| !value.trim().is_empty())
+                        || can_restore_ephemeral_content(conn, &message_iri, &message.content)?;
+                    if !source_message_is_older_than_edit && restore_allowed {
                         ensure_message_content(conn, &message_iri, &message.content)?;
                     }
                     ensure_message_literal(
@@ -21602,12 +21633,14 @@ async fn persist_whatsapp_batch_chunk(
                             next,
                         )?;
                     }
-                    ensure_message_literal(
-                        conn,
-                        &message_iri,
-                        "foundation:whatsappMessageExtractionStatus",
-                        &message.extraction_status,
-                    )?;
+                    if restore_allowed {
+                        ensure_message_literal(
+                            conn,
+                            &message_iri,
+                            "foundation:whatsappMessageExtractionStatus",
+                            &message.extraction_status,
+                        )?;
+                    }
                     if let Some(media_type) = message.media_type.as_deref() {
                         ensure_message_literal(
                             conn,
@@ -25244,6 +25277,62 @@ fn ensure_message_content(
         return Ok(());
     }
     ensure_message_literal(conn, subject, "foundation:whatsappMessageContent", content)
+}
+
+// @story foundation:UserStory_1796129943147
+// @ac foundation:AcceptanceCriterion_1797335080221
+// A replay may fill the empty content of a previously restricted message.
+// Never reassert text that was already present and then explicitly retracted.
+fn can_restore_ephemeral_content(
+    conn: &crate::owl::Connection,
+    subject: &str,
+    content: &str,
+) -> Result<bool, String> {
+    if content.trim().is_empty()
+        || crate::owl::get_literal_property(conn, subject, "foundation:whatsappMessageEditedAt")
+            .map_err(|error| error.to_string())?.is_some()
+        || crate::owl::get_literal_property(conn, subject, "foundation:whatsappMessageContent")
+            .map_err(|error| error.to_string())?.is_some_and(|value| !value.trim().is_empty())
+    {
+        return Ok(false);
+    }
+    let retracted = foundation_core::eavto::query::get_retracted_by_entity(conn, subject)
+        .map_err(|error| error.to_string())?;
+    Ok(!retracted.triples.iter().any(|triple| {
+        triple.predicate == "foundation:whatsappMessageContent"
+    }))
+}
+
+fn persist_history_ephemeral_duration(
+    conn: &mut crate::owl::Connection,
+    subject: &str,
+    transform: &RawMessageTransform,
+    message: &IncomingWhatsAppMessage,
+) -> Result<(), String> {
+    // @story foundation:UserStory_1796129943147
+    // @ac foundation:AcceptanceCriterion_1797335080221
+    if message.payload_type != "ephemeralMessage" {
+        return Ok(());
+    }
+    let RawMessageTransform::History { ephemeral_duration: Some(seconds), .. } = transform else {
+        return Ok(());
+    };
+    let existing = crate::owl::get_literal_property(
+        conn, subject, "foundation:whatsappExpirationSeconds"
+    ).map_err(|error| error.to_string())?;
+    if existing.is_none() {
+        ensure_structured_fact(
+            conn,
+            subject,
+            "foundation:whatsappExpirationSeconds",
+            Object::Literal {
+                value: seconds.to_string(),
+                datatype: Some("xsd:nonNegativeInteger".into()),
+                language: None,
+            },
+        )?;
+    }
+    Ok(())
 }
 
 fn ensure_sender_person(
@@ -38494,6 +38583,126 @@ mod tests {
         assert!(backend.is_inbound_job_complete(job).await.unwrap());
         drop(lease);
 
+        // @story foundation:UserStory_1796129943147
+        // @ac foundation:AcceptanceCriterion_1797335080221
+        let temporary_id = "fixture-live-temporary";
+        let temporary_wire = wa::Message {
+            ephemeral_message: MessageField::some(wa::message::FutureProofMessage {
+                message: MessageField::some(wa::Message {
+                    extended_text_message: MessageField::some(wa::message::ExtendedTextMessage {
+                        text: Some("Texto temporário sintético".into()),
+                        context_info: MessageField::some(wa::ContextInfo {
+                            expiration: Some(60),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let temporary_payload = temporary_wire.encode_to_vec();
+        let (temporary_job, temporary_raw, temporary_lease) =
+            stage(temporary_id, temporary_wire.clone()).await;
+        let temporary_baseline = backend
+            .gate_inbound_attempts_at(
+                &client,
+                &temporary_lease,
+                crate::commands::whatsapp::live_transform::supports_domain,
+                dir.clone(),
+            )
+            .await
+            .unwrap();
+        let mut temporary = IncomingWhatsAppMessage {
+            conversation_key: chat.into(),
+            conversation_name: None,
+            message_key: format!("{temporary_id}|{chat}|false"),
+            sender: chat.into(),
+            sender_identity: chat.into(),
+            sender_name: None,
+            sender_is_self: false,
+            direction_observed: Some(false),
+            recipient_identity: "self".into(),
+            recipient_name: None,
+            recipient_is_self: true,
+            recipient_is_conversation: false,
+            content: String::new(),
+            payload_type: String::new(),
+            extraction_status: String::new(),
+            raw_payload: Some(temporary_payload),
+            timestamp_seconds: 1_800_000_000,
+            media_type: None,
+            media: None,
+            origin: "live",
+        };
+        crate::commands::whatsapp::live_transform::apply_temporary_message(
+            &mut temporary,
+            &temporary_wire,
+            "ephemeralMessage",
+        );
+        let temporary_iri = bot_message_subject(&temporary);
+        let source = verify_live_raw_set_at(
+            &executor,
+            vec![temporary_raw.clone()],
+            scope.clone(),
+            None,
+            dir.clone(),
+        )
+        .await
+        .unwrap();
+        persist_live_text_with_proof(
+            &executor,
+            temporary_raw,
+            temporary,
+            ReplayDomainContext {
+                job_iri: temporary_job.clone(),
+                baseline: temporary_baseline,
+                stanza: None,
+            },
+            source,
+        )
+        .await
+        .unwrap();
+        assert!(backend.is_inbound_job_complete(temporary_job).await.unwrap());
+        drop(temporary_lease);
+        executor
+            .read(move |conn| {
+                for (property, expected) in [
+                    ("foundation:whatsappMessageContent", "Texto temporário sintético"),
+                    ("foundation:whatsappMessageExtractionStatus", "available"),
+                    ("foundation:whatsappEphemeral", "true"),
+                    ("foundation:whatsappExpirationSeconds", "60"),
+                    ("foundation:whatsappMessageOrigin", "live"),
+                ] {
+                    assert_eq!(
+                        crate::owl::get_literal_property(conn, &temporary_iri, property)
+                            .map_err(|error| error.to_string())?
+                            .as_deref(),
+                        Some(expected),
+                        "{property}"
+                    );
+                }
+                assert_eq!(
+                    crate::owl::get_iri_property(
+                        conn,
+                        &temporary_iri,
+                        "foundation:whatsappMessageConversation"
+                    ).map_err(|error| error.to_string())?,
+                    Some(stable_iri("WhatsAppConversation", chat))
+                );
+                assert_eq!(
+                    crate::owl::get_iri_property(
+                        conn, &temporary_iri, "foundation:whatsappMessageSender"
+                    ).map_err(|error| error.to_string())?,
+                    Some(stable_iri("WhatsAppPerson", chat))
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+
         let image_id = "fixture-live-image";
         let wire_image = wa::Message {
             image_message: MessageField::some(wa::message::ImageMessage {
@@ -38950,7 +39159,7 @@ mod tests {
             .read(move |conn| {
                 let messages =
                     crate::owl::Class::get_instances(conn, "foundation:WhatsAppMessage").unwrap();
-                assert_eq!(messages.len(), 3);
+                assert_eq!(messages.len(), 4);
                 assert!(messages.contains(&destination) && messages.contains(&group_destination));
                 assert_eq!(
                     crate::owl::get_iri_property(conn, &group_key_event, "foundation:hasStatus")
@@ -45008,14 +45217,24 @@ mod tests {
                     message: Field::some(wa::WebMessageInfo {
                         key: Field::some(key(id)),
                         push_name: Some("Fixture".into()),
-                        message_timestamp: Some(if id == "ephemeral" {
+                        message_timestamp: Some(if id == "expired-ephemeral" {
+                            now - 600
+                        } else if id == "ephemeral" {
                             now
                         } else {
                             1_800_000_000
                         }),
-                        ephemeral_start_timestamp: (id == "ephemeral").then_some(now),
-                        ephemeral_duration: (id == "ephemeral").then_some(300),
-                        ephemeral_expiration_timestamp: (id == "ephemeral").then_some(now + 300),
+                        ephemeral_start_timestamp: match id {
+                            "ephemeral" => Some(now),
+                            "expired-ephemeral" => Some(now - 600),
+                            _ => None,
+                        },
+                        ephemeral_duration: matches!(id, "ephemeral" | "expired-ephemeral").then_some(300),
+                        ephemeral_expiration_timestamp: match id {
+                            "ephemeral" => Some(now + 300),
+                            "expired-ephemeral" => Some(now - 300),
+                            _ => None,
+                        },
                         message: Field::some(message),
                         ..Default::default()
                     }),
@@ -45220,6 +45439,19 @@ mod tests {
                     },
                 ),
                 (
+                    "expired-ephemeral",
+                    wa::Message {
+                        ephemeral_message: Field::some(wa::message::FutureProofMessage {
+                            message: Field::some(wa::Message {
+                                conversation: Some("Texto expirado sintético".into()),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                ),
+                (
                     "temporary-quote",
                     wa::Message {
                         extended_text_message: Field::some(wa::message::ExtendedTextMessage {
@@ -45326,6 +45558,26 @@ mod tests {
         persist_history_event_response(&executor, source.clone(), target, decoded)
             .await
             .unwrap();
+        // Reimport the same readable temporary message through the history
+        // importer. It must keep the same individual and content.
+        stage(
+            executor.clone(),
+            vec![(
+                "ephemeral",
+                wa::Message {
+                    ephemeral_message: Field::some(wa::message::FutureProofMessage {
+                        message: Field::some(wa::Message {
+                            conversation: Some("Prévia transitória".into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )],
+        )
+        .await;
+        assert!(!scan(&executor, account, &scope).await.unwrap());
         let find = move |conn: &crate::owl::Connection, id: &str| {
             find_history_reaction_target(
                 conn,
@@ -45402,6 +45654,46 @@ mod tests {
                     .unwrap()
                     .is_none());
                     let once = find(conn, "once").unwrap();
+                    assert!(crate::owl::get_literal_property(
+                        conn,
+                        &once,
+                        "foundation:whatsappMessageContent"
+                    )
+                    .unwrap()
+                    .is_none_or(|value| value.is_empty()));
+                    let ephemeral = find(conn, "ephemeral").unwrap();
+                    let expired = find(conn, "expired-ephemeral").unwrap();
+                    assert_eq!(
+                        crate::owl::get_literal_property(
+                            conn, &expired, "foundation:whatsappExpirationSeconds"
+                        ).unwrap().as_deref(),
+                        Some("300")
+                    );
+                    assert_eq!(
+                        crate::owl::get_iri_property(
+                            conn, &expired, "foundation:whatsappMessageSender"
+                        ).unwrap(),
+                        Some(stable_iri("WhatsAppPerson", peer))
+                    );
+                    assert_eq!(
+                        crate::owl::get_literal_property(
+                            conn, &expired, "foundation:whatsappMessageContent"
+                        ).unwrap().as_deref(),
+                        Some("Texto expirado sintético")
+                    );
+                    for (property, expected) in [
+                        ("foundation:whatsappMessageContent", "Prévia transitória"),
+                        ("foundation:whatsappMessageExtractionStatus", "available"),
+                        ("foundation:whatsappEphemeral", "true"),
+                        ("foundation:whatsappExpirationSeconds", "300"),
+                    ] {
+                        assert_eq!(
+                            crate::owl::get_all_literal_properties(conn, &ephemeral, property)
+                                .unwrap(),
+                            vec![expected.to_string()],
+                            "{property}"
+                        );
+                    }
                     assert!(crate::owl::get_iri_property(
                         conn,
                         &once,
@@ -45453,6 +45745,60 @@ mod tests {
             serde_json::to_value(preview).unwrap()["text"],
             "Prévia transitória"
         );
+        let retracted = executor
+            .read(move |conn| crate::owl::with_read_snapshot(conn, |conn, _| find(conn, "ephemeral")))
+            .await
+            .unwrap();
+        let retracted_for_write = retracted.clone();
+        executor
+            .write(move |conn| {
+                crate::owl::with_transaction(conn, |conn| {
+                    let facts = crate::owl::query_by_entity_predicate(
+                        conn, &retracted_for_write, "foundation:whatsappMessageContent"
+                    ).map_err(|error| error.to_string())?.triples;
+                    assert_eq!(facts.len(), 1);
+                    crate::owl::retract_raw_triples(conn, &facts, "test-explicit-retraction")
+                        .map_err(|error| error.to_string())?;
+                    assert!(!can_restore_ephemeral_content(
+                        conn, &retracted_for_write, "Prévia transitória"
+                    )?);
+                    Ok(String::new())
+                })
+            })
+            .await
+            .unwrap();
+        // A different envelope for the same source identity must not revive
+        // explicitly retracted content during historical replay.
+        stage(
+            executor.clone(),
+            vec![(
+                "ephemeral",
+                wa::Message {
+                    ephemeral_message: Field::some(wa::message::FutureProofMessage {
+                        message: Field::some(wa::Message {
+                            extended_text_message: Field::some(wa::message::ExtendedTextMessage {
+                                text: Some("Prévia transitória".into()),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )],
+        )
+        .await;
+        scan(&executor, account, &scope).await.unwrap();
+        executor
+            .read(move |conn| {
+                assert!(crate::owl::get_literal_property(
+                    conn, &retracted, "foundation:whatsappMessageContent"
+                ).map_err(|error| error.to_string())?.is_none_or(|value| value.is_empty()));
+                Ok(())
+            })
+            .await
+            .unwrap();
         stage(
             executor.clone(),
             vec![(
@@ -45501,7 +45847,7 @@ mod tests {
                         crate::owl::Class::get_instances(conn, "foundation:WhatsAppMessage")
                             .unwrap()
                             .len(),
-                        11
+                        12
                     );
                     Ok(())
                 })

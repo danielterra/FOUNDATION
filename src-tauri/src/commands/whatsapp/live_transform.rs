@@ -781,11 +781,7 @@ impl LiveTransform<'_> {
             let structured = supported_structured_message(inbound.message.as_ref());
             let temporary = protected_temporary_kind(inbound.message.as_ref());
             if let Some(kind) = temporary {
-                message.payload_type = kind.into();
-                message.content.clear();
-                message.media = None;
-                message.media_type = None;
-                message.extraction_status = "restricted".into();
+                apply_temporary_message(&mut message, inbound.message.as_ref(), kind);
             } else if let Some(kind) = structured {
                 message.payload_type = kind.into();
                 message.extraction_status = "available".into();
@@ -1257,6 +1253,39 @@ pub(crate) fn protected_temporary_kind(message: &wa::Message) -> Option<&'static
     } else {
         None
     }
+}
+
+// @story foundation:UserStory_1796129943147
+// @ac foundation:AcceptanceCriterion_1797335080221
+// Only ordinary readable text is retained. View-once, including nested
+// wrappers and explicit media/text flags, must remain restricted.
+pub(crate) fn retained_ephemeral_text(message: &wa::Message) -> Option<&str> {
+    if protected_temporary_kind(message) != Some("ephemeralMessage") {
+        return None;
+    }
+    let base = message.get_base_message();
+    if base.conversation.is_some() || base.extended_text_message.is_set() {
+        base.text_content().filter(|text| !text.trim().is_empty())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn apply_temporary_message(
+    message: &mut store::IncomingWhatsAppMessage,
+    source: &wa::Message,
+    kind: &str,
+) {
+    message.payload_type = kind.into();
+    if let Some(text) = retained_ephemeral_text(source) {
+        message.content = text.to_owned();
+        message.extraction_status = "available".into();
+    } else {
+        message.content.clear();
+        message.extraction_status = "restricted".into();
+    }
+    message.media = None;
+    message.media_type = None;
 }
 
 pub(crate) fn supported_structured_message(message: &wa::Message) -> Option<&'static str> {
