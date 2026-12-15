@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::{watch, Mutex as AsyncMutex};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::imap::extractor::{store_email, ParsedAttachment, ParsedEmail};
@@ -86,9 +88,36 @@ pub async fn start_account_sync(app: AppHandle, account_iri: String) {
     spawn_account_sync(executor, app, account);
 }
 
+// @story foundation:UserStory_1776972953892
+// @ac foundation:AcceptanceCriterion_1780781149918
+#[derive(Default)]
+struct AccountWorkers {
+    entries: Mutex<HashMap<String, (watch::Sender<bool>, Arc<AsyncMutex<()>>)>>,
+}
+
+impl AccountWorkers {
+    fn replace(&self, iri: &str) -> (watch::Receiver<bool>, Arc<AsyncMutex<()>>) {
+        let mut entries = self.entries.lock().unwrap();
+        let gate = entries.get(iri).map(|(_, gate)| gate.clone())
+            .unwrap_or_else(|| Arc::new(AsyncMutex::new(())));
+        if let Some((previous, _)) = entries.remove(iri) {
+            let _ = previous.send(true);
+        }
+        let (sender, receiver) = watch::channel(false);
+        entries.insert(iri.to_string(), (sender, gate.clone()));
+        (receiver, gate)
+    }
+}
+
 fn spawn_account_sync(executor: DbExecutor, app: AppHandle, account: AccountConfig) {
+    static WORKERS: OnceLock<AccountWorkers> = OnceLock::new();
+    let (cancel, gate) = WORKERS.get_or_init(AccountWorkers::default).replace(&account.iri);
     tauri::async_runtime::spawn(async move {
-        run_account_loop(executor, app, account).await;
+        // Wait for any in-flight sync/IDLE to finish before starting the replacement.
+        let _guard = gate.lock().await;
+        if !*cancel.borrow() {
+            run_account_loop(executor, app, account, cancel).await;
+        }
     });
 }
 
@@ -97,11 +126,12 @@ fn spawn_account_sync(executor: DbExecutor, app: AppHandle, account: AccountConf
 // @ac foundation:AcceptanceCriterion_1780781150164
 // @ac foundation:AcceptanceCriterion_1780781150205
 // @ac foundation:AcceptanceCriterion_1780781150286
-async fn run_account_loop(executor: DbExecutor, app: AppHandle, account: AccountConfig) {
+async fn run_account_loop(executor: DbExecutor, app: AppHandle, account: AccountConfig, mut cancel: watch::Receiver<bool>) {
     const BACKOFFS: [u64; 3] = [5, 30, 120];
     let mut failure_count: usize = 0;
 
     loop {
+        if *cancel.borrow() { return; }
         let _ = app.emit(
             "imap-sync-started",
             serde_json::json!({
@@ -216,7 +246,8 @@ async fn run_account_loop(executor: DbExecutor, app: AppHandle, account: Account
 
                 // After delivering emails, wait for server push notification before fetching again.
                 let account_for_idle = account.clone();
-                tokio::task::spawn_blocking(move || idle_wait_blocking(&account_for_idle))
+                let cancel_for_idle = cancel.clone();
+                tokio::task::spawn_blocking(move || idle_wait_blocking(&account_for_idle, &cancel_for_idle))
                     .await
                     .ok();
             }
@@ -253,10 +284,10 @@ async fn run_account_loop(executor: DbExecutor, app: AppHandle, account: Account
                         account.iri, msg
                     ));
                     let wait = (account.sync_interval_minutes.max(1) * 60) as u64;
-                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    tokio::select! { _ = tokio::time::sleep(Duration::from_secs(wait)) => {}, _ = cancel.changed() => return }
                 } else {
                     let wait = BACKOFFS[(failure_count.saturating_sub(1)).min(2)];
-                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    tokio::select! { _ = tokio::time::sleep(Duration::from_secs(wait)) => {}, _ = cancel.changed() => return }
                 }
             }
         }
@@ -427,11 +458,11 @@ fn mark_seen_blocking(account: &AccountConfig, seen_uids: HashMap<String, Vec<u3
     }
 }
 
-fn idle_wait_blocking(account: &AccountConfig) {
+fn idle_wait_blocking(account: &AccountConfig, cancel: &watch::Receiver<bool>) {
     let result = if account.use_tls {
-        idle_tls(account)
+        idle_tls(account, cancel)
     } else {
-        idle_plain(account)
+        idle_plain(account, cancel)
     };
     if let Err(e) = result {
         crate::imap::log_error(&format!("IMAP IDLE error for {}: {}", account.iri, e));
@@ -547,7 +578,7 @@ fn mark_seen_in_session<T: Read + Write>(
     Ok(())
 }
 
-fn idle_tls(account: &AccountConfig) -> Result<(), String> {
+fn idle_tls(account: &AccountConfig, cancel: &watch::Receiver<bool>) -> Result<(), String> {
     let tcp = tcp_connect(&account.host, account.port)?;
     tcp.set_read_timeout(Some(Duration::from_secs(IDLE_TCP_READ_TIMEOUT_SECS)))
         .ok();
@@ -561,14 +592,22 @@ fn idle_tls(account: &AccountConfig) -> Result<(), String> {
         .login(&account.username, &account.password)
         .map_err(|(e, _)| format!("login: {}", e))?;
     session.select("INBOX").map_err(|e| e.to_string())?;
-    let _ = session
-        .idle()
-        .wait_while(imap::extensions::idle::stop_on_any);
+    while !*cancel.borrow() {
+        let outcome = session
+            .idle()
+            .timeout(Duration::from_secs(5))
+            .keepalive(false)
+            .wait_while(imap::extensions::idle::stop_on_any)
+            .map_err(|e| e.to_string())?;
+        if !matches!(outcome, imap::extensions::idle::WaitOutcome::TimedOut) {
+            break;
+        }
+    }
     session.logout().ok();
     Ok(())
 }
 
-fn idle_plain(account: &AccountConfig) -> Result<(), String> {
+fn idle_plain(account: &AccountConfig, cancel: &watch::Receiver<bool>) -> Result<(), String> {
     let tcp = tcp_connect(&account.host, account.port)?;
     tcp.set_read_timeout(Some(Duration::from_secs(IDLE_TCP_READ_TIMEOUT_SECS)))
         .ok();
@@ -578,9 +617,17 @@ fn idle_plain(account: &AccountConfig) -> Result<(), String> {
         .login(&account.username, &account.password)
         .map_err(|(e, _)| format!("login: {}", e))?;
     session.select("INBOX").map_err(|e| e.to_string())?;
-    let _ = session
-        .idle()
-        .wait_while(imap::extensions::idle::stop_on_any);
+    while !*cancel.borrow() {
+        let outcome = session
+            .idle()
+            .timeout(Duration::from_secs(5))
+            .keepalive(false)
+            .wait_while(imap::extensions::idle::stop_on_any)
+            .map_err(|e| e.to_string())?;
+        if !matches!(outcome, imap::extensions::idle::WaitOutcome::TimedOut) {
+            break;
+        }
+    }
     session.logout().ok();
     Ok(())
 }
@@ -1220,5 +1267,23 @@ JVBERi0xLjQK\r\n\
             "the pdf attachment must still be collected"
         );
         assert_eq!(parsed.attachments[0].file_name, "doc.pdf");
+    }
+}
+
+#[cfg(test)]
+mod worker_replacement_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn replacement_waits_for_old_simulated_idle_connection() {
+        let workers = AccountWorkers::default();
+        let (old, gate) = workers.replace("test-account");
+        let old_connection = gate.lock().await;
+        let (new, replacement_gate) = workers.replace("test-account");
+        assert!(*old.borrow());
+        assert!(!*new.borrow());
+        assert!(replacement_gate.try_lock().is_err());
+        drop(old_connection);
+        assert!(replacement_gate.try_lock().is_ok());
     }
 }
