@@ -461,12 +461,7 @@ fn get_automation_tool(conn: &rusqlite::Connection, args: &Value) -> ToolResult 
     lines.push("## Sequence Flows".to_string());
 
     for edge in &graph.edges {
-        let condition = edge
-            .condition_expression
-            .as_deref()
-            .map(|c| format!(" [if: {}]", c))
-            .unwrap_or_default();
-        lines.push(format!("- {} → {}{}", edge.source, edge.target, condition));
+        lines.push(format_automation_edge(edge));
     }
 
     ToolResult {
@@ -474,6 +469,31 @@ fn get_automation_tool(conn: &rusqlite::Connection, args: &Value) -> ToolResult 
         result: Some(Value::String(lines.join("\n"))),
         error: None,
         concept: None,
+    }
+}
+
+fn format_automation_edge(edge: &crate::commands::automation::AutomationGraphEdge) -> String {
+        let condition = edge
+            .condition_expression
+            .as_deref()
+            .map(|c| format!(" [if: {}]", c))
+            .unwrap_or_default();
+        format!("- {} → {}{}", edge.source, edge.target, condition) +
+            if edge.source_handle.as_deref() == Some("error") { " [on error]" } else { "" }
+}
+
+#[cfg(test)]
+mod automation_edge_format_tests {
+    use super::*;
+    #[test]
+    fn distinguishes_normal_and_error_routes() {
+        let mut edge = crate::commands::automation::AutomationGraphEdge {
+            id: "test".into(), source: "a".into(), target: "b".into(),
+            label: None, condition_expression: Some("ready".into()), source_handle: None,
+        };
+        assert_eq!(format_automation_edge(&edge), "- a → b [if: ready]");
+        edge.source_handle = Some("error".into());
+        assert_eq!(format_automation_edge(&edge), "- a → b [if: ready] [on error]");
     }
 }
 
