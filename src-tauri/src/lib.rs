@@ -161,6 +161,7 @@ pub fn run() {
             commands::whatsapp__get_hub_snapshot,
             commands::whatsapp__get_hub_snapshot_tx,
             commands::whatsapp__get_hub_conversations_page,
+            commands::whatsapp__get_hub_conversations_basic,
             commands::whatsapp__get_hub_profile_images,
             commands::whatsapp__get_conversation_identities,
             commands::whatsapp__get_group_member_names,

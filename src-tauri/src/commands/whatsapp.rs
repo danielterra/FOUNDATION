@@ -5161,6 +5161,59 @@ fn whatsapp_hub_next_projected_cursor(
     })
 }
 
+// @story foundation:UserStory_1796183479866
+// @ac foundation:AcceptanceCriterion_1796129962904
+fn whatsapp_hub_conversations_basic_read(
+    conn: &crate::owl::Connection,
+    snapshot_tx: i64,
+    after: Option<WhatsAppHubCursor>,
+    limit: Option<usize>,
+) -> Result<String, String> {
+    let started = Instant::now();
+    let page = whatsapp_hub_relation_page(
+        conn, "foundation:whatsappConversationSession", "foundation:WhatsAppConversation",
+        "foundation:whatsappConversationLastActivity", snapshot_tx, after, limit,
+        &[
+            crate::owl::RelatedCollectionField { key: "label".into(), predicate: "rdfs:label".into(), kind: crate::owl::RelatedCollectionFieldKind::Literal },
+            crate::owl::RelatedCollectionField { key: "coverage".into(), predicate: "foundation:whatsappHistoryCoverageState".into(), kind: crate::owl::RelatedCollectionFieldKind::Literal },
+        ],
+    )?;
+    let response = WhatsAppHubPage {
+        items: page.items.iter().map(|item| WhatsAppHubConversation {
+            iri: item.related_entity_iri.clone(),
+            label: related_literal(item, "label").unwrap_or_else(|| "Conversa do WhatsApp".into()),
+            imported_message_count: None,
+            last_activity_at: Some(item.sort_value.clone()),
+            history_coverage_state: related_literal(item, "coverage"),
+            latest_message: None,
+        }).collect(),
+        next_cursor: whatsapp_hub_next_projected_cursor(&page),
+        has_more: page.has_more,
+        total_count: page.total_count,
+        snapshot_tx,
+    };
+    crate::diagnostics::log_backend("info", &format!(
+        "[WHATSAPP_HUB] conversations_basic snapshot_tx={} rows={} elapsed_ms={}",
+        snapshot_tx, response.items.len(), started.elapsed().as_millis()
+    ));
+    serde_json::to_string(&response).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(non_snake_case)]
+// @story foundation:UserStory_1796183479866
+// @ac foundation:AcceptanceCriterion_1796129962904
+pub async fn whatsapp__get_hub_conversations_basic(
+    snapshot_tx: Option<i64>,
+    after: Option<WhatsAppHubCursor>,
+    limit: Option<usize>,
+    executor: State<'_, DbExecutor>,
+) -> Result<String, String> {
+    executor.read(move |conn| crate::owl::with_read_snapshot(conn, |conn, current_tx| {
+        whatsapp_hub_conversations_basic_read(conn, snapshot_tx.unwrap_or(current_tx), after, limit)
+    })).await
+}
+
 pub(crate) fn whatsapp_hub_conversations_page_read(
     conn: &crate::owl::Connection,
     snapshot_tx: Option<i64>,
@@ -15437,6 +15490,42 @@ mod tests {
         assert!(is_audio_sticker_mime(" AUDIO/MP4 "));
         assert!(!is_audio_sticker_mime("image/webp"));
         assert!(!is_audio_sticker_mime("application/octet-stream"));
+    }
+
+    #[test]
+    fn hub_basic_page_preserves_order_cursor_and_snapshot_without_preview() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut conn = foundation_core::eavto::initialize_db(&directory.path().join("basic.sqlite")).unwrap();
+        let iri = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Iri(v.into()));
+        let lit = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Literal {
+            value: v.into(), datatype: Some("xsd:string".into()), language: None,
+        });
+        let mut rows = Vec::new();
+        for i in 0..3 {
+            let conversation = format!("test:c{i}");
+            rows.extend([
+                iri(&conversation, "rdf:type", "foundation:WhatsAppConversation"),
+                iri(&conversation, "foundation:whatsappConversationSession", crate::core_ontology::whatsapp::SESSION_IRI),
+                lit(&conversation, "rdfs:label", "Synthetic"),
+                lit(&conversation, "foundation:whatsappConversationLastActivity", "2026-01-01T00:00:00Z"),
+            ]);
+        }
+        crate::eavto::store::assert_triples(&mut conn, &rows, "fixture").unwrap();
+        crate::owl::with_read_snapshot(&conn, |conn, tx| {
+            let first: serde_json::Value = serde_json::from_str(
+                &super::whatsapp_hub_conversations_basic_read(conn, tx, None, Some(2))?
+            ).unwrap();
+            assert_eq!(first["items"].as_array().unwrap().len(), 2);
+            assert!(first["items"][0]["latestMessage"].is_null());
+            let cursor = serde_json::from_value(first["nextCursor"].clone()).unwrap();
+            let second: serde_json::Value = serde_json::from_str(
+                &super::whatsapp_hub_conversations_basic_read(conn, tx, Some(cursor), Some(2))?
+            ).unwrap();
+            assert_eq!(second["items"].as_array().unwrap().len(), 1);
+            assert_eq!(first["snapshotTx"], second["snapshotTx"]);
+            assert_ne!(first["items"][1]["iri"], second["items"][0]["iri"]);
+            Ok(())
+        }).unwrap();
     }
 
     #[test]

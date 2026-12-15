@@ -17,6 +17,25 @@ export function readWhatsAppHubPage<T>(read: HubRead, kind: 'conversations' | 's
   return read(command, { limit, snapshotTx }, snapshotTx != null);
 }
 
+// Deliver the basic page independently of the expensive message projection.
+export async function loadWhatsAppConversationPage<T>(
+  read: HubRead, args: Record<string, unknown>,
+  applyBasic: (page: T) => void, applyEnrichment: (page: T) => void,
+  onEnrichmentError: () => void, isCurrent: () => boolean,
+): Promise<void> {
+  const basic = await read<T>('whatsapp__get_hub_conversations_basic', args, args.snapshotTx != null);
+  if (!isCurrent()) return;
+  applyBasic(basic);
+  try {
+    const page = (typeof basic === 'string' ? JSON.parse(basic) : basic) as { snapshotTx: number };
+    if (!Number.isSafeInteger(page.snapshotTx)) throw new Error('Invalid conversation snapshot');
+    const enriched = await read<T>('whatsapp__get_hub_conversations_page', { ...args, snapshotTx: page.snapshotTx }, true);
+    if (isCurrent()) applyEnrichment(enriched);
+  } catch {
+    if (isCurrent()) onEnrichmentError();
+  }
+}
+
 // The exact summary may include calculated properties. Start both pages from
 // the independently acquired snapshot before awaiting that summary.
 export async function loadWhatsAppHubData<T>(

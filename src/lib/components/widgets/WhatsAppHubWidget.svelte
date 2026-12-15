@@ -7,7 +7,7 @@
   import { Button } from '#lib/components/ui/button';
   import WidgetContainer from './WidgetContainer.svelte';
   import { invokeHubRead } from '#lib/ontologyReadRequests';
-  import { readWhatsAppHubSnapshot, readWhatsAppHubPage, loadWhatsAppHubData, loadWhatsAppHubPages } from '#lib/whatsappHubLoading';
+  import { readWhatsAppHubSnapshot, readWhatsAppHubPage, loadWhatsAppHubData, loadWhatsAppHubPages, loadWhatsAppConversationPage } from '#lib/whatsappHubLoading';
   import { whatsappStatusPresentation } from '#lib/whatsappStatusPresentation';
   import { createWhatsAppIdentityLoader, identityLabel, type WhatsAppConversationIdentity } from '#lib/whatsappConversationIdentities';
   import { mergeWhatsAppImportProgress, whatsappImportPresentation } from '#lib/whatsappImportPresentation';
@@ -55,6 +55,7 @@
     latestMessage?: { senderLabel?: string | null; preview?: string | null; timestamp?: string | null } | null;
     lastActivityAt?: string | null;
     historyCoverageState?: string | null;
+    previewState?: 'pending' | 'error' | 'ready';
   };
 
   type StatusSummary = {
@@ -349,20 +350,7 @@
 
   async function loadFirstConversationPage(requestGeneration: number, snapshotTx: number | null) {
     try {
-      const page = parseResult<Page<ConversationSummary>>(await readWhatsAppHubPage<unknown>(
-        (command, args, cache) => invokeHubRead(command, args, cache, INITIAL_LOAD_TIMEOUT_MS),
-        'conversations', PAGE_SIZE, snapshotTx
-      ));
-      if (!mounted || requestGeneration !== generation) return;
-      conversationSnapshotTx = page.snapshotTx;
-      conversations = page.items ?? [];
-      identityLoader.setTargets(conversations.map(item => item.iri));
-      profileImages = {};
-      void loadProfileImages(conversations, requestGeneration);
-      conversationCursor = page.nextCursor ?? null;
-      conversationHasMore = Boolean(page.hasMore);
-      conversationLoadError = false;
-      conversationPageError = false;
+      await loadConversationRows(requestGeneration, { limit: PAGE_SIZE, snapshotTx }, false);
     } catch (error) {
       if (!mounted || requestGeneration !== generation) return;
       console.error('Failed to load WhatsApp conversations', error);
@@ -370,6 +358,44 @@
     } finally {
       if (mounted && requestGeneration === generation) loadingConversations = false;
     }
+  }
+
+  async function loadConversationRows(requestGeneration: number, args: Record<string, unknown>, append: boolean) {
+    const pageIris = new Set<string>();
+    await loadWhatsAppConversationPage<unknown>(
+      (command, parameters, cache) => invokeHubRead(command, parameters, cache, INITIAL_LOAD_TIMEOUT_MS),
+      args,
+      value => {
+        const page = parseResult<Page<ConversationSummary>>(value);
+        const items = (page.items ?? []).map(item => ({ ...item, previewState: 'pending' as const }));
+        for (const item of items) pageIris.add(item.iri);
+        conversationSnapshotTx = page.snapshotTx;
+        if (!append) { conversations = []; profileImages = {}; }
+        const existing = new Set(conversations.map(item => item.iri));
+        conversations = [...conversations, ...items.filter(item => !existing.has(item.iri))];
+        identityLoader.setTargets(conversations.map(item => item.iri));
+        void loadProfileImages(items, requestGeneration);
+        conversationCursor = page.nextCursor ?? null;
+        conversationHasMore = Boolean(page.hasMore);
+        conversationLoadError = false;
+        conversationPageError = false;
+        loadingConversations = false;
+        loadingMoreConversations = false;
+      },
+      value => {
+        const page = parseResult<Page<ConversationSummary>>(value);
+        if (page.snapshotTx !== conversationSnapshotTx) return;
+        const enriched = new Map((page.items ?? []).map(item => [item.iri, item]));
+        conversations = conversations.map(item => enriched.has(item.iri)
+          ? { ...item, ...enriched.get(item.iri)!, previewState: 'ready' } : item);
+      },
+      () => {
+        // Only the page whose enrichment failed is marked by its basic rows.
+        conversations = conversations.map(item => pageIris.has(item.iri) && item.previewState === 'pending'
+          ? { ...item, previewState: 'error' } : item);
+      },
+      () => mounted && requestGeneration === generation,
+    );
   }
 
   async function loadProfileImages(items: ConversationSummary[], requestGeneration: number) {
@@ -536,21 +562,11 @@
     loadingMoreConversations = true;
     conversationPageError = false;
     try {
-      const page = parseResult<Page<ConversationSummary>>(await invokeHubRead<unknown>(
-        'whatsapp__get_hub_conversations_page', {
+      await loadConversationRows(requestGeneration, {
           limit: PAGE_SIZE,
           snapshotTx: conversationSnapshotTx,
           after: { sortValue: conversationCursor.sortValue, subject: conversationCursor.subject },
-        }, conversationSnapshotTx != null
-      ));
-      if (!mounted || requestGeneration !== generation) return;
-      const existing = new Set(conversations.map(item => item.iri));
-      const added = (page.items ?? []).filter(item => !existing.has(item.iri));
-      conversations = [...conversations, ...added];
-      identityLoader.setTargets(conversations.map(item => item.iri));
-      void loadProfileImages(added, generation);
-      conversationCursor = page.nextCursor ?? null;
-      conversationHasMore = Boolean(page.hasMore);
+        }, true);
     } catch (error) {
       if (!mounted || requestGeneration !== generation) return;
       console.error('Failed to load an older WhatsApp conversation page', error);
@@ -908,7 +924,11 @@
                         <span class="conversation-main">
                           <strong title={conversationIdentities[conversation.iri] ? identityLabel(conversationIdentities[conversation.iri]) : conversation.label}>{conversationIdentities[conversation.iri] ? identityLabel(conversationIdentities[conversation.iri]) : conversation.label}</strong>
                           {#if conversationIdentities[conversation.iri]?.state === 'pending'}<span class="semantic-metadata">IDENTIFICAÇÃO PENDENTE</span>{:else if conversationIdentities[conversation.iri]?.state === 'ambiguous'}<span class="semantic-metadata">IDENTIFICAÇÃO AMBÍGUA</span>{:else if conversationIdentities[conversation.iri]?.state === 'error'}<span class="semantic-metadata">IDENTIFICAÇÃO INDISPONÍVEL</span>{/if}
-                          {#if conversation.latestMessage}
+                          {#if conversation.previewState === 'pending'}
+                            <span class="latest-message" role="status">Carregando prévia…</span>
+                          {:else if conversation.previewState === 'error'}
+                            <span class="latest-message">Prévia indisponível</span>
+                          {:else if conversation.latestMessage}
                             <span class="latest-message"><b>{conversation.latestMessage.senderLabel ?? 'Remetente não identificado'}:</b> {conversation.latestMessage.preview ?? 'Mensagem sem texto'}</span>
                           {:else}
                             <span class="latest-message">Nenhuma mensagem importada ainda</span>
