@@ -3336,7 +3336,7 @@ mod conversation_identity_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("p0.sqlite");
         let conn = fixture_db(&path);
-        let executor = crate::eavto::DbExecutor::new(conn, path);
+        let executor = crate::eavto::DbExecutor::new(conn, path.clone());
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let reader = executor.clone();
@@ -5260,14 +5260,12 @@ pub(crate) fn whatsapp_hub_conversations_page_read(
     let message_pages = if conversation_iris.is_empty() {
         Vec::new()
     } else {
-        crate::owl::get_related_projection_page(
+        crate::owl::get_current_incoming_top_one(
             conn,
             &conversation_iris,
             "foundation:whatsappMessageConversation",
-            "incoming",
             "foundation:WhatsAppMessage",
             "foundation:whatsappMessageTimestamp",
-            "desc",
             &[
                 crate::owl::RelatedProjectionField {
                     key: "content".into(),
@@ -5278,7 +5276,6 @@ pub(crate) fn whatsapp_hub_conversations_page_read(
                     predicate: "foundation:whatsappMessageTimestamp".into(),
                 },
             ],
-            1,
             snapshot_tx,
         )?
     };
@@ -15660,6 +15657,177 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn hub_preview_uses_ready_ordered_index() {
+        use foundation_core::owl::{start_current_relationship_projection_worker, OrderedRelationshipRule};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("indexed.sqlite");
+        let mut conn = foundation_core::eavto::initialize_db(&path).unwrap();
+        // Keep the disposable fixture small enough for a complete index build.
+        conn.execute_batch("DELETE FROM triples").unwrap();
+        let iri = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Iri(v.into()));
+        let lit = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Literal {
+            value: v.into(), datatype: Some("xsd:string".into()), language: None,
+        });
+        let session = crate::core_ontology::whatsapp::SESSION_IRI;
+        crate::eavto::store::assert_triples(&mut conn, &[
+            iri("test:a", "rdf:type", "foundation:WhatsAppConversation"),
+            iri("test:b", "rdf:type", "foundation:WhatsAppConversation"),
+            iri("test:a", "foundation:whatsappConversationSession", session),
+            iri("test:b", "foundation:whatsappConversationSession", session),
+            lit("test:a", "foundation:whatsappConversationLastActivity", "2026-01-02T00:00:00Z"),
+            lit("test:b", "foundation:whatsappConversationLastActivity", "2026-01-01T00:00:00Z"),
+            iri("test:m", "rdf:type", "foundation:WhatsAppMessage"),
+            iri("test:m", "foundation:whatsappMessageConversation", "test:a"),
+            lit("test:m", "foundation:whatsappMessageTimestamp", "2026-01-01T00:00:00Z"),
+            lit("test:m", "foundation:whatsappMessageContent", "Synthetic"),
+        ], "fixture").unwrap();
+        let executor = foundation_core::eavto::DbExecutor::new(conn, path.clone());
+        start_current_relationship_projection_worker(executor.clone(), vec![OrderedRelationshipRule {
+            relation_predicate: "foundation:whatsappMessageConversation".into(),
+            related_class_iri: "foundation:WhatsAppMessage".into(),
+            order_predicate: "foundation:whatsappMessageTimestamp".into(),
+        }]);
+        let readiness = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let ready = executor.read(|conn| crate::owl::with_read_snapshot(conn, |conn, _| {
+                    Ok(crate::owl::current_relationship_projections_ready(conn))
+                })).await.unwrap();
+                if ready { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }).await;
+        if readiness.is_err() {
+            let diagnostic = executor.read(|conn| {
+                let manifest = conn.query_row("SELECT state,generation,schema_cookie FROM current_links_manifest", [], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))).map_err(|e| e.to_string())?;
+                let cookie: i64 = conn.query_row("PRAGMA schema_version", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+                Ok(format!("{manifest:?} cookie={cookie}"))
+            }).await;
+            panic!("index not ready: {diagnostic:?}");
+        }
+        static SQL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let mut reader = crate::owl::Connection::open(&path).unwrap();
+        reader.trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT, Some(|event: rusqlite::trace::TraceEvent<'_>| {
+            if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event {
+                SQL.lock().unwrap().push(sql.to_owned());
+            }
+        })).unwrap();
+        crate::owl::with_read_snapshot(&reader, |conn, tx| {
+            SQL.lock().unwrap().clear();
+            let page = super::whatsapp_hub_conversations_page_read(conn, Some(tx), None, Some(2), "fixture")?;
+            let statements = SQL.lock().unwrap().clone();
+            assert!(statements.iter().any(|sql| sql.contains("FROM current_links_ordered INDEXED BY current_links_ordered_cover")));
+            assert!(!page.is_empty());
+            assert!(crate::owl::current_relationship_projections_ready(conn));
+            let registered: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM current_links_rules WHERE relation=?1 AND class=?2 AND ordering=?3)",
+                ["foundation:whatsappMessageConversation", "foundation:WhatsAppMessage", "foundation:whatsappMessageTimestamp"], |r| r.get(0)
+            ).unwrap();
+            assert!(registered);
+            let plan: String = conn.query_row(
+                "EXPLAIN QUERY PLAN SELECT subject FROM current_links_ordered INDEXED BY current_links_ordered_cover WHERE generation=1 AND relation=?1 AND class=?2 AND ordering=?3 AND target=?4 ORDER BY sort DESC,subject ASC LIMIT 1",
+                ["foundation:whatsappMessageConversation", "foundation:WhatsAppMessage", "foundation:whatsappMessageTimestamp", "test:a"], |r| r.get(3)
+            ).unwrap();
+            assert!(plan.contains("current_links_ordered_cover"));
+            let parents = vec!["test:a".into(), "test:b".into()];
+            let fields = [crate::owl::RelatedProjectionField { key: "content".into(), predicate: "foundation:whatsappMessageContent".into() }];
+            let indexed = crate::owl::get_current_incoming_top_one(conn, &parents, "foundation:whatsappMessageConversation", "foundation:WhatsAppMessage", "foundation:whatsappMessageTimestamp", &fields, tx)?;
+            let reference = crate::owl::get_related_projection_page(conn, &parents, "foundation:whatsappMessageConversation", "incoming", "foundation:WhatsAppMessage", "foundation:whatsappMessageTimestamp", "desc", &fields, 1, tx)?;
+            assert_eq!(indexed.len(), 1);
+            assert_eq!(indexed[0].parent_iri, reference[0].parent_iri);
+            assert_eq!(indexed[0].related_entity_iri, reference[0].related_entity_iri);
+            assert_eq!(indexed[0].fields["content"].value, reference[0].fields["content"].value);
+            let page: serde_json::Value = serde_json::from_str(&super::whatsapp_hub_conversations_page_read(conn, Some(tx), None, Some(2), "fixture")?).unwrap();
+            let items = page["items"].as_array().unwrap();
+            assert_eq!(items.iter().find(|v| v["iri"] == "test:a").unwrap()["latestMessage"]["preview"], "Synthetic");
+            assert!(items.iter().find(|v| v["iri"] == "test:b").unwrap()["latestMessage"].is_null());
+            Ok(())
+        }).unwrap();
+        let before = crate::owl::current_snapshot_tx(&reader).unwrap();
+        executor.write(move |conn| {
+            crate::owl::retract_raw_triples(conn, &[Triple::new("test:m", "foundation:whatsappMessageConversation", Object::Iri("test:a".into()))], "fixture").map_err(|e| e.to_string())?;
+            crate::eavto::store::assert_triples(conn, &[Triple::new("test:m", "foundation:whatsappMessageConversation", Object::Iri("test:b".into()))], "fixture").map_err(|e| e.to_string())?;
+            Ok(String::new())
+        }).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if executor.read(|conn| crate::owl::with_read_snapshot(conn, |conn, _| Ok(crate::owl::current_relationship_projections_ready(conn)))).await.unwrap() { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }).await.unwrap();
+        crate::owl::with_read_snapshot(&reader, |conn, tx| {
+            SQL.lock().unwrap().clear();
+            let page: serde_json::Value = serde_json::from_str(&super::whatsapp_hub_conversations_page_read(conn, Some(tx), None, Some(2), "fixture")?).unwrap();
+            assert!(SQL.lock().unwrap().iter().any(|sql| sql.contains("FROM current_links_ordered INDEXED BY current_links_ordered_cover")));
+            let items = page["items"].as_array().unwrap();
+            assert!(items.iter().find(|v| v["iri"] == "test:a").unwrap()["latestMessage"].is_null());
+            assert_eq!(items.iter().find(|v| v["iri"] == "test:b").unwrap()["latestMessage"]["preview"], "Synthetic");
+            SQL.lock().unwrap().clear();
+            let historical: serde_json::Value = serde_json::from_str(&super::whatsapp_hub_conversations_page_read(conn, Some(before), None, Some(2), "fixture")?).unwrap();
+            assert!(!SQL.lock().unwrap().iter().any(|sql| sql.contains("FROM current_links_ordered INDEXED BY current_links_ordered_cover")));
+            assert_eq!(historical["items"].as_array().unwrap().iter().find(|v| v["iri"] == "test:a").unwrap()["latestMessage"]["preview"], "Synthetic");
+            Ok(())
+        }).unwrap();
+        executor.write(|conn| {
+            foundation_core::owl::disable_current_relationship_projections(conn).map_err(|e| e.to_string())?;
+            Ok(String::new())
+        }).await.unwrap();
+        crate::owl::with_read_snapshot(&reader, |conn, tx| {
+            assert!(!crate::owl::current_relationship_projections_ready(conn));
+            SQL.lock().unwrap().clear();
+            let page: serde_json::Value = serde_json::from_str(&super::whatsapp_hub_conversations_page_read(conn, Some(tx), None, Some(2), "fixture")?).unwrap();
+            assert!(!SQL.lock().unwrap().iter().any(|sql| sql.contains("FROM current_links_ordered INDEXED BY current_links_ordered_cover")));
+            assert_eq!(page["items"].as_array().unwrap().iter().find(|v| v["iri"] == "test:b").unwrap()["latestMessage"]["preview"], "Synthetic");
+            Ok(())
+        }).unwrap();
+        reader.trace_v2(rusqlite::trace::TraceEventCodes::empty(), None::<fn(rusqlite::trace::TraceEvent<'_>)>).unwrap();
+    }
+
+    #[test]
+    fn hub_preview_respects_movement_retraction_and_historical_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = foundation_core::eavto::initialize_db(&dir.path().join("movement.sqlite")).unwrap();
+        let iri = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Iri(v.into()));
+        let lit = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Literal {
+            value: v.into(), datatype: Some("xsd:string".into()), language: None,
+        });
+        let session = crate::core_ontology::whatsapp::SESSION_IRI;
+        let relation = "foundation:whatsappMessageConversation";
+        let old_link = iri("test:m", relation, "test:a");
+        let date = lit("test:m", "foundation:whatsappMessageTimestamp", "2026-01-01T00:00:00Z");
+        crate::eavto::store::assert_triples(&mut conn, &[
+            iri("test:a", "rdf:type", "foundation:WhatsAppConversation"),
+            iri("test:b", "rdf:type", "foundation:WhatsAppConversation"),
+            iri("test:a", "foundation:whatsappConversationSession", session),
+            iri("test:b", "foundation:whatsappConversationSession", session),
+            lit("test:a", "foundation:whatsappConversationLastActivity", "2026-01-01T00:00:00Z"),
+            lit("test:b", "foundation:whatsappConversationLastActivity", "2026-01-02T00:00:00Z"),
+            iri("test:m", "rdf:type", "foundation:WhatsAppMessage"),
+            old_link.clone(), date.clone(),
+            lit("test:m", "foundation:whatsappMessageContent", "Synthetic"),
+        ], "fixture").unwrap();
+        let read = |conn: &crate::owl::Connection, tx| {
+            let json = super::whatsapp_hub_conversations_page_read(conn, Some(tx), None, Some(2), "fixture").unwrap();
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()
+        };
+        let preview = |page: &serde_json::Value, id: &str| {
+            page["items"].as_array().unwrap().iter().find(|v| v["iri"] == id).unwrap()["latestMessage"].clone()
+        };
+        let before = crate::owl::current_snapshot_tx(&conn).unwrap();
+        assert_eq!(preview(&read(&conn, before), "test:a")["preview"], "Synthetic");
+        crate::owl::retract_raw_triples(&mut conn, &[old_link], "fixture").unwrap();
+        crate::eavto::store::assert_triples(&mut conn, &[iri("test:m", relation, "test:b")], "fixture").unwrap();
+        let moved = crate::owl::current_snapshot_tx(&conn).unwrap();
+        let page = read(&conn, moved);
+        assert!(preview(&page, "test:a").is_null());
+        assert_eq!(preview(&page, "test:b")["preview"], "Synthetic");
+        assert_eq!(preview(&read(&conn, before), "test:a")["preview"], "Synthetic");
+        crate::owl::retract_raw_triples(&mut conn, &[date], "fixture").unwrap();
+        let removed = crate::owl::current_snapshot_tx(&conn).unwrap();
+        assert!(preview(&read(&conn, removed), "test:b").is_null());
+        assert_eq!(preview(&read(&conn, moved), "test:b")["preview"], "Synthetic");
+    }
+
     #[test]
     fn hub_relation_projection_preserves_incoming_relations_order_count_and_cursor() {
         let directory = tempfile::tempdir().unwrap();
@@ -15830,6 +15998,22 @@ mod tests {
         )
         .unwrap();
         let snapshot_tx = crate::owl::current_snapshot_tx(&conn).unwrap();
+        let previews = crate::owl::get_current_incoming_top_one(
+            &conn,
+            &["test:conversation-a".into(), "test:conversation-b".into()],
+            "foundation:whatsappMessageConversation",
+            "foundation:WhatsAppMessage",
+            "foundation:whatsappMessageTimestamp",
+            &[crate::owl::RelatedProjectionField {
+                key: "content".into(),
+                predicate: "foundation:whatsappMessageContent".into(),
+            }],
+            snapshot_tx,
+        ).unwrap();
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].parent_iri, "test:conversation-b");
+        assert_eq!(previews[0].related_entity_iri, "test:message-b");
+        assert_eq!(previews[0].fields["content"].value, "Latest");
         let fields = [RelatedCollectionField {
             key: "label".into(),
             predicate: "rdfs:label".into(),

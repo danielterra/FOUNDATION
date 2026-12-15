@@ -348,6 +348,20 @@ pub fn page_as_of(
     .map_err(|error| error.to_string())
 }
 
+pub fn get_current_incoming_top_one(
+    conn: &Connection,
+    parent_iris: &[String],
+    relation: &str,
+    class: &str,
+    ordering: &str,
+    fields: &[RelatedProjectionField],
+    snapshot_tx: i64,
+) -> std::result::Result<Vec<RelatedProjectionRow>, String> {
+    foundation_core::eavto::query::get_current_incoming_top_one(
+        conn, "incoming", "desc", parent_iris, relation, class, ordering, fields, snapshot_tx,
+    ).map_err(|error| error.to_string())
+}
+
 pub fn get_related_projection_page(
     conn: &Connection,
     parent_iris: &[String],
