@@ -7625,6 +7625,19 @@ fn is_current_attempt(state: &SessionState, lifecycle_id: &str) -> bool {
         && state.lifecycle_id.as_deref() == Some(lifecycle_id)
 }
 
+fn reserve_client_completion(state: &mut SessionState, lifecycle_id: &str) -> bool {
+    if !is_current_attempt(state, lifecycle_id)
+        || !(is_stale_transient_session_state(Some(&state.state)) || state.state == "connected")
+    {
+        return false;
+    }
+    state.state = "error".into();
+    state.qr_code = None;
+    state.qr_expires_at = None;
+    state.reconnect_progress = None;
+    true
+}
+
 fn may_cancel_connection(state: &str) -> bool {
     is_stale_transient_session_state(Some(state)) || state == "cancel_failed"
 }
@@ -8212,6 +8225,31 @@ impl Drop for WhatsAppReimportReset {
 }
 
 impl WhatsAppService {
+    async fn install_lifecycle(&self, attempt_id: &str) {
+        let _transition = self.reconnect_transition.lock().await;
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.lifecycle_id = Some(attempt_id.to_string());
+        state.reconnect_progress = None;
+        state.lifecycle_sequence = 0;
+    }
+
+    async fn complete_client_attempt<F, Fut>(&self, attempt_id: &str, report: F) -> Result<bool, String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), String>>,
+    {
+        let _transition = self.reconnect_transition.lock().await;
+        let reserved = reserve_client_completion(
+            &mut self.state.lock().unwrap_or_else(|error| error.into_inner()),
+            attempt_id,
+        );
+        if !reserved {
+            return Ok(false);
+        }
+        report().await?;
+        Ok(true)
+    }
+
     pub async fn restore_if_paired(
         &self,
         app: AppHandle,
@@ -8641,12 +8679,7 @@ impl WhatsAppService {
             // Reusing an active connection must not resume paused imports.
             return Ok(self.snapshot());
         }
-        {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            state.lifecycle_id = Some(attempt_id.clone());
-            state.reconnect_progress = None;
-            state.lifecycle_sequence = 0;
-        }
+        self.install_lifecycle(&attempt_id).await;
         if let Some(stale_bot) = stale_bot {
             stale_bot.shutdown().await;
         }
@@ -8861,6 +8894,8 @@ impl WhatsAppService {
                             let _ = service.transition(&app, &executor, "reconnecting").await;
                         }
                         Event::PairError(_) | Event::ConnectFailure(_) | Event::ClientOutdated(_) | Event::TemporaryBan(_) | Event::PairingQrCodesExhausted(_) => {
+                            let _transition = service.reconnect_transition.lock().await;
+                            if !is_current_attempt(&service.state.lock().unwrap_or_else(|e| e.into_inner()), &event_attempt_id) { return; }
                             crate::commands::log_backend("error", &format!("[whatsapp] lifecycle stage=terminal_failure attempt={event_attempt_id} elapsed_ms={}", attempt_started.elapsed().as_millis()));
                             crate::commands::log_backend("error", "[whatsapp] pairing or connection failed");
                             interrupt_history_sync_after_disconnect(
@@ -8870,11 +8905,7 @@ impl WhatsAppService {
                                 "A conexão caiu durante a importação; o histórico será retomado quando reconectar",
                             )
                             .await;
-                            {
-                                let _transition = service.reconnect_transition.lock().await;
-                                if !is_current_attempt(&service.state.lock().unwrap_or_else(|e| e.into_inner()), &event_attempt_id) { return; }
-                                let _ = service.transition(&app, &executor, "error").await;
-                            }
+                            let _ = service.transition(&app, &executor, "error").await;
                             let _ = history_sync_events_for_handler.send(HistorySyncPageResult {
                                 request_id: None,
                                 processed: true,
@@ -8920,6 +8951,8 @@ impl WhatsAppService {
                             });
                         }
                         Event::LoggedOut(_) => {
+                            let _transition = service.reconnect_transition.lock().await;
+                            if !is_current_attempt(&service.state.lock().unwrap_or_else(|e| e.into_inner()), &event_attempt_id) { return; }
                             crate::commands::log_backend("warn", &format!("[whatsapp] lifecycle stage=logged_out attempt={event_attempt_id} elapsed_ms={}", attempt_started.elapsed().as_millis()));
                             crate::commands::log_backend("warn", "[whatsapp] linked device was logged out");
                             interrupt_history_sync_after_disconnect(
@@ -8929,11 +8962,7 @@ impl WhatsAppService {
                                 "Sessão desconectada; o histórico será retomado após reconectar",
                             )
                             .await;
-                            {
-                                let _transition = service.reconnect_transition.lock().await;
-                                if !is_current_attempt(&service.state.lock().unwrap_or_else(|e| e.into_inner()), &event_attempt_id) { return; }
-                                let _ = service.transition(&app, &executor, "revoked").await;
-                            }
+                            let _ = service.transition(&app, &executor, "revoked").await;
                             let _ = history_sync_events_for_handler.send(HistorySyncPageResult {
                                 request_id: None,
                                 processed: true,
@@ -9114,6 +9143,7 @@ impl WhatsAppService {
             }
         };
         let receiver_service = self.clone();
+        let receiver_attempt_id = attempt_id.clone();
         let receiver_app = app.clone();
         let receiver_executor = executor.clone();
         let receiver_events = history_sync_events.clone();
@@ -9175,8 +9205,10 @@ impl WhatsAppService {
                         }
                     }
                     HistoryReceiverStep::Closed => {
+                        let _transition = receiver_service.reconnect_transition.lock().await;
                         if !*receiver_finished.borrow()
                             && !receiver_service.connecting.load(Ordering::Acquire)
+                            && is_current_attempt(&receiver_service.state.lock().unwrap_or_else(|e| e.into_inner()), &receiver_attempt_id)
                         {
                             let mut snapshot = receiver_service.snapshot().history_sync;
                             snapshot.state = "error".into();
@@ -9214,26 +9246,17 @@ impl WhatsAppService {
         let monitor_service = self.clone();
         let monitor_app = app.clone();
         let monitor_executor = executor.clone();
+        let monitor_attempt_id = attempt_id.clone();
         tauri::async_runtime::spawn(async move {
             handle.await;
             let _ = finished_tx.send(true);
-            let current_state = monitor_service.snapshot().state;
-            crate::commands::log_backend(
-                "warn",
-                &format!("[whatsapp] client task ended while session state was {current_state}"),
-            );
-            if is_stale_transient_session_state(Some(&current_state))
-                && !monitor_service.connecting.load(Ordering::Acquire)
-            {
-                if let Err(error) = monitor_service
-                    .transition(&monitor_app, &monitor_executor, "error")
-                    .await
-                {
-                    crate::commands::log_backend(
-                        "error",
-                        &format!("[whatsapp] could not persist client task failure: {error}"),
-                    );
-                }
+            if let Err(error) = monitor_service.complete_client_attempt(&monitor_attempt_id, || async {
+                monitor_service.transition(&monitor_app, &monitor_executor, "error").await
+            }).await {
+                crate::commands::log_backend(
+                    "error",
+                    &format!("[whatsapp] could not persist client task failure: {error}"),
+                );
             }
         });
         self.connecting.store(false, Ordering::Release);
@@ -13938,6 +13961,43 @@ mod tests {
             assert!(!super::may_reconnect_after_disconnect(terminal));
         }
         assert!(super::may_reconnect_after_disconnect("connected"));
+    }
+
+    #[tokio::test]
+    async fn client_completion_serializes_effects_with_attempt_replacement() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let service = WhatsAppService::default();
+        let reports = AtomicUsize::new(0);
+        service.install_lifecycle("old").await;
+        service.state.lock().unwrap().state = "reconnecting".into();
+        service.install_lifecycle("new").await;
+        service.state.lock().unwrap().state = "connected".into();
+        assert!(!service.complete_client_attempt("old", || async {
+            reports.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }).await.unwrap());
+        assert_eq!(service.snapshot().state, "connected");
+        assert_eq!(reports.load(Ordering::SeqCst), 0);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let completion = service.complete_client_attempt("new", || async {
+            reports.fetch_add(1, Ordering::SeqCst);
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+            Ok(())
+        });
+        let replacement = async {
+            entered_rx.await.unwrap();
+            assert_eq!(service.snapshot().state, "error");
+            assert!(service.reconnect_transition.try_lock().is_err());
+            let _ = release_tx.send(());
+            service.install_lifecycle("next").await;
+        };
+        let (result, ()) = tokio::join!(completion, replacement);
+        assert!(result.unwrap());
+        assert_eq!(reports.load(Ordering::SeqCst), 1);
+        assert_eq!(service.state.lock().unwrap().lifecycle_id.as_deref(), Some("next"));
+        assert!(!service.complete_client_attempt("new", || async { panic!("stale report") }).await.unwrap());
     }
     #[test]
     fn reconnect_progress_never_moves_backwards() {
