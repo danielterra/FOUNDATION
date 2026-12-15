@@ -816,8 +816,13 @@ fn classify(
     let structured = super::live_transform::supported_structured_message(message);
     let structured_text = structured.map(|_| super::structured_message_text(message));
     let content = if let Some(kind) = temporary {
+        // @story foundation:UserStory_1796129943147
+        // @ac foundation:AcceptanceCriterion_1797335080221
         recognized = message.clone();
-        Some(("", kind))
+        Some((
+            super::live_transform::retained_ephemeral_text(message).unwrap_or_default(),
+            kind,
+        ))
     } else if let Some(kind) = structured {
         recognized = message.clone();
         Some((structured_text.as_deref().unwrap_or_default(), kind))
@@ -960,7 +965,7 @@ fn classify(
                 recipient_is_conversation: group,
                 content: text.to_string(),
                 payload_type: payload_type.into(),
-                extraction_status: if temporary.is_some() {
+                extraction_status: if temporary.is_some() && text.is_empty() {
                     "restricted"
                 } else {
                     "available"
@@ -1709,12 +1714,27 @@ async fn scan_supported(
                     if phone_index.is_none() {
                         phone_index = Some(store::history_transform_phone_index(executor).await?);
                     }
+                    // History envelopes can carry the duration outside ContextInfo.
+                    // Preserve only the reported value; never infer a deadline.
+                    let ephemeral_duration = if message.payload_type == "ephemeralMessage" {
+                        page.and_then(|page| page.message_at(&source, account))
+                            .and_then(|(info, _)| {
+                                let context_expiration = info.message.as_option()
+                                    .and_then(|source| store::supported_message_context(source).ok().flatten())
+                                    .and_then(|context| context.expiration);
+                                context_expiration.is_none().then_some(info.ephemeral_duration).flatten()
+                            })
+                            .filter(|seconds| *seconds > 0)
+                    } else {
+                        None
+                    };
                     store::persist_history_transform_message(
                         executor,
                         source,
                         message,
                         reactions,
                         poll_votes,
+                        ephemeral_duration,
                         phone_index.clone().unwrap_or_default(),
                     )
                     .await
@@ -2012,6 +2032,122 @@ mod temporary_preview_tests {
             ..Default::default()
         });
         assert!(temporary_history_preview(&info, chat, 1_059).is_none());
+    }
+
+    #[test]
+    fn temporary_history_classification_retains_readable_text_but_not_view_once() {
+        let chat = "15557654321@s.whatsapp.net";
+        let text = wa::Message {
+            conversation: Some("Texto sintético".into()),
+            ..Default::default()
+        };
+        let wrap = |message| {
+            MessageField::some(FutureProofMessage {
+                message: MessageField::some(message),
+                ..Default::default()
+            })
+        };
+        let mut info = wa::WebMessageInfo {
+            key: MessageField::some(wa::MessageKey {
+                remote_jid: Some(chat.into()),
+                id: Some("temporary-fixture".into()),
+                from_me: Some(false),
+                ..Default::default()
+            }),
+            message_timestamp: Some(1_000),
+            ephemeral_start_timestamp: Some(1_000),
+            ephemeral_duration: Some(60),
+            ephemeral_expiration_timestamp: Some(1_060),
+            message: MessageField::some(wa::Message {
+                ephemeral_message: wrap(text.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let Some(Action::Message(message, _, _)) =
+            classify(&info, chat, "raw-record", "/2:1/2:1", "15557654321")
+        else {
+            panic!("temporary message should be classified");
+        };
+        assert_eq!(message.payload_type, "ephemeralMessage");
+        assert_eq!(message.extraction_status, "available");
+        assert_eq!(message.content, "Texto sintético");
+        // Expiry controls the transient preview, not the retained text.
+        let Some(Action::Message(expired, _, _)) =
+            classify(&info, chat, "raw-record", "/2:1/2:1", "15557654321")
+        else {
+            panic!("expired message should remain classified");
+        };
+        assert_eq!(expired.content, "Texto sintético");
+        assert!(temporary_history_preview(&info, chat, 2_000).is_none());
+        assert!(temporary_history_preview(&info, chat, 1_059).is_some());
+        assert!(temporary_history_preview(&info, chat, 1_060).is_none());
+
+        info.message = MessageField::some(wa::Message {
+            view_once_message: wrap(text),
+            ..Default::default()
+        });
+        let Some(Action::Message(message, _, _)) =
+            classify(&info, chat, "raw-record", "/2:1/2:1", "15557654321")
+        else {
+            panic!("view-once message should be classified");
+        };
+        assert_eq!(message.payload_type, "viewOnceMessage");
+        assert_eq!(message.extraction_status, "restricted");
+        assert!(message.content.is_empty());
+        assert!(temporary_history_preview(&info, chat, 1_059).is_none());
+
+        info.message = MessageField::some(wa::Message {
+            ephemeral_message: wrap(wa::Message {
+                view_once_message: wrap(wa::Message {
+                    conversation: Some("Não exibir".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let Some(Action::Message(message, _, _)) =
+            classify(&info, chat, "raw-record", "/2:1/2:1", "15557654321")
+        else {
+            panic!("nested view-once message should be classified");
+        };
+        assert_eq!(message.payload_type, "viewOnceMessage");
+        assert!(message.content.is_empty());
+        assert_eq!(message.extraction_status, "restricted");
+        assert!(temporary_history_preview(&info, chat, 1_059).is_none());
+        let mut live = message;
+        live.content = "Não exibir".into();
+        super::super::live_transform::apply_temporary_message(
+            &mut live, info.message.as_option().unwrap(), "viewOnceMessage"
+        );
+        assert!(live.content.is_empty());
+        assert_eq!(live.extraction_status, "restricted");
+
+        info.message = MessageField::some(wa::Message {
+            conversation: Some("Texto comum".into()),
+            ..Default::default()
+        });
+        let Some(Action::Message(message, _, _)) =
+            classify(&info, chat, "raw-record", "/2:1/2:1", "15557654321")
+        else {
+            panic!("ordinary message should be classified");
+        };
+        assert_eq!(message.content, "Texto comum");
+        assert_eq!(message.extraction_status, "available");
+
+        info.message = MessageField::some(wa::Message {
+            protocol_message: MessageField::some(wa::message::ProtocolMessage {
+                r#type: Some(wa::message::protocol_message::Type::EPHEMERAL_SETTING),
+                ephemeral_expiration: Some(60),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(!matches!(
+            classify(&info, chat, "raw-record", "/2:1/2:1", "15557654321"),
+            Some(Action::Message(..))
+        ));
     }
 }
 
