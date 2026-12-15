@@ -394,6 +394,66 @@ fn supported_inbound_gate_content(
     true
 }
 
+// Aggregate verified RAW identities in memory only, with bounded cardinality.
+#[derive(Default)]
+struct RawIngressCounts {
+    attempts: u64,
+    verified_sets: u64,
+    events: std::collections::HashSet<String>,
+    saturated: bool,
+}
+
+impl RawIngressCounts {
+    fn record(&mut self, events: Option<&[String]>) {
+        self.attempts += 1;
+        if let Some(events) = events {
+            self.verified_sets += 1;
+            for event in events {
+                if self.events.len() < 4096 {
+                    self.events.insert(event.clone());
+                } else if !self.events.contains(event) {
+                    self.saturated = true;
+                }
+            }
+        }
+    }
+}
+
+fn record_raw_ingress_result(events: Option<&[String]>) {
+    static COUNTS: std::sync::Mutex<Option<(i64, RawIngressCounts)>> = std::sync::Mutex::new(None);
+    let window = chrono::Utc::now().timestamp().div_euclid(60);
+    let mut guard = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_some_and(|(previous, _)| *previous != window) {
+        if let Some((minute, counts)) = guard.take() {
+            crate::diagnostics::log_backend("info", &format!(
+                "[whatsapp] RAW ingress minute_utc={} attempts={} verified_sets={} failed={} distinct_raw={} lower_bound={}",
+                minute * 60, counts.attempts, counts.verified_sets,
+                counts.attempts - counts.verified_sets, counts.events.len(), counts.saturated
+            ));
+        }
+    }
+    guard.get_or_insert_with(|| (window, RawIngressCounts::default())).1.record(events);
+}
+
+#[cfg(test)]
+mod raw_ingress_count_tests {
+    use super::RawIngressCounts;
+
+    #[test]
+    fn verified_events_are_distinct_and_bounded() {
+        let mut counts = RawIngressCounts::default();
+        let events = vec!["a".to_owned(), "b".to_owned()];
+        counts.record(Some(&events));
+        counts.record(Some(&events));
+        counts.record(None);
+        assert_eq!((counts.attempts, counts.verified_sets, counts.events.len()), (3, 2, 2));
+        let many: Vec<_> = (0..4096).map(|n| format!("event-{n}")).collect();
+        counts.record(Some(&many));
+        assert_eq!(counts.events.len(), 4096);
+        assert!(counts.saturated);
+    }
+}
+
 #[async_trait::async_trait]
 impl whatsapp_rust::types::durability_hook::InboundDurabilityHook for WhatsAppInboundPersistence {
     fn atomic_raw_ingress_enabled(&self) -> bool {
@@ -422,6 +482,8 @@ impl whatsapp_rust::types::durability_hook::InboundDurabilityHook for WhatsAppIn
         Box<dyn whatsapp_rust::history_sync::RawHistoryReceiptGuard>,
         whatsapp_rust::types::durability_hook::InboundDurabilityError,
     > {
+        let mut verified_events = None;
+        let result: Result<Box<dyn whatsapp_rust::history_sync::RawHistoryReceiptGuard>, whatsapp_rust::types::durability_hook::InboundDurabilityError> = async {
         let held = lease
             .store_for(lease.identity())
             .map_err(std::io::Error::other)?;
@@ -472,7 +534,7 @@ impl whatsapp_rust::types::durability_hook::InboundDurabilityHook for WhatsAppIn
         .map_err(std::io::Error::other)?;
         let proof = crate::whatsapp_store::verify_live_raw_set(
             &self.executor,
-            events,
+            { verified_events = Some(events.clone()); events },
             scope,
             Some(evidence.stanza_record_iri.clone()),
         )
@@ -484,7 +546,10 @@ impl whatsapp_rust::types::durability_hook::InboundDurabilityHook for WhatsAppIn
             account,
             evidence: proof,
             wake: self.service.raw_wake.clone(),
-        }))
+        }) as Box<dyn whatsapp_rust::history_sync::RawHistoryReceiptGuard>)
+        }.await;
+        record_raw_ingress_result(if result.is_ok() { verified_events.as_deref() } else { None });
+        result
     }
 
     async fn on_atomic_raw_stanza(
@@ -496,6 +561,8 @@ impl whatsapp_rust::types::durability_hook::InboundDurabilityHook for WhatsAppIn
         Box<dyn whatsapp_rust::history_sync::RawHistoryReceiptGuard>,
         whatsapp_rust::types::durability_hook::InboundDurabilityError,
     > {
+        let mut verified_events = None;
+        let result: Result<Box<dyn whatsapp_rust::history_sync::RawHistoryReceiptGuard>, whatsapp_rust::types::durability_hook::InboundDurabilityError> = async {
         let held = lease
             .store_for(lease.identity())
             .map_err(std::io::Error::other)?;
@@ -545,7 +612,7 @@ impl whatsapp_rust::types::durability_hook::InboundDurabilityHook for WhatsAppIn
                 .map_err(std::io::Error::other)?,
             );
         }
-        let proof = crate::whatsapp_store::verify_live_raw_set(&self.executor, events, scope, None)
+        let proof = crate::whatsapp_store::verify_live_raw_set(&self.executor, { verified_events = Some(events.clone()); events }, scope, None)
             .await
             .map_err(std::io::Error::other)?;
         Ok(Box::new(LiveRawReceiptGuard {
@@ -554,7 +621,10 @@ impl whatsapp_rust::types::durability_hook::InboundDurabilityHook for WhatsAppIn
             account,
             evidence: proof,
             wake: self.service.raw_wake.clone(),
-        }))
+        }) as Box<dyn whatsapp_rust::history_sync::RawHistoryReceiptGuard>)
+        }.await;
+        record_raw_ingress_result(if result.is_ok() { verified_events.as_deref() } else { None });
+        result
     }
 
     async fn on_replay_bot_message(

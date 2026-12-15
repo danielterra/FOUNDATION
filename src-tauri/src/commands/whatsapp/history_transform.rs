@@ -26,6 +26,40 @@ const WIRE_LIMITS: Limits = Limits {
 static RAW_PROTOCOL_FAILURE_LOG_BUDGET: AtomicUsize = AtomicUsize::new(10);
 const IDLE_MIN: Duration = Duration::from_secs(5);
 const IDLE_MAX: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct LiveScanCounts {
+    attempts: usize,
+    seen: HashSet<String>,
+    saturated: bool,
+}
+
+impl LiveScanCounts {
+    fn record(&mut self, event: &str) {
+        self.attempts += 1;
+        if self.seen.len() < 4096 {
+            self.seen.insert(event.to_owned());
+        } else if !self.seen.contains(event) {
+            self.saturated = true;
+        }
+    }
+}
+
+fn record_live_scan(event: &str) {
+    static COUNTS: Mutex<Option<(i64, LiveScanCounts)>> = Mutex::new(None);
+    let minute = chrono::Utc::now().timestamp().div_euclid(60);
+    let mut guard = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_some_and(|(previous, _)| *previous != minute) {
+        if let Some((previous, counts)) = guard.take() {
+            crate::diagnostics::log_backend("info", &format!(
+                "[whatsapp] RAW live scan minute_utc={} attempts={} distinct={} distinct_lower_bound={}",
+                previous * 60, counts.attempts, counts.seen.len(), counts.saturated
+            ));
+        }
+    }
+    guard.get_or_insert_with(|| (minute, LiveScanCounts::default())).1.record(event);
+}
+
 const TRANSFORM_PAGE_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
 static LOGGED_UNCLASSIFIED_ERRORS: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
 static RAW_SAMPLE_COUNTS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
@@ -1543,6 +1577,7 @@ async fn scan_supported(
                     job,
                     settled,
                 } => {
+                    record_live_scan(&event);
                     let event_for_count = event.clone();
                     let (result, elapsed_ms) = match (settled, live.as_ref()) {
                         (true, Some((live, _))) => {
@@ -2197,5 +2232,26 @@ mod live_wake_service_tests {
         assert!(!service_live_wake(&wake, |_| async { panic!("no wake") })
             .await
             .unwrap());
+    }
+}
+
+#[cfg(test)]
+mod live_scan_count_tests {
+    use super::LiveScanCounts;
+
+    #[test]
+    fn counts_repeated_events_without_logging_identifiers() {
+        let mut counts = LiveScanCounts::default();
+        for event in ["a", "a", "b", "a"] {
+            counts.record(event);
+        }
+        assert_eq!(counts.attempts, 4);
+        assert_eq!(counts.seen.len(), 2);
+        assert!(!counts.saturated);
+        for n in 0..4096 {
+            counts.record(&format!("event-{n}"));
+        }
+        assert_eq!(counts.seen.len(), 4096);
+        assert!(counts.saturated);
     }
 }
