@@ -15743,19 +15743,21 @@ mod tests {
             assert!(items.iter().find(|v| v["iri"] == "test:b").unwrap()["latestMessage"].is_null());
             Ok(())
         }).unwrap();
-        let before = crate::owl::current_snapshot_tx(&reader).unwrap();
-        executor.write(move |conn| {
+        let historical_snapshot = crate::owl::current_snapshot_tx(&reader).unwrap();
+        executor.write(|conn| {
             crate::owl::retract_raw_triples(conn, &[Triple::new("test:m", "foundation:whatsappMessageConversation", Object::Iri("test:a".into()))], "fixture").map_err(|e| e.to_string())?;
             crate::eavto::store::assert_triples(conn, &[Triple::new("test:m", "foundation:whatsappMessageConversation", Object::Iri("test:b".into()))], "fixture").map_err(|e| e.to_string())?;
             Ok(String::new())
         }).await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        // The idle worker polls every 15 seconds. Wait for actual readiness.
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             loop {
                 if executor.read(|conn| crate::owl::with_read_snapshot(conn, |conn, _| Ok(crate::owl::current_relationship_projections_ready(conn)))).await.unwrap() { break; }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-        }).await.unwrap();
+        }).await.expect("incremental index did not become ready");
         crate::owl::with_read_snapshot(&reader, |conn, tx| {
+            assert!(crate::owl::current_relationship_projections_ready(conn));
             SQL.lock().unwrap().clear();
             let page: serde_json::Value = serde_json::from_str(&super::whatsapp_hub_conversations_page_read(conn, Some(tx), None, Some(2), "fixture")?).unwrap();
             assert!(SQL.lock().unwrap().iter().any(|sql| sql.contains("FROM current_links_ordered INDEXED BY current_links_ordered_cover")));
@@ -15763,7 +15765,7 @@ mod tests {
             assert!(items.iter().find(|v| v["iri"] == "test:a").unwrap()["latestMessage"].is_null());
             assert_eq!(items.iter().find(|v| v["iri"] == "test:b").unwrap()["latestMessage"]["preview"], "Synthetic");
             SQL.lock().unwrap().clear();
-            let historical: serde_json::Value = serde_json::from_str(&super::whatsapp_hub_conversations_page_read(conn, Some(before), None, Some(2), "fixture")?).unwrap();
+            let historical: serde_json::Value = serde_json::from_str(&super::whatsapp_hub_conversations_page_read(conn, Some(historical_snapshot), None, Some(2), "fixture")?).unwrap();
             assert!(!SQL.lock().unwrap().iter().any(|sql| sql.contains("FROM current_links_ordered INDEXED BY current_links_ordered_cover")));
             assert_eq!(historical["items"].as_array().unwrap().iter().find(|v| v["iri"] == "test:a").unwrap()["latestMessage"]["preview"], "Synthetic");
             Ok(())
