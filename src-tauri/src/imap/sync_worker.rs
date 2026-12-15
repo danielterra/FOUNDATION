@@ -140,6 +140,14 @@ async fn run_account_loop(executor: DbExecutor, app: AppHandle, account: Account
             }),
         );
 
+        // Reload configuration for every sync, including after IDLE and retries.
+        let account_iri = account.iri.clone();
+        let account = match executor.read(move |conn| {
+            load_account_configs(conn).map(|accounts| accounts.into_iter().find(|a| a.iri == account_iri))
+        }).await {
+            Ok(Some(current)) => current,
+            _ => return,
+        };
         let account_clone = account.clone();
         let result =
             tokio::task::spawn_blocking(move || sync_account_blocking(&account_clone)).await;
