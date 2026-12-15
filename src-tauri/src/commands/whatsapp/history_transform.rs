@@ -2256,3 +2256,25 @@ mod scheduling_wake_tests {
         assert!(!consume_ready_wake(&wake).await);
     }
 }
+
+#[cfg(test)]
+mod live_wake_service_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wake_runs_newest_pass_before_full_scan_finishes() {
+        let wake = tokio::sync::Notify::new();
+        let full = CaptureScan::default();
+        wake.notify_one();
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let ran_ref = &ran;
+        let progress = service_live_wake(&wake, |mut scan| async move {
+            assert!(!scan.begin_pass(false));
+            ran_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(true)
+        }).await.unwrap();
+        assert!(progress && ran.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!full.done);
+        assert!(!service_live_wake(&wake, |_| async { panic!("no wake") }).await.unwrap());
+    }
+}
