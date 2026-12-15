@@ -2094,7 +2094,81 @@ pub(crate) async fn link_live_domain_transform(
 ) -> Result<(), String> {
     // Read the protected source and retain its lease until the linkage commits.
     let source = verify_live_raw_set(executor, vec![event.clone()], scope.clone(), None).await?;
+    link_live_domain_transform_with_source(executor, event, job, scope, source).await
+}
+
+async fn link_live_domain_transform_with_source(
+    executor: &DbExecutor, event: String, job: String, scope: String, source: VerifiedLiveRawSet,
+) -> Result<(), String> {
+    link_live_domain_transform_with_validation_hook(executor, event, job, scope, source, || async {}).await
+}
+
+async fn link_live_domain_transform_with_validation_hook<F, Fut>(
+    executor: &DbExecutor, event: String, job: String, scope: String, source: VerifiedLiveRawSet,
+    before_write: F,
+) -> Result<(), String>
+where F: FnOnce() -> Fut, Fut: std::future::Future<Output = ()>,
+{
+    let backend = OntologyWhatsAppBackend::new(executor.clone());
+    let lookup_job = job.clone();
+    let lookup_scope = scope.clone();
+    let candidate = executor.read(move |conn| {
+        crate::owl::with_read_snapshot(conn, |conn, snapshot| {
+            let (_, chat, _) = validate_inbound_replay_job_iri(conn, &lookup_job)?;
+            let property = if chat == "status@broadcast" {
+                "foundation:whatsappStatusInboundBaseline"
+            } else {
+                "foundation:whatsappMessageInboundBaseline"
+            };
+            let direct = crate::owl::single_reference_candidates_page_as_of(
+                conn, property, &lookup_job, None, 2, snapshot,
+            ).map_err(|e| e.to_string())?;
+            if direct.has_more || direct.has_malformed_possible_match || !direct.candidates.is_empty() {
+                return Ok(None);
+            }
+            if crate::owl::get_iri_property(conn, &lookup_job, "foundation:whatsappInboundJobScope")
+                .map_err(|e| e.to_string())?.as_deref() != Some(lookup_scope.as_str()) {
+                return Err("Live RAW account conflict".into());
+            }
+            let identity = validate_inbound_replay_job_iri(conn, &lookup_job)?;
+            let (id, chat, sender) = &identity;
+            if chat == "status@broadcast" { return Ok(None); }
+            let mut found = Vec::new();
+            for direction in [false, true] {
+                let key = format!("{id}|{sender}|{direction}");
+                let iri = stable_iri("WhatsAppMessage", &format!("{chat}|{key}"));
+                if let Some(DomainMessageBaseline::Inbound(baseline)) =
+                    OntologyWhatsAppBackend::domain_message_baseline_at(conn, &iri, snapshot, false)?
+                {
+                if baseline.job != lookup_job {
+                    if crate::owl::get_iri_property(conn, &baseline.job, "foundation:whatsappInboundJobScope")
+                        .map_err(|e| e.to_string())?.as_deref() != Some(lookup_scope.as_str())
+                        || validate_inbound_replay_job_iri(conn, &baseline.job)? != identity {
+                        return Err("Live RAW message identity conflict".into());
+                    }
+                    found.push(baseline);
+                }
+                }
+            }
+            if found.len() > 1 { return Err("Live RAW message identity conflict".into()); }
+            Ok(found.pop())
+        })
+    }).await?;
+    // A replacement baseline is usable only when both protected, validated
+    // notifications decode to equivalent content. Keep both file leases through
+    // the writer's revision check.
+    let replacement = if let Some(baseline) = candidate {
+        let (original, mut guards) = backend.load_inbound_job_guarded_at(job.clone(), source.directory.clone()).await?;
+        let (current, current_guards) = backend.load_inbound_job_guarded_at(baseline.job.clone(), source.directory.clone()).await?;
+        guards.extend(current_guards);
+        if !equivalent_inbound_attempt_plaintexts(&original.notification, &current.notification)? {
+            return Err("Inbound attempt conflicts with historical message".into());
+        }
+        Some((baseline, guards))
+    } else { None };
+    let replacement_baseline = replacement.as_ref().map(|(baseline, _)| baseline.clone());
     let revisions = source.revision_snapshot();
+    before_write().await;
     executor
         .write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
             crate::owl::with_transaction(conn, |conn| {
@@ -2133,6 +2207,23 @@ pub(crate) async fn link_live_domain_transform(
                     conn, baseline, &job, None, 2, snapshot,
                 )
                 .map_err(|error| error.to_string())?;
+                if messages.candidates.is_empty() && !messages.has_more && !messages.has_malformed_possible_match {
+                    if let Some(replacement) = &replacement_baseline {
+                        if OntologyWhatsAppBackend::domain_message_baseline_at(
+                            conn, &replacement.message, snapshot, false,
+                        )? != Some(DomainMessageBaseline::Inbound(replacement.clone())) {
+                            return Err("Inbound domain baseline changed during validation".into());
+                        }
+                        let iri = replacement.message.as_str();
+                        let key_value = crate::owl::get_literal_property(conn, iri, key).map_err(|e| e.to_string())?;
+                        let key_matches = [false, true].iter().any(|direction| key_value.as_deref() == Some(format!("{message_id}|{sender}|{direction}").as_str()));
+                        if !key_matches || !crate::owl::is_instance_of(conn, iri, class)
+                            || crate::owl::get_iri_property(conn, iri, "foundation:whatsappMessageConversation").map_err(|e| e.to_string())?.as_deref() != Some(stable_iri("WhatsAppConversation", &chat).as_str())
+                        { return Err("Live RAW message identity conflict".into()); }
+                        crate::core_ontology::data_sync::mark_raw_transformed(conn, &event, &[iri])?;
+                        return Ok(String::new());
+                    }
+                }
                 if messages.has_more
                     || messages.has_malformed_possible_match
                     || messages.candidates.len() != 1
@@ -38426,7 +38517,7 @@ mod tests {
             .await
             .unwrap();
         let dir = directory.path().join("live-raw");
-        let stage = |id: &'static str, message: wa::Message| {
+        let stage_with_cipher = |id: &'static str, message: wa::Message, cipher: &'static [u8]| {
             let backend = backend.clone();
             let executor = executor.clone();
             let scope = scope.clone();
@@ -38438,7 +38529,7 @@ mod tests {
                         chat: chat.into(),
                         sender: chat.into(),
                     },
-                    vec![("msg", bytes::Bytes::from_static(b"staged-ciphertext"))],
+                    vec![("msg", bytes::Bytes::from_static(cipher))],
                 );
                 let receipt = backend
                     .persist_uninterpreted_for_ack_at(stanza.clone(), dir.clone(), account.into())
@@ -38527,6 +38618,9 @@ mod tests {
                 (job, raw, lease)
             }
         };
+        let stage = |id: &'static str, message: wa::Message| {
+            stage_with_cipher(id, message, b"staged-ciphertext")
+        };
 
         let id = "fixture-live-text";
         let extended = wa::Message {
@@ -38599,6 +38693,155 @@ mod tests {
         .unwrap();
         assert!(backend.is_inbound_job_complete(job).await.unwrap());
         drop(lease);
+
+        let retry_id = "fixture-live-relink";
+        let wire = wa::Message { conversation: Some("hello".into()), ..Default::default() };
+        let (first_job, first_raw, first_lease) = stage(retry_id, wire.clone()).await;
+        let fixture_message = || IncomingWhatsAppMessage {
+            conversation_key: chat.into(), conversation_name: None,
+            message_key: format!("{retry_id}|{chat}|false"), sender: chat.into(),
+            sender_identity: chat.into(), sender_name: None, sender_is_self: false,
+            direction_observed: Some(false), recipient_identity: "self".into(),
+            recipient_name: None, recipient_is_self: true, recipient_is_conversation: false,
+            content: "hello".into(), payload_type: "conversation".into(),
+            extraction_status: "available".into(), raw_payload: None,
+            timestamp_seconds: 1_800_000_000, media_type: None, media: None, origin: "live",
+        };
+        let first_baseline = backend.gate_inbound_attempts_at(
+            &client, &first_lease, crate::commands::whatsapp::live_transform::supports_text, dir.clone(),
+        ).await.unwrap();
+        persist_whatsapp_message_with_inbound_baseline(&executor, fixture_message(),
+            ReplayDomainContext { job_iri: first_job.clone(), baseline: first_baseline, stanza: None },
+            Some(directory.path()),
+        ).await.unwrap();
+        backend.complete_inbound_job(first_job.clone()).await.unwrap();
+        drop(first_lease);
+        let (second_job, second_raw, second_lease) = stage_with_cipher(retry_id, wire, b"second-ciphertext").await;
+        let second_baseline = backend.gate_inbound_attempts_at(
+            &client, &second_lease, crate::commands::whatsapp::live_transform::supports_text, dir.clone(),
+        ).await.unwrap();
+        persist_whatsapp_message_with_inbound_baseline(&executor, fixture_message(),
+            ReplayDomainContext { job_iri: second_job.clone(), baseline: second_baseline, stanza: None },
+            Some(directory.path()),
+        ).await.unwrap();
+        backend.complete_inbound_job(second_job.clone()).await.unwrap();
+        drop(second_lease);
+        let direct_source = verify_live_raw_set_at(&executor, vec![second_raw.clone()], scope.clone(), None, dir.clone()).await.unwrap();
+        link_live_domain_transform_with_source(&executor, second_raw, second_job.clone(), scope.clone(), direct_source).await.unwrap();
+        // Wrong account scope cannot produce a link, even for equal content.
+        let source = verify_live_raw_set_at(&executor, vec![first_raw.clone()], scope.clone(), None, dir.clone()).await.unwrap();
+        assert!(link_live_domain_transform_with_source(&executor, first_raw.clone(), first_job.clone(),
+            "foundation:OtherScope".into(), source).await.is_err());
+        // A different authenticated notification cannot be treated as an equivalent delivery.
+        let (conflicting_job, conflicting_raw, conflicting_lease) = stage_with_cipher(
+            retry_id, wa::Message { conversation: Some("different".into()), ..Default::default() }, b"conflicting-ciphertext",
+        ).await;
+        assert!(backend.gate_inbound_attempts_at(&client, &conflicting_lease,
+            crate::commands::whatsapp::live_transform::supports_text, dir.clone()).await.is_err());
+        // Model a previously validated/settled job with conflicting content.
+        // The link boundary must independently reject it even if the gate was bypassed.
+        let conflicting_key = executor.read({ let job = conflicting_job.clone(); move |conn| {
+            crate::owl::get_literal_property(conn, &job, "foundation:inboundJobStanzaKey")
+                .map_err(|e| e.to_string())?.ok_or("Fixture stanza missing".into())
+        }}).await.unwrap();
+        let (conflict_scope, logical, fingerprint) = inbound_attempt_parts(&conflicting_key).unwrap().unwrap();
+        let conflict_record = inbound_attempt_record_scoped(conflict_scope.as_deref().unwrap(), &logical, &fingerprint);
+        executor.write(move |conn| crate::owl::with_transaction(conn, |conn| {
+            crate::owl::Individual::new(&conflict_record).replace_property_literals(conn,
+                "foundation:inboundStanzaState", vec![history_event_text("validated")], ORIGIN).map_err(|e| e.to_string())?;
+            Ok(String::new())
+        })).await.unwrap();
+        backend.complete_inbound_job(conflicting_job.clone()).await.unwrap();
+        let source = verify_live_raw_set_at(&executor, vec![conflicting_raw.clone()], scope.clone(), None, dir.clone()).await.unwrap();
+        let conflict = link_live_domain_transform_with_source(&executor, conflicting_raw, conflicting_job.clone(), scope.clone(), source).await;
+        assert_eq!(conflict.unwrap_err(), "Inbound attempt conflicts with historical message");
+        drop(conflicting_lease);
+        assert_ne!(conflicting_job, second_job);
+        // An ambiguous direction must never select one of two candidates.
+        let ambiguous = stable_iri("WhatsAppMessage", &format!("{chat}|{retry_id}|{chat}|true"));
+        let duplicate = ambiguous.clone();
+        let duplicate_job = second_job.clone();
+        executor.write(move |conn| crate::owl::with_transaction(conn, |conn| {
+            crate::owl::Individual::new(&duplicate).assert_without_icon(conn, "foundation:WhatsAppMessage", "Fixture", ORIGIN).map_err(|e| e.to_string())?;
+            crate::owl::replace_all_property_iris(conn, &duplicate, "foundation:whatsappMessageInboundBaseline", &[&duplicate_job], ORIGIN).map_err(|e| e.to_string())?;
+            Ok(String::new())
+        })).await.unwrap();
+        let source = verify_live_raw_set_at(&executor, vec![first_raw.clone()], scope.clone(), None, dir.clone()).await.unwrap();
+        assert!(link_live_domain_transform_with_source(&executor, first_raw.clone(), first_job.clone(), scope.clone(), source).await.is_err());
+        executor.write(move |conn| {
+            crate::owl::Individual::retract(conn, &ambiguous, ORIGIN).map_err(|e| e.to_string())?;
+            Ok(String::new())
+        }).await.unwrap();
+        // A baseline changed after validation must not be linked by the writer.
+        let source = verify_live_raw_set_at(&executor, vec![first_raw.clone()], scope.clone(), None, dir.clone()).await.unwrap();
+        let changing_executor = executor.clone();
+        let changing_message = bot_message_subject(&fixture_message());
+        let raced = link_live_domain_transform_with_validation_hook(
+            &executor, first_raw.clone(), first_job.clone(), scope.clone(), source, || async move {
+                changing_executor.write(move |conn| crate::owl::with_transaction(conn, |conn| {
+                    crate::owl::replace_all_property_iris(conn, &changing_message,
+                        "foundation:whatsappMessageInboundBaseline", &[], ORIGIN).map_err(|e| e.to_string())?;
+                    Ok(String::new())
+                })).await.unwrap();
+            },
+        ).await;
+        assert_eq!(raced.unwrap_err(), "Inbound domain baseline missing or ambiguous");
+        // Restore the baseline removed by the preceding race before testing retraction.
+        let restored_message = bot_message_subject(&fixture_message());
+        let restored_job = second_job.clone();
+        executor.write(move |conn| crate::owl::with_transaction(conn, |conn| {
+            crate::owl::replace_all_property_iris(conn, &restored_message,
+                "foundation:whatsappMessageInboundBaseline", &[&restored_job], ORIGIN).map_err(|e| e.to_string())?;
+            Ok(String::new())
+        })).await.unwrap();
+        // A retracted entity must not be revived or linked using its old baseline.
+        let source = verify_live_raw_set_at(&executor, vec![first_raw.clone()], scope.clone(), None, dir.clone()).await.unwrap();
+        let retract_executor = executor.clone();
+        let retract_message = bot_message_subject(&fixture_message());
+        let hook_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_marker = hook_ran.clone();
+        let retracted = link_live_domain_transform_with_validation_hook(
+            &executor, first_raw.clone(), first_job.clone(), scope.clone(), source, || async move {
+                retract_executor.write(move |conn| crate::owl::with_transaction(conn, |conn| {
+                    crate::owl::Individual::retract(conn, &retract_message, ORIGIN).map_err(|e| e.to_string())?;
+                    Ok(String::new())
+                })).await.unwrap();
+                hook_marker.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+        ).await;
+        assert!(hook_ran.load(std::sync::atomic::Ordering::SeqCst), "retraction hook must execute");
+        assert!(retracted.is_err(), "retracted message must not be linked");
+        let raw = first_raw.clone();
+        let message = bot_message_subject(&fixture_message());
+        executor.read(move |conn| {
+            assert_eq!(crate::owl::get_iri_property(conn, &raw, "foundation:hasStatus")
+                .map_err(|e| e.to_string())?.as_deref(),
+                Some(crate::core_ontology::data_sync::STATUS_PENDING));
+            assert!(crate::owl::get_all_iri_properties(conn, &raw, "foundation:transformedInto")
+                .map_err(|e| e.to_string())?.is_empty());
+            assert!(foundation_core::eavto::query::get_retraction_tx(conn, &message)
+                .map_err(|e| e.to_string())?.is_some(), "message must remain retracted");
+            Ok(())
+        }).await.unwrap();
+        let restored_message = bot_message_subject(&fixture_message());
+        let restored_job = second_job.clone();
+        executor.write(move |conn| crate::owl::with_transaction(conn, |conn| {
+            crate::owl::Individual::restore(conn, &restored_message, ORIGIN).map_err(|e| e.to_string())?;
+            crate::owl::replace_all_property_iris(conn, &restored_message,
+                "foundation:whatsappMessageInboundBaseline", &[&restored_job], ORIGIN).map_err(|e| e.to_string())?;
+            Ok(String::new())
+        })).await.unwrap();
+        let restored_message = bot_message_subject(&fixture_message());
+        let restored_job = second_job.clone();
+        executor.write(move |conn| crate::owl::with_transaction(conn, |conn| {
+            crate::owl::replace_all_property_iris(conn, &restored_message,
+                "foundation:whatsappMessageInboundBaseline", &[&restored_job], ORIGIN).map_err(|e| e.to_string())?;
+            Ok(String::new())
+        })).await.unwrap();
+        let source = verify_live_raw_set_at(&executor, vec![first_raw.clone()], scope.clone(), None, dir.clone()).await.unwrap();
+        // The normal worker links a settled job to its RAW after replay.
+        let result = link_live_domain_transform_with_source(&executor, first_raw.clone(), first_job.clone(), scope.clone(), source).await;
+        assert!(result.is_ok(), "equivalent delivery must retain link: {result:?}");
 
         // @story foundation:UserStory_1796129943147
         // @ac foundation:AcceptanceCriterion_1797335080221
@@ -39176,7 +39419,7 @@ mod tests {
             .read(move |conn| {
                 let messages =
                     crate::owl::Class::get_instances(conn, "foundation:WhatsAppMessage").unwrap();
-                assert_eq!(messages.len(), 4);
+                assert_eq!(messages.len(), 5); // Includes the equivalent-delivery fixture.
                 assert!(messages.contains(&destination) && messages.contains(&group_destination));
                 assert_eq!(
                     crate::owl::get_iri_property(conn, &group_key_event, "foundation:hasStatus")
