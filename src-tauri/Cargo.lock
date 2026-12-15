@@ -2270,7 +2270,7 @@ dependencies = [
 [[package]]
 name = "foundation-core"
 version = "0.1.0"
-source = "git+https://github.com/danielterra/foundation-core.git?rev=df1e96b07e498351e85e6fd90593ee481c3414fe#df1e96b07e498351e85e6fd90593ee481c3414fe"
+source = "git+https://github.com/danielterra/foundation-core.git?rev=181a6f6b3ccdc5e8cb83893abbb92b84042af9b7#181a6f6b3ccdc5e8cb83893abbb92b84042af9b7"
 dependencies = [
  "chrono",
  "dirs 5.0.1",
