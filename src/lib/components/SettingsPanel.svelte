@@ -347,6 +347,20 @@
 	let imapSyncHistory = $state([]);
 	let imapHistoryAccountIri = $state(null);
 	let imapHasExistingPassword = $state(false);
+	/** @type {{ token: string, credentials: string } | null} */
+	let imapVerification = $state(null);
+	let imapTestRequest = 0;
+	function imapCredentials() {
+		return JSON.stringify([imapEditing, imapForm.host, imapForm.port, imapForm.use_tls, imapForm.username, imapForm.password]);
+	}
+	let imapVerified = $derived(imapVerification !== null && imapVerification.credentials === imapCredentials());
+	$effect(() => {
+		if (imapVerification && !imapVerified) {
+			imapVerification = null;
+			imapMessage = '';
+			imapError = false;
+		}
+	});
 
 	$effect(() => {
 		loadAll();
@@ -1044,6 +1058,10 @@
 	}
 
 	function startAddImapAccount() {
+		imapVerification = null;
+		imapTestRequest++;
+		imapTesting = false;
+		imapLoadingFolders = false;
 		imapEditing = 'new';
 		imapHasExistingPassword = false;
 		imapForm = { label: '', host: '', port: 993, use_tls: true, username: '', password: '', sync_interval_minutes: 15 };
@@ -1054,6 +1072,10 @@
 	}
 
 	function startEditImapAccount(account) {
+		imapVerification = null;
+		imapTestRequest++;
+		imapTesting = false;
+		imapLoadingFolders = false;
 		imapEditing = account.iri;
 		imapHasExistingPassword = true;
 		imapForm = {
@@ -1072,6 +1094,10 @@
 	}
 
 	function cancelImapEdit() {
+		imapVerification = null;
+		imapTestRequest++;
+		imapTesting = false;
+		imapLoadingFolders = false;
 		imapEditing = null;
 		imapHasExistingPassword = false;
 		imapAvailableFolders = [];
@@ -1089,51 +1115,68 @@
 	}
 
 	async function testImapConnection() {
+		const request = ++imapTestRequest;
+		const credentials = imapCredentials();
+		imapVerification = null;
 		imapTesting = true;
 		imapLoadingFolders = false;
 		imapMessage = '';
 		imapError = false;
 		try {
-			const msg = await invoke('imap__test_connection', {
+			const result = await invoke('imap__test_connection', {
 				host: imapForm.host,
 				port: imapForm.port,
 				useTls: imapForm.use_tls,
 				username: imapForm.username,
 				password: imapForm.password,
+				accountIri: imapEditing === 'new' ? null : imapEditing,
 			});
-			imapMessage = msg;
+			if (request !== imapTestRequest || credentials !== imapCredentials()) return;
+			imapVerification = { token: result.verificationToken, credentials };
+			imapMessage = result.message;
+			// Saved credentials are never returned to the UI for folder listing.
+			if (!imapForm.password) return;
 			imapLoadingFolders = true;
 			try {
-				imapAvailableFolders = await invoke('imap__list_folders', {
+				const folders = await invoke('imap__list_folders', {
 					host: imapForm.host,
 					port: imapForm.port,
 					useTls: imapForm.use_tls,
 					username: imapForm.username,
 					password: imapForm.password,
 				});
+				if (request !== imapTestRequest || credentials !== imapCredentials()) return;
+				imapAvailableFolders = folders;
 				if (imapSelectedFolders.length === 0) {
 					imapSelectedFolders = imapAvailableFolders.filter(f => f === 'INBOX');
 				}
 			} catch {
 				// ignore folder listing error
 			} finally {
-				imapLoadingFolders = false;
+				if (request === imapTestRequest) imapLoadingFolders = false;
 			}
 		} catch (e) {
+			if (request !== imapTestRequest || credentials !== imapCredentials()) return;
 			imapMessage = String(e);
 			imapError = true;
 		} finally {
-			imapTesting = false;
+			if (request === imapTestRequest) imapTesting = false;
 		}
 	}
 
 	async function saveImapAccount() {
+		if (!imapVerified || !imapVerification) {
+			imapMessage = 'Teste a conexão com a configuração atual antes de salvar.';
+			imapError = true;
+			return;
+		}
 		imapSaving = true;
 		imapMessage = '';
 		imapError = false;
 		try {
 			const savedIri = await invoke('imap__save_account', {
 				accountIri: imapEditing === 'new' ? null : imapEditing,
+				verificationToken: imapVerification.token,
 				input: {
 					label: imapForm.label,
 					host: imapForm.host,
@@ -1789,15 +1832,17 @@
 
 						{#if imapMessage}
 							<p class="feedback" class:error={imapError}>{imapMessage}</p>
+						{:else if !imapVerified}
+							<p class="hint">Teste a conexão para salvar a configuração atual.</p>
 						{/if}
 					</div>
 
 					<Dialog.Footer>
 						<Button variant="ghost" onclick={cancelImapEdit}>Cancelar</Button>
-						<Button variant="default" onclick={testImapConnection} disabled={imapTesting || !imapForm.host || !imapForm.username || !imapForm.password}>
+						<Button variant="default" onclick={testImapConnection} disabled={imapTesting || !imapForm.host || !imapForm.username || (!imapHasExistingPassword && !imapForm.password)}>
 							{imapTesting ? 'Testando…' : 'Testar conexão'}
 						</Button>
-						<Button variant="default" onclick={saveImapAccount} disabled={imapSaving || !imapForm.label || !imapForm.host || !imapForm.username || (!imapHasExistingPassword && !imapForm.password)}>
+						<Button variant="default" onclick={saveImapAccount} disabled={imapSaving || !imapVerified || !imapForm.label || !imapForm.host || !imapForm.username}>
 							{imapSaving ? 'Salvando…' : 'Salvar'}
 						</Button>
 					</Dialog.Footer>

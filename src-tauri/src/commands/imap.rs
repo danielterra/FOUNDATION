@@ -67,6 +67,49 @@ pub struct ImapAccountSummary {
     pub is_connected: bool,
 }
 
+// Existing credentials may be reused only for the endpoint and login they
+// were saved for. Changing the destination requires entering the password.
+fn existing_test_password(
+    conn: &Connection,
+    account: &str,
+    host: &str,
+    port: u16,
+    use_tls: bool,
+    username: &str,
+) -> Result<String, String> {
+    let literal = |property| crate::owl::get_literal_property(conn, account, property)
+        .map_err(|error| error.to_string());
+    if literal("foundation:imapHost")?.as_deref() != Some(host)
+        || literal("foundation:imapPort")?.and_then(|v| v.parse::<u16>().ok()) != Some(port)
+        || literal("foundation:imapUseTLS")?.as_deref() != Some(if use_tls { "true" } else { "false" })
+        || literal("foundation:imapUsername")?.as_deref() != Some(username)
+    {
+        return Err("Informe a senha para testar um servidor ou usuário alterado.".into());
+    }
+    let credential = crate::owl::get_iri_property(conn, account, "foundation:hasCredential")
+        .map_err(|error| error.to_string())?
+        .ok_or("Informe a senha da conta IMAP.")?;
+    crate::owl::get_literal_property(conn, &credential, "foundation:credentialValue")
+        .map_err(|error| error.to_string())?
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "Informe a senha da conta IMAP.".into())
+}
+
+// @story foundation:UserStory_1776972953845
+// @ac foundation:AcceptanceCriterion_1780781149396
+fn verify_account_test(
+    state: &crate::commands::SetupEmailVerificationState,
+    token: &str,
+    input: &ImapAccountInput,
+    password: &str,
+) -> Result<(), String> {
+    let fingerprint = crate::commands::setup_email_account_fingerprint(
+        &input.host, input.port, input.use_tls, &input.username, password,
+    );
+    state.validate(token, &input.username, &fingerprint)
+        .map_err(|_| "Teste a conexão com a configuração atual antes de salvar.".to_string())
+}
+
 #[tauri::command]
 #[allow(non_snake_case)]
 // @story foundation:UserStory_1776972953845
@@ -77,113 +120,131 @@ pub async fn imap__save_account(
     _app: AppHandle,
     account_iri: Option<String>,
     input: ImapAccountInput,
+    verification_token: String,
+    verification: State<'_, crate::commands::SetupEmailVerificationState>,
     executor: State<'_, DbExecutor>,
 ) -> Result<String, String> {
+    let verification = verification.inner().clone();
     executor
-        .write(move |conn| {
-            let ts = chrono::Utc::now().timestamp_millis();
-            let iri = account_iri.unwrap_or_else(|| format!("foundation:IMAPAccount_{}", ts));
-            let ind = Individual::new(&iri);
-
-            ind.assert(
-                conn,
-                "foundation:IMAPAccount",
-                &input.label,
-                "alternate_email",
-                "imap",
-            )
-            .map_err(|e| format!("assert: {}", e))?;
-
-            set_prop(
-                conn,
-                &iri,
-                "foundation:imapHost",
-                vec![str_lit(&input.host)],
-                "imap",
-            )?;
-            set_prop(
-                conn,
-                &iri,
-                "foundation:imapPort",
-                vec![Object::Integer(input.port as i64)],
-                "imap",
-            )?;
-            set_prop(
-                conn,
-                &iri,
-                "foundation:imapUseTLS",
-                vec![bool_lit(input.use_tls)],
-                "imap",
-            )?;
-            set_prop(
-                conn,
-                &iri,
-                "foundation:imapUsername",
-                vec![str_lit(&input.username)],
-                "imap",
-            )?;
-            set_prop(
-                conn,
-                &iri,
-                "foundation:syncInterval",
-                vec![Object::Integer(input.sync_interval_minutes)],
-                "imap",
-            )?;
-            set_prop(
-                conn,
-                &iri,
-                "foundation:hasStatus",
-                vec![Object::Iri("foundation:Pending".to_string())],
-                "imap",
-            )?;
-
-            let existing_cred =
-                crate::owl::get_iri_property(conn, &iri, "foundation:hasCredential")
-                    .ok()
-                    .flatten();
-
-            if !input.password.is_empty() {
-                if let Some(old_cred) = &existing_cred {
-                    Individual::retract(conn, old_cred, "imap").ok();
-                }
-                let cred_iri = format!("foundation:IMAPCredential_{}", ts);
-                let cred = Individual::new(&cred_iri);
-                cred.assert(
-                    conn,
-                    "foundation:UsernamePasswordCredential",
-                    &cred_iri,
-                    "vpn_key",
-                    "imap",
-                )
-                .map_err(|e| format!("credential: {}", e))?;
-                cred.add_property(
-                    conn,
-                    "foundation:credentialUsername",
-                    vec![str_lit(&input.username)],
-                    "imap",
-                )
-                .map_err(|e| format!("credentialUsername: {}", e))?;
-                cred.add_property(
-                    conn,
-                    "foundation:credentialValue",
-                    vec![str_lit(&input.password)],
-                    "imap",
-                )
-                .map_err(|e| format!("credentialValue: {}", e))?;
-                set_prop(
-                    conn,
-                    &iri,
-                    "foundation:hasCredential",
-                    vec![Object::Iri(cred_iri)],
-                    "imap",
-                )?;
-            } else if existing_cred.is_none() {
-                return Err("Password required for a new account".to_string());
-            }
-
-            Ok(iri)
-        })
+        .write(move |conn| save_account_with_verification(conn, account_iri, input, &verification_token, &verification))
         .await
+}
+
+fn save_account_with_verification(
+    conn: &mut Connection,
+    account_iri: Option<String>,
+    input: ImapAccountInput,
+    verification_token: &str,
+    verification: &crate::commands::SetupEmailVerificationState,
+) -> Result<String, String> {
+    let password = if input.password.is_empty() {
+        let account = account_iri.as_deref().ok_or("Informe a senha da conta IMAP.")?;
+        existing_test_password(conn, account, &input.host, input.port, input.use_tls, &input.username)?
+    } else {
+        input.password.clone()
+    };
+    verify_account_test(&verification, &verification_token, &input, &password)?;
+    let ts = chrono::Utc::now().timestamp_millis();
+    let iri = account_iri.unwrap_or_else(|| format!("foundation:IMAPAccount_{}", ts));
+    let ind = Individual::new(&iri);
+
+    ind.assert(
+        conn,
+        "foundation:IMAPAccount",
+        &input.label,
+        "alternate_email",
+        "imap",
+    )
+    .map_err(|e| format!("assert: {}", e))?;
+
+    set_prop(
+        conn,
+        &iri,
+        "foundation:imapHost",
+        vec![str_lit(&input.host)],
+        "imap",
+    )?;
+    set_prop(
+        conn,
+        &iri,
+        "foundation:imapPort",
+        vec![Object::Integer(input.port as i64)],
+        "imap",
+    )?;
+    set_prop(
+        conn,
+        &iri,
+        "foundation:imapUseTLS",
+        vec![bool_lit(input.use_tls)],
+        "imap",
+    )?;
+    set_prop(
+        conn,
+        &iri,
+        "foundation:imapUsername",
+        vec![str_lit(&input.username)],
+        "imap",
+    )?;
+    set_prop(
+        conn,
+        &iri,
+        "foundation:syncInterval",
+        vec![Object::Integer(input.sync_interval_minutes)],
+        "imap",
+    )?;
+    set_prop(
+        conn,
+        &iri,
+        "foundation:hasStatus",
+        vec![Object::Iri("foundation:Pending".to_string())],
+        "imap",
+    )?;
+
+    let existing_cred =
+        crate::owl::get_iri_property(conn, &iri, "foundation:hasCredential")
+            .ok()
+            .flatten();
+
+    if !input.password.is_empty() {
+        if let Some(old_cred) = &existing_cred {
+            Individual::retract(conn, old_cred, "imap").ok();
+        }
+        let cred_iri = format!("foundation:IMAPCredential_{}", ts);
+        let cred = Individual::new(&cred_iri);
+        cred.assert(
+            conn,
+            "foundation:UsernamePasswordCredential",
+            &cred_iri,
+            "vpn_key",
+            "imap",
+        )
+        .map_err(|e| format!("credential: {}", e))?;
+        cred.add_property(
+            conn,
+            "foundation:credentialUsername",
+            vec![str_lit(&input.username)],
+            "imap",
+        )
+        .map_err(|e| format!("credentialUsername: {}", e))?;
+        cred.add_property(
+            conn,
+            "foundation:credentialValue",
+            vec![str_lit(&input.password)],
+            "imap",
+        )
+        .map_err(|e| format!("credentialValue: {}", e))?;
+        set_prop(
+            conn,
+            &iri,
+            "foundation:hasCredential",
+            vec![Object::Iri(cred_iri)],
+            "imap",
+        )?;
+    } else if existing_cred.is_none() {
+        return Err("Password required for a new account".to_string());
+    }
+
+    Ok(iri)
 }
 
 #[tauri::command]
@@ -266,8 +327,17 @@ pub async fn imap__test_connection(
     use_tls: bool,
     username: String,
     password: String,
+    account_iri: Option<String>,
+    executor: State<'_, DbExecutor>,
     state: State<'_, crate::commands::SetupEmailVerificationState>,
 ) -> Result<crate::commands::SetupEmailTestResult, String> {
+    let password = if password.is_empty() {
+        let account = account_iri.ok_or("Informe a senha da conta IMAP.")?;
+        let (host, username) = (host.clone(), username.clone());
+        executor.read(move |conn| existing_test_password(conn, &account, &host, port, use_tls, &username)).await?
+    } else {
+        password
+    };
     let account_fingerprint = crate::commands::setup_email_account_fingerprint(
         &host, port, use_tls, &username, &password,
     );
@@ -319,6 +389,66 @@ pub fn connect_and_login(
         session.logout().ok();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod verification_tests {
+    use super::*;
+
+    fn input() -> ImapAccountInput {
+        ImapAccountInput {
+            label: "Fixture".into(),
+            host: "imap.example.test".into(),
+            port: 993,
+            use_tls: true,
+            username: "fixture@example.test".into(),
+            password: "synthetic-password".into(),
+            sync_interval_minutes: 15,
+        }
+    }
+
+    #[test]
+    fn saving_requires_success_for_current_configuration() {
+        let state = crate::commands::SetupEmailVerificationState::default();
+        let mut input = input();
+        let fingerprint = crate::commands::setup_email_account_fingerprint(
+            &input.host, input.port, input.use_tls, &input.username, &input.password,
+        );
+        assert!(verify_account_test(&state, "", &input, &input.password).is_err());
+        let token = state.record_success(&input.username, &fingerprint).unwrap();
+        assert!(verify_account_test(&state, &token, &input, &input.password).is_ok());
+        input.host = "other.example.test".into();
+        assert!(verify_account_test(&state, &token, &input, &input.password).is_err());
+        input.host = "imap.example.test".into();
+        input.port = 143;
+        assert!(verify_account_test(&state, &token, &input, &input.password).is_err());
+        input.port = 993;
+        input.use_tls = false;
+        assert!(verify_account_test(&state, &token, &input, &input.password).is_err());
+        input.use_tls = true;
+        input.username = "other@example.test".into();
+        assert!(verify_account_test(&state, &token, &input, &input.password).is_err());
+        input.username = "fixture@example.test".into();
+        assert!(verify_account_test(&state, &token, &input, "changed").is_err());
+    }
+
+    #[test]
+    fn save_rejects_unverified_or_changed_configuration_before_writing() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut conn = foundation_core::eavto::initialize_db(&directory.path().join("fixture.sqlite")).unwrap();
+        let state = crate::commands::SetupEmailVerificationState::default();
+        let input = input();
+        let fingerprint = crate::commands::setup_email_account_fingerprint(
+            &input.host, input.port, input.use_tls, &input.username, &input.password,
+        );
+        let token = state.record_success(&input.username, &fingerprint).unwrap();
+        assert!(save_account_with_verification(&mut conn, None, input, "invalid", &state).is_err());
+        let mut changed = self::input();
+        changed.host = "other.example.test".into();
+        assert!(save_account_with_verification(&mut conn, None, changed, &token, &state).is_err());
+        assert!(crate::owl::Class::get_instances(&conn, "foundation:IMAPAccount").unwrap().is_empty());
+        assert!(crate::owl::Class::get_instances(&conn, "foundation:UsernamePasswordCredential").unwrap().is_empty());
+    }
 }
 
 pub fn list_imap_folders(

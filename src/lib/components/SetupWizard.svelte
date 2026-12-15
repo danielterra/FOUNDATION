@@ -570,6 +570,7 @@
 		try {
 			const emailAccountIri = await invoke<string>('imap__save_account', {
 				accountIri: savedEmailAccountIri,
+				verificationToken: emailVerificationToken,
 				input: {
 					label: selectedEmailProvider?.label ?? 'E-mail',
 					host: emailHost,
