@@ -19,6 +19,9 @@ Read before managing the local app, logs, branch/release delivery, or CI configu
 - ALWAYS start the desktop app maximized to the available display bounds.
 
 ## Release and delivery
+
+- Desktop may pin only a Core revision already published to the Core remote. Verify the manifest, lockfile, and resolved dependency without local overrides; deliver Desktop to its version branch.
+- Promote Core separately through a Core pull request containing only the decoupled package. Verify compatibility and focused unit tests against current Core `main`. Merging the Core pull request requires Daniel's explicit approval.
 - ALWAYS keep CI/release builds on the configured explicit tag or manual workflow trigger; NEVER add branch-merge deployment triggers without explicit user request.
 - ALWAYS keep the dev bridge bound to loopback and the exact development origin with `.serve_assets(false)`; NEVER expose it or its asset-serving endpoint in release builds.
 - NEVER run `npm run build`; production builds use the release flow. Use Foundation MCP to inspect or change the live ontology. Generate Core's `assets/ontology.sql` from tracked Turtle with `export-sql`, then run `verify` against the reviewed allowlist using the [ontology base pipeline](../../scripts/ontology-base-pipeline/README.md).
