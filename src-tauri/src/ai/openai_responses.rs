@@ -396,6 +396,11 @@ impl OpenAIResponsesProvider {
                     let input: Value = serde_json::from_str(arguments).map_err(|error| {
                         format!("Invalid arguments for OpenAI function call '{name}' ({call_id}): {error}")
                     })?;
+                    if !input.is_object() {
+                        return Err(format!(
+                            "OpenAI function call '{name}' ({call_id}) arguments must be a JSON object"
+                        ));
+                    }
                     tool_calls.push(ToolCall {
                         id: call_id.to_string(),
                         name: name.to_string(),
@@ -829,6 +834,18 @@ mod tests {
             let error =
                 OpenAIResponsesProvider::parse_completed(&json!({"output": [call]})).unwrap_err();
             assert!(error.contains(expected), "unexpected error: {error}");
+        }
+    }
+
+    #[test]
+    fn rejects_non_object_tool_arguments() {
+        for arguments in ["null", "[]", "42", "\"text\""] {
+            let response = json!({"output": [{
+                "type": "function_call", "call_id": "call-1",
+                "name": "describe_individual", "arguments": arguments
+            }]});
+            let error = OpenAIResponsesProvider::parse_completed(&response).unwrap_err();
+            assert!(error.contains("arguments must be a JSON object"), "{error}");
         }
     }
 
