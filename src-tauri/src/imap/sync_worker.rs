@@ -143,6 +143,8 @@ async fn run_account_loop(executor: DbExecutor, app: AppHandle, account: Account
         let account_clone = account.clone();
         let result =
             tokio::task::spawn_blocking(move || sync_account_blocking(&account_clone)).await;
+        // A superseded fetch must not persist results from the previous folder selection.
+        if *cancel.borrow() { return; }
 
         match result {
             Ok(Ok(emails)) => {
@@ -591,7 +593,7 @@ fn idle_tls(account: &AccountConfig, cancel: &watch::Receiver<bool>) -> Result<(
     let mut session = imap::Client::new(tls_stream)
         .login(&account.username, &account.password)
         .map_err(|(e, _)| format!("login: {}", e))?;
-    session.select("INBOX").map_err(|e| e.to_string())?;
+    session.select(account.monitored_folders.first().map(String::as_str).unwrap_or("INBOX")).map_err(|e| e.to_string())?;
     while !*cancel.borrow() {
         let outcome = session
             .idle()
@@ -616,7 +618,7 @@ fn idle_plain(account: &AccountConfig, cancel: &watch::Receiver<bool>) -> Result
     let mut session = imap::Client::new(tcp)
         .login(&account.username, &account.password)
         .map_err(|(e, _)| format!("login: {}", e))?;
-    session.select("INBOX").map_err(|e| e.to_string())?;
+    session.select(account.monitored_folders.first().map(String::as_str).unwrap_or("INBOX")).map_err(|e| e.to_string())?;
     while !*cancel.borrow() {
         let outcome = session
             .idle()
@@ -1285,5 +1287,94 @@ mod worker_replacement_tests {
         assert!(replacement_gate.try_lock().is_err());
         drop(old_connection);
         assert!(replacement_gate.try_lock().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod simulated_idle_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    #[tokio::test]
+    async fn old_idle_session_closes_before_replacement_selects_new_folders() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (idle_tx, idle_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut selected = Vec::new();
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut output = stream.try_clone().unwrap();
+                let mut input = BufReader::new(stream);
+                output.write_all(b"* OK synthetic IMAP ready\r\n").unwrap();
+                let mut idle_tag = String::new();
+                loop {
+                    let mut line = String::new();
+                    assert!(input.read_line(&mut line).unwrap() > 0);
+                    let mut words = line.split_whitespace();
+                    let tag = words.next().unwrap();
+                    let command = words.next().unwrap_or("");
+                    match command {
+                        "LOGIN" => write!(output, "{tag} OK login\r\n").unwrap(),
+                        "SELECT" => {
+                            selected.push(words.next().unwrap().to_string());
+                            write!(output, "* 0 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\n{tag} OK select\r\n").unwrap();
+                        }
+                        "IDLE" => {
+                            idle_tag = tag.to_string();
+                            output.write_all(b"+ idling\r\n").unwrap();
+                            idle_tx.send(output.try_clone().unwrap()).unwrap();
+                        }
+                        "DONE" => unreachable!(),
+                        _ if command == "LOGOUT" => {
+                            write!(output, "* BYE logout\r\n{tag} OK logout\r\n").unwrap();
+                            break;
+                        }
+                        _ => panic!("unexpected command {command} {idle_tag}"),
+                    }
+                    if tag == "DONE" { unreachable!() }
+                    // DONE is untagged and is handled by the next read below.
+                    if command == "IDLE" {
+                        let mut done = String::new();
+                        input.read_line(&mut done).unwrap();
+                        assert_eq!(done.trim(), "DONE");
+                        write!(output, "{idle_tag} OK idle ended\r\n").unwrap();
+                    }
+                }
+            }
+            selected
+        });
+        let workers = AccountWorkers::default();
+        let (old_cancel, gate) = workers.replace("test");
+        let account = AccountConfig { iri: "test".into(), host: "127.0.0.1".into(), port, use_tls: false,
+            username: "test".into(), password: "test".into(), sync_interval_minutes: 1,
+            monitored_folders: vec!["Old".into()] };
+        let old_account = account.clone();
+        let old_gate = gate.clone();
+        let old = tokio::task::spawn_blocking(move || {
+            let runtime = tokio::runtime::Handle::current();
+            let _guard = runtime.block_on(old_gate.lock());
+            idle_plain(&old_account, &old_cancel).unwrap();
+        });
+        let mut wake_old = idle_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (new_cancel, new_gate) = workers.replace("test");
+        assert!(new_gate.try_lock().is_err());
+        wake_old.write_all(b"* 1 EXISTS\r\n").unwrap();
+        old.await.unwrap();
+        let mut new_account = account;
+        new_account.monitored_folders = vec!["New".into()];
+        let new = tokio::task::spawn_blocking(move || {
+            let runtime = tokio::runtime::Handle::current();
+            let _guard = runtime.block_on(new_gate.lock());
+            assert!(!*new_cancel.borrow());
+            idle_plain(&new_account, &new_cancel).unwrap();
+        });
+        let mut wake_new = idle_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        wake_new.write_all(b"* 1 EXISTS\r\n").unwrap();
+        new.await.unwrap();
+        assert_eq!(server.join().unwrap(), vec!["\"Old\"", "\"New\""]);
     }
 }
