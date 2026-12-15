@@ -146,31 +146,6 @@ pub async fn run_conversation_loop(
         ),
     );
 
-    // Compaction: if over threshold, run it and reload so the model sees the summary.
-    let compaction_threshold = (agent_config.max_tokens as f64 * 0.80) as usize;
-    if cached_tokens >= compaction_threshold {
-        super::compaction::run_compaction_if_needed(
-            executor.clone(),
-            app.clone(),
-            conversation_id.to_string(),
-            super::compaction::CompactionConfig::from_agent_config(agent_config),
-            cached_tokens,
-        )
-        .await;
-        let (new_history, new_tokens) =
-            load_conversation_history(executor, conversation_id, agent_config.max_tokens).await?;
-        cached_history = new_history;
-        cached_tokens = new_tokens;
-        log_backend(
-            "info",
-            &format!(
-                "[ENGINE] Post-compaction history: msgs={} tokens={}",
-                cached_history.len(),
-                cached_tokens
-            ),
-        );
-    }
-
     let mut iter_start = std::time::Instant::now();
 
     'main: loop {
@@ -745,6 +720,12 @@ pub async fn run_conversation_loop(
         .unwrap_or_else(|e| log_backend("warn", &format!("[ENGINE] Trace save failed: {}", e)));
     }
 
+    if loop_error.is_none() && termination_reason == "end_turn" {
+        super::compaction::schedule_compaction(
+            executor.clone(), app.clone(), conversation_id.to_string(),
+            super::compaction::CompactionConfig::from_agent_config(agent_config), cached_tokens,
+        );
+    }
     match loop_error {
         Some(err) => Err(err),
         None => Ok(()),

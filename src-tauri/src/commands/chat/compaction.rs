@@ -10,37 +10,43 @@ use tauri::Emitter;
 
 const COMPACTION_THRESHOLD: f64 = 0.80;
 
-/// Checks if compaction is needed and runs it synchronously before the first LLM call.
-/// Called at the start of run_conversation_loop so the model always sees the compacted
-/// context from the first iteration of the turn. Non-critical: failures are logged only.
-pub async fn run_compaction_if_needed(
-    executor: DbExecutor,
-    app: tauri::AppHandle,
-    conversation_id: String,
-    cfg: CompactionConfig,
-    total_tokens: usize,
-) {
-    // @story foundation:UserStory_1780000661265
-    // @ac foundation:AcceptanceCriterion_1780782093307
-    let threshold = (cfg.max_tokens as f64 * COMPACTION_THRESHOLD) as usize;
-    if total_tokens < threshold {
-        return;
-    }
+/// Schedule non-critical compaction after the final response is persisted.
+fn active_compactions() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    ACTIVE.get_or_init(Default::default)
+}
 
-    log_backend(
-        "info",
-        &format!(
-            "[COMPACTION] Triggering compaction for {} ({}/{} tokens)",
-            conversation_id, total_tokens, cfg.max_tokens
-        ),
-    );
+struct CompactionGuard(String);
 
-    if let Err(e) = run_compaction(executor, app, conversation_id, cfg).await {
-        log_backend(
-            "warn",
-            &format!("[COMPACTION] Failed (non-critical): {}", e),
-        );
+impl Drop for CompactionGuard {
+    fn drop(&mut self) {
+        active_compactions().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.0);
     }
+}
+
+fn schedule_if_needed<F>(conversation: String, tokens: usize, max_tokens: usize, work: F) -> bool
+where F: std::future::Future<Output = ()> + Send + 'static {
+    if max_tokens == 0 || tokens < (max_tokens as f64 * COMPACTION_THRESHOLD) as usize {
+        return false;
+    }
+    let mut active = active_compactions().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !active.insert(conversation.clone()) { return false; }
+    let guard = CompactionGuard(conversation);
+    tokio::spawn(async move {
+        let _guard = guard;
+        work.await;
+    });
+    true
+}
+
+pub fn schedule_compaction(executor: DbExecutor, app: tauri::AppHandle, conversation_id: String, cfg: CompactionConfig, tokens: usize) {
+    let id = conversation_id.clone();
+    let max_tokens = cfg.max_tokens;
+    schedule_if_needed(conversation_id, tokens, max_tokens, async move {
+        if let Err(error) = run_compaction(executor, app, id, cfg).await {
+            log_backend("warn", &format!("[COMPACTION] Failed (non-critical): {error}"));
+        }
+    });
 }
 
 /// Minimal config snapshot passed to the background task — avoids holding AgentConfig across await.
@@ -274,5 +280,24 @@ async fn build_provider(
             cfg.model_identifier.clone(),
             cfg.timeout_secs,
         )))
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn response_does_not_wait_for_compaction_and_duplicate_is_rejected() {
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let (finished, done) = tokio::sync::oneshot::channel();
+        assert!(schedule_if_needed("test:chat".into(), 80, 100, async move {
+            let _ = wait.await;
+            let _ = finished.send(());
+        }));
+        assert!(!schedule_if_needed("test:chat".into(), 90, 100, async {}));
+        // The caller has returned while the compaction is still suspended.
+        release.send(()).unwrap();
+        done.await.unwrap();
     }
 }

@@ -196,24 +196,6 @@ pub async fn chat__send_and_reply(
         super::log_backend("info", &format!("[CHAT] Attachments: {:?}", attachments));
     }
 
-    // Compact before persisting the user message so the context sent to the API is always
-    // [summary] + [tail] + [user_message] — the user's last message is never swallowed by
-    // compaction and the resulting history is deterministic.
-    {
-        let (_, current_tokens) =
-            load_conversation_history(executor.inner(), &conversation_id, agent_config.max_tokens)
-                .await
-                .unwrap_or_default();
-        compaction::run_compaction_if_needed(
-            executor.inner().clone(),
-            app.clone(),
-            conversation_id.clone(),
-            compaction::CompactionConfig::from_agent_config(&agent_config),
-            current_tokens,
-        )
-        .await;
-    }
-
     // (mime_type, base64_data) — injected into API for current turn only, never stored in DB
     let mut attachment_binaries: Vec<(String, String)> = Vec::new();
     // (file_iri, file_name) — files without a foundation:aiSummary, AI is asked to save one
