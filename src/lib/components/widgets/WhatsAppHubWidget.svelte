@@ -51,7 +51,7 @@
   type ConversationSummary = {
     iri: string;
     label: string;
-    importedMessageCount: number;
+    importedMessageCount?: number | null;
     latestMessage?: { senderLabel?: string | null; preview?: string | null; timestamp?: string | null } | null;
     lastActivityAt?: string | null;
     historyCoverageState?: string | null;
@@ -913,7 +913,7 @@
                           {:else}
                             <span class="latest-message">Nenhuma mensagem importada ainda</span>
                           {/if}
-                          <span class="semantic-metadata">{conversation.importedMessageCount.toLocaleString()} IMPORTADAS · {coverageLabel(conversation.historyCoverageState)}{conversation.latestMessage?.timestamp || conversation.lastActivityAt ? ` · ${formatDate(conversation.latestMessage?.timestamp ?? conversation.lastActivityAt)}` : ''}</span>
+                          <span class="semantic-metadata">{#if conversation.importedMessageCount != null}{conversation.importedMessageCount.toLocaleString()} IMPORTADAS · {/if}{coverageLabel(conversation.historyCoverageState)}{conversation.latestMessage?.timestamp || conversation.lastActivityAt ? ` · ${formatDate(conversation.latestMessage?.timestamp ?? conversation.lastActivityAt)}` : ''}</span>
                         </span>
                       </button>
                     </li>

@@ -2623,7 +2623,8 @@ struct WhatsAppHubPage<T> {
 struct WhatsAppHubConversation {
     iri: String,
     label: String,
-    imported_message_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    imported_message_count: Option<usize>,
     last_activity_at: Option<String>,
     history_coverage_state: Option<String>,
     latest_message: Option<WhatsAppHubMessagePreview>,
@@ -5206,7 +5207,7 @@ pub(crate) fn whatsapp_hub_conversations_page_read(
     let message_pages = if conversation_iris.is_empty() {
         Vec::new()
     } else {
-        crate::owl::get_related_collection_pages(
+        crate::owl::get_related_projection_page(
             conn,
             &conversation_iris,
             "foundation:whatsappMessageConversation",
@@ -5214,12 +5215,16 @@ pub(crate) fn whatsapp_hub_conversations_page_read(
             "foundation:WhatsAppMessage",
             "foundation:whatsappMessageTimestamp",
             "desc",
-            &[],
-            &[crate::owl::RelatedCollectionField {
-                key: "content".into(),
-                predicate: "foundation:whatsappMessageContent".into(),
-                kind: crate::owl::RelatedCollectionFieldKind::Literal,
-            }],
+            &[
+                crate::owl::RelatedProjectionField {
+                    key: "content".into(),
+                    predicate: "foundation:whatsappMessageContent".into(),
+                },
+                crate::owl::RelatedProjectionField {
+                    key: "timestamp".into(),
+                    predicate: "foundation:whatsappMessageTimestamp".into(),
+                },
+            ],
             1,
             snapshot_tx,
         )?
@@ -5228,7 +5233,6 @@ pub(crate) fn whatsapp_hub_conversations_page_read(
     let latest_messages_assembly_started = Instant::now();
     let latest_message_iris = message_pages
         .iter()
-        .flat_map(|page| page.items.iter())
         .map(|item| item.related_entity_iri.clone())
         .collect::<Vec<_>>();
     let latest_messages_assembly_ms = latest_messages_assembly_started.elapsed().as_millis();
@@ -5262,10 +5266,9 @@ pub(crate) fn whatsapp_hub_conversations_page_read(
         .items
         .iter()
         .map(|conversation| {
-            let message_page = message_pages
+            let latest = message_pages
                 .iter()
                 .find(|page| page.parent_iri == conversation.related_entity_iri);
-            let latest = message_page.and_then(|page| page.items.first());
             let sender_label = latest
                 .and_then(|message| {
                     sender_rows
@@ -5276,22 +5279,20 @@ pub(crate) fn whatsapp_hub_conversations_page_read(
                 .map(|value| value.value.clone())
                 .unwrap_or_else(|| "Remetente desconhecido".into());
             let latest_message = latest.map(|message| {
-                let preview = related_literal(message, "content")
+                let preview = message.fields.get("content").map(|value| value.value.clone())
                     .unwrap_or_else(|| "Mídia ou mensagem sem texto".into());
                 WhatsAppHubMessagePreview {
                     sender_label,
                     preview: preview.chars().take(140).collect(),
-                    timestamp: Some(message.sort_value.clone()),
+                    timestamp: message.fields.get("timestamp").map(|value| value.value.clone()),
                 }
             });
             WhatsAppHubConversation {
                 iri: conversation.related_entity_iri.clone(),
                 label: related_literal(conversation, "label")
                     .unwrap_or_else(|| "Conversa do WhatsApp".into()),
-                imported_message_count: message_page
-                    .map(|page| page.total_count)
-                    .unwrap_or_default(),
-                last_activity_at: latest.map(|message| message.sort_value.clone()),
+                imported_message_count: None,
+                last_activity_at: latest.and_then(|message| message.fields.get("timestamp").map(|value| value.value.clone())),
                 history_coverage_state: related_literal(conversation, "coverage"),
                 latest_message,
             }
@@ -15520,7 +15521,7 @@ mod tests {
             for item in parsed["items"].as_array().unwrap() {
                 assert_eq!(item["latestMessage"]["senderLabel"], "Sender");
                 assert_eq!(item["latestMessage"]["preview"], "Synthetic");
-                assert_eq!(item["importedMessageCount"], 1);
+                assert!(item.get("importedMessageCount").is_none(), "unknown count must not be reported as zero");
             }
             eprintln!(
                 "HUB_SQL_COUNT n={n} statements={}",
@@ -15655,6 +15656,14 @@ mod tests {
                 ),
                 literal("test:conversation-a", "rdfs:label", "Conversa A"),
                 literal("test:conversation-b", "rdfs:label", "Conversa B"),
+                iri("test:message-a", "rdf:type", "foundation:WhatsAppMessage"),
+                iri("test:message-a", "foundation:whatsappMessageConversation", "test:conversation-b"),
+                literal("test:message-a", "foundation:whatsappMessageTimestamp", "2026-01-01T00:00:00Z"),
+                literal("test:message-a", "foundation:whatsappMessageContent", "Older"),
+                iri("test:message-b", "rdf:type", "foundation:WhatsAppMessage"),
+                iri("test:message-b", "foundation:whatsappMessageConversation", "test:conversation-b"),
+                literal("test:message-b", "foundation:whatsappMessageTimestamp", "2026-02-01T00:00:00Z"),
+                literal("test:message-b", "foundation:whatsappMessageContent", "Latest"),
                 literal(
                     "test:opposite-direction-conversation",
                     "foundation:whatsappConversationLastActivity",
@@ -15869,6 +15878,8 @@ mod tests {
         assert_eq!(first_json["totalCount"], 2);
         assert_eq!(first_json["hasMore"], true);
         assert_eq!(first_json["items"][0]["iri"], "test:conversation-b");
+        assert_eq!(first_json["items"][0]["latestMessage"]["preview"], "Latest");
+        assert!(first_json["items"][0].get("importedMessageCount").is_none());
         let cursor: super::WhatsAppHubCursor =
             serde_json::from_value(first_json["nextCursor"].clone()).unwrap();
         let second_json: serde_json::Value = serde_json::from_str(
