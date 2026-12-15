@@ -15304,24 +15304,46 @@ mod tests {
             0
         }
         let directory = tempfile::tempdir().unwrap();
-        let mut conn = foundation_core::eavto::initialize_db(&directory.path().join("hub-count.sqlite")).unwrap();
+        let mut conn =
+            foundation_core::eavto::initialize_db(&directory.path().join("hub-count.sqlite"))
+                .unwrap();
         let iri = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
-        let lit = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Literal {
-            value: v.into(), datatype: Some("xsd:string".into()), language: None,
-        });
+        let lit = |s: &str, p: &str, v: &str| {
+            Triple::new(
+                s,
+                p,
+                Object::Literal {
+                    value: v.into(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                },
+            )
+        };
         let mut triples = Vec::new();
         for i in 0..20 {
             let c = format!("test:conversation-{i}");
             let m = format!("test:message-{i}");
             let p = format!("test:person-{i}");
             triples.extend([
-                iri(&c, "foundation:whatsappConversationSession", crate::core_ontology::whatsapp::SESSION_IRI),
+                iri(
+                    &c,
+                    "foundation:whatsappConversationSession",
+                    crate::core_ontology::whatsapp::SESSION_IRI,
+                ),
                 iri(&c, "rdf:type", "foundation:WhatsAppConversation"),
-                lit(&c, "foundation:whatsappConversationLastActivity", "2026-01-01T00:00:00Z"),
+                lit(
+                    &c,
+                    "foundation:whatsappConversationLastActivity",
+                    "2026-01-01T00:00:00Z",
+                ),
                 lit(&c, "rdfs:label", "Conversation"),
                 iri(&m, "foundation:whatsappMessageConversation", &c),
                 iri(&m, "rdf:type", "foundation:WhatsAppMessage"),
-                lit(&m, "foundation:whatsappMessageTimestamp", "2026-01-01T00:00:00Z"),
+                lit(
+                    &m,
+                    "foundation:whatsappMessageTimestamp",
+                    "2026-01-01T00:00:00Z",
+                ),
                 lit(&m, "foundation:whatsappMessageContent", "Synthetic"),
                 iri(&m, "foundation:whatsappMessageSender", &p),
                 iri(&p, "rdf:type", "foundation:Person"),
@@ -15331,9 +15353,20 @@ mod tests {
         crate::eavto::store::assert_triples(&mut conn, &triples, "fixture").unwrap();
         for n in [1, 5, 20] {
             COUNT.store(0, Ordering::Relaxed);
-            unsafe { rusqlite::ffi::sqlite3_trace_v2(conn.handle(), rusqlite::ffi::SQLITE_TRACE_STMT as u32, Some(trace), std::ptr::null_mut()); }
-            let json = super::whatsapp_hub_conversations_page_read(&conn, None, None, Some(n), "fixture").unwrap();
-            unsafe { rusqlite::ffi::sqlite3_trace_v2(conn.handle(), 0, None, std::ptr::null_mut()); }
+            unsafe {
+                rusqlite::ffi::sqlite3_trace_v2(
+                    conn.handle(),
+                    rusqlite::ffi::SQLITE_TRACE_STMT as u32,
+                    Some(trace),
+                    std::ptr::null_mut(),
+                );
+            }
+            let json =
+                super::whatsapp_hub_conversations_page_read(&conn, None, None, Some(n), "fixture")
+                    .unwrap();
+            unsafe {
+                rusqlite::ffi::sqlite3_trace_v2(conn.handle(), 0, None, std::ptr::null_mut());
+            }
             let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
             assert_eq!(parsed["items"].as_array().unwrap().len(), n);
             for item in parsed["items"].as_array().unwrap() {
@@ -15341,25 +15374,52 @@ mod tests {
                 assert_eq!(item["latestMessage"]["preview"], "Synthetic");
                 assert_eq!(item["importedMessageCount"], 1);
             }
-            eprintln!("HUB_SQL_COUNT n={n} statements={}", COUNT.load(Ordering::Relaxed));
+            eprintln!(
+                "HUB_SQL_COUNT n={n} statements={}",
+                COUNT.load(Ordering::Relaxed)
+            );
         }
         let snapshot = super::whatsapp_hub_snapshot_tx(&conn).unwrap();
         let mut counts = Vec::new();
         for n in [1, 20] {
-            let parents = (0..n).map(|i| format!("test:message-{i}")).collect::<Vec<_>>();
+            let parents = (0..n)
+                .map(|i| format!("test:message-{i}"))
+                .collect::<Vec<_>>();
             COUNT.store(0, Ordering::Relaxed);
-            unsafe { rusqlite::ffi::sqlite3_trace_v2(conn.handle(), rusqlite::ffi::SQLITE_TRACE_STMT as u32, Some(trace), std::ptr::null_mut()); }
+            unsafe {
+                rusqlite::ffi::sqlite3_trace_v2(
+                    conn.handle(),
+                    rusqlite::ffi::SQLITE_TRACE_STMT as u32,
+                    Some(trace),
+                    std::ptr::null_mut(),
+                );
+            }
             let rows = crate::owl::get_related_projection_page(
-                &conn, &parents, "foundation:whatsappMessageSender", "outgoing",
-                "foundation:Person", "rdfs:label", "asc",
-                &[crate::owl::RelatedProjectionField { key: "label".into(), predicate: "rdfs:label".into() }],
-                1, snapshot,
-            ).unwrap();
-            unsafe { rusqlite::ffi::sqlite3_trace_v2(conn.handle(), 0, None, std::ptr::null_mut()); }
+                &conn,
+                &parents,
+                "foundation:whatsappMessageSender",
+                "outgoing",
+                "foundation:Person",
+                "rdfs:label",
+                "asc",
+                &[crate::owl::RelatedProjectionField {
+                    key: "label".into(),
+                    predicate: "rdfs:label".into(),
+                }],
+                1,
+                snapshot,
+            )
+            .unwrap();
+            unsafe {
+                rusqlite::ffi::sqlite3_trace_v2(conn.handle(), 0, None, std::ptr::null_mut());
+            }
             assert_eq!(rows.len(), n);
             counts.push(COUNT.load(Ordering::Relaxed));
         }
-        assert_eq!(counts[0], counts[1], "sender projection must use a bounded number of statements");
+        assert_eq!(
+            counts[0], counts[1],
+            "sender projection must use a bounded number of statements"
+        );
     }
 
     #[test]
