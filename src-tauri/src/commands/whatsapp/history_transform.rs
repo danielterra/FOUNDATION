@@ -2272,9 +2272,13 @@ mod live_wake_service_tests {
             assert!(!scan.begin_pass(false));
             ran_ref.store(true, std::sync::atomic::Ordering::Relaxed);
             Ok(true)
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert!(progress && ran.load(std::sync::atomic::Ordering::Relaxed));
         assert!(!full.done);
-        assert!(!service_live_wake(&wake, |_| async { panic!("no wake") }).await.unwrap());
+        assert!(!service_live_wake(&wake, |_| async { panic!("no wake") })
+            .await
+            .unwrap());
     }
 }
