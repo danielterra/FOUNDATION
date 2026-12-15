@@ -4749,3 +4749,52 @@ mod tests {
         assert!(collect_clock_dependent_recalc_jobs(&conn).is_empty());
     }
 }
+
+#[cfg(test)]
+pub(crate) async fn exercise_barrier_during_cancel(
+    app: &tauri::AppHandle<tauri::test::MockRuntime>,
+    executor: &crate::owl::DbExecutor,
+    barrier: impl Future<Output = Result<(), MaterializationTerminal>>,
+    cancel: bool,
+) -> Result<(), MaterializationTerminal> {
+    let (sender, mut commands) = mpsc::channel(1);
+    let worker = FormulaWorker {
+        sender,
+        pending_commands: Mutex::new(VecDeque::new()),
+        recovery_requested: AtomicBool::new(false),
+        waiters: Mutex::new(HashMap::new()),
+        remaining_jobs: Mutex::new(HashMap::new()),
+        next_barrier_id: AtomicU64::new(1),
+        active_jobs: Mutex::new(HashSet::new()),
+        property_generations: Mutex::new(HashMap::new()),
+        formula_errors: Mutex::new(HashMap::new()),
+        scheduled_jobs: Mutex::new(HashMap::new()),
+    };
+    tauri::Manager::manage(app, worker);
+    let (result, ()) = tokio::join!(barrier, async {
+        let command = commands
+            .recv()
+            .await
+            .expect("barrier must enqueue a formula job");
+        let WorkerCommand::EnqueueCorrelated {
+            job,
+            generation,
+            correlations,
+            barrier_ids,
+        } = command
+        else {
+            panic!("expected correlated job")
+        };
+        let worker = app.state::<FormulaWorker>();
+        if cancel {
+            worker.cancel_property(&job.property_iri);
+        }
+        let result =
+            process_job(app, executor, &job, generation, &correlations, &barrier_ids).await;
+        match result {
+            Ok(()) => complete_barrier_jobs(app, &barrier_ids),
+            Err(error) => fail_barriers(app, &barrier_ids, error),
+        }
+    });
+    result
+}

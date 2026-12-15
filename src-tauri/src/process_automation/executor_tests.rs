@@ -1836,3 +1836,95 @@ fn test_iteration_of_link_produces_recalc_job_for_primary() {
         primary_iri,
     );
 }
+
+#[tokio::test]
+async fn scheduled_formula_cancellation_blocks_dependent() {
+    for cancel in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fixture.sqlite");
+        let mut conn = crate::eavto::connection::initialize_db(&path).unwrap();
+        let iri = |s: &str| Object::Iri(s.to_string());
+        let lit = |s: &str| Object::Literal {
+            value: s.into(),
+            datatype: Some("xsd:string".into()),
+            language: None,
+        };
+        store::assert_triples(
+            &mut conn,
+            &[
+                Triple::new("test:control", "rdf:type", iri("test:Control")),
+                Triple::new("test:total", "rdf:type", iri("owl:DatatypeProperty")),
+                Triple::new("test:total", "rdfs:domain", iri("test:Control")),
+                Triple::new("test:total", "foundation:formula", lit("1")),
+                Triple::new("test:step", "rdf:type", iri("foundation:StepExecution")),
+                Triple::new("foundation:StepExecution", "rdf:type", iri("owl:Class")),
+                Triple::new(
+                    "foundation:hasStatus",
+                    "rdf:type",
+                    iri("owl:ObjectProperty"),
+                ),
+                Triple::new(
+                    "foundation:hasStatus",
+                    "rdfs:domain",
+                    iri("foundation:StepExecution"),
+                ),
+                Triple::new(STATUS_CANCELLED, "rdf:type", iri("foundation:Status")),
+            ],
+            "test",
+        )
+        .unwrap();
+        let executor = crate::owl::DbExecutor::new(conn, path);
+        let app = tauri::test::mock_app();
+        let correlation = crate::owl::materialization::MaterializationCorrelation {
+            execution_iri: "test:execution".into(),
+            step_iri: "test:step".into(),
+            node_iri: "test:node".into(),
+            source_entity_iri: None,
+            source_update_id: None,
+            source_tx: None,
+        };
+        let result = crate::commands::formula_worker::exercise_barrier_during_cancel(
+            app.handle(),
+            &executor,
+            await_formula_materialization_barrier(
+                app.handle(),
+                &executor,
+                "test:control",
+                correlation,
+            ),
+            cancel,
+        )
+        .await;
+        let mut context = ExecutionContext::new();
+        if let Err(terminal) = &result {
+            record_materialization_terminal(&mut context, terminal);
+        }
+        let mut dependent_started = false;
+        let _ = with_execution_gate(&context, || dependent_started = true);
+        assert_eq!(dependent_started, !cancel);
+        if cancel {
+            assert!(matches!(
+                result,
+                Err(crate::owl::materialization::MaterializationTerminal::Cancelled(_))
+            ));
+            assert_eq!(
+                read_current_iri_value(&executor, "test:step".into(), "foundation:hasStatus").await,
+                STATUS_CANCELLED
+            );
+            assert!(context.contains_key("__executionCancelled"));
+            let reason = executor
+                .read(|conn| {
+                    crate::owl::get_literal_property(conn, "test:step", "foundation:stepError")
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                reason.as_deref(),
+                context.get("__executionCancelled").map(String::as_str)
+            );
+        } else {
+            assert!(result.is_ok());
+        }
+    }
+}
