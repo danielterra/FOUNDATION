@@ -65,27 +65,49 @@ pub async fn execute_template_task(
     let resolved_clone = resolved.clone();
     executor
         .write(move |conn| {
-            replace_all_property_literals(
-                conn,
-                &control_iri,
-                &output_prop,
-                &[resolved_clone.as_str()],
-                "process_automation",
-            )
-            .map_err(|e| e.to_string())?;
+            write_template_output(conn, &control_iri, &output_prop, &resolved_clone)?;
             Ok(String::new())
         })
         .await
-        .unwrap_or_else(|e| {
-            crate::commands::log_backend(
-                "error",
-                &format!(
-                    "[template_task] node {} — failed to write result to outputProperty: {}",
-                    node_iri, e
-                ),
-            );
-            String::new()
-        });
+        .map_err(|error| format!("[template_task] node {node_iri} failed to write outputProperty: {error}"))?;
 
     Ok(resolved)
+}
+
+fn write_template_output(
+    conn: &mut crate::owl::Connection,
+    control_iri: &str,
+    output_prop: &str,
+    resolved: &str,
+) -> Result<()> {
+    replace_all_property_literals(
+        conn,
+        control_iri,
+        output_prop,
+        &[resolved],
+        "process_automation",
+    )
+    .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template_output_persists_and_propagates_write_failure() {
+        let mut conn = crate::eavto::test_helpers::setup_test_db();
+        write_template_output(&mut conn, "test:control", "test:output", "rendered").unwrap();
+        assert_eq!(
+            get_literal_property(&conn, "test:control", "test:output").unwrap().as_deref(),
+            Some("rendered")
+        );
+        conn.execute_batch("PRAGMA query_only = ON").unwrap();
+        let error = write_template_output(&mut conn, "test:control", "test:output", "replacement").unwrap_err();
+        assert!(!error.is_empty());
+        assert_eq!(
+            get_literal_property(&conn, "test:control", "test:output").unwrap().as_deref(),
+            Some("rendered")
+        );
+    }
 }
