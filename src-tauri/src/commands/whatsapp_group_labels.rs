@@ -62,7 +62,13 @@ fn read_group_member_names(conn: &crate::owl::Connection, conversation: &str, pe
             return serde_json::to_string(&empty(state)).map_err(|e| e.to_string());
         }
         if people.is_empty() { return Ok("{}".into()); }
-        let person_types = crate::owl::match_instances_batch_as_of(conn, "foundation:Person", people, read_tx).map_err(|e| e.to_string())?;
+        // Resolve legacy sender references at the same snapshot as membership.
+        // Results remain keyed by the original requested sender.
+        let links = crate::whatsapp_store::project_legacy_whatsapp_senders(conn, people, read_tx)?;
+        let resolved_people: Vec<String> = people.iter().map(|person|
+            links.get(person).cloned().unwrap_or_else(|| person.clone())
+        ).collect();
+        let person_types = crate::owl::match_instances_batch_as_of(conn, "foundation:Person", &resolved_people, read_tx).map_err(|e| e.to_string())?;
         let member_properties = [
             crate::owl::IntegrityProperty { iri: GROUP, object_property: true },
             crate::owl::IntegrityProperty { iri: PERSON, object_property: true },
@@ -88,7 +94,7 @@ fn read_group_member_names(conn: &crate::owl::Connection, conversation: &str, pe
             observation_class: OBSERVATION, characteristic_properties: &observation_properties, targets: &observation_targets, snapshot_tx: read_tx,
         }).map_err(|e| e.to_string())?;
         if membership_bad || observation_bad { return serde_json::to_string(&empty("ambiguous")).map_err(|e| e.to_string()); }
-        let pairs: Vec<_> = people.iter().map(|person| (conversation.to_owned(), person.clone())).collect();
+        let pairs: Vec<_> = resolved_people.iter().map(|person| (conversation.to_owned(), person.clone())).collect();
         let candidates = crate::owl::reference_pair_candidates_as_of(conn, GROUP, PERSON, MEMBERSHIP, &pairs, read_tx).map_err(|e| e.to_string())?;
         let targets: Vec<String> = candidates.iter().filter_map(|item| {
             (!item.has_more && !item.has_malformed_possible_match && item.subjects.len() == 1).then(|| item.subjects[0].clone())
@@ -166,6 +172,50 @@ mod tests {
     fn read(conn: &crate::owl::Connection, group: &str, people: &[&str]) -> serde_json::Value {
         let people: Vec<String> = people.iter().map(|p| p.to_string()).collect();
         serde_json::from_str(&read_group_member_names(conn, group, &people).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn legacy_sender_resolves_group_membership_without_rewriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = foundation_core::eavto::initialize_db(&dir.path().join("legacy.sqlite")).unwrap();
+        let generic = crate::whatsapp_store::stable_iri("WhatsAppPerson", "123@lid");
+        let mut rows = vec![
+            iri("foundation:Person", "rdf:type", "owl:Class"),
+            iri("foundation:WhatsAppContactIdentity", "rdf:type", "owl:Class"),
+            iri("foundation:WhatsAppConversation", "rdf:type", "owl:Class"),
+            iri(MEMBERSHIP, "rdf:type", "owl:Class"),
+            iri(OBSERVATION, "rdf:type", "owl:Class"),
+            iri("foundation:WhatsAppSession", "rdf:type", "owl:Class"),
+            iri(GROUP, "rdfs:range", "foundation:WhatsAppConversation"),
+            iri(PERSON, "rdfs:range", "foundation:Person"),
+            iri(TARGET, "rdfs:range", MEMBERSHIP),
+            iri("test:group", "rdf:type", "foundation:WhatsAppConversation"),
+            literal("test:group", "foundation:whatsappConversationKey", "1@g.us"),
+            iri(&generic, "rdf:type", "foundation:Person"),
+            literal(&generic, "foundation:whatsappParticipantKey", "123@lid"),
+            literal(&generic, "rdfs:label", "Contato do WhatsApp"),
+            iri("test:person", "rdf:type", "foundation:Person"),
+            iri("test:identity", "rdf:type", "foundation:WhatsAppContactIdentity"),
+            iri("test:identity", "foundation:whatsappIdentitySession", crate::core_ontology::whatsapp::SESSION_IRI),
+            literal("test:identity", "foundation:whatsappIdentityKey", "123@lid"),
+            iri("test:identity", "foundation:whatsappIdentityPerson", "test:person"),
+            iri("test:membership", "rdf:type", MEMBERSHIP),
+            iri("test:membership", GROUP, "test:group"),
+            iri("test:membership", PERSON, "test:person"),
+            literal("test:membership", LEGACY, "Ana no grupo"),
+        ];
+        for (property, kind) in [
+            (GROUP, "owl:ObjectProperty"), (PERSON, "owl:ObjectProperty"),
+            (LEGACY, "owl:DatatypeProperty"), ("foundation:whatsappGroupMembershipLabelUpdatedAt", "owl:DatatypeProperty"),
+            (TARGET, "owl:ObjectProperty"), (SOURCE, "owl:DatatypeProperty"),
+            (ACTION, "owl:DatatypeProperty"), (VALUE, "owl:DatatypeProperty"), (TIMESTAMP, "owl:DatatypeProperty"),
+        ] {
+            rows.push(iri(property, "rdf:type", kind));
+        }
+        crate::owl::assert_raw_triples_with_tx(&mut conn, &rows, "fixture").unwrap();
+        let result = read(&conn, "test:group", &[&generic]);
+        assert_eq!(result[&generic]["state"], "resolved");
+        assert_eq!(result[&generic]["label"], "Ana no grupo");
     }
 
     #[test]

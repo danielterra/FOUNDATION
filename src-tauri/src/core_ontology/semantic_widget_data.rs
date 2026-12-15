@@ -284,6 +284,7 @@ pub fn get_entity_records_page(
             });
         }
         attach_related_records(conn, &mut rows, &request.sources, snapshot_tx)?;
+        project_whatsapp_record_senders(conn, &mut rows, &request.sources, snapshot_tx)?;
         let next_cursor = if page.has_more {
             page.items
                 .last()
@@ -418,6 +419,7 @@ pub fn get_entity_records_page(
         .take(end - offset)
         .collect::<Vec<_>>();
     attach_related_records(conn, &mut page_rows, &request.sources, snapshot_tx)?;
+    project_whatsapp_record_senders(conn, &mut page_rows, &request.sources, snapshot_tx)?;
     let has_more = end < total_count;
     let next_cursor = if has_more {
         Some(encode_records_cursor(&EntityRecordsCursor {
@@ -722,6 +724,43 @@ fn read_all_property_values(
             return Ok(values);
         }
     }
+}
+
+fn project_whatsapp_record_senders(
+    conn: &Connection, rows: &mut [EntityRecordRow], sources: &[EntityRecordsSource], tx: i64,
+) -> Result<(), String> {
+    let columns: HashMap<_, Vec<_>> = sources.iter().map(|source| (
+        source.alias.clone(), source.fields.iter().filter(|(_, p)| p.as_str() == "foundation:whatsappMessageSender")
+            .map(|(column, _)| column.clone()).collect()
+    )).collect();
+    let senders: Vec<_> = rows.iter().flat_map(|row| columns.get(&row.source_alias).into_iter().flatten()
+        .filter_map(|column| row.values.get(column)).flatten()
+        .filter(|value| value.value_type == "iri").map(|value| value.value.clone())).collect();
+    if senders.is_empty() { return Ok(()); }
+    let people = crate::whatsapp_store::project_legacy_whatsapp_senders(conn, &senders, tx)?;
+    if people.is_empty() { return Ok(()); }
+    let read_labels = |conn: &Connection| {
+        owl::bounded_property_values_as_of(conn, &people.values().cloned().collect::<Vec<_>>(), &["rdfs:label".into()], tx)
+            .map_err(|e| e.to_string())
+    };
+    let labels = if conn.is_autocommit() {
+        owl::with_read_snapshot(conn, |conn, _| read_labels(conn))?
+    } else {
+        read_labels(conn)?
+    };
+    for row in rows {
+        for column in columns.get(&row.source_alias).into_iter().flatten() {
+            for value in row.values.get_mut(column).into_iter().flatten() {
+                if let Some(person) = people.get(&value.value) {
+                    if let Some(label) = labels.iter().find(|v| &v.subject == person && v.predicate == "rdfs:label" && !v.has_more && v.values.len() == 1)
+                        .and_then(|v| v.values[0].value.clone()) {
+                        value.label = Some(label);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn records_row_matches_filters(
@@ -1276,6 +1315,76 @@ fn validate_projection_properties(property_iris: &[String]) -> Result<(), String
 mod tests {
     use super::*;
     use crate::eavto::{store, test_helpers::setup_test_db, Object, Triple};
+
+    #[test]
+    fn historical_whatsapp_transcription_projects_verified_sender_without_rewriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = foundation_core::eavto::initialize_db(&dir.path().join("history.sqlite")).unwrap();
+        let generic = crate::whatsapp_store::stable_iri("WhatsAppPerson", "123@lid");
+        let ambiguous = crate::whatsapp_store::stable_iri("WhatsAppPerson", "456@lid");
+        let literal = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Literal {
+            value: v.into(), datatype: Some("xsd:string".into()), language: None,
+        });
+        let iri = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Iri(v.into()));
+        let mut rows = vec![
+            iri("foundation:Person", "rdf:type", "owl:Class"),
+            iri("foundation:WhatsAppContactIdentity", "rdf:type", "owl:Class"),
+            iri(&generic, "rdf:type", "foundation:Person"),
+            literal(&generic, "foundation:whatsappParticipantKey", "123@lid"),
+            literal(&generic, "rdfs:label", "Contato do WhatsApp"),
+            iri(&ambiguous, "rdf:type", "foundation:Person"),
+            literal(&ambiguous, "foundation:whatsappParticipantKey", "456@lid"),
+            literal(&ambiguous, "rdfs:label", "Contato do WhatsApp"),
+            iri("test:person", "rdf:type", "foundation:Person"),
+            literal("test:person", "rdfs:label", "Ana"),
+            iri("foundation:ThisUser", "rdf:type", "foundation:Person"),
+            literal("foundation:ThisUser", "rdfs:label", "Você"),
+        ];
+        for (identity, key, person) in [
+            ("test:i1", "123@lid", "test:person"),
+            ("test:i2", "456@lid", "test:person"),
+            ("test:i3", "456@lid", "test:other"),
+        ] {
+            rows.extend([
+                iri(identity, "rdf:type", "foundation:WhatsAppContactIdentity"),
+                iri(identity, "foundation:whatsappIdentitySession", crate::core_ontology::whatsapp::SESSION_IRI),
+                literal(identity, "foundation:whatsappIdentityKey", key),
+                iri(identity, "foundation:whatsappIdentityPerson", person),
+            ]);
+        }
+        rows.push(iri("test:other", "rdf:type", "foundation:Person"));
+        for (message, sender) in [("test:m1", generic.as_str()), ("test:m2", "foundation:ThisUser"), ("test:m3", ambiguous.as_str())] {
+            rows.extend([
+                iri(message, "rdf:type", "foundation:WhatsAppMessage"),
+                iri(message, "foundation:whatsappMessageConversation", "test:group"),
+                iri(message, "foundation:whatsappMessageSender", sender),
+                literal(message, "test:sort", message),
+            ]);
+        }
+        store::assert_triples(&mut conn, &rows, "fixture").unwrap();
+        let request = EntityRecordsPageRequest {
+            entity_iri: "test:group".into(), snapshot_tx: None,
+            sources: vec![EntityRecordsSource {
+                source: "entity".into(), alias: "messages".into(),
+                property_iri: "foundation:whatsappMessageConversation".into(),
+                direction: Some("incoming".into()), class_iri: Some("foundation:WhatsAppMessage".into()),
+                fields: BTreeMap::from([
+                    ("sender".into(), "foundation:whatsappMessageSender".into()),
+                    ("sort".into(), "test:sort".into()),
+                ]), related_records: vec![], membership_watch: None,
+            }],
+            filters: vec![], sort: EntityRecordsSort { column_id: "sort".into(), direction: "asc".into() },
+            page_size: Some(10), cursor: None,
+        };
+        let page = get_entity_records_page(&conn, &request).unwrap();
+        assert_eq!(page.rows.len(), 3);
+        let senders: Vec<_> = page.rows.iter().map(|row| &row.values["sender"][0]).collect();
+        assert_eq!(senders[0].value, generic);
+        assert_eq!(senders[0].label.as_deref(), Some("Ana"));
+        assert_eq!(senders[1].value, "foundation:ThisUser");
+        assert_eq!(senders[2].value, ambiguous);
+        assert_eq!(owl::get_iri_property(&conn, "test:m1", "foundation:whatsappMessageSender").unwrap().as_deref(), Some(generic.as_str()));
+    }
 
     #[test]
     fn records_related_projection_deserializes_semantic_widget_contract() {

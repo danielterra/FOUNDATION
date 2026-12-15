@@ -20698,6 +20698,9 @@ fn expected_whatsapp_person_iri(
         return Ok("foundation:ThisUser".to_string());
     }
     let canonical = canonical_whatsapp_participant_key(conn, identity)?;
+    if let Some(person) = scoped_whatsapp_sender_person(conn, &canonical, identity)? {
+        return Ok(person);
+    }
     for candidate in [
         stable_iri("WhatsAppPerson", &canonical),
         stable_iri("WhatsAppPerson", identity),
@@ -20712,6 +20715,144 @@ fn expected_whatsapp_person_iri(
         }
     }
     Ok(stable_iri("WhatsAppPerson", &canonical))
+}
+
+// Resolve only an explicit person link from the current session's contact
+// identity. A participant key alone cannot select between duplicate people.
+fn scoped_whatsapp_sender_person(
+    conn: &crate::owl::Connection,
+    canonical: &str,
+    source: &str,
+) -> Result<Option<String>, String> {
+    if !conn.is_autocommit() {
+        let tx = crate::owl::current_snapshot_tx(conn).map_err(|e| e.to_string())?;
+        return scoped_whatsapp_sender_person_at(conn, canonical, source, tx);
+    }
+    crate::owl::with_read_snapshot(conn, |conn, tx| {
+        scoped_whatsapp_sender_person_at(conn, canonical, source, tx)
+    })
+}
+
+pub(crate) fn scoped_whatsapp_sender_person_at(
+    conn: &crate::owl::Connection,
+    canonical: &str,
+    source: &str,
+    tx: i64,
+) -> Result<Option<String>, String> {
+    let keys = vec![canonical.to_string(), source.to_string()];
+    let matches = crate::owl::literal_candidates_as_of(conn, "foundation:whatsappIdentityKey", "xsd:string", &keys, tx)
+        .map_err(|e| e.to_string())?;
+    let mut people = std::collections::HashSet::new();
+    for row in matches {
+        if row.has_more || row.has_incompatible_datatype || row.subjects.len() != 1 {
+            return Err("Ambiguous WhatsApp contact identity".into());
+        }
+        let identity = &row.subjects[0];
+        let identity_type = crate::owl::match_instances_batch_as_of(
+            conn, "foundation:WhatsAppContactIdentity", &[identity.clone()], tx
+        ).map_err(|e| e.to_string())?;
+        if identity_type.len() != 1 || !identity_type[0].matches || identity_type[0].has_malformed_type {
+            return Err("Invalid WhatsApp contact identity".into());
+        }
+        let sessions = crate::owl::get_all_iri_properties_as_of(conn, identity, "foundation:whatsappIdentitySession", tx)?;
+        if sessions.len() != 1 || sessions[0] != crate::core_ontology::whatsapp::SESSION_IRI {
+            return Err("WhatsApp contact identity session conflict".into());
+        }
+        let linked = crate::owl::get_all_iri_properties_as_of(conn, identity, "foundation:whatsappIdentityPerson", tx)?;
+        if linked.len() > 1 {
+            return Err("Ambiguous WhatsApp contact person".into());
+        }
+        for person in linked {
+            let person_type = crate::owl::match_instances_batch_as_of(conn, "foundation:Person", &[person.clone()], tx)
+                .map_err(|e| e.to_string())?;
+            if person_type.len() != 1 || !person_type[0].matches || person_type[0].has_malformed_type {
+                return Err("Invalid WhatsApp contact person".into());
+            }
+            people.insert(person);
+        }
+    }
+    if people.len() > 1 {
+        return Err("Ambiguous WhatsApp contact person".into());
+    }
+    Ok(people.into_iter().next())
+}
+
+// Resolve legacy generic sender references for display only, at the page's
+// snapshot. The stored message and its authorship are never modified.
+pub(crate) fn project_legacy_whatsapp_senders(
+    conn: &crate::owl::Connection,
+    senders: &[String],
+    tx: i64,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    if conn.is_autocommit() {
+        return crate::owl::with_read_snapshot(conn, |conn, _| project_legacy_whatsapp_senders(conn, senders, tx));
+    }
+    let mut senders: Vec<_> = senders.iter().filter(|s| s.as_str() != "foundation:ThisUser").cloned().collect();
+    senders.sort();
+    senders.dedup();
+    if senders.is_empty() { return Ok(Default::default()); }
+    // Core type matching accepts at most 50 subjects per call.
+    if senders.len() > 50 {
+        let mut result = std::collections::HashMap::new();
+        for chunk in senders.chunks(50) {
+            result.extend(project_legacy_whatsapp_senders(conn, chunk, tx)?);
+        }
+        return Ok(result);
+    }
+    let values = crate::owl::bounded_property_values_as_of(
+        conn, &senders, &["foundation:whatsappParticipantKey".into(), "rdfs:label".into()], tx
+    ).map_err(|e| e.to_string())?;
+    let mut candidates = std::collections::HashMap::new();
+    for sender in &senders {
+        let Some(keys) = values.iter().find(|v| &v.subject == sender && v.predicate == "foundation:whatsappParticipantKey") else { continue };
+        let Some(labels) = values.iter().find(|v| &v.subject == sender && v.predicate == "rdfs:label") else { continue };
+        if keys.has_more || labels.has_more || labels.values.len() != 1 { continue; }
+        let Some(label) = labels.values[0].value.as_deref() else { continue };
+        if label != "Contato do WhatsApp" && label != "Remetente não identificado" && !label.starts_with("Contato +") { continue; }
+        if keys.values.iter().any(|v| v.object_type != "literal" || v.datatype.as_deref() != Some("xsd:string") || v.language.is_some()) { continue; }
+        let matching: Vec<_> = keys.values.iter().filter_map(|v| v.value.as_deref())
+            .filter(|key| stable_iri("WhatsAppPerson", key) == *sender).collect();
+        if let [key] = matching.as_slice() {
+            candidates.insert(key.to_string(), sender.clone());
+        }
+    }
+    if candidates.is_empty() { return Ok(Default::default()); }
+    let keys: Vec<_> = candidates.keys().cloned().collect();
+    let matches = crate::owl::literal_candidates_as_of(conn, "foundation:whatsappIdentityKey", "xsd:string", &keys, tx)
+        .map_err(|e| e.to_string())?;
+    let mut identities: Vec<_> = matches.iter().filter(|r| !r.has_more && !r.has_incompatible_datatype && r.subjects.len() == 1)
+        .map(|r| r.subjects[0].clone()).collect();
+    identities.sort();
+    identities.dedup();
+    if identities.is_empty() { return Ok(Default::default()); }
+    let types = crate::owl::match_instances_batch_as_of(conn, "foundation:WhatsAppContactIdentity", &identities, tx).map_err(|e| e.to_string())?;
+    let facts = crate::owl::bounded_property_values_as_of(conn, &identities,
+        &["foundation:whatsappIdentitySession".into(), "foundation:whatsappIdentityPerson".into()], tx).map_err(|e| e.to_string())?;
+    let mut links = std::collections::HashMap::new();
+    for row in matches {
+        if row.has_more || row.has_incompatible_datatype || row.subjects.len() != 1 { continue; }
+        let identity = &row.subjects[0];
+        let Some(index) = identities.iter().position(|i| i == identity) else { continue };
+        if !types[index].matches || types[index].has_malformed_type { continue; }
+        let get_iri = |predicate: &str| -> Option<String> {
+            let f = facts.iter().find(|f| &f.subject == identity && f.predicate == predicate)?;
+            if f.has_more || f.values.len() != 1 || f.values[0].object_type != "iri" { return None; }
+            f.values[0].object.clone()
+        };
+        if get_iri("foundation:whatsappIdentitySession").as_deref() != Some(crate::core_ontology::whatsapp::SESSION_IRI) { continue; }
+        if let Some(person) = get_iri("foundation:whatsappIdentityPerson") {
+            if let Some(sender) = candidates.get(&row.value) { links.insert(sender.clone(), person); }
+        }
+    }
+    let mut people: Vec<_> = links.values().cloned().collect();
+    people.sort();
+    people.dedup();
+    if people.is_empty() { return Ok(Default::default()); }
+    let types = crate::owl::match_instances_batch_as_of(conn, "foundation:Person", &people, tx).map_err(|e| e.to_string())?;
+    let valid: std::collections::HashSet<_> = people.into_iter().zip(types)
+        .filter(|(_, kind)| kind.matches && !kind.has_malformed_type).map(|(person, _)| person).collect();
+    links.retain(|sender, person| sender != person && valid.contains(person));
+    Ok(links)
 }
 
 fn validate_inbound_message_context(
@@ -25471,8 +25612,11 @@ fn ensure_sender_person(
         stable_iri("WhatsAppPerson", &participant_key),
         stable_iri("WhatsAppPerson", source_key),
     ];
-    let mut matched_person = None;
+    let mut matched_person = scoped_whatsapp_sender_person(conn, &participant_key, source_key)?;
     for candidate in candidates {
+        if matched_person.is_some() {
+            break;
+        }
         if crate::owl::Individual::exists(conn, &candidate).map_err(|error| error.to_string())? {
             matched_person = Some(candidate);
             break;
@@ -33280,6 +33424,178 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn sender_binding_prefers_verified_session_identity_over_generic_duplicate() {
+        let (_directory, path) = fixture_path();
+        let executor = fixture_executor(&path);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(executor.write(|conn| {
+            let key = "123@lid";
+            let generic = super::stable_iri("WhatsAppPerson", key);
+            let person = "test:known-person";
+            let identity = "test:identity";
+            let rows = [
+                Triple::new(&generic, "rdf:type", Object::Iri("foundation:Person".into())),
+                Triple::new(&generic, "foundation:whatsappParticipantKey", Object::Literal { value: key.into(), datatype: Some("xsd:string".into()), language: None }),
+                Triple::new(person, "rdf:type", Object::Iri("foundation:Person".into())),
+                Triple::new(person, "foundation:whatsappParticipantKey", Object::Literal { value: key.into(), datatype: Some("xsd:string".into()), language: None }),
+                Triple::new(person, "foundation:name", Object::Literal { value: "Ana".into(), datatype: Some("xsd:string".into()), language: None }),
+                Triple::new(person, "rdfs:label", Object::Literal { value: "Ana".into(), datatype: Some("xsd:string".into()), language: None }),
+                Triple::new(identity, "rdf:type", Object::Iri("foundation:WhatsAppContactIdentity".into())),
+                Triple::new(identity, "foundation:whatsappIdentitySession", Object::Iri(crate::core_ontology::whatsapp::SESSION_IRI.into())),
+                Triple::new(identity, "foundation:whatsappIdentityKey", Object::Literal { value: key.into(), datatype: Some("xsd:string".into()), language: None }),
+                Triple::new(identity, "foundation:whatsappIdentityPerson", Object::Iri(person.into())),
+            ];
+            crate::owl::assert_raw_triples_with_tx(conn, &rows, "fixture").map_err(|e| e.to_string())?;
+            let (actual, name) = super::ensure_sender_person(conn, key, None, false, &Default::default())?;
+            assert_eq!(actual, person);
+            assert_eq!(name, "Ana");
+            assert_eq!(crate::owl::Thing::get(conn, &actual).label, "Ana");
+            let (own, _) = super::ensure_sender_person(conn, key, None, true, &Default::default())?;
+            assert_eq!(own, "foundation:ThisUser");
+            // A group message still resolves its participant, never the group.
+            let (group_sender, _) = super::ensure_sender_person(conn, key, None, false, &Default::default())?;
+            assert_eq!(group_sender, person);
+            crate::owl::replace_all_property_iris(conn, identity, "foundation:whatsappIdentitySession",
+                &["test:other-session"], "fixture").map_err(|e| e.to_string())?;
+            assert!(super::ensure_sender_person(conn, key, None, false, &Default::default()).is_err());
+            assert_eq!(super::ensure_sender_person(conn, key, None, true, &Default::default())?.0, "foundation:ThisUser");
+            Ok(String::new())
+        })).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sender_binding_rejects_ambiguous_session_identities() {
+        let (_directory, path) = fixture_path();
+        let executor = fixture_executor(&path);
+        executor.write(|conn| {
+            let mut rows = Vec::new();
+            for (identity, person) in [("test:identity-a", "test:person-a"), ("test:identity-b", "test:person-b")] {
+                rows.push(Triple::new(person, "rdf:type", Object::Iri("foundation:Person".into())));
+                rows.push(Triple::new(identity, "rdf:type", Object::Iri("foundation:WhatsAppContactIdentity".into())));
+                rows.push(Triple::new(identity, "foundation:whatsappIdentitySession", Object::Iri(crate::core_ontology::whatsapp::SESSION_IRI.into())));
+                rows.push(Triple::new(identity, "foundation:whatsappIdentityKey", Object::Literal {
+                    value: "123@lid".into(), datatype: Some("xsd:string".into()), language: None,
+                }));
+                rows.push(Triple::new(identity, "foundation:whatsappIdentityPerson", Object::Iri(person.into())));
+            }
+            crate::owl::assert_raw_triples_with_tx(conn, &rows, "fixture").map_err(|e| e.to_string())?;
+            assert!(super::ensure_sender_person(conn, "123@lid", None, false, &Default::default()).is_err());
+            assert_eq!(super::ensure_sender_person(conn, "123@lid", None, true, &Default::default())?.0, "foundation:ThisUser");
+            Ok(String::new())
+        }).await.unwrap();
+    }
+
+    #[test]
+    fn legacy_sender_projection_batches_distinct_and_repeated_senders() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn trace(_: std::ffi::c_uint, _: *mut std::ffi::c_void,
+            _: *mut std::ffi::c_void, _: *mut std::ffi::c_void) -> std::ffi::c_int {
+            COUNT.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        let (_directory, path) = fixture_path();
+        let mut conn = foundation_core::eavto::initialize_db(&path).unwrap();
+        let iri = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Iri(v.into()));
+        let lit = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Literal {
+            value: v.into(), datatype: Some("xsd:string".into()), language: None,
+        });
+        let mut rows = vec![
+            iri("foundation:Person", "rdf:type", "owl:Class"),
+            iri("foundation:WhatsAppContactIdentity", "rdf:type", "owl:Class"),
+        ];
+        let mut senders = Vec::new();
+        for i in 0..60 {
+            let key = format!("{i}@lid");
+            let sender = super::stable_iri("WhatsAppPerson", &key);
+            let identity = format!("test:identity-{i}");
+            let person = format!("test:person-{i}");
+            rows.extend([
+                iri(&sender, "rdf:type", "foundation:Person"),
+                lit(&sender, "foundation:whatsappParticipantKey", &key),
+                lit(&sender, "rdfs:label", "Contato do WhatsApp"),
+                iri(&identity, "rdf:type", "foundation:WhatsAppContactIdentity"),
+                iri(&identity, "foundation:whatsappIdentitySession", crate::core_ontology::whatsapp::SESSION_IRI),
+                lit(&identity, "foundation:whatsappIdentityKey", &key),
+                iri(&identity, "foundation:whatsappIdentityPerson", &person),
+                iri(&person, "rdf:type", "foundation:Person"),
+            ]);
+            senders.push(sender);
+        }
+        crate::owl::assert_raw_triples_with_tx(&mut conn, &rows, "fixture").unwrap();
+        let tx = crate::owl::current_snapshot_tx(&conn).unwrap();
+        let measure = |requested: &[String]| {
+            COUNT.store(0, Ordering::Relaxed);
+            unsafe { rusqlite::ffi::sqlite3_trace_v2(conn.handle(), rusqlite::ffi::SQLITE_TRACE_STMT as u32,
+                Some(trace), std::ptr::null_mut()); }
+            let result = super::project_legacy_whatsapp_senders(&conn, requested, tx);
+            unsafe { rusqlite::ffi::sqlite3_trace_v2(conn.handle(), 0, None, std::ptr::null_mut()); }
+            (result.unwrap(), COUNT.load(Ordering::Relaxed))
+        };
+        let (one, one_count) = measure(&senders[..1]);
+        let (repeated_one, repeated_count) = measure(&vec![senders[0].clone(); 40]);
+        let mut repeated = senders.clone();
+        repeated.extend(senders.clone());
+        let (many, many_count) = measure(&repeated);
+        let (_, unique_count) = measure(&senders);
+        assert_eq!(one.len(), 1);
+        assert_eq!(repeated_one.len(), 1);
+        assert_eq!(many.len(), 60);
+        assert_eq!(one_count, repeated_count);
+        assert_eq!(unique_count, many_count, "unique={unique_count} repeated={many_count}");
+        conn.execute_batch("DROP INDEX idx_cur_spo").unwrap();
+        assert!(super::project_legacy_whatsapp_senders(&conn, &senders[..1], tx).is_err());
+    }
+
+    #[tokio::test]
+    async fn persisted_message_projects_scoped_sender_label() {
+        let (_directory, path) = fixture_path();
+        let executor = fixture_executor(&path);
+        let person = "test:known-person";
+        let key = "123@lid";
+        executor.write(move |conn| {
+            let generic = super::stable_iri("WhatsAppPerson", key);
+            let literal = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Literal {
+                value: v.into(), datatype: Some("xsd:string".into()), language: None,
+            });
+            let rows = [
+                Triple::new(&generic, "rdf:type", Object::Iri("foundation:Person".into())),
+                literal(&generic, "foundation:whatsappParticipantKey", key),
+                literal(&generic, "rdfs:label", "Contato do WhatsApp"),
+                Triple::new(person, "rdf:type", Object::Iri("foundation:Person".into())),
+                literal(person, "foundation:whatsappParticipantKey", key),
+                literal(person, "foundation:name", "Ana"),
+                literal(person, "rdfs:label", "Ana"),
+                Triple::new("test:identity", "rdf:type", Object::Iri("foundation:WhatsAppContactIdentity".into())),
+                Triple::new("test:identity", "foundation:whatsappIdentitySession", Object::Iri(crate::core_ontology::whatsapp::SESSION_IRI.into())),
+                literal("test:identity", "foundation:whatsappIdentityKey", key),
+                Triple::new("test:identity", "foundation:whatsappIdentityPerson", Object::Iri(person.into())),
+            ];
+            crate::owl::assert_raw_triples_with_tx(conn, &rows, "fixture").map_err(|e| e.to_string())?;
+            Ok(String::new())
+        }).await.unwrap();
+        let message = IncomingWhatsAppMessage {
+            conversation_key: "group@g.us".into(), conversation_name: None,
+            message_key: "fixture-message|123@lid|false".into(), sender: key.into(),
+            sender_identity: key.into(), sender_name: None, sender_is_self: false,
+            direction_observed: Some(false), recipient_identity: "self".into(),
+            recipient_name: None, recipient_is_self: true, recipient_is_conversation: false,
+            content: "Synthetic".into(), payload_type: "conversation".into(),
+            extraction_status: "available".into(), raw_payload: None,
+            timestamp_seconds: 1_800_000_000, media_type: None, media: None, origin: "live",
+        };
+        let message_iri = super::stable_iri("WhatsAppMessage", &format!("{}|{}", message.conversation_key, message.message_key));
+        persist_received_messages(&executor, vec![message]).await.unwrap();
+        executor.read(move |conn| {
+            let sender = crate::owl::get_iri_property(conn, &message_iri, "foundation:whatsappMessageSender")
+                .map_err(|e| e.to_string())?.ok_or("Missing sender")?;
+            assert_eq!(sender, person);
+            assert_eq!(crate::owl::Thing::get(conn, &sender).label, "Ana");
+            Ok(())
+        }).await.unwrap();
     }
 
     #[tokio::test]
