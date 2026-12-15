@@ -2191,23 +2191,6 @@ mod temporary_preview_tests {
     }
 }
 
-#[cfg(test)]
-mod scheduling_wake_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn wake_is_observed_at_page_boundary_without_waiting_for_full_scan() {
-        let wake = tokio::sync::Notify::new();
-        let full = CaptureScan::default();
-        assert!(!consume_ready_wake(&wake).await);
-        wake.notify_one();
-        assert!(consume_ready_wake(&wake).await);
-        let newest = CaptureScan::newest_pass();
-        assert!(!newest.done);
-        assert!(!full.done);
-        assert!(!consume_ready_wake(&wake).await);
-    }
-}
 
 #[cfg(test)]
 mod live_wake_service_tests {
@@ -2253,5 +2236,23 @@ mod live_scan_count_tests {
         }
         assert_eq!(counts.seen.len(), 4096);
         assert!(counts.saturated);
+    }
+}
+
+#[cfg(test)]
+mod scheduling_wake_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wake_is_observed_at_page_boundary_without_waiting_for_full_scan() {
+        let wake = tokio::sync::Notify::new();
+        let full = CaptureScan::default();
+        assert!(!consume_ready_wake(&wake).await);
+        wake.notify_one();
+        assert!(consume_ready_wake(&wake).await);
+        let newest = CaptureScan::newest_pass();
+        assert!(!newest.done);
+        assert!(!full.done);
+        assert!(!consume_ready_wake(&wake).await);
     }
 }
