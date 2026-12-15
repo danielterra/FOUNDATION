@@ -1102,11 +1102,8 @@ async fn execute_nodes(
         }
 
         // Segway routing: skip nodes until we reach the one a SubProcess routed to.
-        if let Some(target) = ctx.get(SEGWAY_NEXT_KEY).cloned() {
-            if node_iri != target {
-                continue;
-            }
-            ctx.remove(SEGWAY_NEXT_KEY);
+        if !accept_route_node(ctx, &node_iri) {
+            continue;
         }
 
         if skip_set.contains(&node_iri) {
@@ -1538,8 +1535,53 @@ async fn execute_nodes(
         }
     }
 
+    ensure_route_resolved(ctx)?;
     ensure_execution_can_advance(ctx)?;
     Ok(None)
+}
+
+fn ensure_route_resolved(ctx: &mut ExecutionContext) -> Result<()> {
+    match ctx.remove(SEGWAY_NEXT_KEY) {
+        Some(target) => Err(format!("Execution route target was not reached: {target}")),
+        None => Ok(()),
+    }
+}
+
+fn accept_route_node(ctx: &mut ExecutionContext, node: &str) -> bool {
+    match ctx.get(SEGWAY_NEXT_KEY) {
+        Some(target) if target != node => false,
+        Some(_) => {
+            ctx.remove(SEGWAY_NEXT_KEY);
+            true
+        }
+        None => true,
+    }
+}
+
+#[cfg(test)]
+mod route_completion_tests {
+    use super::*;
+
+    #[test]
+    fn unresolved_route_cannot_complete() {
+        let mut ctx = ExecutionContext::new();
+        assert!(ensure_route_resolved(&mut ctx).is_ok());
+        ctx.insert(SEGWAY_NEXT_KEY.into(), "test:earlier".into());
+        assert!(ensure_route_resolved(&mut ctx).unwrap_err().contains("test:earlier"));
+    }
+
+    #[test]
+    fn forward_route_resolves_but_earlier_and_missing_targets_fail() {
+        let nodes = ["earlier", "failure", "middle", "forward"];
+        for (target, expected) in [("forward", true), ("earlier", false), ("missing", false)] {
+            let mut ctx = ExecutionContext::new();
+            ctx.insert(SEGWAY_NEXT_KEY.into(), target.into());
+            for node in &nodes[2..] {
+                accept_route_node(&mut ctx, node);
+            }
+            assert_eq!(ensure_route_resolved(&mut ctx).is_ok(), expected);
+        }
+    }
 }
 
 fn record_materialization_terminal(
