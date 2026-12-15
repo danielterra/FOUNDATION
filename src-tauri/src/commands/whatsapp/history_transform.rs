@@ -1812,6 +1812,11 @@ async fn scan_supported(
             }
         }
         if live.is_some() && std::time::Instant::now() >= next_report {
+            let (received, persisted, failed) = crate::whatsapp_store::raw_ingress_counts();
+            let (bot_received, bot_persisted, bot_failed) = crate::whatsapp_store::raw_bot_ingress_counts();
+            crate::diagnostics::log_backend("info", &format!(
+                "[whatsapp] RAW pipeline live_received={received} live_persisted={persisted} live_failed={failed} bot_received={bot_received} bot_persisted={bot_persisted} bot_failed={bot_failed} selected={recognized} deferred={deferred} transformed={transformed} link_attempts={live_link_calls}"
+            ));
             crate::diagnostics::log_backend("info", &format!(
                 "[whatsapp] RAW transformation progress recognized={recognized} committed={transformed} deferred={deferred} unsupported={unsupported} source_failures={source_failures} scanned={sources_scanned} source_kinds={source_kinds:?} unsupported_reasons={unsupported_reasons:?} page_records={source_page_records} page_opens={page_open_count} page_cache_hits={page_cache_hits} page_cache_evictions={page_cache_evictions} page_cache_bytes={page_cache_bytes} page_bytes={page_bytes} scan_wall_ms={} candidate_scan_ms={candidate_scan_ms} page_open_ms={page_open_ms} page_verify_ms={page_verify_ms} page_file_load_ms={page_file_load_ms} page_extract_ms={page_extract_ms} action_ms={action_ms} persistence_ms={persistence_ms} live_promotion_calls={live_promotion_calls} live_promotion_ms={live_promotion_ms} live_transform_calls={live_transform_calls} live_transform_ms={live_transform_ms} live_link_calls={live_link_calls} live_link_ms={live_link_ms} counter_schedule_calls={counter_schedule_calls} counter_schedule_ms={counter_schedule_ms} deferred_reasons={deferred_reasons:?} source_failure_reasons={source_reasons:?}",
                 scan_started.elapsed().as_millis(),

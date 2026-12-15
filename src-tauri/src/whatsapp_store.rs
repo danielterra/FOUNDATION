@@ -11391,13 +11391,69 @@ pub(crate) async fn persist_live_raw_event(
     job: String,
     scope: String,
 ) -> Result<String, String> {
-    persist_live_raw_event_at(
+    RAW_INGRESS_COUNTS.receive();
+    let result = persist_live_raw_event_at(
         executor,
         job,
         scope,
         crate::paths::whatsapp_private_dir("whatsapp_inbound_envelopes"),
     )
-    .await
+    .await;
+    RAW_INGRESS_COUNTS.finish(result.is_ok());
+    result
+}
+
+#[derive(Default)]
+struct RawIngressCounts {
+    received: std::sync::atomic::AtomicU64,
+    persisted: std::sync::atomic::AtomicU64,
+    failed: std::sync::atomic::AtomicU64,
+}
+
+impl RawIngressCounts {
+    fn receive(&self) {
+        self.received.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn finish(&self, success: bool) {
+        let counter = if success { &self.persisted } else { &self.failed };
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod raw_ingress_count_tests {
+    #[test]
+    fn counts_success_and_failure_without_payload() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let counts = super::RawIngressCounts::default();
+        counts.receive();
+        counts.receive();
+        counts.finish(true);
+        counts.finish(false);
+        assert_eq!((counts.received.load(Relaxed), counts.persisted.load(Relaxed), counts.failed.load(Relaxed)), (2, 1, 1));
+    }
+}
+
+static RAW_INGRESS_COUNTS: RawIngressCounts = RawIngressCounts {
+    received: std::sync::atomic::AtomicU64::new(0),
+    persisted: std::sync::atomic::AtomicU64::new(0),
+    failed: std::sync::atomic::AtomicU64::new(0),
+};
+
+static RAW_BOT_INGRESS_COUNTS: RawIngressCounts = RawIngressCounts {
+    received: std::sync::atomic::AtomicU64::new(0),
+    persisted: std::sync::atomic::AtomicU64::new(0),
+    failed: std::sync::atomic::AtomicU64::new(0),
+};
+
+pub(crate) fn raw_ingress_counts() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (RAW_INGRESS_COUNTS.received.load(Relaxed), RAW_INGRESS_COUNTS.persisted.load(Relaxed), RAW_INGRESS_COUNTS.failed.load(Relaxed))
+}
+
+pub(crate) fn raw_bot_ingress_counts() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (RAW_BOT_INGRESS_COUNTS.received.load(Relaxed), RAW_BOT_INGRESS_COUNTS.persisted.load(Relaxed), RAW_BOT_INGRESS_COUNTS.failed.load(Relaxed))
 }
 
 pub(crate) async fn persist_raw_bot_stanza(
@@ -11407,7 +11463,8 @@ pub(crate) async fn persist_raw_bot_stanza(
     bot_outputs: &[whatsapp_rust::types::durability_hook::AtomicRawBotOutput],
     scope: String,
 ) -> Result<Vec<String>, String> {
-    persist_raw_bot_stanza_at(
+    RAW_BOT_INGRESS_COUNTS.receive();
+    let result = persist_raw_bot_stanza_at(
         executor,
         stanza,
         evidence,
@@ -11415,7 +11472,9 @@ pub(crate) async fn persist_raw_bot_stanza(
         scope,
         crate::paths::whatsapp_private_dir("whatsapp_inbound_envelopes"),
     )
-    .await
+    .await;
+    RAW_BOT_INGRESS_COUNTS.finish(result.is_ok());
+    result
 }
 
 async fn persist_raw_bot_stanza_at(
