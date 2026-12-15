@@ -1912,6 +1912,15 @@ async fn scheduled_formula_cancellation_blocks_dependent() {
                 STATUS_CANCELLED
             );
             assert!(context.contains_key("__executionCancelled"));
+            assert!(context["__executionCancelled"].contains("test:total"));
+            let definition = executor
+                .read(|conn| {
+                    crate::owl::get_all_literal_properties(conn, "test:total", "foundation:formula")
+                        .map_err(|error| error.to_string())
+                })
+                .await
+                .unwrap();
+            assert!(definition.iter().any(|value| value == "2"));
             let reason = executor
                 .read(|conn| {
                     crate::owl::get_literal_property(conn, "test:step", "foundation:stepError")

@@ -6,7 +6,7 @@ pub mod chat_storage;
 pub mod connector;
 mod connector_package;
 mod datasync;
-mod entity;
+pub(crate) mod entity;
 pub mod formula_worker;
 pub mod imap;
 pub mod ingestion;

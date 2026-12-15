@@ -5,8 +5,8 @@ use tauri::{Emitter, Manager, State};
 
 mod individual;
 
-fn enqueue_formula_jobs(
-    app: &tauri::AppHandle,
+fn enqueue_formula_jobs<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     jobs: Vec<crate::commands::formula_worker::NewFormulaRecalcJob>,
 ) {
     if jobs.is_empty() {
@@ -971,6 +971,17 @@ pub async fn widget_inspector__update_property(
     app: tauri::AppHandle,
     executor: State<'_, DbExecutor>,
 ) -> Result<(), String> {
+    update_property_with_formula_hook(entity_id, property_iri, value, datatype, &app, &executor).await
+}
+
+pub(crate) async fn update_property_with_formula_hook<R: tauri::Runtime>(
+    entity_id: String,
+    property_iri: String,
+    value: String,
+    datatype: Option<String>,
+    app: &tauri::AppHandle<R>,
+    executor: &DbExecutor,
+) -> Result<(), String> {
     let entity_id_clone = entity_id.clone();
     let property_iri_clone = property_iri.clone();
     let is_property_formula =
@@ -1006,19 +1017,19 @@ pub async fn widget_inspector__update_property(
         let worker = app.state::<crate::commands::formula_worker::FormulaWorker>();
         worker.cancel_property(&entity_id);
         vec![
-            crate::commands::formula_worker::cancel_and_create_property_job(&executor, &entity_id)
+            crate::commands::formula_worker::cancel_and_create_property_job(executor, &entity_id)
                 .await?,
         ]
     } else {
         crate::commands::formula_worker::create_instance_recalc_jobs(
-            &executor,
+            executor,
             &entity_id,
             &property_iri,
         )
         .await?
     };
-    enqueue_formula_jobs(&app, jobs);
-    crate::realtime::emit_entity_updated(&app, &entity_id);
+    enqueue_formula_jobs(app, jobs);
+    crate::realtime::emit_entity_updated(app, &entity_id);
     Ok(())
 }
 

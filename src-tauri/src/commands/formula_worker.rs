@@ -4787,7 +4787,16 @@ pub(crate) async fn exercise_barrier_during_cancel(
         };
         let worker = app.state::<FormulaWorker>();
         if cancel {
-            worker.cancel_property(&job.property_iri);
+            crate::commands::entity::update_property_with_formula_hook(
+                job.property_iri.clone(),
+                "foundation:formula".into(),
+                "2".into(),
+                Some("xsd:string".into()),
+                app,
+                executor,
+            )
+            .await
+            .expect("definition update must succeed while the barrier waits");
         }
         let result =
             process_job(app, executor, &job, generation, &correlations, &barrier_ids).await;
