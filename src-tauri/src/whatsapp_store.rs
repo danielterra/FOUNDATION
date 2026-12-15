@@ -166,6 +166,34 @@ struct MarkerlessInboundEventProof {
     scope: String,
     source_record: String,
     revision: i64,
+    job_states: Vec<(String, String)>,
+}
+
+fn markerless_recovery_job_state_is_supported(state: &str) -> bool {
+    matches!(state, "pending" | "processed")
+}
+
+fn markerless_recovery_states_match_jobs(
+    jobs: &[String],
+    states: &[(String, String)],
+) -> bool {
+    jobs.len() == states.len()
+        && jobs.iter().all(|job| {
+            states
+                .iter()
+                .find(|(candidate, _)| candidate == job)
+                .is_some_and(|(_, state)| markerless_recovery_job_state_is_supported(state))
+        })
+}
+
+fn markerless_recovery_job_state<'a>(
+    states: &'a [(String, String)],
+    job: &str,
+) -> Option<&'a str> {
+    states
+        .iter()
+        .find(|(candidate, _)| candidate == job)
+        .map(|(_, state)| state.as_str())
 }
 
 fn inbound_signal_encoding_for_ordinal(
@@ -17425,6 +17453,7 @@ impl OntologyWhatsAppBackend {
             files,
             event_revision,
             event_source_record,
+            job_states,
         ) = self
             .executor
             .read(move |conn| {
@@ -17534,6 +17563,7 @@ impl OntologyWhatsAppBackend {
                     let mut shared_envelope = None::<String>;
                     let mut shared_envelope_file = None::<FileRef>;
                     let mut ordinals = std::collections::BTreeSet::new();
+                    let mut job_states = Vec::with_capacity(job_iris.len());
                     for candidate in job_iris {
                         let types = crate::owl::match_instances_batch_as_of(
                             conn,
@@ -17568,7 +17598,6 @@ impl OntologyWhatsAppBackend {
                                 != crate::core_ontology::whatsapp::SESSION_IRI
                             || iri(&candidate, "foundation:whatsappInboundJobScope")? != read_scope
                             || literal(&candidate, "foundation:inboundJobVersion")? != "1"
-                            || literal(&candidate, "foundation:inboundJobState")? != "pending"
                         {
                             return Err(
                                 "Markerless inbound job identity, scope, or state conflict".into(),
@@ -17578,6 +17607,11 @@ impl OntologyWhatsAppBackend {
                         if !matches!(kind.as_str(), "history" | "message" | "unknown") {
                             return Err("Markerless inbound job kind invalid".into());
                         }
+                        let job_state = literal(&candidate, "foundation:inboundJobState")?;
+                        if !markerless_recovery_job_state_is_supported(&job_state) {
+                            return Err("Markerless inbound job state invalid".into());
+                        }
+                        job_states.push((candidate.clone(), job_state));
                         let padding: u8 =
                             match one(&candidate, "foundation:inboundJobPaddingVersion")? {
                                 Object::Literal {
@@ -17694,6 +17728,7 @@ impl OntologyWhatsAppBackend {
                         files,
                         event_revision,
                         event_source_record,
+                        job_states,
                     ))
                 })
             })
@@ -17869,6 +17904,7 @@ impl OntologyWhatsAppBackend {
                 scope,
                 source_record: event_source_record,
                 revision: event_revision,
+                job_states,
             },
             directory,
             _file_guards: guards,
@@ -18848,6 +18884,33 @@ impl OntologyWhatsAppBackend {
                                 "Markerless inbound event evidence changed before commit".into()
                             );
                         }
+                        let marker_job_iris = marker
+                            .jobs
+                            .iter()
+                            .map(|row| row.1.clone())
+                            .collect::<Vec<_>>();
+                        if !markerless_recovery_states_match_jobs(
+                            &marker_job_iris,
+                            &proof.job_states,
+                        ) {
+                            return Err("Markerless inbound job state inventory changed".into());
+                        }
+                        for (candidate, expected_state) in &proof.job_states {
+                            if !markerless_recovery_job_state_is_supported(expected_state) {
+                                return Err("Markerless inbound job state invalid".into());
+                            }
+                            if crate::owl::get_literal_property(
+                                conn,
+                                candidate,
+                                "foundation:inboundJobState",
+                            )
+                            .map_err(|e| e.to_string())?
+                            .as_deref()
+                                != Some(expected_state.as_str())
+                            {
+                                return Err("Markerless inbound job state changed before commit".into());
+                            }
+                        }
                     }
                     if let Some(expected) = account.as_deref() {
                         let current = Self::current::<whatsapp_rust::wacore::store::Device>(
@@ -18908,6 +18971,10 @@ impl OntologyWhatsAppBackend {
                     }
                     Self::apply_signal_delta(conn, &delta, &tx_conflict)?;
                     for (ordinal, job, kind, padding, plaintext, _) in &marker.jobs {
+                        let job_state = tx_markerless_event
+                            .as_ref()
+                            .and_then(|proof| markerless_recovery_job_state(&proof.job_states, job))
+                            .unwrap_or("pending");
                         let number = |value: u32| Object::Literal {
                             value: value.to_string(),
                             datatype: Some("xsd:nonNegativeInteger".into()),
@@ -18944,7 +19011,7 @@ impl OntologyWhatsAppBackend {
                             ),
                             (
                                 "foundation:inboundJobState",
-                                Some(history_event_text("pending")),
+                                Some(history_event_text(job_state)),
                             ),
                             (
                                 "foundation:inboundJobVersion",
@@ -33791,6 +33858,35 @@ mod tests {
     }
 
     #[test]
+    fn markerless_recovery_preserves_pending_and_processed_job_states_only() {
+        let jobs = vec!["job-pending".to_owned(), "job-processed".to_owned()];
+        let states = vec![
+            ("job-pending".to_owned(), "pending".to_owned()),
+            ("job-processed".to_owned(), "processed".to_owned()),
+        ];
+        assert!(super::markerless_recovery_states_match_jobs(&jobs, &states));
+        assert_eq!(
+            super::markerless_recovery_job_state(&states, "job-pending"),
+            Some("pending")
+        );
+        assert_eq!(
+            super::markerless_recovery_job_state(&states, "job-processed"),
+            Some("processed")
+        );
+        assert!(!super::markerless_recovery_states_match_jobs(
+            &jobs,
+            &[("job-pending".into(), "pending".into())]
+        ));
+        assert!(!super::markerless_recovery_states_match_jobs(
+            &jobs,
+            &[
+                ("job-pending".into(), "pending".into()),
+                ("job-processed".into(), "failed".into()),
+            ]
+        ));
+    }
+
+    #[test]
     fn markerless_inbound_metadata_uses_encrypted_node_ordinal_after_meta() {
         use super::inbound_signal_encoding_for_ordinal;
         let meta = whatsapp_rust::NodeBuilder::new("meta")
@@ -35048,6 +35144,83 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn markerless_recovery_preserves_processed_and_pending_jobs() {
+        use whatsapp_rust::store::signal_overlay::{
+            SignalEnvelopeEncoding, SignalEnvelopeKind, SignalNotification, SignalOverlay,
+            SignalStanzaIdentity,
+        };
+        let (directory, path) = fixture_path();
+        let executor = fixture_executor(&path);
+        executor
+            .write(|conn| {
+                crate::core_ontology::whatsapp::ensure_session(conn)?;
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
+        let backend = configured_test_backend(executor.clone());
+        let mut device = whatsapp_rust::wacore::store::Device::new();
+        device.pn = Some("15551234567@s.whatsapp.net".parse().unwrap());
+        DeviceStore::save(&backend, &device).await.unwrap();
+        let scope = ensure_whatsapp_import_scope(&executor, "+15551234567").await.unwrap();
+        let stanza = fixture_signal_stanza(
+            SignalStanzaIdentity {
+                message_id: "synthetic-recovery".into(),
+                chat: "15550001111@s.whatsapp.net".into(),
+                sender: "15550001111@s.whatsapp.net".into(),
+            },
+            vec![("msg", bytes::Bytes::from_static(b"a")), ("msg", bytes::Bytes::from_static(b"b"))],
+        );
+        let fingerprint = whatsapp_rust::message::isolated_decrypt::retry_envelope_fingerprint(
+            &stanza.node_bytes,
+        ).unwrap();
+        let raw = directory.path().canonicalize().unwrap().join("raw");
+        let delta = SignalOverlay::new(backend.signal_snapshot(Vec::new()).await.unwrap()).delta();
+        let notifications = (0..2).map(|ordinal| SignalNotification {
+            ordinal,
+            padding_version: 2,
+            plaintext: bytes::Bytes::from(vec![ordinal as u8 + 1]),
+            kind: SignalEnvelopeKind::Message,
+            enc_type: SignalEnvelopeEncoding::Session,
+        }).collect();
+        let jobs = backend.commit_inbound_stanza_versioned_at(
+            delta, stanza, notifications, raw.clone(), Some(fingerprint),
+        ).await.unwrap();
+        let event = persist_live_raw_event_at(&executor, jobs[1].clone(), scope.clone(), raw.clone())
+            .await.unwrap();
+        let key = executor.read({
+            let job = jobs[0].clone();
+            move |conn| crate::owl::get_literal_property(conn, &job, "foundation:inboundJobStanzaKey")
+                .map_err(|e| e.to_string())
+        }).await.unwrap().unwrap();
+        executor.write({
+            let processed = jobs[0].clone();
+            let marker = OntologyWhatsAppBackend::subject("inbound_atomic_stanza", &key);
+            move |conn| {
+                crate::owl::Individual::new(&processed).replace_property_literals(
+                    conn, "foundation:inboundJobState", vec![history_event_text("processed")], "test",
+                ).map_err(|e| e.to_string())?;
+                crate::owl::Individual::clear_property(conn, &marker, PREDICATE, "test")
+                    .map_err(|e| e.to_string())?;
+                Ok(String::new())
+            }
+        }).await.unwrap();
+        let recovery = backend.load_markerless_inbound_recovery_at(
+            event, jobs[1].clone(), scope, raw,
+        ).await.unwrap();
+        backend.commit_markerless_inbound_recovery(recovery).await.unwrap();
+        for (job, expected) in jobs.iter().zip(["processed", "pending"]) {
+            let state = executor.read({
+                let job = job.clone();
+                move |conn| crate::owl::get_literal_property(conn, &job, "foundation:inboundJobState")
+                    .map_err(|e| e.to_string())
+            }).await.unwrap();
+            assert_eq!(state.as_deref(), Some(expected));
+        }
+        assert!(backend.load_inbound_job_guarded_at(jobs[1].clone(), directory.path().join("raw")).await.is_ok());
     }
 
     #[tokio::test]

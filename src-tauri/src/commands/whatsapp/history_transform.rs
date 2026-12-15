@@ -1540,7 +1540,23 @@ async fn scan_supported(
                 } => {
                     let event_for_count = event.clone();
                     let (result, elapsed_ms) = match (settled, live.as_ref()) {
-                        (true, _) => {
+                        (true, Some((live, _))) => {
+                            let started = std::time::Instant::now();
+                            let result = async {
+                                live.repair_marker_for_settled_live_raw(&event, &job)
+                                    .await?;
+                                store::link_live_domain_transform(
+                                    executor,
+                                    event,
+                                    job,
+                                    scope.to_owned(),
+                                )
+                                .await
+                            }
+                            .await;
+                            (result, started.elapsed().as_millis())
+                        }
+                        (true, None) => {
                             let started = std::time::Instant::now();
                             let result = store::link_live_domain_transform(
                                 executor,
