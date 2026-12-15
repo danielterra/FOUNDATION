@@ -41,6 +41,8 @@
 </script>
 
 <!-- @story foundation:UserStory_1774328976014 -->
+<!-- @story foundation:UserStory_1776022844336 -->
+<!-- @ac foundation:AcceptanceCriterion_1780672138112 -->
 <!-- @ac foundation:AcceptanceCriterion_1780779686984 -->
 <!-- @ac foundation:AcceptanceCriterion_1780779686759 -->
 <!-- @ac foundation:AcceptanceCriterion_1780779686833 -->
@@ -50,7 +52,7 @@
 		<span class="material-symbols-outlined question-icon">help_outline</span>
 		<span class="question-label semantic-label">Question</span>
 	</div>
-	<div class="question-text"><MarkdownValue value={q.question} {onEntityClick} /></div>
+	<div class="question-text"><MarkdownValue value={q.question} openEntityInspector={onEntityClick} /></div>
 	{#if answer === '[Question dismissed by user]'}
 		<div class="question-answered">Cancelled</div>
 	{:else if answer}

@@ -188,6 +188,8 @@
     return pill;
   }
 
+  // @story foundation:UserStory_1776022844336
+  // @ac foundation:AcceptanceCriterion_1780672138112
   function replaceIriTextNodes(root, resolutions) {
     if (Object.keys(resolutions).length === 0) return;
 
