@@ -18,9 +18,9 @@
 - NEVER use project memory files (`memory/`, `MEMORY.md`); durable project rules belong in role guides and skills.
 
 ## User authorization and delivery
-- ALWAYS continue on the currently open release branch until the user explicitly asks to create a new one.
+- For each new session or package, create a descriptively named work branch from the version branch. The version branch remains the delivery destination.
 - NEVER create a release branch, stash, or reset without explicit user authorization.
-- After the primary agent completes a User Story, an approved feature set, or a Bug, run `$code-deliver` as specified in `.agents/skills/userstory-implement/SKILL.md`. That standing authorization covers review, in-scope fixes, safe artifact cleanup, commit, and push of the whole working tree on the current branch. Do not ask for another delivery confirmation.
+- After the primary agent completes a User Story, an approved feature set, or a Bug, run `$code-deliver` as specified in `.agents/skills/userstory-implement/SKILL.md`. Follow the package-scoped delivery procedure in .agents/skills/code-deliver/SKILL.md. Do not ask for another delivery confirmation.
 - ALWAYS keep release and deployment actions intentional. Merging into `main`, merging a pull request, and deployment still require the user's explicit command.
 - ALWAYS surface material data, security, migration, or fallback decisions before implementing them.
 - ALWAYS distinguish reusable Foundation platform work from a configured application's behavior; keep app-specific changes in its ontology, automations, or widgets and NEVER create Foundation Features/User Stories for those changes.

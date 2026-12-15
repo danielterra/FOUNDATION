@@ -23,7 +23,7 @@ The developer updates assigned ACs to `Em Desenvolvimento` at start and `Impleme
 
 ## Before dispatch
 
-Resolve the story set and parent Feature in Foundation MCP. Verify linked ACs, scope, status, dependencies, story approval changelogs, and the approved structured Feature records. Use the Feature plan as the only planning source. If an approval or scope decision is missing, return to `$feature-plan` or `$userstory-plan` before dispatch. Stay on the current release branch and preserve concurrent work.
+Resolve the story set and parent Feature in Foundation MCP. Verify linked ACs, scope, status, dependencies, story approval changelogs, and the approved structured Feature records. Use the Feature plan as the only planning source. If an approval or scope decision is missing, return to `$feature-plan` or `$userstory-plan` before dispatch. Use a descriptive work branch based on the version branch and preserve concurrent work.
 
 A quick fix may reuse existing approvals when the approved Feature contracts and AC already cover it. Return material contract changes to the primary agent for the applicable approval gates.
 
@@ -38,8 +38,8 @@ For a behavior-preserving implementation refactor tracked by `foundation:Softwar
 3. Require focused checks and background IAB inspection for UI changes. Collect the changed production source paths by repository, actual contract signatures or removals keyed by plan IRI, affected story and AC IRIs, status readbacks, evidence, and reproducible steps.
 4. The primary agent performs the final review and a focused validation of what matters to the user. Prefer a short app smoke test for expensive end-to-end workflows. Skip exhaustive edge cases unless there is meaningful data-loss, security, migration, or reliability risk. Do not claim a behavior was validated without observing it.
 5. Reconcile the delivered Feature records with the code and update the source graph for changed production paths. Persist the primary agent's evidence and final status for each AC, then read back the affected records and statuses. Use `Completed` only when all in-scope ACs are verified; use `Pending Change` when a fix is needed; use `Blocked` only for a concrete external blocker.
-6. When this story is the whole delivery, invoke `$code-deliver` once immediately after the primary agent approves it as Completed. Do not wait for another user request. When the story belongs to an approved set delivered by `$feature-implement`, that skill invokes `$code-deliver` once after the whole set is completed. The user's standing authorization covers delivery review, in-scope fixes, safe artifact cleanup, commit, and push of the whole working tree on the current branch. Do not narrow the commit to this story. Stop for any ambiguity or delivery blocker. Do not reset, stash, or revert.
-7. Never merge into `main`, merge a pull request, or deploy unless the user explicitly commands that action. Routine User Story delivery ends after the reviewed commit is pushed to the current branch.
+6. When this story is the whole delivery, invoke `$code-deliver` once immediately after the primary agent approves it as Completed. Do not wait for another user request. When the story belongs to an approved set delivered by `$feature-implement`, that skill invokes `$code-deliver` once after the whole set is completed. Deliver only the reviewed package to the version branch following code-deliver. Stop for any ambiguity or delivery blocker. Do not reset, stash, or revert.
+7. Never merge into `main`, merge a pull request, or deploy unless the user explicitly commands that action. Routine User Story delivery ends after the reviewed commit is integrated and pushed to the version branch.
 
 ## Quick-fix path
 
@@ -50,5 +50,5 @@ For a confirmed defect covered by an existing AC and plan, the architect perform
 - Never implement app-specific behavior as a Foundation Feature/User Story; configure it in that application's ontology, automation, or widget.
 - Never let the developer set final AC/User Story outcomes.
 - Never mark an AC complete based only on source code or a passing build; validate the main user-visible outcome.
-- Do not reset, stash, or revert. Commit and push only through the `$code-deliver` step above, which includes the whole working tree.
+- Do not reset, stash, or revert. Commit and push only through the `$code-deliver` step above, which delivers only the reviewed package.
 - Respond to the user in Portuguese.

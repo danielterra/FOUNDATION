@@ -26,12 +26,12 @@ Bug identificado → evidência → Bug ligado à US/AC → revisão de arquitet
 3. The Architect checks the approved Feature records and affected User Story ACs. The Architect returns coverage or a concise Feature contract delta. The primary agent obtains approval for material new or changed contracts and scope before marking the Bug Ready for Development and dispatching.
 4. The primary agent moves the Bug to `InProgress` and reads it back at dispatch. One `developer-fullstack` implements the Bug end to end within linked scope, moves assigned ACs to `Em Desenvolvimento` and then `Implementado`, records evidence, and hands off directly to the primary agent. Routine fixes do not go back to the Architect.
 5. The primary agent performs focused validation of the symptom and expected behavior, reconciles affected Feature contracts and source records, then records and reads back evidence and status. Close only when the symptom no longer reproduces and the correction works. If it persists, return to `Mudança Pendente`; `Blocked` requires a concrete external blocker.
-6. After completing the Bug, invoke `$code-deliver` once for the whole worktree. Do not ask again for delivery confirmation. Never merge into `main`, merge a PR, or deploy without the user's explicit command.
+6. After completing the Bug, invoke `$code-deliver` once for the reviewed package. Do not ask again for delivery confirmation. Never merge into `main`, merge a PR, or deploy without the user's explicit command.
 
 ## Rules
 
 - The primary agent owns product status and final validation; no separate validation role or agent is part of the workflow.
 - Do not skip evidence; reuse completed reproduction and diagnosis instead of repeating them.
 - Do not repeat full test suites when an existing result remains valid; rerun only checks invalidated by edits.
-- Do not reset, stash, or revert. Commit and push only through the `$code-deliver` step above, which includes the whole working tree.
+- Do not reset, stash, or revert. Commit and push only through the `$code-deliver` step above, which delivers only the reviewed package.
 - Respond in Portuguese.

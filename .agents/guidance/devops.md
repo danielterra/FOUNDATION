@@ -4,7 +4,7 @@ Read before managing the local app, logs, branch/release delivery, or CI configu
 
 ## Managed development server
 - ALWAYS choose the shortest practical path that preserves required checks for this local, single-user app. Reuse existing builds and test binaries when they still apply. Present the fastest viable option first when offering choices.
-- ALWAYS develop directly in the shared Foundation and sibling `foundation-core` workspaces and the managed running app. NEVER create temporary repository copies or worktrees for implementation or testing. Preserve source, user data, and concurrent changes.
+- Develop each package on a descriptive work branch based on the version branch. Follow code-deliver for selective integration. NEVER create temporary repository copies or worktrees for implementation or testing. Preserve source, user data, and concurrent changes.
 - ALWAYS designate one build coordinator per active delivery. Batch edits before compilation, inspect the managed rebuild and active Cargo jobs, then sequence the necessary build and tests to avoid lock contention and redundant recompilation. Let independent, non-conflicting work proceed; rerun checks only when relevant changes invalidate their evidence. Record real failures and preserve required validation.
 - For visual Acceptance Criteria, ensure the developer inspects the locally built app and the primary agent validates using the integrated browser, never Safari. Report unavailable browser access and exact validation steps to the primary agent.
 - ALWAYS let Codex manage `foundation-dev` through PM2 and `.agents/skills/server-start`, `server-stop`, or `server-restart`; NEVER launch `npm run tauri dev` directly or run `pm2 restart`.
@@ -22,7 +22,7 @@ Read before managing the local app, logs, branch/release delivery, or CI configu
 - ALWAYS keep CI/release builds on the configured explicit tag or manual workflow trigger; NEVER add branch-merge deployment triggers without explicit user request.
 - ALWAYS keep the dev bridge bound to loopback and the exact development origin with `.serve_assets(false)`; NEVER expose it or its asset-serving endpoint in release builds.
 - NEVER run `npm run build`; production builds use the release flow. Use Foundation MCP to inspect or change the live ontology. Generate Core's `assets/ontology.sql` from tracked Turtle with `export-sql`, then run `verify` against the reviewed allowlist using the [ontology base pipeline](../../scripts/ontology-base-pipeline/README.md).
-- ALWAYS continue on the currently open release branch until the user explicitly asks to create a new one. NEVER create a different release branch before that confirmation.
+- Keep the version branch as the delivery destination. NEVER create a different release branch before that confirmation.
 - ALWAYS use `$release-create` for releases and keep deployment intentional.
 - NEVER leave dead code, unreachable dispatch entries, orphan components, or files after a fix.
 - ALWAYS name work artifacts `YYYYMMDD-HHMMSS-description.md`.

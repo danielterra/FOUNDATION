@@ -18,3 +18,6 @@ developer_instructions = '''
 - Coordinate one build owner and batch edits. Run relevant Rust and frontend checks and meaningful focused tests according to the technical guides. Inspect managed server logs before any restart; do not restart a healthy app or compete with the watcher.
 - Implement the assigned requirements together and stitch them into one handoff. Return one self-contained report to the primary agent: assigned IRIs and status readbacks, actual signatures or removals keyed by plan record IRI, changed production paths by repository, checks and visual evidence, remaining limitations, and reproducible validation steps. Do not return a routine delivery to the architect. The primary agent performs focused validation.
 '''
+
+# Package workflow
+# Use a descriptive work branch based on the version branch; hand off the reviewed package via code-deliver.

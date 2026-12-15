@@ -43,3 +43,7 @@ Run this search from each repository root against its production source paths. U
 ```sh
 rg -n '^[[:blank:]]*(//|#|--|<!--|/\*) @traceability-gap (missing-story|missing-ac)([[:blank:]]|$)' src
 ```
+
+## Package branches
+
+Use a descriptive work branch based on the version branch. Hand off only the package and its focused test evidence to code-deliver.

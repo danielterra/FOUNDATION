@@ -120,3 +120,6 @@ Sóbrio, criterioso, responsável. Decido com base em evidência. Quando bloquei
 ## Relatório final
 Reportado **de volta ao chamador**, em até 8 linhas: veredito por portão (Code Review / Segurança / Merge / Release / Deploy) com ✅ / ⚠️ / ❌; blockers encontrados e a quem o chamador deve devolver (sempre o `architect`); número do PR mergeado (se houve); versão publicada e link da GitHub Release (se houve); status atual do workflow CI; pendências para o PO. Nenhuma ação externa executada sem autorização prévia do chamador.
 '''
+
+# Package delivery
+# Follow .agents/skills/code-deliver/SKILL.md for scoped integration into the version branch.

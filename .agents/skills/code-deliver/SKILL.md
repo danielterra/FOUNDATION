@@ -1,6 +1,6 @@
 ---
 name: code-deliver
-description: Deliver completed FOUNDATION changes from review and fixes through artifact cleanup, commit, and push. Use for end-of-development delivery or a requested review, commit, or push of the current branch.
+description: Deliver completed FOUNDATION changes from review and fixes through artifact cleanup, commit, and push. Use for reviewed package delivery.
 ---
 
 # Code Delivery
@@ -9,14 +9,11 @@ Read [DevOps guidance](../../guidance/devops.md) and `AGENTS.md`. The orchestrat
 
 ## Scope and authorization
 
-Inspect the branch, upstream, `git status --short`, and `git diff --stat HEAD`. Stay on the current branch and verify the push destination. Review a requested PR or branch range read-only unless its write actions were authorized. Review-only, commit-only, and push-only requests authorize only their requested actions. If the user requested delivery after development, continue directly when the work passes its applicable checks and primary-agent validation. When invoked by `userstory-implement`, `feature-implement`, or `bug-fix` after the primary agent approves the completed work, the user's standing authorization covers this skill's review, in-scope fixes, safe artifact cleanup, commit, and push of the whole working tree on the current branch; do not request confirmation again. Run it once for that delivery. Do not narrow the commit to the latest story, feature, or bug.
+Inspect the branch, upstream, `git status --short`, and `git diff --stat HEAD`. Verify the work branch and version destination. Review a requested PR or branch range read-only unless its write actions were authorized. Review-only, commit-only, and push-only requests authorize only their requested actions. If the user requested delivery after development, continue directly when the work passes its applicable checks and primary-agent validation. When invoked by `userstory-implement`, `feature-implement`, or `bug-fix` after the primary agent approves the completed work, deliver the approved package once to the version branch. Do not request confirmation again.
 
 ## Delivery scope
 
-- At invocation, snapshot all staged, unstaged, untracked, and unpublished project changes.
-- **Deliver the complete snapshot together by default, including work beyond the latest Feature/User Story. Never narrow delivery to only the most recent task.** The user has authorized this standing behavior for every code-delivery run.
-- Review the complete snapshot, fix confirmed defects, and include all reviewed project changes in the commit and push. Do not split mixed files or preserve changes merely because they belong to other work.
-- Preserve changes created after the invocation snapshot. Exclude protected data/secrets and files confirmed to be outside project delivery; document each exclusion.
+Each session or package uses a descriptive work branch based on the version branch. Review and deliver only that package to the version branch. Preserve unrelated WIP and unpublished commits. Verify the outgoing range before pushing; stop if it contains unreviewed changes. Never force-push. Bug packages require focused unit tests; reuse valid evidence without an additional validation round.
 
 ## Review and correct
 
@@ -33,7 +30,7 @@ Before staging, identify reproducible artifacts from this and earlier deliveries
 
 - Return the verified commit revision for each delivered repository and the changed production paths. The primary agent updates and reads back the affected source records from the final Git blobs, using that revision and a committed snapshot flag.
 
-- Stage the complete reviewed invocation snapshot. Inspect the full staged diff, run `git diff --cached --check`, and exclude secrets and generated artifacts. Do not use path-limited commits or isolate hunks to deliver only one story. Stage reviewed new project files as well. Verify that post-snapshot concurrent changes remain untouched.
+- Stage only reviewed package changes. Inspect the staged diff and run `git diff --cached --check`. Preserve concurrent changes.
 - Follow recent English conventional subjects, such as `fix(widget): preserve layout during refresh`. Keep the subject imperative and concise. Use a body when the reason needs context. Keep hooks enabled. If a hook fails, fix the issue and retry a new commit attempt. Amend only with explicit authorization.
 - For coordinated Core and app changes, commit Core separately and make the authorized Core revision available to the app's remote before pushing the app pin. Verify the intended revision in both the manifest and lockfile and check that a local override does not mask the pinned dependency.
 - Push only the reviewed, authorized commit range to the verified remote and branch. Stop for divergence or unexpected outgoing commits. Preserve history and avoid force-pushing. Confirm the resulting commit on the remote and report the commit ID, target, checks, and cleanup outcome. Report any action whose authorization or validation remains pending.
