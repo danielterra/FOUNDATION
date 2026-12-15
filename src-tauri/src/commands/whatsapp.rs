@@ -7684,7 +7684,7 @@ pub async fn whatsapp__get_connection_snapshot(
     let phone_number_availability =
         phone_number_availability(authenticated, phone_number.as_deref());
     serde_json::to_string(&WhatsAppConnectionSnapshot {
-        state: snapshot.state,
+        state: visible_connection_state(snapshot.state, authenticated),
         qr_code: snapshot.qr_code,
         qr_expires_at: snapshot.qr_expires_at,
         phone_number,
@@ -7692,6 +7692,16 @@ pub async fn whatsapp__get_connection_snapshot(
         reconnect_progress: snapshot.reconnect_progress,
     })
     .map_err(|error| error.to_string())
+}
+
+// @story foundation:UserStory_1796655633213
+// @ac foundation:AcceptanceCriterion_1796655633315
+fn visible_connection_state(state: String, active_client: bool) -> String {
+    if state == "connected" && !active_client {
+        "disconnected".into()
+    } else {
+        state
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -7918,7 +7928,7 @@ async fn process_outgoing_whatsapp_message<R: tauri::Runtime>(
             // An error can occur after the remote server accepted the stanza.
             // Keep it reconcilable and never resend automatically.
             let _ = crate::whatsapp_store::set_outgoing_whatsapp_message_status(executor, message_iri.to_string(), WHATSAPP_OUTGOING_STATUS_UNCONFIRMED).await;
-            let _ = app.emit("whatsapp:status", serde_json::json!({"state":"connected"}));
+            let _ = app.emit("whatsapp:status", service.connection_status_snapshot());
         }
     }
 }
@@ -8199,7 +8209,7 @@ impl WhatsAppService {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .state = "restoring".into();
-            let _ = app.emit("whatsapp:status", self.snapshot());
+            let _ = app.emit("whatsapp:status", self.connection_status_snapshot());
         }
         if self.snapshot().state != "restoring" {
             return Ok(matches!(
@@ -8312,7 +8322,7 @@ impl WhatsAppService {
                 state.qr_code = None;
                 state.qr_expires_at = None;
                 drop(state);
-                let _ = app.emit("whatsapp:status", self.snapshot());
+                let _ = app.emit("whatsapp:status", self.connection_status_snapshot());
             }
         }
         result
@@ -8338,6 +8348,17 @@ impl WhatsAppService {
                 .unwrap_or_else(|error| error.into_inner())
                 .clone(),
         }
+    }
+
+    // @story foundation:UserStory_1796655633213
+    // @ac foundation:AcceptanceCriterion_1796655633315
+    fn connection_status_snapshot(&self) -> WhatsAppSessionSnapshot {
+        self.reconcile_connection_snapshot(self.snapshot())
+    }
+
+    fn reconcile_connection_snapshot(&self, mut snapshot: WhatsAppSessionSnapshot) -> WhatsAppSessionSnapshot {
+        snapshot.state = visible_connection_state(snapshot.state, self.connected_client().is_some());
+        snapshot
     }
 
     fn connected_client(&self) -> Option<Arc<whatsapp_rust::Client>> {
@@ -8532,7 +8553,7 @@ impl WhatsAppService {
                 Ok(String::new())
             })
             .await?;
-        let _ = app.emit("whatsapp:status", self.snapshot());
+        let _ = app.emit("whatsapp:status", self.connection_status_snapshot());
         Ok(())
     }
 
@@ -8731,7 +8752,7 @@ impl WhatsAppService {
                                         crate::commands::log_backend("error", &format!("[whatsapp] lifecycle reconnect transition persistence failed: {error}"));
                                     }
                                 } else {
-                                    let _ = app.emit("whatsapp:status", service.snapshot());
+                                    let _ = app.emit("whatsapp:status", service.connection_status_snapshot());
                                 }
                             }
                         }
@@ -9208,7 +9229,7 @@ impl WhatsAppService {
                     Ok(true) => {}
                     Err(error) => {
                         let _ = self.transition(&app, &executor, "disconnect_failed").await;
-                        let _ = app.emit("whatsapp:status", self.snapshot());
+                        let _ = app.emit("whatsapp:status", self.connection_status_snapshot());
                         return Err(error.to_string());
                     }
                 }
@@ -9221,13 +9242,13 @@ impl WhatsAppService {
         if !reserved {
             return Ok(self.snapshot());
         }
-        let _ = app.emit("whatsapp:status", self.snapshot());
+        let _ = app.emit("whatsapp:status", self.connection_status_snapshot());
         crate::commands::log_backend("info", "[whatsapp] disconnect stage=reserved");
         let _lifecycle = self.connection_lifecycle.lock().await;
         self.connecting.store(true, Ordering::Release);
         if let Err(error) = self.transition(&app, &executor, "disconnecting").await {
             self.state.lock().unwrap_or_else(|e| e.into_inner()).state = "disconnect_failed".into();
-            let _ = app.emit("whatsapp:status", self.snapshot());
+            let _ = app.emit("whatsapp:status", self.connection_status_snapshot());
             self.connecting.store(false, Ordering::Release);
             return Err(error);
         }
@@ -9241,7 +9262,7 @@ impl WhatsAppService {
             if !matches!(stopped, Ok(Ok(()))) {
                 *self.bot.lock().unwrap_or_else(|e| e.into_inner()) = Some(active_bot);
                 let _ = self.transition(&app, &executor, "disconnect_failed").await;
-                let _ = app.emit("whatsapp:status", self.snapshot());
+                let _ = app.emit("whatsapp:status", self.connection_status_snapshot());
                 self.connecting.store(false, Ordering::Release);
                 return Err("Não foi possível confirmar o encerramento da conexão".into());
             }
@@ -9264,7 +9285,7 @@ impl WhatsAppService {
         .await;
         if let Err(error) = result {
             let _ = self.transition(&app, &executor, "disconnect_failed").await;
-            let _ = app.emit("whatsapp:status", self.snapshot());
+            let _ = app.emit("whatsapp:status", self.connection_status_snapshot());
             self.connecting.store(false, Ordering::Release);
             return Err(error);
         }
@@ -9278,7 +9299,7 @@ impl WhatsAppService {
             state.disconnect_intent = true;
             state.state = "disconnect_failed".into();
             drop(state);
-            let _ = app.emit("whatsapp:status", self.snapshot());
+            let _ = app.emit("whatsapp:status", self.connection_status_snapshot());
         }
         self.connecting.store(false, Ordering::Release);
         result?;
@@ -9297,13 +9318,13 @@ impl WhatsAppService {
         if !reserved {
             return Ok(self.snapshot());
         }
-        let _ = app.emit("whatsapp:status", self.snapshot());
+        let _ = app.emit("whatsapp:status", self.connection_status_snapshot());
         crate::commands::log_backend("info", "[whatsapp] cancel stage=reserved");
         let _lifecycle = self.connection_lifecycle.lock().await;
         self.connecting.store(true, Ordering::Release);
         if let Err(error) = self.transition(&app, &executor, "canceling").await {
             self.state.lock().unwrap_or_else(|e| e.into_inner()).state = "cancel_failed".into();
-            let _ = app.emit("whatsapp:status", self.snapshot());
+            let _ = app.emit("whatsapp:status", self.connection_status_snapshot());
             self.connecting.store(false, Ordering::Release);
             return Err(error);
         }
@@ -9321,7 +9342,7 @@ impl WhatsAppService {
                     "[whatsapp] cancel stage=shutdown_unconfirmed",
                 );
                 let _ = self.transition(&app, &executor, "cancel_failed").await;
-                let _ = app.emit("whatsapp:status", self.snapshot());
+                let _ = app.emit("whatsapp:status", self.connection_status_snapshot());
                 self.connecting.store(false, Ordering::Release);
                 return Err("Não foi possível confirmar o cancelamento da conexão".into());
             }
@@ -9334,7 +9355,7 @@ impl WhatsAppService {
         let result = self.transition(&app, &executor, "disconnected").await;
         if result.is_err() {
             self.state.lock().unwrap_or_else(|e| e.into_inner()).state = "cancel_failed".into();
-            let _ = app.emit("whatsapp:status", self.snapshot());
+            let _ = app.emit("whatsapp:status", self.connection_status_snapshot());
         }
         self.connecting.store(false, Ordering::Release);
         result?;
@@ -11544,7 +11565,7 @@ pub async fn whatsapp__retry_restore(
     service
         .restore_if_paired(app, executor.inner().clone())
         .await?;
-    serde_json::to_string(&service.snapshot()).map_err(|error| error.to_string())
+    serde_json::to_string(&service.connection_status_snapshot()).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -11555,7 +11576,8 @@ pub async fn whatsapp__connect(
     service: State<'_, WhatsAppService>,
     executor: State<'_, DbExecutor>,
 ) -> Result<String, String> {
-    serde_json::to_string(&service.connect(app, executor.inner().clone()).await?)
+    let snapshot = service.connect(app, executor.inner().clone()).await?;
+    serde_json::to_string(&service.reconcile_connection_snapshot(snapshot))
         .map_err(|error| error.to_string())
 }
 
@@ -11568,7 +11590,8 @@ pub async fn whatsapp__regenerate_qr(
     service: State<'_, WhatsAppService>,
     executor: State<'_, DbExecutor>,
 ) -> Result<String, String> {
-    serde_json::to_string(&service.regenerate_qr(app, executor.inner().clone()).await?)
+    let snapshot = service.regenerate_qr(app, executor.inner().clone()).await?;
+    serde_json::to_string(&service.reconcile_connection_snapshot(snapshot))
         .map_err(|error| error.to_string())
 }
 
@@ -11580,7 +11603,8 @@ pub async fn whatsapp__disconnect(
     service: State<'_, WhatsAppService>,
     executor: State<'_, DbExecutor>,
 ) -> Result<String, String> {
-    serde_json::to_string(&service.disconnect(app, executor.inner().clone()).await?)
+    let snapshot = service.disconnect(app, executor.inner().clone()).await?;
+    serde_json::to_string(&service.reconcile_connection_snapshot(snapshot))
         .map_err(|error| error.to_string())
 }
 
@@ -11645,11 +11669,8 @@ pub async fn whatsapp__cancel_connect_attempt(
     service: State<'_, WhatsAppService>,
     executor: State<'_, DbExecutor>,
 ) -> Result<String, String> {
-    serde_json::to_string(
-        &service
-            .cancel_connect_attempt(app, executor.inner().clone())
-            .await?,
-    )
+    let snapshot = service.cancel_connect_attempt(app, executor.inner().clone()).await?;
+    serde_json::to_string(&service.reconcile_connection_snapshot(snapshot))
     .map_err(|error| error.to_string())
 }
 
@@ -13825,6 +13846,28 @@ mod tests {
             failed.is_err(),
             "a failed commit must not produce a receipt guard"
         );
+    }
+
+    #[test]
+    fn connected_snapshot_requires_active_client() {
+        assert_eq!(super::visible_connection_state("connected".into(), false), "disconnected");
+        assert_eq!(super::visible_connection_state("connected".into(), true), "connected");
+        assert_eq!(super::visible_connection_state("disconnected".into(), false), "disconnected");
+    }
+
+    #[test]
+    fn status_event_and_command_snapshot_do_not_report_stale_connected() {
+        let service = super::WhatsAppService::default();
+        service.state.lock().unwrap().state = "connected".into();
+        assert_eq!(service.snapshot().state, "connected");
+        assert!(service.connected_client().is_none());
+        assert_eq!(service.connection_status_snapshot().state, "disconnected");
+        assert_eq!(
+            service.reconcile_connection_snapshot(service.snapshot()).state,
+            "disconnected"
+        );
+        service.state.lock().unwrap().state = "awaiting_qr".into();
+        assert_eq!(service.connection_status_snapshot().state, "awaiting_qr");
     }
 
     #[test]
