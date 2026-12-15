@@ -81,6 +81,28 @@ pub fn sync_schema(conn: &mut crate::owl::Connection) -> Result<(), String> {
     })
 }
 
+#[cfg(test)]
+mod active_status_bootstrap_tests {
+    #[test]
+    fn bootstrap_accepts_active_fallback_and_existing_ativo() {
+        for legacy in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut conn = foundation_core::eavto::initialize_db(&directory.path().join("fixture.sqlite")).unwrap();
+            crate::owl::seed_icon_library(&mut conn);
+            crate::owl::Individual::new("foundation:Status_1781300928499")
+                .assert_without_icon(&mut conn, "foundation:Status", "Active", "fixture").unwrap();
+            if legacy {
+                crate::owl::Individual::new("foundation:Status_1773183515321")
+                    .assert_without_icon(&mut conn, "foundation:Status", "Ativo", "fixture").unwrap();
+            }
+            super::sync_schema(&mut conn).unwrap();
+            crate::core_ontology::whatsapp::sync_schema(&mut conn).unwrap();
+            let expected = if legacy { "foundation:Status_1773183515321" } else { "foundation:Status_1781300928499" };
+            assert_eq!(crate::owl::get_iri_property(&conn, super::COVERAGE_IRI, "foundation:hasStatus").unwrap().as_deref(), Some(expected));
+        }
+    }
+}
+
 #[derive(Default)]
 struct Entry { readers: usize, publisher: bool }
 

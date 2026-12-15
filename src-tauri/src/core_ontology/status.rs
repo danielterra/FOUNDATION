@@ -8,13 +8,30 @@ use std::collections::HashSet;
 // @story foundation:UserStory_1780778158388
 // @ac foundation:AcceptanceCriterion_1794437244356
 pub fn resolve_active_status(conn: &Connection) -> std::result::Result<String, String> {
-    resolve_status_by_labels(conn, &["Active", "Ativo"])
+    // Preserve the application's original Ativo contract. Active is a fallback
+    // for fresh installations, where the original label may not exist yet.
+    let original = find_statuses_by_labels(conn, &["Ativo"])?;
+    let fallback = find_statuses_by_labels(conn, &["Active"])?;
+    if original.len() > 1 {
+        return Err(format!(
+            "Ontology has multiple foundation:Status individuals labeled 'Ativo': {}",
+            original.join(", ")
+        ));
+    }
+    if fallback.len() > 1 {
+        return Err(format!(
+            "Ontology has multiple foundation:Status individuals labeled 'Active': {}",
+            fallback.join(", ")
+        ));
+    }
+    original.into_iter().next().or_else(|| fallback.into_iter().next())
+        .ok_or_else(|| "Ontology has no foundation:Status individual labeled 'Ativo' or 'Active'".to_string())
 }
 
-fn resolve_status_by_labels(
+fn find_statuses_by_labels(
     conn: &Connection,
     expected_labels: &[&str],
-) -> std::result::Result<String, String> {
+) -> std::result::Result<Vec<String>, String> {
     let candidates =
         Class::get_instances(conn, "foundation:Status").map_err(|error| error.to_string())?;
     let mut matches = Vec::new();
@@ -28,6 +45,15 @@ fn resolve_status_by_labels(
         }
     }
 
+    Ok(matches)
+}
+
+#[cfg(test)]
+fn resolve_status_by_labels(
+    conn: &Connection,
+    expected_labels: &[&str],
+) -> std::result::Result<String, String> {
+    let matches = find_statuses_by_labels(conn, expected_labels)?;
     match matches.as_slice() {
         [status_iri] => Ok(status_iri.clone()),
         [] => Err(format!(
@@ -252,15 +278,34 @@ mod tests {
     }
 
     #[test]
-    fn resolves_canonical_active_and_rejects_ambiguous_legacy_status() {
+    fn resolves_active_fallback_and_prefers_original_ativo_when_both_exist() {
         let mut conn = setup_test_db();
         seed_status_class(&mut conn);
         seed_status(&mut conn, "test:CanonicalActive", "Active");
         assert_eq!(resolve_active_status(&conn).unwrap(), "test:CanonicalActive");
         seed_status(&mut conn, "test:LegacyActive", "Ativo");
+        assert_eq!(resolve_active_status(&conn).unwrap(), "test:LegacyActive");
+    }
+
+    #[test]
+    fn rejects_duplicate_active_fallback_even_with_ativo() {
+        let mut conn = setup_test_db();
+        seed_status_class(&mut conn);
+        seed_status(&mut conn, "test:Original", "Ativo");
+        seed_status(&mut conn, "test:ActiveOne", "Active");
+        seed_status(&mut conn, "test:ActiveTwo", "Active");
         let error = resolve_active_status(&conn).unwrap_err();
-        assert!(error.contains("test:CanonicalActive"));
-        assert!(error.contains("test:LegacyActive"));
+        assert!(error.contains("test:ActiveOne") && error.contains("test:ActiveTwo"));
+    }
+
+    #[test]
+    fn rejects_duplicate_active_fallback_without_ativo() {
+        let mut conn = setup_test_db();
+        seed_status_class(&mut conn);
+        seed_status(&mut conn, "test:ActiveOne", "Active");
+        seed_status(&mut conn, "test:ActiveTwo", "Active");
+        let error = resolve_active_status(&conn).unwrap_err();
+        assert!(error.contains("test:ActiveOne") && error.contains("test:ActiveTwo"));
     }
 
     #[test]
