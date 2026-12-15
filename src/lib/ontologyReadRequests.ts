@@ -169,43 +169,4 @@ export function watchEntityResolutions(iris: Iterable<string>, onChange: () => v
   };
 }
 
-type HubReadEntry = { promise: Promise<unknown>; expiresAt: number | null };
-const hubReadRequests = new Map<string, HubReadEntry>();
-
-function stableKey(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(stableKey).join(',')}]`;
-  if (value && typeof value === 'object') {
-    const object = value as Record<string, unknown>;
-    return `{${Object.keys(object).sort().map((key) => `${JSON.stringify(key)}:${stableKey(object[key])}`).join(',')}}`;
-  }
-  return JSON.stringify(value);
-}
-
-/** Share in-flight Hub reads; cache successful cursor pages briefly after UI timeouts. */
-export function invokeHubRead<T>(command: string, args?: Record<string, unknown>, cacheSuccess = false): Promise<T> {
-  const key = `${command}:${stableKey(args ?? {})}`;
-  const existing = hubReadRequests.get(key);
-  if (existing && (existing.expiresAt === null || existing.expiresAt > Date.now())) {
-    return existing.promise as Promise<T>;
-  }
-  if (existing) hubReadRequests.delete(key);
-
-  const entry: HubReadEntry = { promise: Promise.resolve(), expiresAt: null };
-  const request = invoke<T>(command, args);
-  entry.promise = request.then((result) => {
-    if (cacheSuccess) {
-      entry.expiresAt = Date.now() + HUB_PAGE_CACHE_TTL_MS;
-      setTimeout(() => {
-        if (hubReadRequests.get(key) === entry) hubReadRequests.delete(key);
-      }, HUB_PAGE_CACHE_TTL_MS);
-    } else {
-      hubReadRequests.delete(key);
-    }
-    return result;
-  }, (error) => {
-    hubReadRequests.delete(key);
-    throw error;
-  });
-  hubReadRequests.set(key, entry);
-  return entry.promise as Promise<T>;
-}
+export { invokeHubRead } from './hubReadRequests';

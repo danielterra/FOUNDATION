@@ -159,6 +159,7 @@ pub fn run() {
             commands::whatsapp__get_connection_snapshot,
             commands::whatsapp__retry_restore,
             commands::whatsapp__get_hub_snapshot,
+            commands::whatsapp__get_hub_snapshot_tx,
             commands::whatsapp__get_hub_conversations_page,
             commands::whatsapp__get_hub_profile_images,
             commands::whatsapp__get_conversation_identities,

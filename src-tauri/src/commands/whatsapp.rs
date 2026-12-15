@@ -5075,6 +5075,13 @@ fn whatsapp_hub_snapshot_tx(conn: &crate::owl::Connection) -> Result<i64, String
     crate::owl::current_snapshot_tx(conn)
 }
 
+#[tauri::command]
+// @story foundation:UserStory_1796183479866
+// @ac foundation:AcceptanceCriterion_1796129962904
+pub async fn whatsapp__get_hub_snapshot_tx(executor: State<'_, DbExecutor>) -> Result<i64, String> {
+    executor.current_snapshot_tx().await.map_err(|error| error.to_string())
+}
+
 pub(crate) fn normalized_phone_from_pn_jid(jid: whatsapp_rust::Jid) -> Option<String> {
     if jid.server != whatsapp_rust::Server::Pn {
         return None;
