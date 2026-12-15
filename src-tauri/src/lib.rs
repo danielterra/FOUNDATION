@@ -284,6 +284,7 @@ pub fn run() {
             commands::connector__import_package,
             commands::automation__get_graph,
             commands::automation__run,
+            commands::process__execute,
             commands::automation__find_for_types,
             commands::automation__get_execution,
             commands::automation__list_executions,

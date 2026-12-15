@@ -992,3 +992,49 @@ pub async fn automation__list_executions(
         })
         .await
 }
+
+// @story foundation:UserStory_1797089294213
+// @ac foundation:AcceptanceCriterion_1797089303774
+struct ProcessRunGuard(String);
+
+fn active_processes() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    ACTIVE.get_or_init(Default::default)
+}
+
+fn claim_process(iri: &str) -> Result<ProcessRunGuard, String> {
+    if iri.trim().is_empty() {
+        return Err("Process IRI is required".into());
+    }
+    if !active_processes().lock().map_err(|e| e.to_string())?.insert(iri.to_string()) {
+        return Err("Process is already running".into());
+    }
+    Ok(ProcessRunGuard(iri.to_string()))
+}
+
+impl Drop for ProcessRunGuard {
+    fn drop(&mut self) {
+        active_processes().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.0);
+    }
+}
+
+#[tauri::command]
+#[allow(non_snake_case)]
+pub async fn process__execute(app: AppHandle, process_iri: String) -> Result<(), String> {
+    let _guard = claim_process(&process_iri)?;
+    crate::process_automation::executor::run_process(&app, &process_iri, None, false).await
+}
+
+#[cfg(test)]
+mod process_command_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_empty_and_duplicate_runs_and_releases_claim() {
+        assert!(claim_process(" ").is_err());
+        let guard = claim_process("test:process").unwrap();
+        assert!(claim_process("test:process").is_err());
+        drop(guard);
+        assert!(claim_process("test:process").is_ok());
+    }
+}
