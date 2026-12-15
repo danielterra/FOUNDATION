@@ -66,7 +66,9 @@ fn build_relevant_predicates(entries: &[CachedQueryProperty]) -> HashSet<String>
                     .strip_prefix("{{self.")
                     .and_then(|reference| reference.strip_suffix("}}"))
                 {
-                    set.insert(property.to_string());
+                    if property != "iri" {
+                        set.insert(property.to_string());
+                    }
                 }
             }
         }
@@ -1992,7 +1994,8 @@ mod tests {
                 {"propertyIri": "foundation:assignee", "operator": "eq",
                  "value": "{{self.foundation:holder}}"},
                 {"propertyIri": "foundation:dueDate", "operator": "between",
-                 "valueFrom": "{{self.foundation:startDate}}", "valueTo": "{{self.foundation:endDate}}"}
+                 "valueFrom": "{{self.foundation:startDate}}", "valueTo": "{{self.foundation:endDate}}"},
+                {"propertyIri": "foundation:parent", "operator": "eq", "value": "{{self.iri}}"}
             ],
             "orderBy": [{"propertyIri": "foundation:priority", "direction": "asc"}]
         }"#;
@@ -2000,6 +2003,8 @@ mod tests {
 
         let entries = load_query_property_cache(&conn);
         let relevant = build_relevant_predicates(&entries);
+        assert!(relevant.contains("foundation:parent"));
+        assert!(!relevant.contains("iri"));
 
         // Predicados fixos
         assert!(

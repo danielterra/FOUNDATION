@@ -214,7 +214,9 @@ pub fn get_available_tools() -> Vec<ToolTemplate> {
                     param_type: "string".to_string(),
                     description: r#"JSON string defining a dynamic query property. ObjectProperty only. Cannot be combined with formula or aggregation. The resolved set is stored eagerly and kept up-to-date in real time by a background worker. Values are read-only and cannot be set directly.
 
-Format: {"targetClass":"<class_iri>","filters":[...]}
+Format: {"targetClass":"<class_iri>","filters":[...],"orderBy":[{"propertyIri":"<prop_iri>","direction":"desc"}],"limit":20}
+
+orderBy is an optional array of property IRIs and directions (asc or desc; default asc). limit is an optional non-negative integer limiting the selected results. Ordering determines selection; stored references are a set, so consumers must request their desired reading order separately.
 
 Each filter: {"propertyIri":"<prop_iri>","operator":"<op>","value":"<literal>"}
 Operators: eq, neq, gt, lt, gte, lte, between, exists, not_exists
@@ -222,10 +224,10 @@ Operators: eq, neq, gt, lt, gte, lte, between, exists, not_exists
 - between: requires "valueFrom" and "valueTo" instead of "value"
 - exists / not_exists: no "value" needed — checks presence/absence of the property
 
-Self-reference: use "{{self.foundation:myProp}}" in "value"/"valueFrom"/"valueTo" to resolve the owner's property at query time. If the owner lacks that property, the query returns an empty set.
+Self-reference: use "{{self.iri}}" in "value"/"valueFrom"/"valueTo" for the owner's IRI. Use "{{self.foundation:myProp}}" to resolve a real property of the owner at query time. If the owner lacks that property, the query returns an empty set.
 
 Example — find all active Tasks whose due date is before this Project's deadline:
-{"targetClass":"foundation:Task","filters":[{"propertyIri":"foundation:hasStatus","operator":"eq","value":"foundation:StatusActive"},{"propertyIri":"foundation:dueDate","operator":"lt","value":"{{self.foundation:deadline}}"}]}"#.to_string(),
+{"targetClass":"foundation:Task","filters":[{"propertyIri":"foundation:hasStatus","operator":"eq","value":"foundation:StatusActive"},{"propertyIri":"foundation:dueDate","operator":"lt","value":"{{self.foundation:deadline}}"}],"orderBy":[{"propertyIri":"foundation:dueDate","direction":"desc"}],"limit":20}"#.to_string(),
                     required: false,
                     schema: None,
                 },
@@ -1356,4 +1358,26 @@ Example — find all active Tasks whose due date is before this Project's deadli
         },
 
     ]
+}
+
+#[cfg(test)]
+mod query_config_description_tests {
+    use super::*;
+
+    #[test]
+    fn define_property_exposes_order_and_limit_in_tool_schema() {
+        let tool = get_tool_definitions().into_iter().find(|tool| tool.name == "define_property").unwrap();
+        let description = tool.input_schema["properties"]["operations"]["items"]["properties"]["query_config"]["description"].as_str().unwrap();
+        assert!(description.contains("orderBy"));
+        assert!(description.contains("propertyIri"));
+        assert!(description.contains("direction"));
+        assert!(description.contains("limit"));
+        assert!(description.contains("{{self.iri}}"));
+        assert!(description.contains("stored references are a set"));
+        let example = description.lines().last().unwrap();
+        let config = crate::owl::query_property::parse_query_config(example).unwrap();
+        assert_eq!(config.limit, Some(20));
+        assert_eq!(config.order_by[0].direction, "desc");
+        assert!(!config.filters.is_empty());
+    }
 }
