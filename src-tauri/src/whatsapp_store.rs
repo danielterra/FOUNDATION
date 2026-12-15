@@ -19084,10 +19084,6 @@ impl OntologyWhatsAppBackend {
                                 Some(Object::Iri(marker.envelope_record.clone())),
                             ),
                             (
-                                "foundation:inboundStanzaState",
-                                Some(history_event_text("pending")),
-                            ),
-                            (
                                 "foundation:inboundStanzaVersion",
                                 Some(history_event_text(if scope.is_some() { "3" } else { "2" })),
                             ),
@@ -19097,6 +19093,21 @@ impl OntologyWhatsAppBackend {
                                 "foundation:whatsappRawStanzaScope",
                                 Some(Object::Iri(scope.clone())),
                             ));
+                        }
+                        if crate::owl::Individual::exists(conn, &record).map_err(|e| e.to_string())? {
+                            let snapshot = crate::owl::current_snapshot_tx(conn).map_err(|e| e.to_string())?;
+                            let state = crate::owl::get_property_values_page(
+                                conn, &record, "foundation:inboundStanzaState", 2, snapshot, None,
+                            )?;
+                            if state.has_more || state.items.len() != 1 || !matches!(
+                                &state.items[0].object,
+                                Object::Literal { value, datatype: Some(datatype), language: None }
+                                    if datatype == "xsd:string" && matches!(value.as_str(), "pending" | "validated" | "processed")
+                            ) {
+                                return Err("Inbound attempt state invalid".into());
+                            }
+                        } else {
+                            fields.push(("foundation:inboundStanzaState", Some(history_event_text("pending"))));
                         }
                         history_record_assert_exact(
                             conn,
@@ -35144,6 +35155,82 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn inbound_attempt_recreation_preserves_valid_state_and_rejects_conflicts() {
+        use whatsapp_rust::store::signal_overlay::{
+            SignalEnvelopeEncoding, SignalEnvelopeKind, SignalNotification, SignalOverlay,
+            SignalStanzaIdentity,
+        };
+        let (directory, path) = fixture_path();
+        let executor = fixture_executor(&path);
+        executor.write(|conn| {
+            crate::core_ontology::whatsapp::ensure_session(conn)?;
+            Ok(String::new())
+        }).await.unwrap();
+        let backend = configured_test_backend(executor.clone());
+        let mut device = whatsapp_rust::wacore::store::Device::new();
+        device.pn = Some("15551234567@s.whatsapp.net".parse().unwrap());
+        DeviceStore::save(&backend, &device).await.unwrap();
+        let scope = ensure_whatsapp_import_scope(&executor, "+15551234567").await.unwrap();
+        let stanza = fixture_signal_stanza(SignalStanzaIdentity {
+            message_id: "fixture-state-replay".into(),
+            chat: "15550001111@s.whatsapp.net".into(),
+            sender: "15550001111@s.whatsapp.net".into(),
+        }, vec![("msg", bytes::Bytes::from_static(b"synthetic"))]);
+        let fingerprint = whatsapp_rust::message::isolated_decrypt::retry_envelope_fingerprint(&stanza.node_bytes).unwrap();
+        let logical = atomic_stanza_key(&stanza.identity).unwrap();
+        let record = inbound_attempt_record_scoped(&scope, &logical, &fingerprint);
+        let raw = directory.path().join("raw");
+        let notifications = || vec![SignalNotification {
+            ordinal: 0, padding_version: 2, plaintext: bytes::Bytes::from_static(b"fixture"),
+            kind: SignalEnvelopeKind::Message, enc_type: SignalEnvelopeEncoding::Session,
+        }];
+        let delta = SignalOverlay::new(backend.signal_snapshot(Vec::new()).await.unwrap()).delta();
+        backend.commit_inbound_stanza_versioned_at(delta, stanza.clone(), notifications(), raw.clone(), Some(fingerprint)).await.unwrap();
+        for state in ["validated", "processed", "invalid"] {
+            executor.write({
+                let record = record.clone();
+                let logical = logical.clone();
+                let scope = scope.clone();
+                move |conn| {
+                    crate::owl::Individual::new(&record).replace_property_literals(
+                        conn, "foundation:inboundStanzaState", vec![history_event_text(state)], "test",
+                    ).map_err(|e| e.to_string())?;
+                    let marker = OntologyWhatsAppBackend::subject("inbound_atomic_stanza", &inbound_attempt_key_scoped(&scope, &logical, &fingerprint)?);
+                    crate::owl::Individual::clear_property(conn, &marker, PREDICATE, "test").map_err(|e| e.to_string())?;
+                    Ok(String::new())
+                }
+            }).await.unwrap();
+            let delta = SignalOverlay::new(backend.signal_snapshot(Vec::new()).await.unwrap()).delta();
+            let result = backend.commit_inbound_stanza_versioned_at(delta, stanza.clone(), notifications(), raw.clone(), Some(fingerprint)).await;
+            if state == "invalid" {
+                assert!(result.is_err());
+            } else {
+                assert!(result.is_ok(), "{state}: {result:?}");
+            }
+            let current = executor.read({
+                let record = record.clone();
+                move |conn| crate::owl::get_literal_property(conn, &record, "foundation:inboundStanzaState").map_err(|e| e.to_string())
+            }).await.unwrap();
+            assert_eq!(current.as_deref(), Some(state));
+        }
+        executor.write({
+            let record = record.clone();
+            move |conn| {
+                let individual = crate::owl::Individual::new(&record);
+                individual.replace_property_literals(conn, "foundation:inboundStanzaState",
+                    vec![history_event_text("processed")], "test").map_err(|e| e.to_string())?;
+                individual.replace_property_literals(conn, "foundation:inboundStanzaCipherFingerprint",
+                    vec![history_event_text("conflicting")], "test").map_err(|e| e.to_string())?;
+                Ok(String::new())
+            }
+        }).await.unwrap();
+        let delta = SignalOverlay::new(backend.signal_snapshot(Vec::new()).await.unwrap()).delta();
+        assert!(backend.commit_inbound_stanza_versioned_at(
+            delta, stanza, notifications(), raw, Some(fingerprint),
+        ).await.is_err());
     }
 
     #[tokio::test]
