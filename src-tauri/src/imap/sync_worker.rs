@@ -17,7 +17,22 @@ struct FetchedEmail {
 const DEFAULT_IMAP_PORT: u16 = 993;
 const DEFAULT_SYNC_INTERVAL_MINUTES: i64 = 15;
 const MAX_EMAILS_PER_FETCH: usize = 50;
-const MAX_FAILURES_BEFORE_ALERT: usize = 3;
+const RETRIES_BEFORE_ALERT: usize = 3;
+
+fn should_alert_after_failure(failures: usize) -> bool {
+    failures > RETRIES_BEFORE_ALERT
+}
+
+#[cfg(test)]
+mod retry_policy_tests {
+    #[test]
+    fn alerts_only_after_three_retries() {
+        for failures in 1..=3 {
+            assert!(!super::should_alert_after_failure(failures));
+        }
+        assert!(super::should_alert_after_failure(4));
+    }
+}
 const TCP_CONNECT_TIMEOUT_SECS: u64 = 20;
 const TCP_SESSION_READ_TIMEOUT_SECS: u64 = 120;
 const IDLE_TCP_READ_TIMEOUT_SECS: u64 = 29 * 60 + 30;
@@ -214,16 +229,15 @@ async fn run_account_loop(executor: DbExecutor, app: AppHandle, account: Account
 
                 failure_count += 1;
 
-                let _ = app.emit(
-                    "imap-sync-finished",
-                    serde_json::json!({
-                        "accountIri": account.iri,
-                        "accountLabel": account.username,
-                        "error": msg,
-                    }),
-                );
-
-                if failure_count >= MAX_FAILURES_BEFORE_ALERT {
+                if should_alert_after_failure(failure_count) {
+                    let _ = app.emit(
+                        "imap-sync-finished",
+                        serde_json::json!({
+                            "accountIri": account.iri,
+                            "accountLabel": account.username,
+                            "error": msg,
+                        }),
+                    );
                     failure_count = 0;
                     let account_iri = account.iri.clone();
                     let err_msg = msg.clone();
