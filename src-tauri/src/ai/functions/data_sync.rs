@@ -422,10 +422,11 @@ pub async fn datasync_retry_transform_tool(args: &Value, app: Option<&AppHandle>
         }
     };
 
-    let count = retryable.len();
+    let mut count = 0usize;
+    let mut write_failures = 0usize;
     for raw_iri in retryable {
         let raw_iri_clone = raw_iri.clone();
-        let _ = executor
+        let result = executor
             .write(move |conn| {
                 crate::core_ontology::data_sync::increment_retry_count(conn, &raw_iri_clone)?;
                 // A record heading back to Pending carries no verdict yet — leaving the
@@ -448,6 +449,11 @@ pub async fn datasync_retry_transform_tool(args: &Value, app: Option<&AppHandle>
                 Ok(String::new())
             })
             .await;
+        if result.is_ok() {
+            count += 1;
+        } else {
+            write_failures += 1;
+        }
     }
 
     let mut triggered = 0usize;
@@ -458,14 +464,15 @@ pub async fn datasync_retry_transform_tool(args: &Value, app: Option<&AppHandle>
     }
 
     ToolResult {
-        success: true,
+        success: write_failures == 0,
         result: Some(serde_json::json!({
             "reset_count": count,
+            "write_failures": write_failures,
             "skipped": skipped,
             "data_sources": sources,
             "transform_triggered": triggered > 0,
         })),
-        error: None,
+        error: (write_failures > 0).then(|| "One or more retry writes failed".to_string()),
         concept: None,
     }
 }

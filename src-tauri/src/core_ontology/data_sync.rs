@@ -805,7 +805,10 @@ pub fn increment_retry_count(
         .map_err(|e| e.to_string())?
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let next = current + 1;
+    let next = current.checked_add(1).ok_or("retryCount overflow")?;
+    crate::owl::with_transaction(conn, |conn| {
+    Individual::clear_property(conn, raw_iri, "foundation:retryCount", "data_sync")
+        .map_err(|e| format!("retryCount clear: {e}"))?;
     Individual::new(raw_iri)
         .add_property(
             conn,
@@ -818,6 +821,8 @@ pub fn increment_retry_count(
             "data_sync",
         )
         .map_err(|e| format!("retryCount: {}", e))?;
+    Ok(())
+    })?;
     Ok(next)
 }
 
@@ -919,5 +924,27 @@ mod tests {
             "got: {}",
             iri
         );
+    }
+}
+
+#[cfg(test)]
+mod retry_count_tests {
+    #[test]
+    fn increments_single_current_count_and_reports_write_failure() {
+        let mut conn = crate::eavto::test_helpers::setup_test_db();
+        let raw = "test:raw";
+        crate::eavto::store::assert_triples(&mut conn, &[crate::eavto::Triple::new(raw, "rdf:type", crate::eavto::Object::Iri("foundation:RawDataRecord".into()))], "fixture").unwrap();
+        crate::eavto::store::assert_triples(&mut conn, &[
+            crate::eavto::Triple::new("foundation:retryCount", "rdf:type", crate::eavto::Object::Iri("owl:DatatypeProperty".into())),
+            crate::eavto::Triple::new("foundation:retryCount", "rdfs:domain", crate::eavto::Object::Iri("foundation:RawDataRecord".into())),
+            crate::eavto::Triple::new("foundation:retryCount", "rdfs:range", crate::eavto::Object::Iri("xsd:integer".into())),
+        ], "fixture").unwrap();
+        assert_eq!(super::increment_retry_count(&mut conn, raw).unwrap(), 1);
+        assert_eq!(super::increment_retry_count(&mut conn, raw).unwrap(), 2);
+        let values = crate::owl::get_all_literal_properties(&conn, raw, "foundation:retryCount").unwrap();
+        assert_eq!(values, vec!["2".to_string()]);
+        conn.execute_batch("PRAGMA query_only=ON").unwrap();
+        assert!(super::increment_retry_count(&mut conn, raw).is_err());
+        assert_eq!(crate::owl::get_literal_property(&conn, raw, "foundation:retryCount").unwrap().as_deref(), Some("2"));
     }
 }
