@@ -1138,3 +1138,58 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod recurrence_contract_matrix {
+    use super::*;
+    use crate::eavto::{store, Object, Triple};
+
+    fn literal(value: &str) -> Object {
+        Object::Literal { value: value.into(), datatype: Some("xsd:string".into()), language: None }
+    }
+
+    #[test]
+    fn recurrence_contract_matrix() {
+        for cancelled in [false, true] {
+            for result_first in [false, true] {
+                let mut conn = crate::eavto::test_helpers::setup_test_db();
+                let task = "test:WeeklyTask";
+                store::assert_triples(&mut conn, &[
+                    Triple::new(task, "rdf:type", Object::Iri("foundation:Task".into())),
+                    Triple::new(task, "rdfs:label", literal("Weekly fixture")),
+                    Triple::new(task, "foundation:recurrence", literal("FREQ=WEEKLY;BYDAY=MO,WE,FR")),
+                    Triple::new(task, "foundation:hasStatus", Object::Iri("foundation:Pending".into())),
+                    Triple::new(task, "foundation:relatedTo", Object::Iri("test:Goal".into())),
+                ], "fixture").unwrap();
+                if cancelled {
+                    set_status(&mut conn, task, "foundation:Cancelled").unwrap();
+                    check_and_recur(&mut conn, task);
+                    assert!(get_iri_property(&conn, task, "foundation:nextTask").unwrap().is_none());
+                }
+                let add_result = |conn: &mut rusqlite::Connection| {
+                    store::assert_triples(conn, &[Triple::new(task, "foundation:result", literal("completed"))], "fixture").unwrap();
+                };
+                if result_first { add_result(&mut conn); }
+                set_status(&mut conn, task, "foundation:Completed").unwrap();
+                if !result_first {
+                    check_and_recur(&mut conn, task);
+                    assert!(get_iri_property(&conn, task, "foundation:nextTask").unwrap().is_none());
+                    add_result(&mut conn);
+                }
+                check_and_recur(&mut conn, task);
+                let next = get_iri_property(&conn, task, "foundation:nextTask").unwrap().expect("next task");
+                let date = get_literal_property(&conn, &next, "foundation:scheduledAt").unwrap().unwrap();
+                use chrono::Datelike;
+                let dt = chrono::DateTime::parse_from_rfc3339(&date).unwrap();
+                assert!(matches!(dt.weekday(), chrono::Weekday::Mon | chrono::Weekday::Wed | chrono::Weekday::Fri));
+                assert_eq!(get_iri_property(&conn, &next, "foundation:relatedTo").unwrap().as_deref(), Some("test:Goal"));
+                assert!(get_literal_property(&conn, &next, "foundation:result").unwrap().is_none());
+                assert_eq!(get_literal_property(&conn, task, "foundation:result").unwrap().as_deref(), Some("completed"));
+                check_and_recur(&mut conn, task);
+                assert_eq!(get_iri_property(&conn, task, "foundation:nextTask").unwrap().as_deref(), Some(next.as_str()));
+                let links = crate::eavto::query::get_by_entity_predicate(&conn, task, "foundation:nextTask").unwrap();
+                assert_eq!(links.triples.iter().filter(|t| !t.retracted).count(), 1);
+            }
+        }
+    }
+}
