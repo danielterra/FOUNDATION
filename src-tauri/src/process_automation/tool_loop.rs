@@ -64,6 +64,11 @@ pub struct ToolLoopConfig {
     pub context_full_threshold: f32,
 }
 
+// @ac foundation:AcceptanceCriterion_1780782291910
+fn compaction_ratio(input_tokens: u32, max_tokens: u32) -> Option<f32> {
+    (max_tokens > 0).then(|| input_tokens as f32 / max_tokens as f32)
+}
+
 pub struct PersistConfig {
     pub conv_iri: String,
     pub model_identifier: String,
@@ -207,9 +212,7 @@ pub async fn run_tool_loop(
 
         if config.compaction_threshold > 0.0 {
             let input_tokens = response.usage.as_ref().map(|u| u.input_tokens).unwrap_or(0);
-            // Compare against the model context window, not max_tokens (output limit).
-            // max_tokens controls output size; context window is how much input the model accepts.
-            let ratio = input_tokens as f32 / config.context_window as f32;
+            let ratio = compaction_ratio(input_tokens, config.max_tokens).unwrap_or(0.0);
             if ratio >= config.compaction_threshold && messages.len() > 2 {
                 crate::commands::log_backend(
                     "info",
@@ -220,7 +223,7 @@ pub async fn run_tool_loop(
                         messages.len()
                     ),
                 );
-                if let Some(compacted) = compact_messages(
+                if let Some((compacted, post_tokens)) = compact_messages(
                     provider,
                     &messages,
                     config.system.as_deref(),
@@ -231,8 +234,8 @@ pub async fn run_tool_loop(
                     crate::commands::log_backend(
                         "info",
                         &format!(
-                            "[TASK COMPACTION] input_tokens={} -> compacted to 1 summary message",
-                            input_tokens
+                            "[TASK COMPACTION] input_tokens_before={} summary_output_tokens={:?} -> compacted to 1 summary message",
+                            input_tokens, post_tokens
                         ),
                     );
                     messages = compacted;
@@ -776,7 +779,7 @@ async fn compact_messages(
     messages: &[ChatMessage],
     system: Option<&str>,
     max_tokens: u32,
-) -> Option<Vec<ChatMessage>> {
+) -> Option<(Vec<ChatMessage>, Option<u32>)> {
     let history: String = messages
         .iter()
         .map(|m| {
@@ -820,15 +823,17 @@ async fn compact_messages(
         tool_choice: None,
     };
 
-    let summary = provider.generate(req).await.ok()?.content;
+    let response = provider.generate(req).await.ok()?;
+    let post_tokens = response.usage.as_ref().map(|usage| usage.output_tokens);
+    let summary = response.content;
     if summary.is_empty() {
         return None;
     }
 
-    Some(vec![ChatMessage {
+    Some((vec![ChatMessage {
         role: "user".to_string(),
         content: MessageContent::Text(format!("[Resumo do progresso anterior]\n{}", summary)),
-    }])
+    }], post_tokens))
 }
 
 /// Issue one `provider.generate` call for the given `request`, retrying transparently
@@ -1469,5 +1474,16 @@ mod tests {
             result
         );
         assert_eq!(call_count.load(Ordering::SeqCst), 1, "exatamente 1 chamada");
+    }
+}
+
+#[cfg(test)]
+mod compaction_policy_tests {
+    #[test]
+    fn threshold_uses_max_tokens_and_handles_zero() {
+        assert_eq!(super::compaction_ratio(80, 100), Some(0.8));
+        assert!(super::compaction_ratio(79, 100).unwrap() < 0.8);
+        assert!(super::compaction_ratio(81, 100).unwrap() >= 0.8);
+        assert_eq!(super::compaction_ratio(80, 0), None);
     }
 }
