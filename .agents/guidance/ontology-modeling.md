@@ -19,7 +19,7 @@ Read for schema design, entity identity, ontology tools, or Foundation product-d
 - ALWAYS model `foundation:WidgetType` with its `widgetTypeId`, supported class, default width/height, and usage note.
 - ALWAYS use `foundation:Automation`, `foundation:WorkflowExecution`, `foundation:StepExecution`, and `foundation:Task` for workflow concepts.
 - ALWAYS reserve `foundation:SoftwareAgent` for product-side personas such as NOVA and Automator; development roles are tooling, never ontology individuals.
-- ALWAYS use `foundation:Project`, `foundation:SoftwareFeature`, `foundation:UserStory`, and `foundation:ArchitectureDecisionRecord` for reusable Foundation product planning. Name Features with at most three noun-based words. Give each User Story a concise persona-and-action `rdfs:label` and record the outcome and benefit separately in `foundation:capability` and `foundation:benefit`.
+- ALWAYS use `foundation:Project`, `foundation:SoftwareFeature`, `foundation:UserStory`, and `foundation:ArchitectureDecisionRecord` for reusable Foundation product planning. Name Features with at most three noun-based words. Give each User Story a concise, objective action `rdfs:label` in Portuguese using an infinitive verb (for example, “Conversar com a NOVA”), independent of prior state. Keep persona in `foundation:userRole`, outcome in `foundation:capability`, and user-centered benefit in `foundation:benefit`; do not put persona, version, “sempre”, prior behavior, refactoring/transition context, or UI implementation details in the title.
 
 ## Feature plan records
 
