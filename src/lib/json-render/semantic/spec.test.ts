@@ -24,7 +24,7 @@ const contractHashGolden = JSON.parse(
   await readFile(new URL('../../../../scripts/ontology-base-pipeline/contract-hash-golden.json', import.meta.url), 'utf8'),
 );
 const runtimeSpecModule: any = await jiti.import('./runtimeSpec.ts');
-const { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticSpecLoadError, informationFactLabelVisible, informationPrimaryChildSpans, informationSummaryVisible, isSemanticRequestCurrent, matchesSemanticRecordCollectionMembership, matchesSemanticRelatedRecordMembership, mergeTranscriptionPage, partitionSemanticComponentCompatibility, resolveSemanticRefreshSnapshot, resolveSemanticWidgetSource, resolveTranscriptionPageSort, semanticComponentContractVersionMap, semanticPaginationAdvanced, semanticWidgetEventAction, semanticWidgetLoadIdentity, shouldContinueSemanticPagination, shouldReloadSemanticTemplate } = runtimeSpecModule;
+const { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalescedSnapshotRefresh, createSemanticLoadController, formatSemanticSpecLoadError, informationFactLabelVisible, informationPrimaryChildSpans, informationSummaryVisible, isSemanticRequestCurrent, matchesSemanticRecordCollectionMembership, matchesSemanticRelatedRecordMembership, mergeTranscriptionPage, partitionSemanticComponentCompatibility, resolveSemanticRefreshSnapshot, resolveSemanticWidgetSource, resolveTranscriptionPageSort, semanticComponentContractVersionMap, semanticPaginationAdvanced, semanticWidgetEventAction, semanticWidgetLoadIdentity, shouldContinueSemanticPagination, shouldRefreshSemanticRecordCollection, shouldReloadSemanticTemplate } = runtimeSpecModule;
 const domIdsModule: any = await jiti.import('./domIds.ts');
 const { createSemanticDomIds } = domIdsModule;
 const comparisonModule: any = await jiti.import('./comparison.ts');
@@ -986,6 +986,104 @@ test('a new incoming collection record refreshes the conversation transcript', (
   assert.equal(matchesSemanticRecordCollectionMembership(sources, [], event, 'foundation:WhatsAppConversation_other'), false);
   assert.equal(matchesSemanticRecordCollectionMembership(sources, [], { ...event, classIri: 'foundation:Other' }, event.objectValue), false);
   assert.equal(matchesSemanticRecordCollectionMembership(sources, [], { ...event, predicate: 'foundation:otherConversation' }, event.objectValue), false);
+});
+
+test('a joined WhatsApp message event invalidates the transcription page at its transaction', () => {
+  const event = {
+    type: 'joined-set' as const,
+    entityId: 'foundation:WhatsAppMessage_fixture',
+    classIri: 'foundation:WhatsAppMessage',
+    predicate: 'foundation:whatsappMessageConversation',
+    objectValue: 'foundation:WhatsAppConversation_fixture',
+    tx: 20054490,
+  };
+  const sources = [{
+    alias: 'messages',
+    propertyIri: event.predicate,
+    direction: 'incoming' as const,
+    classIri: event.classIri,
+    fields: {},
+  }];
+  const action = semanticWidgetEventAction({
+    eventType: event.type,
+    eventEntityIri: event.entityId,
+    templateEntityIri: 'foundation:JsonRenderSpec_fixture',
+    targetEntityIri: event.objectValue,
+    referencedEntityIris: [],
+    changedPredicates: [],
+    watchedPredicates: [],
+  });
+  const membershipChanged = matchesSemanticRecordCollectionMembership(sources, [], event, event.objectValue);
+
+  assert.equal(action, 'ignore');
+  assert.equal(membershipChanged, true);
+  assert.equal(shouldRefreshSemanticRecordCollection(action, membershipChanged), true);
+  assert.deepEqual(resolveSemanticRefreshSnapshot(20054489, event.tx), { kind: 'event', snapshotTx: event.tx });
+  assert.deepEqual(resolveSemanticRefreshSnapshot(20054577, event.tx), { kind: 'ignore' });
+});
+
+test('consecutive transcript refreshes wait for the active page and then apply the newest snapshot', async () => {
+  const reads: Array<{ tx: number; resolve: (rows: string[]) => void }> = [];
+  const applied: Array<{ tx: number; rows: string[] }> = [];
+  const refresh = createCoalescedSnapshotRefresh(async (tx: number) => {
+    const rows = await new Promise<string[]>((resolve) => reads.push({ tx, resolve }));
+    applied.push({ tx, rows });
+  });
+
+  const first = refresh(100);
+  assert.deepEqual(reads.map(({ tx }) => tx), [100]);
+  const second = refresh(101);
+  reads[0].resolve(['existing', 'message-a']);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(reads.map(({ tx }) => tx), [100, 101]);
+  reads[1].resolve(['existing', 'message-a', 'message-b']);
+  await Promise.all([first, second]);
+
+  assert.deepEqual(applied, [
+    { tx: 100, rows: ['existing', 'message-a'] },
+    { tx: 101, rows: ['existing', 'message-a', 'message-b'] },
+  ]);
+});
+
+test('coalesced transcript refresh cancels queued work when its generation changes', async () => {
+  const reads: Array<{ tx: number; resolve: () => void }> = [];
+  const refresh = createCoalescedSnapshotRefresh(async (tx: number) => {
+    await new Promise<void>((resolve) => reads.push({ tx, resolve }));
+  });
+  const first = refresh(100);
+  refresh(101);
+  refresh.cancel();
+  reads[0].resolve();
+  await first;
+  assert.deepEqual(reads.map(({ tx }) => tx), [100]);
+});
+
+test('disposed transcript refresh does not start queued work after the active read settles', async () => {
+  const reads: Array<{ tx: number; resolve: () => void }> = [];
+  const refresh = createCoalescedSnapshotRefresh(async (tx: number) => {
+    await new Promise<void>((resolve) => reads.push({ tx, resolve }));
+  });
+  const first = refresh(100);
+  refresh(101);
+  refresh.dispose();
+  reads[0].resolve();
+  await first;
+  assert.deepEqual(reads.map(({ tx }) => tx), [100]);
+});
+
+test('coalesced transcript refresh captures read failures and continues with the newest request', async () => {
+  const attempted: number[] = [];
+  const failures: unknown[] = [];
+  const refresh = createCoalescedSnapshotRefresh(async (tx: number) => {
+    attempted.push(tx);
+    if (tx === 100) throw new Error('synthetic read failure');
+  }, (error) => failures.push(error));
+  const first = refresh(100);
+  const second = refresh(101);
+  await Promise.all([first, second]);
+  assert.deepEqual(attempted, [100, 101]);
+  assert.equal(failures.length, 1);
+  assert.equal((failures[0] as Error).message, 'synthetic read failure');
 });
 
 test('a target update uses its event transaction as the binding snapshot', () => {

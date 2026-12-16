@@ -362,6 +362,55 @@ export function semanticWidgetEventAction({
   return 'ignore';
 }
 
+export function shouldRefreshSemanticRecordCollection(action: string, changedRecordMembership: boolean) {
+  return action === 'refresh-target' || (action === 'ignore' && changedRecordMembership);
+}
+
+export function createCoalescedSnapshotRefresh(run: (snapshotTx: number) => Promise<void>, onError: (error: unknown) => void = () => {}) {
+  let pendingSnapshotTx: number | null = null;
+  let active: Promise<void> | null = null;
+  let generation = 0;
+  let disposed = false;
+
+  const pump = () => {
+    if (active || disposed) return active ?? Promise.resolve();
+    const runGeneration = generation;
+    active = (async () => {
+      while (!disposed && generation === runGeneration && pendingSnapshotTx != null) {
+        const nextSnapshotTx = pendingSnapshotTx;
+        pendingSnapshotTx = null;
+        try {
+          await run(nextSnapshotTx);
+        } catch (error) {
+          try { onError(error); } catch { /* A diagnostic callback must not reject the queue. */ }
+        }
+      }
+    })().finally(() => {
+      active = null;
+      if (pendingSnapshotTx != null && !disposed) void pump();
+    });
+    return active;
+  };
+
+  const request = (snapshotTx: number) => {
+    if (disposed || !Number.isFinite(snapshotTx) || snapshotTx <= 0) return Promise.resolve();
+    pendingSnapshotTx = pendingSnapshotTx == null ? snapshotTx : Math.max(pendingSnapshotTx, snapshotTx);
+    return pump();
+  };
+
+  return Object.assign(request, {
+    cancel() {
+      generation += 1;
+      pendingSnapshotTx = null;
+    },
+    dispose() {
+      disposed = true;
+      generation += 1;
+      pendingSnapshotTx = null;
+    },
+  });
+}
+
 export function buildRuntimeSemanticSpec(source: RuntimeSemanticSpec, requests: SemanticBindingRequest[]) {
   const spec = JSON.parse(JSON.stringify(source)) as RuntimeSemanticSpec;
   const bindingTargets: Record<string, string[]> = {};

@@ -8,7 +8,7 @@
   import MessageComposer from './MessageComposer.svelte';
   import { Button } from '#lib/components/ui/button';
   import { registry } from '#lib/json-render/semantic/registry';
-import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createSemanticLoadController, formatSemanticSpecLoadError, isSemanticRequestCurrent, matchesSemanticRecordCollectionMembership, mergeTranscriptionPage, partitionSemanticComponentCompatibility, resolveSemanticRefreshSnapshot, resolveSemanticWidgetSource, resolveTranscriptionPageSort, semanticComponentContractVersionMap, semanticPaginationAdvanced, semanticWidgetEventAction, semanticWidgetLoadIdentity, shouldContinueSemanticPagination, shouldReloadSemanticTemplate, SEMANTIC_COMPONENT_CONTRACT_VERSIONS, type SemanticComponentCompatibility } from '#lib/json-render/semantic/runtimeSpec';
+import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalescedSnapshotRefresh, createSemanticLoadController, formatSemanticSpecLoadError, isSemanticRequestCurrent, matchesSemanticRecordCollectionMembership, mergeTranscriptionPage, partitionSemanticComponentCompatibility, resolveSemanticRefreshSnapshot, resolveSemanticWidgetSource, resolveTranscriptionPageSort, semanticComponentContractVersionMap, semanticPaginationAdvanced, semanticWidgetEventAction, semanticWidgetLoadIdentity, shouldContinueSemanticPagination, shouldRefreshSemanticRecordCollection, shouldReloadSemanticTemplate, SEMANTIC_COMPONENT_CONTRACT_VERSIONS, type SemanticComponentCompatibility } from '#lib/json-render/semantic/runtimeSpec';
   import { validateSemanticSpec } from '#lib/json-render/semantic/spec';
   import type { SemanticBindingRequest } from '#lib/json-render/semantic/runtimeSpec';
   import { onDevInvokeReady } from '#lib/devInvokeReadiness';
@@ -663,7 +663,13 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createSemantic
     }));
   }
 
-  async function refreshSourceSnapshot(eventTx?: number) {
+  const refreshCoalescedEventSnapshot = createCoalescedSnapshotRefresh((eventTx) => refreshSourceSnapshotAt(eventTx));
+
+  function refreshSourceSnapshot(eventTx?: number) {
+    return eventTx == null ? refreshSourceSnapshotAt() : refreshCoalescedEventSnapshot(eventTx);
+  }
+
+  async function refreshSourceSnapshotAt(eventTx?: number) {
     if (!sourceEntityIri) return;
     const snapshot = resolveSemanticRefreshSnapshot(sourceSnapshotTx, eventTx);
     if (snapshot.kind === 'ignore') return;
@@ -701,6 +707,7 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createSemantic
   }
 
   function loadSpec(supersede = false) {
+    if (supersede) refreshCoalescedEventSnapshot.cancel();
     return specLoadController.request(async (generation) => {
       const reason = supersede ? 'new-identity-or-initial-mount' : 'template-event-or-retry';
       try {
@@ -911,6 +918,7 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createSemantic
     const identity = semanticWidgetLoadIdentity(entityId, specTemplateIri);
     if (!mounted || !entityId || identity === activeLoadIdentity) return;
     activeLoadIdentity = identity;
+    refreshCoalescedEventSnapshot.cancel();
     loading = true;
     errorMessage = '';
     spec = null;
@@ -929,6 +937,7 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createSemantic
   });
 
   onDestroy(() => {
+    refreshCoalescedEventSnapshot.dispose();
     specLoadController.dispose();
     entitySubscription.destroy();
     conversationIdentityLoader.destroy();
