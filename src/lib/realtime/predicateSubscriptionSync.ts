@@ -37,7 +37,27 @@ export function createPredicateSubscriptionSync(
       }
       if (registration.mode === 'filtered') {
         const currentSequence = ++sequence;
-        await replace(registration.token, currentSequence, predicates);
+        try {
+          await replace(registration.token, currentSequence, predicates);
+        } catch (error) {
+          const message = typeof error === 'string' ? error : error instanceof Error ? error.message : '';
+          if (!message.includes('Predicate subscriber not registered')) throw error;
+          if (requestEpoch !== epoch || closed) return;
+          const stale = registration;
+          registration = null;
+          sequence = 0;
+          lastSent = null;
+          await close(stale.token, currentSequence).catch(() => {});
+          if (requestEpoch !== epoch || closed) return;
+          const opened = await open();
+          if (requestEpoch !== epoch || closed) {
+            if (opened.mode === 'filtered') await close(opened.token, 1).catch(() => {});
+            return;
+          }
+          registration = opened;
+          sequence = 0;
+          if (opened.mode === 'filtered') await replace(opened.token, ++sequence, predicates);
+        }
       }
       if (requestEpoch === epoch) lastSent = key;
     })();

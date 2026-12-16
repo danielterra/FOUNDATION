@@ -101,3 +101,24 @@ test('modo amplo reinscreve após reconexão sem set ou close', async () => {
  await sync.synchronize(); assert.equal(sync.mode(), 'broad'); sync.invalidate(); await sync.synchronize(); await sync.destroy();
  assert.equal(opens, 2); assert.equal(sets, 0); assert.equal(closes, 0);
 });
+
+test('subscriber ausente abre token novo e repete registro uma única vez', async () => {
+  let opens = 0;
+  const sent: unknown[] = [];
+  const closed: unknown[] = [];
+  const sync = createSync(() => ['x'], async () => ({ mode: 'filtered' as const, token: `token${++opens}` }), async (...args) => {
+    sent.push(args);
+    if (args[0] === 'token1') throw new Error('Predicate subscriber not registered');
+  }, async (...args) => { closed.push(args); });
+  await sync.synchronize();
+  assert.equal(opens, 2);
+  assert.deepEqual(sent, [['token1', 1, ['x']], ['token2', 1, ['x']]]);
+  assert.deepEqual(closed, [['token1', 1]]);
+});
+
+test('erros comuns de registro não criam token nem retry extra', async () => {
+  let opens = 0, calls = 0;
+  const sync = createSync(() => ['x'], async () => ({ mode: 'filtered' as const, token: `token${++opens}` }), async () => { calls++; throw new Error('falha comum'); }, async () => {});
+  await assert.rejects(sync.synchronize(), /falha comum/);
+  assert.equal(opens, 1); assert.equal(calls, 1);
+});
