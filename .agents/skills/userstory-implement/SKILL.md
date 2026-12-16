@@ -23,7 +23,7 @@ The developer updates assigned ACs to `Em Desenvolvimento` at start and `Impleme
 
 ## Before dispatch
 
-Resolve the story set and parent Feature in Foundation MCP. Verify linked ACs, scope, status, dependencies, story approval changelogs, and the approved structured Feature records. Use the Feature plan as the only planning source. If an approval or scope decision is missing, return to `$feature-plan` or `$userstory-plan` before dispatch. Use a descriptive work branch based on the version branch and preserve concurrent work.
+Resolve the story set and parent Feature in Foundation MCP. Verify linked ACs, scope, status, dependencies, story approval changelogs, approved structured Feature records, and the Feature's approved canonical SVG and scenario coverage. For UI changes, including isolated stories and relevant bug fixes, open and inspect the exact approved Feature SVG itself against applicable ACs; surface discrepancies to the primary/PO before code, do not silently reinterpret it, and never implement from an unapproved draft. Backend-only work need not wait on unrelated mockup review. Use the Feature plan as the only planning source. If an approval or scope decision is missing, return to `$feature-plan` or `$userstory-plan` before dispatch. Use a descriptive work branch based on the version branch and preserve concurrent work.
 
 A quick fix may reuse existing approvals when the approved Feature contracts and AC already cover it. Return material contract changes to the primary agent for the applicable approval gates.
 

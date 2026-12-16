@@ -2,6 +2,14 @@
 
 Use this guide when planning or changing Foundation Features, User Stories, Acceptance Criteria, or their statuses.
 
+## Canonical Feature UI mockup
+
+- Every UI Feature has one current, complete static SVG mockup linked from its parent `foundation:SoftwareFeature` using `foundation:hasFile`, including when planning or implementing an isolated story. Never require or attach one canonical SVG per story. Multi-Feature work keeps one separate canonical SVG per Feature.
+- Before UX planning, inspect the Feature mockup and all linked User Stories/ACs through Foundation MCP, following pagination. Preserve valid unrelated scenarios; record coverage and gaps for nonvisual, retired, deferred, or uncovered stories. Add relevant screens/states to the same coherent SVG without making speculative behavior binding.
+- The SVG must match the current Foundation Design System: colors/tokens, typography family/weight/size/line height, spacing, radii, and relevant states. Use `src/app.css`, `src/lib/base.css`, and the current semantic catalog/components as sources; resolve tokens into self-contained styles without external dependencies. Record source references and mappings in the shared plan or SVG metadata. Disclose unavailable exact font rendering and resolve it by an approved path; do not silently substitute or change the Design System.
+- The PO stages the exact new SVG on the Feature and confirms MIME, hash, size, and readback before superseding only the previous dedicated mockup link. Preserve other linked files, File entities, rejected drafts, and bytes/history. Explicit revision approval applies to the displayed digest, not merely a filename or link.
+- Before UI implementation, including isolated stories and UI bug fixes, developers fetch and visually inspect the exact approved SVG revision and coverage through MCP, then compare applicable ACs. Raise discrepancies to the PO before coding; never silently reinterpret or implement from an unapproved draft. While a revision is under review, preserve and use the last approved reference for implementation unless the PO approves the new displayed digest. Backend-only work does not wait on unrelated mockup review.
+
 ## Status lifecycle
 
 - A user's explicit request can supply PO approval when it identifies one story's scope and observable acceptance criteria. Record that approval. Reuse existing UX and architecture approvals when their current Feature contracts fully cover the delivery. Obtain approval for applicable new or changed records before dispatching development.

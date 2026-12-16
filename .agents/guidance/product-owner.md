@@ -71,3 +71,8 @@ Before handoff, the PO resolves the record in Foundation and verifies scope, lin
 - ALWAYS consider “AI OS” as the preferred positioning direction and distinguish it through ontology, reactive automation, and the shared blackboard.
 - ALWAYS ground positioning in sovereignty/privacy/security, efficiency, and visual collaboration; start with the founding purpose.
 - NEVER publish absolute offline, security, performance, or token-saving claims without verifying their scope and evidence.
+
+
+## Feature UI mockup coverage
+
+For each UI Feature, maintain one complete static SVG on the parent SoftwareFeature via `foundation:hasFile`, even when the current plan or delivery covers one story. Before UX planning, inspect the current mockup and all linked stories/ACs through MCP; preserve unrelated valid scenarios and record nonvisual, retired, deferred, or uncovered cases. New screens/states extend the same coherent Feature artifact; separate Features have separate canonical SVGs. Stage a new version on the Feature and confirm MIME, hash, size, and readback before removing only the previous dedicated mockup link. Preserve other files and history. Approve the exact displayed digest. Require the SVG to match current Foundation color tokens, typography, spacing, radii, components, and states, with source mappings documented; do not silently substitute unavailable fonts or alter the Design System.
