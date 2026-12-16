@@ -6,6 +6,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { convertFileSrc } from '@tauri-apps/api/core';
   import { createEntitySubscription } from '#lib/realtime/subscriptions';
+  import { recurringTaskCompletionNotice } from '#lib/taskCompletionGuidance';
   import FilePreview from './inspector/FilePreview.svelte';
   import MetaFields from './inspector/MetaFields.svelte';
   import PropertyList from './inspector/PropertyList.svelte';
@@ -65,6 +66,17 @@
   let runningAutomationIri = $state(null);
   let togglingLock = $state(false);
   let statusPickerOpen = $state(false);
+  let statusActionNotice = $state(null);
+  let statusActionEntityId = null;
+  $effect(() => {
+    const currentEntityId = entityId;
+    if (statusActionEntityId !== null && statusActionEntityId !== currentEntityId) {
+      statusActionEntityId = entityId;
+      statusActionNotice = null;
+    } else if (statusActionEntityId === null) {
+      statusActionEntityId = currentEntityId;
+    }
+  });
   let deleteSuccess = $state(false);
   let deleteInProgress = $state(false);
   let deleteConfirmation = $state(null);
@@ -767,9 +779,13 @@
 
   async function updateStatus(statusIri) {
     statusPickerOpen = false;
+    statusActionNotice = null;
+    const requestedEntityId = entityId;
     try {
-      await invoke('widget_inspector__update_status', { entityId, statusIri });
+      await invoke('widget_inspector__update_status', { entityId: requestedEntityId, statusIri });
+      if (entityId === requestedEntityId) statusActionNotice = recurringTaskCompletionNotice(entityData, statusIri);
     } catch (err) {
+      statusActionNotice = null;
       console.error('Failed to update status:', err);
     }
   }
@@ -1091,6 +1107,9 @@
       </div>
     {:else if entityData}
       <div class="content-scroll">
+        {#if statusActionNotice}
+          <p class="task-completion-notice" role="status">{statusActionNotice}</p>
+        {/if}
         {#if isLocked}
           <div class="locked-banner">
             <span class="material-symbols-outlined locked-banner-icon">lock</span>
