@@ -4,8 +4,9 @@
 	import { Textarea } from '#lib/components/ui/textarea';
 	import { Checkbox } from '#lib/components/ui/checkbox';
 	import { updateSelectedOptions } from '#lib/chatQuestionSelection.js';
+	import MarkdownValue from './widgets/inspector/MarkdownValue.svelte';
 
-	let { q, answer = null, isLast, conversationId } = $props();
+	let { q, answer = null, isLast, conversationId, onEntityClick = null } = $props();
 
 	function formatAnswer(raw) {
 		try {
@@ -49,7 +50,7 @@
 		<span class="material-symbols-outlined question-icon">help_outline</span>
 		<span class="question-label semantic-label">Question</span>
 	</div>
-	<div class="question-text">{q.question}</div>
+	<div class="question-text"><MarkdownValue value={q.question} {onEntityClick} /></div>
 	{#if answer === '[Question dismissed by user]'}
 		<div class="question-answered">Cancelled</div>
 	{:else if answer}

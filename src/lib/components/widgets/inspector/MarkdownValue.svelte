@@ -45,6 +45,7 @@
   import { parseMarkdown, replaceRemoteImageTags } from './markdownPrivacy.js';
   import { inspectorIconSymbol } from './iconSource';
   import { resolveEntityIris, watchEntityResolutions } from '#lib/ontologyReadRequests';
+  import { shouldResolveIriText } from '#lib/iriMarkdownSelection.js';
 
   let { value, openEntityInspector = null } = $props();
 
@@ -192,11 +193,17 @@
 
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
-        if (!node.parentElement || node.parentElement.closest('a, code, pre')) {
+        if (!node.parentElement) {
           return NodeFilter.FILTER_REJECT;
         }
-        IRI_REGEX.lastIndex = 0;
-        return IRI_REGEX.test(node.textContent ?? '')
+        const text = node.textContent ?? '';
+        const ancestors = [];
+        for (let element = node.parentElement; element; element = element.parentElement) {
+          if (element.matches('a')) ancestors.push('a');
+          if (element.matches('pre')) ancestors.push('pre');
+          if (element.matches('code')) ancestors.push('code');
+        }
+        return shouldResolveIriText(text, ancestors)
           ? NodeFilter.FILTER_ACCEPT
           : NodeFilter.FILTER_SKIP;
       }

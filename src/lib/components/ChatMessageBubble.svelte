@@ -289,6 +289,7 @@
 					answer={unit.answer}
 					{isLast}
 					{conversationId}
+					onEntityClick={onEntityClick}
 				/>
 			{:else if unit.type === 'compaction'}
 				<div class="compaction-bubble">
