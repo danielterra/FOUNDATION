@@ -3,6 +3,7 @@
 	import { Button } from '#lib/components/ui/button';
 	import { Textarea } from '#lib/components/ui/textarea';
 	import { Checkbox } from '#lib/components/ui/checkbox';
+	import { updateSelectedOptions } from '#lib/chatQuestionSelection.js';
 
 	let { q, answer = null, isLast, conversationId } = $props();
 
@@ -64,10 +65,9 @@
 			<div class="question-options">
 				{#each (q.options ?? []) as option}
 					<label class="option-checkbox-label">
-						<Checkbox checked={selectedOptions.includes(option)} onCheckedChange={(checked) => {
-							if (checked) selectedOptions = [...selectedOptions, option];
-							else selectedOptions = selectedOptions.filter(o => o !== option);
-						}} />
+						<Checkbox checked={selectedOptions.includes(option)} onchange={(event) => {
+							selectedOptions = updateSelectedOptions(selectedOptions, option, event.currentTarget.checked);
+						}} aria-label={option} />
 						{option}
 					</label>
 				{/each}

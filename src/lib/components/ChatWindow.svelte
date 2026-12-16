@@ -2,6 +2,7 @@
 	import { invoke } from '@tauri-apps/api/core';
 	import { onMount } from 'svelte';
 	import { createEntitySubscription } from '#lib/realtime/subscriptions';
+	import { chatPhaseStatusLabel } from '#lib/chatStatusPresentation.js';
 	import { openEntity } from '#lib/blackboard';
 	import { marked } from 'marked';
 	import ChatAttachmentPreview from './ChatAttachmentPreview.svelte';
@@ -288,9 +289,12 @@
 		});
 
 		const unlistenAIStatus = await listen('ai-status', (event) => {
+			// @story foundation:UserStory_1780070472153
+			// @ac foundation:AcceptanceCriterion_1780782291065
+			// @ac foundation:AcceptanceCriterion_1780782291134
 			const iri = event.payload?.conversationId ?? activeConvIriRef;
 			if (event.payload?.status) {
-				startAIStatus(event.payload.status, iri, event.payload?.phase ?? 'llm');
+				startAIStatus(chatPhaseStatusLabel(event.payload.status), iri, event.payload?.phase ?? 'llm');
 			} else {
 				stopAIStatus(iri);
 				// ai-status stop fires from Rust after run_conversation_loop completes —
@@ -534,11 +538,13 @@
 		convLoading[iri] = { isLoading: false, aiStatus: null, elapsedSeconds: 0, elapsedInterval: null };
 	}
 
+	// @story foundation:UserStory_1780070472153
+	// @ac foundation:AcceptanceCriterion_1780782291170
 	function syncLoadingFromDb(is_processing, iri = activeConversationIri) {
 		if (!is_processing) {
 			stopAIStatus(iri);
 		} else if (!convLoading[iri]?.isLoading) {
-			startAIStatus('Processando...', iri, 'prep');
+			startAIStatus('Retomando...', iri, 'prep');
 		}
 	}
 
@@ -645,7 +651,9 @@
 			scrollToBottom(true);
 		}
 
-		startAIStatus('Enviando...', convIri, 'prep');
+		// @story foundation:UserStory_1780070472153
+		// @ac foundation:AcceptanceCriterion_1780782291026
+		startAIStatus('Preparando...', convIri, 'prep');
 
 		invoke('chat__send_and_reply', {
 			content,
