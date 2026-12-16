@@ -30,6 +30,11 @@ Read before changing Rust/Tauri, ontology commands, storage, or platform integra
 - Treat sibling `../foundation-core` as part of Foundation work: review and update it when necessary, preserve its dirty work, test and commit Core changes separately, then update and verify the app's pinned git revision.
 - Upgrade and validate Core before aligning its dependency in Foundation. Keep native-link crates (for example `rusqlite` and `libsqlite3-sys`) on compatible versions.
 
+### Query performance
+
+- For Core query design and diagnosis, follow the canonical [Core query performance guide](https://github.com/danielterra/foundation-core/blob/0.22.0/docs/query-performance.md). Keep Core APIs domain-neutral and preserve the caller's snapshot and result contract.
+- For a Desktop performance fix, validate the user-facing operation in the app under representative load before declaring the outcome resolved. Record the observed latency and distinguish synthetic evidence from app evidence. A target belongs to its approved case and is not a platform-wide SLA.
+
 ### Cargo integration
 - Consume Core as a git dependency in `src-tauri/Cargo.toml`. Keep committed `Cargo.toml` and `Cargo.lock` clean: git dependency plus revision pin, no committed `[patch]`.
 - **Never vendor third-party source.** Use Cargo directly: prefer the upstream registry release; use an upstream Git dependency pinned to an immutable revision when the needed release is not published. If the upstream API is insufficient, first adapt Foundation at its own integration boundary. Fork the external project only as a last resort when required behavior cannot be implemented without changing its internals; consume that fork through a pinned Cargo Git dependency and never copy it into the Foundation repository. Record the concrete reason for a fork, its upstream base, and the pinned revision, and re-evaluate it when upstream releases change.
