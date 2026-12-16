@@ -2,6 +2,7 @@
   import { onMount, onDestroy } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { createEntitySubscription } from '#lib/realtime/subscriptions';
+  import { executeProcessStatus } from '#lib/processStatusAction';
   import WidgetContainer from './WidgetContainer.svelte';
   import { Button } from '#lib/components/ui/button';
 
@@ -35,17 +36,12 @@
   // @story foundation:UserStory_1797089294213
   // @ac foundation:AcceptanceCriterion_1797089303774
   async function executeProcess() {
-    if (running) return;
-    running = true;
-    error = null;
-    steps = [];
-    try {
-      await invoke('process__execute', { processIri: entityId });
-    } catch (err) {
-      error = String(err);
-    } finally {
-      running = false;
-    }
+    await executeProcessStatus(invoke, entityId, {
+      isRunning: () => running,
+      setRunning(value) { running = value; },
+      setError(value) { error = value; },
+      setSteps(value) { steps = value; }
+    });
   }
 
   async function closeWidget() {
