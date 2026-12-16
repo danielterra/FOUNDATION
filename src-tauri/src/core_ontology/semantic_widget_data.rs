@@ -285,6 +285,7 @@ pub fn get_entity_records_page(
         }
         attach_related_records(conn, &mut rows, &request.sources, snapshot_tx)?;
         project_whatsapp_record_senders(conn, &mut rows, &request.sources, snapshot_tx)?;
+        project_whatsapp_mention_content(conn, &mut rows, &request.sources, snapshot_tx);
         let next_cursor = if page.has_more {
             page.items
                 .last()
@@ -419,6 +420,7 @@ pub fn get_entity_records_page(
         .take(end - offset)
         .collect::<Vec<_>>();
     attach_related_records(conn, &mut page_rows, &request.sources, snapshot_tx)?;
+    project_whatsapp_mention_content(conn, &mut page_rows, &request.sources, snapshot_tx);
     project_whatsapp_record_senders(conn, &mut page_rows, &request.sources, snapshot_tx)?;
     let has_more = end < total_count;
     let next_cursor = if has_more {
@@ -725,6 +727,68 @@ fn read_all_property_values(
         }
     }
 }
+// @story foundation:UserStory_1796654908738
+// @ac foundation:AcceptanceCriterion_1797438162685
+fn project_whatsapp_mention_content(
+    conn: &Connection,
+    rows: &mut [EntityRecordRow],
+    sources: &[EntityRecordsSource],
+    snapshot_tx: i64,
+) {
+    let content_columns = sources
+        .iter()
+        .filter(|source| source.class_iri.as_deref() == Some("foundation:WhatsAppMessage"))
+        .map(|source| {
+            (
+                source.alias.clone(),
+                source
+                    .fields
+                    .iter()
+                    .filter(|(_, property)| property.as_str() == "foundation:whatsappMessageContent")
+                    .map(|(column, _)| column.clone())
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    if content_columns.values().all(Vec::is_empty) {
+        return;
+    }
+    let message_iris = rows
+        .iter()
+        .filter(|row| content_columns.get(&row.source_alias).is_some_and(|columns| !columns.is_empty()))
+        .map(|row| row.entity_iri.clone())
+        .collect::<Vec<_>>();
+    let targets = match crate::core_ontology::whatsapp_mentions::message_targets_as_of(
+        conn,
+        &message_iris,
+        snapshot_tx,
+    ) {
+        Ok(targets) => targets,
+        Err(_) => {
+            crate::commands::log_backend("warn", "[WHATSAPP_MENTIONS] display projection unavailable");
+            return;
+        }
+    };
+    for row in rows.iter_mut() {
+        let Some(columns) = content_columns.get(&row.source_alias) else {
+            continue;
+        };
+        let Some(targets) = targets.get(&row.entity_iri) else {
+            continue;
+        };
+        for column in columns {
+            for value in row.values.get_mut(column).into_iter().flatten() {
+                if value.value_type == "literal" {
+                    value.value = crate::core_ontology::whatsapp_mentions::format_whatsapp_mention_text(
+                        &value.value,
+                        targets,
+                    );
+                }
+            }
+        }
+    }
+}
+
 
 fn project_whatsapp_record_senders(
     conn: &Connection, rows: &mut [EntityRecordRow], sources: &[EntityRecordsSource], tx: i64,

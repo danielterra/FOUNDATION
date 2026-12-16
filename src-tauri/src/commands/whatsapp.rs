@@ -5214,6 +5214,8 @@ pub async fn whatsapp__get_hub_conversations_basic(
     })).await
 }
 
+// @story foundation:UserStory_1796654908738
+// @ac foundation:AcceptanceCriterion_1797438162685
 pub(crate) fn whatsapp_hub_conversations_page_read(
     conn: &crate::owl::Connection,
     snapshot_tx: Option<i64>,
@@ -5285,6 +5287,17 @@ pub(crate) fn whatsapp_hub_conversations_page_read(
         .iter()
         .map(|item| item.related_entity_iri.clone())
         .collect::<Vec<_>>();
+    let mention_targets_by_message = match crate::core_ontology::whatsapp_mentions::message_targets_as_of(
+        conn,
+        &latest_message_iris,
+        snapshot_tx,
+    ) {
+        Ok(targets) => targets,
+        Err(_) => {
+            crate::diagnostics::log_backend("warn", "[WHATSAPP_MENTIONS] preview projection unavailable");
+            HashMap::new()
+        }
+    };
     let latest_messages_assembly_ms = latest_messages_assembly_started.elapsed().as_millis();
 
     let senders_projection_started = Instant::now();
@@ -5331,6 +5344,14 @@ pub(crate) fn whatsapp_hub_conversations_page_read(
             let latest_message = latest.map(|message| {
                 let preview = message.fields.get("content").map(|value| value.value.clone())
                     .unwrap_or_else(|| "Mídia ou mensagem sem texto".into());
+                let mention_targets = mention_targets_by_message
+                    .get(&message.related_entity_iri)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let preview = crate::core_ontology::whatsapp_mentions::format_whatsapp_mention_text(
+                    &preview,
+                    mention_targets,
+                );
                 WhatsAppHubMessagePreview {
                     sender_label,
                     preview: preview.chars().take(140).collect(),
