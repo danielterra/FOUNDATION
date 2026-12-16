@@ -57,7 +57,7 @@ Use this guide when planning or changing Foundation Features, User Stories, Acce
 - Support: investigates bugs and provides evidence; never changes code or closes bugs.
 - DevOps: review, release, and delivery work under its own authorization rules.
 - Keep one architecture handoff before implementation. The developer stitches the assigned requirements. The primary agent owns the post-development review. Do not send a routine delivery back to the architect.
-- After the primary agent completes every story in the approved set, or completes a single story or bug when that is the whole delivery, run `$code-deliver` once. The user's standing authorization covers review, in-scope fixes, safe artifact cleanup, commit, and push of the whole working tree on the current branch. Do not narrow the commit to the latest story, and do not ask for another delivery confirmation.
+- After the primary agent validates each approved Bug or User Story delivery, run `$code-deliver` immediately for that approved package. Deliver only the reviewed package to the version branch; preserve unrelated work and unpublished commits.
 - Merging into `main`, merging a pull request, and deployment remain separate actions and require the user's explicit command.
 
 ## Bug fix workflow
