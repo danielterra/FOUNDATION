@@ -1,4 +1,6 @@
 <script>
+	// @story foundation:UserStory_1776171063823
+	// @ac foundation:AcceptanceCriterion_1797293484419
 	import { onDestroy } from 'svelte';
 	import { fade, fly } from 'svelte/transition';
 	import { cubicOut } from 'svelte/easing';
@@ -490,7 +492,7 @@
 	.search-overlay {
 		position: fixed;
 		inset: 0;
-		z-index: 2000;
+		z-index: 20000;
 		display: flex;
 		justify-content: center;
 		padding-top: 80px;

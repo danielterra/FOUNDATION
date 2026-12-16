@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { invoke } from '@tauri-apps/api/core';
 	import TopBar from '#lib/components/graph/TopBar.svelte';
+	import Search from '#lib/components/graph/Search.svelte';
 	import GraphVisualization from '#lib/components/graph/GraphVisualization.svelte';
 	import SetupWizard from '#lib/components/SetupWizard.svelte';
 	import EntityInspectorPanel from '#lib/components/graph/EntityInspectorPanel.svelte';
@@ -16,7 +17,7 @@
 	let currentNodeIcon = $state(null);
 	let graphComponent = $state();
 	let visibleGraphData = $state(null);
-	let topBarComponent = $state();
+	let searchComponent = $state();
 	let inspectorPanels = $state([]);
 
 
@@ -56,9 +57,7 @@
 		// CMD+F or CTRL+F to focus search
 		if ((event.metaKey || event.ctrlKey) && event.key === 'f') {
 			event.preventDefault();
-			if (topBarComponent) {
-				topBarComponent.focusSearch();
-			}
+			searchComponent?.open();
 		}
 
 		// CMD+0 or CTRL+0 to recenter
@@ -143,10 +142,12 @@
 				links: entityData.links,
 				centralNodeId: entityData.id
 			};
+			return true;
 		} catch (err) {
 			console.error('Failed to navigate to node:', err);
 			// Don't set global error - just log it
 			// This prevents hiding the TopBar when individual panels fail
+			return false;
 		}
 	}
 
@@ -181,6 +182,12 @@
 		inspectorPanels = [...inspectorPanels, newPanel];
 	}
 
+	// @story foundation:UserStory_1774128819015
+	// @ac foundation:AcceptanceCriterion_1780759088863
+	function openSearch() {
+		searchComponent?.open();
+	}
+
 	function closeInspectorPanel(panelId) {
 		inspectorPanels = inspectorPanels.filter(p => p.id !== panelId);
 	}
@@ -200,7 +207,8 @@
 		<!-- @ac foundation:AcceptanceCriterion_1780759088863 -->
 		<!-- @story foundation:UserStory_1774129561479 -->
 		<!-- @ac foundation:AcceptanceCriterion_1797104052977 -->
-		<TopBar bind:this={topBarComponent} onRecenter={recenterGraph} onSearch={handleNodeClick} screenName="Ontology Graph" />
+		<TopBar onRecenter={recenterGraph} onOpenSearch={openSearch} screenName="Ontology Graph" />
+		<Search bind:this={searchComponent} onSelectResult={navigateToNode} />
 
 		<div class="graph-layout">
 			<div class="graph-area">
