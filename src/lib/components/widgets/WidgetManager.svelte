@@ -868,11 +868,13 @@
     else scheduleWidgetPlacement(widgetId, activeBlackboardIri);
   }
 
+  // @story foundation:UserStory_1780625815309
+  // @ac foundation:AcceptanceCriterion_1780782616463
   function onSidebarSelect(widgetId) {
     const widget = widgets.find(w => w.id === widgetId);
     if (!widget) return;
     if (widget.window_state === 'minimized') {
-      restoreFromMinimized(widgetId);
+      restoreFromMinimized(widgetId, true);
     } else {
       bringToFront(widgetId);
       focusWidget(widgetId);

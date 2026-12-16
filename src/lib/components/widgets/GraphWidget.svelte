@@ -9,6 +9,8 @@
   import { onMount, onDestroy } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { createEntitySubscription } from '#lib/realtime/subscriptions';
+  import { openGraphNodeInspector } from '#lib/graphWidgetInteractions';
+  import { Button } from '#lib/components/ui/button';
   import GraphVisualization from '../graph/GraphVisualization.svelte';
   import WidgetContainer from './WidgetContainer.svelte';
 
@@ -85,19 +87,12 @@
     }
   }
 
-  async function navigateTo(nodeId) {
-    if (!nodeId) return;
+  async function handleNodeClick(nodeId) {
     try {
-      const json = await invoke('widget_blackboard__get_graph_data', { entityIris: [nodeId] });
-      const data = JSON.parse(json);
-      graphData = { nodes: data.nodes, links: data.links };
+      await openGraphNodeInspector(invoke, nodeId, conversationIri);
     } catch (err) {
-      console.error('Failed to load graph data:', err);
+      console.error('Failed to open graph entity Inspector:', err);
     }
-  }
-
-  function handleNodeClick(nodeId) {
-    navigateTo(nodeId);
   }
 
   onMount(async () => {
@@ -126,10 +121,15 @@
 
   <div class="widget-content">
     {#if graphData}
+      <div class="graph-controls">
+        <Button variant="ghost" size="icon-touch" aria-label="Enquadrar grafo" title="Enquadrar grafo" onclick={() => graphComponent?.recenter()}>
+          <span class="material-symbols-outlined" aria-hidden="true">center_focus_strong</span>
+        </Button>
+      </div>
       <GraphVisualization
         bind:this={graphComponent}
         {graphData}
-        enableWheelZoom={false}
+        enableWheelZoom={true}
         fitContent={true}
         onNodeClick={handleNodeClick}
       />
@@ -145,6 +145,13 @@
   .widget-content {
     position: relative;
     overflow: visible;
+  }
+
+  .graph-controls {
+    position: absolute;
+    z-index: 2;
+    top: 0.5rem;
+    right: 0.5rem;
   }
 
   .loading {

@@ -9,6 +9,7 @@
 	import * as d3 from 'd3';
 	import { invoke, convertFileSrc } from '@tauri-apps/api/core';
 	import { createForceDirectedLayout } from './forceDirectedLayout.js';
+	import { graphZoomEventAllowed } from '#lib/graphWidgetInteractions';
 
 	export let graphData;
 	export let onNodeClick;
@@ -238,7 +239,7 @@
 		zoomBehavior = d3
 			.zoom()
 			.scaleExtent([0.1, 4])
-			.filter((event) => enableWheelZoom || event.type !== 'wheel')
+			.filter((event) => graphZoomEventAllowed(event, enableWheelZoom))
 			.on('zoom', (event) => {
 				g.attr('transform', event.transform);
 			});
