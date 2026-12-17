@@ -827,6 +827,43 @@ fn project_whatsapp_record_senders(
     Ok(())
 }
 
+fn project_whatsapp_record_senders(
+    conn: &Connection, rows: &mut [EntityRecordRow], sources: &[EntityRecordsSource], tx: i64,
+) -> Result<(), String> {
+    let columns: HashMap<_, Vec<_>> = sources.iter().map(|source| (
+        source.alias.clone(), source.fields.iter().filter(|(_, p)| p.as_str() == "foundation:whatsappMessageSender")
+            .map(|(column, _)| column.clone()).collect()
+    )).collect();
+    let senders: Vec<_> = rows.iter().flat_map(|row| columns.get(&row.source_alias).into_iter().flatten()
+        .filter_map(|column| row.values.get(column)).flatten()
+        .filter(|value| value.value_type == "iri").map(|value| value.value.clone())).collect();
+    if senders.is_empty() { return Ok(()); }
+    let people = crate::whatsapp_store::project_legacy_whatsapp_senders(conn, &senders, tx)?;
+    if people.is_empty() { return Ok(()); }
+    let read_labels = |conn: &Connection| {
+        owl::bounded_property_values_as_of(conn, &people.values().cloned().collect::<Vec<_>>(), &["rdfs:label".into()], tx)
+            .map_err(|e| e.to_string())
+    };
+    let labels = if conn.is_autocommit() {
+        owl::with_read_snapshot(conn, |conn, _| read_labels(conn))?
+    } else {
+        read_labels(conn)?
+    };
+    for row in rows {
+        for column in columns.get(&row.source_alias).into_iter().flatten() {
+            for value in row.values.get_mut(column).into_iter().flatten() {
+                if let Some(person) = people.get(&value.value) {
+                    if let Some(label) = labels.iter().find(|v| &v.subject == person && v.predicate == "rdfs:label" && !v.has_more && v.values.len() == 1)
+                        .and_then(|v| v.values[0].value.clone()) {
+                        value.label = Some(label);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn records_row_matches_filters(
     row: &EntityRecordRow,
     filters: &[EntityRecordsFilter],

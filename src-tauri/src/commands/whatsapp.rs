@@ -3688,6 +3688,42 @@ mod conversation_identity_tests {
         assert_eq!(result["test:conversation"]["state"], "ambiguous");
     }
     #[test]
+    fn scoped_contact_identity_resolves_duplicate_person_key_only_when_linked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = foundation_core::eavto::initialize_db(&dir.path().join("identity-scoped.sqlite")).unwrap();
+        assert_test_triples(&mut conn, &[
+            iri("test:active", "rdf:type", "foundation:Status"),
+            literal("test:active", "rdfs:label", "Ativo"),
+        ], "test").unwrap();
+        foundation_core::owl::seed_icon_library(&mut conn);
+        crate::core_ontology::whatsapp::sync_schema(&mut conn).unwrap();
+        assert_test_triples(&mut conn, &[iri(crate::core_ontology::whatsapp::SESSION_IRI, "rdf:type", "foundation:WhatsAppSession")], "test").unwrap();
+        let rows = [
+            iri("test:chat", "rdf:type", "foundation:WhatsAppConversation"),
+            literal("test:chat", "foundation:whatsappConversationKey", "123@lid"),
+            literal("test:chat", "rdfs:label", "Conversa do WhatsApp"),
+            iri("test:person", "rdf:type", "foundation:Person"),
+            literal("test:person", "foundation:whatsappParticipantKey", "123@lid"),
+            literal("test:person", "foundation:name", "Ana"),
+            iri("test:duplicate", "rdf:type", "foundation:Person"),
+            literal("test:duplicate", "foundation:whatsappParticipantKey", "123@lid"),
+            literal("test:duplicate", "foundation:name", "Contato do WhatsApp"),
+            iri("test:identity", "rdf:type", "foundation:WhatsAppContactIdentity"),
+            iri("test:identity", "foundation:whatsappIdentitySession", crate::core_ontology::whatsapp::SESSION_IRI),
+            literal("test:identity", "foundation:whatsappIdentityKey", "123@lid"),
+            iri("test:identity", "foundation:whatsappIdentityPerson", "test:person"),
+        ];
+        assert_test_triples(&mut conn, &rows, "test").unwrap();
+        let render = |conn: &crate::owl::Connection| -> serde_json::Value {
+            serde_json::from_str(&whatsapp_conversation_identities_read(conn, &["test:chat".into()]).unwrap()).unwrap()
+        };
+        assert_eq!(render(&conn)["test:chat"]["state"], "resolved");
+        assert_eq!(render(&conn)["test:chat"]["label"], "Ana");
+        assert_eq!(render(&conn)["test:chat"]["personIri"], "test:person");
+        crate::owl::replace_all_property_iris(&mut conn, "test:identity", "foundation:whatsappIdentitySession", &["test:other-session"], "test").unwrap();
+        assert_eq!(render(&conn)["test:chat"]["state"], "ambiguous");
+    }
+    #[test]
     fn legacy_literal_datatype_prevents_identity_guess() {
         let dir = tempfile::tempdir().unwrap();
         let mut conn = fixture_db(&dir.path().join("legacy.sqlite"));
@@ -4567,9 +4603,7 @@ fn whatsapp_conversation_identities_read(
             let people_row = people_matches.iter().find(|row| row.value == key);
             if identity_row.is_some_and(|row| {
                 row.has_more || row.has_incompatible_datatype || row.subjects.len() > 1
-            }) || people_row.is_some_and(|row| {
-                row.has_more || row.has_incompatible_datatype || row.subjects.len() > 1
-            }) {
+            }) || people_row.is_some_and(|row| row.has_more || row.has_incompatible_datatype) {
                 view.state = "ambiguous";
                 results.insert(conversation.clone(), view);
                 continue;
@@ -4583,10 +4617,7 @@ fn whatsapp_conversation_identities_read(
                 results.insert(conversation.clone(), view);
                 continue;
             }
-            let mut matched_people: HashSet<String> = people_row
-                .into_iter()
-                .flat_map(|row| row.subjects.iter().cloned())
-                .collect();
+            let mut scoped_person = None;
             if let Some(identity) = unique(&matched_identities) {
                 let valid_type = iri_set(&identity_facts, identity, "rdf:type")
                     .contains("foundation:WhatsAppContactIdentity");
@@ -4606,11 +4637,32 @@ fn whatsapp_conversation_identities_read(
                     continue;
                 }
                 view.identity_iri = Some(identity.to_string());
-                matched_people.extend(iri_set(
+                let linked = iri_set(
                     &identity_facts,
                     identity,
                     "foundation:whatsappIdentityPerson",
-                ));
+                );
+                if linked.len() > 1 {
+                    view.state = "ambiguous";
+                    results.insert(conversation.clone(), view);
+                    continue;
+                }
+                scoped_person = unique(&linked).map(str::to_string);
+            }
+            let mut matched_people: HashSet<String> = people_row
+                .into_iter()
+                .flat_map(|row| row.subjects.iter().cloned())
+                .collect();
+            // A verified session-scoped identity can disambiguate a duplicated
+            // participant key only when it explicitly links one of those people.
+            if let Some(person) = scoped_person.as_ref() {
+                if !matched_people.is_empty() && !matched_people.contains(person) {
+                    view.state = "ambiguous";
+                    results.insert(conversation.clone(), view);
+                    continue;
+                }
+                matched_people.clear();
+                matched_people.insert(person.clone());
             }
             if matched_people.len() > 1 {
                 view.state = "ambiguous";
