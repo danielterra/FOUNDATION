@@ -15503,6 +15503,85 @@ mod tests {
     use crate::owl::{Object, RelatedCollectionField, RelatedCollectionFieldKind, Triple};
 
     #[test]
+    fn hub_preview_uneven_fanout_preserves_counts_and_latest_at_snapshot() {
+        use std::cell::Cell;
+        unsafe extern "C" fn progress(data: *mut std::ffi::c_void) -> std::ffi::c_int {
+            let steps = &*(data as *const Cell<usize>);
+            steps.set(steps.get() + 1);
+            0
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let mut conn = foundation_core::eavto::initialize_db(&directory.path().join("hub-fanout.sqlite")).unwrap();
+        let iri = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        let lit = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Literal {
+            value: v.into(), datatype: Some("xsd:string".into()), language: None,
+        });
+        let mut triples = Vec::new();
+        for i in 0..21 {
+            let conversation = format!("test:conversation-{i:02}");
+            triples.extend([
+                iri(&conversation, "foundation:whatsappConversationSession", crate::core_ontology::whatsapp::SESSION_IRI),
+                iri(&conversation, "rdf:type", "foundation:WhatsAppConversation"),
+                lit(&conversation, "foundation:whatsappConversationLastActivity", &format!("2026-01-{day:02}T00:00:00Z", day=i+1)),
+                lit(&conversation, "rdfs:label", "Synthetic conversation"),
+            ]);
+            for j in 0..[1, 3, 12, 40, 100][i % 5] {
+                let message = format!("test:message-{i:02}-{j:03}");
+                let sender = format!("test:sender-{i:02}");
+                triples.extend([
+                    iri(&message, "foundation:whatsappMessageConversation", &conversation),
+                    iri(&message, "rdf:type", "foundation:WhatsAppMessage"),
+                    lit(&message, "foundation:whatsappMessageTimestamp", &format!("2026-01-01T00:{minute:02}:{second:02}Z", minute=j/60, second=j%60)),
+                    lit(&message, "foundation:whatsappMessageContent", &format!("Synthetic {j}")),
+                    iri(&message, "foundation:whatsappMessageSender", &sender),
+                ]);
+            }
+            triples.push(iri(&format!("test:sender-{i:02}"), "rdf:type", "foundation:Person"));
+            triples.push(lit(&format!("test:sender-{i:02}"), "rdfs:label", "Synthetic sender"));
+        }
+        foundation_core::eavto::store::assert_triples(&mut conn, &triples, "fixture").unwrap();
+        let snapshot = super::whatsapp_hub_snapshot_tx(&conn).unwrap();
+        let steps = Cell::new(0usize);
+        unsafe { rusqlite::ffi::sqlite3_progress_handler(conn.handle(), 1000, Some(progress), &steps as *const _ as *mut _); }
+        let result = super::whatsapp_hub_conversations_page_read(&conn, Some(snapshot), None, Some(20), "fixture");
+        unsafe { rusqlite::ffi::sqlite3_progress_handler(conn.handle(), 0, None, std::ptr::null_mut()); }
+        let page: serde_json::Value = serde_json::from_str(&result.unwrap()).unwrap();
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), 20);
+        assert_eq!(page["totalCount"], 21);
+        assert_eq!(page["hasMore"], true);
+        for (index, item) in items.iter().enumerate() {
+            let i = 20 - index;
+            let count = [1, 3, 12, 40, 100][i % 5];
+            assert_eq!(item["iri"], format!("test:conversation-{i:02}"));
+            assert_eq!(item["importedMessageCount"], count);
+            assert_eq!(item["latestMessage"]["preview"], format!("Synthetic {}", count - 1));
+            assert_eq!(item["latestMessage"]["senderLabel"], "Synthetic sender");
+        }
+        eprintln!("HUB_FANOUT parents=20 progress_callbacks_1000_vm_steps={}", steps.get());
+        let conversations = items.iter().map(|item| item["iri"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        steps.set(0);
+        unsafe { rusqlite::ffi::sqlite3_progress_handler(conn.handle(), 1000, Some(progress), &steps as *const _ as *mut _); }
+        let pages = crate::owl::get_related_collection_pages(
+            &conn, &conversations, "foundation:whatsappMessageConversation", "incoming",
+            "foundation:WhatsAppMessage", "foundation:whatsappMessageTimestamp", "desc", &[],
+            &[RelatedCollectionField { key: "content".into(), predicate: "foundation:whatsappMessageContent".into(), kind: RelatedCollectionFieldKind::Literal }], 1, snapshot,
+        ).unwrap();
+        unsafe { rusqlite::ffi::sqlite3_progress_handler(conn.handle(), 0, None, std::ptr::null_mut()); }
+        eprintln!("HUB_FANOUT latest parents={} returned={} counted={} progress_callbacks_1000_vm_steps={}", pages.len(), pages.iter().map(|p| p.items.len()).sum::<usize>(), pages.iter().map(|p| p.total_count).sum::<usize>(), steps.get());
+        let messages = pages.iter().flat_map(|p| p.items.iter().map(|m| m.related_entity_iri.clone())).collect::<Vec<_>>();
+        steps.set(0);
+        unsafe { rusqlite::ffi::sqlite3_progress_handler(conn.handle(), 1000, Some(progress), &steps as *const _ as *mut _); }
+        let senders = crate::owl::get_related_projection_page(
+            &conn, &messages, "foundation:whatsappMessageSender", "outgoing", "foundation:Person", "rdfs:label", "asc",
+            &[crate::owl::RelatedProjectionField { key: "label".into(), predicate: "rdfs:label".into() }], 1, snapshot,
+        ).unwrap();
+        unsafe { rusqlite::ffi::sqlite3_progress_handler(conn.handle(), 0, None, std::ptr::null_mut()); }
+        eprintln!("HUB_FANOUT senders parents={} returned={} progress_callbacks_1000_vm_steps={}", messages.len(), senders.len(), steps.get());
+        assert_eq!(senders.len(), 20);
+    }
+
+    #[test]
     fn audio_sticker_classification_uses_declared_mime_type() {
         assert!(is_audio_sticker_mime("audio/ogg; codecs=opus"));
         assert!(is_audio_sticker_mime(" AUDIO/MP4 "));

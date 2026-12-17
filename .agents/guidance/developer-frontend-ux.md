@@ -14,6 +14,7 @@ Open the integrated browser in the background for Foundation work. Keep it hidde
 - `src/lib/components/widgets/WidgetManager.svelte`: infinite-canvas pan/zoom/drag; `WidgetContainer.svelte`: shared widget chrome; `inspector/OntologyEntityReferenceChip.svelte`: shared entity/class reference chip.
 
 ## Semantic Design System
+- ALWAYS align visual weight with information hierarchy so users can scan the interface and quickly find what they need. Give section headings enough emphasis to orient the reader, keep subordinate category and field labels visually quieter, and make the primary content or actionable item the most prominent element within its group. Use shared typography, contrast, and spacing roles, and keep empty states subordinate to populated content.
 - ALWAYS mask secrets on initial display to prevent bystanders from reading them over the user's shoulder. Provide an explicit reveal action so the user can read their own secrets.
 - ALWAYS prefer existing semantic components and their shared variants; avoid local visual overrides when an appropriate shared variant exists.
 - Standard clickable action icons and buttons use the shared action color, including icon-only and icon-with-text controls; preserve distinct destructive and status colors. Icons may be smaller than their clickable area, which must be at least 22 × 22 px.
