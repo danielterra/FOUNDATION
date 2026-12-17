@@ -1015,6 +1015,12 @@ mod tests {
     }
 
     fn setup_file_ontology(conn: &mut rusqlite::Connection) {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_cur_pos ON triples(predicate, object, object_value) WHERE is_current = 1 AND retracted = 0;
+             CREATE INDEX IF NOT EXISTS idx_pos ON triples(predicate, object, object_value, subject, tx, origin_id)",
+        )
+        .expect("create file lookup indexes");
+
         let define_prop = ToolCall {
             name: "define_property".to_string(),
             arguments: serde_json::json!({
@@ -1064,7 +1070,6 @@ mod tests {
     #[test]
     fn internal_whatsapp_files_are_denied_by_every_generic_reader() {
         let mut conn = setup_test_db();
-        conn.execute_batch("CREATE INDEX idx_cur_pos ON triples(predicate, object, object_value) WHERE is_current = 1 AND retracted = 0; CREATE INDEX idx_pos ON triples(predicate, object, object_value)").unwrap();
         setup_file_ontology(&mut conn);
         let dir = tempfile::tempdir().unwrap();
         let internal = dir.path().join("whatsapp_inbound_envelopes");

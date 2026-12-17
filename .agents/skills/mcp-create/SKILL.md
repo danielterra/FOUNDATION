@@ -7,13 +7,13 @@ description: "Creates a new Foundation MCP tool — implements the Rust handler,
 
 ## Entry point and approval
 
-For a reusable Foundation MCP tool, the primary agent resolves the Feature and delivery set in MCP. Use `$feature-plan` (or `$userstory-plan` for an isolated story) for missing PO scope and AC, applicable UX, or architecture approvals. Model the approved tool contract on the shared Feature plan. Start the steps below only inside the approved execution assigned to one `developer-fullstack` through `$feature-implement` or `$userstory-implement`. The primary agent owns plan records, final validation, and reconciliation with code. Read `.agents/guidance/product-workflow.md` and `.agents/guidance/ontology-modeling.md`.
+For a reusable Foundation MCP tool, the primary agent resolves the Feature and delivery set in MCP. Use `$feature-plan` (or `$userstory-plan` for an isolated story) for missing scope and AC, applicable UX, or architecture approvals. Model the approved tool contract on the shared Feature plan. Start the steps below only inside the approved execution assigned once to one coder subagent through `$feature-implement` or `$userstory-implement`. The primary agent owns plan records, final validation, and reconciliation with code. Read `.agents/skills/product-govern/SKILL.md` and `.agents/skills/ontology-model/SKILL.md`.
 
 If the requested capability belongs to one configured application, route it to that application's ontology, automation, or widget configuration.
 
-## Specialist guidance
+## Applicable skills
 
-Include `.agents/guidance/developer-fullstack.md`, `.agents/guidance/ontology-modeling.md`, and `.agents/guidance/runtime-agents.md` in the implementation brief.
+Use `.agents/skills/fullstack-implement/SKILL.md`, `.agents/skills/ontology-model/SKILL.md`, and `.agents/skills/runtime-configure/SKILL.md`.
 
 ## Existing tool definitions (handler signatures)
 Execute `grep -nE 'pub fn [a-z_]+\(conn: &(?:mut )?Connection' src-tauri/src/ai/functions/*.rs | head -40`.

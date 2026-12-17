@@ -1,6 +1,11 @@
-# Ontology Modeling Guidance
+---
+name: ontology-model
+description: "Model Foundation ontology classes, properties, individuals, product plans, source records, and refactoring contracts."
+---
 
-Read for schema design, entity identity, ontology tools, or Foundation product-domain terms. Include this guide for architect, backend, product-owner, and runtime-agent tasks when ontology meaning is relevant.
+# Ontology Modeling Skill
+
+Use for schema design, entity identity, ontology tools, or Foundation product-domain terms.
 
 ## Modeling rules
 - ALWAYS model through classes, properties, and individuals in the live ontology via MCP; use only IRIs returned by `search` or `describe_*`.
@@ -10,7 +15,7 @@ Read for schema design, entity identity, ontology tools, or Foundation product-d
 - ALWAYS store AI-created widget component schemas and examples as ontology individuals; keep `foundation:WidgetType.widgetUsageNote` as a short pointer and retrieve the catalog on demand.
 
 ## Foundation vocabulary
-- ALWAYS use `foundation:Persona` for product users. Foundation CORE serves software developers such as Daniel using its APIs. Foundation Desktop serves João by default, Daniel as a power user, and the AI Agent when acting on an end user's behalf. Keep the process roles that build Foundation out of the product ontology.
+- ALWAYS use `foundation:Persona` for product users. Foundation CORE serves software developers such as Daniel using its APIs. Foundation Desktop serves João by default, Daniel as a power user, and the AI Agent when acting on an end user's behalf. The primary agent and coder are execution tooling, not product personas.
 - When a capability has both reusable developer contracts and a Desktop visual workflow, represent both outcomes: keep Core-owned Features/User Stories for developer/API behavior and separate Desktop-owned Features/User Stories for visualization and end-user interaction. Link the related contracts or dependencies without moving stories between products; Core criteria alone do not validate the Desktop interface.
 - ALWAYS use `foundation:Blackboard`, `foundation:Conversation`, `foundation:AIConversationMessage`, and `foundation:AINotification` for chat and canvas concepts.
 - ALWAYS pass a `foundation:Blackboard` IRI as `blackboard_iri` to `add_widget_to_blackboard`; omit it to use DefaultBlackboard. Resolve a conversation's board as `foundation:Blackboard_for_<conversation IRI with ':' replaced by '_'>`.
@@ -18,7 +23,7 @@ Read for schema design, entity identity, ontology tools, or Foundation product-d
 - Reconcile each MCP tool with its registered runtime name, description, request envelope, and handler response. Keep verified nested parameter constraints. Express runtime-resolved directories with named placeholders in the shared ontology.
 - ALWAYS model `foundation:WidgetType` with its `widgetTypeId`, supported class, default width/height, and usage note.
 - ALWAYS use `foundation:Automation`, `foundation:WorkflowExecution`, `foundation:StepExecution`, and `foundation:Task` for workflow concepts.
-- ALWAYS reserve `foundation:SoftwareAgent` for product-side personas such as NOVA and Automator; development roles are tooling, never ontology individuals.
+- ALWAYS reserve `foundation:SoftwareAgent` for product-side personas such as NOVA and Automator; the primary agent and coder are tooling, never ontology individuals.
 - ALWAYS use `foundation:Project`, `foundation:SoftwareFeature`, `foundation:UserStory`, and `foundation:ArchitectureDecisionRecord` for reusable Foundation product planning. Name Features with at most three noun-based words. Give each User Story a concise `rdfs:label` containing the persona and the action/objective in the desired state (for example, “João conversa com a NOVA”); do not force an infinitive or omit the persona. Keep persona in `foundation:userRole`, outcome in `foundation:capability`, and user-centered benefit in `foundation:benefit`. Exclude version, artificial temporal wording such as “sempre”, prior behavior, migration/refactoring/transition narration, and UI implementation details from the title. When the need remains the same result, update the existing story and ACs in place instead of creating a transition story. Keep relevant constraints and migration behavior in ACs/the plan and record changes in the changelog; use `Mudança Pendente` for changed delivered scope and `Remoção Pendente` only after an explicit removal decision. Editorial adjustments alone do not justify deleting or reopening records; create a new story only for a genuinely distinct atomic need.
 
 ## Feature plan records
@@ -41,6 +46,6 @@ Read for schema design, entity identity, ontology tools, or Foundation product-d
 - Group a bounded implementation-refactoring initiative under `foundation:Project`; do not represent a pure implementation refactor by changing product requirements.
 - Use one `foundation:SoftwareRefactoring` individual for each coherent set of existing User Stories. Link it from the Project with `foundation:hasSoftwareRefactoring`, link all covered stories with `foundation:refactorsUserStory`, list affected production files with `foundation:refactorsSourceFile`, and describe the implementation work in `foundation:refactoringPlan`.
 - Preserve linked User Stories and Acceptance Criteria when behavior requirements do not change. The refactoring record describes implementation scope and verification while those product contracts remain authoritative.
-- If a refactoring slice has no clear User Story, notify the product owner before creating an unlinked `SoftwareRefactoring` individual. Create such a record only after the product owner confirms how that uncovered scope should be represented.
-- Use the class's allowed status lifecycle: Draft → Approved → In Progress → Completed; use Blocked only for a concrete external blocker and Cancelled when the approved refactor is stopped. The primary agent owns approval and final closure; the assigned full-stack developer sets In Progress and supplies implementation evidence.
+- If a refactoring slice has no clear User Story, notify the primary agent before creating an unlinked `SoftwareRefactoring` individual. Create such a record only after the user confirms how that uncovered scope should be represented.
+- Use the class's allowed status lifecycle: Draft → Approved → In Progress → Completed; use Blocked only for a concrete external blocker and Cancelled when the approved refactor is stopped. The primary agent owns approval and final closure; the assigned coder subagent sets In Progress and supplies implementation evidence.
 - Record significant implementation choices in an `ArchitectureDecisionRecord` and relate it to the Project or relevant refactoring record; an ADR does not replace the refactoring scope record.

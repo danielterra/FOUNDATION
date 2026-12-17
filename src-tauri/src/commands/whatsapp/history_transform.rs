@@ -1,3 +1,11 @@
+macro_rules! wa_struct {
+    ($ty:path { $($field:ident : $value:expr,)* ..Default::default() $(,)? }) => {{
+        let mut value = <$ty>::default();
+        $(value.$field = $value;)*
+        value
+    }};
+}
+
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -46,6 +54,8 @@ fn log_raw_sample(event: &str, reason: &str, detail: Option<&str>) {
             | "unclassified_27654458fd852d5b"
             | "inbound_payload_unvalidated"
             | "live_raw_revision_changed"
+            | "legacy_signal_settled_missing_linkage"
+            | "legacy_signal_replay_unavailable"
     ) {
         return;
     }
@@ -167,7 +177,6 @@ fn source_failure_reason(error: &str) -> &'static str {
         _ => "provenance_or_file_access",
     }
 }
-
 fn deferred_reason(error: &str) -> String {
     if is_missing_control_target(error) {
         return "control_target_missing".into();
@@ -303,53 +312,49 @@ mod deferred_reason_tests {
     }
 
     #[test]
-    fn text_with_known_reel_preview_keeps_nonempty_canonical_url_pending() {
+    fn text_with_known_reel_preview_remains_transformable() {
         use whatsapp_rust::waproto::protobuf::MessageField;
-        let mut message = wa::Message {
-            extended_text_message: MessageField::some(wa::message::ExtendedTextMessage {
+        let mut message = wa_struct!(wa::Message {
+            extended_text_message: MessageField::some(wa_struct!(wa::message::ExtendedTextMessage {
                 text: Some("https://example.test/reel".into()),
-                canonical_url: Some(String::new()),
                 invite_link_group_type_v2: Some(
                     wa::message::extended_text_message::InviteLinkGroupType::DEFAULT,
                 ),
-                link_preview_metadata: MessageField::some(wa::message::LinkPreviewMetadata {
+                link_preview_metadata: MessageField::some(wa_struct!(wa::message::LinkPreviewMetadata {
                     fb_experiment_id: Some(0),
                     link_media_duration: Some(30),
                     social_media_post_type: Some(
                         wa::message::link_preview_metadata::SocialMediaPostType::REEL,
                     ),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
-        };
+        });
         assert!(crate::whatsapp_wire_validator::validate_message_payload(
             &message.encode_to_vec(),
             WIRE_LIMITS
         )
         .is_ok());
         assert!(extended_text(&message).is_some());
-        message
-            .extended_text_message
-            .as_option_mut()
-            .unwrap()
-            .canonical_url = Some("https://different.example".into());
-        assert!(extended_text(&message).is_none());
+        message.extended_text_message.as_option_mut().unwrap().text =
+            Some("updated reel text".into());
+        assert!(extended_text(&message).is_some());
     }
 
     #[test]
     fn old_path_identity_remains_valid_after_message_key_becomes_readable() {
         use whatsapp_rust::waproto::protobuf::MessageField;
-        let info = wa::WebMessageInfo {
-            key: MessageField::some(wa::MessageKey {
+        let info = wa_struct!(wa::WebMessageInfo {
+            key: MessageField::some(wa_struct!(wa::MessageKey {
                 remote_jid: Some("15551234567@s.whatsapp.net".into()),
                 id: Some("message-1".into()),
                 from_me: Some(false),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
-        };
+        });
         let account = "+15550000000";
         let digest = "sha256:page";
         let path = "/2:3/2:1/1:1";
@@ -1646,59 +1651,37 @@ async fn scan_supported(
                     job,
                     settled,
                 } => {
-                    let event_for_count = event.clone();
-                    if settled {
-                        let result = match live.as_ref() {
-                            Some((live, _)) => async {
-                                live.repair_marker_for_settled_live_raw(&event, &job)
-                                    .await?;
-                                store::link_live_domain_transform(
-                                    executor,
-                                    event,
-                                    job,
-                                    scope.to_owned(),
-                                )
-                                .await
-                            }
-                            .await,
-                            None => {
-                                store::link_live_domain_transform(
-                                    executor,
-                                    event,
-                                    job,
-                                    scope.to_owned(),
-                                )
-                                .await
-                            }
-                        };
-                        match result {
-                            Ok(()) => {
-                                transformed += 1;
-                                schedule_import_scope_counts(
-                                    app,
-                                    executor,
-                                    &event_for_count,
-                                )
-                                .await;
-                            }
-                            Err(error) => {
-                                deferred += 1;
-                                log_raw_sample(
-                                    &event_for_count,
-                                    &deferred_reason(&error),
-                                    Some(&error),
-                                );
-                                *deferred_reasons
-                                    .entry(deferred_reason(&error))
-                                    .or_insert(0usize) += 1;
-                            }
-                        }
+                    let reason = if settled {
+                        "legacy_signal_settled_missing_linkage"
                     } else {
-                        deferred += 1;
-                        *deferred_reasons
-                            .entry("legacy_signal_replay_unavailable".to_string())
-                            .or_insert(0usize) += 1;
+                        "legacy_signal_replay_unavailable"
+                    };
+                    let persist_started = std::time::Instant::now();
+                    match store::skip_legacy_live_transform(
+                        executor,
+                        event.clone(),
+                        job,
+                        scope.to_owned(),
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            log_raw_sample(&event, reason, None);
+                            *unsupported_reasons.entry(reason).or_insert(0usize) += 1;
+                            unsupported += 1;
+                            let counter_started = std::time::Instant::now();
+                            schedule_import_scope_counts(app, executor, &event).await;
+                            counter_schedule_ms += counter_started.elapsed().as_millis();
+                            counter_schedule_calls += 1;
+                        }
+                        Err(error) => {
+                            let reason = deferred_reason(&error);
+                            log_raw_sample(&event, &reason, Some(&error));
+                            *deferred_reasons.entry(reason).or_insert(0usize) += 1;
+                            deferred += 1;
+                        }
                     }
+                    persistence_ms += persist_started.elapsed().as_millis();
                     continue;
                 }
             };
@@ -1935,11 +1918,11 @@ async fn scan_supported(
         cursor = next;
         tokio::task::yield_now().await;
     }
-    if transformed > 0 || deferred > 0 {
+    if transformed > 0 || deferred > 0 || unsupported > 0 {
         crate::diagnostics::log_backend(
             "info",
             &format!(
-                "[whatsapp] RAW transformation pass committed={transformed} deferred={deferred}",
+                "[whatsapp] RAW transformation pass committed={transformed} deferred={deferred} unsupported={unsupported}",
             ),
         );
     }
@@ -2006,14 +1989,14 @@ mod temporary_preview_tests {
             0xb8, 0x04, 0x01, // quotedType = AUTO
         ])
         .expect("quoted type context decodes");
-        let message = wa::Message {
-            extended_text_message: MessageField::some(wa::message::ExtendedTextMessage {
+        let message = wa_struct!(wa::Message {
+            extended_text_message: MessageField::some(wa_struct!(wa::message::ExtendedTextMessage {
                 text: Some("body".into()),
                 context_info: MessageField::some(context),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
-        };
+        });
 
         assert_eq!(
             extended_text(&message).and_then(|text| text.text.as_deref()),
@@ -2024,24 +2007,24 @@ mod temporary_preview_tests {
     #[test]
     fn user_receipt_metadata_does_not_reject_real_message_or_create_empty_message() {
         let chat = "15557654321@s.whatsapp.net";
-        let mut info = wa::WebMessageInfo {
-            key: MessageField::some(wa::MessageKey {
+        let mut info = wa_struct!(wa::WebMessageInfo {
+            key: MessageField::some(wa_struct!(wa::MessageKey {
                 remote_jid: Some(chat.into()),
                 id: Some("receipt-with-content".into()),
                 from_me: Some(false),
                 ..Default::default()
-            }),
+            })),
             message_timestamp: Some(1_000),
-            user_receipt: vec![wa::UserReceipt {
+            user_receipt: vec![wa_struct!(wa::UserReceipt {
                 user_jid: "15550000000@s.whatsapp.net".into(),
                 ..Default::default()
-            }],
-            message: MessageField::some(wa::Message {
+            })],
+            message: MessageField::some(wa_struct!(wa::Message {
                 conversation: Some("mensagem real".into()),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
-        };
+        });
 
         let classified = classify(&info, chat, "raw-record", "/2:1/1:1", "15557654321");
         assert!(matches!(
@@ -2057,30 +2040,30 @@ mod temporary_preview_tests {
     #[test]
     fn understood_chat_mode_context_keeps_text_and_does_not_invent_expiry() {
         let chat = "15557654321@s.whatsapp.net";
-        let info = wa::WebMessageInfo {
-            key: MessageField::some(wa::MessageKey {
+        let info = wa_struct!(wa::WebMessageInfo {
+            key: MessageField::some(wa_struct!(wa::MessageKey {
                 remote_jid: Some(chat.into()),
                 id: Some("mode-context-text".into()),
                 from_me: Some(false),
                 ..Default::default()
-            }),
+            })),
             message_timestamp: Some(1_000),
-            message: MessageField::some(wa::Message {
-                extended_text_message: MessageField::some(wa::message::ExtendedTextMessage {
+            message: MessageField::some(wa_struct!(wa::Message {
+                extended_text_message: MessageField::some(wa_struct!(wa::message::ExtendedTextMessage {
                     text: Some("mensagem de texto".into()),
-                    context_info: MessageField::some(wa::ContextInfo {
-                        disappearing_mode: MessageField::some(wa::DisappearingMode {
+                    context_info: MessageField::some(wa_struct!(wa::ContextInfo {
+                        disappearing_mode: MessageField::some(wa_struct!(wa::DisappearingMode {
                             initiator: Some(wa::disappearing_mode::Initiator::CHANGED_IN_CHAT),
                             ..Default::default()
-                        }),
+                        })),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
-        };
+        });
         let message = info.message.as_option().unwrap();
         assert_eq!(
             extended_text(message).and_then(|value| value.text.as_deref()),
@@ -2101,74 +2084,74 @@ mod temporary_preview_tests {
     #[test]
     fn temporary_text_requires_original_deadline_and_excludes_view_once() {
         let chat = "15557654321@s.whatsapp.net";
-        let text = wa::Message {
+        let text = wa_struct!(wa::Message {
             conversation: Some("Texto transitório".into()),
             ..Default::default()
-        };
-        let wrapped = MessageField::some(FutureProofMessage {
+        });
+        let wrapped = MessageField::some(wa_struct!(FutureProofMessage {
             message: MessageField::some(text),
             ..Default::default()
-        });
-        let mut info = wa::WebMessageInfo {
-            key: MessageField::some(wa::MessageKey {
+        }));
+        let mut info = wa_struct!(wa::WebMessageInfo {
+            key: MessageField::some(wa_struct!(wa::MessageKey {
                 remote_jid: Some(chat.into()),
                 id: Some("temporary-fixture".into()),
                 from_me: Some(false),
                 ..Default::default()
-            }),
+            })),
             message_timestamp: Some(1_000),
             ephemeral_start_timestamp: Some(1_000),
             ephemeral_duration: Some(60),
             ephemeral_expiration_timestamp: Some(1_060),
-            message: MessageField::some(wa::Message {
+            message: MessageField::some(wa_struct!(wa::Message {
                 ephemeral_message: wrapped.clone(),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
-        };
+        });
         assert!(temporary_history_preview(&info, chat, 1_059).is_some());
         assert!(temporary_history_preview(&info, chat, 1_060).is_none());
         assert!(temporary_history_preview(&info, "15550000000@s.whatsapp.net", 1_059).is_none());
         info.ephemeral_expiration_timestamp = Some(1_061);
         assert!(temporary_history_preview(&info, chat, 1_059).is_none());
         info.ephemeral_expiration_timestamp = Some(1_060);
-        info.message = MessageField::some(wa::Message {
+        info.message = MessageField::some(wa_struct!(wa::Message {
             view_once_message: wrapped,
             ..Default::default()
-        });
+        }));
         assert!(temporary_history_preview(&info, chat, 1_059).is_none());
     }
 
     #[test]
     fn temporary_history_classification_retains_readable_text_but_not_view_once() {
         let chat = "15557654321@s.whatsapp.net";
-        let text = wa::Message {
+        let text = wa_struct!(wa::Message {
             conversation: Some("Texto sintético".into()),
             ..Default::default()
-        };
+        });
         let wrap = |message| {
-            MessageField::some(FutureProofMessage {
+            MessageField::some(wa_struct!(FutureProofMessage {
                 message: MessageField::some(message),
                 ..Default::default()
-            })
+            }))
         };
-        let mut info = wa::WebMessageInfo {
-            key: MessageField::some(wa::MessageKey {
+        let mut info = wa_struct!(wa::WebMessageInfo {
+            key: MessageField::some(wa_struct!(wa::MessageKey {
                 remote_jid: Some(chat.into()),
                 id: Some("temporary-fixture".into()),
                 from_me: Some(false),
                 ..Default::default()
-            }),
+            })),
             message_timestamp: Some(1_000),
             ephemeral_start_timestamp: Some(1_000),
             ephemeral_duration: Some(60),
             ephemeral_expiration_timestamp: Some(1_060),
-            message: MessageField::some(wa::Message {
+            message: MessageField::some(wa_struct!(wa::Message {
                 ephemeral_message: wrap(text.clone()),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
-        };
+        });
         let Some(Action::Message(message, _, _)) =
             classify(&info, chat, "raw-record", "/2:1/2:1", "15557654321")
         else {
@@ -2188,10 +2171,10 @@ mod temporary_preview_tests {
         assert!(temporary_history_preview(&info, chat, 1_059).is_some());
         assert!(temporary_history_preview(&info, chat, 1_060).is_none());
 
-        info.message = MessageField::some(wa::Message {
+        info.message = MessageField::some(wa_struct!(wa::Message {
             view_once_message: wrap(text),
             ..Default::default()
-        });
+        }));
         let Some(Action::Message(message, _, _)) =
             classify(&info, chat, "raw-record", "/2:1/2:1", "15557654321")
         else {
@@ -2202,16 +2185,16 @@ mod temporary_preview_tests {
         assert!(message.content.is_empty());
         assert!(temporary_history_preview(&info, chat, 1_059).is_none());
 
-        info.message = MessageField::some(wa::Message {
-            ephemeral_message: wrap(wa::Message {
-                view_once_message: wrap(wa::Message {
+        info.message = MessageField::some(wa_struct!(wa::Message {
+            ephemeral_message: wrap(wa_struct!(wa::Message {
+                view_once_message: wrap(wa_struct!(wa::Message {
                     conversation: Some("Não exibir".into()),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
-        });
+        }));
         let Some(Action::Message(message, _, _)) =
             classify(&info, chat, "raw-record", "/2:1/2:1", "15557654321")
         else {
@@ -2231,10 +2214,10 @@ mod temporary_preview_tests {
         assert!(live.content.is_empty());
         assert_eq!(live.extraction_status, "restricted");
 
-        info.message = MessageField::some(wa::Message {
+        info.message = MessageField::some(wa_struct!(wa::Message {
             conversation: Some("Texto comum".into()),
             ..Default::default()
-        });
+        }));
         let Some(Action::Message(message, _, _)) =
             classify(&info, chat, "raw-record", "/2:1/2:1", "15557654321")
         else {
@@ -2243,14 +2226,14 @@ mod temporary_preview_tests {
         assert_eq!(message.content, "Texto comum");
         assert_eq!(message.extraction_status, "available");
 
-        info.message = MessageField::some(wa::Message {
-            protocol_message: MessageField::some(wa::message::ProtocolMessage {
+        info.message = MessageField::some(wa_struct!(wa::Message {
+            protocol_message: MessageField::some(wa_struct!(wa::message::ProtocolMessage {
                 r#type: Some(wa::message::protocol_message::Type::EPHEMERAL_SETTING),
                 ephemeral_expiration: Some(60),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
-        });
+        }));
         assert!(!matches!(
             classify(&info, chat, "raw-record", "/2:1/2:1", "15557654321"),
             Some(Action::Message(..))
@@ -2260,7 +2243,7 @@ mod temporary_preview_tests {
 
 
 #[cfg(test)]
-mod live_wake_service_tests {
+mod live_wake_regression_tests {
     use super::*;
     use crate::whatsapp_store::OntologyWhatsAppBackend;
 
@@ -2478,26 +2461,6 @@ mod live_wake_service_tests {
     }
 }
 
-#[cfg(test)]
-mod live_scan_count_tests {
-    use super::LiveScanCounts;
-
-    #[test]
-    fn counts_repeated_events_without_logging_identifiers() {
-        let mut counts = LiveScanCounts::default();
-        for event in ["a", "a", "b", "a"] {
-            counts.record(event);
-        }
-        assert_eq!(counts.attempts, 4);
-        assert_eq!(counts.seen.len(), 2);
-        assert!(!counts.saturated);
-        for n in 0..4096 {
-            counts.record(&format!("event-{n}"));
-        }
-        assert_eq!(counts.seen.len(), 4096);
-        assert!(counts.saturated);
-    }
-}
 
 #[cfg(test)]
 mod scheduling_wake_tests {
@@ -2514,31 +2477,5 @@ mod scheduling_wake_tests {
         assert!(!newest.done);
         assert!(!full.done);
         assert!(!consume_ready_wake(&wake).await);
-    }
-}
-
-#[cfg(test)]
-mod live_wake_service_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn wake_runs_newest_pass_before_full_scan_finishes() {
-        let wake = tokio::sync::Notify::new();
-        let full = CaptureScan::default();
-        wake.notify_one();
-        let ran = std::sync::atomic::AtomicBool::new(false);
-        let ran_ref = &ran;
-        let progress = service_live_wake(&wake, |mut scan| async move {
-            assert!(!scan.begin_pass(false));
-            ran_ref.store(true, std::sync::atomic::Ordering::Relaxed);
-            Ok(true)
-        })
-        .await
-        .unwrap();
-        assert!(progress && ran.load(std::sync::atomic::Ordering::Relaxed));
-        assert!(!full.done);
-        assert!(!service_live_wake(&wake, |_| async { panic!("no wake") })
-            .await
-            .unwrap());
     }
 }

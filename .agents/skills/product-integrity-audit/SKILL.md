@@ -5,9 +5,9 @@ description: "Run a read-only integrity audit of Foundation Features, User Stori
 
 # Product Integrity Audit
 
-## Specialist guidance
+## Applicable skills
 
-Use `.agents/guidance/architect.md`, `.agents/guidance/product-owner.md`, and `.agents/guidance/product-workflow.md` for Feature scope, statuses, criteria, and evidence. Use `.agents/guidance/ontology-modeling.md` for class and property semantics. The primary Codex agent owns product-scope decisions.
+Use `.agents/skills/architecture-plan/SKILL.md`, `.agents/skills/product-scope/SKILL.md`, and `.agents/skills/product-govern/SKILL.md` for Feature scope, statuses, criteria, and evidence. Use `.agents/skills/ontology-model/SKILL.md` for class and property semantics. The primary agent owns product-scope decisions.
 
 Run a read-only audit of the product graph. This procedure reports inconsistencies; it never changes status, criteria, scope, or changelog values.
 
@@ -32,7 +32,7 @@ Run a read-only audit of the product graph. This procedure reports inconsistenci
 
 8. Verify Feature ownership by the recipient of the capability. Foundation CORE serves software developers such as Daniel in that role through reusable APIs and contracts. Foundation Desktop serves daily work for João by default, Daniel as a power user, or the AI Agent acting directly on an end user's behalf. Use runtime location and UI as supporting evidence, and retain shared source links across products. For a commit-scoped audit, verify the inventory against the requested Git revisions, including repository/path identity, hashes, and verified renames or removals. Read back changed structured Feature contracts, owners, and source links. Treat ADR target topology as planned until delivered.
 9. Enforce the project principle: never vendor third-party source. Use Cargo registry releases or immutable upstream Git revisions. Adapt Foundation at its integration boundary first; use a pinned Git fork only as a last resort and document the blocker, upstream base, and revision. Flag any checked-in vendor package as a dependency migration gap. Distinguish dependency provenance from Foundation-authored code: record dependency identity in manifests/lockfiles, exclude package internals from Foundation `SoftwareSourceFile`, Story/AC coverage, and product parity totals. Preserve existing vendor records only as legacy external provenance without product links while migration is pending. Forked source is still dependency code; map user-visible behavior at the Foundation integration boundary.
-10. For a source audit, review applicable `@story` and `@ac` markers and search the audited production paths for `@traceability-gap` using `.agents/guidance/developer-fullstack.md`. Verify each gap against the relevant story and AC coverage in the ontology. Report confirmed gaps and obsolete markers with their paths and boundary symbols. Keep the audit read-only. The ontology's source links remain authoritative.
+10. For a source audit, review applicable `@story` and `@ac` markers and search the audited production paths for `@traceability-gap` using `.agents/skills/fullstack-implement/SKILL.md`. Verify each gap against the relevant story and AC coverage in the ontology. Report confirmed gaps and obsolete markers with their paths and boundary symbols. Keep the audit read-only. The ontology's source links remain authoritative.
 
 ## Severity
 

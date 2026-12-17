@@ -5,9 +5,9 @@ description: "Creates a Foundation Desktop release by bumping the version, updat
 
 # Release Foundation Desktop
 
-## Specialist guidance
+## Applicable skill
 
-Follow `.agents/guidance/devops.md` for branch, tag, build, and deployment constraints.
+Follow `.agents/skills/devops-manage/SKILL.md` for branch, tag, build, and deployment constraints.
 
 ## Release baseline
 

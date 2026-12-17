@@ -7,13 +7,13 @@ description: "Use when permanently removing a Foundation MCP tool — retracts t
 
 ## Entry point and approval
 
-For reusable Foundation work, the primary agent resolves the Feature, affected stories and ACs, and current architecture and applicable UX contracts through MCP. Record the proposed removal, consumer effects, and scope in the shared Feature plan. Use `$feature-plan` or `$userstory-plan` to obtain any required PO scope and AC, applicable UX, and architecture approvals. Confirm the destructive scope before execution. Apply the steps below only inside the approved slice assigned to one `developer-fullstack` through `$feature-implement`, `$userstory-implement`, or `$userstory-remove-implementation` when retiring an entire story's behavior. The primary agent owns plan records, final validation, and reconciliation with code. Read `.agents/guidance/product-workflow.md` and `.agents/guidance/ontology-modeling.md`.
+For reusable Foundation work, the primary agent resolves the Feature, affected stories and ACs, and current architecture and applicable UX contracts through MCP. Record the proposed removal, consumer effects, and scope in the shared Feature plan. Use `$feature-plan` or `$userstory-plan` to obtain any required scope and AC, applicable UX, and architecture approvals. Confirm the destructive scope before execution. Apply the steps below only inside the approved slice assigned once to one coder subagent through `$feature-implement`, `$userstory-implement`, or `$userstory-remove-implementation` when retiring an entire story's behavior. The primary agent owns plan records, final validation, and reconciliation with code. Read `.agents/skills/product-govern/SKILL.md` and `.agents/skills/ontology-model/SKILL.md`.
 
 If the request only affects one configured application's use of the tool, route it to that application's ontology, automation, or widget configuration.
 
-## Specialist guidance
+## Applicable skills
 
-Include `.agents/guidance/developer-fullstack.md`, `.agents/guidance/ontology-modeling.md`, and `.agents/guidance/runtime-agents.md` in the implementation brief.
+Use `.agents/skills/fullstack-implement/SKILL.md`, `.agents/skills/ontology-model/SKILL.md`, and `.agents/skills/runtime-configure/SKILL.md`.
 
 ## Steps
 

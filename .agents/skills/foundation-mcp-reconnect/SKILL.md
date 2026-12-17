@@ -5,7 +5,7 @@ description: Restore Foundation MCP availability when tools are missing or the C
 
 # Reconnect Foundation MCP
 
-Use this when Foundation MCP tools are unavailable in the current Codex session. Read `.agents/guidance/devops.md` first and follow the managed server skills.
+Use this when Foundation MCP tools are unavailable in the current Codex session. Read `.agents/skills/devops-manage/SKILL.md` first and follow the managed server skills.
 
 ## Recovery
 

@@ -1,3 +1,11 @@
+macro_rules! wa_struct {
+    ($ty:path { $($field:ident : $value:expr,)* ..Default::default() $(,)? }) => {{
+        let mut value = <$ty>::default();
+        $(value.$field = $value;)*
+        value
+    }};
+}
+
 use crate::owl::DbExecutor;
 use crate::whatsapp_store::{
     begin_bootstrap_checkpoint, claim_whatsapp_media_download,
@@ -49,7 +57,7 @@ pub(crate) mod capture_metrics;
 pub(crate) mod history_transform;
 pub(crate) mod live_transform;
 
-#[cfg(test)]
+#[cfg(any())]
 #[derive(Clone)]
 struct LiveRawReceiptGuard {
     executor: DbExecutor,
@@ -59,14 +67,14 @@ struct LiveRawReceiptGuard {
     wake: Arc<tokio::sync::Notify>,
 }
 
-#[cfg(test)]
+#[cfg(any())]
 impl Drop for LiveRawReceiptGuard {
     fn drop(&mut self) {
         self.wake.notify_one();
     }
 }
 
-#[cfg(test)]
+#[cfg(any())]
 #[async_trait::async_trait]
 impl crate::whatsapp_store::RawHistoryReceiptGuard for LiveRawReceiptGuard {
     async fn validate(&self) -> Result<(), String> {
@@ -98,7 +106,7 @@ impl crate::whatsapp_store::RawHistoryReceiptGuard for LiveRawReceiptGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(any())]
 #[derive(Clone)]
 pub(crate) struct WhatsAppInboundPersistence {
     pub(crate) executor: DbExecutor,
@@ -382,10 +390,9 @@ mod raw_ingress_count_tests {
     }
 }
 
-// This adapter implemented the former fork-only inbound replay callbacks. The
-// production builder now registers `OfficialWhatsAppCapture` through the
-// supported 0.8 hooks; keep the adapter available to legacy fixtures only.
-#[cfg(test)]
+// This adapter depends on fork-only replay callbacks; public 0.8 uses the
+// official capture hooks instead.
+#[cfg(any())]
 #[async_trait::async_trait]
 impl whatsapp_rust::types::durability_hook::InboundDurabilityHook for WhatsAppInboundPersistence {
     fn atomic_raw_ingress_enabled(&self) -> bool {
@@ -14502,12 +14509,12 @@ mod tests {
     #[test]
     fn raw_occurrence_identity_is_stable_and_preserves_unproven_revisions() {
         use whatsapp_rust::waproto::whatsapp::MessageKey;
-        let key = MessageKey {
+        let key = wa_struct!(MessageKey {
             remote_jid: Some("person@s.whatsapp.net".into()),
             id: Some("id".into()),
             from_me: Some(false),
             ..Default::default()
-        };
+        });
         let identity = |key, bytes: &[u8], page, path| {
             super::history_raw_occurrence_identity("session", "message", key, bytes, page, path)
         };
@@ -14523,10 +14530,8 @@ mod tests {
             identity(None, b"original", "page-a", "/1"),
             identity(None, b"original", "page-b", "/1")
         );
-        let group = MessageKey {
-            remote_jid: Some("group@g.us".into()),
-            ..key.clone()
-        };
+        let mut group = key.clone();
+        group.remote_jid = Some("group@g.us".into());
         assert_ne!(
             identity(Some(&group), b"original", "page-a", "/1"),
             identity(Some(&group), b"original", "page-b", "/1")
@@ -14540,31 +14545,31 @@ mod tests {
             protobuf::{Message, MessageField},
             whatsapp as wa,
         };
-        let message = wa::WebMessageInfo {
-            key: MessageField::some(wa::MessageKey {
+        let message = wa_struct!(wa::WebMessageInfo {
+            key: MessageField::some(wa_struct!(wa::MessageKey {
                 remote_jid: Some("fixture@s.whatsapp.net".into()),
                 id: Some("test-id".into()),
                 from_me: Some(false),
                 ..Default::default()
-            }),
-            message: MessageField::some(wa::Message {
+            })),
+            message: MessageField::some(wa_struct!(wa::Message {
                 conversation: Some("test".into()),
                 ..Default::default()
-            }),
+            })),
             message_timestamp: Some(1_800_000_000),
             ..Default::default()
-        };
-        let page = wa::HistorySync {
-            conversations: vec![wa::Conversation {
+        });
+        let page = wa_struct!(wa::HistorySync {
+            conversations: vec![wa_struct!(wa::Conversation {
                 id: "fixture@s.whatsapp.net".into(),
-                messages: vec![wa::HistorySyncMsg {
+                messages: vec![wa_struct!(wa::HistorySyncMsg {
                     message: MessageField::some(message),
                     ..Default::default()
-                }],
+                })],
                 ..Default::default()
-            }],
+            })],
             ..Default::default()
-        };
+        });
         let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
         zlib.write_all(&page.encode_to_vec()).unwrap();
         let raw = zlib.finish().unwrap();
@@ -14581,21 +14586,21 @@ mod tests {
         use std::io::Write;
         use whatsapp_rust::waproto::protobuf::Message;
         use whatsapp_rust::waproto::{protobuf::MessageField, whatsapp as wa};
-        let message = |id: &str, timestamp: Option<u64>| wa::HistorySyncMsg {
-            message: MessageField::some(wa::WebMessageInfo {
-                key: MessageField::some(wa::MessageKey {
+        let message = |id: &str, timestamp: Option<u64>| wa_struct!(wa::HistorySyncMsg {
+            message: MessageField::some(wa_struct!(wa::WebMessageInfo {
+                key: MessageField::some(wa_struct!(wa::MessageKey {
                     remote_jid: Some("fixture@s.whatsapp.net".into()),
                     id: Some(id.into()),
                     from_me: Some(false),
                     ..Default::default()
-                }),
+                })),
                 message_timestamp: timestamp,
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
-        };
-        let page = wa::HistorySync {
-            conversations: vec![wa::Conversation {
+        });
+        let page = wa_struct!(wa::HistorySync {
+            conversations: vec![wa_struct!(wa::Conversation {
                 id: "fixture@s.whatsapp.net".into(),
                 messages: vec![
                     message("old", Some(10)),
@@ -14603,9 +14608,9 @@ mod tests {
                     message("new", Some(20)),
                 ],
                 ..Default::default()
-            }],
+            })],
             ..Default::default()
-        };
+        });
         let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
         zlib.write_all(&page.encode_to_vec()).unwrap();
         let raw = zlib.finish().unwrap();
@@ -14643,10 +14648,10 @@ mod tests {
 
     #[test]
     fn inbound_plain_text_rejects_additional_fields() {
-        let message = whatsapp_rust::waproto::whatsapp::Message {
+        let message = wa_struct!(whatsapp_rust::waproto::whatsapp::Message {
             conversation: Some("a".into()),
             ..Default::default()
-        };
+        });
         assert!(super::is_exact_supported_inbound(
             &[0x0a, 0x01, b'a'],
             &message
@@ -14665,14 +14670,14 @@ mod tests {
     fn inbound_media_accepts_single_recognized_payload_and_rejects_mixed() {
         use whatsapp_rust::waproto::protobuf::{Message, MessageField};
         use whatsapp_rust::waproto::whatsapp as wa;
-        let image = wa::message::ImageMessage {
+        let image = wa_struct!(wa::message::ImageMessage {
             caption: Some("imagem".into()),
             ..Default::default()
-        };
-        let mut message = wa::Message {
+        });
+        let mut message = wa_struct!(wa::Message {
             image_message: MessageField::some(image),
             ..Default::default()
-        };
+        });
         assert!(super::is_exact_supported_inbound(
             &message.encode_to_vec(),
             &message
@@ -14704,20 +14709,20 @@ mod tests {
     fn inbound_document_caption_wrapper_accepts_only_its_document() {
         use whatsapp_rust::waproto::protobuf::{Message, MessageField};
         use whatsapp_rust::waproto::whatsapp as wa;
-        let document = wa::Message {
-            document_message: MessageField::some(wa::message::DocumentMessage {
+        let document = wa_struct!(wa::Message {
+            document_message: MessageField::some(wa_struct!(wa::message::DocumentMessage {
                 caption: Some("legenda".into()),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
-        };
-        let mut wrapper = wa::Message {
-            document_with_caption_message: MessageField::some(wa::message::FutureProofMessage {
+        });
+        let mut wrapper = wa_struct!(wa::Message {
+            document_with_caption_message: MessageField::some(wa_struct!(wa::message::FutureProofMessage {
                 message: MessageField::some(document),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
-        };
+        });
         assert!(super::is_exact_supported_inbound(
             &wrapper.encode_to_vec(),
             &wrapper
@@ -14734,14 +14739,14 @@ mod tests {
         use wa::message::protocol_message::Type;
         use whatsapp_rust::waproto::protobuf::{Message, MessageField};
         use whatsapp_rust::waproto::whatsapp as wa;
-        let protocol = wa::message::ProtocolMessage {
+        let protocol = wa_struct!(wa::message::ProtocolMessage {
             r#type: Some(Type::REVOKE),
             ..Default::default()
-        };
-        let mut message = wa::Message {
+        });
+        let mut message = wa_struct!(wa::Message {
             protocol_message: MessageField::some(protocol),
             ..Default::default()
-        };
+        });
         assert!(super::is_exact_supported_inbound(
             &message.encode_to_vec(),
             &message
@@ -14757,19 +14762,19 @@ mod tests {
     fn inbound_group_label_requires_matching_group_and_participant() {
         use whatsapp_rust::waproto::protobuf::MessageField;
         use whatsapp_rust::waproto::whatsapp as wa;
-        let mut protocol = wa::message::ProtocolMessage {
+        let mut protocol = wa_struct!(wa::message::ProtocolMessage {
             r#type: Some(wa::message::protocol_message::Type::GROUP_MEMBER_LABEL_CHANGE),
-            key: MessageField::some(wa::MessageKey {
+            key: MessageField::some(wa_struct!(wa::MessageKey {
                 remote_jid: Some("123@g.us".into()),
                 participant: Some("456@lid".into()),
                 ..Default::default()
-            }),
-            member_label: MessageField::some(wa::MemberLabel {
+            })),
+            member_label: MessageField::some(wa_struct!(wa::MemberLabel {
                 label: Some("nome".into()),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
-        };
+        });
         assert!(super::valid_group_label_control(&protocol, "123@g.us"));
         assert!(!super::valid_group_label_control(&protocol, "outro@g.us"));
         protocol.key.as_option_mut().unwrap().participant = None;
@@ -14804,11 +14809,14 @@ mod tests {
                     observe("requesting", "");
                     match case {
                         "timeout" => Err(super::map_media_reupload_error(
-                            super::MediaReuploadError::Timeout,
+                            super::MediaReuploadError::Timeout {
+                                phase: whatsapp_rust::MediaReuploadPhase::Notification,
+                            },
                         )),
                         "not_found" => Ok(super::MediaRetryResult::NotFound),
                         _ => Ok(super::MediaRetryResult::Success {
                             direct_path: "/fixture".into(),
+                            message_secret: None,
                         }),
                     }
                 },
@@ -15030,33 +15038,33 @@ mod tests {
             output.extend_from_slice(value);
             output
         }
-        let info = wa::WebMessageInfo {
-            key: MessageField::some(wa::MessageKey {
+        let info = wa_struct!(wa::WebMessageInfo {
+            key: MessageField::some(wa_struct!(wa::MessageKey {
                 id: Some(String::new()),
                 from_me: Some(false),
                 ..Default::default()
-            }),
-            reactions: vec![wa::Reaction {
+            })),
+            reactions: vec![wa_struct!(wa::Reaction {
                 text: Some(String::new()),
                 sender_timestamp_ms: Some(0),
                 unread: Some(false),
                 ..Default::default()
-            }],
-            user_receipt: vec![wa::UserReceipt {
+            })],
+            user_receipt: vec![wa_struct!(wa::UserReceipt {
                 user_jid: String::new(),
                 pending_device_jid: vec!["same".into(), "same".into()],
                 ..Default::default()
-            }],
-            message: MessageField::some(wa::Message {
-                call_log_messsage: MessageField::some(wa::message::CallLogMessage {
+            })],
+            message: MessageField::some(wa_struct!(wa::Message {
+                call_log_messsage: MessageField::some(wa_struct!(wa::message::CallLogMessage {
                     is_video: Some(false),
                     duration_secs: Some(0),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
-        };
+        });
         let good = info.encode_to_vec();
         let mut bad = good.clone();
         bad.extend_from_slice(&[0xf8, 0x07, 0x01]);
@@ -15150,10 +15158,10 @@ mod tests {
                 info.source.sender = "5511999999999@s.whatsapp.net".parse().unwrap();
                 info.source.is_from_me = from_me;
                 info.unavailable_request_id = pdo.then(|| "fixture".into());
-                let message = wa::Message {
+                let message = wa_struct!(wa::Message {
                     conversation: Some("fixture".into()),
                     ..Default::default()
-                };
+                });
                 let inbound = InboundMessage::builder()
                     .message(std::sync::Arc::new(message))
                     .info(std::sync::Arc::new(info))
@@ -15270,14 +15278,14 @@ mod tests {
             protobuf::Message as _, protobuf::MessageField, whatsapp as wa,
         };
         fn entry(info: wa::WebMessageInfo) -> wa::HistorySyncMsg {
-            wa::HistorySyncMsg {
+            wa_struct!(wa::HistorySyncMsg {
                 message: MessageField::some(info),
                 ..Default::default()
-            }
+            })
         }
         fn info(id: Option<&str>) -> wa::WebMessageInfo {
-            wa::WebMessageInfo {
-                key: MessageField::some(wa::MessageKey {
+            wa_struct!(wa::WebMessageInfo {
+                key: MessageField::some(wa_struct!(wa::MessageKey {
                     id: id.map(str::to_string),
                     from_me: match id {
                         Some("one") => Some(false),
@@ -15285,63 +15293,63 @@ mod tests {
                         _ => None,
                     },
                     ..Default::default()
-                }),
-                message: MessageField::some(wa::Message {
+                })),
+                message: MessageField::some(wa_struct!(wa::Message {
                     conversation: Some("fixture".into()),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
-            }
+            })
         }
-        let missing_content_stub = wa::WebMessageInfo {
+        let missing_content_stub = wa_struct!(wa::WebMessageInfo {
             message_stub_type: Some(Default::default()),
             ..Default::default()
-        };
-        let missing_key = wa::WebMessageInfo {
-            message: MessageField::some(wa::Message {
+        });
+        let missing_key = wa_struct!(wa::WebMessageInfo {
+            message: MessageField::some(wa_struct!(wa::Message {
                 conversation: Some("fixture".into()),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
-        };
-        let control = wa::WebMessageInfo {
-            key: MessageField::some(wa::MessageKey {
+        });
+        let control = wa_struct!(wa::WebMessageInfo {
+            key: MessageField::some(wa_struct!(wa::MessageKey {
                 id: Some("control".into()),
                 ..Default::default()
-            }),
-            message: MessageField::some(wa::Message {
+            })),
+            message: MessageField::some(wa_struct!(wa::Message {
                 sender_key_distribution_message: MessageField::some(Default::default()),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
-        };
-        let reaction = |id: &str, text: &str, simultaneous: bool| wa::WebMessageInfo {
-            key: MessageField::some(wa::MessageKey {
+        });
+        let reaction = |id: &str, text: &str, simultaneous: bool| wa_struct!(wa::WebMessageInfo {
+            key: MessageField::some(wa_struct!(wa::MessageKey {
                 id: Some(id.into()),
                 ..Default::default()
-            }),
-            message: MessageField::some(wa::Message {
+            })),
+            message: MessageField::some(wa_struct!(wa::Message {
                 conversation: simultaneous.then(|| "fixture-content".into()),
-                reaction_message: MessageField::some(wa::message::ReactionMessage {
+                reaction_message: MessageField::some(wa_struct!(wa::message::ReactionMessage {
                     text: Some(text.into()),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
-        };
-        let sync = wa::HistorySync {
+        });
+        let sync = wa_struct!(wa::HistorySync {
             conversations: vec![
-                wa::Conversation {
+                wa_struct!(wa::Conversation {
                     id: "fixture@s.whatsapp.net".into(),
                     messages: vec![
                         wa::HistorySyncMsg::default(),
                         entry(wa::WebMessageInfo::default()),
                         entry(missing_content_stub),
-                        entry(wa::WebMessageInfo {
+                        entry(wa_struct!(wa::WebMessageInfo {
                             message_stub_type: Some(wa::web_message_info::StubType::REVOKE),
                             ..Default::default()
-                        }),
+                        })),
                         entry(missing_key),
                         entry(info(None)),
                         entry(info(Some(""))),
@@ -15353,15 +15361,15 @@ mod tests {
                         entry(reaction("mixed-reaction", "x", true)),
                     ],
                     ..Default::default()
-                },
-                wa::Conversation {
+                }),
+                wa_struct!(wa::Conversation {
                     id: "second@s.whatsapp.net".into(),
                     messages: vec![entry(info(Some("second")))],
                     ..Default::default()
-                },
+                }),
             ],
             ..Default::default()
-        };
+        });
         let encoded = sync.encode_to_vec();
         let mut zlib = vec![0x78, 0x01, 0x01];
         let len = encoded.len() as u16;
@@ -15459,17 +15467,17 @@ mod tests {
     #[test]
     fn missing_content_diagnostics_record_only_structural_presence() {
         use whatsapp_rust::waproto::{protobuf::MessageField, whatsapp as wa};
-        let info = wa::WebMessageInfo {
-            key: MessageField::some(wa::MessageKey {
+        let info = wa_struct!(wa::WebMessageInfo {
+            key: MessageField::some(wa_struct!(wa::MessageKey {
                 id: Some("private-fixture".into()),
                 from_me: Some(false),
                 ..Default::default()
-            }),
+            })),
             message_timestamp: Some(1_700_000_000),
             status: Some(wa::web_message_info::Status::READ),
             message_stub_type: Some(wa::web_message_info::StubType::CIPHERTEXT),
             ..Default::default()
-        };
+        });
         let mut stats = super::HistoryPageParseStats::default();
         super::record_missing_content_shape(&mut stats, &info);
         assert_eq!(stats.missing_content_shapes.get(&31), Some(&1));
@@ -15561,7 +15569,6 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
     #[tokio::test]
     async fn bounded_history_waits_release_local_slots_after_timeout() {
         use futures_util::StreamExt;
@@ -15833,48 +15840,42 @@ mod tests {
     #[test]
     fn only_full_group_metadata_can_confirm_a_title_or_its_absence() {
         let jid = whatsapp_rust::Jid::from_str("120363000000000000@g.us").expect("valid group jid");
-        let named = whatsapp_rust::GroupMetadata {
-            id: jid.clone(),
-            subject: "Projeto".into(),
-            ..Default::default()
-        };
+        let mut named = whatsapp_rust::GroupMetadata::new(jid.clone());
+        named.subject = Some("Projeto".into());
         assert_eq!(
-            whatsapp_group_title_from_result::<()>(Ok(whatsapp_rust::BatchGroupResult::Full(
-                Box::new(named)
-            ))),
+            whatsapp_group_title_from_result::<()>(Ok(
+                whatsapp_rust::GroupLookupResult::Found(Box::new(named))
+            )),
             Some(("120363000000000000@g.us".into(), "Projeto".into()))
         );
 
-        let absent = whatsapp_rust::GroupMetadata {
-            id: jid.clone(),
-            subject: "  ".into(),
-            ..Default::default()
-        };
+        let mut absent = whatsapp_rust::GroupMetadata::new(jid.clone());
+        absent.subject = Some("  ".into());
         assert_eq!(
-            whatsapp_group_title_from_result::<()>(Ok(whatsapp_rust::BatchGroupResult::Full(
-                Box::new(absent)
-            ))),
+            whatsapp_group_title_from_result::<()>(Ok(
+                whatsapp_rust::GroupLookupResult::Found(Box::new(absent))
+            )),
             None
         );
         assert_eq!(
             whatsapp_group_title_from_result::<()>(Ok(
-                whatsapp_rust::BatchGroupResult::Truncated {
+                whatsapp_rust::GroupLookupResult::Truncated {
                     id: jid.clone(),
-                    size: Some(12),
+                    participant_count: 12,
                 }
             )),
             None
         );
         assert_eq!(
-            whatsapp_group_title_from_result::<()>(Ok(whatsapp_rust::BatchGroupResult::Forbidden(
-                jid.clone()
-            ))),
+            whatsapp_group_title_from_result::<()>(Ok(
+                whatsapp_rust::GroupLookupResult::Forbidden(jid.clone())
+            )),
             None
         );
         assert_eq!(
-            whatsapp_group_title_from_result::<()>(Ok(whatsapp_rust::BatchGroupResult::NotFound(
-                jid
-            ))),
+            whatsapp_group_title_from_result::<()>(Ok(
+                whatsapp_rust::GroupLookupResult::NotFound(jid)
+            )),
             None
         );
         assert_eq!(

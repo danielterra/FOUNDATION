@@ -7,13 +7,13 @@ description: "Use when permanently removing a Foundation widget — retracts the
 
 ## Entry point and approval
 
-For reusable Foundation work, the primary agent resolves the Feature, affected stories and ACs, and the current UX and architecture contracts through MCP. Record the proposed removal in the shared Feature plan and obtain applicable PO, UX, and architecture approvals through `$feature-plan` or `$userstory-plan`. Confirm the destructive scope, including existing widget instances, before execution. Apply the steps below only inside the approved slice assigned to one `developer-fullstack` through `$feature-implement`, `$userstory-implement`, or `$userstory-remove-implementation` when retiring an entire story's behavior. The primary agent owns plan records, final validation, and reconciliation. Read `.agents/guidance/product-workflow.md` and `.agents/guidance/ontology-modeling.md`.
+For reusable Foundation work, the primary agent resolves the Feature, affected stories and ACs, and the current UX and architecture contracts through MCP. Record the proposed removal in the shared Feature plan and obtain applicable user approvals through `$feature-plan` or `$userstory-plan`. Confirm the destructive scope, including existing widget instances, before execution. Apply the steps below only inside the approved slice assigned once to one coder subagent through `$feature-implement`, `$userstory-implement`, or `$userstory-remove-implementation` when retiring an entire story's behavior. The primary agent owns plan records, final validation, and reconciliation. Read `.agents/skills/product-govern/SKILL.md` and `.agents/skills/ontology-model/SKILL.md`.
 
 For a widget confined to one configured application, apply the authorized removal to that application's ontology or semantic widget configuration.
 
-## Specialist guidance
+## Applicable skills
 
-Include `.agents/guidance/developer-fullstack.md` and its frontend technical reference in component briefs and its backend technical reference plus `ontology-modeling.md` when ontology/Rust dispatch is affected.
+Use `.agents/skills/fullstack-implement/SKILL.md` and `.agents/skills/frontend-design/SKILL.md` for component work; use `.agents/skills/backend-implement/SKILL.md` and `.agents/skills/ontology-model/SKILL.md` when ontology/Rust work is affected.
 
 ## Approved execution
 1. Find the WidgetType individual: `search(class_iri: "foundation:WidgetType", filters: [{detail: "rdfs:label", value: "<name>"}])`. Capture the IRI and the `widget_type` ID.

@@ -4591,6 +4591,11 @@ pub fn session_state(conn: &Connection) -> Result<Option<String>, String> {
 mod tests {
     use super::*;
 
+    fn sync_test_schema(conn: &mut Connection) -> Result<(), String> {
+        foundation_core::owl::seed_icon_library(conn);
+        sync_schema(conn)
+    }
+
     #[test]
     fn structured_message_schema_is_idempotent() {
         let directory = tempfile::tempdir().unwrap();
@@ -4640,7 +4645,10 @@ mod tests {
         let mut conn =
             foundation_core::eavto::initialize_db(&directory.path().join("context-schema.sqlite"))
                 .unwrap();
-        sync_schema(&mut conn).unwrap();
+        crate::owl::Individual::new("foundation:TestActiveStatus")
+            .assert_without_icon(&mut conn, "foundation:Status", "Ativo", "test")
+            .unwrap();
+        sync_test_schema(&mut conn).unwrap();
         let before = owl::cardinality::get_class_cardinality_restrictions(
             &conn,
             "foundation:WhatsAppMessage",
@@ -4673,7 +4681,7 @@ mod tests {
         crate::owl::Individual::new("foundation:TestActiveStatus")
             .assert_without_icon(&mut conn, "foundation:Status", "Ativo", "test")
             .unwrap();
-        sync_schema(&mut conn).unwrap();
+        sync_test_schema(&mut conn).unwrap();
         let class = "foundation:WhatsAppInboundStanzaOutput";
         let before = owl::cardinality::get_class_cardinality_restrictions(&conn, class).unwrap();
         sync_inbound_stanza_output_schema(&mut conn).unwrap();
@@ -4711,7 +4719,7 @@ mod tests {
         crate::owl::Individual::new("foundation:TestActiveStatus")
             .assert_without_icon(&mut conn, "foundation:Status", "Ativo", "test")
             .unwrap();
-        sync_schema(&mut conn).unwrap();
+        sync_test_schema(&mut conn).unwrap();
         let class = "foundation:WhatsAppInboundEnvelopeJob";
         let before = owl::cardinality::get_class_cardinality_restrictions(&conn, class).unwrap();
         sync_inbound_envelope_schema(&mut conn).unwrap();
@@ -4742,7 +4750,7 @@ mod tests {
         crate::owl::Individual::new("foundation:TestActiveStatus")
             .assert_without_icon(&mut conn, "foundation:Status", "Ativo", "test")
             .unwrap();
-        sync_schema(&mut conn).unwrap();
+        sync_test_schema(&mut conn).unwrap();
         let class = "foundation:WhatsAppHistoryNotificationJob";
         let before = owl::cardinality::get_class_cardinality_restrictions(&conn, class).unwrap();
         sync_history_notification_schema(&mut conn).unwrap();
@@ -4765,7 +4773,7 @@ mod tests {
         crate::owl::Individual::new("foundation:TestActiveStatus")
             .assert_without_icon(&mut conn, "foundation:Status", "Ativo", "test")
             .unwrap();
-        sync_schema(&mut conn).unwrap();
+        sync_test_schema(&mut conn).unwrap();
         for class in [
             "foundation:WhatsAppHistoryEventObservation",
             "foundation:WhatsAppReactionObservation",
@@ -4866,10 +4874,10 @@ mod tests {
         crate::owl::Individual::new("foundation:TestActiveStatus")
             .assert_without_icon(&mut conn, "foundation:Status", "Ativo", "test")
             .unwrap();
-        sync_schema(&mut conn).unwrap();
+        sync_test_schema(&mut conn).unwrap();
         let class = "foundation:WhatsAppHistoryRecoveryAttempt";
         let before = owl::cardinality::get_class_cardinality_restrictions(&conn, class).unwrap();
-        sync_schema(&mut conn).unwrap();
+        sync_test_schema(&mut conn).unwrap();
         let after = owl::cardinality::get_class_cardinality_restrictions(&conn, class).unwrap();
         assert_eq!(before.len(), after.len());
         for iri in [
@@ -4919,10 +4927,10 @@ mod tests {
         crate::owl::Individual::new("foundation:TestActiveStatus")
             .assert_without_icon(&mut conn, "foundation:Status", "Ativo", "whatsapp-test")
             .unwrap();
-        sync_schema(&mut conn).unwrap();
+        sync_test_schema(&mut conn).unwrap();
         let class = "foundation:WhatsAppGroupMemberLabelObservation";
         let before = owl::cardinality::get_class_cardinality_restrictions(&conn, class).unwrap();
-        sync_schema(&mut conn).unwrap();
+        sync_test_schema(&mut conn).unwrap();
         let after = owl::cardinality::get_class_cardinality_restrictions(&conn, class).unwrap();
         assert_eq!(before.len(), after.len());
         for iri in [
@@ -5005,13 +5013,13 @@ mod tests {
         crate::owl::Individual::new("foundation:TestActiveStatus")
             .assert_without_icon(&mut conn, "foundation:Status", "Ativo", "whatsapp-test")
             .unwrap();
-        sync_schema(&mut conn).unwrap();
+        sync_test_schema(&mut conn).unwrap();
         let before = owl::cardinality::get_class_cardinality_restrictions(
             &conn,
             "foundation:WhatsAppIdentityNameObservation",
         )
         .unwrap();
-        sync_schema(&mut conn).unwrap();
+        sync_test_schema(&mut conn).unwrap();
         let after = owl::cardinality::get_class_cardinality_restrictions(
             &conn,
             "foundation:WhatsAppIdentityNameObservation",
@@ -5044,7 +5052,7 @@ mod tests {
         crate::owl::Individual::new("foundation:TestActiveStatus")
             .assert_without_icon(&mut conn, "foundation:Status", "Ativo", "whatsapp-test")
             .unwrap();
-        sync_schema(&mut conn).unwrap();
+        sync_test_schema(&mut conn).unwrap();
         owl::cardinality::add_class_max_cardinality(
             &mut conn,
             "foundation:WhatsAppConversation",
@@ -5129,7 +5137,7 @@ mod tests {
         crate::owl::Individual::new("foundation:TestActiveStatus")
             .assert_without_icon(&mut conn, "foundation:Status", "Ativo", "whatsapp-test")
             .expect("seed active status");
-        sync_schema(&mut conn).expect("install WhatsApp schema");
+        sync_test_schema(&mut conn).expect("install WhatsApp schema");
         if crate::owl::Individual::get(&conn, SESSION_IRI)
             .unwrap()
             .is_some()
@@ -5176,8 +5184,8 @@ mod tests {
             .assert_without_icon(&mut conn, "foundation:Status", "Ativo", "whatsapp-test")
             .expect("seed active status for isolated ontology fixture");
 
-        sync_schema(&mut conn).expect("install WhatsApp schema");
-        sync_schema(&mut conn).expect("repeat WhatsApp schema sync");
+        sync_test_schema(&mut conn).expect("install WhatsApp schema");
+        sync_test_schema(&mut conn).expect("repeat WhatsApp schema sync");
 
         let direction = Property::get(&conn, "foundation:whatsappMessageDirectionState")
             .unwrap()
@@ -5225,7 +5233,7 @@ mod tests {
         crate::owl::Individual::new("foundation:TestActiveStatus")
             .assert_without_icon(&mut conn, "foundation:Status", "Ativo", "whatsapp-test")
             .expect("seed active status");
-        sync_schema(&mut conn).expect("install WhatsApp schema");
+        sync_test_schema(&mut conn).expect("install WhatsApp schema");
         crate::owl::Individual::new(SESSION_IRI)
             .assert_without_icon(
                 &mut conn,
@@ -5297,7 +5305,7 @@ mod tests {
         crate::owl::Individual::new("foundation:TestActiveStatus")
             .assert_without_icon(&mut conn, "foundation:Status", "Ativo", "whatsapp-test")
             .expect("seed active status");
-        sync_schema(&mut conn).expect("install WhatsApp schema");
+        sync_test_schema(&mut conn).expect("install WhatsApp schema");
 
         set_history_sync_snapshot(
             &mut conn,
@@ -5338,7 +5346,7 @@ mod tests {
         crate::owl::Individual::new("foundation:TestActiveStatus")
             .assert_without_icon(&mut conn, "foundation:Status", "Ativo", "whatsapp-test")
             .expect("seed active status");
-        sync_schema(&mut conn).expect("install WhatsApp schema");
+        sync_test_schema(&mut conn).expect("install WhatsApp schema");
 
         assert_eq!(
             history_sync_snapshot(&conn).expect("read legacy progress snapshot"),

@@ -1,25 +1,30 @@
-# Architect Subagent Guidance
+---
+name: architecture-plan
+description: "Plan Foundation architecture for approved Feature and refactoring scopes, including contracts, boundaries, risks, and validation."
+---
 
-Read before planning or coordinating reusable Foundation platform work. The orchestrator includes this guide and the relevant role guides in each brief.
+# Architecture Planning Skill
+
+Use this skill when planning or reviewing architecture for reusable Foundation platform work.
 
 ## Product scope and architecture workflow
 
-- ALWAYS inspect the complete `SoftwareFeature` before planning a delivery set, including its problem, success criteria, stories, linked Acceptance Criteria, statuses, dependencies, and shared Feature plan. Check for overlap, contradictions, shared contracts, and effects on stories outside the set. Propose structured architecture changes in the same Feature plan used by UX, identify the in-scope stories and ACs, and report scope expansion to the orchestrator before including it.
+- ALWAYS inspect the complete `SoftwareFeature` before planning a delivery set, including its problem, success criteria, stories, linked Acceptance Criteria, statuses, dependencies, and shared Feature plan. Check for overlap, contradictions, shared contracts, and effects on stories outside the set. Propose structured architecture changes in the same Feature plan used by UX, identify the in-scope stories and ACs, and report scope expansion to the primary agent before including it.
 - ALWAYS inspect actual contracts, dependencies, and integration points before dispatching development. Produce the smallest executable plan, identify material risks and dependency order, and resolve routine design choices without unnecessary handoffs.
-- ALWAYS give developers authority to investigate and correct issues within the approved Feature/User Story/AC scope and plan through stable delivery. The developer implements the assigned requirements together and stitches them into one handoff. Request a return to architecture only for a material scope, cross-component contract, data semantics or migration change, or a decision requiring the user. The primary agent then validates the main user outcome. Do not schedule a post-delivery architecture stitch.
-- ALWAYS prepare an implementation-plan draft for user review before development. Scale the detail to the ACs and risks. Define component/module responsibilities, contracts, persisted-state owner, side effects, failure signals, sequencing, recovery, and how each AC will be verified. Include an explicit artifact inventory with separate **Create**, **Modify**, and **Remove** lists covering files, components, ontology contracts, and dependencies as applicable; state “None” for an empty list. The developer decides internal code structure within those boundaries.
-- Return the structured proposal to the primary agent. The primary agent records the reviewed contracts and status after the applicable approval gate. Development is dispatched only by `$userstory-implement` or `$feature-implement`. If architecture requires a material change to approved PO/UX scope, return that change to the PO and user for approval.
+- ALWAYS give the coder authority to investigate and correct issues within the approved Feature/User Story/AC scope and plan through stable delivery. The coder implements the assigned requirements together and returns one coherent handoff. Revisit the plan only for a material scope, cross-component contract, data semantics or migration change, or a decision requiring the user. The primary agent then validates the main user outcome.
+- ALWAYS prepare an implementation-plan draft for user review before development. Scale the detail to the ACs and risks. Define component/module responsibilities, contracts, persisted-state owner, side effects, failure signals, sequencing, recovery, and how each AC will be verified. Include an explicit artifact inventory with separate **Create**, **Modify**, and **Remove** lists covering files, components, ontology contracts, and dependencies as applicable; state “None” for an empty list. The coder decides internal code structure within those boundaries.
+- Return the structured proposal to the primary agent. The primary agent records the reviewed contracts and status after the applicable approval gate. Implementation is assigned only by `$userstory-implement` or `$feature-implement`. If architecture requires a material change to approved scope, return that change to the primary agent for user approval.
 - Reuse approvals that already cover the proposed delivery. Send applicable new or changed UX and architecture contracts to the primary agent for approval.
 - ALWAYS make operations idempotent across retries, startup, remounts, and development reloads. Identify one authoritative state and avoid duplicate control state.
 - ALWAYS plan delivery in the current main workspace and app. Preserve user and concurrent-agent changes; do not use another app copy unless a concrete technical need is reported. Include cleanup of inactive temporary artifacts while preserving source and user data.
-- ALWAYS include concise, reproducible visual validation steps for each visual AC. Full-stack developers inspect UI work in the integrated browser before handoff; The primary agent validates and records evidence. Never use Safari. If the integrated browser is unavailable, report the blocker to the orchestrator.
+- ALWAYS include concise, reproducible visual validation steps for each visual AC. The coder inspects UI work in the integrated browser before handoff; the primary agent validates and records evidence. Never use Safari. If the integrated browser is unavailable, report the blocker to the primary agent.
 
 ## Refactor discovery
 
 - For an implementation-only refactor whose cause or scope is uncertain, support `$refactor-plan` with evidence-only discovery before drafting an implementation plan. Inspect current code/contracts and use focused existing checks, comparable benchmarks, or isolated non-shipping probes to establish the cause and a baseline where measurable.
 - During discovery, do not change production code or Feature/User Story/AC wording or status. Return reproducible evidence, affected paths, constraints, viable options, risks, and behavior that must remain unchanged to the primary agent.
 - Plan each approved slice in its `foundation:SoftwareRefactoring` record under the Project. Link the existing User Stories and affected source files. Specify component/module ownership, contracts, compatibility and migration risks, sequence, recovery/rollback where relevant, and how the linked existing ACs will be revalidated. Record a material technical choice in a linked ADR.
-- If a material implementation area has no clear User Story, report the evidence and mapping gap to the primary agent; do not create an unlinked record or broaden product scope. The primary agent obtains the PO's decision before approving that slice. If evidence shows no code change is needed, report the result and stop.
+- If a material implementation area has no clear User Story, report the evidence and mapping gap to the primary agent; do not create an unlinked record or broaden product scope. The primary agent obtains the user's decision before approving that slice. If evidence shows no code change is needed, report the result and stop.
 
 ## Foundation platform boundaries
 
@@ -33,7 +38,7 @@ Read before planning or coordinating reusable Foundation platform work. The orch
 
 ## Bug review
 
-- For a Bug linked to an existing User Story and Acceptance Criteria, first check whether the approved Feature plan covers the correction. If so, return coverage and one full-stack brief to the primary agent. Provide a concise Feature contract delta when needed. The primary agent obtains applicable approvals and owns status and dispatch.
+- For a Bug linked to an existing User Story and Acceptance Criteria, first check whether the approved Feature plan covers the correction. If so, return coverage and a concise coder brief to the primary agent. Provide a concise Feature contract delta when needed. The primary agent obtains applicable approvals and owns status and assignment.
 
 ## System architectural principles
 
@@ -99,17 +104,17 @@ Use this concrete checklist instead of an abstract “four pillars” blocker; a
 - Start from the approved UX records for interface work. Map expected interactions, information, and feedback to supporting contracts. Return required UX changes to the primary agent for review.
 - Return a record-level proposal with Feature, story and AC IRIs, the affected `MetaClass`, `MetaField`, `MetaFunction`, and `MetaParameter` records, and the create, modify, reuse, or remove decision for each affected contract. Include existing IRIs, known source records, ownership or module, inputs, outputs, meaningful type relationships, and caller-visible failures as applicable. The primary agent persists it after approval. The generic semantic Feature view derives its class diagram from these records.
 - Organize the design by responsibility and contract. Label runtime boundaries where they affect callers, state ownership, failure, or recovery. Include sequence or state diagrams when they materially clarify behavior.
-- Architecture owns cross-story technical consistency, contracts, sequencing, and AC coverage. UX owns interface behavior, components, and tokens. The developer owns private implementation details inside the approved contracts.
+- The architecture-plan skill defines cross-story technical consistency, contracts, sequencing, and AC coverage. The frontend-design skill defines interface behavior, components, and tokens. The coder owns private implementation details inside the approved contracts.
 
-## Specialist references
+## Related skills
 
-- ALWAYS include `.agents/guidance/product-workflow.md` for story/AC planning and status transitions.
-- ALWAYS include `.agents/guidance/ontology-modeling.md` for ontology/schema decisions.
-- ALWAYS include `.agents/guidance/developer-fullstack.md` and its backend/frontend technical references for implementation boundaries.
-- ALWAYS include `.agents/guidance/ingestion.md` for import/processing work.
-- Use `.agents/guidance/product-owner.md` as a reference for story language and user-facing scope; product discovery and ontology writes belong to the primary orchestrator.
+- ALWAYS include `.agents/skills/product-govern/SKILL.md` for story/AC planning and status transitions.
+- ALWAYS include `.agents/skills/ontology-model/SKILL.md` for ontology/schema decisions.
+- ALWAYS include `.agents/skills/fullstack-implement/SKILL.md` and its backend/frontend technical references for implementation boundaries.
+- ALWAYS include `.agents/skills/ingestion-process/SKILL.md` for import/processing work.
+- Use `.agents/skills/product-scope/SKILL.md` as a reference for story language and user-facing scope; product discovery and ontology writes belong to the primary agent.
 - ALWAYS check that the technical contracts support the approved UX interactions and information requirements.
 
 ## V22.1 ingestion boundary
 
-Plan new external adapters around durable RAW admission and a single Data Sync transformation path. Review causal ordering, fairness and atomic multi-entity writes against the [parity baseline](../../docs/v22-1-ingestion-parity.md).
+Plan new external adapters around durable RAW admission and a single Data Sync transformation path. Review causal ordering, fairness and atomic multi-entity writes against the [parity baseline](../../../docs/v22-1-ingestion-parity.md).

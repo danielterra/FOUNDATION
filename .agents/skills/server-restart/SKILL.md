@@ -5,9 +5,9 @@ description: "Restart the FOUNDATION dev server via PM2, with optional Vite/Svel
 
 # Server Restart
 
-## Specialist guidance
+## Applicable skill
 
-Follow `.agents/guidance/devops.md`; inspect recent logs and process state before restarting.
+Follow `.agents/skills/devops-manage/SKILL.md`; inspect recent logs and process state before restarting.
 
 Full stop → (optional cache clean) → start cycle for the PM2 process `foundation-dev`.
 

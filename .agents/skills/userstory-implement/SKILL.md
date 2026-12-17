@@ -5,37 +5,37 @@ description: "Implement an approved Foundation User Story or execute the common 
 
 # Implement User Story
 
-## Specialist guidance
+## Applicable skills
 
-- Architect: `.agents/guidance/architect.md` and `.agents/guidance/product-workflow.md`.
-- Full-stack developer: `.agents/guidance/developer-fullstack.md` and its backend/frontend references.
-- Add `.agents/guidance/ontology-modeling.md` for ontology semantics; add `ingestion.md` or `runtime-agents.md` when relevant.
+- `.agents/skills/architecture-plan/SKILL.md` and `.agents/skills/product-govern/SKILL.md` for approved plans and lifecycle.
+- `.agents/skills/fullstack-implement/SKILL.md` and its backend/frontend references for implementation.
+- `.agents/skills/ontology-model/SKILL.md` for ontology semantics; `.agents/skills/ingestion-process/SKILL.md` or `.agents/skills/runtime-configure/SKILL.md` when relevant.
 
 ## Workflow
 
 The primary agent owns product scope, dispatch, final review, and validation. The implementation path is:
 
 ```text
-Planned → In Progress → developer implements → primary agent validates → Completed / Pending Change / Blocked
+Planned → In Progress → coder implements → primary agent validates → Completed / Pending Change / Blocked
 ```
 
-The developer updates assigned ACs to `Em Desenvolvimento` at start and `Implementado` when implementation and required checks are done. The primary agent reviews the handoff, performs a quick risk-based check of the main user outcome, records evidence, and sets final AC and User Story statuses.
+The coder updates assigned ACs to `Em Desenvolvimento` at start and `Implementado` when implementation and required checks are done. The primary agent reviews the handoff, performs a quick risk-based check of the main user outcome, records evidence, and sets final AC and User Story statuses.
 
 ## Before dispatch
 
-Resolve the story set and parent Feature in Foundation MCP. Verify linked ACs, scope, status, dependencies, story approval changelogs, approved structured Feature records, and the Feature's approved canonical SVG and scenario coverage. For UI changes, including isolated stories and relevant bug fixes, open and inspect the exact approved Feature SVG itself against applicable ACs; surface discrepancies to the primary/PO before code, do not silently reinterpret it, and never implement from an unapproved draft. Backend-only work need not wait on unrelated mockup review. Use the Feature plan as the only planning source. If an approval or scope decision is missing, return to `$feature-plan` or `$userstory-plan` before dispatch. Use a descriptive work branch based on the version branch and preserve concurrent work.
+Resolve the story set and parent Feature in Foundation MCP. Verify linked ACs, scope, status, dependencies, story approval changelogs, approved structured Feature records, and the Feature's approved canonical SVG and scenario coverage. For UI changes, including isolated stories and relevant bug fixes, open and inspect the exact approved Feature SVG itself against applicable ACs; surface discrepancies to the primary agent before code, do not silently reinterpret it, and never implement from an unapproved draft. Backend-only work need not wait on unrelated mockup review. Use the Feature plan as the only planning source. If an approval or scope decision is missing, return to `$feature-plan` or `$userstory-plan` before dispatch. Use a descriptive work branch based on the version branch and preserve concurrent work.
 
 A quick fix may reuse existing approvals when the approved Feature contracts and AC already cover it. Return material contract changes to the primary agent for the applicable approval gates.
 
-Do not use this skill to investigate a refactor/performance request whose cause or implementation scope is unknown. Complete the evidence-only discovery gate in `product-workflow.md` first, then dispatch only against the clarified and approved Feature/User Story/AC scope and plan.
+Do not use this skill to investigate a refactor/performance request whose cause or implementation scope is unknown. Complete the evidence-only discovery gate in `.agents/skills/product-govern/SKILL.md` first, then assign only against the clarified and approved Feature/User Story/AC scope and plan.
 
 For a behavior-preserving implementation refactor tracked by `foundation:SoftwareRefactoring`, use `$refactor-execute` even when that record links existing User Stories. Keep this skill for deliveries that implement approved User Story or Feature requirements.
 
 ## Execution
 
-1. Resolve the approved plan IRIs, covered ACs, and planned contract changes from the Feature. Request a consolidated Architect handoff only when needed to brief the developer against those approvals.
-2. Move the assigned stories to `InProgress` and read them back. Assign the complete implementation slice once to one `developer-fullstack`. Give clear file ownership, all ACs, and the approved plan. The developer implements those requirements together, stitches them into one handoff, and may investigate and fix issues within scope without returning for routine decisions. Escalate only material scope, contract, migration, or user decisions. Do not send the handoff back to the architect.
-3. Require focused checks and background IAB inspection for UI changes. Collect the changed production source paths by repository, actual contract signatures or removals keyed by plan IRI, affected story and AC IRIs, status readbacks, evidence, and reproducible steps.
+1. Resolve the approved plan IRIs, covered ACs, and planned contract changes from the Feature. Brief the coder directly against those approved records.
+2. Move the assigned stories to `InProgress` and read them back. Assign the complete implementation slice once to one coder subagent. Give clear file ownership, all ACs, and the approved plan. The coder implements those requirements together, returns one handoff, and may investigate and fix issues within scope without returning for routine decisions. Escalate only material scope, contract, migration, or user decisions.
+3. Require focused checks and integrated-browser inspection for UI changes. Collect the changed production source paths by repository, actual contract signatures or removals keyed by plan IRI, affected story and AC IRIs, status readbacks, evidence, and reproducible steps.
 4. The primary agent performs the final review and a focused validation of what matters to the user. Prefer a short app smoke test for expensive end-to-end workflows. Skip exhaustive edge cases unless there is meaningful data-loss, security, migration, or reliability risk. Do not claim a behavior was validated without observing it.
 5. Reconcile the delivered Feature records with the code and update the source graph for changed production paths. Persist the primary agent's evidence and final status for each AC, then read back the affected records and statuses. Use `Completed` only when all in-scope ACs are verified; use `Pending Change` when a fix is needed; use `Blocked` only for a concrete external blocker.
 6. When this story is the whole delivery, invoke `$code-deliver` once immediately after the primary agent approves it as Completed. Do not wait for another user request. When the story belongs to an approved set delivered by `$feature-implement`, that skill invokes `$code-deliver` once after the whole set is completed. Deliver only the reviewed package to the version branch following code-deliver. Stop for any ambiguity or delivery blocker. Do not reset, stash, or revert.
@@ -43,12 +43,12 @@ For a behavior-preserving implementation refactor tracked by `foundation:Softwar
 
 ## Quick-fix path
 
-For a confirmed defect covered by an existing AC and plan, the architect performs a brief scope check, then one developer fixes it. The developer hands evidence directly to the primary agent. The primary agent performs the focused validation and status updates. Do not add a planning handoff when the approved plan already covers the fix.
+For a confirmed defect covered by an existing AC and plan, the primary agent performs a brief scope check, then assigns one coder subagent to fix it. The coder hands evidence directly to the primary agent. The primary agent performs focused validation and status updates. Do not add a planning handoff when the approved plan already covers the fix.
 
 ## Rules
 
 - Never implement app-specific behavior as a Foundation Feature/User Story; configure it in that application's ontology, automation, or widget.
-- Never let the developer set final AC/User Story outcomes.
+- Never let the coder set final AC/User Story outcomes.
 - Never mark an AC complete based only on source code or a passing build; validate the main user-visible outcome.
 - Do not reset, stash, or revert. Commit and push only through the `$code-deliver` step above, which delivers only the reviewed package.
 - Respond to the user in Portuguese.

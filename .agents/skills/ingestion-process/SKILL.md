@@ -1,6 +1,11 @@
-# Ingestion and Integration Guidance
+---
+name: ingestion-process
+description: "Implement and validate durable Foundation imports, message processing, queues, media extraction, and ingestion progress."
+---
 
-Read for import, message/email processing, WhatsApp, media, queues, or ingestion-progress work. Include this guide in backend and frontend briefs whenever relevant.
+# Ingestion Processing Skill
+
+Use for import, message/email processing, WhatsApp, media, queues, or ingestion-progress work.
 
 ## Processing model
 
@@ -90,4 +95,4 @@ Read for import, message/email processing, WhatsApp, media, queues, or ingestion
 
 ## V22.1 external ingestion
 
-For new adapters, submit durable RAW after authentication, transport and decoding. Data Sync owns transformation and graph writes; semantic AI ingestion remains separate. See [parity baseline](../../docs/v22-1-ingestion-parity.md) for legacy paths and planned migration.
+For new adapters, submit durable RAW after authentication, transport and decoding. Data Sync owns transformation and graph writes; semantic AI ingestion remains separate. See [parity baseline](../../../docs/v22-1-ingestion-parity.md) for legacy paths and planned migration.

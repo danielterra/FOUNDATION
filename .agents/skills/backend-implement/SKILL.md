@@ -1,12 +1,17 @@
-# Full Stack Developer — Backend Technical Reference
+---
+name: backend-implement
+description: "Implement and validate Foundation Rust, Tauri, ontology, storage, and platform integration changes."
+---
 
-Read before changing Rust/Tauri, ontology commands, storage, or platform integration. Also read `ontology-modeling.md` for ontology schemas, `ingestion.md` for ingestion work, and `runtime-agents.md` for agent prompts/tools.
+# Backend Implementation Skill
+
+Use for Rust/Tauri, ontology command, storage, and platform integration work. Also use `.agents/skills/ontology-model/SKILL.md` for ontology schemas, `.agents/skills/ingestion-process/SKILL.md` for ingestion, and `.agents/skills/runtime-configure/SKILL.md` for runtime prompts and tools.
 
 ## Product scope and delivery
 
 ### Scope and status
-- Implement the approved Feature/User Story/AC scope and plan end to end. Investigate and fix defects or integration issues encountered within that scope, make routine implementation choices, and complete the assigned checks before handoff. Do not return to the architect for each detail.
-- Escalate to the orchestrator only when a decision materially changes approved scope, a cross-component contract, data semantics or migration, or requires a user decision; report the evidence and continue any independent approved work.
+- Implement the approved Feature/User Story/AC scope and plan end to end. Investigate and fix defects or integration issues encountered within that scope, make routine implementation choices, and complete the assigned checks before handoff. Do not return to the primary agent for routine details.
+- Escalate to the primary agent only when a decision materially changes approved scope, a cross-component contract, data semantics or migration, or requires a user decision; report the evidence and continue any independent approved work.
 - For each assigned AC, set `foundation:Status_1796152263544` (Em Desenvolvimento) when work starts and `foundation:Status_1796152263613` (Implementado) only after code and required developer checks pass. Add concise evidence and read the status back immediately.
 - Never change parent Feature/UserStory status or set final outcome statuses.
 
@@ -18,7 +23,7 @@ Read before changing Rust/Tauri, ontology commands, storage, or platform integra
 - Once assigned approved scope, investigate and fix routine issues within it. Escalate only a material scope, data, security, migration, or contract change.
 
 ### Ownership
-- The full stack developer owns the assigned end-to-end slice across Rust/Tauri in `src-tauri/` and Svelte/TypeScript in `src/`.
+- The coder owns the assigned end-to-end slice across Rust/Tauri in `src-tauri/` and Svelte/TypeScript in `src/`.
 - Keep application-specific domain rules, calculations, and presentation in the ontology and semantic widgets, not Foundation backend code. Backend work for widgets must provide a generic, cross-domain capability; explain why existing APIs are insufficient.
 - Keep a **Feature Widget** in the Foundation app: protect it from permanent removal and ensure it idempotently on every blackboard. Position/minimize is per-board; the underlying capability/session is shared. Never move widget concepts into `foundation-core`.
 
@@ -40,7 +45,7 @@ Read before changing Rust/Tauri, ontology commands, storage, or platform integra
 - **Never vendor third-party source.** Use Cargo directly: prefer the upstream registry release; use an upstream Git dependency pinned to an immutable revision when the needed release is not published. If the upstream API is insufficient, first adapt Foundation at its own integration boundary. Fork the external project only as a last resort when required behavior cannot be implemented without changing its internals; consume that fork through a pinned Cargo Git dependency and never copy it into the Foundation repository. Record the concrete reason for a fork, its upstream base, and the pinned revision, and re-evaluate it when upstream releases change.
 - For local sibling development, use a platform-appropriate Cargo `paths` override outside the repositories. Verify the effective manifest with `cargo metadata --locked`; do not assume a Windows or macOS path.
 - Before diagnosing a build, verify Core's effective `manifest_path` and revision. If the local override selects an incompatible checkout, validate from `/tmp` with a temporary CLI `--config 'paths=["<pinned-checkout>"]'` override. Never reset or replace a dirty sibling checkout to make a build pass.
-- When canonical Core ontology changes, regenerate `../foundation-core/assets/ontology.sql` from tracked Turtle with `export-sql` and run `verify` against the reviewed allowlist using the [ontology base pipeline](../../scripts/ontology-base-pipeline/README.md). Review and commit the generated seed with its Core source changes, then verify the app pins that Core revision.
+- When canonical Core ontology changes, regenerate `../foundation-core/assets/ontology.sql` from tracked Turtle with `export-sql` and run `verify` against the reviewed allowlist using the [ontology base pipeline](../../../scripts/ontology-base-pipeline/README.md). Review and commit the generated seed with its Core source changes, then verify the app pins that Core revision.
 - Inspect the live ontology through Foundation MCP. Use `dump-ontology` and `verify-ontology` for synthetic database diagnostics with `FOUNDATION_DB` explicitly set to a clean, ontology-only fixture. Check the output location before running `dump-ontology`, which writes to the sibling Core seed path.
 
 ### Layering
@@ -118,7 +123,7 @@ Read before changing Rust/Tauri, ontology commands, storage, or platform integra
 - Paginate with a pinned `snapshot_tx`, domain-key ordering, and a cursor/offset evaluated within that snapshot. Freeze membership and ordering-key values; return `items`, `next_cursor`, `has_more`, and `snapshot_tx`. Never load everything then slice or return an unbounded list.
 - Bounded, low-cardinality single-page lists (AI services/models, agents, IMAP accounts, applicable properties) may freeze membership only when there is no page 2; apply `LIMIT` in SQL. Promote to full snapshot pagination if they grow.
 - Use `tx` as an ordering key only for create-immutable entities whose natural order is creation recency (such as `RawDataRecord`, `AIAPICall`, IMAP sync logs). Do not use it for mutable/domain ordering such as models or active conversations.
-- Preserve documented snapshot-pagination exceptions; any new exception needs PO approval and an ADR: (1) relevance-ranked search uses bounded top-N with no cursor; (2) graph/BFS traversal uses `max_depth`; (3) `chat__get_recent_messages` scroll-back stays offset because realtime replay covers incremental advance.
+- Preserve documented snapshot-pagination exceptions; any new exception needs user approval and an ADR: (1) relevance-ranked search uses bounded top-N with no cursor; (2) graph/BFS traversal uses `max_depth`; (3) `chat__get_recent_messages` scroll-back stays offset because realtime replay covers incremental advance.
 
 ### MCP tools
 - Declare `snapshot_tx` and page parameters in each MCP code `ToolTemplate` in `ai/functions/definitions.rs`. The AI must echo the returned snapshot and `next_cursor` where applicable.
@@ -143,7 +148,7 @@ Read before changing Rust/Tauri, ontology commands, storage, or platform integra
 - Allow closures until the planned closures-to-named-functions refactor is complete; reintroduce a named-functions-only rule only after that refactor.
 
 ### Checks and coordination
-- Coordinate one build/test owner with the orchestrator. Batch related edits, avoid competing Cargo jobs, reuse built test binaries when applicable, and rerun only checks invalidated by later edits. Preserve required checks and implementation evidence.
+- Coordinate one build/test owner with the primary agent. Batch related edits, avoid competing Cargo jobs, reuse built test binaries when applicable, and rerun only checks invalidated by later edits. Preserve required checks and implementation evidence.
 - Run `cargo check` or `cargo build --manifest-path src-tauri/Cargo.toml` for Rust changes.
 - If changing a `#[cfg(test)]` module, run `cargo test` or `cargo check --tests`; `cargo check` alone skips test code.
 - If Cargo.toml, profiles, features, or dependencies change, use `cargo build` before the user runs `tauri dev` to avoid duplicate codegen. Warn before profile/feature changes that invalidate build cache.
@@ -151,4 +156,4 @@ Read before changing Rust/Tauri, ontology commands, storage, or platform integra
 
 ## V22.1 ingestion boundary
 
-Use the [parity baseline](../../docs/v22-1-ingestion-parity.md) for adapter responsibilities and recovery invariants. Keep legacy transformations in place until their replacement is validated.
+Use the [parity baseline](../../../docs/v22-1-ingestion-parity.md) for adapter responsibilities and recovery invariants. Keep legacy transformations in place until their replacement is validated.

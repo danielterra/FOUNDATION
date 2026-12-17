@@ -7,13 +7,13 @@ description: "Use when modifying an existing Foundation MCP tool — updating it
 
 ## Entry point and approval
 
-For a reusable Foundation MCP change, the primary agent resolves the Feature and delivery set in MCP. Use `$feature-plan` or `$userstory-plan` for missing PO scope and AC, applicable UX, or architecture approvals. Reuse recorded approvals when the shared Feature contracts cover the change. Apply the steps below only inside the approved execution assigned to one `developer-fullstack` through `$feature-implement` or `$userstory-implement`. The primary agent owns plan records, final validation, and reconciliation with code. Read `.agents/guidance/product-workflow.md` and `.agents/guidance/ontology-modeling.md`.
+For a reusable Foundation MCP change, the primary agent resolves the Feature and delivery set in MCP. Use `$feature-plan` or `$userstory-plan` for missing scope and AC, applicable UX, or architecture approvals. Reuse recorded approvals when the shared Feature contracts cover the change. Apply the steps below only inside the approved execution assigned once to one coder subagent through `$feature-implement` or `$userstory-implement`. The primary agent owns plan records, final validation, and reconciliation with code. Read `.agents/skills/product-govern/SKILL.md` and `.agents/skills/ontology-model/SKILL.md`.
 
 If the change belongs to one configured application, route it to that application's ontology, automation, or widget configuration.
 
-## Specialist guidance
+## Applicable skills
 
-Include `.agents/guidance/developer-fullstack.md` and `.agents/guidance/ontology-modeling.md` in the implementation brief; add `runtime-agents.md` when tool schemas or prompts are affected.
+Use `.agents/skills/fullstack-implement/SKILL.md` and `.agents/skills/ontology-model/SKILL.md`; add `.agents/skills/runtime-configure/SKILL.md` when tool schemas or prompts are affected.
 
 ## Common change targets
 - Handler logic only → edit `src-tauri/src/ai/functions/<module>.rs`. No registry changes.

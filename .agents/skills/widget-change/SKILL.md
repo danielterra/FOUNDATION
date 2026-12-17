@@ -7,13 +7,13 @@ description: "Use when modifying an existing Foundation widget — updating its 
 
 ## Entry point and approval
 
-For a reusable Foundation widget change, the primary agent resolves the Feature and delivery set in MCP. Use `$feature-plan` or `$userstory-plan` for missing PO scope and AC, applicable UX, or architecture approvals. Reuse recorded approvals only when the shared Feature contracts cover the requested change. Apply the steps below only inside the approved execution assigned to one `developer-fullstack` through `$feature-implement` or `$userstory-implement`. The primary agent owns plan records, final validation, and reconciliation with code. Read `.agents/guidance/product-workflow.md` and `.agents/guidance/ontology-modeling.md`.
+For a reusable Foundation widget change, the primary agent resolves the Feature and delivery set in MCP. Use `$feature-plan` or `$userstory-plan` for missing scope and AC, applicable UX, or architecture approvals. Reuse recorded approvals only when the shared Feature contracts cover the requested change. Apply the steps below only inside the approved execution assigned once to one coder subagent through `$feature-implement` or `$userstory-implement`. The primary agent owns plan records, final validation, and reconciliation with code. Read `.agents/skills/product-govern/SKILL.md` and `.agents/skills/ontology-model/SKILL.md`.
 
 For a widget change confined to one configured application, edit that application's ontology or semantic widget configuration.
 
-## Specialist guidance
+## Applicable skills
 
-Include `.agents/guidance/developer-fullstack.md` and its frontend technical reference in component briefs; include its backend technical reference and `ontology-modeling.md` for ontology or Rust work, and `ingestion.md` for conversation/import widgets.
+Use `.agents/skills/fullstack-implement/SKILL.md` and `.agents/skills/frontend-design/SKILL.md` for component work; use `.agents/skills/backend-implement/SKILL.md` and `.agents/skills/ontology-model/SKILL.md` for ontology or Rust work, plus `.agents/skills/ingestion-process/SKILL.md` for conversation/import widgets.
 
 ## Common change targets
 - WidgetType metadata (icon, default size, supported class, usage note) → ontology change.

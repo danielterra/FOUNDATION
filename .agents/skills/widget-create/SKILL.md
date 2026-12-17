@@ -7,13 +7,13 @@ description: "Creates a new Foundation blackboard widget — registers it in the
 
 ## Entry point and approval
 
-For a reusable Foundation widget, the primary agent resolves the Feature and delivery set in MCP. Use `$feature-plan` (or `$userstory-plan` for an isolated story) for any missing PO scope and AC, UX, or architecture approvals. Record the approved UX and technical contracts on the shared Feature plan. Start the steps below only inside the approved execution handed to one `developer-fullstack` by `$feature-implement` or `$userstory-implement`. The primary agent owns plan records, final validation, and reconciliation with code. Read `.agents/guidance/product-workflow.md` and `.agents/guidance/ontology-modeling.md`.
+For a reusable Foundation widget, the primary agent resolves the Feature and delivery set in MCP. Use `$feature-plan` (or `$userstory-plan` for an isolated story) for any missing scope and AC, UX, or architecture approvals. Record the approved UX and technical contracts on the shared Feature plan. Start the steps below only inside the approved execution assigned once to one coder subagent by `$feature-implement` or `$userstory-implement`. The primary agent owns plan records, final validation, and reconciliation with code. Read `.agents/skills/product-govern/SKILL.md` and `.agents/skills/ontology-model/SKILL.md`.
 
 For a widget confined to one configured application, use that application's ontology and semantic widget configuration.
 
-## Specialist guidance
+## Applicable skills
 
-Include `.agents/guidance/developer-fullstack.md` and its frontend technical reference in component briefs; include its backend technical reference and `ontology-modeling.md` for ontology or Rust work and `ingestion.md` for message, email, import, or media widgets.
+Use `.agents/skills/fullstack-implement/SKILL.md` and `.agents/skills/frontend-design/SKILL.md` for component work; use `.agents/skills/backend-implement/SKILL.md` and `.agents/skills/ontology-model/SKILL.md` for ontology or Rust work, plus `.agents/skills/ingestion-process/SKILL.md` for message, email, import, or media widgets.
 
 ## WidgetManager component dispatch block
 Execute `grep -n "widget_type\|import.*Widget" src/lib/components/widgets/WidgetManager.svelte | head -40`.

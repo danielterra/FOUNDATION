@@ -25,7 +25,10 @@ fn verify_waproto_descriptor() {
         && packages[0].lines().any(|line| line.trim() == "source = \"registry+https://github.com/rust-lang/crates.io-index\""),
         "waproto descriptor requires exactly one registry-sourced waproto 0.8.0 dependency");
     let bytes = std::fs::read(path).expect("Missing waproto descriptor; run the preparation tool from the repository root");
-    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let digest = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
     assert_eq!(digest, "f92bd4f50284851176aa0330fbba009788a5a248c63c2d9287b47ba3b445b071", "waproto descriptor checksum mismatch");
 }
 

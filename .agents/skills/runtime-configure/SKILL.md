@@ -1,6 +1,11 @@
-# Runtime Agent Guidance
+---
+name: runtime-configure
+description: "Configure ontology-backed runtime prompts, model-base prompts, and MCP tool contracts."
+---
 
-Read before changing AI agent prompts, tool contracts, or runtime configuration. Include `.agents/guidance/ontology-modeling.md` whenever ontology concepts or schemas are involved.
+# Runtime Configuration Skill
+
+Use before changing runtime prompts, tool contracts, or configuration. Also use `.agents/skills/ontology-model/SKILL.md` when ontology concepts or schemas are involved.
 
 ## Prompt and tool configuration
 - ALWAYS update ontology-backed agent properties through `replace_property_values`; changes take effect immediately.

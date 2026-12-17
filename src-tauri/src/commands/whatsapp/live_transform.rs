@@ -307,51 +307,9 @@ impl LiveTransform<'_> {
                 == Some(self.account)
     }
 
-    // @story foundation:UserStory_1796129943147
-    // @ac foundation:AcceptanceCriterion_1796129963314
-    pub(super) async fn repair_marker_for_settled_live_raw(
-        &self,
-        event: &str,
-        job: &str,
-    ) -> Result<(), String> {
-        if !self.account_is_current() {
-            return Err("WhatsApp account changed".into());
-        }
-        match self.backend.load_signal_notification(job).await {
-            Ok(_) => return Ok(()),
-            Err(error) if error == "Inbound stanza marker missing" => {}
-            Err(error) => return Err(error),
-        }
-        let recovery = self
-            .backend
-            .load_markerless_inbound_recovery_at(
-                event.to_owned(),
-                job.to_owned(),
-                self.scope.to_owned(),
-                crate::paths::whatsapp_private_dir("whatsapp_inbound_envelopes"),
-            )
-            .await?;
-        for notification in &recovery.notifications {
-            let candidate = whatsapp_rust::store::signal_overlay::SignalStoredEnvelope {
-                node_bytes: recovery.stanza.node_bytes.clone(),
-                notification: notification.clone(),
-            };
-            let info = self.client.validate_stored_inbound(&candidate).await?;
-            if info.id.to_string() != recovery.stanza.identity.message_id
-                || info.source.chat.to_string() != recovery.stanza.identity.chat
-                || info.source.sender.to_string() != recovery.stanza.identity.sender
-            {
-                return Err("Markerless inbound notification identity conflict".into());
-            }
-        }
-        if !self.account_is_current() {
-            return Err("WhatsApp account changed".into());
-        }
-        self.backend
-            .commit_markerless_inbound_recovery(recovery)
-            .await
-    }
-
+    // Legacy Signal RAW replay is deliberately disabled after migration to the
+    // public 0.8 capture hooks. Existing rows stay Pending and visible.
+    #[cfg(any())]
     pub(super) async fn promote_page(&self, scan: &mut CaptureScan) -> Result<bool, String> {
         if scan.done {
             return Ok(false);
