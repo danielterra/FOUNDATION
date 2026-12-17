@@ -1548,7 +1548,7 @@ pub struct WaprotoSchema(buffa_descriptor::DescriptorPool);
 
 impl WaprotoSchema {
     pub fn new() -> Result<Self, buffa_descriptor::PoolError> {
-        buffa_descriptor::DescriptorPool::decode(waproto::FILE_DESCRIPTOR_SET).map(Self)
+        buffa_descriptor::DescriptorPool::decode(include_bytes!("../resources/generated/waproto-0.8.0.desc")).map(Self)
     }
 }
 

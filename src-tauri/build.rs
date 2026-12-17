@@ -1,4 +1,5 @@
 fn main() {
+    verify_waproto_descriptor();
     println!("cargo:rerun-if-changed=../core-ontology");
     println!("cargo:rerun-if-changed=../node_modules/material-symbols/index.d.ts");
     println!("cargo:rerun-if-changed=../node_modules/material-symbols/package.json");
@@ -8,6 +9,24 @@ fn main() {
     copy_semantic_catalog_manifest();
 
     tauri_build::build()
+}
+
+fn verify_waproto_descriptor() {
+    use sha2::{Digest, Sha256};
+    let path = "resources/generated/waproto-0.8.0.desc";
+    println!("cargo:rerun-if-changed={path}");
+    println!("cargo:rerun-if-changed=Cargo.lock");
+    let lock = std::fs::read_to_string("Cargo.lock").expect("Cargo.lock required for descriptor validation");
+    let packages: Vec<_> = lock.split("[[package]]").filter(|entry|
+        entry.lines().any(|line| line.trim() == "name = \"waproto\"")
+    ).collect();
+    assert!(packages.len() == 1
+        && packages[0].lines().any(|line| line.trim() == "version = \"0.8.0\"")
+        && packages[0].lines().any(|line| line.trim() == "source = \"registry+https://github.com/rust-lang/crates.io-index\""),
+        "waproto descriptor requires exactly one registry-sourced waproto 0.8.0 dependency");
+    let bytes = std::fs::read(path).expect("Missing waproto descriptor; run the preparation tool from the repository root");
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    assert_eq!(digest, "f92bd4f50284851176aa0330fbba009788a5a248c63c2d9287b47ba3b445b071", "waproto descriptor checksum mismatch");
 }
 
 fn copy_semantic_catalog_manifest() {

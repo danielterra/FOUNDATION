@@ -24,6 +24,7 @@ src-tauri/resources/models/*.gguf
 
 # Generated MCPB bundle (built by scripts/build-mcpb)
 src-tauri/resources/foundation.mcpb
+src-tauri/resources/generated/waproto-0.8.0.desc
 
 # Backup files
 *.backup

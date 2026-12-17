@@ -29,6 +29,7 @@ path = "src/bin/purge_retracted.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+sha2 = "0.11"
 
 [dependencies]
 foundation-core = { git = "https://github.com/danielterra/foundation-core.git", rev = "3ed8d05e43cf1ec6360a49726db2f3c5fef79b95" }
