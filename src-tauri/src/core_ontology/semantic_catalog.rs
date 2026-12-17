@@ -2664,10 +2664,7 @@ mod tests {
             golden["hashes"]["Transcription"]["contractVersion"],
             component.contract_version
         );
-        assert_eq!(
-            golden["hashes"]["Transcription"]["hash"],
-            contract.hash
-        );
+        assert_eq!(golden["hashes"]["Transcription"]["hash"], contract.hash);
     }
 
     fn semantic_component(id: &str, version: u64, description: &str) -> SemanticComponent {

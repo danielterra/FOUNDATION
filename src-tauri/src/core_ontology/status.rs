@@ -24,8 +24,13 @@ pub fn resolve_active_status(conn: &Connection) -> std::result::Result<String, S
             fallback.join(", ")
         ));
     }
-    original.into_iter().next().or_else(|| fallback.into_iter().next())
-        .ok_or_else(|| "Ontology has no foundation:Status individual labeled 'Ativo' or 'Active'".to_string())
+    original
+        .into_iter()
+        .next()
+        .or_else(|| fallback.into_iter().next())
+        .ok_or_else(|| {
+            "Ontology has no foundation:Status individual labeled 'Ativo' or 'Active'".to_string()
+        })
 }
 
 fn find_statuses_by_labels(
@@ -282,7 +287,10 @@ mod tests {
         let mut conn = setup_test_db();
         seed_status_class(&mut conn);
         seed_status(&mut conn, "test:CanonicalActive", "Active");
-        assert_eq!(resolve_active_status(&conn).unwrap(), "test:CanonicalActive");
+        assert_eq!(
+            resolve_active_status(&conn).unwrap(),
+            "test:CanonicalActive"
+        );
         seed_status(&mut conn, "test:LegacyActive", "Ativo");
         assert_eq!(resolve_active_status(&conn).unwrap(), "test:LegacyActive");
     }

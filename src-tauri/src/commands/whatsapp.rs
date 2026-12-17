@@ -30,76 +30,27 @@ use std::time::Instant;
 use tauri::{AppHandle, Emitter, Listener, Manager, State};
 use uuid::Uuid;
 
+pub(crate) trait WhatsAppClientExt {
+    fn is_connected(&self) -> bool;
+    fn history_processing_paused(&self) -> bool;
+}
+
+impl WhatsAppClientExt for whatsapp_rust::Client {
+    fn is_connected(&self) -> bool {
+        self.reachability() == whatsapp_rust::Reachability::Reachable
+    }
+
+    fn history_processing_paused(&self) -> bool {
+        self.is_paused()
+    }
+}
+
+pub(crate) mod capture_metrics;
 pub(crate) mod history_transform;
 pub(crate) mod live_transform;
-pub(crate) mod capture_metrics;
 
+#[cfg(test)]
 #[derive(Clone)]
-struct HistoryNotificationPersistence {
-    executor: DbExecutor,
-    active_jobs: Arc<Mutex<HashSet<String>>>,
-    raw_wake: Arc<tokio::sync::Notify>,
-}
-
-struct HistoryRawReceiptGuard {
-    executor: DbExecutor,
-    client: Arc<whatsapp_rust::Client>,
-    account: String,
-    scope: String,
-    job: String,
-    evidence: crate::whatsapp_store::VerifiedHistoryNotification,
-    page: crate::whatsapp_store::HistoryRawProof,
-    wake: Arc<tokio::sync::Notify>,
-}
-
-impl Drop for HistoryRawReceiptGuard {
-    fn drop(&mut self) {
-        self.wake.notify_one();
-    }
-}
-
-pub(crate) fn validate_history_receipt_snapshot(
-    conn: &crate::owl::Connection,
-    snapshot: i64,
-    revisions: Vec<(String, Option<i64>)>,
-    page: &crate::whatsapp_store::HistoryRawProof,
-    scope: &str,
-    job: &str,
-) -> Result<(), String> {
-    for (iri, expected) in revisions {
-        if iri == page.record {
-            continue;
-        }
-        if crate::owl::entity_last_tx(conn, &iri).map_err(|e| e.to_string())? != expected {
-            return Err("History receipt evidence changed".into());
-        }
-    }
-    crate::whatsapp_store::verify_history_raw_provenance(conn, page, snapshot)?;
-    for (subject, property) in [
-        (page.record.as_str(), "foundation:whatsappRawPageScope"),
-        (job, "foundation:whatsappInboundJobScope"),
-    ] {
-        let values =
-            crate::owl::get_property_values_page(conn, subject, property, 2, snapshot, None)?;
-        if values.has_more
-            || values.items.len() != 1
-            || values.items[0].object.as_iri() != Some(scope)
-        {
-            return Err("History receipt account conflict".into());
-        }
-    }
-    let jobs = crate::owl::get_all_iri_properties(
-        conn,
-        &page.record,
-        "foundation:whatsappRawPageInboundJob",
-    )
-    .map_err(|e| e.to_string())?;
-    if !jobs.iter().any(|value| value == job) {
-        return Err("History receipt source link missing".into());
-    }
-    Ok(())
-}
-
 struct LiveRawReceiptGuard {
     executor: DbExecutor,
     client: Arc<whatsapp_rust::Client>,
@@ -108,14 +59,16 @@ struct LiveRawReceiptGuard {
     wake: Arc<tokio::sync::Notify>,
 }
 
+#[cfg(test)]
 impl Drop for LiveRawReceiptGuard {
     fn drop(&mut self) {
         self.wake.notify_one();
     }
 }
 
+#[cfg(test)]
 #[async_trait::async_trait]
-impl whatsapp_rust::history_sync::RawHistoryReceiptGuard for LiveRawReceiptGuard {
+impl crate::whatsapp_store::RawHistoryReceiptGuard for LiveRawReceiptGuard {
     async fn validate(&self) -> Result<(), String> {
         if !self.client.is_connected()
             || self
@@ -145,35 +98,7 @@ impl whatsapp_rust::history_sync::RawHistoryReceiptGuard for LiveRawReceiptGuard
     }
 }
 
-#[async_trait::async_trait]
-impl whatsapp_rust::history_sync::RawHistoryReceiptGuard for HistoryRawReceiptGuard {
-    async fn validate(&self) -> Result<(), String> {
-        if !self.client.is_connected()
-            || self
-                .client
-                .pn()
-                .and_then(normalized_phone_from_pn_jid)
-                .as_deref()
-                != Some(self.account.as_str())
-        {
-            return Err("WhatsApp account changed before RAW receipt".into());
-        }
-        let revisions = self.evidence.revision_snapshot();
-        let page = self.page.clone();
-        let scope = self.scope.clone();
-        let job = self.job.clone();
-        self.executor
-            .read(move |conn| {
-                crate::owl::with_read_snapshot(conn, |conn, snapshot| {
-                    validate_history_receipt_snapshot(
-                        conn, snapshot, revisions, &page, &scope, &job,
-                    )
-                })
-            })
-            .await
-    }
-}
-
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct WhatsAppInboundPersistence {
     pub(crate) executor: DbExecutor,
@@ -202,7 +127,7 @@ fn is_exact_supported_inbound(
     raw: &[u8],
     message: &whatsapp_rust::waproto::whatsapp::Message,
 ) -> bool {
-    use whatsapp_rust::waproto::buffa::Message;
+    use whatsapp_rust::waproto::protobuf::Message;
     let mut only = whatsapp_rust::waproto::whatsapp::Message::default();
     if let Some(text) = &message.conversation {
         only.conversation = Some(text.clone());
@@ -302,7 +227,7 @@ fn is_exact_supported_inbound(
         }
         only.sender_key_distribution_message = message.sender_key_distribution_message.clone();
     } else if let Some(protocol) = message.protocol_message.as_option() {
-        use whatsapp_rust::waproto::buffa::MessageField;
+        use whatsapp_rust::waproto::protobuf::MessageField;
         use whatsapp_rust::waproto::whatsapp::message::protocol_message::Type;
         let mut supported = whatsapp_rust::waproto::whatsapp::message::ProtocolMessage::default();
         supported.r#type = protocol.r#type;
@@ -395,6 +320,7 @@ fn supported_inbound_gate_content(
 }
 
 // Aggregate verified RAW identities in memory only, with bounded cardinality.
+#[cfg(test)]
 #[derive(Default)]
 struct RawIngressCounts {
     attempts: u64,
@@ -403,6 +329,7 @@ struct RawIngressCounts {
     saturated: bool,
 }
 
+#[cfg(test)]
 impl RawIngressCounts {
     fn record(&mut self, events: Option<&[String]>) {
         self.attempts += 1;
@@ -419,6 +346,7 @@ impl RawIngressCounts {
     }
 }
 
+#[cfg(test)]
 fn record_raw_ingress_result(events: Option<&[String]>) {
     static COUNTS: std::sync::Mutex<Option<(i64, RawIngressCounts)>> = std::sync::Mutex::new(None);
     let window = chrono::Utc::now().timestamp().div_euclid(60);
@@ -454,6 +382,10 @@ mod raw_ingress_count_tests {
     }
 }
 
+// This adapter implemented the former fork-only inbound replay callbacks. The
+// production builder now registers `OfficialWhatsAppCapture` through the
+// supported 0.8 hooks; keep the adapter available to legacy fixtures only.
+#[cfg(test)]
 #[async_trait::async_trait]
 impl whatsapp_rust::types::durability_hook::InboundDurabilityHook for WhatsAppInboundPersistence {
     fn atomic_raw_ingress_enabled(&self) -> bool {
@@ -479,7 +411,7 @@ impl whatsapp_rust::types::durability_hook::InboundDurabilityHook for WhatsAppIn
         evidence: &whatsapp_rust::types::durability_hook::AtomicRawStanzaEvidence,
         bot_outputs: &[whatsapp_rust::types::durability_hook::AtomicRawBotOutput],
     ) -> Result<
-        Box<dyn whatsapp_rust::history_sync::RawHistoryReceiptGuard>,
+        Box<dyn crate::whatsapp_store::RawHistoryReceiptGuard>,
         whatsapp_rust::types::durability_hook::InboundDurabilityError,
     > {
         let mut verified_events = None;
@@ -558,7 +490,7 @@ impl whatsapp_rust::types::durability_hook::InboundDurabilityHook for WhatsAppIn
         lease: &whatsapp_rust::store::signal_overlay::UninterpretedStanzaLease,
         jobs: &[String],
     ) -> Result<
-        Box<dyn whatsapp_rust::history_sync::RawHistoryReceiptGuard>,
+        Box<dyn crate::whatsapp_store::RawHistoryReceiptGuard>,
         whatsapp_rust::types::durability_hook::InboundDurabilityError,
     > {
         let mut verified_events = None;
@@ -635,7 +567,7 @@ impl whatsapp_rust::types::durability_hook::InboundDurabilityHook for WhatsAppIn
         padding_version: u8,
         preflight: &whatsapp_rust::types::durability_hook::ReplayBotPreflight<'_>,
     ) -> Result<(), whatsapp_rust::types::durability_hook::InboundDurabilityError> {
-        use whatsapp_rust::waproto::buffa::Message;
+        use whatsapp_rust::waproto::protobuf::Message;
         let held = preflight
             .lease()
             .store_for(preflight.lease().identity())
@@ -1017,7 +949,7 @@ impl whatsapp_rust::types::durability_hook::InboundDurabilityHook for WhatsAppIn
                 .edited_message
                 .as_option()
                 .ok_or_else(|| std::io::Error::other("Edit has no content"))?;
-            use whatsapp_rust::waproto::buffa::Message;
+            use whatsapp_rust::waproto::protobuf::Message;
             if edited
                 .conversation
                 .as_ref()
@@ -1097,7 +1029,9 @@ fn raw_recovery_failure_class(error: &str) -> &'static str {
         "History stanza is busy" => "stanza_busy",
         "History stanza id missing" | "History stanza invalid" => "stanza_invalid",
         "RAW history notification remains pending" => "receipt_deferred",
-        "history notification hook unavailable" | "RAW history replay unavailable" => "replay_unavailable",
+        "history notification hook unavailable" | "RAW history replay unavailable" => {
+            "replay_unavailable"
+        }
         _ if error.contains("no available capacity") => "capacity",
         _ => "other",
     }
@@ -1139,249 +1073,6 @@ fn settle_raw_derivation(
                 RawDerivationState::Done
             },
         );
-}
-
-#[async_trait::async_trait]
-impl whatsapp_rust::history_sync::HistoryNotificationHook for HistoryNotificationPersistence {
-    fn raw_history_only(&self) -> bool {
-        true
-    }
-    async fn load_preserved_history_blob(
-        &self,
-        client: &Arc<whatsapp_rust::Client>,
-        job: &str,
-    ) -> Result<Option<bytes::Bytes>, String> {
-        let account = client
-            .pn()
-            .and_then(normalized_phone_from_pn_jid)
-            .ok_or("Authenticated WhatsApp account unavailable")?;
-        let scope =
-            crate::whatsapp_store::ensure_whatsapp_import_scope(&self.executor, &account).await?;
-        crate::whatsapp_store::load_preserved_history_blob(&self.executor, job.to_string(), scope)
-            .await
-    }
-
-    async fn persist(
-        &self,
-        message_id: &str,
-        chat: &str,
-        sender: &str,
-        padding_version: u8,
-        plaintext: &[u8],
-    ) -> Result<String, String> {
-        let key = serde_json::to_string(&(message_id, chat, sender, padding_version))
-            .map_err(|e| e.to_string())?;
-        crate::whatsapp_store::persist_history_notification_job(
-            &self.executor,
-            key,
-            bytes::Bytes::copy_from_slice(plaintext),
-        )
-        .await
-    }
-
-    async fn accept_raw_history_sync(
-        &self,
-        client: &Arc<whatsapp_rust::Client>,
-        job: &str,
-        blob: &bytes::Bytes,
-    ) -> Result<whatsapp_rust::history_sync::RawHistorySyncDisposition, String> {
-        let account = client.pn().and_then(normalized_phone_from_pn_jid);
-        let stage = crate::whatsapp_store::stage_unclassified_history(&self.executor, blob.clone());
-        let Some((proof, account)) =
-            stage_history_before_account(stage, account)
-                .await
-                .map_err(|error| {
-                    crate::commands::log_backend(
-                        "warn",
-                        &format!(
-                            "[whatsapp] RAW recovery stage=persist job={job} class={} error={error}",
-                            raw_recovery_failure_class(&error),
-                        ),
-                    );
-                    error
-                })?
-        else {
-            crate::commands::log_backend(
-                "warn",
-                &format!("[whatsapp] RAW receipt deferred job={job} stage=account_unavailable"),
-            );
-            return Ok(whatsapp_rust::history_sync::RawHistorySyncDisposition::Deferred);
-        };
-        let scope =
-            crate::whatsapp_store::ensure_whatsapp_import_scope(&self.executor, &account).await?;
-        match crate::whatsapp_store::history_notification_has_scope(
-            &self.executor,
-            job.to_string(),
-            scope.clone(),
-            &proof,
-        )
-        .await
-        {
-            Ok(true) => {}
-            Ok(false) => {
-                crate::commands::log_backend(
-                    "warn",
-                    &format!("[whatsapp] RAW receipt deferred job={job} record={} stage=scope_binding", proof.record),
-                );
-                return Ok(whatsapp_rust::history_sync::RawHistorySyncDisposition::Deferred);
-            }
-            Err(error) => {
-                crate::commands::log_backend(
-                    "warn",
-                    &format!("[whatsapp] RAW receipt deferred job={job} record={} stage=scope_binding error={error}", proof.record),
-                );
-                return Ok(whatsapp_rust::history_sync::RawHistorySyncDisposition::Deferred);
-            }
-        }
-        let proof =
-            crate::whatsapp_store::scope_raw_history_page(&self.executor, proof, scope.clone())
-                .await?;
-        let evidence = match crate::whatsapp_store::verified_history_receipt(
-            &self.executor,
-            job.to_string(),
-            &proof,
-        )
-        .await {
-            Ok(evidence) => evidence,
-            Err(error) => {
-                crate::commands::log_backend(
-                    "warn",
-                    &format!("[whatsapp] RAW receipt deferred job={job} record={} stage=receipt_evidence error={error}", proof.record),
-                );
-                return Ok(whatsapp_rust::history_sync::RawHistorySyncDisposition::Deferred);
-            }
-        };
-        let evidence = match crate::whatsapp_store::bind_raw_history_page_job_with_retry(
-            &self.executor,
-            proof.clone(),
-            scope.clone(),
-            job.to_string(),
-            evidence,
-        )
-        .await {
-            Ok(evidence) => evidence,
-            Err(error) => {
-                crate::commands::log_backend(
-                    "warn",
-                    &format!("[whatsapp] RAW receipt deferred job={job} record={} stage=bind_page_job error={error}", proof.record),
-                );
-                return Ok(whatsapp_rust::history_sync::RawHistorySyncDisposition::Deferred);
-            }
-        };
-        crate::commands::log_backend(
-            "info",
-            &format!(
-                "[whatsapp] RAW receipt metadata request_id_present={}",
-                evidence.request_id.is_some()
-            ),
-        );
-        let guard = HistoryRawReceiptGuard {
-            executor: self.executor.clone(),
-            client: client.clone(),
-            account,
-            scope,
-            job: job.to_string(),
-            evidence,
-            page: proof,
-            wake: self.raw_wake.clone(),
-        };
-        Ok(whatsapp_rust::history_sync::RawHistorySyncDisposition::Durable(Box::new(guard)))
-    }
-
-    async fn settled(&self, job: &str) -> Result<(), String> {
-        let job = job.to_string();
-        let lookup = job.clone();
-        let inbound = self
-            .executor
-            .read(move |conn| {
-                crate::owl::get_literal_property(conn, &lookup, "foundation:inboundJobState")
-                    .map(|state| state.is_some())
-                    .map_err(|error| error.to_string())
-            })
-            .await?;
-        if inbound {
-            OntologyWhatsAppBackend::new(self.executor.clone())
-                .complete_inbound_job(job)
-                .await
-        } else {
-            crate::whatsapp_store::settle_history_notification_job(&self.executor, job).await
-        }
-    }
-
-    fn claim(&self, job: &str) -> bool {
-        self.active_jobs
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(job.to_string())
-    }
-
-    fn release(&self, job: &str) {
-        self.active_jobs
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(job);
-    }
-}
-
-async fn replay_history_notification_job(
-    client: &Arc<whatsapp_rust::Client>,
-    job: String,
-    key: String,
-    path: String,
-    hash: String,
-    lease: Option<whatsapp_rust::history_sync::HistoryNotificationLease>,
-) -> Result<(), String> {
-    let (message_id, _chat, _sender, padding): (String, String, String, u8) =
-        serde_json::from_str(&key).map_err(|e| e.to_string())?;
-    let plaintext = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
-        let directory = crate::paths::whatsapp_private_dir("whatsapp_history_notifications")
-            .canonicalize()
-            .map_err(|_| "History notification directory unavailable")?;
-        let full = crate::paths::resolve_path(&path);
-        let canonical = full
-            .canonicalize()
-            .map_err(|_| "History notification file unavailable")?;
-        if canonical.parent() != Some(directory.as_path())
-            && !crate::paths::is_whatsapp_private_path(
-                &canonical,
-                "whatsapp_history_notifications",
-            )
-        {
-            return Err("History notification path conflict".into());
-        }
-        if std::fs::metadata(&canonical)
-            .map_err(|_| "History notification file unavailable")?
-            .len()
-            > 64 * 1024 * 1024
-        {
-            return Err("History notification exceeds configured limit".into());
-        }
-        let bytes = std::fs::read(&canonical).map_err(|_| "History notification read failed")?;
-        let digest = crate::files::sha256_hex(&bytes);
-        if digest != hash {
-            return Err("History notification digest conflict".into());
-        }
-        let expected = format!(
-            "whatsapp_history_{}.bin",
-            digest.trim_start_matches("sha256:")
-        );
-        if canonical.file_name().and_then(|name| name.to_str()) != Some(expected.as_str()) {
-            return Err("History notification digest conflict".into());
-        }
-        Ok(bytes)
-    })
-    .await
-    .map_err(|_| "History notification read task failed")??;
-    if let Some(lease) = lease {
-        client
-            .replay_reserved_history_notification(message_id, job, plaintext, padding, lease)
-            .await?;
-    } else {
-        client
-            .replay_history_notification(message_id, job, plaintext, padding)
-            .await?;
-    }
-    Ok(())
 }
 
 struct HistoryNotificationWorkerGuard(Arc<AtomicBool>);
@@ -1515,6 +1206,9 @@ fn start_history_provenance_reconciliation(executor: DbExecutor) {
     });
 }
 
+// Legacy Signal Overlay recovery is intentionally excluded from the official
+// 0.8 production path. Its durable rows remain pending for explicit migration.
+#[cfg(any())]
 fn spawn_raw_history_recovery(
     executor: DbExecutor,
     store: Arc<OntologyWhatsAppBackend>,
@@ -1609,7 +1303,7 @@ fn spawn_raw_history_recovery(
                             "cache_complete"
                         }
                         crate::whatsapp_store::RawHistoryExtractionDecision::Inconclusive => {
-                            return Ok("cache_inconclusive")
+                            return Ok("cache_inconclusive");
                         }
                     };
                     derive_stage = "correlation";
@@ -1661,7 +1355,13 @@ fn spawn_raw_history_recovery(
                         );
                     }
                     settle_raw_derivation(&derive_states, (scope, job), class != "inconclusive");
-                    crate::commands::log_backend("warn", &format!("[whatsapp] RAW headers stage={derive_stage} class={class} elapsed_ms={}", started.elapsed().as_millis()));
+                    crate::commands::log_backend(
+                        "warn",
+                        &format!(
+                            "[whatsapp] RAW headers stage={derive_stage} class={class} elapsed_ms={}",
+                            started.elapsed().as_millis()
+                        ),
+                    );
                 } else {
                     settle_raw_derivation(&derive_states, (scope, job), false);
                     let class = result.unwrap_or("unavailable");
@@ -1721,7 +1421,20 @@ fn spawn_raw_history_recovery(
                                 break;
                             }
                         };
-                        crate::commands::log_backend("info", &format!("[whatsapp] RAW recovery stage=query class=page elapsed_ms={} ready={} other_scope={} non_pending={} missing_key={} missing_marker={} invalid_marker={} more={}", started.elapsed().as_millis(), counts[5], counts[0], counts[1], counts[2], counts[3], counts[4], next.is_some()));
+                        crate::commands::log_backend(
+                            "info",
+                            &format!(
+                                "[whatsapp] RAW recovery stage=query class=page elapsed_ms={} ready={} other_scope={} non_pending={} missing_key={} missing_marker={} invalid_marker={} more={}",
+                                started.elapsed().as_millis(),
+                                counts[5],
+                                counts[0],
+                                counts[1],
+                                counts[2],
+                                counts[3],
+                                counts[4],
+                                next.is_some()
+                            ),
+                        );
                         let jobs_started = Instant::now();
                         let (mut receipts, mut skipped, mut failures, mut deferred) =
                             (0usize, 0usize, 0usize, 0usize);
@@ -1774,6 +1487,8 @@ fn spawn_raw_history_recovery(
                                 let stanza = SignalStanzaEnvelope {
                                     identity,
                                     node_bytes: envelope.node_bytes.clone(),
+
+                                    capture_ref: None,
                                 };
                                 let Some(_lease) =
                                     UninterpretedStanzaLease::acquire(store.clone(), stanza)
@@ -1832,11 +1547,7 @@ fn spawn_raw_history_recovery(
                                 Err(error) => {
                                     failures += 1;
                                     if first_failure.is_none() {
-                                        first_failure = Some((
-                                            job,
-                                            recovery_stage,
-                                            error,
-                                        ));
+                                        first_failure = Some((job, recovery_stage, error));
                                     }
                                 }
                             }
@@ -1850,7 +1561,17 @@ fn spawn_raw_history_recovery(
                                 ),
                             );
                         }
-                        crate::commands::log_backend("info", &format!("[whatsapp] RAW recovery stage=jobs elapsed_ms={} receipts={} skipped={} failures={} derive_deferred={}", jobs_started.elapsed().as_millis(), receipts, skipped, failures, deferred));
+                        crate::commands::log_backend(
+                            "info",
+                            &format!(
+                                "[whatsapp] RAW recovery stage=jobs elapsed_ms={} receipts={} skipped={} failures={} derive_deferred={}",
+                                jobs_started.elapsed().as_millis(),
+                                receipts,
+                                skipped,
+                                failures,
+                                deferred
+                            ),
+                        );
                         cursor = next;
                         if cursor.is_none() {
                             break;
@@ -1893,6 +1614,10 @@ fn enqueue_protocol_attention(service: &WhatsAppService, record: (String, String
     }
 }
 
+// The 0.8 SDK no longer exposes the fork-only own-device protocol replay
+// candidate API. Keep legacy RAW records pending; new captures are handled by
+// the supported durability hooks and are not routed through this worker.
+#[cfg(any())]
 async fn apply_protocol_record(
     store: &Arc<OntologyWhatsAppBackend>,
     client: &Arc<whatsapp_rust::Client>,
@@ -1934,6 +1659,7 @@ fn retryable_protocol_recovery_error(error: &str) -> bool {
         || error.starts_with("Signal storage failed:")
 }
 
+#[cfg(any())]
 async fn drain_protocol_attention(
     service: &WhatsAppService,
     store: &Arc<OntologyWhatsAppBackend>,
@@ -1981,7 +1707,7 @@ async fn drain_protocol_attention(
     failed
 }
 
-#[cfg(test)]
+#[cfg(any())]
 pub(crate) async fn test_protocol_attention_drain(
     service: &WhatsAppService,
     store: &Arc<OntologyWhatsAppBackend>,
@@ -2005,6 +1731,7 @@ fn protocol_recovery_should_continue(
     has_scope && progressed && (recent || raw_more || jobs_more)
 }
 
+#[cfg(any())]
 fn spawn_protocol_key_recovery(
     executor: DbExecutor,
     store: Arc<OntologyWhatsAppBackend>,
@@ -2218,6 +1945,8 @@ fn spawn_protocol_key_recovery(
                                             let stanza = SignalStanzaEnvelope {
                                                 identity,
                                                 node_bytes: envelope.node_bytes,
+
+                                                capture_ref: None,
                                             };
                                             let Some(lease) = UninterpretedStanzaLease::acquire(
                                                 store.clone(),
@@ -2294,7 +2023,8 @@ pub(crate) async fn index_saved_raw_history(
         tokio::task::spawn_blocking(move || history_raw_occurrences(&raw, &account))
             .await
             .map_err(|_| "RAW indexing task failed")??;
-    let window = persist_raw_history_window(executor, proof.clone(), occurrences, scope.clone()).await?;
+    let window =
+        persist_raw_history_window(executor, proof.clone(), occurrences, scope.clone()).await?;
     for (chat, (_, _, event, ambiguous)) in window.anchors {
         if ambiguous {
             continue;
@@ -2331,6 +2061,7 @@ pub(crate) async fn index_saved_raw_history(
     Ok(())
 }
 
+#[cfg(any())]
 fn start_inbound_recovery(service: WhatsAppService, store: Arc<OntologyWhatsAppBackend>) {
     if service
         .inbound_recovery_running
@@ -2376,7 +2107,12 @@ fn start_inbound_recovery(service: WhatsAppService, store: Arc<OntologyWhatsAppB
                                 {
                                     Ok(identity) => identity,
                                     Err(error) => {
-                                        crate::commands::log_backend("error", &format!("[whatsapp] inbound recovery remains pending: {error}"));
+                                        crate::commands::log_backend(
+                                            "error",
+                                            &format!(
+                                                "[whatsapp] inbound recovery remains pending: {error}"
+                                            ),
+                                        );
                                         continue;
                                     }
                                 };
@@ -2384,6 +2120,8 @@ fn start_inbound_recovery(service: WhatsAppService, store: Arc<OntologyWhatsAppB
                                     whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope {
                                         identity,
                                         node_bytes: envelope.node_bytes.clone(),
+
+                                        capture_ref: None,
                                     };
                                 let Some(lease) = whatsapp_rust::store::signal_overlay::UninterpretedStanzaLease::acquire(store.clone(), stanza) else { continue; };
                                 let baseline = match store.inbound_job_is_v2(job.clone()).await {
@@ -2397,20 +2135,35 @@ fn start_inbound_recovery(service: WhatsAppService, store: Arc<OntologyWhatsAppB
                                     {
                                         Ok(baseline) => Some(baseline),
                                         Err(error) => {
-                                            crate::commands::log_backend("error", &format!("[whatsapp] inbound gate remains pending: {error}"));
+                                            crate::commands::log_backend(
+                                                "error",
+                                                &format!(
+                                                    "[whatsapp] inbound gate remains pending: {error}"
+                                                ),
+                                            );
                                             continue;
                                         }
                                     },
                                     Ok(false) => None,
                                     Err(error) => {
-                                        crate::commands::log_backend("error", &format!("[whatsapp] inbound recovery remains pending: {error}"));
+                                        crate::commands::log_backend(
+                                            "error",
+                                            &format!(
+                                                "[whatsapp] inbound recovery remains pending: {error}"
+                                            ),
+                                        );
                                         continue;
                                     }
                                 };
                                 match store.inbound_job_has_pending_raw(job.clone()).await {
                                     Ok(true) => continue,
                                     Err(error) => {
-                                        crate::commands::log_backend("error", &format!("[whatsapp] inbound recovery remains pending: {error}"));
+                                        crate::commands::log_backend(
+                                            "error",
+                                            &format!(
+                                                "[whatsapp] inbound recovery remains pending: {error}"
+                                            ),
+                                        );
                                         continue;
                                     }
                                     Ok(false) => {}
@@ -2538,108 +2291,6 @@ where
     } else {
         (pending_work, false)
     }
-}
-
-fn start_history_notification_revalidator(service: WhatsAppService, executor: DbExecutor) {
-    if service
-        .notification_revalidator_running
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
-    }
-    tauri::async_runtime::spawn(async move {
-        let _guard =
-            HistoryNotificationWorkerGuard(service.notification_revalidator_running.clone());
-        let mut pending_cursor = None;
-        let mut settled_cursor = None;
-        let mut settled_snapshot = None;
-        let mut active_revalidation: Option<String> = None;
-        loop {
-            let client = {
-                let bot = service
-                    .bot
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                bot.as_ref()
-                    .filter(|bot| bot.is_running())
-                    .map(|bot| bot.client.clone())
-            };
-            let Some(client) = client.filter(|client| client.is_connected()) else {
-                pending_cursor = None;
-                settled_cursor = None;
-                settled_snapshot = None;
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                continue;
-            };
-            let (worked, waiting_active) = history_notification_fair_step(&mut active_revalidation, || async {
-            let mut worked = false;
-            match crate::whatsapp_store::pending_history_notification_jobs(&executor, pending_cursor.take()).await {
-                Ok((jobs, next)) => {
-                    pending_cursor = next;
-                    for (job, key, path, hash) in jobs {
-                        if !client.is_connected() { pending_cursor = None; break; }
-                        let active = service.history_notification_jobs.lock().unwrap_or_else(|error| error.into_inner()).contains(&job);
-                        if active { continue; }
-                        worked = true;
-                        if let Err(error) = replay_history_notification_job(&client, job, key, path, hash, None).await {
-                            crate::commands::log_backend("error", &format!("[whatsapp] history notification remains pending: {error}"));
-                        }
-                    }
-                }
-                Err(error) => {
-                    pending_cursor = None;
-                    crate::commands::log_backend("error", &format!("[whatsapp] history notification scan failed: {error}"));
-                }
-            }
-            worked
-            }, |job| service.history_notification_jobs.lock().unwrap_or_else(|error| error.into_inner()).contains(job), || async {
-            if !client.is_connected() { return None; }
-            match crate::whatsapp_store::settled_history_notification_jobs(&executor, settled_cursor.take(), settled_snapshot).await {
-                Ok((jobs, next, snapshot)) => {
-                    settled_snapshot = Some(snapshot);
-                    let mut selected = None;
-                    for (job, key, path, hash) in jobs {
-                        if !client.is_connected() { break; }
-                        let Some(lease) = client.reserve_history_notification(job.clone()) else { continue; };
-                        match crate::whatsapp_store::claim_history_notification_revalidation(&executor, (job.clone(), key.clone(), path.clone(), hash.clone()), chrono::Utc::now()).await {
-                            Ok(true) => { selected = Some((job, key, path, hash, lease)); break; }
-                            Ok(false) => {},
-                            Err(error) => crate::commands::log_backend("error", &format!("[whatsapp] history notification revalidation deferred: {error}")),
-                        }
-                    }
-                    if let Some((job, key, path, hash, lease)) = selected {
-                        settled_cursor = Some(job.clone());
-                        if let Err(error) = replay_history_notification_job(&client, job.clone(), key, path, hash, Some(lease)).await {
-                            crate::commands::log_backend("error", &format!("[whatsapp] history notification revalidation failed: {error}"));
-                        }
-                        return Some(job);
-                    } else {
-                        settled_cursor = next;
-                        if settled_cursor.is_none() { settled_snapshot = None; }
-                    }
-                }
-                Err(error) => {
-                    settled_cursor = None;
-                    settled_snapshot = None;
-                    crate::commands::log_backend("error", &format!("[whatsapp] history notification revalidation scan failed: {error}"));
-                }
-            }
-            None
-            }).await;
-            if !client.is_connected() {
-                continue;
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(if waiting_active {
-                5
-            } else if worked || pending_cursor.is_some() || settled_cursor.is_some() {
-                1
-            } else {
-                60
-            }))
-            .await;
-        }
-    });
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
@@ -4830,7 +4481,10 @@ fn whatsapp_conversation_identities_read(
                     }
                 }
                 Err(_) => {
-                    crate::diagnostics::log_backend("warn", "[WHATSAPP_HUB] sender fallback unavailable; identification remains pending");
+                    crate::diagnostics::log_backend(
+                        "warn",
+                        "[WHATSAPP_HUB] sender fallback unavailable; identification remains pending",
+                    );
                 }
             }
         }
@@ -5203,7 +4857,10 @@ fn whatsapp_hub_snapshot_tx(conn: &crate::owl::Connection) -> Result<i64, String
 // @story foundation:UserStory_1796183479866
 // @ac foundation:AcceptanceCriterion_1796129962904
 pub async fn whatsapp__get_hub_snapshot_tx(executor: State<'_, DbExecutor>) -> Result<i64, String> {
-    executor.current_snapshot_tx().await.map_err(|error| error.to_string())
+    executor
+        .current_snapshot_tx()
+        .await
+        .map_err(|error| error.to_string())
 }
 
 pub(crate) fn normalized_phone_from_pn_jid(jid: whatsapp_rust::Jid) -> Option<String> {
@@ -5293,31 +4950,54 @@ fn whatsapp_hub_conversations_basic_read(
 ) -> Result<String, String> {
     let started = Instant::now();
     let page = whatsapp_hub_relation_page(
-        conn, "foundation:whatsappConversationSession", "foundation:WhatsAppConversation",
-        "foundation:whatsappConversationLastActivity", snapshot_tx, after, limit,
+        conn,
+        "foundation:whatsappConversationSession",
+        "foundation:WhatsAppConversation",
+        "foundation:whatsappConversationLastActivity",
+        snapshot_tx,
+        after,
+        limit,
         &[
-            crate::owl::RelatedCollectionField { key: "label".into(), predicate: "rdfs:label".into(), kind: crate::owl::RelatedCollectionFieldKind::Literal },
-            crate::owl::RelatedCollectionField { key: "coverage".into(), predicate: "foundation:whatsappHistoryCoverageState".into(), kind: crate::owl::RelatedCollectionFieldKind::Literal },
+            crate::owl::RelatedCollectionField {
+                key: "label".into(),
+                predicate: "rdfs:label".into(),
+                kind: crate::owl::RelatedCollectionFieldKind::Literal,
+            },
+            crate::owl::RelatedCollectionField {
+                key: "coverage".into(),
+                predicate: "foundation:whatsappHistoryCoverageState".into(),
+                kind: crate::owl::RelatedCollectionFieldKind::Literal,
+            },
         ],
     )?;
     let response = WhatsAppHubPage {
-        items: page.items.iter().map(|item| WhatsAppHubConversation {
-            iri: item.related_entity_iri.clone(),
-            label: related_literal(item, "label").unwrap_or_else(|| "Conversa do WhatsApp".into()),
-            imported_message_count: None,
-            last_activity_at: Some(item.sort_value.clone()),
-            history_coverage_state: related_literal(item, "coverage"),
-            latest_message: None,
-        }).collect(),
+        items: page
+            .items
+            .iter()
+            .map(|item| WhatsAppHubConversation {
+                iri: item.related_entity_iri.clone(),
+                label: related_literal(item, "label")
+                    .unwrap_or_else(|| "Conversa do WhatsApp".into()),
+                imported_message_count: None,
+                last_activity_at: Some(item.sort_value.clone()),
+                history_coverage_state: related_literal(item, "coverage"),
+                latest_message: None,
+            })
+            .collect(),
         next_cursor: whatsapp_hub_next_projected_cursor(&page),
         has_more: page.has_more,
         total_count: page.total_count,
         snapshot_tx,
     };
-    crate::diagnostics::log_backend("info", &format!(
-        "[WHATSAPP_HUB] conversations_basic snapshot_tx={} rows={} elapsed_ms={}",
-        snapshot_tx, response.items.len(), started.elapsed().as_millis()
-    ));
+    crate::diagnostics::log_backend(
+        "info",
+        &format!(
+            "[WHATSAPP_HUB] conversations_basic snapshot_tx={} rows={} elapsed_ms={}",
+            snapshot_tx,
+            response.items.len(),
+            started.elapsed().as_millis()
+        ),
+    );
     serde_json::to_string(&response).map_err(|e| e.to_string())
 }
 
@@ -5331,9 +5011,18 @@ pub async fn whatsapp__get_hub_conversations_basic(
     limit: Option<usize>,
     executor: State<'_, DbExecutor>,
 ) -> Result<String, String> {
-    executor.read(move |conn| crate::owl::with_read_snapshot(conn, |conn, current_tx| {
-        whatsapp_hub_conversations_basic_read(conn, snapshot_tx.unwrap_or(current_tx), after, limit)
-    })).await
+    executor
+        .read(move |conn| {
+            crate::owl::with_read_snapshot(conn, |conn, current_tx| {
+                whatsapp_hub_conversations_basic_read(
+                    conn,
+                    snapshot_tx.unwrap_or(current_tx),
+                    after,
+                    limit,
+                )
+            })
+        })
+        .await
 }
 
 // @story foundation:UserStory_1796654908738
@@ -5464,7 +5153,10 @@ pub(crate) fn whatsapp_hub_conversations_page_read(
                 .map(|value| value.value.clone())
                 .unwrap_or_else(|| "Remetente desconhecido".into());
             let latest_message = latest.map(|message| {
-                let preview = message.fields.get("content").map(|value| value.value.clone())
+                let preview = message
+                    .fields
+                    .get("content")
+                    .map(|value| value.value.clone())
                     .unwrap_or_else(|| "Mídia ou mensagem sem texto".into());
                 let mention_targets = mention_targets_by_message
                     .get(&message.related_entity_iri)
@@ -5477,7 +5169,10 @@ pub(crate) fn whatsapp_hub_conversations_page_read(
                 WhatsAppHubMessagePreview {
                     sender_label,
                     preview: preview.chars().take(140).collect(),
-                    timestamp: message.fields.get("timestamp").map(|value| value.value.clone()),
+                    timestamp: message
+                        .fields
+                        .get("timestamp")
+                        .map(|value| value.value.clone()),
                 }
             });
             WhatsAppHubConversation {
@@ -5485,7 +5180,12 @@ pub(crate) fn whatsapp_hub_conversations_page_read(
                 label: related_literal(conversation, "label")
                     .unwrap_or_else(|| "Conversa do WhatsApp".into()),
                 imported_message_count: None,
-                last_activity_at: latest.and_then(|message| message.fields.get("timestamp").map(|value| value.value.clone())),
+                last_activity_at: latest.and_then(|message| {
+                    message
+                        .fields
+                        .get("timestamp")
+                        .map(|value| value.value.clone())
+                }),
                 history_coverage_state: related_literal(conversation, "coverage"),
                 latest_message,
             }
@@ -5502,24 +5202,24 @@ pub(crate) fn whatsapp_hub_conversations_page_read(
     let serialization_started = Instant::now();
     let serialized = serde_json::to_string(&response).map_err(|error| error.to_string())?;
     crate::diagnostics::log_backend(
-                "info",
-                &format!(
-                    "[WHATSAPP_HUB] conversations request_id={} snapshot_tx={} conversation_projection_ms={} conversation_assembly_ms={} latest_messages_projection_ms={} latest_messages_assembly_ms={} senders_projection_ms={} senders_assembly_ms={} serialization_ms={} conversation_rows={} latest_message_rows={} sender_rows={} result_bytes={}",
-                    request_id_for_read,
-                    snapshot_tx,
-                    conversation_projection_ms,
-                    conversation_assembly_ms,
-                    latest_messages_projection_ms,
-                    latest_messages_assembly_ms,
-                    senders_projection_ms,
-                    senders_assembly_ms,
-                    serialization_started.elapsed().as_millis(),
-                    response.items.len(),
-                    latest_message_iris.len(),
-                    sender_rows.len(),
-                    serialized.len()
-                ),
-            );
+        "info",
+        &format!(
+            "[WHATSAPP_HUB] conversations request_id={} snapshot_tx={} conversation_projection_ms={} conversation_assembly_ms={} latest_messages_projection_ms={} latest_messages_assembly_ms={} senders_projection_ms={} senders_assembly_ms={} serialization_ms={} conversation_rows={} latest_message_rows={} sender_rows={} result_bytes={}",
+            request_id_for_read,
+            snapshot_tx,
+            conversation_projection_ms,
+            conversation_assembly_ms,
+            latest_messages_projection_ms,
+            latest_messages_assembly_ms,
+            senders_projection_ms,
+            senders_assembly_ms,
+            serialization_started.elapsed().as_millis(),
+            response.items.len(),
+            latest_message_iris.len(),
+            sender_rows.len(),
+            serialized.len()
+        ),
+    );
     Ok(serialized)
 }
 
@@ -5899,7 +5599,7 @@ use whatsapp_rust::download::DownloadParams;
 use whatsapp_rust::prelude::{Bot, MessageBuilderExt};
 use whatsapp_rust::wacore::proto_helpers::MessageExt;
 use whatsapp_rust::wacore::types::events::Event;
-use whatsapp_rust::waproto::buffa::Message as _;
+use whatsapp_rust::waproto::protobuf::Message as _;
 use whatsapp_rust::{Jid, MediaRetryResult, MediaReuploadError, MediaReuploadRequest, PictureType};
 
 const HISTORY_PERSIST_BATCH_SIZE: usize = 50;
@@ -5963,8 +5663,10 @@ async fn fetch_history_with_reservation(
         executor,
         conversation_key,
         checkpoint,
-        || client.generate_message_id(),
+        || client.generate_message_id().to_string(),
         |request_id| async move {
+            let request_id = whatsapp_rust::MessageId::new(&request_id)
+                .map_err(|_| "History request identifier is invalid")?;
             client
                 .fetch_message_history_with_id(
                     jid,
@@ -6642,7 +6344,7 @@ fn history_raw_occurrences(
     ),
     String,
 > {
-    use whatsapp_rust::waproto::buffa::Message;
+    use whatsapp_rust::waproto::protobuf::Message;
     let limits = crate::whatsapp_wire_validator::Limits {
         max_bytes: 64 * 1024 * 1024,
         max_depth: 64,
@@ -6701,6 +6403,7 @@ fn history_raw_occurrences(
                     .and_then(|value| i64::try_from(value).ok())
                     .and_then(|value| value.checked_mul(1000)),
                 participant: key.participant.clone().filter(|value| !value.is_empty()),
+                ..crate::whatsapp_store::RawHistoryHeader::default()
             }
         } else {
             crate::whatsapp_store::RawHistoryHeader::default()
@@ -6751,19 +6454,35 @@ async fn persist_raw_history_window(
     scope: String,
 ) -> Result<PersistedRawWindow, String> {
     let started = std::time::Instant::now();
-    let jobs = occurrences.into_iter().enumerate().map(|(index, (identity, path, kind, proven, header))| {
-        let event_anchor = if proven && header.from_me.is_some() && kind == "message" {
-            header.chat_key.clone().zip(header.message_id.clone()).zip(header.timestamp_ms.filter(|value| *value > 0))
-        } else { None };
-        let proof = proof.clone();
-        let scope = scope.clone();
-        async move {
-            let result = crate::whatsapp_store::persist_history_raw_occurrence_detailed(
-                executor, proof, identity, path.clone(), kind, proven, header, scope,
-            ).await;
-            (index, path, event_anchor, result)
-        }
-    });
+    let jobs = occurrences.into_iter().enumerate().map(
+        |(index, (identity, path, kind, proven, header))| {
+            let event_anchor = if proven && header.from_me.is_some() && kind == "message" {
+                header
+                    .chat_key
+                    .clone()
+                    .zip(header.message_id.clone())
+                    .zip(header.timestamp_ms.filter(|value| *value > 0))
+            } else {
+                None
+            };
+            let proof = proof.clone();
+            let scope = scope.clone();
+            async move {
+                let result = crate::whatsapp_store::persist_history_raw_occurrence_detailed(
+                    executor,
+                    proof,
+                    identity,
+                    path.clone(),
+                    kind,
+                    proven,
+                    header,
+                    scope,
+                )
+                .await;
+                (index, path, event_anchor, result)
+            }
+        },
+    );
     let mut results = futures_util::stream::iter(jobs)
         .buffer_unordered(100)
         .collect::<Vec<_>>()
@@ -6779,13 +6498,23 @@ async fn persist_raw_history_window(
     for (_, path, anchor, result) in results {
         match result {
             Ok((event, created)) => {
-                if created { window.created += 1; } else { window.duplicates += 1; }
+                if created {
+                    window.created += 1;
+                } else {
+                    window.duplicates += 1;
+                }
                 window.manifest.push((path, event.clone()));
                 if let Some(((chat, id), timestamp)) = anchor {
                     match window.anchors.get_mut(&chat) {
-                        None => { window.anchors.insert(chat, (timestamp, id, event, false)); }
-                        Some(current) if timestamp < current.0 => *current = (timestamp, id, event, false),
-                        Some(current) if timestamp == current.0 && id != current.1 => current.3 = true,
+                        None => {
+                            window.anchors.insert(chat, (timestamp, id, event, false));
+                        }
+                        Some(current) if timestamp < current.0 => {
+                            *current = (timestamp, id, event, false)
+                        }
+                        Some(current) if timestamp == current.0 && id != current.1 => {
+                            current.3 = true
+                        }
                         _ => {}
                     }
                 }
@@ -6795,13 +6524,25 @@ async fn persist_raw_history_window(
     }
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     let total = window.created + window.duplicates + failures;
-    let unique_per_minute = if elapsed_ms > 0.0 { window.created as f64 * 60_000.0 / elapsed_ms } else { 0.0 };
-    crate::commands::log_backend("info", &format!(
-        "[whatsapp] RAW write window attempted={total} created={} duplicate={} failed={failures} elapsed_ms={elapsed_ms:.1} unique_events_per_min={unique_per_minute:.2}",
-        window.created, window.duplicates,
-    ));
+    let unique_per_minute = if elapsed_ms > 0.0 {
+        window.created as f64 * 60_000.0 / elapsed_ms
+    } else {
+        0.0
+    };
+    crate::commands::log_backend(
+        "info",
+        &format!(
+            "[whatsapp] RAW write window attempted={total} created={} duplicate={} failed={failures} elapsed_ms={elapsed_ms:.1} unique_events_per_min={unique_per_minute:.2}",
+            window.created, window.duplicates,
+        ),
+    );
     if failures != 0 {
-        crate::commands::log_backend("error", &format!("[whatsapp] RAW write window incomplete failed={failures}; durable successes retained"));
+        crate::commands::log_backend(
+            "error",
+            &format!(
+                "[whatsapp] RAW write window incomplete failed={failures}; durable successes retained"
+            ),
+        );
         return Err("RAW occurrence window incomplete".into());
     }
     Ok(window)
@@ -7063,7 +6804,25 @@ fn history_observation_line(
     correlation: &str,
     correlation_lookup_us: Option<u128>,
 ) -> String {
-    format!("[whatsapp] history_page_observation token={} sync_type={} chunk_order={:?} progress={:?} wire_structural_valid={:?} wire_validation_us={:?} end_types={:?} end_type_absent={} envelopes={} messages={} new_commits={} existing={} persistence={} settlement={} correlation={} correlation_lookup_us={:?}", token, sync_type, chunk_order, progress, stats.wire_structural_valid, stats.wire_validation_us, stats.end_types, stats.end_type_absent, stats.envelopes, messages, accounting.new_commits_known, accounting.existing_or_updated, persistence, settlement, correlation, correlation_lookup_us)
+    format!(
+        "[whatsapp] history_page_observation token={} sync_type={} chunk_order={:?} progress={:?} wire_structural_valid={:?} wire_validation_us={:?} end_types={:?} end_type_absent={} envelopes={} messages={} new_commits={} existing={} persistence={} settlement={} correlation={} correlation_lookup_us={:?}",
+        token,
+        sync_type,
+        chunk_order,
+        progress,
+        stats.wire_structural_valid,
+        stats.wire_validation_us,
+        stats.end_types,
+        stats.end_type_absent,
+        stats.envelopes,
+        messages,
+        accounting.new_commits_known,
+        accounting.existing_or_updated,
+        persistence,
+        settlement,
+        correlation,
+        correlation_lookup_us
+    )
 }
 
 pub(crate) fn defer_history_coverage(
@@ -7175,26 +6934,6 @@ where
     settle_history_page(source_persisted, acknowledge, reject).await
 }
 
-async fn process_history_delivery_page_staged<P, F, FF, B>(
-    delivery: whatsapp_rust::history_sync::HistorySyncDelivery,
-    telemetry: HistoryPageTelemetry,
-    executor: DbExecutor,
-    process: P,
-    finalize: F,
-    before_ack: B,
-) -> Result<bool, String>
-where
-    P: AsyncFnOnce(tokio::sync::mpsc::Receiver<HistoryPageBatch>) -> Option<String>,
-    F: FnOnce(bool) -> FF,
-    FF: std::future::Future<Output = Result<(), String>>,
-    B: FnOnce(),
-{
-    process_history_delivery_page_staged_at(
-        delivery, telemetry, executor, process, finalize, before_ack, None,
-    )
-    .await
-}
-
 async fn stage_history_delivery(
     executor: &DbExecutor,
     raw: bytes::Bytes,
@@ -7214,14 +6953,13 @@ async fn stage_history_delivery(
     crate::whatsapp_store::stage_unclassified_history(executor, raw).await
 }
 
-pub(crate) async fn process_history_delivery_page_staged_at<P, F, FF, B>(
-    delivery: whatsapp_rust::history_sync::HistorySyncDelivery,
+async fn process_official_history_page_staged_at<P, F, FF, B>(
+    page: OfficialHistoryPage,
     telemetry: HistoryPageTelemetry,
     executor: DbExecutor,
     process: P,
     finalize: F,
     before_ack: B,
-    directory: Option<std::path::PathBuf>,
 ) -> Result<bool, String>
 where
     P: AsyncFnOnce(tokio::sync::mpsc::Receiver<HistoryPageBatch>) -> Option<String>,
@@ -7229,21 +6967,21 @@ where
     FF: std::future::Future<Output = Result<(), String>>,
     B: FnOnce(),
 {
-    let payload = Box::new(delivery.payload().clone());
+    let payload = page.payload.clone();
     let raw = payload.compressed_bytes().clone();
-    let notification_job = delivery.notification_job().map(str::to_string);
+    let notification_job = payload.peer_data_request_session_id().map(str::to_string);
     let requested = payload.peer_data_request_session_id().is_some();
+    let mut account_proven = false;
     // Preserve the original wire bytes before any semantic work begins.
     // Until durable replay and event indexing exist, the existing ACK gate
     // remains in place; a stored page alone does not prove per-event coverage.
-    let mut proof = match stage_history_delivery(&executor, raw.clone(), directory.clone()).await {
+    let mut proof = match stage_history_delivery(&executor, raw.clone(), None).await {
         Ok(proof) => proof,
         Err(_) => {
             crate::commands::log_backend(
                 "error",
                 "[whatsapp] history raw staging failed; page remains unconfirmed",
             );
-            delivery.reject().await?;
             return Ok(false);
         }
     };
@@ -7252,25 +6990,18 @@ where
         .as_deref()
         .filter(|account| !account.is_empty())
     {
-        let scope =
-            match crate::whatsapp_store::ensure_whatsapp_import_scope(&executor, account).await {
-                Ok(scope) => scope,
-                Err(_) => {
-                    delivery.reject().await?;
-                    return Ok(false);
-                }
-            };
-        let account_proven = match notification_job.as_deref() {
-            Some(job) => crate::whatsapp_store::history_notification_has_scope(
+        let scope = crate::whatsapp_store::ensure_whatsapp_import_scope(&executor, account).await?;
+        account_proven = scope == page.capture.scope
+            && crate::whatsapp_store::validate_official_raw_capture_pending(
                 &executor,
-                job.to_string(),
+                page.capture.event.clone(),
                 scope.clone(),
-                &proof,
+                page.capture.kind.clone(),
+                page.capture.identity.clone(),
+                page.capture.proof.clone(),
             )
             .await
-            .unwrap_or(false),
-            None => false,
-        };
+            .is_ok();
         if account_proven {
             proof = match crate::whatsapp_store::scope_raw_history_page(
                 &executor,
@@ -7281,7 +7012,6 @@ where
             {
                 Ok(proof) => proof,
                 Err(_) => {
-                    delivery.reject().await?;
                     return Ok(false);
                 }
             };
@@ -7289,7 +7019,6 @@ where
                 .await
                 .is_err()
             {
-                delivery.reject().await?;
                 return Ok(false);
             }
             let event_raw = raw.clone();
@@ -7300,36 +7029,56 @@ where
             .await;
             let (complete_inventory, window) = match occurrences {
                 Ok(Ok((occurrences, conclusive))) => {
-                    let window = match persist_raw_history_window(&executor, proof.clone(), occurrences, scope.clone()).await {
+                    let window = match persist_raw_history_window(
+                        &executor,
+                        proof.clone(),
+                        occurrences,
+                        scope.clone(),
+                    )
+                    .await
+                    {
                         Ok(window) => window,
-                        Err(_) => { delivery.reject().await?; return Ok(false); }
+                        Err(_) => {
+                            return Ok(false);
+                        }
                     };
                     (conclusive, window)
                 }
                 _ => {
-                    delivery.reject().await?;
                     return Ok(false);
                 }
             };
             // Keep successful per-event commits even when another event in the
             // window failed; the page is ACKed only as a whole.
             if !complete_inventory
-                || crate::whatsapp_store::complete_raw_history_page(&executor, proof.clone(), window.manifest).await.is_err()
+                || crate::whatsapp_store::complete_raw_history_page(
+                    &executor,
+                    proof.clone(),
+                    window.manifest,
+                )
+                .await
+                .is_err()
             {
-                delivery.reject().await?;
                 return Ok(false);
             }
             for (chat, (_, _, event, ambiguous)) in window.anchors {
-                if ambiguous { continue; }
+                if ambiguous {
+                    continue;
+                }
                 if crate::whatsapp_raw_recovery::upsert_anchor(
                     &executor,
                     crate::core_ontology::whatsapp::SESSION_IRI.to_string(),
-                    scope.clone(), chat, event,
-                ).await.is_err() {
-                    delivery.reject().await?;
+                    scope.clone(),
+                    chat,
+                    event,
+                )
+                .await
+                .is_err()
+                {
                     return Ok(false);
                 }
             }
+            #[cfg(any())]
             if requested {
                 if let Some(job) = notification_job.clone() {
                     if crate::whatsapp_raw_recovery::record_correlated_delivery(
@@ -7350,7 +7099,6 @@ where
             }
         }
     } else if !cfg!(test) {
-        delivery.reject().await?;
         return Ok(false);
     }
     let finalizing_raw = raw.clone();
@@ -7359,8 +7107,6 @@ where
     let finalizing_secret_config = telemetry.secret_config.clone();
     let staged = Arc::new(Mutex::new(Some(proof.clone())));
     let finalizing_staged = staged.clone();
-    let holder = Arc::new(Mutex::new(Some(delivery)));
-    let ack_holder = holder.clone();
     process_history_page_with_failure(payload, telemetry, process, || async move {
         *finalizing_staged.lock().unwrap_or_else(|e| e.into_inner()) = Some(proof.clone());
         let type_raw = finalizing_raw.clone();
@@ -7369,17 +7115,30 @@ where
             .ok_or_else(|| "History sync type is inconclusive".to_string())?;
         crate::whatsapp_store::record_history_sync_type(&finalizing_executor, proof.clone(), sync_type).await?;
         crate::whatsapp_store::record_history_page_metadata(&finalizing_executor, proof.clone(), metadata).await?;
-        let candidate = history_text_coverage_candidate(&finalizing_executor, finalizing_raw.clone(), proof, sync_type, metadata, finalizing_paths, finalizing_secret_config).await.unwrap_or(false);
+        let candidate = history_text_coverage_candidate(&finalizing_executor, finalizing_raw.clone(), proof.clone(), sync_type, metadata, finalizing_paths, finalizing_secret_config).await.unwrap_or(false);
         crate::commands::log_backend("info", &format!("[whatsapp] history text coverage candidate={}", candidate));
-        finalize(candidate).await
+        finalize(candidate).await?;
+        if account_proven {
+            let target = proof.record.clone();
+            crate::whatsapp_store::finish_official_history_capture(
+                &finalizing_executor,
+                page.capture.event.clone(),
+                page.capture.scope.clone(),
+                page.capture.identity.clone(),
+                page.capture.proof.clone(),
+                vec![target],
+            )
+            .await?;
+        }
+        Ok(())
     }, before_ack,
-        || async move { let delivery = ack_holder.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or_else(|| "History delivery already settled".to_string())?; delivery.acknowledge().await },
-        || async move { let delivery = holder.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or_else(|| "History delivery already settled".to_string())?; delivery.reject().await },
+        || async { Ok(()) },
+        || async { Ok(()) },
         || async move {
             let size = raw.len();
             let cached = staged.lock().unwrap_or_else(|e| e.into_inner()).take();
             let staged_during_finalization = cached.is_some();
-            let result = match cached { Some(proof) => Ok(proof), None => stage_history_delivery(&executor, raw.clone(), directory).await };
+            let result = match cached { Some(proof) => Ok(proof), None => stage_history_delivery(&executor, raw.clone(), None).await };
             crate::commands::log_backend(if result.is_ok() { "info" } else { "error" }, &format!("[whatsapp] history raw staging outcome={} compressed_bytes={} page=unconfirmed", if result.is_ok() { "stored" } else { "failed" }, size));
             if let Ok(raw_record) = result {
                 let type_raw = raw.clone();
@@ -7418,49 +7177,6 @@ where
         reject().await?;
         Ok(false)
     }
-}
-
-#[cfg(test)]
-pub(crate) async fn process_history_delivery_page<P, F, FF, B>(
-    delivery: whatsapp_rust::history_sync::HistorySyncDelivery,
-    telemetry: HistoryPageTelemetry,
-    process: P,
-    finalize: F,
-    before_ack: B,
-) -> Result<bool, String>
-where
-    P: AsyncFnOnce(tokio::sync::mpsc::Receiver<HistoryPageBatch>) -> Option<String>,
-    F: FnOnce() -> FF,
-    FF: std::future::Future<Output = Result<(), String>>,
-    B: FnOnce(),
-{
-    let payload = Box::new(delivery.payload().clone());
-    let holder = Arc::new(Mutex::new(Some(delivery)));
-    let ack_holder = holder.clone();
-    process_history_page(
-        payload,
-        telemetry,
-        process,
-        finalize,
-        before_ack,
-        || async move {
-            let delivery = ack_holder
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-                .ok_or_else(|| "History delivery already settled".to_string())?;
-            delivery.acknowledge().await
-        },
-        || async move {
-            let delivery = holder
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-                .ok_or_else(|| "History delivery already settled".to_string())?;
-            delivery.reject().await
-        },
-    )
-    .await
 }
 
 const HISTORY_RECOVERY_PAGE_SIZE: i32 = 100;
@@ -7699,18 +7415,17 @@ const HISTORY_RECOVERY_NO_RESPONSE_ERROR: &str =
 const HISTORY_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn whatsapp_pairing_device_props() -> whatsapp_rust::wacore::store::DevicePropsOverride {
+    let mut history_sync_config =
+        whatsapp_rust::wacore::store::device::default_history_sync_config();
+    history_sync_config.full_sync_days_limit = Some(365);
+    history_sync_config.on_demand_ready = Some(true);
+    history_sync_config.complete_on_demand_ready = Some(true);
+
     whatsapp_rust::wacore::store::DevicePropsOverride::new()
         .with_os("Foundation")
         .with_platform_type(whatsapp_rust::waproto::whatsapp::device_props::PlatformType::UWP)
         .with_require_full_sync(true)
-        .with_history_sync_config(
-            whatsapp_rust::waproto::whatsapp::device_props::HistorySyncConfig {
-                full_sync_days_limit: Some(365),
-                on_demand_ready: Some(true),
-                complete_on_demand_ready: Some(true),
-                ..whatsapp_rust::wacore::store::device::default_history_sync_config()
-            },
-        )
+        .with_history_sync_config(history_sync_config)
 }
 
 #[derive(Debug, Clone)]
@@ -7723,6 +7438,12 @@ struct HistorySyncPageResult {
     oldest_message_anchor: Option<(i64, String, bool)>,
     anchor_conversation: Option<String>,
     multiple_conversations: bool,
+}
+
+#[derive(Clone)]
+struct OfficialHistoryPage {
+    capture: crate::whatsapp_store::PendingOfficialRawCapture,
+    payload: Box<whatsapp_rust::wacore::types::events::LazyHistorySync>,
 }
 
 fn is_processed_history_delivery(
@@ -7912,7 +7633,11 @@ fn visible_connection_state(state: String, active_client: bool) -> String {
     }
 }
 
-fn send_client_readiness(supervisor_active: bool, receiver_active: bool, transport_connected: bool) -> Result<(), &'static str> {
+fn send_client_readiness(
+    supervisor_active: bool,
+    receiver_active: bool,
+    transport_connected: bool,
+) -> Result<(), &'static str> {
     if !supervisor_active {
         Err("supervisor_stopped")
     } else if !receiver_active {
@@ -8082,21 +7807,44 @@ pub(crate) fn start_outgoing_message_worker<R: tauri::Runtime + 'static>(app: Ap
         if !payload
             .get("writtenPredicates")
             .and_then(|value| value.as_array())
-            .is_some_and(|values| values.iter().any(|value| value.as_str() == Some("foundation:hasStatus")))
+            .is_some_and(|values| {
+                values
+                    .iter()
+                    .any(|value| value.as_str() == Some("foundation:hasStatus"))
+            })
         {
             return;
         }
-        let Some(service) = listener_app.try_state::<WhatsAppService>().map(|state| state.inner().clone()) else { return; };
-        let Some(executor) = listener_app.try_state::<DbExecutor>().map(|state| state.inner().clone()) else { return; };
+        let Some(service) = listener_app
+            .try_state::<WhatsAppService>()
+            .map(|state| state.inner().clone())
+        else {
+            return;
+        };
+        let Some(executor) = listener_app
+            .try_state::<DbExecutor>()
+            .map(|state| state.inner().clone())
+        else {
+            return;
+        };
         let app = listener_app.clone();
         tauri::async_runtime::spawn(async move {
             let inserted = {
-                let mut jobs = service.outgoing_message_jobs.lock().unwrap_or_else(|error| error.into_inner());
+                let mut jobs = service
+                    .outgoing_message_jobs
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
                 jobs.insert(iri.clone())
             };
-            if !inserted { return; }
+            if !inserted {
+                return;
+            }
             process_outgoing_whatsapp_message(&app, &service, &executor, &iri).await;
-            service.outgoing_message_jobs.lock().unwrap_or_else(|error| error.into_inner()).remove(&iri);
+            service
+                .outgoing_message_jobs
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&iri);
         });
     });
 }
@@ -8108,47 +7856,114 @@ async fn process_outgoing_whatsapp_message<R: tauri::Runtime>(
     message_iri: &str,
 ) {
     let lookup = message_iri.to_string();
-    let snapshot = executor.read(move |conn| {
-        let status = crate::owl::get_iri_property(conn, &lookup, "foundation:hasStatus").map_err(|e| e.to_string())?;
-        let conversation = crate::owl::get_iri_property(conn, &lookup, "foundation:whatsappMessageConversation").map_err(|e| e.to_string())?;
-        let key = crate::owl::get_literal_property(conn, &lookup, "foundation:whatsappMessageKey").map_err(|e| e.to_string())?;
-        let content = crate::owl::get_literal_property(conn, &lookup, "foundation:whatsappMessageContent").map_err(|e| e.to_string())?;
-        Ok((status, conversation, key, content))
-    }).await;
-    let Ok((Some(status), Some(conversation_iri), Some(message_key), Some(content))) = snapshot else { return; };
-    if status != WHATSAPP_OUTGOING_STATUS_SENDING { return; }
+    let snapshot = executor
+        .read(move |conn| {
+            let status = crate::owl::get_iri_property(conn, &lookup, "foundation:hasStatus")
+                .map_err(|e| e.to_string())?;
+            let conversation = crate::owl::get_iri_property(
+                conn,
+                &lookup,
+                "foundation:whatsappMessageConversation",
+            )
+            .map_err(|e| e.to_string())?;
+            let key =
+                crate::owl::get_literal_property(conn, &lookup, "foundation:whatsappMessageKey")
+                    .map_err(|e| e.to_string())?;
+            let content = crate::owl::get_literal_property(
+                conn,
+                &lookup,
+                "foundation:whatsappMessageContent",
+            )
+            .map_err(|e| e.to_string())?;
+            Ok((status, conversation, key, content))
+        })
+        .await;
+    let Ok((Some(status), Some(conversation_iri), Some(message_key), Some(content))) = snapshot
+    else {
+        return;
+    };
+    if status != WHATSAPP_OUTGOING_STATUS_SENDING {
+        return;
+    }
     let conversation = conversation_iri.clone();
-    let conversation_key = executor.read(move |conn| {
-        crate::owl::get_literal_property(conn, &conversation, "foundation:whatsappConversationKey")
-            .map_err(|e| e.to_string())?.ok_or_else(|| "WhatsApp conversation key missing".to_string())
-    }).await;
+    let conversation_key = executor
+        .read(move |conn| {
+            crate::owl::get_literal_property(
+                conn,
+                &conversation,
+                "foundation:whatsappConversationKey",
+            )
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "WhatsApp conversation key missing".to_string())
+        })
+        .await;
     let Ok(conversation_key) = conversation_key else {
-        let _ = crate::whatsapp_store::set_outgoing_whatsapp_message_status(executor, message_iri.to_string(), WHATSAPP_OUTGOING_STATUS_FAILED).await;
+        let _ = crate::whatsapp_store::set_outgoing_whatsapp_message_status(
+            executor,
+            message_iri.to_string(),
+            WHATSAPP_OUTGOING_STATUS_FAILED,
+        )
+        .await;
         return;
     };
     let Some(client) = service.connected_client() else {
-        let _ = crate::whatsapp_store::set_outgoing_whatsapp_message_status(executor, message_iri.to_string(), WHATSAPP_OUTGOING_STATUS_UNCONFIRMED).await;
+        let _ = crate::whatsapp_store::set_outgoing_whatsapp_message_status(
+            executor,
+            message_iri.to_string(),
+            WHATSAPP_OUTGOING_STATUS_UNCONFIRMED,
+        )
+        .await;
         return;
     };
     let Ok(destination) = whatsapp_rust::Jid::from_str(&conversation_key) else {
-        let _ = crate::whatsapp_store::set_outgoing_whatsapp_message_status(executor, message_iri.to_string(), WHATSAPP_OUTGOING_STATUS_FAILED).await;
+        let _ = crate::whatsapp_store::set_outgoing_whatsapp_message_status(
+            executor,
+            message_iri.to_string(),
+            WHATSAPP_OUTGOING_STATUS_FAILED,
+        )
+        .await;
         return;
     };
-    let Some(message_id) = message_key.split('|').next().filter(|value| !value.is_empty()) else { return; };
-    let send_result = client.send_message_with_options(
-        destination,
-        whatsapp_rust::waproto::whatsapp::Message::text(content),
-        whatsapp_rust::SendOptions::default().with_message_id(message_id),
-    ).await;
+    let Some(message_id) = message_key
+        .split('|')
+        .next()
+        .filter(|value| !value.is_empty())
+    else {
+        return;
+    };
+    let Ok(message_id) = whatsapp_rust::MessageId::new(message_id) else {
+        return;
+    };
+    let send_result = client
+        .send(whatsapp_rust::SendRequest::new(
+            &destination,
+            whatsapp_rust::waproto::whatsapp::Message::text(content),
+        ).with_options(
+            whatsapp_rust::SendOptions::default().with_message_id(message_id),
+        ))
+        .await;
     match send_result {
         Ok(_) => {
-            let _ = crate::whatsapp_store::set_outgoing_whatsapp_message_status(executor, message_iri.to_string(), WHATSAPP_OUTGOING_STATUS_SENT).await;
+            let _ = crate::whatsapp_store::set_outgoing_whatsapp_message_status(
+                executor,
+                message_iri.to_string(),
+                WHATSAPP_OUTGOING_STATUS_SENT,
+            )
+            .await;
         }
         Err(_) => {
             // An error can occur after the remote server accepted the stanza.
             // Keep it reconcilable and never resend automatically.
-            crate::diagnostics::log_backend("warn", "[whatsapp] outgoing transport outcome=unconfirmed");
-            let _ = crate::whatsapp_store::set_outgoing_whatsapp_message_status(executor, message_iri.to_string(), WHATSAPP_OUTGOING_STATUS_UNCONFIRMED).await;
+            crate::diagnostics::log_backend(
+                "warn",
+                "[whatsapp] outgoing transport outcome=unconfirmed",
+            );
+            let _ = crate::whatsapp_store::set_outgoing_whatsapp_message_status(
+                executor,
+                message_iri.to_string(),
+                WHATSAPP_OUTGOING_STATUS_UNCONFIRMED,
+            )
+            .await;
             let _ = app.emit("whatsapp:status", service.connection_status_snapshot());
         }
     }
@@ -8183,7 +7998,7 @@ struct ActiveBot {
     client: Arc<whatsapp_rust::Client>,
     finished: tokio::sync::watch::Receiver<bool>,
     receiver_finished: tokio::sync::watch::Receiver<bool>,
-    cancel_task: Option<tokio::task::JoinHandle<()>>,
+    cancel_task: Option<tokio::task::JoinHandle<whatsapp_rust::ShutdownReport>>,
     cancel_disconnect_finished: bool,
 }
 
@@ -8215,7 +8030,7 @@ impl ActiveBot {
         if !self.cancel_disconnect_finished {
             if self.cancel_task.is_none() {
                 let client = self.client.clone();
-                self.cancel_task = Some(tokio::spawn(async move { client.disconnect().await }));
+                self.cancel_task = Some(tokio::spawn(async move { client.shutdown().await }));
             }
             let result = self
                 .cancel_task
@@ -8223,7 +8038,10 @@ impl ActiveBot {
                 .expect("cancel task created")
                 .await;
             self.cancel_task = None;
-            result.map_err(|_| "O encerramento do cliente falhou".to_string())?;
+            let report = result.map_err(|_| "O encerramento do cliente falhou".to_string())?;
+            if !report.is_clean() {
+                return Err("O encerramento do cliente terminou com gravações ou drenagens pendentes".into());
+            }
             self.cancel_disconnect_finished = true;
         }
         wait_for_bot_shutdown(&mut self.finished, &mut self.receiver_finished).await
@@ -8234,7 +8052,13 @@ impl ActiveBot {
     }
 
     async fn shutdown(self) {
-        self.client.disconnect().await;
+        let report = self.client.shutdown().await;
+        if !report.is_clean() {
+            crate::commands::log_backend(
+                "warn",
+                "[whatsapp] client shutdown completed with pending drains or persistence failures",
+            );
+        }
         let mut finished = self.finished;
         while !*finished.borrow() {
             if finished.changed().await.is_err() {
@@ -8333,8 +8157,11 @@ fn request_whatsapp_group_title_sync(
                 if targets.is_empty() {
                     continue;
                 }
-                let jids = targets.iter().map(|(_, jid)| jid.clone()).collect();
-                match client.groups().batch_get_info(jids).await {
+                let jids = targets
+                    .iter()
+                    .map(|(_, jid)| jid.clone())
+                    .collect::<Vec<_>>();
+                match client.groups().fetch_metadata_batch(&jids).await {
                     Ok(results) => {
                         for result in results {
                             let Some((jid, subject)) =
@@ -8385,16 +8212,17 @@ fn request_whatsapp_group_title_sync(
 }
 
 fn whatsapp_group_title_from_result<E>(
-    result: Result<whatsapp_rust::BatchGroupResult, E>,
+    result: Result<whatsapp_rust::GroupMetadataResult, E>,
 ) -> Option<(String, String)> {
     match result.ok()? {
-        whatsapp_rust::BatchGroupResult::Full(metadata) => {
-            let subject = metadata.subject.trim();
+        whatsapp_rust::GroupLookupResult::Found(metadata) => {
+            let subject = metadata.subject.as_deref().unwrap_or_default().trim();
             (!subject.is_empty()).then(|| (metadata.id.to_string(), subject.to_string()))
         }
-        whatsapp_rust::BatchGroupResult::Truncated { .. }
-        | whatsapp_rust::BatchGroupResult::Forbidden(_)
-        | whatsapp_rust::BatchGroupResult::NotFound(_) => None,
+        whatsapp_rust::GroupLookupResult::Truncated { .. }
+        | whatsapp_rust::GroupLookupResult::Forbidden(_)
+        | whatsapp_rust::GroupLookupResult::NotFound(_) => None,
+        _ => None,
     }
 }
 
@@ -8427,7 +8255,11 @@ impl WhatsAppService {
         state.lifecycle_sequence = 0;
     }
 
-    async fn complete_client_attempt<F, Fut>(&self, attempt_id: &str, report: F) -> Result<bool, String>
+    async fn complete_client_attempt<F, Fut>(
+        &self,
+        attempt_id: &str,
+        report: F,
+    ) -> Result<bool, String>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<(), String>>,
@@ -8602,8 +8434,12 @@ impl WhatsAppService {
         self.reconcile_connection_snapshot(self.snapshot())
     }
 
-    fn reconcile_connection_snapshot(&self, mut snapshot: WhatsAppSessionSnapshot) -> WhatsAppSessionSnapshot {
-        snapshot.state = visible_connection_state(snapshot.state, self.connected_client().is_some());
+    fn reconcile_connection_snapshot(
+        &self,
+        mut snapshot: WhatsAppSessionSnapshot,
+    ) -> WhatsAppSessionSnapshot {
+        snapshot.state =
+            visible_connection_state(snapshot.state, self.connected_client().is_some());
         snapshot
     }
 
@@ -8617,7 +8453,9 @@ impl WhatsAppService {
     // @ac foundation:AcceptanceCriterion_1796655633315
     fn send_client(&self) -> Result<Arc<whatsapp_rust::Client>, &'static str> {
         let bot = self.bot.lock().unwrap_or_else(|error| error.into_inner());
-        let Some(active) = bot.as_ref() else { return Err("client_absent"); };
+        let Some(active) = bot.as_ref() else {
+            return Err("client_absent");
+        };
         send_client_readiness(
             !*active.finished.borrow(),
             !*active.receiver_finished.borrow(),
@@ -8898,10 +8736,20 @@ impl WhatsAppService {
         let raw_wake = self.raw_wake.clone();
         let event_raw_wake = raw_wake.clone();
         let history_cache_config = whatsapp_rust::cache_config::CacheConfig::default();
-        let backend = Arc::new(OntologyWhatsAppBackend::with_secret_policy(
+        let backend = OntologyWhatsAppBackend::with_secret_policy(
             executor.clone(),
             history_cache_config.msg_secret_policy,
-        ));
+        );
+        #[cfg(feature = "paired-journal-pilot")]
+        let (backend, paired_account) = match backend.with_paired_journal_scope().await {
+            Ok(bound) => bound,
+            Err(error) => {
+                self.connecting.store(false, Ordering::Release);
+                let _ = self.transition(&app, &executor, "error").await;
+                return Err(error);
+            }
+        };
+        let backend = Arc::new(backend);
         let qr_service = self.clone();
         let qr_attempt_id = attempt_id.clone();
         let qr_app = app.clone();
@@ -8916,9 +8764,19 @@ impl WhatsAppService {
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(history_sync_events.clone());
         let history_sync_events_for_handler = history_sync_events.clone();
+        let official_capture = crate::whatsapp_official_ingress::OfficialWhatsAppCapture::new(
+            executor.clone(),
+            self.raw_transform_wake.clone(),
+        );
+        #[cfg(feature = "paired-journal-pilot")]
+        let official_capture = official_capture.with_expected_account(paired_account);
+        let official_capture = Arc::new(official_capture);
+        let event_official_capture = official_capture.clone();
         let bot = Bot::builder()
             .with_cache_config(history_cache_config.clone())
             .with_backend_arc(backend.clone())
+            .with_inbound_durability_hook_arc(official_capture.clone())
+            .with_history_sync_durability_hook_arc(official_capture)
             .with_device_props(whatsapp_pairing_device_props())
             .on_qr_code(move |code, timeout| {
                 let service = qr_service.clone();
@@ -8942,11 +8800,14 @@ impl WhatsAppService {
                 let service = event_service.clone();
                 let app = event_app.clone();
                 let executor = event_executor.clone();
+                let official_capture = event_official_capture.clone();
                 let history_sync_events_for_handler = history_sync_events_for_handler.clone();
                 let event_raw_wake = event_raw_wake.clone();
                 let event_attempt_id = event_attempt_id.clone();
                 async move {
+                    official_capture.observe_authenticated_client(&client);
                     match &*event {
+                        #[cfg(any())]
                         Event::CriticalSyncProgress(progress) => {
                             crate::commands::log_backend("info", &format!("[whatsapp] critical_sync_progress {}", serde_json::json!({
                                 "lifecycleSequence": progress.lifecycle_sequence,
@@ -8955,6 +8816,7 @@ impl WhatsAppService {
                                 "iteration": progress.iteration,
                             })));
                         }
+                        #[cfg(any())]
                         Event::LifecycleWatchdog(marker) => {
                             crate::commands::log_backend("warn", &format!("[whatsapp] lifecycle_watchdog {}", serde_json::json!({
                                 "lifecycleSequence": marker.lifecycle_sequence,
@@ -8967,6 +8829,7 @@ impl WhatsAppService {
                                 "decision": "reconnect",
                             })));
                         }
+                        #[cfg(any())]
                         Event::LifecycleObservation(observation) => {
                             crate::commands::log_backend(
                                 "info",
@@ -8984,6 +8847,7 @@ impl WhatsAppService {
                                 })),
                             );
                         }
+                        #[cfg(any())]
                         Event::ReconnectProgress(progress) => {
                             let _transition = service.reconnect_transition.lock().await;
                             let (updated, needs_transition) = {
@@ -9027,11 +8891,11 @@ impl WhatsAppService {
                             // queries must wait for Event::Connected on the new socket.
                             let _ = service.transition(&app, &executor, "reconnecting").await;
                         }
-                        Event::Connected(connected) => {
+                        Event::Connected(_connected) => {
                             let _transition = service.reconnect_transition.lock().await;
                             {
                                 let mut state = service.state.lock().unwrap_or_else(|error| error.into_inner());
-                                if !accept_lifecycle_sequence(&mut state, &event_attempt_id, connected.lifecycle_sequence) { return; }
+                                if !is_current_attempt(&state, &event_attempt_id) { return; }
                                 if let Some(progress) = state.reconnect_progress.as_mut() {
                                     progress.stage = "connecting";
                                     progress.retry_in_ms = None;
@@ -9111,12 +8975,12 @@ impl WhatsAppService {
                                 multiple_conversations: false,
                             });
                         }
-                        Event::Disconnected(disconnected) => {
+                        Event::Disconnected(_disconnected) => {
                             crate::commands::log_backend("warn", &format!("[whatsapp] lifecycle stage=disconnected attempt={event_attempt_id} elapsed_ms={}", attempt_started.elapsed().as_millis()));
                             let _transition = service.reconnect_transition.lock().await;
                             {
                                 let mut state = service.state.lock().unwrap_or_else(|error| error.into_inner());
-                                if !accept_lifecycle_sequence(&mut state, &event_attempt_id, disconnected.lifecycle_sequence) { return; }
+                                if !is_current_attempt(&state, &event_attempt_id) { return; }
                             }
                             let current_state = service.snapshot().state;
                             if !may_reconnect_after_disconnect(&current_state) {
@@ -9187,7 +9051,7 @@ impl WhatsAppService {
                             if let whatsapp_rust::wacore::stanza::groups::GroupNotificationAction::Subject {
                                 subject,
                                 ..
-                            } = &update.action
+                            } = &*update.action
                             {
                                 let group_key = update.group_jid.to_string();
                                 let title = subject.clone();
@@ -9236,48 +9100,11 @@ impl WhatsAppService {
                             }
                         }
                         Event::Messages(batch) => {
-                            let messages = batch.iter().filter_map(normalize_live_message).collect::<Vec<_>>();
-                            let has_group_message = messages
-                                .iter()
-                                .any(|message| message.conversation_key.ends_with("@g.us"));
-                            let statuses = batch.iter().filter_map(normalize_live_status).collect::<Vec<_>>();
-                            let app = app.clone();
-                            let executor = executor.clone();
-                            let client = client.clone();
-                            tauri::async_runtime::spawn(async move {
-                                if let Err(error) = persist_and_queue_whatsapp_statuses(
-                                    &executor,
-                                    &client,
-                                    statuses,
-                                ).await {
-                                    crate::commands::log_backend("error", &format!("[whatsapp] status persistence failed: {error}"));
-                                    let _ = app.emit("whatsapp:status", serde_json::json!({ "state": "error" }));
-                                }
-                                match persist_and_queue_whatsapp_batch(
-                                    &executor,
-                                    &client,
-                                    Vec::new(),
-                                    messages,
-                                    None,
-                                    service.clone(),
-                                    #[cfg(test)] None,
-                                ).await {
-                                    Ok((persisted, media_failures, _, _)) if persisted > 0 => {
-                                        let _ = app.emit("whatsapp:messages-imported", serde_json::json!({ "persisted": persisted, "mediaFailures": media_failures, "source": "live" }));
-                                        if has_group_message {
-                                            request_whatsapp_group_title_sync(
-                                                service.clone(),
-                                                executor.clone(),
-                                                client.clone(),
-                                            );
-                                        }
-                                    }
-                                    Ok(_) => {}
-                                    Err(_) => {
-                                        let _ = app.emit("whatsapp:status", serde_json::json!({ "state": "error" }));
-                                    }
-                                }
-                            });
+                            let _ = batch;
+                            // The event is only a wake signal. The worker reads
+                            // and verifies the durable account-scoped RAW row;
+                            // it never depends on this in-memory batch surviving.
+                            event_raw_wake.notify_one();
                         }
                         _ => {}
                     }
@@ -9293,77 +9120,21 @@ impl WhatsAppService {
                 return Err(error);
             }
         };
-        let hook_result = (|| {
-            bot.client()
-                .set_history_notification_hook(Arc::new(HistoryNotificationPersistence {
-                    executor: executor.clone(),
-                    active_jobs: self.history_notification_jobs.clone(),
-                    raw_wake: raw_wake.clone(),
-                }))
-                .map_err(|error| error.to_string())?;
-            bot.client()
-                .set_isolated_replay_hook(Arc::new(WhatsAppInboundPersistence {
-                    executor: executor.clone(),
-                    service: self.detached_replay_service(),
-                    store: backend.clone(),
-                    secret_policy: history_cache_config.msg_secret_policy,
-                    #[cfg(test)]
-                    attachments_override: None,
-                }))
-                .map_err(|error| error.to_string())?;
-            bot.client()
-                .set_atomic_signal_store(backend.clone())
-                .map_err(|error| error.to_string())?;
-            Ok::<(), String>(())
-        })();
-        if let Err(error) = hook_result {
-            let _ = self.transition(&app, &executor, "error").await;
-            return Err(error);
-        }
         bot.client().set_skip_history_sync(false);
         if bot.client().skip_history_sync_enabled() {
             self.connecting.store(false, Ordering::Release);
             return Err("A importação de histórico não pode ser ignorada".into());
         }
         let history_client = bot.client();
-        let history_receiver = match history_client.subscribe_history_sync(8).await {
-            Ok(receiver) => receiver,
-            Err(error) => {
-                self.connecting.store(false, Ordering::Release);
-                let _ = self.transition(&app, &executor, "error").await;
-                return Err(format!(
-                    "Não foi possível iniciar o recebimento de histórico: {error}"
-                ));
-            }
-        };
-        let receiver_service = self.clone();
-        let receiver_attempt_id = attempt_id.clone();
-        let receiver_app = app.clone();
-        let receiver_executor = executor.clone();
-        let receiver_events = history_sync_events.clone();
         let (finished_tx, finished_rx) = tokio::sync::watch::channel(false);
-        spawn_protocol_key_recovery(
-            executor.clone(),
-            backend.clone(),
-            history_client.clone(),
-            raw_wake,
-            finished_rx.clone(),
-            self.inbound_recovery_running.clone(),
-            self.clone(),
-        );
-        spawn_raw_history_recovery(
-            executor.clone(),
-            backend.clone(),
-            history_client.clone(),
-            finished_rx.clone(),
-            self.raw_history_recovery_running.clone(),
-            self.raw_transform_wake.clone(),
-        );
         history_transform::spawn(
             app.clone(),
             executor.clone(),
             backend.clone(),
             history_client.clone(),
+            self.clone(),
+            history_sync_events.clone(),
+            history_cache_config.clone(),
             finished_rx.clone(),
             self.raw_transform_running.clone(),
             self.raw_transform_wake.clone(),
@@ -9378,45 +9149,11 @@ impl WhatsAppService {
         let mut receiver_finished = finished_rx.clone();
         let (receiver_done_tx, receiver_done_rx) = tokio::sync::watch::channel(false);
         tauri::async_runtime::spawn(async move {
-            loop {
-                match next_history_delivery(history_receiver.recv(), &mut receiver_finished).await {
-                    HistoryReceiverStep::Delivery(delivery) => {
-                        if !process_while_history_bot_active(
-                            handle_history_delivery(
-                                delivery,
-                                receiver_service.clone(),
-                                receiver_app.clone(),
-                                receiver_executor.clone(),
-                                history_client.clone(),
-                                receiver_events.clone(),
-                                history_cache_config.clone(),
-                            ),
-                            &mut receiver_finished,
-                        )
-                        .await
-                        {
-                            break;
-                        }
-                    }
-                    HistoryReceiverStep::Closed => {
-                        let _transition = receiver_service.reconnect_transition.lock().await;
-                        if !*receiver_finished.borrow()
-                            && !receiver_service.connecting.load(Ordering::Acquire)
-                            && is_current_attempt(&receiver_service.state.lock().unwrap_or_else(|e| e.into_inner()), &receiver_attempt_id)
-                        {
-                            let mut snapshot = receiver_service.snapshot().history_sync;
-                            snapshot.state = "error".into();
-                            receiver_service.set_history_sync(snapshot.clone());
-                            let _ = persist_history_sync(&receiver_executor, &snapshot).await;
-                            let _ = receiver_app.emit("whatsapp:history-sync", snapshot);
-                            crate::commands::log_backend("error", "[whatsapp] history receiver closed unexpectedly; recovery remains inconclusive");
-                        }
-                        break;
-                    }
-                    HistoryReceiverStep::Stopped => break,
+            while !*receiver_finished.borrow() {
+                if receiver_finished.changed().await.is_err() {
+                    break;
                 }
             }
-            crate::commands::log_backend("warn", "[whatsapp] history delivery receiver closed");
             let _ = receiver_done_tx.send(true);
         });
         let handle = bot.spawn();
@@ -9444,9 +9181,14 @@ impl WhatsAppService {
         tauri::async_runtime::spawn(async move {
             handle.await;
             let _ = finished_tx.send(true);
-            if let Err(error) = monitor_service.complete_client_attempt(&monitor_attempt_id, || async {
-                monitor_service.transition(&monitor_app, &monitor_executor, "error").await
-            }).await {
+            if let Err(error) = monitor_service
+                .complete_client_attempt(&monitor_attempt_id, || async {
+                    monitor_service
+                        .transition(&monitor_app, &monitor_executor, "error")
+                        .await
+                })
+                .await
+            {
                 crate::commands::log_backend(
                     "error",
                     &format!("[whatsapp] could not persist client task failure: {error}"),
@@ -9644,16 +9386,16 @@ impl WhatsAppService {
     }
 }
 
-async fn handle_history_delivery(
-    delivery: whatsapp_rust::history_sync::HistorySyncDelivery,
+async fn handle_official_history_page(
+    page: OfficialHistoryPage,
     service: WhatsAppService,
     app: AppHandle,
     executor: DbExecutor,
     client: Arc<whatsapp_rust::Client>,
     history_sync_events_for_handler: tokio::sync::broadcast::Sender<HistorySyncPageResult>,
     history_cache_config: whatsapp_rust::cache_config::CacheConfig,
-) {
-    let payload = Box::new(delivery.payload().clone());
+) -> bool {
+    let payload = page.payload.clone();
     let observed_sync_type = payload.sync_type();
     let observed_chunk_order = payload.chunk_order();
     let provider_progress = payload.progress();
@@ -9813,8 +9555,8 @@ async fn handle_history_delivery(
         let finalizer_executor = executor.clone();
         let mut page_accounting = HistoryPageAccounting::default();
         let mut page_batch_index = 0usize;
-        let settlement = process_history_delivery_page_staged(
-          delivery,
+        let settlement = process_official_history_page_staged_at(
+          page.clone(),
           page_telemetry.clone(),
           executor.clone(),
           async |mut receiver| {
@@ -10165,8 +9907,22 @@ async fn handle_history_delivery(
             },
             _ => ("unknown", None),
         };
-        let settlement_status = match &settlement { Ok(true) => "ack_sent_to_transport", Ok(false) => "rejected", Err(_) => "transport_or_decision_uncertain" };
-        let persistence_status = if page_accounting.failed_batches > 0 { "failed" } else { match &settlement { Ok(true) => "confirmed_before_ack", Ok(false) => "not_confirmed", Err(_) => "unknown" } };
+        // The official hook owns protocol receipts. This worker reports only
+        // local durable processing; it cannot claim or infer a transport ACK.
+        let settlement_status = match &settlement {
+            Ok(true) => "local_raw_capture_settled",
+            Ok(false) => "local_raw_capture_pending",
+            Err(_) => "local_raw_capture_settlement_unknown",
+        };
+        let persistence_status = if page_accounting.failed_batches > 0 {
+            "failed"
+        } else {
+            match &settlement {
+                Ok(true) => "local_processing_persisted",
+                Ok(false) => "local_processing_incomplete",
+                Err(_) => "local_processing_unknown",
+            }
+        };
         crate::commands::log_backend("info", &history_observation_line(&page_telemetry.trace, observed_sync_type, observed_chunk_order, provider_progress, &parse_stats, chunk_total, &page_accounting, persistence_status, settlement_status, correlation, correlation_lookup_us));
         if request_id.is_some() {
             let _ = history_sync_events.send(HistorySyncPageResult {
@@ -10180,7 +9936,8 @@ async fn handle_history_delivery(
                 multiple_conversations,
             });
         }
-    }.await;
+        matches!(settlement, Ok(true))
+    }.await
 }
 
 async fn run_raw_history_recovery(
@@ -10277,7 +10034,12 @@ async fn run_raw_history_recovery(
             retry_first = !retry_first;
             next_retry_at = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
         }
-        crate::commands::log_backend("info", &format!("[whatsapp] RAW history recovery pass: sent={sent} waiting_or_inconclusive={pending}"));
+        crate::commands::log_backend(
+            "info",
+            &format!(
+                "[whatsapp] RAW history recovery pass: sent={sent} waiting_or_inconclusive={pending}"
+            ),
+        );
         tokio::select! {
             _ = tokio::time::sleep_until(next_retry_at) => {},
             _ = wake.recv() => {},
@@ -10439,7 +10201,7 @@ fn spawn_whatsapp_history_recovery(
                         let jitter = Uuid::new_v4().as_u128() as u16;
                         let mut prepared = Err(crate::whatsapp_store::HISTORY_REQUEST_ID_COLLISION.to_string());
                         for _ in 0..8 {
-                            prepared = crate::whatsapp_store::prepare_history_retry(&executor, point.conversation_key.clone(), request_iri.clone(), pending.clone(), client.generate_message_id(), jitter).await;
+                            prepared = crate::whatsapp_store::prepare_history_retry(&executor, point.conversation_key.clone(), request_iri.clone(), pending.clone(), client.generate_message_id().to_string(), jitter).await;
                             if !matches!(&prepared, Err(error) if error == crate::whatsapp_store::HISTORY_REQUEST_ID_COLLISION) { break; }
                         }
                         match prepared {
@@ -10453,7 +10215,7 @@ fn spawn_whatsapp_history_recovery(
                 if let Some(send) = send {
                     if Jid::from_str(&point.conversation_key).is_err() { unanswered_history_page = true; continue; }
                     let admitted = match send {
-                        HistoryScheduledSend::Initial => admit_history_request(&executor, &point.conversation_key, pending.clone(), &mut || client.generate_message_id(), true).await.map(|id| (id, None)),
+                        HistoryScheduledSend::Initial => admit_history_request(&executor, &point.conversation_key, pending.clone(), &mut || client.generate_message_id().to_string(), true).await.map(|id| (id, None)),
                         HistoryScheduledSend::Retry { attempt_iri, id } => {
                             crate::whatsapp_store::mark_history_retry_sending(&executor, point.conversation_key.clone(), pending.clone(), attempt_iri.clone(), id.clone()).await.map(|()| (id, Some(attempt_iri)))
                         },
@@ -10508,7 +10270,11 @@ fn spawn_whatsapp_history_recovery(
                     let anchor = crate::whatsapp_store::stable_iri("HistoryAnchorLog", &format!("{}:{}:{}", pending.message_id, pending.timestamp_ms, pending.from_me));
                     let request = crate::whatsapp_store::stable_iri("HistoryRequestLog", &request_id);
                     if let Some(attempt) = &attempt { crate::commands::log_backend("info", &format!("[whatsapp] history_retry_send phase=admitted attempt={} request={} anchor={}", attempt, request, anchor)); }
-                    let sent = client.fetch_message_history_with_id(&jid, &point.oldest_message_id, point.oldest_message_from_me, point.oldest_message_timestamp_ms, HISTORY_RECOVERY_PAGE_SIZE, &request_id).await
+                    let request_id_typed = match whatsapp_rust::MessageId::new(&request_id) {
+                        Ok(id) => id,
+                        Err(_) => { crate::commands::log_backend("warn", "[whatsapp] invalid history request identifier; conversation remains inconclusive"); break; }
+                    };
+                    let sent = client.fetch_message_history_with_id(&jid, &point.oldest_message_id, point.oldest_message_from_me, point.oldest_message_timestamp_ms, HISTORY_RECOVERY_PAGE_SIZE, &request_id_typed).await
                         .map(|()| request_id.clone()).map_err(|_| "History request delivery is uncertain; durable reservation retained".to_string());
                     if let Some(attempt) = &attempt { crate::commands::log_backend(if sent.is_ok() { "info" } else { "warn" }, &format!("[whatsapp] history_retry_send phase={} attempt={} request={} anchor={}", if sent.is_ok() { "transport_returned" } else { "transport_error" }, attempt, request, anchor)); }
                     let _request_id = match sent {
@@ -10784,7 +10550,12 @@ fn spawn_whatsapp_reimport_worker(
                     }
                 };
                 if let Some(reference) = page.blocked_by {
-                    crate::commands::log_backend("warn", &format!("[whatsapp] Status migration safely retained legacy wrapper due to reference {reference}"));
+                    crate::commands::log_backend(
+                        "warn",
+                        &format!(
+                            "[whatsapp] Status migration safely retained legacy wrapper due to reference {reference}"
+                        ),
+                    );
                     break;
                 }
                 if page.converted > 0 {
@@ -10846,7 +10617,9 @@ fn spawn_whatsapp_reimport_worker(
                         Err(error) => {
                             crate::commands::log_backend(
                                 "warn",
-                                &format!("[whatsapp] raw media retry failed; item remains queued: {error}"),
+                                &format!(
+                                    "[whatsapp] raw media retry failed; item remains queued: {error}"
+                                ),
                             );
                             excluded_targets.insert(point.target_message_iri);
                             transient_failure = true;
@@ -10868,7 +10641,9 @@ fn spawn_whatsapp_reimport_worker(
                         {
                             crate::commands::log_backend(
                                 "error",
-                                &format!("[whatsapp] could not record unavailable message reimport: {error}"),
+                                &format!(
+                                    "[whatsapp] could not record unavailable message reimport: {error}"
+                                ),
                             );
                         }
                     }
@@ -11650,7 +11425,7 @@ pub async fn whatsapp__reimport_message(
                 "state": "retry_pending_no_response",
                 "messageIri": point.target_message_iri
             })
-            .to_string())
+            .to_string());
         }
     };
     if !response.succeeded {
@@ -11865,38 +11640,62 @@ pub async fn whatsapp__send_text(
         return Err("Escreva uma mensagem antes de enviar.".into());
     }
     let lookup_iri = conversation_iri.clone();
-    let conversation_key = executor.read(move |conn| {
-        crate::owl::with_read_snapshot(conn, |conn, snapshot_tx| {
-            let types = crate::owl::get_property_values_page(
-                conn, &lookup_iri, "rdf:type", 8, snapshot_tx, None,
-            )?;
-            if !types.items.iter().any(|value| value.object.as_iri() == Some("foundation:WhatsAppConversation")) {
-                return Err("O destino não é uma conversa do WhatsApp.".into());
-            }
-            let key = crate::owl::get_property_values_page(
-                conn, &lookup_iri, "foundation:whatsappConversationKey", 2, snapshot_tx, None,
-            )?;
-            if key.has_more || key.items.len() != 1 {
-                return Err("Não foi possível identificar o destino desta conversa.".into());
-            }
-            key.items[0].object.as_literal()
-                .filter(|value| !value.trim().is_empty())
-                .ok_or_else(|| "Esta conversa não tem um identificador de destino válido.".into())
-        })
-    }).await?;
+    let conversation_key =
+        executor
+            .read(move |conn| {
+                crate::owl::with_read_snapshot(conn, |conn, snapshot_tx| {
+                    let types = crate::owl::get_property_values_page(
+                        conn,
+                        &lookup_iri,
+                        "rdf:type",
+                        8,
+                        snapshot_tx,
+                        None,
+                    )?;
+                    if !types.items.iter().any(|value| {
+                        value.object.as_iri() == Some("foundation:WhatsAppConversation")
+                    }) {
+                        return Err("O destino não é uma conversa do WhatsApp.".into());
+                    }
+                    let key = crate::owl::get_property_values_page(
+                        conn,
+                        &lookup_iri,
+                        "foundation:whatsappConversationKey",
+                        2,
+                        snapshot_tx,
+                        None,
+                    )?;
+                    if key.has_more || key.items.len() != 1 {
+                        return Err("Não foi possível identificar o destino desta conversa.".into());
+                    }
+                    key.items[0]
+                        .object
+                        .as_literal()
+                        .filter(|value| !value.trim().is_empty())
+                        .ok_or_else(|| {
+                            "Esta conversa não tem um identificador de destino válido.".into()
+                        })
+                })
+            })
+            .await?;
     if conversation_key == "status@broadcast" || conversation_key.ends_with("@broadcast") {
         return Err("Não é possível enviar mensagens para Status do WhatsApp.".into());
     }
     let client = service.send_client().map_err(|reason| {
-        crate::diagnostics::log_backend("warn", &format!("[whatsapp] send readiness rejected reason={reason}"));
+        crate::diagnostics::log_backend(
+            "warn",
+            &format!("[whatsapp] send readiness rejected reason={reason}"),
+        );
         "O WhatsApp não está conectado. Reconecte para enviar mensagens.".to_string()
     })?;
     let message_sender_key = client
         .pn()
         .or_else(|| client.lid())
         .map(|jid| jid.to_string())
-        .ok_or_else(|| "Não foi possível identificar a conta conectada para o envio.".to_string())?;
-    let message_id = client.generate_message_id();
+        .ok_or_else(|| {
+            "Não foi possível identificar a conta conectada para o envio.".to_string()
+        })?;
+    let message_id = client.generate_message_id().to_string();
     crate::whatsapp_store::persist_outgoing_whatsapp_text(
         executor.inner(),
         conversation_iri,
@@ -11915,9 +11714,11 @@ pub async fn whatsapp__cancel_connect_attempt(
     service: State<'_, WhatsAppService>,
     executor: State<'_, DbExecutor>,
 ) -> Result<String, String> {
-    let snapshot = service.cancel_connect_attempt(app, executor.inner().clone()).await?;
+    let snapshot = service
+        .cancel_connect_attempt(app, executor.inner().clone())
+        .await?;
     serde_json::to_string(&service.reconcile_connection_snapshot(snapshot))
-    .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -12000,7 +11801,7 @@ fn normalize_live_message(
         payload_type,
         extraction_status,
         raw_payload: Some(raw_payload),
-        timestamp_seconds: inbound.info.timestamp.timestamp(),
+        timestamp_seconds: inbound.info.timestamp.as_secs(),
         media_type,
         media,
         origin: if inbound.info.is_offline {
@@ -12061,7 +11862,7 @@ fn normalize_live_status(
         content,
         payload_type,
         raw_payload: Some(source_message.encode_to_vec()),
-        timestamp_seconds: inbound.info.timestamp.timestamp(),
+        timestamp_seconds: inbound.info.timestamp.as_secs(),
         media_type,
         media,
     })
@@ -12069,6 +11870,412 @@ fn normalize_live_status(
 
 fn is_whatsapp_status_feed(chat: &str) -> bool {
     chat == "status@broadcast"
+}
+
+fn official_history_payload(
+    compressed: bytes::Bytes,
+    header: &crate::whatsapp_store::RawHistoryHeader,
+) -> Result<Box<whatsapp_rust::wacore::types::events::LazyHistorySync>, String> {
+    use std::io::Read as _;
+    let sync_type = header
+        .history_sync_type
+        .ok_or("Official history sync type missing")?;
+    let mut decoder = flate2::read::ZlibDecoder::new(compressed.as_ref());
+    let mut decompressed_size = 0usize;
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let read = decoder
+            .read(&mut buffer)
+            .map_err(|_| "Official history chunk decompression failed")?;
+        if read == 0 {
+            break;
+        }
+        decompressed_size = decompressed_size
+            .checked_add(read)
+            .filter(|size| *size <= 64 * 1024 * 1024)
+            .ok_or("Official history chunk exceeds decompression limit")?;
+    }
+    if decompressed_size == 0 {
+        return Err("Official history chunk is empty".into());
+    }
+    Ok(Box::new(
+        whatsapp_rust::wacore::types::events::LazyHistorySync::new(
+            compressed,
+            decompressed_size,
+            sync_type,
+            header.history_chunk_order,
+            header.history_progress,
+        )
+        .with_peer_data_request_session_id(header.history_request_id.clone()),
+    ))
+}
+
+async fn process_official_live_capture(
+    executor: &DbExecutor,
+    capture: crate::whatsapp_store::PendingOfficialRawCapture,
+    payload: bytes::Bytes,
+) -> Option<bool> {
+    use whatsapp_rust::{prelude::MessageExt, waproto::{protobuf::Message as _, whatsapp as wa}};
+            let source = match wa::Message::decode_from_slice(&payload) {
+                Ok(message) => message,
+                Err(_) => {
+                    crate::commands::log_backend(
+                        "warn",
+                        "[whatsapp] official RAW recovery deferred reason=protobuf_invalid",
+                    );
+                    return None;
+                }
+            };
+            let (Some(chat), Some(message_id), Some(sender), Some(from_me), Some(timestamp_ms)) = (
+                capture.header.chat_key.clone(),
+                capture.header.message_id.clone(),
+                capture.header.participant.clone(),
+                capture.header.from_me,
+                capture.header.timestamp_ms,
+            ) else {
+                crate::commands::log_backend(
+                    "warn",
+                    "[whatsapp] official RAW recovery deferred reason=header_incomplete",
+                );
+                return None;
+            };
+            let is_status = capture.kind == "official_status_capture";
+            if is_status
+                != (capture.header.is_status_stanza == Some(true) || is_whatsapp_status_feed(&chat))
+            {
+                crate::commands::log_backend(
+                    "warn",
+                    "[whatsapp] official RAW recovery deferred reason=feed_kind_conflict",
+                );
+                return None;
+            }
+            let Some(timestamp) = chrono::DateTime::from_timestamp_millis(timestamp_ms) else {
+                crate::commands::log_backend(
+                    "warn",
+                    "[whatsapp] official RAW recovery deferred reason=timestamp_invalid",
+                );
+                return None;
+            };
+            let sender_identity = capture
+                .header
+                .sender_alt
+                .clone()
+                .unwrap_or_else(|| sender.clone());
+            let base = source.get_base_message();
+            if is_status {
+                if !is_whatsapp_status_feed(&chat) {
+                    crate::commands::log_backend(
+                        "warn",
+                        "[whatsapp] official RAW recovery deferred reason=status_feed_unexpected",
+                    );
+                    return None;
+                }
+                let payload_type = message_payload_type(&source);
+                let media = media_source(base);
+                let status = IncomingWhatsAppStatus {
+                    status_key: format!("{message_id}|{sender_identity}"),
+                    author_identity: sender_identity,
+                    author_name: capture
+                        .header
+                        .push_name
+                        .clone()
+                        .filter(|name| !name.trim().is_empty()),
+                    author_is_self: from_me,
+                    content: base
+                        .text_content()
+                        .or_else(|| base.get_caption())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| structured_message_text(base)),
+                    payload_type,
+                    raw_payload: Some(payload.to_vec()),
+                    timestamp_seconds: timestamp.timestamp(),
+                    media_type: media_type(base, media.as_ref()),
+                    media,
+                };
+                if let Err(_) = crate::whatsapp_store::persist_official_raw_status(
+                    executor,
+                    capture.event.clone(),
+                    capture.scope.clone(),
+                    capture.identity.clone(),
+                    capture.proof.clone(),
+                    status,
+                )
+                .await
+                {
+                    crate::commands::log_backend(
+                        "warn",
+                        "[whatsapp] official status RAW recovery deferred reason=semantic_write_failed",
+                    );
+                    return None;
+                }
+                return Some(false);
+            }
+            if capture.kind != "official_inbound_capture" {
+                return None;
+            }
+            let is_group = capture
+                .header
+                .is_group
+                .unwrap_or_else(|| chat.ends_with("@g.us"));
+            let recipient_is_conversation = is_group || chat.ends_with("@g.us");
+            let recipient_is_self = !recipient_is_conversation && !from_me;
+            let recipient_identity = if recipient_is_conversation {
+                chat.clone()
+            } else if recipient_is_self {
+                "self".to_owned()
+            } else {
+                capture
+                    .header
+                    .recipient
+                    .clone()
+                    .unwrap_or_else(|| chat.clone())
+            };
+            let payload_type = message_payload_type(base);
+            let media = media_source(base);
+            let media_type = media_type(base, media.as_ref());
+            let content = base
+                .text_content()
+                .or_else(|| base.get_caption())
+                .map(str::to_owned)
+                .unwrap_or_else(|| structured_message_text(base));
+            let extraction_status =
+                message_extraction_status(&payload_type, &content, media.as_ref());
+            if !can_persist_inbound_content(&extraction_status) {
+                crate::commands::log_backend(
+                    "warn",
+                    "[whatsapp] official RAW recovery deferred reason=semantics_unclassified",
+                );
+                return None;
+            }
+            let sender_name = capture
+                .header
+                .push_name
+                .clone()
+                .filter(|name| !name.trim().is_empty());
+            let message = IncomingWhatsAppMessage {
+                conversation_key: chat.clone(),
+                conversation_name: (!recipient_is_conversation && !from_me)
+                    .then(|| sender_name.clone())
+                    .flatten(),
+                message_key: format!("{message_id}|{sender}|{from_me}"),
+                sender,
+                sender_identity,
+                sender_name,
+                sender_is_self: from_me,
+                direction_observed: None,
+                recipient_identity,
+                recipient_name: None,
+                recipient_is_self,
+                recipient_is_conversation,
+                content,
+                payload_type,
+                extraction_status,
+                raw_payload: Some(payload.to_vec()),
+                timestamp_seconds: timestamp.timestamp(),
+                media_type,
+                media,
+                origin: "live",
+            };
+            if crate::whatsapp_store::persist_official_raw_message(
+                executor,
+                capture.event.clone(),
+                capture.scope.clone(),
+                capture.identity.clone(),
+                capture.proof.clone(),
+                message,
+                capture.header.ephemeral_expiration_seconds,
+            )
+            .await
+            .is_err()
+            {
+                crate::commands::log_backend(
+                    "warn",
+                    "[whatsapp] official RAW recovery deferred reason=semantic_write_failed",
+                );
+                return None;
+            }
+            Some(true)
+}
+
+#[cfg(feature = "synthetic-harness")]
+pub(crate) async fn synthetic_consume_official_live(executor: &DbExecutor, scope: String) -> Result<usize, String> {
+    let mut cursor = None;
+    let mut completed = 0;
+    loop {
+        let (page, next) = crate::whatsapp_store::pending_official_raw_captures(executor, scope.clone(), cursor, 32).await?;
+        for capture in page {
+            if !matches!(capture.kind.as_str(), "official_inbound_capture" | "official_status_capture") { continue; }
+            let (payload, _lease, _file) = crate::whatsapp_store::load_history_provenance_block(&capture.proof).await?;
+            if process_official_live_capture(executor, capture, payload).await.is_some() { completed += 1; }
+        }
+        match next { Some(value) => cursor = Some(value), None => break }
+    }
+    Ok(completed)
+}
+
+async fn process_pending_official_raw_captures(
+    executor: &DbExecutor,
+    client: &Arc<whatsapp_rust::Client>,
+    app: &AppHandle,
+    scope: &str,
+    service: &WhatsAppService,
+    history_sync_events: &tokio::sync::broadcast::Sender<HistorySyncPageResult>,
+    history_cache_config: &whatsapp_rust::cache_config::CacheConfig,
+) -> Result<bool, String> {
+    use whatsapp_rust::{
+        prelude::MessageExt,
+        waproto::{protobuf::Message as _, whatsapp as wa},
+    };
+
+    let account = client
+        .pn()
+        .and_then(normalized_phone_from_pn_jid)
+        .ok_or("Authenticated WhatsApp account unavailable")?;
+    let active_scope =
+        crate::whatsapp_store::ensure_whatsapp_import_scope(executor, &account).await?;
+    if active_scope != scope {
+        return Err("Official RAW recovery account scope changed".into());
+    }
+
+    let mut cursor = None;
+    let mut did_work = false;
+    loop {
+        let (page, next) = crate::whatsapp_store::pending_official_raw_captures(
+            executor,
+            scope.to_owned(),
+            cursor,
+            32,
+        )
+        .await?;
+        for capture in page {
+            let (payload, _lease, _file) =
+                match crate::whatsapp_store::load_history_provenance_block(&capture.proof).await {
+                    Ok(block) => block,
+                    Err(_) => {
+                        crate::commands::log_backend(
+                            "warn",
+                            "[whatsapp] official RAW recovery deferred reason=provenance_unavailable",
+                        );
+                        continue;
+                    }
+                };
+            if capture.kind == "official_history_notification" {
+                if crate::whatsapp_store::validate_official_raw_capture_pending(
+                    executor,
+                    capture.event.clone(),
+                    capture.scope.clone(),
+                    capture.kind.clone(),
+                    capture.identity.clone(),
+                    capture.proof.clone(),
+                )
+                .await
+                .is_err()
+                {
+                    crate::commands::log_backend(
+                        "warn",
+                        "[whatsapp] official RAW recovery deferred reason=notification_provenance_changed",
+                    );
+                    continue;
+                }
+                let (Some(chat), Some(sender), Some(id)) = (
+                    capture.header.chat_key.clone(),
+                    capture.header.participant.clone(),
+                    capture.header.message_id.clone(),
+                ) else {
+                    crate::commands::log_backend(
+                        "warn",
+                        "[whatsapp] official RAW recovery deferred reason=notification_identity_incomplete",
+                    );
+                    continue;
+                };
+                let key = whatsapp_rust::HistorySyncKey::new(chat, sender, id);
+                if client
+                    .replay_history_sync_notification(&key, &payload)
+                    .await
+                    .is_err()
+                {
+                    crate::commands::log_backend(
+                        "warn",
+                        "[whatsapp] official RAW recovery deferred reason=notification_replay_incomplete",
+                    );
+                    continue;
+                }
+                if crate::whatsapp_store::finish_official_raw_capture(
+                    executor,
+                    capture.event,
+                    capture.scope,
+                    capture.kind,
+                    capture.identity,
+                    capture.proof,
+                    Vec::new(),
+                )
+                .await
+                .is_ok()
+                {
+                    did_work = true;
+                }
+                continue;
+            }
+            if capture.kind == "official_history_chunk" {
+                if crate::whatsapp_store::validate_official_raw_capture_pending(
+                    executor,
+                    capture.event.clone(),
+                    capture.scope.clone(),
+                    capture.kind.clone(),
+                    capture.identity.clone(),
+                    capture.proof.clone(),
+                )
+                .await
+                .is_err()
+                {
+                    crate::commands::log_backend(
+                        "warn",
+                        "[whatsapp] official RAW recovery deferred reason=scope_or_provenance_changed",
+                    );
+                    continue;
+                }
+                let lazy_payload = match official_history_payload(payload, &capture.header) {
+                    Ok(payload) => payload,
+                    Err(_) => {
+                        crate::commands::log_backend(
+                            "warn",
+                            "[whatsapp] official RAW recovery deferred reason=history_chunk_invalid",
+                        );
+                        continue;
+                    }
+                };
+                let page = OfficialHistoryPage {
+                    capture,
+                    payload: lazy_payload,
+                };
+                let settled = handle_official_history_page(
+                    page,
+                    service.clone(),
+                    app.clone(),
+                    executor.clone(),
+                    client.clone(),
+                    history_sync_events.clone(),
+                    history_cache_config.clone(),
+                )
+                .await;
+                did_work |= settled;
+                continue;
+            }
+            let Some(is_message) = process_official_live_capture(executor, capture, payload).await else { continue };
+            did_work = true;
+            if !is_message { continue; }
+            let _ = app.emit(
+                "whatsapp:messages-imported",
+                serde_json::json!({
+                    "persisted": 1,
+                    "source": "live"
+                }),
+            );
+        }
+        let Some(next) = next else { break };
+        cursor = Some(next);
+    }
+    Ok(did_work)
 }
 
 fn stream_history(
@@ -12492,7 +12699,9 @@ fn audio_sticker_parts(
         .and_then(|wrapper| wrapper.message.as_option())
         .and_then(|inner| inner.sticker_message.as_option())
         .or_else(|| message.sticker_message.as_option())?;
-    let Audio::AudioMessage(audio) = sticker.audio.as_ref()?;
+    let Audio::AudioMessage(audio) = sticker.audio.as_ref()? else {
+        return None;
+    };
     Some((sticker, audio.as_ref()))
 }
 
@@ -12520,6 +12729,7 @@ async fn persist_and_queue_whatsapp_batch(
 }
 
 enum GuardedInboundContext {
+    #[cfg(any())]
     Signal(whatsapp_rust::types::durability_hook::ReplayDomainContext),
     Bot(crate::whatsapp_store::BotDomainContext),
 }
@@ -12564,6 +12774,7 @@ async fn persist_and_queue_whatsapp_batch_inner(
             return Err("Guarded inbound replay requires one message".into());
         }
         match context {
+            #[cfg(any())]
             GuardedInboundContext::Signal(context) => {
                 crate::whatsapp_store::persist_whatsapp_message_with_inbound_baseline(
                     executor,
@@ -12740,9 +12951,9 @@ async fn persist_and_queue_whatsapp_batch_inner(
                                 crate::commands::log_backend(
                                     "error",
                                     &format!(
-                                "[whatsapp] failed to persist media for message {}: {error}",
-                                message.message_key
-                            ),
+                                        "[whatsapp] failed to persist media for message {}: {error}",
+                                        message.message_key
+                                    ),
                                 );
                             }
                         }
@@ -12754,9 +12965,11 @@ async fn persist_and_queue_whatsapp_batch_inner(
                             set_whatsapp_media_status(&media_executor, &message, media_status).await
                         {
                             crate::commands::log_backend(
-                        "error",
-                        &format!("[whatsapp] failed to mark media download status: {status_error}"),
-                    );
+                                "error",
+                                &format!(
+                                    "[whatsapp] failed to mark media download status: {status_error}"
+                                ),
+                            );
                         }
                         crate::commands::log_backend(
                             "error",
@@ -12789,7 +13002,9 @@ async fn persist_and_queue_whatsapp_batch_inner(
             if media_failures > 0 {
                 crate::commands::log_backend(
                     "info",
-                    &format!("[whatsapp] async media phase completed with {media_failures} retryable failures"),
+                    &format!(
+                        "[whatsapp] async media phase completed with {media_failures} retryable failures"
+                    ),
                 );
                 let history_sync_events = service
                     .history_sync_events
@@ -12849,15 +13064,15 @@ where
     };
     observe("response", outcome);
     let direct_path = match response? {
-        MediaRetryResult::Success { direct_path } => direct_path,
+        MediaRetryResult::Success { direct_path, .. } => direct_path,
         MediaRetryResult::NotFound => {
-            return Err("media_retry_not_found: WhatsApp não encontrou a mídia".into())
+            return Err("media_retry_not_found: WhatsApp não encontrou a mídia".into());
         }
         MediaRetryResult::DecryptionError => {
-            return Err("media_retry_decryption_error: chave recusada pelo WhatsApp".into())
+            return Err("media_retry_decryption_error: chave recusada pelo WhatsApp".into());
         }
         MediaRetryResult::GeneralError => {
-            return Err(format!("media_retry_http_403: {original_error}"))
+            return Err(format!("media_retry_http_403: {original_error}"));
         }
     };
     observe("downloading", "");
@@ -12920,15 +13135,24 @@ async fn download_media_with_reupload(
             } else {
                 None
             };
+            let message_id = whatsapp_rust::MessageId::new(message_id)
+                .map_err(|_| format!("media_retry_key_missing: {original_error}"))?;
+            let target = whatsapp_rust::MessageRef::new(
+                &chat_jid,
+                message_id,
+                participant.as_ref(),
+                from_me,
+            )
+            .map_err(|_| format!("media_retry_key_missing: {original_error}"))?;
+            let media_key: &[u8; 32] = media_key
+                .try_into()
+                .map_err(|_| format!("media_retry_key_missing: {original_error}"))?;
             observe("requesting", "");
             client
                 .media_reupload()
                 .request(&MediaReuploadRequest {
-                    msg_id: message_id,
-                    chat_jid: &chat_jid,
+                    target,
                     media_key,
-                    is_from_me: from_me,
-                    participant: participant.as_ref(),
                 })
                 .await
                 .map_err(map_media_reupload_error)
@@ -12952,9 +13176,13 @@ async fn download_media_with_reupload(
                 file_enc_sha256,
                 file_length,
                 downloadable.app_info(),
-            );
+            )
+            .map_err(|error| format!("media_retry_http_403: {error}"))?;
             client
-                .download_from_params(&params)
+                .download(
+                    &params,
+                    whatsapp_rust::download::DownloadLimits::default(),
+                )
                 .await
                 .map_err(|error| format!("media_retry_http_403: {error}"))
         },
@@ -12965,15 +13193,11 @@ async fn download_media_with_reupload(
 
 fn map_media_reupload_error(error: MediaReuploadError) -> String {
     match error {
-        MediaReuploadError::InvalidRequest(message) => {
-            format!("media_retry_unsupported: {message}")
-        }
-        MediaReuploadError::Timeout => "media_retry_http_403: reupload request timed out".into(),
+        MediaReuploadError::Timeout { .. } => "media_retry_http_403: reupload request timed out".into(),
         MediaReuploadError::NotLoggedIn => {
             "media_retry_pending: WhatsApp session is not logged in".into()
         }
         MediaReuploadError::Client(error) => format!("media_retry_pending: {error}"),
-        MediaReuploadError::Internal(error) => format!("media_retry_pending: {error}"),
         _ => "media_retry_pending: reupload failed".into(),
     }
 }
@@ -13339,9 +13563,19 @@ async fn sync_whatsapp_profile_images(
             continue;
         };
         people_requested += 1;
-        let picture = match client.contacts().get_profile_picture(&jid, false).await {
-            Ok(Some(picture)) => picture,
-            Ok(None) => continue,
+        let picture = match client
+            .pictures()
+            .lookup(whatsapp_rust::ProfilePictureRequest::new(
+                whatsapp_rust::ProfilePictureTarget::Contact(&jid),
+                whatsapp_rust::ProfilePictureType::Full,
+            ))
+            .await
+        {
+            Ok(whatsapp_rust::ProfilePictureLookup::Found(picture)) => picture,
+            Ok(whatsapp_rust::ProfilePictureLookup::Unchanged)
+            | Ok(whatsapp_rust::ProfilePictureLookup::NotFound)
+            | Ok(whatsapp_rust::ProfilePictureLookup::NotAuthorized) => continue,
+            Ok(_) => continue,
             Err(error) => {
                 failures += 1;
                 crate::commands::log_backend(
@@ -14103,17 +14337,38 @@ mod tests {
 
     #[test]
     fn connected_snapshot_requires_active_client() {
-        assert_eq!(super::visible_connection_state("connected".into(), false), "disconnected");
-        assert_eq!(super::visible_connection_state("connected".into(), true), "connected");
-        assert_eq!(super::visible_connection_state("disconnected".into(), false), "disconnected");
+        assert_eq!(
+            super::visible_connection_state("connected".into(), false),
+            "disconnected"
+        );
+        assert_eq!(
+            super::visible_connection_state("connected".into(), true),
+            "connected"
+        );
+        assert_eq!(
+            super::visible_connection_state("disconnected".into(), false),
+            "disconnected"
+        );
     }
 
     #[test]
     fn send_readiness_distinguishes_local_runtime_failures() {
-        assert_eq!(super::WhatsAppService::default().send_client().err(), Some("client_absent"));
-        assert_eq!(super::send_client_readiness(false, true, true), Err("supervisor_stopped"));
-        assert_eq!(super::send_client_readiness(true, false, true), Err("receiver_stopped"));
-        assert_eq!(super::send_client_readiness(true, true, false), Err("transport_disconnected"));
+        assert_eq!(
+            super::WhatsAppService::default().send_client().err(),
+            Some("client_absent")
+        );
+        assert_eq!(
+            super::send_client_readiness(false, true, true),
+            Err("supervisor_stopped")
+        );
+        assert_eq!(
+            super::send_client_readiness(true, false, true),
+            Err("receiver_stopped")
+        );
+        assert_eq!(
+            super::send_client_readiness(true, true, false),
+            Err("transport_disconnected")
+        );
         assert_eq!(super::send_client_readiness(true, true, true), Ok(()));
     }
 
@@ -14125,7 +14380,9 @@ mod tests {
         assert!(service.connected_client().is_none());
         assert_eq!(service.connection_status_snapshot().state, "disconnected");
         assert_eq!(
-            service.reconcile_connection_snapshot(service.snapshot()).state,
+            service
+                .reconcile_connection_snapshot(service.snapshot())
+                .state,
             "disconnected"
         );
         service.state.lock().unwrap().state = "awaiting_qr".into();
@@ -14173,10 +14430,13 @@ mod tests {
         service.state.lock().unwrap().state = "reconnecting".into();
         service.install_lifecycle("new").await;
         service.state.lock().unwrap().state = "connected".into();
-        assert!(!service.complete_client_attempt("old", || async {
-            reports.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }).await.unwrap());
+        assert!(!service
+            .complete_client_attempt("old", || async {
+                reports.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+            .unwrap());
         assert_eq!(service.snapshot().state, "connected");
         assert_eq!(reports.load(Ordering::SeqCst), 0);
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
@@ -14197,8 +14457,14 @@ mod tests {
         let (result, ()) = tokio::join!(completion, replacement);
         assert!(result.unwrap());
         assert_eq!(reports.load(Ordering::SeqCst), 1);
-        assert_eq!(service.state.lock().unwrap().lifecycle_id.as_deref(), Some("next"));
-        assert!(!service.complete_client_attempt("new", || async { panic!("stale report") }).await.unwrap());
+        assert_eq!(
+            service.state.lock().unwrap().lifecycle_id.as_deref(),
+            Some("next")
+        );
+        assert!(!service
+            .complete_client_attempt("new", || async { panic!("stale report") })
+            .await
+            .unwrap());
     }
     #[test]
     fn reconnect_progress_never_moves_backwards() {
@@ -14271,7 +14537,7 @@ mod tests {
     fn raw_history_indexes_wire_occurrence_without_interpretation() {
         use std::io::Write;
         use whatsapp_rust::waproto::{
-            buffa::{Message, MessageField},
+            protobuf::{Message, MessageField},
             whatsapp as wa,
         };
         let message = wa::WebMessageInfo {
@@ -14313,8 +14579,8 @@ mod tests {
     #[test]
     fn raw_history_occurrences_are_sorted_newest_first_with_missing_dates_last() {
         use std::io::Write;
-        use whatsapp_rust::buffa::Message;
-        use whatsapp_rust::waproto::{buffa::MessageField, whatsapp as wa};
+        use whatsapp_rust::waproto::protobuf::Message;
+        use whatsapp_rust::waproto::{protobuf::MessageField, whatsapp as wa};
         let message = |id: &str, timestamp: Option<u64>| wa::HistorySyncMsg {
             message: MessageField::some(wa::WebMessageInfo {
                 key: MessageField::some(wa::MessageKey {
@@ -14331,7 +14597,11 @@ mod tests {
         let page = wa::HistorySync {
             conversations: vec![wa::Conversation {
                 id: "fixture@s.whatsapp.net".into(),
-                messages: vec![message("old", Some(10)), message("unknown", None), message("new", Some(20))],
+                messages: vec![
+                    message("old", Some(10)),
+                    message("unknown", None),
+                    message("new", Some(20)),
+                ],
                 ..Default::default()
             }],
             ..Default::default()
@@ -14341,7 +14611,10 @@ mod tests {
         let raw = zlib.finish().unwrap();
         let (events, conclusive) = super::history_raw_occurrences(&raw, "+15551234567").unwrap();
         assert!(conclusive);
-        let ordered = events.iter().map(|event| event.4.message_id.as_deref().unwrap()).collect::<Vec<_>>();
+        let ordered = events
+            .iter()
+            .map(|event| event.4.message_id.as_deref().unwrap())
+            .collect::<Vec<_>>();
         assert_eq!(ordered, vec!["new", "old", "unknown"]);
         assert_eq!(events[2].4.timestamp_ms, None);
     }
@@ -14390,7 +14663,7 @@ mod tests {
 
     #[test]
     fn inbound_media_accepts_single_recognized_payload_and_rejects_mixed() {
-        use whatsapp_rust::waproto::buffa::{Message, MessageField};
+        use whatsapp_rust::waproto::protobuf::{Message, MessageField};
         use whatsapp_rust::waproto::whatsapp as wa;
         let image = wa::message::ImageMessage {
             caption: Some("imagem".into()),
@@ -14429,7 +14702,7 @@ mod tests {
 
     #[test]
     fn inbound_document_caption_wrapper_accepts_only_its_document() {
-        use whatsapp_rust::waproto::buffa::{Message, MessageField};
+        use whatsapp_rust::waproto::protobuf::{Message, MessageField};
         use whatsapp_rust::waproto::whatsapp as wa;
         let document = wa::Message {
             document_message: MessageField::some(wa::message::DocumentMessage {
@@ -14459,7 +14732,7 @@ mod tests {
     #[test]
     fn inbound_revoke_is_accepted_only_as_a_pure_control() {
         use wa::message::protocol_message::Type;
-        use whatsapp_rust::waproto::buffa::{Message, MessageField};
+        use whatsapp_rust::waproto::protobuf::{Message, MessageField};
         use whatsapp_rust::waproto::whatsapp as wa;
         let protocol = wa::message::ProtocolMessage {
             r#type: Some(Type::REVOKE),
@@ -14482,7 +14755,7 @@ mod tests {
 
     #[test]
     fn inbound_group_label_requires_matching_group_and_participant() {
-        use whatsapp_rust::waproto::buffa::MessageField;
+        use whatsapp_rust::waproto::protobuf::MessageField;
         use whatsapp_rust::waproto::whatsapp as wa;
         let mut protocol = wa::message::ProtocolMessage {
             r#type: Some(wa::message::protocol_message::Type::GROUP_MEMBER_LABEL_CHANGE),
@@ -14609,7 +14882,7 @@ mod tests {
 
     #[test]
     fn audio_sticker_normalizes_both_parts_as_pending() {
-        use whatsapp_rust::waproto::buffa::Message as _;
+        use whatsapp_rust::waproto::protobuf::Message as _;
         let bytes = [
             0xb2, 0x08, 10, 0x0a, 8, 0xd2, 0x01, 5, 0xd2, 0x01, 2, 0x0a, 0,
         ];
@@ -14743,7 +15016,9 @@ mod tests {
     #[test]
     fn history_events_skip_only_envelopes_with_wire_anomalies() {
         use std::io::Write;
-        use whatsapp_rust::waproto::{buffa::Message as _, buffa::MessageField, whatsapp as wa};
+        use whatsapp_rust::waproto::{
+            protobuf::Message as _, protobuf::MessageField, whatsapp as wa,
+        };
         fn field(tag: u8, value: &[u8]) -> Vec<u8> {
             let mut output = vec![(tag << 3) | 2];
             let mut length = value.len();
@@ -14991,7 +15266,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn history_parser_reports_missing_categories_without_payloads() {
-        use whatsapp_rust::waproto::{buffa::Message as _, buffa::MessageField, whatsapp as wa};
+        use whatsapp_rust::waproto::{
+            protobuf::Message as _, protobuf::MessageField, whatsapp as wa,
+        };
         fn entry(info: wa::WebMessageInfo) -> wa::HistorySyncMsg {
             wa::HistorySyncMsg {
                 message: MessageField::some(info),
@@ -15181,7 +15458,7 @@ mod tests {
 
     #[test]
     fn missing_content_diagnostics_record_only_structural_presence() {
-        use whatsapp_rust::waproto::{buffa::MessageField, whatsapp as wa};
+        use whatsapp_rust::waproto::{protobuf::MessageField, whatsapp as wa};
         let info = wa::WebMessageInfo {
             key: MessageField::some(wa::MessageKey {
                 id: Some("private-fixture".into()),
@@ -15285,30 +15562,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn history_delivery_cancellation_drops_guard_without_acknowledgement() {
-        let payload = whatsapp_rust::wacore::types::events::LazyHistorySync::new(
-            bytes::Bytes::from_static(b"invalid"),
-            7,
-            0,
-            None,
-            None,
-        );
-        let (delivery, receipt) = whatsapp_rust::history_sync::test_history_delivery(payload, 99);
-        let running = super::process_history_delivery_page(
-            delivery,
-            super::HistoryPageTelemetry::default(),
-            async |_receiver| std::future::pending::<Option<String>>().await,
-            || async { Ok(()) },
-            || {},
-        );
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(20), running)
-                .await
-                .is_err()
-        );
-        assert!(receipt.complete(Ok(())).await.is_err());
-    }
-
     #[tokio::test]
     async fn bounded_history_waits_release_local_slots_after_timeout() {
         use futures_util::StreamExt;
@@ -15721,37 +15974,57 @@ mod tests {
     #[test]
     fn hub_basic_page_preserves_order_cursor_and_snapshot_without_preview() {
         let directory = tempfile::tempdir().unwrap();
-        let mut conn = foundation_core::eavto::initialize_db(&directory.path().join("basic.sqlite")).unwrap();
+        let mut conn =
+            foundation_core::eavto::initialize_db(&directory.path().join("basic.sqlite")).unwrap();
         let iri = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Iri(v.into()));
-        let lit = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Literal {
-            value: v.into(), datatype: Some("xsd:string".into()), language: None,
-        });
+        let lit = |s: &str, p: &str, v: &str| {
+            Triple::new(
+                s,
+                p,
+                Object::Literal {
+                    value: v.into(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                },
+            )
+        };
         let mut rows = Vec::new();
         for i in 0..3 {
             let conversation = format!("test:c{i}");
             rows.extend([
                 iri(&conversation, "rdf:type", "foundation:WhatsAppConversation"),
-                iri(&conversation, "foundation:whatsappConversationSession", crate::core_ontology::whatsapp::SESSION_IRI),
+                iri(
+                    &conversation,
+                    "foundation:whatsappConversationSession",
+                    crate::core_ontology::whatsapp::SESSION_IRI,
+                ),
                 lit(&conversation, "rdfs:label", "Synthetic"),
-                lit(&conversation, "foundation:whatsappConversationLastActivity", "2026-01-01T00:00:00Z"),
+                lit(
+                    &conversation,
+                    "foundation:whatsappConversationLastActivity",
+                    "2026-01-01T00:00:00Z",
+                ),
             ]);
         }
         crate::eavto::store::assert_triples(&mut conn, &rows, "fixture").unwrap();
         crate::owl::with_read_snapshot(&conn, |conn, tx| {
             let first: serde_json::Value = serde_json::from_str(
-                &super::whatsapp_hub_conversations_basic_read(conn, tx, None, Some(2))?
-            ).unwrap();
+                &super::whatsapp_hub_conversations_basic_read(conn, tx, None, Some(2))?,
+            )
+            .unwrap();
             assert_eq!(first["items"].as_array().unwrap().len(), 2);
             assert!(first["items"][0]["latestMessage"].is_null());
             let cursor = serde_json::from_value(first["nextCursor"].clone()).unwrap();
             let second: serde_json::Value = serde_json::from_str(
-                &super::whatsapp_hub_conversations_basic_read(conn, tx, Some(cursor), Some(2))?
-            ).unwrap();
+                &super::whatsapp_hub_conversations_basic_read(conn, tx, Some(cursor), Some(2))?,
+            )
+            .unwrap();
             assert_eq!(second["items"].as_array().unwrap().len(), 1);
             assert_eq!(first["snapshotTx"], second["snapshotTx"]);
             assert_ne!(first["items"][1]["iri"], second["items"][0]["iri"]);
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
     }
 
     #[test]
@@ -15836,7 +16109,10 @@ mod tests {
             for item in parsed["items"].as_array().unwrap() {
                 assert_eq!(item["latestMessage"]["senderLabel"], "Sender");
                 assert_eq!(item["latestMessage"]["preview"], "Synthetic");
-                assert!(item.get("importedMessageCount").is_none(), "unknown count must not be reported as zero");
+                assert!(
+                    item.get("importedMessageCount").is_none(),
+                    "unknown count must not be reported as zero"
+                );
             }
             eprintln!(
                 "HUB_SQL_COUNT n={n} statements={}",
@@ -15888,59 +16164,118 @@ mod tests {
 
     #[tokio::test]
     async fn hub_preview_uses_ready_ordered_index() {
-        use foundation_core::owl::{start_current_relationship_projection_worker, OrderedRelationshipRule};
+        use foundation_core::owl::{
+            start_current_relationship_projection_worker, OrderedRelationshipRule,
+        };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("indexed.sqlite");
         let mut conn = foundation_core::eavto::initialize_db(&path).unwrap();
         // Keep the disposable fixture small enough for a complete index build.
         conn.execute_batch("DELETE FROM triples").unwrap();
         let iri = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Iri(v.into()));
-        let lit = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Literal {
-            value: v.into(), datatype: Some("xsd:string".into()), language: None,
-        });
+        let lit = |s: &str, p: &str, v: &str| {
+            Triple::new(
+                s,
+                p,
+                Object::Literal {
+                    value: v.into(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                },
+            )
+        };
         let session = crate::core_ontology::whatsapp::SESSION_IRI;
-        crate::eavto::store::assert_triples(&mut conn, &[
-            iri("test:a", "rdf:type", "foundation:WhatsAppConversation"),
-            iri("test:b", "rdf:type", "foundation:WhatsAppConversation"),
-            iri("test:a", "foundation:whatsappConversationSession", session),
-            iri("test:b", "foundation:whatsappConversationSession", session),
-            lit("test:a", "foundation:whatsappConversationLastActivity", "2026-01-02T00:00:00Z"),
-            lit("test:b", "foundation:whatsappConversationLastActivity", "2026-01-01T00:00:00Z"),
-            iri("test:m", "rdf:type", "foundation:WhatsAppMessage"),
-            iri("test:m", "foundation:whatsappMessageConversation", "test:a"),
-            lit("test:m", "foundation:whatsappMessageTimestamp", "2026-01-01T00:00:00Z"),
-            lit("test:m", "foundation:whatsappMessageContent", "Synthetic"),
-        ], "fixture").unwrap();
+        crate::eavto::store::assert_triples(
+            &mut conn,
+            &[
+                iri("test:a", "rdf:type", "foundation:WhatsAppConversation"),
+                iri("test:b", "rdf:type", "foundation:WhatsAppConversation"),
+                iri("test:a", "foundation:whatsappConversationSession", session),
+                iri("test:b", "foundation:whatsappConversationSession", session),
+                lit(
+                    "test:a",
+                    "foundation:whatsappConversationLastActivity",
+                    "2026-01-02T00:00:00Z",
+                ),
+                lit(
+                    "test:b",
+                    "foundation:whatsappConversationLastActivity",
+                    "2026-01-01T00:00:00Z",
+                ),
+                iri("test:m", "rdf:type", "foundation:WhatsAppMessage"),
+                iri("test:m", "foundation:whatsappMessageConversation", "test:a"),
+                lit(
+                    "test:m",
+                    "foundation:whatsappMessageTimestamp",
+                    "2026-01-01T00:00:00Z",
+                ),
+                lit("test:m", "foundation:whatsappMessageContent", "Synthetic"),
+            ],
+            "fixture",
+        )
+        .unwrap();
         let executor = foundation_core::eavto::DbExecutor::new(conn, path.clone());
-        start_current_relationship_projection_worker(executor.clone(), vec![OrderedRelationshipRule {
-            relation_predicate: "foundation:whatsappMessageConversation".into(),
-            related_class_iri: "foundation:WhatsAppMessage".into(),
-            order_predicate: "foundation:whatsappMessageTimestamp".into(),
-        }]);
+        start_current_relationship_projection_worker(
+            executor.clone(),
+            vec![OrderedRelationshipRule {
+                relation_predicate: "foundation:whatsappMessageConversation".into(),
+                related_class_iri: "foundation:WhatsAppMessage".into(),
+                order_predicate: "foundation:whatsappMessageTimestamp".into(),
+            }],
+        );
         let readiness = tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
-                let ready = executor.read(|conn| crate::owl::with_read_snapshot(conn, |conn, _| {
-                    Ok(crate::owl::current_relationship_projections_ready(conn))
-                })).await.unwrap();
-                if ready { break; }
+                let ready = executor
+                    .read(|conn| {
+                        crate::owl::with_read_snapshot(conn, |conn, _| {
+                            Ok(crate::owl::current_relationship_projections_ready(conn))
+                        })
+                    })
+                    .await
+                    .unwrap();
+                if ready {
+                    break;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
-        }).await;
+        })
+        .await;
         if readiness.is_err() {
-            let diagnostic = executor.read(|conn| {
-                let manifest = conn.query_row("SELECT state,generation,schema_cookie FROM current_links_manifest", [], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))).map_err(|e| e.to_string())?;
-                let cookie: i64 = conn.query_row("PRAGMA schema_version", [], |r| r.get(0)).map_err(|e| e.to_string())?;
-                Ok(format!("{manifest:?} cookie={cookie}"))
-            }).await;
+            let diagnostic = executor
+                .read(|conn| {
+                    let manifest = conn
+                        .query_row(
+                            "SELECT state,generation,schema_cookie FROM current_links_manifest",
+                            [],
+                            |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, i64>(1)?,
+                                    r.get::<_, i64>(2)?,
+                                ))
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let cookie: i64 = conn
+                        .query_row("PRAGMA schema_version", [], |r| r.get(0))
+                        .map_err(|e| e.to_string())?;
+                    Ok(format!("{manifest:?} cookie={cookie}"))
+                })
+                .await;
             panic!("index not ready: {diagnostic:?}");
         }
         static SQL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
         let mut reader = crate::owl::Connection::open(&path).unwrap();
-        reader.trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT, Some(|event: rusqlite::trace::TraceEvent<'_>| {
-            if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event {
-                SQL.lock().unwrap().push(sql.to_owned());
-            }
-        })).unwrap();
+        reader
+            .trace_v2(
+                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event: rusqlite::trace::TraceEvent<'_>| {
+                    if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event {
+                        SQL.lock().unwrap().push(sql.to_owned());
+                    }
+                }),
+            )
+            .unwrap();
         crate::owl::with_read_snapshot(&reader, |conn, tx| {
             SQL.lock().unwrap().clear();
             let page = super::whatsapp_hub_conversations_page_read(conn, Some(tx), None, Some(2), "fixture")?;
@@ -15973,90 +16308,239 @@ mod tests {
             Ok(())
         }).unwrap();
         let historical_snapshot = crate::owl::current_snapshot_tx(&reader).unwrap();
-        executor.write(|conn| {
-            crate::owl::retract_raw_triples(conn, &[Triple::new("test:m", "foundation:whatsappMessageConversation", Object::Iri("test:a".into()))], "fixture").map_err(|e| e.to_string())?;
-            crate::eavto::store::assert_triples(conn, &[Triple::new("test:m", "foundation:whatsappMessageConversation", Object::Iri("test:b".into()))], "fixture").map_err(|e| e.to_string())?;
-            Ok(String::new())
-        }).await.unwrap();
+        executor
+            .write(|conn| {
+                crate::owl::retract_raw_triples(
+                    conn,
+                    &[Triple::new(
+                        "test:m",
+                        "foundation:whatsappMessageConversation",
+                        Object::Iri("test:a".into()),
+                    )],
+                    "fixture",
+                )
+                .map_err(|e| e.to_string())?;
+                crate::eavto::store::assert_triples(
+                    conn,
+                    &[Triple::new(
+                        "test:m",
+                        "foundation:whatsappMessageConversation",
+                        Object::Iri("test:b".into()),
+                    )],
+                    "fixture",
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
         // The idle worker polls every 15 seconds. Wait for actual readiness.
         tokio::time::timeout(std::time::Duration::from_secs(60), async {
             loop {
-                if executor.read(|conn| crate::owl::with_read_snapshot(conn, |conn, _| Ok(crate::owl::current_relationship_projections_ready(conn)))).await.unwrap() { break; }
+                if executor
+                    .read(|conn| {
+                        crate::owl::with_read_snapshot(conn, |conn, _| {
+                            Ok(crate::owl::current_relationship_projections_ready(conn))
+                        })
+                    })
+                    .await
+                    .unwrap()
+                {
+                    break;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-        }).await.expect("incremental index did not become ready");
+        })
+        .await
+        .expect("incremental index did not become ready");
         crate::owl::with_read_snapshot(&reader, |conn, tx| {
             assert!(crate::owl::current_relationship_projections_ready(conn));
             SQL.lock().unwrap().clear();
-            let page: serde_json::Value = serde_json::from_str(&super::whatsapp_hub_conversations_page_read(conn, Some(tx), None, Some(2), "fixture")?).unwrap();
-            assert!(SQL.lock().unwrap().iter().any(|sql| sql.contains("FROM current_links_ordered INDEXED BY current_links_ordered_cover")));
+            let page: serde_json::Value =
+                serde_json::from_str(&super::whatsapp_hub_conversations_page_read(
+                    conn,
+                    Some(tx),
+                    None,
+                    Some(2),
+                    "fixture",
+                )?)
+                .unwrap();
+            assert!(SQL.lock().unwrap().iter().any(|sql| {
+                sql.contains("FROM current_links_ordered INDEXED BY current_links_ordered_cover")
+            }));
             let items = page["items"].as_array().unwrap();
-            assert!(items.iter().find(|v| v["iri"] == "test:a").unwrap()["latestMessage"].is_null());
-            assert_eq!(items.iter().find(|v| v["iri"] == "test:b").unwrap()["latestMessage"]["preview"], "Synthetic");
+            assert!(
+                items.iter().find(|v| v["iri"] == "test:a").unwrap()["latestMessage"].is_null()
+            );
+            assert_eq!(
+                items.iter().find(|v| v["iri"] == "test:b").unwrap()["latestMessage"]["preview"],
+                "Synthetic"
+            );
             SQL.lock().unwrap().clear();
-            let historical: serde_json::Value = serde_json::from_str(&super::whatsapp_hub_conversations_page_read(conn, Some(historical_snapshot), None, Some(2), "fixture")?).unwrap();
-            assert!(!SQL.lock().unwrap().iter().any(|sql| sql.contains("FROM current_links_ordered INDEXED BY current_links_ordered_cover")));
-            assert_eq!(historical["items"].as_array().unwrap().iter().find(|v| v["iri"] == "test:a").unwrap()["latestMessage"]["preview"], "Synthetic");
+            let historical: serde_json::Value =
+                serde_json::from_str(&super::whatsapp_hub_conversations_page_read(
+                    conn,
+                    Some(historical_snapshot),
+                    None,
+                    Some(2),
+                    "fixture",
+                )?)
+                .unwrap();
+            assert!(!SQL.lock().unwrap().iter().any(|sql| {
+                sql.contains("FROM current_links_ordered INDEXED BY current_links_ordered_cover")
+            }));
+            assert_eq!(
+                historical["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|v| v["iri"] == "test:a")
+                    .unwrap()["latestMessage"]["preview"],
+                "Synthetic"
+            );
             Ok(())
-        }).unwrap();
-        executor.write(|conn| {
-            foundation_core::owl::disable_current_relationship_projections(conn).map_err(|e| e.to_string())?;
-            Ok(String::new())
-        }).await.unwrap();
+        })
+        .unwrap();
+        executor
+            .write(|conn| {
+                foundation_core::owl::disable_current_relationship_projections(conn)
+                    .map_err(|e| e.to_string())?;
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
         crate::owl::with_read_snapshot(&reader, |conn, tx| {
             assert!(!crate::owl::current_relationship_projections_ready(conn));
             SQL.lock().unwrap().clear();
-            let page: serde_json::Value = serde_json::from_str(&super::whatsapp_hub_conversations_page_read(conn, Some(tx), None, Some(2), "fixture")?).unwrap();
-            assert!(!SQL.lock().unwrap().iter().any(|sql| sql.contains("FROM current_links_ordered INDEXED BY current_links_ordered_cover")));
-            assert_eq!(page["items"].as_array().unwrap().iter().find(|v| v["iri"] == "test:b").unwrap()["latestMessage"]["preview"], "Synthetic");
+            let page: serde_json::Value =
+                serde_json::from_str(&super::whatsapp_hub_conversations_page_read(
+                    conn,
+                    Some(tx),
+                    None,
+                    Some(2),
+                    "fixture",
+                )?)
+                .unwrap();
+            assert!(!SQL.lock().unwrap().iter().any(|sql| {
+                sql.contains("FROM current_links_ordered INDEXED BY current_links_ordered_cover")
+            }));
+            assert_eq!(
+                page["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|v| v["iri"] == "test:b")
+                    .unwrap()["latestMessage"]["preview"],
+                "Synthetic"
+            );
             Ok(())
-        }).unwrap();
-        reader.trace_v2(rusqlite::trace::TraceEventCodes::empty(), None::<fn(rusqlite::trace::TraceEvent<'_>)>).unwrap();
+        })
+        .unwrap();
+        reader
+            .trace_v2(
+                rusqlite::trace::TraceEventCodes::empty(),
+                None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+            )
+            .unwrap();
     }
 
     #[test]
     fn hub_preview_respects_movement_retraction_and_historical_fallback() {
         let dir = tempfile::tempdir().unwrap();
-        let mut conn = foundation_core::eavto::initialize_db(&dir.path().join("movement.sqlite")).unwrap();
+        let mut conn =
+            foundation_core::eavto::initialize_db(&dir.path().join("movement.sqlite")).unwrap();
         let iri = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Iri(v.into()));
-        let lit = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Literal {
-            value: v.into(), datatype: Some("xsd:string".into()), language: None,
-        });
+        let lit = |s: &str, p: &str, v: &str| {
+            Triple::new(
+                s,
+                p,
+                Object::Literal {
+                    value: v.into(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                },
+            )
+        };
         let session = crate::core_ontology::whatsapp::SESSION_IRI;
         let relation = "foundation:whatsappMessageConversation";
         let old_link = iri("test:m", relation, "test:a");
-        let date = lit("test:m", "foundation:whatsappMessageTimestamp", "2026-01-01T00:00:00Z");
-        crate::eavto::store::assert_triples(&mut conn, &[
-            iri("test:a", "rdf:type", "foundation:WhatsAppConversation"),
-            iri("test:b", "rdf:type", "foundation:WhatsAppConversation"),
-            iri("test:a", "foundation:whatsappConversationSession", session),
-            iri("test:b", "foundation:whatsappConversationSession", session),
-            lit("test:a", "foundation:whatsappConversationLastActivity", "2026-01-01T00:00:00Z"),
-            lit("test:b", "foundation:whatsappConversationLastActivity", "2026-01-02T00:00:00Z"),
-            iri("test:m", "rdf:type", "foundation:WhatsAppMessage"),
-            old_link.clone(), date.clone(),
-            lit("test:m", "foundation:whatsappMessageContent", "Synthetic"),
-        ], "fixture").unwrap();
+        let date = lit(
+            "test:m",
+            "foundation:whatsappMessageTimestamp",
+            "2026-01-01T00:00:00Z",
+        );
+        crate::eavto::store::assert_triples(
+            &mut conn,
+            &[
+                iri("test:a", "rdf:type", "foundation:WhatsAppConversation"),
+                iri("test:b", "rdf:type", "foundation:WhatsAppConversation"),
+                iri("test:a", "foundation:whatsappConversationSession", session),
+                iri("test:b", "foundation:whatsappConversationSession", session),
+                lit(
+                    "test:a",
+                    "foundation:whatsappConversationLastActivity",
+                    "2026-01-01T00:00:00Z",
+                ),
+                lit(
+                    "test:b",
+                    "foundation:whatsappConversationLastActivity",
+                    "2026-01-02T00:00:00Z",
+                ),
+                iri("test:m", "rdf:type", "foundation:WhatsAppMessage"),
+                old_link.clone(),
+                date.clone(),
+                lit("test:m", "foundation:whatsappMessageContent", "Synthetic"),
+            ],
+            "fixture",
+        )
+        .unwrap();
         let read = |conn: &crate::owl::Connection, tx| {
-            let json = super::whatsapp_hub_conversations_page_read(conn, Some(tx), None, Some(2), "fixture").unwrap();
+            let json = super::whatsapp_hub_conversations_page_read(
+                conn,
+                Some(tx),
+                None,
+                Some(2),
+                "fixture",
+            )
+            .unwrap();
             serde_json::from_str::<serde_json::Value>(&json).unwrap()
         };
         let preview = |page: &serde_json::Value, id: &str| {
-            page["items"].as_array().unwrap().iter().find(|v| v["iri"] == id).unwrap()["latestMessage"].clone()
+            page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["iri"] == id)
+                .unwrap()["latestMessage"]
+                .clone()
         };
         let before = crate::owl::current_snapshot_tx(&conn).unwrap();
-        assert_eq!(preview(&read(&conn, before), "test:a")["preview"], "Synthetic");
+        assert_eq!(
+            preview(&read(&conn, before), "test:a")["preview"],
+            "Synthetic"
+        );
         crate::owl::retract_raw_triples(&mut conn, &[old_link], "fixture").unwrap();
-        crate::eavto::store::assert_triples(&mut conn, &[iri("test:m", relation, "test:b")], "fixture").unwrap();
+        crate::eavto::store::assert_triples(
+            &mut conn,
+            &[iri("test:m", relation, "test:b")],
+            "fixture",
+        )
+        .unwrap();
         let moved = crate::owl::current_snapshot_tx(&conn).unwrap();
         let page = read(&conn, moved);
         assert!(preview(&page, "test:a").is_null());
         assert_eq!(preview(&page, "test:b")["preview"], "Synthetic");
-        assert_eq!(preview(&read(&conn, before), "test:a")["preview"], "Synthetic");
+        assert_eq!(
+            preview(&read(&conn, before), "test:a")["preview"],
+            "Synthetic"
+        );
         crate::owl::retract_raw_triples(&mut conn, &[date], "fixture").unwrap();
         let removed = crate::owl::current_snapshot_tx(&conn).unwrap();
         assert!(preview(&read(&conn, removed), "test:b").is_null());
-        assert_eq!(preview(&read(&conn, moved), "test:b")["preview"], "Synthetic");
+        assert_eq!(
+            preview(&read(&conn, moved), "test:b")["preview"],
+            "Synthetic"
+        );
     }
 
     #[test]
@@ -16145,13 +16629,37 @@ mod tests {
                 literal("test:conversation-a", "rdfs:label", "Conversa A"),
                 literal("test:conversation-b", "rdfs:label", "Conversa B"),
                 iri("test:message-a", "rdf:type", "foundation:WhatsAppMessage"),
-                iri("test:message-a", "foundation:whatsappMessageConversation", "test:conversation-b"),
-                literal("test:message-a", "foundation:whatsappMessageTimestamp", "2026-01-01T00:00:00Z"),
-                literal("test:message-a", "foundation:whatsappMessageContent", "Older"),
+                iri(
+                    "test:message-a",
+                    "foundation:whatsappMessageConversation",
+                    "test:conversation-b",
+                ),
+                literal(
+                    "test:message-a",
+                    "foundation:whatsappMessageTimestamp",
+                    "2026-01-01T00:00:00Z",
+                ),
+                literal(
+                    "test:message-a",
+                    "foundation:whatsappMessageContent",
+                    "Older",
+                ),
                 iri("test:message-b", "rdf:type", "foundation:WhatsAppMessage"),
-                iri("test:message-b", "foundation:whatsappMessageConversation", "test:conversation-b"),
-                literal("test:message-b", "foundation:whatsappMessageTimestamp", "2026-02-01T00:00:00Z"),
-                literal("test:message-b", "foundation:whatsappMessageContent", "Latest"),
+                iri(
+                    "test:message-b",
+                    "foundation:whatsappMessageConversation",
+                    "test:conversation-b",
+                ),
+                literal(
+                    "test:message-b",
+                    "foundation:whatsappMessageTimestamp",
+                    "2026-02-01T00:00:00Z",
+                ),
+                literal(
+                    "test:message-b",
+                    "foundation:whatsappMessageContent",
+                    "Latest",
+                ),
                 literal(
                     "test:opposite-direction-conversation",
                     "foundation:whatsappConversationLastActivity",
@@ -16240,7 +16748,8 @@ mod tests {
                 predicate: "foundation:whatsappMessageContent".into(),
             }],
             snapshot_tx,
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(previews.len(), 1);
         assert_eq!(previews[0].parent_iri, "test:conversation-b");
         assert_eq!(previews[0].related_entity_iri, "test:message-b");

@@ -47,25 +47,46 @@ fn window() -> &'static Mutex<Window> {
 }
 
 fn flush() {
-    let previous = window().lock().unwrap_or_else(|error| error.into_inner()).take();
+    let previous = window()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
     if let Some((minute, counts)) = previous {
-        crate::diagnostics::log_backend("info", &format!(
-            "[whatsapp] capture window_start_utc={} persistence_attempt={} persisted={} persistence_failed={} receipt_proof_passed={} receipt_proof_failed={} promotion_succeeded={} promotion_deferred={} transform_succeeded={} transform_deferred={}",
-            minute * 60, counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6], counts[7], counts[8]
-        ));
+        crate::diagnostics::log_backend(
+            "info",
+            &format!(
+                "[whatsapp] capture window_start_utc={} persistence_attempt={} persisted={} persistence_failed={} receipt_proof_passed={} receipt_proof_failed={} promotion_succeeded={} promotion_deferred={} transform_succeeded={} transform_deferred={}",
+                minute * 60,
+                counts[0],
+                counts[1],
+                counts[2],
+                counts[3],
+                counts[4],
+                counts[5],
+                counts[6],
+                counts[7],
+                counts[8]
+            ),
+        );
     }
 }
 
 fn schedule_flush(delay: Duration, action: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
-    std::thread::Builder::new().name("whatsapp-capture-metrics".into()).spawn(move || {
-        std::thread::sleep(delay);
-        action();
-    }).map(|_| ())
+    std::thread::Builder::new()
+        .name("whatsapp-capture-metrics".into())
+        .spawn(move || {
+            std::thread::sleep(delay);
+            action();
+        })
+        .map(|_| ())
 }
 
 pub(crate) fn record(stage: Stage) {
     let minute = chrono::Utc::now().timestamp().div_euclid(60);
-    let start_timer = window().lock().unwrap_or_else(|error| error.into_inner()).record(minute, stage);
+    let start_timer = window()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .record(minute, stage);
     if start_timer {
         // One short-lived timer per active window, including a single event.
         if schedule_flush(Duration::from_secs(60), flush).is_err() {
@@ -76,7 +97,10 @@ pub(crate) fn record(stage: Stage) {
 
 #[cfg(test)]
 pub(crate) fn counts_for_test() -> [u64; STAGES] {
-    window().lock().unwrap_or_else(|error| error.into_inner()).counts
+    window()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .counts
 }
 
 #[cfg(test)]
@@ -91,7 +115,8 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         schedule_flush(Duration::from_millis(5), move || {
             sender.send(window.take().unwrap().1).unwrap();
-        }).unwrap();
+        })
+        .unwrap();
         let counts = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(counts[Stage::PersistenceAttempt as usize], 1);
     }

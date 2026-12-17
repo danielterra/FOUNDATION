@@ -330,7 +330,9 @@ pub fn define_class(
 }
 
 fn define_class_one(conn: &mut Connection, args: &Value) -> ToolResult {
-    if let Some(result) = super::individual::reserved_mutation(args) { return result; }
+    if let Some(result) = super::individual::reserved_mutation(args) {
+        return result;
+    }
     let orig_iri = match args.get("iri").and_then(|v| v.as_str()) {
         Some(iri) => iri,
         None => {
@@ -755,7 +757,9 @@ pub fn retract_class(
 }
 
 fn retract_class_one(conn: &mut Connection, args: &Value) -> ToolResult {
-    if let Some(result) = super::individual::reserved_mutation(args) { return result; }
+    if let Some(result) = super::individual::reserved_mutation(args) {
+        return result;
+    }
     let iri = match args.get("iri").and_then(|v| v.as_str()) {
         Some(iri) => iri,
         None => {

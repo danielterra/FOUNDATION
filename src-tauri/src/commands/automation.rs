@@ -998,7 +998,8 @@ pub async fn automation__list_executions(
 struct ProcessRunGuard(String);
 
 fn active_processes() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
-    static ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    static ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
     ACTIVE.get_or_init(Default::default)
 }
 
@@ -1006,7 +1007,11 @@ fn claim_process(iri: &str) -> Result<ProcessRunGuard, String> {
     if iri.trim().is_empty() {
         return Err("Process IRI is required".into());
     }
-    if !active_processes().lock().map_err(|e| e.to_string())?.insert(iri.to_string()) {
+    if !active_processes()
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(iri.to_string())
+    {
         return Err("Process is already running".into());
     }
     Ok(ProcessRunGuard(iri.to_string()))
@@ -1014,7 +1019,10 @@ fn claim_process(iri: &str) -> Result<ProcessRunGuard, String> {
 
 impl Drop for ProcessRunGuard {
     fn drop(&mut self) {
-        active_processes().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.0);
+        active_processes()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
     }
 }
 

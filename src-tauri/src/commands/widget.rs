@@ -247,7 +247,10 @@ fn sanitize_for_iri(s: &str) -> String {
 fn whatsapp_hub_ids(blackboard_iri: &str) -> (String, String) {
     use std::fmt::Write;
 
-    let legacy = format!("foundation:WhatsAppHubWidget_{}", sanitize_for_iri(blackboard_iri));
+    let legacy = format!(
+        "foundation:WhatsAppHubWidget_{}",
+        sanitize_for_iri(blackboard_iri)
+    );
     let mut encoded = String::with_capacity(blackboard_iri.len() * 2);
     for byte in blackboard_iri.as_bytes() {
         write!(&mut encoded, "{byte:02x}").expect("writing to String cannot fail");
@@ -272,7 +275,10 @@ fn existing_whatsapp_hub(conn: &Connection, blackboard_iri: &str) -> Result<bool
     Individual::count_by_class_and_properties(
         conn,
         WIDGET_CLASS,
-        &[(PRED_BLACKBOARD, blackboard_iri), (PRED_WIDGET_TYPE, "whatsapp_hub")],
+        &[
+            (PRED_BLACKBOARD, blackboard_iri),
+            (PRED_WIDGET_TYPE, "whatsapp_hub"),
+        ],
     )
     .map(|count| count > 0)
     .map_err(|error| error.to_string())
@@ -332,9 +338,7 @@ async fn resolve_blackboard_async(
     let blackboard_iri = blackboard_iri_for(conversation_iri.as_deref());
     let candidate = blackboard_iri.clone();
     let exists = executor
-        .read(move |conn| {
-            Individual::exists(conn, &candidate).map_err(|error| error.to_string())
-        })
+        .read(move |conn| Individual::exists(conn, &candidate).map_err(|error| error.to_string()))
         .await?;
 
     if !exists {
@@ -453,8 +457,13 @@ pub fn owl_insert_widget(conn: &mut Connection, widget: &Widget) -> Result<(), S
         .map_err(|e| e.to_string())?;
     }
     if let Some(content) = &widget.content {
-        ind.add_property(conn, PRED_WIDGET_CONTENT, vec![str_obj(content)], WIDGET_ORIGIN)
-            .map_err(|e| e.to_string())?;
+        ind.add_property(
+            conn,
+            PRED_WIDGET_CONTENT,
+            vec![str_obj(content)],
+            WIDGET_ORIGIN,
+        )
+        .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -487,9 +496,23 @@ pub fn owl_get_widgets_for_blackboard_bounded(
     let mut widgets = Vec::new();
     let mut type_widths = try_blackboard__list_widget_types(conn)?
         .into_iter()
-        .filter_map(|widget_type| width_for_role(&widget_type.default_width_role).map(|width| (widget_type.id, (width, widget_type.default_height, widget_type.default_width_role))))
+        .filter_map(|widget_type| {
+            width_for_role(&widget_type.default_width_role).map(|width| {
+                (
+                    widget_type.id,
+                    (
+                        width,
+                        widget_type.default_height,
+                        widget_type.default_width_role,
+                    ),
+                )
+            })
+        })
         .collect::<std::collections::HashMap<_, _>>();
-    type_widths.insert("whatsapp_hub".into(), (WIDGET_REFERENCE_MAX_WIDTH, 600.0, "6/6".into()));
+    type_widths.insert(
+        "whatsapp_hub".into(),
+        (WIDGET_REFERENCE_MAX_WIDTH, 600.0, "6/6".into()),
+    );
 
     for iri in widget_iris {
         if let Ok(Some(ind)) = Individual::get(conn, &iri) {
@@ -504,27 +527,45 @@ pub fn owl_get_widgets_for_blackboard_bounded(
 }
 
 /// Reclassifies existing conversation widget records without changing their identity or layout.
-pub fn migrate_whatsapp_conversation_widget_types(conn: &mut Connection) -> Result<Vec<Widget>, String> {
+pub fn migrate_whatsapp_conversation_widget_types(
+    conn: &mut Connection,
+) -> Result<Vec<Widget>, String> {
     const CONVERSATION_CLASS: &str = "foundation:WhatsAppConversation";
-    let widget_iris = Individual::find_by_class_with_date_range(conn, WIDGET_CLASS, None, None, false)
-        .map_err(|error| error.to_string())?;
+    let widget_iris =
+        Individual::find_by_class_with_date_range(conn, WIDGET_CLASS, None, None, false)
+            .map_err(|error| error.to_string())?;
     let type_dimensions = try_blackboard__list_widget_types(conn)?
         .into_iter()
-        .filter_map(|widget_type| width_for_role(&widget_type.default_width_role).map(|width| (widget_type.id, (width, widget_type.default_height, widget_type.default_width_role))))
+        .filter_map(|widget_type| {
+            width_for_role(&widget_type.default_width_role).map(|width| {
+                (
+                    widget_type.id,
+                    (
+                        width,
+                        widget_type.default_height,
+                        widget_type.default_width_role,
+                    ),
+                )
+            })
+        })
         .collect::<std::collections::HashMap<_, _>>();
     let mut migrated = Vec::new();
     for widget_iri in widget_iris {
-        let Some(widget) = Individual::get(conn, &widget_iri).map_err(|error| error.to_string())? else {
+        let Some(widget) = Individual::get(conn, &widget_iri).map_err(|error| error.to_string())?
+        else {
             continue;
         };
-        let Some(entity_iri) = prop_str(&widget, PRED_ENTITY_ID) else { continue };
+        let Some(entity_iri) = prop_str(&widget, PRED_ENTITY_ID) else {
+            continue;
+        };
         let entity_class = crate::owl::get_iri_property(conn, &entity_iri, "rdf:type")
             .map_err(|error| error.to_string())?;
         if entity_class.as_deref() != Some(CONVERSATION_CLASS) {
             continue;
         }
         let mut changed = false;
-        if prop_str(&widget, PRED_WIDGET_TYPE).as_deref() != Some(WHATSAPP_CONVERSATION_WIDGET_TYPE) {
+        if prop_str(&widget, PRED_WIDGET_TYPE).as_deref() != Some(WHATSAPP_CONVERSATION_WIDGET_TYPE)
+        {
             crate::owl::replace_all_property_literals(
                 conn,
                 &widget_iri,
@@ -561,12 +602,17 @@ fn find_existing_whatsapp_conversation_widget(
 ) -> Result<Option<Widget>, String> {
     let entity_key = sanitize_for_iri(entity_iri);
     let board_key = sanitize_for_iri(blackboard_iri);
-    let candidate_iris = [WHATSAPP_CONVERSATION_WIDGET_TYPE, SEMANTIC_JSON_RENDERER_TYPE]
-        .into_iter()
-        .map(|widget_type| format!("foundation:Widget_{widget_type}_{entity_key}_{board_key}"));
+    let candidate_iris = [
+        WHATSAPP_CONVERSATION_WIDGET_TYPE,
+        SEMANTIC_JSON_RENDERER_TYPE,
+    ]
+    .into_iter()
+    .map(|widget_type| format!("foundation:Widget_{widget_type}_{entity_key}_{board_key}"));
 
     for widget_iri in candidate_iris {
-        let Some(individual) = Individual::get(conn, &widget_iri).map_err(|error| error.to_string())? else {
+        let Some(individual) =
+            Individual::get(conn, &widget_iri).map_err(|error| error.to_string())?
+        else {
             continue;
         };
         if prop_str(&individual, PRED_ENTITY_ID).as_deref() != Some(entity_iri)
@@ -577,7 +623,8 @@ fn find_existing_whatsapp_conversation_widget(
         let Some(mut widget) = individual_to_widget(individual, type_dimensions) else {
             continue;
         };
-        widget.spec_template_iri = resolve_widget_spec_template(conn, entity_iri, &widget.widget_type);
+        widget.spec_template_iri =
+            resolve_widget_spec_template(conn, entity_iri, &widget.widget_type);
         return Ok(Some(widget));
     }
     Ok(None)
@@ -590,7 +637,8 @@ fn find_existing_widget_by_id(
     blackboard_iri: &str,
     type_dimensions: &std::collections::HashMap<String, (f64, f64, String)>,
 ) -> Result<Option<Widget>, String> {
-    let Some(individual) = Individual::get(conn, widget_iri).map_err(|error| error.to_string())? else {
+    let Some(individual) = Individual::get(conn, widget_iri).map_err(|error| error.to_string())?
+    else {
         return Ok(None);
     };
     if prop_str(&individual, PRED_ENTITY_ID).as_deref() != Some(entity_iri)
@@ -636,16 +684,24 @@ pub fn owl_delete_widget(conn: &mut Connection, widget_id: &str) -> Result<(), S
 }
 
 fn ensure_whatsapp_hub_widget(conn: &mut Connection, blackboard_iri: &str) -> Result<(), String> {
-    crate::owl::with_transaction(conn, |conn| ensure_whatsapp_hub_widget_in_transaction(conn, blackboard_iri))
+    crate::owl::with_transaction(conn, |conn| {
+        ensure_whatsapp_hub_widget_in_transaction(conn, blackboard_iri)
+    })
 }
 
-fn ensure_whatsapp_hub_widget_in_transaction(conn: &mut Connection, blackboard_iri: &str) -> Result<(), String> {
+fn ensure_whatsapp_hub_widget_in_transaction(
+    conn: &mut Connection,
+    blackboard_iri: &str,
+) -> Result<(), String> {
     crate::core_ontology::whatsapp::ensure_session(conn)?;
     if existing_whatsapp_hub(conn, blackboard_iri)? {
         return Ok(());
     }
     let (_, widget_id) = whatsapp_hub_ids(blackboard_iri);
-    if Individual::get(conn, &widget_id).map_err(|error| error.to_string())?.is_some() {
+    if Individual::get(conn, &widget_id)
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
         return Err("WhatsApp hub identifier is already in use".into());
     }
     let widget = Widget {
@@ -720,7 +776,12 @@ fn owl_update_widget_content(
     };
     if prop_str(&ind, PRED_WIDGET_TYPE).as_deref() == Some("widget_group") {
         return Individual::new(widget_id)
-            .add_property(conn, PRED_WIDGET_CONTENT, vec![str_obj(content)], WIDGET_ORIGIN)
+            .add_property(
+                conn,
+                PRED_WIDGET_CONTENT,
+                vec![str_obj(content)],
+                WIDGET_ORIGIN,
+            )
             .map_err(|e| e.to_string());
     }
     let entity_id = match prop_str(&ind, PRED_ENTITY_ID) {
@@ -790,10 +851,20 @@ mod tests {
     #[test]
     fn existing_resolved_widget_preserves_position_and_minimized_state() {
         let dir = tempfile::tempdir().unwrap();
-        let mut conn = foundation_core::eavto::initialize_db(&dir.path().join("existing-widget.sqlite")).unwrap();
+        let mut conn =
+            foundation_core::eavto::initialize_db(&dir.path().join("existing-widget.sqlite"))
+                .unwrap();
         prepare_hub_fixture(&mut conn);
         let board = "foundation:existing_widget_board";
-        Individual::new(board).assert(&mut conn, BLACKBOARD_CLASS, board, BLACKBOARD_ICON, WIDGET_ORIGIN).unwrap();
+        Individual::new(board)
+            .assert(
+                &mut conn,
+                BLACKBOARD_CLASS,
+                board,
+                BLACKBOARD_ICON,
+                WIDGET_ORIGIN,
+            )
+            .unwrap();
         let widget = Widget {
             id: "foundation:existing_widget_test".into(),
             widget_type: "inspector".into(),
@@ -809,22 +880,50 @@ mod tests {
             content: None,
         };
         owl_insert_widget(&mut conn, &widget).unwrap();
-        let dimensions = std::collections::HashMap::from([("inspector".into(), (500.0, 500.0, "3/6".into()))]);
-        let found = find_existing_widget_by_id(&conn, &widget.id, &widget.entity_id, board, &dimensions).unwrap().unwrap();
+        let dimensions =
+            std::collections::HashMap::from([("inspector".into(), (500.0, 500.0, "3/6".into()))]);
+        let found =
+            find_existing_widget_by_id(&conn, &widget.id, &widget.entity_id, board, &dimensions)
+                .unwrap()
+                .unwrap();
         assert_eq!(found.position.x, 321.0);
         assert_eq!(found.position.y, 654.0);
         assert!(matches!(found.window_state, WindowState::Minimized));
-        assert!(find_existing_widget_by_id(&conn, &widget.id, "foundation:different", board, &dimensions).is_err());
-        assert!(find_existing_widget_by_id(&conn, "foundation:missing", &widget.entity_id, board, &dimensions).unwrap().is_none());
+        assert!(find_existing_widget_by_id(
+            &conn,
+            &widget.id,
+            "foundation:different",
+            board,
+            &dimensions
+        )
+        .is_err());
+        assert!(find_existing_widget_by_id(
+            &conn,
+            "foundation:missing",
+            &widget.entity_id,
+            board,
+            &dimensions
+        )
+        .unwrap()
+        .is_none());
     }
 
     #[test]
     fn widget_group_layout_content_roundtrips_through_existing_widget_schema() {
         let dir = tempfile::tempdir().unwrap();
-        let mut conn = foundation_core::eavto::initialize_db(&dir.path().join("widget-group.sqlite")).unwrap();
+        let mut conn =
+            foundation_core::eavto::initialize_db(&dir.path().join("widget-group.sqlite")).unwrap();
         prepare_hub_fixture(&mut conn);
         let board = "foundation:widget_group_board";
-        Individual::new(board).assert(&mut conn, BLACKBOARD_CLASS, board, BLACKBOARD_ICON, WIDGET_ORIGIN).unwrap();
+        Individual::new(board)
+            .assert(
+                &mut conn,
+                BLACKBOARD_CLASS,
+                board,
+                BLACKBOARD_ICON,
+                WIDGET_ORIGIN,
+            )
+            .unwrap();
         let content = r#"{"version":1,"label":"Planning","memberIds":["foundation:widget-a"],"widthRole":"4/6"}"#;
         let group = Widget {
             id: "foundation:Widget_widget_group_fixture".into(),
@@ -841,18 +940,36 @@ mod tests {
             content: Some(content.into()),
         };
         owl_insert_widget(&mut conn, &group).unwrap();
-        let dimensions = try_blackboard__list_widget_types(&conn).unwrap()
+        let dimensions = try_blackboard__list_widget_types(&conn)
+            .unwrap()
             .into_iter()
-            .filter_map(|widget_type| width_for_role(&widget_type.default_width_role).map(|width| (widget_type.id, (width, widget_type.default_height, widget_type.default_width_role))))
+            .filter_map(|widget_type| {
+                width_for_role(&widget_type.default_width_role).map(|width| {
+                    (
+                        widget_type.id,
+                        (
+                            width,
+                            widget_type.default_height,
+                            widget_type.default_width_role,
+                        ),
+                    )
+                })
+            })
             .collect::<std::collections::HashMap<_, _>>();
-        let loaded = individual_to_widget(Individual::get(&conn, &group.id).unwrap().unwrap(), &dimensions).unwrap();
+        let loaded = individual_to_widget(
+            Individual::get(&conn, &group.id).unwrap().unwrap(),
+            &dimensions,
+        )
+        .unwrap();
         assert_eq!(loaded.content.as_deref(), Some(content));
         assert_eq!(loaded.widget_type, "widget_group");
     }
 
     fn prepare_hub_fixture(conn: &mut Connection) {
         foundation_core::owl::seed_icon_library(conn);
-        Individual::new("foundation:TestActiveStatus").assert_without_icon(conn, "foundation:Status", "Ativo", WIDGET_ORIGIN).unwrap();
+        Individual::new("foundation:TestActiveStatus")
+            .assert_without_icon(conn, "foundation:Status", "Ativo", WIDGET_ORIGIN)
+            .unwrap();
         crate::core_ontology::semantic_catalog::sync_schema(conn).unwrap();
         crate::core_ontology::whatsapp::sync_schema(conn).unwrap();
         migrate_widget_width_roles(conn).unwrap();
@@ -949,28 +1066,48 @@ mod tests {
         let legacy = hub("foundation:a/b", "whatsapp_hub");
         assert!(hub_belongs_to_board(&legacy, "foundation:a/b"));
         assert!(!hub_belongs_to_board(&legacy, "foundation:a_b"));
-        assert!(!hub_belongs_to_board(&hub("foundation:a/b", "inspector"), "foundation:a/b"));
+        assert!(!hub_belongs_to_board(
+            &hub("foundation:a/b", "inspector"),
+            "foundation:a/b"
+        ));
     }
 
     #[test]
     fn conversation_widget_migration_preserves_layout_and_is_idempotent() {
         let dir = tempfile::tempdir().unwrap();
-        let mut conn = foundation_core::eavto::initialize_db(&dir.path().join("conversation-widgets.sqlite")).unwrap();
+        let mut conn =
+            foundation_core::eavto::initialize_db(&dir.path().join("conversation-widgets.sqlite"))
+                .unwrap();
         prepare_hub_fixture(&mut conn);
         let board = "foundation:conversation_board";
         Individual::new(board)
-            .assert(&mut conn, BLACKBOARD_CLASS, board, BLACKBOARD_ICON, WIDGET_ORIGIN)
+            .assert(
+                &mut conn,
+                BLACKBOARD_CLASS,
+                board,
+                BLACKBOARD_ICON,
+                WIDGET_ORIGIN,
+            )
             .unwrap();
         let conversation = "foundation:testConversation";
         Individual::new(conversation)
-            .assert(&mut conn, "foundation:WhatsAppConversation", "Family group", "forum", WIDGET_ORIGIN)
+            .assert(
+                &mut conn,
+                "foundation:WhatsAppConversation",
+                "Family group",
+                "forum",
+                WIDGET_ORIGIN,
+            )
             .unwrap();
         let conversation_type = blackboard__list_widget_types(&conn)
             .into_iter()
             .find(|widget_type| widget_type.id == WHATSAPP_CONVERSATION_WIDGET_TYPE)
             .unwrap();
         assert_eq!(conversation_type.default_width, 500.0);
-        assert_eq!(resolve_widget_type(&conn, conversation, ""), WHATSAPP_CONVERSATION_WIDGET_TYPE);
+        assert_eq!(
+            resolve_widget_type(&conn, conversation, ""),
+            WHATSAPP_CONVERSATION_WIDGET_TYPE
+        );
         let old_widget = Widget {
             id: format!(
                 "foundation:Widget_{SEMANTIC_JSON_RENDERER_TYPE}_{}_{}",
@@ -999,48 +1136,93 @@ mod tests {
         owl_insert_widget(&mut conn, &unrelated).unwrap();
         let migrated_widgets = migrate_whatsapp_conversation_widget_types(&mut conn).unwrap();
         assert_eq!(migrated_widgets.len(), 1);
-        assert_eq!(migrate_whatsapp_conversation_widget_types(&mut conn).unwrap().len(), 0);
+        assert_eq!(
+            migrate_whatsapp_conversation_widget_types(&mut conn)
+                .unwrap()
+                .len(),
+            0
+        );
         let migrated = Individual::get(&conn, &old_widget.id).unwrap().unwrap();
-        assert_eq!(prop_str(&migrated, PRED_WIDGET_TYPE).as_deref(), Some(WHATSAPP_CONVERSATION_WIDGET_TYPE));
-        assert_eq!(prop_str(&migrated, PRED_ENTITY_ID).as_deref(), Some(conversation));
+        assert_eq!(
+            prop_str(&migrated, PRED_WIDGET_TYPE).as_deref(),
+            Some(WHATSAPP_CONVERSATION_WIDGET_TYPE)
+        );
+        assert_eq!(
+            prop_str(&migrated, PRED_ENTITY_ID).as_deref(),
+            Some(conversation)
+        );
         assert_eq!(prop_f64(&migrated, PRED_POSITION_X), Some(321.0));
         assert_eq!(prop_f64(&migrated, PRED_POSITION_Y), Some(654.0));
-        assert_eq!(prop_str(&migrated, PRED_WINDOW_STATE).as_deref(), Some("minimized"));
+        assert_eq!(
+            prop_str(&migrated, PRED_WINDOW_STATE).as_deref(),
+            Some("minimized")
+        );
         assert_eq!(prop_iri(&migrated, PRED_BLACKBOARD).as_deref(), Some(board));
         assert_eq!(migrated_widgets[0].width, 588.0);
-        let dimensions = try_blackboard__list_widget_types(&conn).unwrap()
-            .into_iter()
-            .filter_map(|widget_type| width_for_role(&widget_type.default_width_role).map(|width| (widget_type.id, (width, widget_type.default_height, widget_type.default_width_role))))
-            .collect::<std::collections::HashMap<_, _>>();
-        let existing = find_existing_whatsapp_conversation_widget(&conn, conversation, board, &dimensions)
+        let dimensions = try_blackboard__list_widget_types(&conn)
             .unwrap()
-            .expect("legacy widget IRI should be reused after type migration");
+            .into_iter()
+            .filter_map(|widget_type| {
+                width_for_role(&widget_type.default_width_role).map(|width| {
+                    (
+                        widget_type.id,
+                        (
+                            width,
+                            widget_type.default_height,
+                            widget_type.default_width_role,
+                        ),
+                    )
+                })
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        let existing =
+            find_existing_whatsapp_conversation_widget(&conn, conversation, board, &dimensions)
+                .unwrap()
+                .expect("legacy widget IRI should be reused after type migration");
         assert_eq!(existing.id, old_widget.id);
         assert_eq!(existing.widget_type, WHATSAPP_CONVERSATION_WIDGET_TYPE);
         assert_eq!(existing.width, 588.0);
         let untouched = Individual::get(&conn, &unrelated.id).unwrap().unwrap();
-        assert_eq!(prop_str(&untouched, PRED_WIDGET_TYPE).as_deref(), Some(SEMANTIC_JSON_RENDERER_TYPE));
+        assert_eq!(
+            prop_str(&untouched, PRED_WIDGET_TYPE).as_deref(),
+            Some(SEMANTIC_JSON_RENDERER_TYPE)
+        );
     }
 
     #[test]
     fn whatsapp_hub_preserves_legacy_and_creates_distinct_hub_for_colliding_board() {
         let dir = tempfile::tempdir().unwrap();
-        let mut conn = foundation_core::eavto::initialize_db(&dir.path().join("hubs.sqlite")).unwrap();
+        let mut conn =
+            foundation_core::eavto::initialize_db(&dir.path().join("hubs.sqlite")).unwrap();
         prepare_hub_fixture(&mut conn);
         let board_a = "foundation:a/b";
         let board_b = "foundation:a_b";
         for board in [board_a, board_b] {
-            Individual::new(board).assert(&mut conn, BLACKBOARD_CLASS, board, BLACKBOARD_ICON, WIDGET_ORIGIN).unwrap();
+            Individual::new(board)
+                .assert(
+                    &mut conn,
+                    BLACKBOARD_CLASS,
+                    board,
+                    BLACKBOARD_ICON,
+                    WIDGET_ORIGIN,
+                )
+                .unwrap();
         }
         crate::core_ontology::whatsapp::ensure_session(&mut conn).unwrap();
         let (legacy, current_a) = whatsapp_hub_ids(board_a);
         let (_, current_b) = whatsapp_hub_ids(board_b);
         let widget = Widget {
-            id: legacy.clone(), widget_type: "whatsapp_hub".into(),
+            id: legacy.clone(),
+            widget_type: "whatsapp_hub".into(),
             entity_id: crate::core_ontology::whatsapp::SESSION_IRI.into(),
-            position: Position { x: 731.0, y: 89.0 }, width: 1200.0, default_width_role: "6/6".into(), height: 600.0,
-            window_state: WindowState::Minimized, blackboard_iri: board_a.into(),
-            system_managed: true, spec_template_iri: None,
+            position: Position { x: 731.0, y: 89.0 },
+            width: 1200.0,
+            default_width_role: "6/6".into(),
+            height: 600.0,
+            window_state: WindowState::Minimized,
+            blackboard_iri: board_a.into(),
+            system_managed: true,
+            spec_template_iri: None,
             content: None,
         };
         owl_insert_widget(&mut conn, &widget).unwrap();
@@ -1050,28 +1232,55 @@ mod tests {
         let old = Individual::get(&conn, &legacy).unwrap().unwrap();
         assert!(hub_belongs_to_board(&old, board_a));
         assert_eq!(prop_f64(&old, PRED_POSITION_X), Some(731.0));
-        assert_eq!(prop_str(&old, PRED_WINDOW_STATE).as_deref(), Some("minimized"));
+        assert_eq!(
+            prop_str(&old, PRED_WINDOW_STATE).as_deref(),
+            Some("minimized")
+        );
         assert!(Individual::get(&conn, &current_a).unwrap().is_none());
-        assert!(hub_belongs_to_board(&Individual::get(&conn, &current_b).unwrap().unwrap(), board_b));
+        assert!(hub_belongs_to_board(
+            &Individual::get(&conn, &current_b).unwrap().unwrap(),
+            board_b
+        ));
         drop(conn);
-        let mut reopened = foundation_core::eavto::initialize_db(&dir.path().join("hubs.sqlite")).unwrap();
+        let mut reopened =
+            foundation_core::eavto::initialize_db(&dir.path().join("hubs.sqlite")).unwrap();
         ensure_whatsapp_hub_widget(&mut reopened, board_a).unwrap();
         ensure_whatsapp_hub_widget(&mut reopened, board_b).unwrap();
         let old = Individual::get(&reopened, &legacy).unwrap().unwrap();
         assert_eq!(prop_f64(&old, PRED_POSITION_X), Some(731.0));
         assert!(Individual::get(&reopened, &current_a).unwrap().is_none());
-        assert!(hub_belongs_to_board(&Individual::get(&reopened, &current_b).unwrap().unwrap(), board_b));
+        assert!(hub_belongs_to_board(
+            &Individual::get(&reopened, &current_b).unwrap().unwrap(),
+            board_b
+        ));
     }
 
     #[test]
     fn whatsapp_hub_does_not_overwrite_an_occupied_current_id() {
         let dir = tempfile::tempdir().unwrap();
-        let mut conn = foundation_core::eavto::initialize_db(&dir.path().join("occupied.sqlite")).unwrap();
+        let mut conn =
+            foundation_core::eavto::initialize_db(&dir.path().join("occupied.sqlite")).unwrap();
         prepare_hub_fixture(&mut conn);
         let board = "foundation:occupied_board";
-        Individual::new(board).assert(&mut conn, BLACKBOARD_CLASS, board, BLACKBOARD_ICON, WIDGET_ORIGIN).unwrap();
+        Individual::new(board)
+            .assert(
+                &mut conn,
+                BLACKBOARD_CLASS,
+                board,
+                BLACKBOARD_ICON,
+                WIDGET_ORIGIN,
+            )
+            .unwrap();
         let (_, current_id) = whatsapp_hub_ids(board);
-        Individual::new(&current_id).assert(&mut conn, WIDGET_CLASS, "Existing widget", WIDGET_ICON, WIDGET_ORIGIN).unwrap();
+        Individual::new(&current_id)
+            .assert(
+                &mut conn,
+                WIDGET_CLASS,
+                "Existing widget",
+                WIDGET_ICON,
+                WIDGET_ORIGIN,
+            )
+            .unwrap();
         assert!(ensure_whatsapp_hub_widget(&mut conn, board).is_err());
         let existing = Individual::get(&conn, &current_id).unwrap().unwrap();
         assert_eq!(existing.label.as_deref(), Some("Existing widget"));
@@ -1080,32 +1289,64 @@ mod tests {
     #[test]
     fn whatsapp_hub_preserves_an_existing_hub_with_an_arbitrary_identifier() {
         let dir = tempfile::tempdir().unwrap();
-        let mut conn = foundation_core::eavto::initialize_db(&dir.path().join("arbitrary.sqlite")).unwrap();
+        let mut conn =
+            foundation_core::eavto::initialize_db(&dir.path().join("arbitrary.sqlite")).unwrap();
         prepare_hub_fixture(&mut conn);
         let board = "foundation:arbitrary_board";
-        Individual::new(board).assert(&mut conn, BLACKBOARD_CLASS, board, BLACKBOARD_ICON, WIDGET_ORIGIN).unwrap();
+        Individual::new(board)
+            .assert(
+                &mut conn,
+                BLACKBOARD_CLASS,
+                board,
+                BLACKBOARD_ICON,
+                WIDGET_ORIGIN,
+            )
+            .unwrap();
         crate::core_ontology::whatsapp::ensure_session(&mut conn).unwrap();
         let existing = Widget {
-            id: "foundation:customHub".into(), widget_type: "whatsapp_hub".into(),
+            id: "foundation:customHub".into(),
+            widget_type: "whatsapp_hub".into(),
             entity_id: crate::core_ontology::whatsapp::SESSION_IRI.into(),
-            position: Position { x: 81.0, y: 19.0 }, width: 1200.0, default_width_role: "6/6".into(), height: 600.0,
-            window_state: WindowState::Normal, blackboard_iri: board.into(),
-            system_managed: true, spec_template_iri: None,
+            position: Position { x: 81.0, y: 19.0 },
+            width: 1200.0,
+            default_width_role: "6/6".into(),
+            height: 600.0,
+            window_state: WindowState::Normal,
+            blackboard_iri: board.into(),
+            system_managed: true,
+            spec_template_iri: None,
             content: None,
         };
         owl_insert_widget(&mut conn, &existing).unwrap();
         ensure_whatsapp_hub_widget(&mut conn, board).unwrap();
-        assert_eq!(prop_f64(&Individual::get(&conn, &existing.id).unwrap().unwrap(), PRED_POSITION_X), Some(81.0));
-        assert!(Individual::get(&conn, &whatsapp_hub_ids(board).1).unwrap().is_none());
+        assert_eq!(
+            prop_f64(
+                &Individual::get(&conn, &existing.id).unwrap().unwrap(),
+                PRED_POSITION_X
+            ),
+            Some(81.0)
+        );
+        assert!(Individual::get(&conn, &whatsapp_hub_ids(board).1)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
     fn whatsapp_hub_creation_rolls_back_as_one_unit() {
         let dir = tempfile::tempdir().unwrap();
-        let mut conn = foundation_core::eavto::initialize_db(&dir.path().join("rollback.sqlite")).unwrap();
+        let mut conn =
+            foundation_core::eavto::initialize_db(&dir.path().join("rollback.sqlite")).unwrap();
         prepare_hub_fixture(&mut conn);
         let board = "foundation:rollback_board";
-        Individual::new(board).assert(&mut conn, BLACKBOARD_CLASS, board, BLACKBOARD_ICON, WIDGET_ORIGIN).unwrap();
+        Individual::new(board)
+            .assert(
+                &mut conn,
+                BLACKBOARD_CLASS,
+                board,
+                BLACKBOARD_ICON,
+                WIDGET_ORIGIN,
+            )
+            .unwrap();
         let (_, id) = whatsapp_hub_ids(board);
         let result: Result<(), String> = crate::owl::with_transaction(&mut conn, |conn| {
             ensure_whatsapp_hub_widget_in_transaction(conn, board)?;
@@ -1114,7 +1355,10 @@ mod tests {
         assert!(result.is_err());
         assert!(Individual::get(&conn, &id).unwrap().is_none());
         ensure_whatsapp_hub_widget(&mut conn, board).unwrap();
-        assert!(hub_belongs_to_board(&Individual::get(&conn, &id).unwrap().unwrap(), board));
+        assert!(hub_belongs_to_board(
+            &Individual::get(&conn, &id).unwrap().unwrap(),
+            board
+        ));
     }
 
     #[tokio::test]
@@ -1124,21 +1368,40 @@ mod tests {
         let mut conn = foundation_core::eavto::initialize_db(&path).unwrap();
         prepare_hub_fixture(&mut conn);
         let board = "foundation:concurrent_board";
-        Individual::new(board).assert(&mut conn, BLACKBOARD_CLASS, board, BLACKBOARD_ICON, WIDGET_ORIGIN).unwrap();
+        Individual::new(board)
+            .assert(
+                &mut conn,
+                BLACKBOARD_CLASS,
+                board,
+                BLACKBOARD_ICON,
+                WIDGET_ORIGIN,
+            )
+            .unwrap();
         let executor = DbExecutor::new(conn, path);
-        let a = executor.write(move |conn| { ensure_whatsapp_hub_widget(conn, board)?; Ok(String::new()) });
-        let b = executor.write(move |conn| { ensure_whatsapp_hub_widget(conn, board)?; Ok(String::new()) });
+        let a = executor.write(move |conn| {
+            ensure_whatsapp_hub_widget(conn, board)?;
+            Ok(String::new())
+        });
+        let b = executor.write(move |conn| {
+            ensure_whatsapp_hub_widget(conn, board)?;
+            Ok(String::new())
+        });
         let (first, second) = tokio::join!(a, b);
         first.unwrap();
         second.unwrap();
         let (legacy, id) = whatsapp_hub_ids(board);
-        executor.read(move |conn| {
-            assert!(Individual::get(conn, &legacy).unwrap().is_none());
-            assert!(hub_belongs_to_board(&Individual::get(conn, &id).unwrap().unwrap(), board));
-            Ok::<_, String>(())
-        }).await.unwrap();
+        executor
+            .read(move |conn| {
+                assert!(Individual::get(conn, &legacy).unwrap().is_none());
+                assert!(hub_belongs_to_board(
+                    &Individual::get(conn, &id).unwrap().unwrap(),
+                    board
+                ));
+                Ok::<_, String>(())
+            })
+            .await
+            .unwrap();
     }
-
 
     fn widget_type(id: &str, usage_note: Option<&str>) -> WidgetType {
         WidgetType {
@@ -1221,7 +1484,10 @@ pub fn blackboard__list_widget_types(conn: &Connection) -> Vec<WidgetType> {
     match try_blackboard__list_widget_types(conn) {
         Ok(types) => types,
         Err(error) => {
-            crate::commands::log_backend("warn", &format!("[widgets] rejecting WidgetType runtime contract: {error}"));
+            crate::commands::log_backend(
+                "warn",
+                &format!("[widgets] rejecting WidgetType runtime contract: {error}"),
+            );
             Vec::new()
         }
     }
@@ -1230,20 +1496,20 @@ pub fn blackboard__list_widget_types(conn: &Connection) -> Vec<WidgetType> {
 // @story foundation:UserStory_1797077399942
 // @ac foundation:AcceptanceCriterion_1797077408268
 pub fn try_blackboard__list_widget_types(conn: &Connection) -> Result<Vec<WidgetType>, String> {
-    let iris = Individual::find_by_class_with_date_range(
-        conn,
-        "foundation:WidgetType",
-        None,
-        None,
-        false,
-    ).map_err(|error| error.to_string())?;
+    let iris =
+        Individual::find_by_class_with_date_range(conn, "foundation:WidgetType", None, None, false)
+            .map_err(|error| error.to_string())?;
 
     let mut types = Vec::new();
     for iri in iris {
         if let Some(ind) = Individual::get(conn, &iri).map_err(|error| error.to_string())? {
             let id = match prop_str(&ind, "foundation:widgetTypeId") {
                 Some(id) => id,
-                None => return Err(format!("WidgetType is missing foundation:widgetTypeId: {iri}")),
+                None => {
+                    return Err(format!(
+                        "WidgetType is missing foundation:widgetTypeId: {iri}"
+                    ))
+                }
             };
             let name = ind.label.clone().unwrap_or_else(|| id.clone());
             let description = ind.comment.clone().unwrap_or_default();
@@ -1251,14 +1517,25 @@ pub fn try_blackboard__list_widget_types(conn: &Connection) -> Result<Vec<Widget
                 .unwrap_or_else(|| "owl:Thing".to_string());
             let width_role = match prop_str(&ind, WIDTH_ROLE_PROPERTY) {
                 Some(role) if valid_width_role(&role) => role,
-                Some(role) => return Err(format!("WidgetType has invalid width role '{role}': {iri}")),
-                None => return Err(format!("WidgetType is missing width role; migration may still be pending: {iri}")),
+                Some(role) => {
+                    return Err(format!("WidgetType has invalid width role '{role}': {iri}"))
+                }
+                None => {
+                    return Err(format!(
+                        "WidgetType is missing width role; migration may still be pending: {iri}"
+                    ))
+                }
             };
-            let _runtime_width = width_for_role(&width_role)
-                .ok_or_else(|| format!("WidgetType has invalid width role '{width_role}': {iri}"))?;
+            let _runtime_width = width_for_role(&width_role).ok_or_else(|| {
+                format!("WidgetType has invalid width role '{width_role}': {iri}")
+            })?;
             let width = match prop_f64(&ind, "foundation:widgetDefaultWidth") {
                 Some(width) if width.is_finite() && width > 0.0 => width,
-                _ => return Err(format!("WidgetType is missing a valid compatibility width: {iri}")),
+                _ => {
+                    return Err(format!(
+                        "WidgetType is missing a valid compatibility width: {iri}"
+                    ))
+                }
             };
             let height = match prop_f64(&ind, "foundation:widgetDefaultHeight") {
                 Some(h) => h,
@@ -1298,14 +1575,17 @@ pub fn try_blackboard__list_widget_types(conn: &Connection) -> Result<Vec<Widget
 /// Assigns width roles to all existing WidgetTypes after validating the full migration set.
 /// No writes occur until every type has exactly one finite positive legacy width.
 pub fn migrate_widget_width_roles(conn: &mut Connection) -> Result<usize, String> {
-    let iris = Individual::find_by_class_with_date_range(conn, "foundation:WidgetType", None, None, false)
-        .map_err(|error| error.to_string())?;
+    let iris =
+        Individual::find_by_class_with_date_range(conn, "foundation:WidgetType", None, None, false)
+            .map_err(|error| error.to_string())?;
     let mut plan = Vec::with_capacity(iris.len());
     for iri in iris {
         let individual = Individual::get(conn, &iri)
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("WidgetType disappeared during width-role preflight: {iri}"))?;
-        let values = individual.properties.iter()
+        let values = individual
+            .properties
+            .iter()
             .filter(|(property, _)| property == "foundation:widgetDefaultWidth")
             .map(|(_, value)| value)
             .collect::<Vec<_>>();
@@ -1319,16 +1599,23 @@ pub fn migrate_widget_width_roles(conn: &mut Connection) -> Result<usize, String
                 .ok_or_else(|| format!("WidgetType has invalid default width; migration aborted before writes: {iri}"))?,
             _ => return Err(format!("WidgetType has invalid default width; migration aborted before writes: {iri}")),
         };
-        let role_values = individual.properties.iter()
+        let role_values = individual
+            .properties
+            .iter()
             .filter(|(property, _)| property == WIDTH_ROLE_PROPERTY)
             .map(|(_, value)| value)
             .collect::<Vec<_>>();
         let role = match role_values.as_slice() {
             [Object::Literal { value, .. }] if valid_width_role(value) => value.clone(),
-            _ => role_for_legacy_width(width)
-                .ok_or_else(|| format!("WidgetType width cannot map to a role; migration aborted before writes: {iri}"))?,
+            _ => role_for_legacy_width(width).ok_or_else(|| {
+                format!(
+                    "WidgetType width cannot map to a role; migration aborted before writes: {iri}"
+                )
+            })?,
         };
-        let role = if prop_str(&individual, "foundation:widgetTypeId").as_deref() == Some(WHATSAPP_CONVERSATION_WIDGET_TYPE) {
+        let role = if prop_str(&individual, "foundation:widgetTypeId").as_deref()
+            == Some(WHATSAPP_CONVERSATION_WIDGET_TYPE)
+        {
             "3/6".to_string()
         } else {
             role
@@ -1340,21 +1627,33 @@ pub fn migrate_widget_width_roles(conn: &mut Connection) -> Result<usize, String
     for (iri, role) in &plan {
         let current = crate::owl::get_literal_property(conn, iri, WIDTH_ROLE_PROPERTY)
             .map_err(|error| error.to_string())?;
-        if current.as_deref() == Some(role.as_str()) { continue; }
-        crate::owl::replace_all_property_literals(conn, iri, WIDTH_ROLE_PROPERTY, &[role.as_str()], "widget_width_role_migration")
-            .map_err(|error| error.to_string())?;
+        if current.as_deref() == Some(role.as_str()) {
+            continue;
+        }
+        crate::owl::replace_all_property_literals(
+            conn,
+            iri,
+            WIDTH_ROLE_PROPERTY,
+            &[role.as_str()],
+            "widget_width_role_migration",
+        )
+        .map_err(|error| error.to_string())?;
         changed += 1;
     }
     for (iri, role) in &plan {
         let readback = Individual::get(conn, iri)
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("WidgetType disappeared during width-role readback: {iri}"))?;
-        let role_values = readback.properties.iter()
+        let role_values = readback
+            .properties
+            .iter()
             .filter(|(property, _)| property == WIDTH_ROLE_PROPERTY)
             .map(|(_, value)| value)
             .collect::<Vec<_>>();
         if !matches!(role_values.as_slice(), [Object::Literal { value, .. }] if value == role) {
-            return Err(format!("WidgetType width-role migration readback mismatch for {iri}"));
+            return Err(format!(
+                "WidgetType width-role migration readback mismatch for {iri}"
+            ));
         }
     }
     Ok(changed)
@@ -1577,30 +1876,74 @@ pub async fn widget_blackboard__add_widget(
     let widget_type_check = widget_type.clone();
     let entity_id_check = entity_id.clone();
     let bb_iri_check = bb_iri.clone();
-    let (resolved_type, default_width, default_height, default_width_role, spec_template_iri, existing_widget) = executor
+    let (
+        resolved_type,
+        default_width,
+        default_height,
+        default_width_role,
+        spec_template_iri,
+        existing_widget,
+    ) = executor
         .read(move |conn| {
             let resolved = resolve_widget_type(conn, &entity_id_check, &widget_type_check);
             let type_dimensions = try_blackboard__list_widget_types(conn)?
                 .into_iter()
-                .filter_map(|widget_type| width_for_role(&widget_type.default_width_role).map(|width| (widget_type.id, (width, widget_type.default_height, widget_type.default_width_role))))
+                .filter_map(|widget_type| {
+                    width_for_role(&widget_type.default_width_role).map(|width| {
+                        (
+                            widget_type.id,
+                            (
+                                width,
+                                widget_type.default_height,
+                                widget_type.default_width_role,
+                            ),
+                        )
+                    })
+                })
                 .collect::<std::collections::HashMap<_, _>>();
             let (default_width, default_height, default_width_role) = type_dimensions
                 .get(&resolved)
                 .cloned()
                 .ok_or_else(|| format!("Invalid widget type: {}", resolved.clone()))?;
             let template = resolve_widget_spec_template(conn, &entity_id_check, &resolved);
-            let widget_iri = format!("foundation:Widget_{}_{}_{}", resolved, sanitize_for_iri(&entity_id_check), sanitize_for_iri(&bb_iri_check));
+            let widget_iri = format!(
+                "foundation:Widget_{}_{}_{}",
+                resolved,
+                sanitize_for_iri(&entity_id_check),
+                sanitize_for_iri(&bb_iri_check)
+            );
             let existing = if resolved == WHATSAPP_CONVERSATION_WIDGET_TYPE {
-                find_existing_whatsapp_conversation_widget(conn, &entity_id_check, &bb_iri_check, &type_dimensions)?
+                find_existing_whatsapp_conversation_widget(
+                    conn,
+                    &entity_id_check,
+                    &bb_iri_check,
+                    &type_dimensions,
+                )?
             } else {
-                find_existing_widget_by_id(conn, &widget_iri, &entity_id_check, &bb_iri_check, &type_dimensions)?
+                find_existing_widget_by_id(
+                    conn,
+                    &widget_iri,
+                    &entity_id_check,
+                    &bb_iri_check,
+                    &type_dimensions,
+                )?
             };
-            Ok((resolved, default_width, default_height, default_width_role, template, existing))
+            Ok((
+                resolved,
+                default_width,
+                default_height,
+                default_width_role,
+                template,
+                existing,
+            ))
         })
         .await?;
 
     if let Some(existing) = existing_widget {
-        let result = OpenWidgetResult { widget: existing, already_existed: true };
+        let result = OpenWidgetResult {
+            widget: existing,
+            already_existed: true,
+        };
         app.emit("widget-added", result.clone()).ok();
         return Ok(result);
     }
@@ -1626,20 +1969,23 @@ pub async fn widget_blackboard__add_widget(
         content: None,
     };
 
-    let result = OpenWidgetResult { widget: widget.clone(), already_existed: false };
+    let result = OpenWidgetResult {
+        widget: widget.clone(),
+        already_existed: false,
+    };
     app.emit("widget-added", result.clone()).ok();
 
     let widget_clone = widget.clone();
     let persisted = executor
-            .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
-                // Concurrent opens can both resolve before either write commits.
-                // Never overwrite the first widget's persisted position or state.
-                if !Individual::exists(conn, &widget_clone.id).map_err(|error| error.to_string())? {
-                    owl_insert_widget(conn, &widget_clone)?;
-                }
-                Ok(widget_clone.id.clone())
-            })
-            .await;
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
+            // Concurrent opens can both resolve before either write commits.
+            // Never overwrite the first widget's persisted position or state.
+            if !Individual::exists(conn, &widget_clone.id).map_err(|error| error.to_string())? {
+                owl_insert_widget(conn, &widget_clone)?;
+            }
+            Ok(widget_clone.id.clone())
+        })
+        .await;
     if let Err(error) = persisted {
         app.emit("widget-add-failed", widget.id.clone()).ok();
         return Err(error);

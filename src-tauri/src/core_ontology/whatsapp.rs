@@ -221,6 +221,12 @@ fn sync_raw_event_schema(conn: &mut Connection) -> Result<(), String> {
                 false,
             ),
             (
+                "foundation:whatsappRawEventHeader",
+                "xsd:string",
+                PropertyType::DatatypeProperty,
+                false,
+            ),
+            (
                 "foundation:whatsappRawEventSession",
                 "foundation:WhatsAppSession",
                 PropertyType::ObjectProperty,
@@ -2332,6 +2338,8 @@ fn sync_history_occurrence_schema(conn: &mut Connection) -> Result<(), String> {
     })
 }
 
+// @story foundation:UserStory_1796129943147
+// @ac foundation:AcceptanceCriterion_1796129963314
 fn sync_inbound_stanza_schema(conn: &mut Connection) -> Result<(), String> {
     const CLASS: &str = "foundation:WhatsAppInboundStanzaRecord";
     const PARENT: &str = "foundation:AbstractContinuant";
@@ -2419,6 +2427,18 @@ fn sync_inbound_stanza_schema(conn: &mut Connection) -> Result<(), String> {
             (
                 "foundation:inboundStanzaLogicalKey",
                 "xsd:string",
+                PropertyType::DatatypeProperty,
+                false,
+            ),
+            (
+                "foundation:inboundStanzaDeferralReason",
+                "xsd:string",
+                PropertyType::DatatypeProperty,
+                false,
+            ),
+            (
+                "foundation:inboundStanzaDeferredAt",
+                "xsd:dateTime",
                 PropertyType::DatatypeProperty,
                 false,
             ),
@@ -3659,19 +3679,35 @@ fn ensure_whatsapp_conversation_widget_type(conn: &mut Connection) -> Result<(),
         for (predicate, object) in [
             (
                 "foundation:widgetTypeId",
-                Object::Literal { value: TYPE_ID.into(), datatype: Some("xsd:string".into()), language: None },
+                Object::Literal {
+                    value: TYPE_ID.into(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                },
             ),
             (
                 "foundation:widgetSupportedClass",
-                Object::Literal { value: "foundation:WhatsAppConversation".into(), datatype: Some("xsd:string".into()), language: None },
+                Object::Literal {
+                    value: "foundation:WhatsAppConversation".into(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                },
             ),
             (
                 "foundation:widgetDefaultWidth",
-                Object::Literal { value: "500".into(), datatype: Some("xsd:decimal".into()), language: None },
+                Object::Literal {
+                    value: "500".into(),
+                    datatype: Some("xsd:decimal".into()),
+                    language: None,
+                },
             ),
             (
                 "foundation:widgetDefaultHeight",
-                Object::Literal { value: "500".into(), datatype: Some("xsd:decimal".into()), language: None },
+                Object::Literal {
+                    value: "500".into(),
+                    datatype: Some("xsd:decimal".into()),
+                    language: None,
+                },
             ),
             ("foundation:hasStatus", Object::Iri(status)),
         ] {
@@ -3682,20 +3718,15 @@ fn ensure_whatsapp_conversation_widget_type(conn: &mut Connection) -> Result<(),
     } else {
         for (predicate, value) in [
             ("foundation:widgetTypeId", TYPE_ID),
-            ("foundation:widgetSupportedClass", "foundation:WhatsAppConversation"),
+            (
+                "foundation:widgetSupportedClass",
+                "foundation:WhatsAppConversation",
+            ),
         ] {
             set_whatsapp_widget_literal_if_changed(conn, TYPE_IRI, predicate, value)?;
         }
-        set_whatsapp_widget_dimension_if_changed(
-            conn,
-            "foundation:widgetDefaultWidth",
-            "500",
-        )?;
-        set_whatsapp_widget_dimension_if_changed(
-            conn,
-            "foundation:widgetDefaultHeight",
-            "500",
-        )?;
+        set_whatsapp_widget_dimension_if_changed(conn, "foundation:widgetDefaultWidth", "500")?;
+        set_whatsapp_widget_dimension_if_changed(conn, "foundation:widgetDefaultHeight", "500")?;
     }
     set_whatsapp_widget_literal_if_changed(
         conn,
@@ -3801,7 +3832,10 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
             allowed_statuses.push(status.to_string());
         }
     }
-    let allowed_refs = allowed_statuses.iter().map(String::as_str).collect::<Vec<_>>();
+    let allowed_refs = allowed_statuses
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
     owl::replace_all_property_iris(
         conn,
         "foundation:WhatsAppMessage",
@@ -3876,6 +3910,7 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
         ("foundation:whatsappMessageRawPayload", "WhatsApp Message Raw Payload", "Locally preserved serialized protobuf payload for future inspection and reprocessing.", "foundation:WhatsAppMessage", "foundation:File", PropertyType::ObjectProperty),
         ("foundation:whatsappMessageAttachment", "WhatsApp Message Attachment", "Original media file received with this WhatsApp message.", "foundation:WhatsAppMessage", "foundation:File", PropertyType::ObjectProperty),
         ("foundation:whatsappMessageConversation", "WhatsApp Message Conversation", "Conversation that contains the received message.", "foundation:WhatsAppMessage", "foundation:WhatsAppConversation", PropertyType::ObjectProperty),
+        ("foundation:whatsappMessageImportScope", "WhatsApp Message Import Scope", "Authenticated WhatsApp account scope that supplied this message.", "foundation:WhatsAppMessage", "foundation:WhatsAppImportScope", PropertyType::ObjectProperty),
         ("foundation:whatsappMessageOrigin", "WhatsApp Message Origin", "Whether the message arrived from history synchronization or the live stream.", "foundation:WhatsAppMessage", "xsd:string", PropertyType::DatatypeProperty),
         ("foundation:whatsappMessageEditedAt", "WhatsApp Message Edited At", "Latest accepted source edit timestamp for this message; used to ignore stale edit replays.", "foundation:WhatsAppMessage", "xsd:dateTime", PropertyType::DatatypeProperty),
         ("foundation:whatsappStatusKey", "WhatsApp Status Key", "Stable identifier for a publication in the WhatsApp status feed.", "foundation:WhatsAppStatus", "xsd:string", PropertyType::DatatypeProperty),
@@ -3883,6 +3918,7 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
         ("foundation:whatsappStatusContent", "Conteúdo do status", "Text accompanying the WhatsApp status publication.", "foundation:WhatsAppStatus", "xsd:string", PropertyType::DatatypeProperty),
         ("foundation:whatsappStatusPublishedAt", "Publicado em", "Timestamp at which the WhatsApp status was published.", "foundation:WhatsAppStatus", "xsd:dateTime", PropertyType::DatatypeProperty),
         ("foundation:whatsappStatusSession", "WhatsApp Session Status", "Status publication included in the session hub index; supports bounded date-ordered hub pages.", "foundation:WhatsAppStatus", "foundation:WhatsAppSession", PropertyType::ObjectProperty),
+        ("foundation:whatsappStatusImportScope", "WhatsApp Status Import Scope", "Authenticated WhatsApp account scope that supplied this status.", "foundation:WhatsAppStatus", "foundation:WhatsAppImportScope", PropertyType::ObjectProperty),
         ("foundation:whatsappStatusPayloadType", "WhatsApp Status Payload Type", "Top-level WhatsApp protobuf payload variant of this status.", "foundation:WhatsAppStatus", "xsd:string", PropertyType::DatatypeProperty),
         ("foundation:whatsappStatusMediaType", "WhatsApp Status Media Type", "Kind of media referenced by this status publication.", "foundation:WhatsAppStatus", "xsd:string", PropertyType::DatatypeProperty),
         ("foundation:whatsappStatusMediaStatus", "WhatsApp Status Media Status", "Download lifecycle for original media attached to this status.", "foundation:WhatsAppStatus", "xsd:string", PropertyType::DatatypeProperty),

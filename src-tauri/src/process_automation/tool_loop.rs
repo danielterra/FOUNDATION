@@ -69,7 +69,10 @@ fn compaction_ratio(input_tokens: u32, max_tokens: u32) -> Option<f32> {
     (max_tokens > 0).then(|| input_tokens as f32 / max_tokens as f32)
 }
 
-fn take_compaction_usage(before: &mut Option<u32>, after: Option<u32>) -> Option<(u32, Option<u32>)> {
+fn take_compaction_usage(
+    before: &mut Option<u32>,
+    after: Option<u32>,
+) -> Option<(u32, Option<u32>)> {
     before.take().map(|before| (before, after))
 }
 
@@ -209,9 +212,12 @@ pub async fn run_tool_loop(
             &mut pending_compaction_before,
             response.usage.as_ref().map(|usage| usage.input_tokens),
         ) {
-            crate::commands::log_backend("info", &format!(
-                "[TASK COMPACTION] input_tokens_before={before} input_tokens_after={after:?}"
-            ));
+            crate::commands::log_backend(
+                "info",
+                &format!(
+                    "[TASK COMPACTION] input_tokens_before={before} input_tokens_after={after:?}"
+                ),
+            );
         }
         crate::commands::log_backend(
             "debug",
@@ -1025,9 +1031,13 @@ mod tests {
                         },
                     )],
                     "tantivy-lock-test",
-                ).unwrap();
+                )
+                .unwrap();
                 foundation_core::search::init(&dir.path().join("index"), &conn);
-                assert_eq!(foundation_core::search::search("saffron", None, 5), ["test:published-result"]);
+                assert_eq!(
+                    foundation_core::search::search("saffron", None, 5),
+                    ["test:published-result"]
+                );
                 let executor = DbExecutor::new(conn, path);
                 let guard = foundation_core::search::test_helpers::lock_search_index();
                 let before = foundation_core::search::test_helpers::published_view_checks();
@@ -1051,9 +1061,7 @@ mod tests {
                 });
 
                 tokio::time::timeout(std::time::Duration::from_secs(15), async {
-                    while foundation_core::search::test_helpers::published_view_checks()
-                        == before
-                    {
+                    while foundation_core::search::test_helpers::published_view_checks() == before {
                         tokio::task::yield_now().await;
                     }
                 })
@@ -1099,7 +1107,10 @@ mod tests {
                     .await
                     .unwrap();
                 let result: serde_json::Value = serde_json::from_str(&result).unwrap();
-                assert_eq!(result["success"], true, "search must succeed before writer lock release");
+                assert_eq!(
+                    result["success"], true,
+                    "search must succeed before writer lock release"
+                );
                 assert_eq!(
                     result,
                     serde_json::from_str::<serde_json::Value>(&expected).unwrap()
@@ -1495,10 +1506,16 @@ mod compaction_policy_tests {
     #[test]
     fn pairs_next_input_usage_once_and_preserves_unknown() {
         let mut before = Some(120);
-        assert_eq!(super::take_compaction_usage(&mut before, Some(42)), Some((120, Some(42))));
+        assert_eq!(
+            super::take_compaction_usage(&mut before, Some(42)),
+            Some((120, Some(42)))
+        );
         assert_eq!(super::take_compaction_usage(&mut before, Some(40)), None);
         before = Some(150);
-        assert_eq!(super::take_compaction_usage(&mut before, None), Some((150, None)));
+        assert_eq!(
+            super::take_compaction_usage(&mut before, None),
+            Some((150, None))
+        );
     }
 
     #[test]

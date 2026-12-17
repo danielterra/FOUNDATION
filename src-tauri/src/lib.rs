@@ -12,11 +12,13 @@ mod namespaces;
 pub use foundation_core::diagnostics;
 pub use foundation_core::eavto;
 pub mod paths {
-    pub use foundation_core::paths::{attachments_dir, foundation_dir, inbox_dir, set_foundation_dir};
     pub use crate::private_paths::{
         ensure_private_directory, ensure_whatsapp_private_dir, ensure_whatsapp_staging_dir,
         is_whatsapp_private_path, legacy_whatsapp_private_file, whatsapp_private_dir,
         whatsapp_private_roots, whatsapp_staging_dir,
+    };
+    pub use foundation_core::paths::{
+        attachments_dir, foundation_dir, inbox_dir, set_foundation_dir,
     };
 
     pub fn resolve_path(stored: &str) -> std::path::PathBuf {
@@ -45,8 +47,14 @@ pub mod ingestion;
 mod mcp;
 pub mod process_automation;
 pub mod realtime;
-pub mod whatsapp_store;
+pub mod whatsapp_official_ingress;
+#[cfg(not(feature = "synthetic-harness"))]
+pub(crate) mod whatsapp_pending_index;
+#[cfg(feature = "synthetic-harness")]
+#[doc(hidden)]
+pub mod whatsapp_pending_index;
 pub mod whatsapp_raw_recovery;
+pub mod whatsapp_store;
 pub mod whatsapp_wire_validator;
 pub mod write_priority;
 

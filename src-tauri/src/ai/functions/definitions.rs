@@ -1366,8 +1366,14 @@ mod query_config_description_tests {
 
     #[test]
     fn define_property_exposes_order_and_limit_in_tool_schema() {
-        let tool = get_tool_definitions().into_iter().find(|tool| tool.name == "define_property").unwrap();
-        let description = tool.input_schema["properties"]["operations"]["items"]["properties"]["query_config"]["description"].as_str().unwrap();
+        let tool = get_tool_definitions()
+            .into_iter()
+            .find(|tool| tool.name == "define_property")
+            .unwrap();
+        let description = tool.input_schema["properties"]["operations"]["items"]["properties"]
+            ["query_config"]["description"]
+            .as_str()
+            .unwrap();
         assert!(description.contains("orderBy"));
         assert!(description.contains("propertyIri"));
         assert!(description.contains("direction"));

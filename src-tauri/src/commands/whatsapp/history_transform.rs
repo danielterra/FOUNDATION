@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use whatsapp_rust::wacore::proto_helpers::MessageExt;
-use whatsapp_rust::waproto::{buffa::Message as _, whatsapp as wa};
+use whatsapp_rust::waproto::{protobuf::Message as _, whatsapp as wa};
 
 use crate::owl::DbExecutor;
 use crate::whatsapp_store::{
@@ -15,7 +15,10 @@ use crate::whatsapp_store::{
 use crate::whatsapp_wire_validator::{extract_history_occurrences, HistoryOccurrences, Limits};
 use tauri::Manager;
 
-use super::live_transform::{CaptureScan, LiveTransform};
+#[cfg(test)]
+use super::live_transform::CaptureScan;
+use super::live_transform::LiveTransform;
+use super::WhatsAppClientExt;
 use super::{history_event_key, history_raw_occurrence_identity, protocol_message_payload_type};
 
 const WIRE_LIMITS: Limits = Limits {
@@ -26,39 +29,6 @@ const WIRE_LIMITS: Limits = Limits {
 static RAW_PROTOCOL_FAILURE_LOG_BUDGET: AtomicUsize = AtomicUsize::new(10);
 const IDLE_MIN: Duration = Duration::from_secs(5);
 const IDLE_MAX: Duration = Duration::from_secs(60);
-
-#[derive(Default)]
-struct LiveScanCounts {
-    attempts: usize,
-    seen: HashSet<String>,
-    saturated: bool,
-}
-
-impl LiveScanCounts {
-    fn record(&mut self, event: &str) {
-        self.attempts += 1;
-        if self.seen.len() < 4096 {
-            self.seen.insert(event.to_owned());
-        } else if !self.seen.contains(event) {
-            self.saturated = true;
-        }
-    }
-}
-
-fn record_live_scan(event: &str) {
-    static COUNTS: Mutex<Option<(i64, LiveScanCounts)>> = Mutex::new(None);
-    let minute = chrono::Utc::now().timestamp().div_euclid(60);
-    let mut guard = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.as_ref().is_some_and(|(previous, _)| *previous != minute) {
-        if let Some((previous, counts)) = guard.take() {
-            crate::diagnostics::log_backend("info", &format!(
-                "[whatsapp] RAW live scan minute_utc={} attempts={} distinct={} distinct_lower_bound={}",
-                previous * 60, counts.attempts, counts.seen.len(), counts.saturated
-            ));
-        }
-    }
-    guard.get_or_insert_with(|| (minute, LiveScanCounts::default())).1.record(event);
-}
 
 const TRANSFORM_PAGE_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
 static LOGGED_UNCLASSIFIED_ERRORS: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
@@ -89,7 +59,10 @@ fn log_raw_sample(event: &str, reason: &str, detail: Option<&str>) {
     *count += 1;
     crate::diagnostics::log_backend(
         "info",
-        &format!("[whatsapp] RAW transform sample event={event} reason={reason} detail={}", detail.unwrap_or("")),
+        &format!(
+            "[whatsapp] RAW transform sample event={event} reason={reason} detail={}",
+            detail.unwrap_or("")
+        ),
     );
 }
 
@@ -98,6 +71,9 @@ pub(super) fn spawn(
     executor: DbExecutor,
     backend: Arc<store::OntologyWhatsAppBackend>,
     client: Arc<whatsapp_rust::Client>,
+    service: super::WhatsAppService,
+    history_events: tokio::sync::broadcast::Sender<super::HistorySyncPageResult>,
+    history_cache_config: whatsapp_rust::cache_config::CacheConfig,
     mut finished: tokio::sync::watch::Receiver<bool>,
     running: Arc<AtomicBool>,
     wake: Arc<tokio::sync::Notify>,
@@ -140,6 +116,9 @@ pub(super) fn spawn(
                                 client: &client,
                                 account: &account,
                                 scope: &scope,
+                                service: &service,
+                                history_events: &history_events,
+                                history_cache_config: &history_cache_config,
                             };
                             run(app.clone(), live, finished, &wake).await;
                             break;
@@ -207,19 +186,25 @@ fn deferred_reason(error: &str) -> String {
         "Existing RAW message timestamp conflict" => return "domain_timestamp_conflict".into(),
         "Existing RAW message key conflict" => return "domain_key_conflict".into(),
         "Existing RAW message conversation conflict" => {
-            return "domain_conversation_conflict".into()
+            return "domain_conversation_conflict".into();
         }
         "Existing RAW message sender conflict" => return "domain_sender_conflict".into(),
         "Existing RAW message sender origin conflict" => {
-            return "domain_sender_origin_conflict".into()
+            return "domain_sender_origin_conflict".into();
         }
         "Live RAW message identity conflict" | "Live RAW text identity conflict" => {
-            return "domain_identity_conflict".into()
+            return "domain_identity_conflict".into();
         }
         "Inbound stanza marker missing" => return "live_stanza_marker_missing".into(),
+        "Live inbound stanza marker missing; automatic repair disabled" => {
+            return "live_inbound_marker_missing_repair_disabled".into();
+        }
+        "Live RAW settled without atomic domain linkage; automatic repair disabled" => {
+            return "live_raw_settled_without_atomic_linkage".into();
+        }
         "Live RAW has no unique verified message" => return "live_domain_unverified".into(),
         "RAW message reference target pending" | "RAW edit target not yet imported" => {
-            return "reference_target_pending".into()
+            return "reference_target_pending".into();
         }
         "RAW transform context preparation failed" => return "context_preparation".into(),
         "RAW transform media preparation failed" => return "media_preparation".into(),
@@ -270,7 +255,9 @@ fn deferred_reason(error: &str) -> String {
         let detail: String = error.chars().take(1200).collect();
         crate::diagnostics::log_backend(
             "warn",
-            &format!("[whatsapp] RAW transform unclassified error fingerprint={fingerprint:016x}: {detail}"),
+            &format!(
+                "[whatsapp] RAW transform unclassified error fingerprint={fingerprint:016x}: {detail}"
+            ),
         );
     }
     format!("unclassified_{fingerprint:016x}")
@@ -283,6 +270,20 @@ fn is_missing_control_target(error: &str) -> bool {
 #[cfg(test)]
 mod deferred_reason_tests {
     use super::*;
+
+    #[test]
+    fn live_marker_inconsistencies_remain_visible_without_repair() {
+        assert_eq!(
+            deferred_reason("Live inbound stanza marker missing; automatic repair disabled"),
+            "live_inbound_marker_missing_repair_disabled"
+        );
+        assert_eq!(
+            deferred_reason(
+                "Live RAW settled without atomic domain linkage; automatic repair disabled"
+            ),
+            "live_raw_settled_without_atomic_linkage"
+        );
+    }
 
     #[test]
     fn missing_edit_target_is_classified_as_pending_reference() {
@@ -303,32 +304,43 @@ mod deferred_reason_tests {
 
     #[test]
     fn text_with_known_reel_preview_keeps_nonempty_canonical_url_pending() {
-        use whatsapp_rust::waproto::buffa::MessageField;
+        use whatsapp_rust::waproto::protobuf::MessageField;
         let mut message = wa::Message {
             extended_text_message: MessageField::some(wa::message::ExtendedTextMessage {
                 text: Some("https://example.test/reel".into()),
                 canonical_url: Some(String::new()),
-                invite_link_group_type_v2: Some(wa::message::extended_text_message::InviteLinkGroupType::DEFAULT),
+                invite_link_group_type_v2: Some(
+                    wa::message::extended_text_message::InviteLinkGroupType::DEFAULT,
+                ),
                 link_preview_metadata: MessageField::some(wa::message::LinkPreviewMetadata {
                     fb_experiment_id: Some(0),
                     link_media_duration: Some(30),
-                    social_media_post_type: Some(wa::message::link_preview_metadata::SocialMediaPostType::REEL),
+                    social_media_post_type: Some(
+                        wa::message::link_preview_metadata::SocialMediaPostType::REEL,
+                    ),
                     ..Default::default()
                 }),
                 ..Default::default()
             }),
             ..Default::default()
         };
-        assert!(crate::whatsapp_wire_validator::validate_message_payload(&message.encode_to_vec(), WIRE_LIMITS).is_ok());
+        assert!(crate::whatsapp_wire_validator::validate_message_payload(
+            &message.encode_to_vec(),
+            WIRE_LIMITS
+        )
+        .is_ok());
         assert!(extended_text(&message).is_some());
-        message.extended_text_message.as_option_mut().unwrap().canonical_url =
-            Some("https://different.example".into());
+        message
+            .extended_text_message
+            .as_option_mut()
+            .unwrap()
+            .canonical_url = Some("https://different.example".into());
         assert!(extended_text(&message).is_none());
     }
 
     #[test]
     fn old_path_identity_remains_valid_after_message_key_becomes_readable() {
-        use whatsapp_rust::waproto::buffa::MessageField;
+        use whatsapp_rust::waproto::protobuf::MessageField;
         let info = wa::WebMessageInfo {
             key: MessageField::some(wa::MessageKey {
                 remote_jid: Some("15551234567@s.whatsapp.net".into()),
@@ -342,13 +354,46 @@ mod deferred_reason_tests {
         let digest = "sha256:page";
         let path = "/2:3/2:1/1:1";
         let payload = b"exact retained occurrence";
-        let identity = history_raw_occurrence_identity(account, "message", None, payload, digest, path);
-        let event = store::stable_iri("WhatsAppRawEvent", &format!("{}\0{identity}", crate::core_ontology::whatsapp::SESSION_IRI));
-        assert!(matches_history_identity(&event, Some(&identity), digest, path, account, "message", &info, payload));
-        assert!(!matches_history_identity(&event, Some(&identity), digest, "/2:4/2:1/1:1", account, "message", &info, payload));
-        assert!(!matches_history_identity(&event, Some(&identity), digest, path, account, "message", &info, b"different"));
+        let identity =
+            history_raw_occurrence_identity(account, "message", None, payload, digest, path);
+        let event = store::stable_iri(
+            "WhatsAppRawEvent",
+            &format!(
+                "{}\0{identity}",
+                crate::core_ontology::whatsapp::SESSION_IRI
+            ),
+        );
+        assert!(matches_history_identity(
+            &event,
+            Some(&identity),
+            digest,
+            path,
+            account,
+            "message",
+            &info,
+            payload
+        ));
+        assert!(!matches_history_identity(
+            &event,
+            Some(&identity),
+            digest,
+            "/2:4/2:1/1:1",
+            account,
+            "message",
+            &info,
+            payload
+        ));
+        assert!(!matches_history_identity(
+            &event,
+            Some(&identity),
+            digest,
+            path,
+            account,
+            "message",
+            &info,
+            b"different"
+        ));
     }
-
 }
 
 fn safe_error_property(error: &str, marker: &str) -> Option<String> {
@@ -627,13 +672,16 @@ fn matches_history_identity(
     // page/path/payload rather than by its then-unreadable message key. Both
     // identities must be derived from this verified source, never invented.
     [info.key.as_option(), None].into_iter().any(|key| {
-        let identity = history_raw_occurrence_identity(
-            account, kind, key, payload, digest, path,
-        );
-        event == store::stable_iri(
-            "WhatsAppRawEvent",
-            &format!("{}\0{identity}", crate::core_ontology::whatsapp::SESSION_IRI),
-        ) && stored_identity.is_none_or(|value| value == identity)
+        let identity = history_raw_occurrence_identity(account, kind, key, payload, digest, path);
+        event
+            == store::stable_iri(
+                "WhatsAppRawEvent",
+                &format!(
+                    "{}\0{identity}",
+                    crate::core_ontology::whatsapp::SESSION_IRI
+                ),
+            )
+            && stored_identity.is_none_or(|value| value == identity)
     })
 }
 
@@ -679,7 +727,7 @@ fn usable_key(value: &str) -> bool {
 
 pub(super) fn extended_text(message: &wa::Message) -> Option<&wa::message::ExtendedTextMessage> {
     let text = message.extended_text_message.as_option()?;
-    let mut recognized = wa::message::ExtendedTextMessage {
+    let mut recognized = whatsapp_rust::waproto::proto!(wa::message::ExtendedTextMessage {
         text: text.text.clone(),
         context_info: text.context_info.clone(),
         matched_text: text.matched_text.clone(),
@@ -692,25 +740,21 @@ pub(super) fn extended_text(message: &wa::Message) -> Option<&wa::message::Exten
         font: text.font,
         do_not_play_inline: text.do_not_play_inline,
         ..Default::default()
-    };
-    // Preserve non-empty canonical URLs for structured link support later.
-    if text.canonical_url.as_deref() == Some("") {
-        recognized.canonical_url = text.canonical_url.clone();
-    }
+    });
     if text.invite_link_group_type_v2
         == Some(wa::message::extended_text_message::InviteLinkGroupType::DEFAULT)
     {
         recognized.invite_link_group_type_v2 = text.invite_link_group_type_v2;
     }
     if let Some(preview) = text.link_preview_metadata.as_option() {
-        let understood = wa::message::LinkPreviewMetadata {
+        let understood = whatsapp_rust::waproto::proto!(wa::message::LinkPreviewMetadata {
             fb_experiment_id: preview.fb_experiment_id.filter(|value| *value == 0),
             link_media_duration: preview.link_media_duration,
             social_media_post_type: preview.social_media_post_type.filter(|value| {
                 *value == wa::message::link_preview_metadata::SocialMediaPostType::REEL
             }),
             ..Default::default()
-        };
+        });
         if understood.encode_to_vec() == preview.encode_to_vec() {
             recognized.link_preview_metadata = text.link_preview_metadata.clone();
         }
@@ -788,10 +832,10 @@ fn classify(
             })
         });
     }
-    let mut recognized = wa::Message {
+    let mut recognized = whatsapp_rust::waproto::proto!(wa::Message {
         message_context_info: message.message_context_info.clone(),
         ..Default::default()
-    };
+    });
     if let Some(call) = super::live_transform::supported_call_log(message) {
         let (sender, from_me) = sender_identity(info, key, chat, group)?;
         let id = key.id.as_deref().filter(|id| usable_key(id))?;
@@ -1134,10 +1178,10 @@ pub(crate) fn reaction_target(key: &wa::MessageKey, chat: &str) -> Option<Histor
 }
 
 pub(super) fn is_operational_message(message: &wa::Message) -> bool {
-    let mut recognized = wa::Message {
+    let mut recognized = whatsapp_rust::waproto::proto!(wa::Message {
         message_context_info: message.message_context_info.clone(),
         ..Default::default()
-    };
+    });
     let operational_protocol = message
         .protocol_message
         .as_option()
@@ -1376,18 +1420,27 @@ async fn run(
     wake: &tokio::sync::Notify,
 ) {
     let mut idle = IDLE_MIN;
-    let mut capture_scan = CaptureScan::default();
     let mut call_page_cursor = None;
-    let mut capture_wake_pending = false;
     while !*finished.borrow() {
-        if capture_scan.begin_pass(capture_wake_pending) {
-            capture_wake_pending = false;
-        }
         let result = tokio::select! {
             biased;
             _ = finished.changed() => break,
             result = async {
                 let cycle_started = std::time::Instant::now();
+                let official_capture_started = std::time::Instant::now();
+                let official_capture = super::process_pending_official_raw_captures(
+                    live.executor,
+                    live.client,
+                    &app,
+                    live.scope,
+                    live.service,
+                    live.history_events,
+                    live.history_cache_config,
+                ).await;
+                let official_capture_ms = official_capture_started.elapsed().as_millis();
+                if official_capture.is_err() {
+                    crate::diagnostics::log_backend("warn", "[whatsapp] official RAW recovery scan will retry");
+                }
                 let call_discovery_started = std::time::Instant::now();
                 let call_index = discover_history_calls(live.executor, live.scope, &mut call_page_cursor).await;
                 let call_discovery_ms = call_discovery_started.elapsed().as_millis();
@@ -1395,16 +1448,16 @@ async fn run(
                     crate::diagnostics::log_backend("warn", "[whatsapp] RAW call discovery will retry");
                 }
                 let scan_started = std::time::Instant::now();
-                let transformed = scan_supported(live.executor, live.account, live.scope, |_| true, Some((&live, &mut capture_scan)), Some(&app), Some(wake)).await?;
+                let transformed = scan_supported(live.executor, live.account, live.scope, |_| true, Some(&live), Some(&app), Some(wake)).await?;
                 let scan_ms = scan_started.elapsed().as_millis();
                 let cycle_ms = cycle_started.elapsed().as_millis();
-                if call_discovery_ms >= 50 || cycle_ms >= 1_000 {
+                if official_capture_ms >= 50 || call_discovery_ms >= 50 || cycle_ms >= 1_000 {
                     crate::diagnostics::log_backend("info", &format!(
-                        "[whatsapp] RAW transformation cycle call_discovery_ms={call_discovery_ms} scan_ms={scan_ms} total_ms={cycle_ms} call_index_more={}",
+                        "[whatsapp] RAW transformation cycle official_capture_recovery_ms={official_capture_ms} call_discovery_ms={call_discovery_ms} scan_ms={scan_ms} total_ms={cycle_ms} call_index_more={}",
                         call_index.as_ref().copied().unwrap_or(false),
                     ));
                 }
-                Ok::<_, String>(transformed || call_index.unwrap_or(false))
+                Ok::<_, String>(transformed || call_index.unwrap_or(false) || official_capture.unwrap_or(false))
             } => result,
         };
         match result {
@@ -1418,16 +1471,23 @@ async fn run(
                 idle = (idle * 2).min(IDLE_MAX);
             }
         }
-        let new_raw_arrived = tokio::select! {
-            biased;
-            _ = finished.changed() => break,
-            _ = wake.notified() => true,
-            _ = tokio::time::sleep(idle) => false,
-        };
+        let Some(new_raw_arrived) = wait_for_next_cycle(&mut finished, wake, idle).await else { break };
         if new_raw_arrived {
-            capture_wake_pending = true;
             idle = IDLE_MIN;
         }
+    }
+}
+
+pub(crate) async fn wait_for_next_cycle(
+    finished: &mut tokio::sync::watch::Receiver<bool>,
+    wake: &tokio::sync::Notify,
+    idle: Duration,
+) -> Option<bool> {
+    tokio::select! {
+        biased;
+        _ = finished.changed() => None,
+        _ = wake.notified() => Some(true),
+        _ = tokio::time::sleep(idle) => Some(false),
     }
 }
 
@@ -1465,6 +1525,7 @@ pub(crate) async fn scan_before_conversation_support(
 }
 
 // Poll the notification without waiting for it, at each history page boundary.
+#[cfg(test)]
 async fn consume_ready_wake(wake: &tokio::sync::Notify) -> bool {
     tokio::select! {
         biased;
@@ -1473,16 +1534,47 @@ async fn consume_ready_wake(wake: &tokio::sync::Notify) -> bool {
     }
 }
 
-// Run a separate newest pass without mutating the full scan's cursor.
-async fn service_live_wake<F, Fut>(wake: &tokio::sync::Notify, promote: F) -> Result<bool, String>
-where
-    F: FnOnce(CaptureScan) -> Fut,
-    Fut: std::future::Future<Output = Result<bool, String>>,
-{
-    if consume_ready_wake(wake).await {
-        promote(CaptureScan::newest_pass()).await
-    } else {
-        Ok(false)
+// Coalesce wakes while a snapshot is being drained. The next pass sees
+// arrivals committed after that snapshot without resetting the current cursor.
+#[cfg(test)]
+#[derive(Default)]
+struct NewestCaptureSchedule {
+    scan: Option<CaptureScan>,
+    pending: bool,
+    reusable: Option<CaptureScan>,
+}
+
+#[cfg(test)]
+impl NewestCaptureSchedule {
+    fn observe_wake(&mut self, wake: bool) {
+        self.pending |= wake;
+    }
+
+    fn step(&mut self, floor: Option<i64>, allow_start: bool) -> Option<&mut CaptureScan> {
+        if self.scan.as_ref().is_some_and(|scan| scan.done) {
+            self.reusable = self.scan.take();
+        }
+        if self.scan.is_none() && self.pending && allow_start {
+            let mut scan = self
+                .reusable
+                .take()
+                .unwrap_or_else(CaptureScan::newest_pass);
+            scan.restart_newest(floor);
+            self.scan = Some(scan);
+            self.pending = false;
+        }
+        self.scan.as_mut()
+    }
+
+    fn current_done(&self) -> bool {
+        self.scan.as_ref().is_none_or(|scan| scan.done)
+    }
+
+    fn defer_active(&mut self) {
+        if let Some(scan) = &mut self.scan {
+            scan.defer_pass();
+        }
+        self.pending = false;
     }
 }
 
@@ -1491,9 +1583,9 @@ async fn scan_supported(
     account: &str,
     scope: &str,
     supported: impl Fn(&Action) -> bool,
-    mut live: Option<(&LiveTransform<'_>, &mut CaptureScan)>,
+    live: Option<&LiveTransform<'_>>,
     app: Option<&tauri::AppHandle>,
-    wake: Option<&tokio::sync::Notify>,
+    _wake: Option<&tokio::sync::Notify>,
 ) -> Result<bool, String> {
     let mut cursor = None;
     let mut page_cache = VecDeque::<Page>::new();
@@ -1517,39 +1609,16 @@ async fn scan_supported(
     let mut candidate_scan_ms = 0u128;
     let mut action_ms = 0u128;
     let mut persistence_ms = 0u128;
-    let mut live_promotion_ms = 0u128;
-    let mut live_promotion_calls = 0usize;
-    let mut live_transform_ms = 0u128;
-    let mut live_transform_calls = 0usize;
-    let mut live_link_ms = 0u128;
-    let mut live_link_calls = 0usize;
     let mut counter_schedule_ms = 0u128;
     let mut counter_schedule_calls = 0usize;
     let mut source_reasons = BTreeMap::new();
-    let mut deferred_reasons = BTreeMap::new();
+    let mut deferred_reasons: BTreeMap<String, usize> = BTreeMap::new();
     let mut source_kinds = BTreeMap::new();
     let mut unsupported_reasons = BTreeMap::new();
     let mut next_report = std::time::Instant::now();
-    let mut capture_progress = false;
     let mut raw_scan_done = false;
     let scan_started = std::time::Instant::now();
     loop {
-        if let Some((live, capture_scan)) = &mut live {
-            if let Some(wake) = wake {
-                let live_for_wake = *live;
-                capture_progress |= service_live_wake(wake, |mut newest| async move {
-                    let mut progress = false;
-                    while !newest.done {
-                        progress |= live_for_wake.promote_page(&mut newest).await?;
-                    }
-                    Ok(progress)
-                }).await?;
-            }
-            let promotion_started = std::time::Instant::now();
-            capture_progress |= live.promote_page(capture_scan).await?;
-            live_promotion_ms += promotion_started.elapsed().as_millis();
-            live_promotion_calls += 1;
-        }
         let (sources, next) = if raw_scan_done {
             (Vec::new(), None)
         } else {
@@ -1572,76 +1641,16 @@ async fn scan_supported(
         for source in sources {
             let source = match source {
                 PendingWhatsAppTransform::History(source) => source,
-                PendingWhatsAppTransform::Live {
-                    event,
-                    job,
-                    settled,
-                } => {
-                    record_live_scan(&event);
-                    let event_for_count = event.clone();
-                    let (result, elapsed_ms) = match (settled, live.as_ref()) {
-                        (true, Some((live, _))) => {
-                            let started = std::time::Instant::now();
-                            let result = async {
-                                live.repair_marker_for_settled_live_raw(&event, &job)
-                                    .await?;
-                                store::link_live_domain_transform(
-                                    executor,
-                                    event,
-                                    job,
-                                    scope.to_owned(),
-                                )
-                                .await
-                            }
-                            .await;
-                            (result, started.elapsed().as_millis())
-                        }
-                        (true, None) => {
-                            let started = std::time::Instant::now();
-                            let result = store::link_live_domain_transform(
-                                executor,
-                                event,
-                                job,
-                                scope.to_owned(),
-                            )
-                            .await;
-                            (result, started.elapsed().as_millis())
-                        }
-                        (false, Some((live, _))) => {
-                            let started = std::time::Instant::now();
-                            let result = live.transform(event, job).await;
-                            (result, started.elapsed().as_millis())
-                        }
-                        (false, None) => continue,
-                    };
-                    if settled {
-                        live_link_ms += elapsed_ms;
-                        live_link_calls += 1;
-                    } else {
-                        live_transform_ms += elapsed_ms;
-                        live_transform_calls += 1;
-                    }
-                    match result {
-                        Ok(()) => {
-                            transformed += 1;
-                            let counter_started = std::time::Instant::now();
-                            schedule_import_scope_counts(app, executor, &event_for_count).await;
-                            counter_schedule_ms += counter_started.elapsed().as_millis();
-                            counter_schedule_calls += 1;
-                        }
-                        Err(error)
-                            if error == "Live RAW output requires a different interpreter" =>
-                        {
-                            unsupported += 1;
-                        }
-                        Err(error) => {
-                            deferred += 1;
-                            log_raw_sample(&event_for_count, &deferred_reason(&error), Some(&error));
-                            *deferred_reasons
-                                .entry(deferred_reason(&error))
-                                .or_insert(0usize) += 1;
-                        }
-                    }
+                PendingWhatsAppTransform::Live { event, settled, .. } => {
+                    let _ = (event, settled);
+                    deferred += 1;
+                    *deferred_reasons
+                        .entry(if settled {
+                            "legacy_signal_settled_missing_linkage".to_string()
+                        } else {
+                            "legacy_signal_replay_unavailable".to_string()
+                        })
+                        .or_insert(0usize) += 1;
                     continue;
                 }
             };
@@ -1754,10 +1763,17 @@ async fn scan_supported(
                     let ephemeral_duration = if message.payload_type == "ephemeralMessage" {
                         page.and_then(|page| page.message_at(&source, account))
                             .and_then(|(info, _)| {
-                                let context_expiration = info.message.as_option()
-                                    .and_then(|source| store::supported_message_context(source).ok().flatten())
+                                let context_expiration = info
+                                    .message
+                                    .as_option()
+                                    .and_then(|source| {
+                                        store::supported_message_context(source).ok().flatten()
+                                    })
                                     .and_then(|context| context.expiration);
-                                context_expiration.is_none().then_some(info.ephemeral_duration).flatten()
+                                context_expiration
+                                    .is_none()
+                                    .then_some(info.ephemeral_duration)
+                                    .flatten()
                             })
                             .filter(|seconds| *seconds > 0)
                     } else {
@@ -1789,8 +1805,8 @@ async fn scan_supported(
                 Action::Protocol(effect) => {
                     store::persist_history_protocol_effect(executor, source, effect).await
                 }
-                Action::EncryptedEventResponse(input) => match live.as_ref() {
-                    Some((live, _)) => match live.decrypt_event_response(input).await {
+                Action::EncryptedEventResponse(input) => match live {
+                    Some(live) => match live.decrypt_event_response(input).await {
                         Ok((target, response)) => {
                             store::persist_history_event_response(
                                 executor, source, target, response,
@@ -1801,8 +1817,8 @@ async fn scan_supported(
                     },
                     None => Err("RAW encrypted event response requires a connected account".into()),
                 },
-                Action::EncryptedVote(vote) => match live.as_ref() {
-                    Some((live, _)) => match live.decrypt_poll_vote(vote).await {
+                Action::EncryptedVote(vote) => match live {
+                    Some(live) => match live.decrypt_poll_vote(vote).await {
                         Ok((target, vote)) => {
                             store::persist_history_poll_vote(executor, source, target, vote).await
                         }
@@ -1822,11 +1838,19 @@ async fn scan_supported(
                     counter_schedule_calls += 1;
                 }
                 Err(error) => {
-                    log_raw_sample(&event_for_diagnostic, &deferred_reason(&error), Some(&error));
+                    log_raw_sample(
+                        &event_for_diagnostic,
+                        &deferred_reason(&error),
+                        Some(&error),
+                    );
                     if is_missing_control_target(&error)
                         && RAW_PROTOCOL_FAILURE_LOG_BUDGET
                             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                                if left > 0 { Some(left - 1) } else { None }
+                                if left > 0 {
+                                    Some(left - 1)
+                                } else {
+                                    None
+                                }
                             })
                             .is_ok()
                     {
@@ -1847,23 +1871,17 @@ async fn scan_supported(
             }
         }
         if live.is_some() && std::time::Instant::now() >= next_report {
-            let (received, persisted, failed) = crate::whatsapp_store::raw_ingress_counts();
-            let (bot_received, bot_persisted, bot_failed) = crate::whatsapp_store::raw_bot_ingress_counts();
-            crate::diagnostics::log_backend("info", &format!(
-                "[whatsapp] RAW pipeline live_received={received} live_persisted={persisted} live_failed={failed} bot_received={bot_received} bot_persisted={bot_persisted} bot_failed={bot_failed} selected={recognized} deferred={deferred} transformed={transformed} link_attempts={live_link_calls}"
-            ));
-            crate::diagnostics::log_backend("info", &format!(
-                "[whatsapp] RAW transformation progress recognized={recognized} committed={transformed} deferred={deferred} unsupported={unsupported} source_failures={source_failures} scanned={sources_scanned} source_kinds={source_kinds:?} unsupported_reasons={unsupported_reasons:?} page_records={source_page_records} page_opens={page_open_count} page_cache_hits={page_cache_hits} page_cache_evictions={page_cache_evictions} page_cache_bytes={page_cache_bytes} page_bytes={page_bytes} scan_wall_ms={} candidate_scan_ms={candidate_scan_ms} page_open_ms={page_open_ms} page_verify_ms={page_verify_ms} page_file_load_ms={page_file_load_ms} page_extract_ms={page_extract_ms} action_ms={action_ms} persistence_ms={persistence_ms} live_promotion_calls={live_promotion_calls} live_promotion_ms={live_promotion_ms} live_transform_calls={live_transform_calls} live_transform_ms={live_transform_ms} live_link_calls={live_link_calls} live_link_ms={live_link_ms} counter_schedule_calls={counter_schedule_calls} counter_schedule_ms={counter_schedule_ms} deferred_reasons={deferred_reasons:?} source_failure_reasons={source_reasons:?}",
-                scan_started.elapsed().as_millis(),
-            ));
+            crate::diagnostics::log_backend(
+                "info",
+                &format!(
+                    "[whatsapp] RAW transformation progress recognized={recognized} committed={transformed} deferred={deferred} unsupported={unsupported} source_failures={source_failures} scanned={sources_scanned} source_kinds={source_kinds:?} unsupported_reasons={unsupported_reasons:?} page_records={source_page_records} page_opens={page_open_count} page_cache_hits={page_cache_hits} page_cache_evictions={page_cache_evictions} page_cache_bytes={page_cache_bytes} page_bytes={page_bytes} scan_wall_ms={} candidate_scan_ms={candidate_scan_ms} page_open_ms={page_open_ms} page_verify_ms={page_verify_ms} page_file_load_ms={page_file_load_ms} page_extract_ms={page_extract_ms} action_ms={action_ms} persistence_ms={persistence_ms} counter_schedule_calls={counter_schedule_calls} counter_schedule_ms={counter_schedule_ms} deferred_reasons={deferred_reasons:?} source_failure_reasons={source_reasons:?}",
+                    scan_started.elapsed().as_millis(),
+                ),
+            );
             next_report = std::time::Instant::now() + IDLE_MAX;
         }
         raw_scan_done = next.is_none();
-        if raw_scan_done
-            && live
-                .as_ref()
-                .is_none_or(|(_, capture_scan)| capture_scan.done)
-        {
+        if raw_scan_done {
             break;
         }
         cursor = next;
@@ -1877,7 +1895,7 @@ async fn scan_supported(
             ),
         );
     }
-    Ok(transformed > 0 || capture_progress)
+    Ok(transformed > 0)
 }
 
 async fn schedule_import_scope_counts(
@@ -1918,7 +1936,9 @@ async fn schedule_import_scope_counts(
     if enqueued > 0 {
         crate::diagnostics::log_backend(
             "info",
-            &format!("[whatsapp] RAW transformation scheduled calculated import counters jobs={enqueued}"),
+            &format!(
+                "[whatsapp] RAW transformation scheduled calculated import counters jobs={enqueued}"
+            ),
         );
     }
 }
@@ -1927,8 +1947,7 @@ async fn schedule_import_scope_counts(
 mod temporary_preview_tests {
     use super::*;
     use wa::message::FutureProofMessage;
-    use whatsapp_rust::waproto::buffa::MessageField;
-
+    use whatsapp_rust::waproto::protobuf::MessageField;
 
     #[test]
     fn extended_text_is_transformable_with_optional_quoted_type_context() {
@@ -2003,9 +2022,7 @@ mod temporary_preview_tests {
                     text: Some("mensagem de texto".into()),
                     context_info: MessageField::some(wa::ContextInfo {
                         disappearing_mode: MessageField::some(wa::DisappearingMode {
-                            initiator: Some(
-                                wa::disappearing_mode::Initiator::CHANGED_IN_CHAT,
-                            ),
+                            initiator: Some(wa::disappearing_mode::Initiator::CHANGED_IN_CHAT),
                             ..Default::default()
                         }),
                         ..Default::default()
@@ -2159,7 +2176,9 @@ mod temporary_preview_tests {
         let mut live = message;
         live.content = "Não exibir".into();
         super::super::live_transform::apply_temporary_message(
-            &mut live, info.message.as_option().unwrap(), "viewOnceMessage"
+            &mut live,
+            info.message.as_option().unwrap(),
+            "viewOnceMessage",
         );
         assert!(live.content.is_empty());
         assert_eq!(live.extraction_status, "restricted");
@@ -2195,26 +2214,219 @@ mod temporary_preview_tests {
 #[cfg(test)]
 mod live_wake_service_tests {
     use super::*;
+    use crate::whatsapp_store::OntologyWhatsAppBackend;
+
+    #[test]
+    fn wakes_during_a_scan_schedule_one_followup_without_resetting_cursor() {
+        let mut schedule = NewestCaptureSchedule::default();
+        schedule.observe_wake(true);
+        let scan = schedule.step(Some(12), true).unwrap() as *mut CaptureScan;
+        schedule.observe_wake(true);
+        schedule.observe_wake(true);
+        assert_eq!(
+            schedule.step(Some(12), true).unwrap() as *mut CaptureScan,
+            scan
+        );
+        schedule.step(None, true).unwrap().finish_for_test();
+        assert!(schedule.step(Some(12), false).is_none());
+        assert!(schedule.pending);
+        assert!(schedule.step(Some(12), true).is_some());
+        schedule.step(None, true).unwrap().finish_for_test();
+        assert!(schedule.current_done());
+        assert!(!schedule.pending);
+    }
 
     #[tokio::test]
-    async fn wake_runs_newest_pass_before_full_scan_finishes() {
-        let wake = tokio::sync::Notify::new();
-        let full = CaptureScan::default();
-        wake.notify_one();
-        let ran = std::sync::atomic::AtomicBool::new(false);
-        let ran_ref = &ran;
-        let progress = service_live_wake(&wake, |mut scan| async move {
-            assert!(!scan.begin_pass(false));
-            ran_ref.store(true, std::sync::atomic::Ordering::Relaxed);
-            Ok(true)
+    async fn worker_promotion_interleaves_large_backlog_and_coalesces_wakes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fixture.sqlite");
+        let executor = DbExecutor::new(foundation_core::eavto::initialize_db(&path).unwrap(), path);
+        let backend = OntologyWhatsAppBackend::with_secret_policy(
+            executor.clone(),
+            whatsapp_rust::cache_config::MsgSecretPolicy::Managed,
+        );
+        async fn seed(executor: &DbExecutor, range: std::ops::Range<usize>) {
+            executor
+                .write(move |conn| {
+                    let mut triples = Vec::new();
+                    for i in range {
+                        let subject = format!("test:capture-{i:04}");
+                        let lit = |value: &str| crate::owl::Object::Literal {
+                            value: value.into(),
+                            datatype: Some("xsd:string".into()),
+                            language: None,
+                        };
+                        for (predicate, value) in [
+                            (
+                                "foundation:whatsappRawStanzaScope",
+                                crate::owl::Object::Iri("test:scope".into()),
+                            ),
+                            ("foundation:inboundStanzaVersion", lit("1")),
+                            ("foundation:inboundStanzaState", lit("pending")),
+                            (
+                                "foundation:whatsappLastAuthenticatedNetworkReceiptAt",
+                                crate::owl::Object::DateTime(if i >= 160 {
+                                    "2025-12-31T23:59:59+00:00".into()
+                                } else {
+                                    format!(
+                                        "2026-01-01T{:02}:{:02}:{:02}+00:00",
+                                        i / 3600,
+                                        i / 60 % 60,
+                                        i % 60
+                                    )
+                                }),
+                            ),
+                        ] {
+                            triples.push(crate::owl::Triple::new(&subject, predicate, value));
+                        }
+                    }
+                    crate::eavto::store::assert_triples(conn, &triples, "fixture")
+                        .map(|_| String::new())
+                        .map_err(|error| error.to_string())
+                })
+                .await
+                .unwrap();
+        }
+        seed(&executor, 0..160).await;
+        let mut full = CaptureScan::default();
+        full.seed_recent_head(&backend, "test:scope").await.unwrap();
+        let baseline_tx = full.recent_head().unwrap();
+        let mut attempted = Vec::new();
+        // Start the actual full scan before the burst, as the worker does.
+        full.promote_next(&backend, "test:scope", |id| {
+            attempted.push(id);
+            std::future::ready(Ok(()))
         })
         .await
         .unwrap();
-        assert!(progress && ran.load(std::sync::atomic::Ordering::Relaxed));
-        assert!(!full.done);
-        assert!(!service_live_wake(&wake, |_| async { panic!("no wake") })
+        seed(&executor, 160..225).await;
+        let wake = tokio::sync::Notify::new();
+        wake.notify_one();
+        let mut newest = NewestCaptureSchedule::default();
+        let recent_ids = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut full_ids = Vec::new();
+        for _ in 0..240 {
+            // Continuous wakes must not reset either cursor or prevent full progress.
+            wake.notify_one();
+            newest.observe_wake(consume_ready_wake(&wake).await);
+            if newest.scan.as_ref().is_some_and(|scan| scan.done) {
+                full.advance_recent_head(newest.scan.as_ref().and_then(|scan| scan.recent_head()));
+            }
+            let floor = full.recent_head();
+            if let Some(scan) = newest.step(floor, !full.done) {
+                scan.promote_next(&backend, "test:scope", {
+                    let recent_ids = recent_ids.clone();
+                    let executor = executor.clone();
+                    move |id| {
+                        let recent_ids = recent_ids.clone();
+                        let executor = executor.clone();
+                        async move {
+                            recent_ids.lock().unwrap().push(id.clone());
+                            if id == "test:capture-0200" {
+                                return Err("synthetic retry".into());
+                            }
+                            executor
+                                .write(move |conn| {
+                                    let state = crate::eavto::query::get_by_entity_predicate(
+                                        conn,
+                                        &id,
+                                        "foundation:inboundStanzaState",
+                                    )
+                                    .map_err(|error| error.to_string())?;
+                                    crate::eavto::store::retract_triples(
+                                        conn,
+                                        &state.triples,
+                                        "fixture",
+                                    )
+                                    .map_err(|error| error.to_string())?;
+                                    let processed = crate::owl::Triple::new(
+                                        &id,
+                                        "foundation:inboundStanzaState",
+                                        crate::owl::Object::Literal {
+                                            value: "processed".into(),
+                                            datatype: Some("xsd:string".into()),
+                                            language: None,
+                                        },
+                                    );
+                                    crate::eavto::store::assert_triples(
+                                        conn,
+                                        &[processed],
+                                        "fixture",
+                                    )
+                                    .map(|_| String::new())
+                                    .map_err(|error| error.to_string())
+                                })
+                                .await
+                                .map(|_| ())
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            full.promote_next(&backend, "test:scope", |id| {
+                full_ids.push(id);
+                std::future::ready(Ok(()))
+            })
             .await
-            .unwrap());
+            .unwrap();
+        }
+        let recent_ids = recent_ids.lock().unwrap();
+        assert!(recent_ids.contains(&"test:capture-0160".into()));
+        assert!(recent_ids.contains(&"test:capture-0224".into()));
+        assert!(recent_ids.contains(&"test:capture-0200".into()));
+        assert_eq!(
+            recent_ids.iter().collect::<HashSet<_>>().len(),
+            recent_ids.len()
+        );
+        assert!(full_ids.len() >= 65);
+        assert_eq!(full_ids[0], "test:capture-0001");
+        assert_eq!(
+            full_ids.iter().collect::<HashSet<_>>().len(),
+            full_ids.len()
+        );
+        assert!(full_ids.iter().all(|id| id.as_str() < "test:capture-0160"));
+        assert!(recent_ids
+            .iter()
+            .all(|id| id.as_str() >= "test:capture-0160"));
+        assert!(full.done);
+        assert!(newest.current_done());
+        assert!(newest.pending);
+        assert!(newest.step(full.recent_head(), false).is_none());
+        let successful_state = executor
+            .read(|conn| {
+                crate::owl::get_literal_property(
+                    conn,
+                    "test:capture-0160",
+                    "foundation:inboundStanzaState",
+                )
+                .map_err(|error| error.to_string())
+            })
+            .await
+            .unwrap();
+        assert_eq!(successful_state.as_deref(), Some("processed"));
+        let retryable = backend
+            .live_raw_capture_delta_page("test:scope".into(), baseline_tx, None)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(retryable, vec!["test:capture-0200".to_string()]);
+
+        // A single batch with thousands of tied, clock-regressed timestamps
+        // remains discoverable by transaction cursor, independent of date order.
+        let tx_floor = backend.live_raw_capture_snapshot_tx().await.unwrap();
+        seed(&executor, 1_000..2_100).await;
+        let (large_delta, _, _, has_more) = backend
+            .live_raw_capture_delta_page("test:scope".into(), tx_floor, None)
+            .await
+            .unwrap();
+        assert_eq!(large_delta.len(), 1_100);
+        assert!(!has_more);
+        assert!(large_delta.contains(&"test:capture-2099".into()));
+        assert_eq!(
+            large_delta.iter().collect::<HashSet<_>>().len(),
+            large_delta.len()
+        );
     }
 }
 

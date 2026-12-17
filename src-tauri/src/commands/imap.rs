@@ -77,11 +77,13 @@ fn existing_test_password(
     use_tls: bool,
     username: &str,
 ) -> Result<String, String> {
-    let literal = |property| crate::owl::get_literal_property(conn, account, property)
-        .map_err(|error| error.to_string());
+    let literal = |property| {
+        crate::owl::get_literal_property(conn, account, property).map_err(|error| error.to_string())
+    };
     if literal("foundation:imapHost")?.as_deref() != Some(host)
         || literal("foundation:imapPort")?.and_then(|v| v.parse::<u16>().ok()) != Some(port)
-        || literal("foundation:imapUseTLS")?.as_deref() != Some(if use_tls { "true" } else { "false" })
+        || literal("foundation:imapUseTLS")?.as_deref()
+            != Some(if use_tls { "true" } else { "false" })
         || literal("foundation:imapUsername")?.as_deref() != Some(username)
     {
         return Err("Informe a senha para testar um servidor ou usuário alterado.".into());
@@ -104,9 +106,14 @@ fn verify_account_test(
     password: &str,
 ) -> Result<(), String> {
     let fingerprint = crate::commands::setup_email_account_fingerprint(
-        &input.host, input.port, input.use_tls, &input.username, password,
+        &input.host,
+        input.port,
+        input.use_tls,
+        &input.username,
+        password,
     );
-    state.validate(token, &input.username, &fingerprint)
+    state
+        .validate(token, &input.username, &fingerprint)
         .map_err(|_| "Teste a conexão com a configuração atual antes de salvar.".to_string())
 }
 
@@ -126,7 +133,15 @@ pub async fn imap__save_account(
 ) -> Result<String, String> {
     let verification = verification.inner().clone();
     executor
-        .write(move |conn| save_account_with_verification(conn, account_iri, input, &verification_token, &verification))
+        .write(move |conn| {
+            save_account_with_verification(
+                conn,
+                account_iri,
+                input,
+                &verification_token,
+                &verification,
+            )
+        })
         .await
 }
 
@@ -138,8 +153,17 @@ fn save_account_with_verification(
     verification: &crate::commands::SetupEmailVerificationState,
 ) -> Result<String, String> {
     let password = if input.password.is_empty() {
-        let account = account_iri.as_deref().ok_or("Informe a senha da conta IMAP.")?;
-        existing_test_password(conn, account, &input.host, input.port, input.use_tls, &input.username)?
+        let account = account_iri
+            .as_deref()
+            .ok_or("Informe a senha da conta IMAP.")?;
+        existing_test_password(
+            conn,
+            account,
+            &input.host,
+            input.port,
+            input.use_tls,
+            &input.username,
+        )?
     } else {
         input.password.clone()
     };
@@ -200,10 +224,9 @@ fn save_account_with_verification(
         "imap",
     )?;
 
-    let existing_cred =
-        crate::owl::get_iri_property(conn, &iri, "foundation:hasCredential")
-            .ok()
-            .flatten();
+    let existing_cred = crate::owl::get_iri_property(conn, &iri, "foundation:hasCredential")
+        .ok()
+        .flatten();
 
     if !input.password.is_empty() {
         if let Some(old_cred) = &existing_cred {
@@ -334,7 +357,11 @@ pub async fn imap__test_connection(
     let password = if password.is_empty() {
         let account = account_iri.ok_or("Informe a senha da conta IMAP.")?;
         let (host, username) = (host.clone(), username.clone());
-        executor.read(move |conn| existing_test_password(conn, &account, &host, port, use_tls, &username)).await?
+        executor
+            .read(move |conn| {
+                existing_test_password(conn, &account, &host, port, use_tls, &username)
+            })
+            .await?
     } else {
         password
     };
@@ -412,7 +439,11 @@ mod verification_tests {
         let state = crate::commands::SetupEmailVerificationState::default();
         let mut input = input();
         let fingerprint = crate::commands::setup_email_account_fingerprint(
-            &input.host, input.port, input.use_tls, &input.username, &input.password,
+            &input.host,
+            input.port,
+            input.use_tls,
+            &input.username,
+            &input.password,
         );
         assert!(verify_account_test(&state, "", &input, &input.password).is_err());
         let token = state.record_success(&input.username, &fingerprint).unwrap();
@@ -435,19 +466,33 @@ mod verification_tests {
     #[test]
     fn save_rejects_unverified_or_changed_configuration_before_writing() {
         let directory = tempfile::tempdir().unwrap();
-        let mut conn = foundation_core::eavto::initialize_db(&directory.path().join("fixture.sqlite")).unwrap();
+        let mut conn =
+            foundation_core::eavto::initialize_db(&directory.path().join("fixture.sqlite"))
+                .unwrap();
         let state = crate::commands::SetupEmailVerificationState::default();
         let input = input();
         let fingerprint = crate::commands::setup_email_account_fingerprint(
-            &input.host, input.port, input.use_tls, &input.username, &input.password,
+            &input.host,
+            input.port,
+            input.use_tls,
+            &input.username,
+            &input.password,
         );
         let token = state.record_success(&input.username, &fingerprint).unwrap();
         assert!(save_account_with_verification(&mut conn, None, input, "invalid", &state).is_err());
         let mut changed = self::input();
         changed.host = "other.example.test".into();
         assert!(save_account_with_verification(&mut conn, None, changed, &token, &state).is_err());
-        assert!(crate::owl::Class::get_instances(&conn, "foundation:IMAPAccount").unwrap().is_empty());
-        assert!(crate::owl::Class::get_instances(&conn, "foundation:UsernamePasswordCredential").unwrap().is_empty());
+        assert!(
+            crate::owl::Class::get_instances(&conn, "foundation:IMAPAccount")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            crate::owl::Class::get_instances(&conn, "foundation:UsernamePasswordCredential")
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 
@@ -572,19 +617,39 @@ fn sync_history_rows(
     account: &str,
     cursor: Option<&crate::core_ontology::data_sync::EntityPageCursor>,
     page_size: i64,
-) -> Result<(Vec<(String, i64)>, Option<crate::core_ontology::data_sync::EntityPageCursor>, bool), String> {
+) -> Result<
+    (
+        Vec<(String, i64)>,
+        Option<crate::core_ontology::data_sync::EntityPageCursor>,
+        bool,
+    ),
+    String,
+> {
     let rows = crate::owl::find_entities_with_property_keyset(
         conn,
         "foundation:syncForAccount",
         account,
-        cursor.map(|c| crate::owl::EntityPropertyCursor { tx: c.tx, iri: c.iri.clone() }).as_ref(),
+        cursor
+            .map(|c| crate::owl::EntityPropertyCursor {
+                tx: c.tx,
+                iri: c.iri.clone(),
+            })
+            .as_ref(),
         page_size + 1,
-    ).map_err(|e| e.to_string())?;
+    )
+    .map_err(|e| e.to_string())?;
     let has_more = rows.len() as i64 > page_size;
     let rows: Vec<_> = rows.into_iter().take(page_size as usize).collect();
     let next_cursor = if has_more {
-        rows.last().map(|(iri, tx)| crate::core_ontology::data_sync::EntityPageCursor { tx: *tx, iri: iri.clone() })
-    } else { None };
+        rows.last().map(
+            |(iri, tx)| crate::core_ontology::data_sync::EntityPageCursor {
+                tx: *tx,
+                iri: iri.clone(),
+            },
+        )
+    } else {
+        None
+    };
     Ok((rows, next_cursor, has_more))
 }
 
@@ -691,16 +756,26 @@ mod sync_history_cursor_tests {
     #[test]
     fn sync_history_pages_tied_transactions() {
         let mut conn = crate::eavto::test_helpers::setup_test_db();
-        let triples: Vec<_> = ["test:A", "test:B", "test:C"].iter().map(|iri|
-            Triple::new(*iri, "foundation:syncForAccount", Object::Iri("test:account".into()))
-        ).collect();
+        let triples: Vec<_> = ["test:A", "test:B", "test:C"]
+            .iter()
+            .map(|iri| {
+                Triple::new(
+                    *iri,
+                    "foundation:syncForAccount",
+                    Object::Iri("test:account".into()),
+                )
+            })
+            .collect();
         store::assert_triples(&mut conn, &triples, "test").unwrap();
         let mut cursor = None;
         let mut all = Vec::new();
         loop {
-            let (rows, next, more) = sync_history_rows(&conn, "test:account", cursor.as_ref(), 1).unwrap();
+            let (rows, next, more) =
+                sync_history_rows(&conn, "test:account", cursor.as_ref(), 1).unwrap();
             all.extend(rows.into_iter().map(|(iri, _)| iri));
-            if !more { break; }
+            if !more {
+                break;
+            }
             cursor = next;
         }
         assert_eq!(all, ["test:A", "test:B", "test:C"]);

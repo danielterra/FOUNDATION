@@ -568,18 +568,22 @@ pub(super) fn get_individual_data(
                         };
 
                     let ai_behavior_rules = prop.ai_behavior_rules.clone();
-                    let calculation_state = if prop.formula.is_some() || prop.aggregation.is_some() {
-                        let marker = crate::core_ontology::materialization::formula_materialization_iri(
-                            individual_id,
-                            prop_iri,
-                        );
+                    let calculation_state = if prop.formula.is_some() || prop.aggregation.is_some()
+                    {
+                        let marker =
+                            crate::core_ontology::materialization::formula_materialization_iri(
+                                individual_id,
+                                prop_iri,
+                            );
                         crate::owl::query_by_entity_predicate(
                             conn,
                             &marker,
                             "foundation:materializationState",
                         )
                         .ok()
-                        .and_then(|result| result.triples.into_iter().max_by_key(|triple| triple.tx))
+                        .and_then(|result| {
+                            result.triples.into_iter().max_by_key(|triple| triple.tx)
+                        })
                         .and_then(|triple| triple.object.as_literal())
                     } else {
                         None

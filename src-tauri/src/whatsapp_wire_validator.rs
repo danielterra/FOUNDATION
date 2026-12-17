@@ -40,7 +40,9 @@ pub trait Schema {
     ) -> Option<Field<'a>> {
         None
     }
-    fn is_message_secret_field(&self, _message: &str, _number: u32) -> Option<bool> { None }
+    fn is_message_secret_field(&self, _message: &str, _number: u32) -> Option<bool> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,10 +93,23 @@ pub fn validate_message_payload(bytes: &[u8], limits: Limits) -> Result<(), Vali
 }
 
 // @story foundation:UserStory_1794857495179
-pub fn validate_message_without_secret(bytes: &[u8], limits: Limits) -> Result<(), ValidationError> {
-    if bytes.len() > limits.max_bytes { return Err(ValidationError::SizeLimit); }
+pub fn validate_message_without_secret(
+    bytes: &[u8],
+    limits: Limits,
+) -> Result<(), ValidationError> {
+    if bytes.len() > limits.max_bytes {
+        return Err(ValidationError::SizeLimit);
+    }
     let mut fields = 0;
-    validate_message(cached_schema()?, "whatsapp.Message", bytes, limits, 0, &mut fields, true)
+    validate_message(
+        cached_schema()?,
+        "whatsapp.Message",
+        bytes,
+        limits,
+        0,
+        &mut fields,
+        true,
+    )
 }
 
 fn cached_schema() -> Result<&'static WaprotoSchema, ValidationError> {
@@ -253,27 +268,52 @@ pub(crate) struct VerifiedHistorySecret {
 }
 
 pub(crate) const HISTORY_SECRET_WANTED: &[&[u32]] = &[
-    &[2, 1], &[2, 2, 1, 1], &[2, 2, 1, 1, 1], &[2, 2, 1, 1, 2],
-    &[2, 2, 1, 1, 3], &[2, 2, 1, 1, 4], &[2, 2, 1, 3], &[2, 2, 1, 5],
-    &[2, 2, 1, 2], &[2, 2, 1, 2, 35, 3],
+    &[2, 1],
+    &[2, 2, 1, 1],
+    &[2, 2, 1, 1, 1],
+    &[2, 2, 1, 1, 2],
+    &[2, 2, 1, 1, 3],
+    &[2, 2, 1, 1, 4],
+    &[2, 2, 1, 3],
+    &[2, 2, 1, 5],
+    &[2, 2, 1, 2],
+    &[2, 2, 1, 2, 35, 3],
 ];
 
 fn plain_text_secret_only(mut message: &[u8], secret: &[u8; 32]) -> bool {
     let (mut text_seen, mut context_seen) = (false, false);
     while !message.is_empty() {
-        let Ok(tag) = varint(&mut message) else { return false; };
-        if tag & 7 != 2 { return false; }
-        let Ok(len) = varint(&mut message) else { return false; };
-        let Ok(len) = usize::try_from(len) else { return false; };
-        if len > message.len() { return false; }
-        let (value, tail) = message.split_at(len); message = tail;
+        let Ok(tag) = varint(&mut message) else {
+            return false;
+        };
+        if tag & 7 != 2 {
+            return false;
+        }
+        let Ok(len) = varint(&mut message) else {
+            return false;
+        };
+        let Ok(len) = usize::try_from(len) else {
+            return false;
+        };
+        if len > message.len() {
+            return false;
+        }
+        let (value, tail) = message.split_at(len);
+        message = tail;
         match tag >> 3 {
-            1 if !text_seen && std::str::from_utf8(value).is_ok_and(|s| !s.trim().is_empty()) => text_seen = true,
+            1 if !text_seen && std::str::from_utf8(value).is_ok_and(|s| !s.trim().is_empty()) => {
+                text_seen = true
+            }
             35 if !context_seen => {
                 let mut context = value;
-                if varint(&mut context).ok() != Some(26) || varint(&mut context).ok() != Some(32) || context != secret { return false; }
+                if varint(&mut context).ok() != Some(26)
+                    || varint(&mut context).ok() != Some(32)
+                    || context != secret
+                {
+                    return false;
+                }
                 context_seen = true;
-            },
+            }
             _ => return false,
         }
     }
@@ -281,14 +321,30 @@ fn plain_text_secret_only(mut message: &[u8], secret: &[u8; 32]) -> bool {
 }
 
 impl VerifiedHistorySecret {
-    pub(crate) fn identity(&self) -> &OccurrenceIdentity { &self.identity }
-    pub(crate) fn conversation_id(&self) -> &str { &self.conversation_id }
-    pub(crate) fn remote_jid(&self) -> &str { &self.remote_jid }
-    pub(crate) fn message_id(&self) -> &str { &self.message_id }
-    pub(crate) fn sender(&self) -> &str { &self.sender }
-    pub(crate) fn from_me(&self) -> bool { false }
-    pub(crate) fn timestamp(&self) -> i64 { self.timestamp }
-    pub(crate) fn secret(&self) -> &[u8; 32] { &self.secret }
+    pub(crate) fn identity(&self) -> &OccurrenceIdentity {
+        &self.identity
+    }
+    pub(crate) fn conversation_id(&self) -> &str {
+        &self.conversation_id
+    }
+    pub(crate) fn remote_jid(&self) -> &str {
+        &self.remote_jid
+    }
+    pub(crate) fn message_id(&self) -> &str {
+        &self.message_id
+    }
+    pub(crate) fn sender(&self) -> &str {
+        &self.sender
+    }
+    pub(crate) fn from_me(&self) -> bool {
+        false
+    }
+    pub(crate) fn timestamp(&self) -> i64 {
+        self.timestamp
+    }
+    pub(crate) fn secret(&self) -> &[u8; 32] {
+        &self.secret
+    }
 }
 
 pub(crate) const HISTORY_TEXT_WANTED: &[&[u32]] = &[
@@ -385,42 +441,108 @@ impl HistoryOccurrences {
         let mut result = Vec::new();
         for (index, occurrence) in self.occurrences.iter().enumerate() {
             let path = &occurrence.path;
-            if path.len() != 6 || !path.iter().map(|s| s.tag).eq([2, 2, 1, 2, 35, 3]) { continue; }
-            let Some(identity) = self.occurrence_identity(index) else { continue; };
-            let Some(secret) = self.payload(index).and_then(|v| <[u8; 32]>::try_from(v).ok()) else { continue; };
+            if path.len() != 6 || !path.iter().map(|s| s.tag).eq([2, 2, 1, 2, 35, 3]) {
+                continue;
+            }
+            let Some(identity) = self.occurrence_identity(index) else {
+                continue;
+            };
+            let Some(secret) = self
+                .payload(index)
+                .and_then(|v| <[u8; 32]>::try_from(v).ok())
+            else {
+                continue;
+            };
             let info_prefix = &path[..3];
-            let Some((_, message)) = self.unique_clean_scalar(info_prefix, 2, 2) else { continue; };
-            if !plain_text_secret_only(message, &secret) { continue; }
+            let Some((_, message)) = self.unique_clean_scalar(info_prefix, 2, 2) else {
+                continue;
+            };
+            if !plain_text_secret_only(message, &secret) {
+                continue;
+            }
             let string = |prefix: &[OccurrenceSegment], tag| -> Option<String> {
                 let (_, bytes) = self.unique_clean_scalar(prefix, tag, 2)?;
                 let value = std::str::from_utf8(bytes).ok()?;
                 (!value.trim().is_empty()).then(|| value.to_owned())
             };
-            let Some(conversation_id) = string(&path[..1], 1) else { continue; };
-            let Some((key_index, _)) = self.unique_clean_scalar(info_prefix, 1, 2) else { continue; };
+            let Some(conversation_id) = string(&path[..1], 1) else {
+                continue;
+            };
+            let Some((key_index, _)) = self.unique_clean_scalar(info_prefix, 1, 2) else {
+                continue;
+            };
             let key = &self.occurrences[key_index].path;
-            let Some(remote_jid) = string(key, 1) else { continue; };
-            if remote_jid != conversation_id { continue; }
-            if !whatsapp_rust::wacore_binary::jid::parse_jid_ref(&remote_jid).is_some_and(|chat| !chat.is_bot()) { continue; }
-            let Some(message_id) = string(key, 3) else { continue; };
-            let Some((_, from_me)) = self.unique_clean_scalar(key, 2, 0) else { continue; };
+            let Some(remote_jid) = string(key, 1) else {
+                continue;
+            };
+            if remote_jid != conversation_id {
+                continue;
+            }
+            if !whatsapp_rust::wacore_binary::jid::parse_jid_ref(&remote_jid)
+                .is_some_and(|chat| !chat.is_bot())
+            {
+                continue;
+            }
+            let Some(message_id) = string(key, 3) else {
+                continue;
+            };
+            let Some((_, from_me)) = self.unique_clean_scalar(key, 2, 0) else {
+                continue;
+            };
             let mut bytes = from_me;
-            if varint(&mut bytes).ok() != Some(0) || !bytes.is_empty() { continue; }
-            let Some((_, timestamp)) = self.unique_clean_scalar(info_prefix, 3, 0) else { continue; };
+            if varint(&mut bytes).ok() != Some(0) || !bytes.is_empty() {
+                continue;
+            }
+            let Some((_, timestamp)) = self.unique_clean_scalar(info_prefix, 3, 0) else {
+                continue;
+            };
             let mut bytes = timestamp;
-            let Some(timestamp) = varint(&mut bytes).ok().and_then(|v| i64::try_from(v).ok()) else { continue; };
-            if !bytes.is_empty() { continue; }
-            let Some(key_sender) = self.optional_clean_string(key, 4) else { continue; };
-            let Some(info_sender) = self.optional_clean_string(info_prefix, 5) else { continue; };
-            if key_sender.as_ref().is_some_and(|v| v.trim().is_empty()) || info_sender.as_ref().is_some_and(|v| v.trim().is_empty()) || key_sender.as_ref().zip(info_sender.as_ref()).is_some_and(|(a,b)| a != b) { continue; }
+            let Some(timestamp) = varint(&mut bytes).ok().and_then(|v| i64::try_from(v).ok())
+            else {
+                continue;
+            };
+            if !bytes.is_empty() {
+                continue;
+            }
+            let Some(key_sender) = self.optional_clean_string(key, 4) else {
+                continue;
+            };
+            let Some(info_sender) = self.optional_clean_string(info_prefix, 5) else {
+                continue;
+            };
+            if key_sender.as_ref().is_some_and(|v| v.trim().is_empty())
+                || info_sender.as_ref().is_some_and(|v| v.trim().is_empty())
+                || key_sender
+                    .as_ref()
+                    .zip(info_sender.as_ref())
+                    .is_some_and(|(a, b)| a != b)
+            {
+                continue;
+            }
             let sender = if remote_jid.ends_with("@g.us") {
-                let Some(sender) = key_sender.or(info_sender) else { continue; };
+                let Some(sender) = key_sender.or(info_sender) else {
+                    continue;
+                };
                 sender
             } else if remote_jid.ends_with("@s.whatsapp.net") || remote_jid.ends_with("@lid") {
-                if key_sender.as_deref().is_some_and(|v| v != remote_jid) || info_sender.as_deref().is_some_and(|v| v != remote_jid) { continue; }
+                if key_sender.as_deref().is_some_and(|v| v != remote_jid)
+                    || info_sender.as_deref().is_some_and(|v| v != remote_jid)
+                {
+                    continue;
+                }
                 remote_jid.clone()
-            } else { continue; };
-            result.push(VerifiedHistorySecret { identity, conversation_id, remote_jid, message_id, sender, timestamp, secret });
+            } else {
+                continue;
+            };
+            result.push(VerifiedHistorySecret {
+                identity,
+                conversation_id,
+                remote_jid,
+                message_id,
+                sender,
+                timestamp,
+                secret,
+            });
         }
         result
     }
@@ -531,8 +653,13 @@ impl HistoryOccurrences {
                 Some(v) => v,
                 None => continue,
             };
-            if info_participant.as_ref().is_some_and(|s| s.trim().is_empty())
-                || participant.as_ref().zip(info_participant.as_ref()).is_some_and(|(a, b)| a != b)
+            if info_participant
+                .as_ref()
+                .is_some_and(|s| s.trim().is_empty())
+                || participant
+                    .as_ref()
+                    .zip(info_participant.as_ref())
+                    .is_some_and(|(a, b)| a != b)
             {
                 continue;
             }
@@ -545,7 +672,9 @@ impl HistoryOccurrences {
                 continue;
             }
             if (conversation.ends_with("@s.whatsapp.net") || conversation.ends_with("@lid"))
-                && info_participant.as_deref().is_some_and(|value| value != remote)
+                && info_participant
+                    .as_deref()
+                    .is_some_and(|value| value != remote)
             {
                 continue;
             }
@@ -1148,13 +1277,26 @@ pub fn summarize_unknown_history_fields(
     let mut report = std::collections::BTreeMap::<(Vec<u32>, &'static str), u64>::new();
     for (bucket, count) in inventory.buckets() {
         if !bucket.known {
-            let kind = if bucket.enum_value.is_some() { "unknown_enum" } else { "unknown_field" };
+            let kind = if bucket.enum_value.is_some() {
+                "unknown_enum"
+            } else {
+                "unknown_field"
+            };
             let entry = report.entry((bucket.path.clone(), kind)).or_default();
-            *entry = entry.checked_add(*count).ok_or(ValidationError::FieldLimit)?;
+            *entry = entry
+                .checked_add(*count)
+                .ok_or(ValidationError::FieldLimit)?;
         }
     }
     let omitted = report.len().saturating_sub(max_reported);
-    Ok((report.into_iter().take(max_reported).map(|((path, kind), count)| (path, kind, count)).collect(), omitted))
+    Ok((
+        report
+            .into_iter()
+            .take(max_reported)
+            .map(|((path, kind), count)| (path, kind, count))
+            .collect(),
+        omitted,
+    ))
 }
 
 impl Inventory {
@@ -1420,7 +1562,16 @@ fn validate_message<S: Schema>(
     fields: &mut usize,
     reject_secret: bool,
 ) -> Result<(), ValidationError> {
-    validate_fields(schema, message, None, bytes, limits, depth, fields, reject_secret)
+    validate_fields(
+        schema,
+        message,
+        None,
+        bytes,
+        limits,
+        depth,
+        fields,
+        reject_secret,
+    )
 }
 
 fn validate_fields<S: Schema>(
@@ -1454,13 +1605,22 @@ fn validate_fields<S: Schema>(
             return Err(ValidationError::InvalidWire);
         }
         let wire = tag & 7;
-        if reject_secret && map.is_none() && schema.is_message_secret_field(message, number as u32).ok_or(ValidationError::SchemaUnavailable)? { return Err(ValidationError::SecretField); }
+        if reject_secret
+            && map.is_none()
+            && schema
+                .is_message_secret_field(message, number as u32)
+                .ok_or(ValidationError::SchemaUnavailable)?
+        {
+            return Err(ValidationError::SecretField);
+        }
         let field = match map {
             Some(parent) => schema.map_field(message, parent, number as u32),
             None => schema.field(message, number as u32),
         }
         .ok_or(ValidationError::UnknownField)?;
-        if reject_secret && field.kind == WireKind::Bytes { return Err(ValidationError::SecretField); }
+        if reject_secret && field.kind == WireKind::Bytes {
+            return Err(ValidationError::SecretField);
+        }
         missing_required.retain(|required| *required != number as u32);
         if wire == 2 && field.repeated {
             match field.kind {
@@ -1515,7 +1675,15 @@ fn validate_fields<S: Schema>(
             }
             (WireKind::Message(nested), 2) => {
                 let payload = length_delimited(&mut bytes)?;
-                validate_message(schema, nested, payload, limits, depth + 1, fields, reject_secret)?;
+                validate_message(
+                    schema,
+                    nested,
+                    payload,
+                    limits,
+                    depth + 1,
+                    fields,
+                    reject_secret,
+                )?;
             }
             (WireKind::Map(parent, number), 2) => {
                 let payload = length_delimited(&mut bytes)?;
@@ -1564,7 +1732,7 @@ impl Schema for WaprotoSchema {
             .oneof_index()
     }
     fn required_fields(&self, message: &str) -> Option<Vec<u32>> {
-        use whatsapp_rust::buffa::editions::FieldPresence;
+        use buffa::editions::FieldPresence;
         Some(
             self.0
                 .message_by_name(message)?
@@ -1703,9 +1871,19 @@ fn length_delimited<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], ValidationErro
 mod tests {
     #[test]
     fn message_payload_rejects_unknown_field_even_alongside_text() {
-        let limits = super::Limits { max_bytes: 1024, max_depth: 8, max_fields: 32 };
-        assert_eq!(super::validate_message_payload(&[0x0a, 0x01, b'a'], limits), Ok(()));
-        assert_eq!(super::validate_message_payload(&[0x0a, 0x01, b'a', 0xb8, 0x3e, 0x01], limits), Err(super::ValidationError::UnknownField));
+        let limits = super::Limits {
+            max_bytes: 1024,
+            max_depth: 8,
+            max_fields: 32,
+        };
+        assert_eq!(
+            super::validate_message_payload(&[0x0a, 0x01, b'a'], limits),
+            Ok(())
+        );
+        assert_eq!(
+            super::validate_message_payload(&[0x0a, 0x01, b'a', 0xb8, 0x3e, 0x01], limits),
+            Err(super::ValidationError::UnknownField)
+        );
     }
     use super::*;
     struct TestSchema;
@@ -1900,59 +2078,166 @@ mod tests {
     #[test]
     fn verified_secret_requires_unambiguous_received_context() {
         use std::io::Write;
-        fn field(tag: u8, data: &[u8]) -> Vec<u8> { let mut out = vec![tag, data.len() as u8]; out.extend_from_slice(data); out }
-        fn block(chat: &str, key_sender: Option<&str>, info_sender: Option<&str>, from_me: u8, len: usize) -> Vec<u8> {
-            let mut key = field(10, chat.as_bytes()); key.extend([16, from_me]); key.extend(field(26, b"id"));
-            if let Some(sender) = key_sender { key.extend(field(34, sender.as_bytes())); }
-            let secret = field(26, &vec![7; len]);
-            let mut msg = field(10, b"hello"); msg.extend([0x9a, 0x02, secret.len() as u8]); msg.extend(secret);
-            let mut web = field(10, &key); web.extend(field(18, &msg)); web.extend([24, 1]);
-            if let Some(sender) = info_sender { web.extend(field(42, sender.as_bytes())); }
-            let mut chat_payload = field(10, chat.as_bytes()); chat_payload.extend(field(18, &field(10, &web)));
-            let mut history = vec![8, 6]; history.extend(field(18, &chat_payload));
-            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast()); z.write_all(&history).unwrap(); z.finish().unwrap()
+        fn field(tag: u8, data: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag, data.len() as u8];
+            out.extend_from_slice(data);
+            out
         }
-        let limits = Limits { max_bytes: 1024, max_depth: 16, max_fields: 100 };
-        let extract = |raw: &[u8]| extract_history_occurrences_bound(raw, 1024, limits, HISTORY_SECRET_WANTED, 100, "session").unwrap().verified_received_secrets();
+        fn block(
+            chat: &str,
+            key_sender: Option<&str>,
+            info_sender: Option<&str>,
+            from_me: u8,
+            len: usize,
+        ) -> Vec<u8> {
+            let mut key = field(10, chat.as_bytes());
+            key.extend([16, from_me]);
+            key.extend(field(26, b"id"));
+            if let Some(sender) = key_sender {
+                key.extend(field(34, sender.as_bytes()));
+            }
+            let secret = field(26, &vec![7; len]);
+            let mut msg = field(10, b"hello");
+            msg.extend([0x9a, 0x02, secret.len() as u8]);
+            msg.extend(secret);
+            let mut web = field(10, &key);
+            web.extend(field(18, &msg));
+            web.extend([24, 1]);
+            if let Some(sender) = info_sender {
+                web.extend(field(42, sender.as_bytes()));
+            }
+            let mut chat_payload = field(10, chat.as_bytes());
+            chat_payload.extend(field(18, &field(10, &web)));
+            let mut history = vec![8, 6];
+            history.extend(field(18, &chat_payload));
+            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            z.write_all(&history).unwrap();
+            z.finish().unwrap()
+        }
+        let limits = Limits {
+            max_bytes: 1024,
+            max_depth: 16,
+            max_fields: 100,
+        };
+        let extract = |raw: &[u8]| {
+            extract_history_occurrences_bound(
+                raw,
+                1024,
+                limits,
+                HISTORY_SECRET_WANTED,
+                100,
+                "session",
+            )
+            .unwrap()
+            .verified_received_secrets()
+        };
         let a = extract(&block("123@s.whatsapp.net", None, None, 0, 32));
-        assert_eq!(a.len(), 1); assert_eq!(a[0].sender(), "123@s.whatsapp.net"); assert_eq!(a[0].secret().len(), 32);
-        assert_eq!(extract(&block("group@g.us", None, Some("member@lid"), 0, 32)).len(), 1);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].sender(), "123@s.whatsapp.net");
+        assert_eq!(a[0].secret().len(), 32);
+        assert_eq!(
+            extract(&block("group@g.us", None, Some("member@lid"), 0, 32)).len(),
+            1
+        );
         assert!(extract(&block("group@g.us", Some("a@lid"), Some("b@lid"), 0, 32)).is_empty());
         assert!(extract(&block("group@g.us", None, None, 0, 32)).is_empty());
         assert!(extract(&block("123@s.whatsapp.net", None, None, 1, 32)).is_empty());
         assert!(extract(&block("13135551234@s.whatsapp.net", None, None, 0, 32)).is_empty());
         assert!(extract(&block("123@s.whatsapp.net", None, None, 0, 31)).is_empty());
-        assert!(extract(&block("123@s.whatsapp.net", Some("456@s.whatsapp.net"), None, 0, 32)).is_empty());
-        assert!(extract(&block("123@s.whatsapp.net", None, Some("456@s.whatsapp.net"), 0, 32)).is_empty());
-        assert_eq!(extract(&block("123@s.whatsapp.net", Some("123@s.whatsapp.net"), None, 0, 32)).len(), 1);
+        assert!(extract(&block(
+            "123@s.whatsapp.net",
+            Some("456@s.whatsapp.net"),
+            None,
+            0,
+            32
+        ))
+        .is_empty());
+        assert!(extract(&block(
+            "123@s.whatsapp.net",
+            None,
+            Some("456@s.whatsapp.net"),
+            0,
+            32
+        ))
+        .is_empty());
+        assert_eq!(
+            extract(&block(
+                "123@s.whatsapp.net",
+                Some("123@s.whatsapp.net"),
+                None,
+                0,
+                32
+            ))
+            .len(),
+            1
+        );
         let secret = [7u8; 32];
-        let mut valid = field(10, b"hello"); let context = field(26, &secret);
-        valid.extend([0x9a, 0x02, context.len() as u8]); valid.extend(context);
+        let mut valid = field(10, b"hello");
+        let context = field(26, &secret);
+        valid.extend([0x9a, 0x02, context.len() as u8]);
+        valid.extend(context);
         assert!(plain_text_secret_only(&valid, &secret));
-        for other in [field(26, b"media"), field(0x52, b"bot"), field(10, b"duplicate"), field(0xfa, b"unknown")] {
-            let mut mixed = valid.clone(); mixed.extend(other); assert!(!plain_text_secret_only(&mixed, &secret));
+        for other in [
+            field(26, b"media"),
+            field(0x52, b"bot"),
+            field(10, b"duplicate"),
+            field(0xfa, b"unknown"),
+        ] {
+            let mut mixed = valid.clone();
+            mixed.extend(other);
+            assert!(!plain_text_secret_only(&mixed, &secret));
         }
     }
 
     #[test]
     fn extended_text_legacy_tag_four_remains_unknown() {
         let schema = WaprotoSchema::new().expect("linked descriptor");
-        let limits = Limits { max_bytes: 1024, max_depth: 16, max_fields: 100 };
-        assert!(schema.field("whatsapp.Message.ExtendedTextMessage", 4).is_none());
-        assert_eq!(validate(&schema, "whatsapp.Message.ExtendedTextMessage", &[0x22, 0], limits), Err(ValidationError::UnknownField));
+        let limits = Limits {
+            max_bytes: 1024,
+            max_depth: 16,
+            max_fields: 100,
+        };
+        assert!(schema
+            .field("whatsapp.Message.ExtendedTextMessage", 4)
+            .is_none());
+        assert_eq!(
+            validate(
+                &schema,
+                "whatsapp.Message.ExtendedTextMessage",
+                &[0x22, 0],
+                limits
+            ),
+            Err(ValidationError::UnknownField)
+        );
     }
 
     #[test]
     fn audio_sticker_schema_validates_audio_and_rejects_unknown_nested_fields() {
         let schema = WaprotoSchema::new().expect("linked descriptor");
-        let limits = Limits { max_bytes: 1024, max_depth: 16, max_fields: 100 };
+        let limits = Limits {
+            max_bytes: 1024,
+            max_depth: 16,
+            max_fields: 100,
+        };
         assert!(schema.field("whatsapp.Message", 134).is_some());
-        assert!(schema.oneof_index("whatsapp.Message.StickerMessage", 26).is_some());
+        assert!(schema
+            .oneof_index("whatsapp.Message.StickerMessage", 26)
+            .is_some());
         // Message.audioStickerMessage.message.stickerMessage.audioMessage.url
-        let valid = [0xb2, 0x08, 10, 0x0a, 8, 0xd2, 0x01, 5, 0xd2, 0x01, 2, 0x0a, 0];
-        assert_eq!(validate(&schema, "whatsapp.Message", &valid, limits), Ok(()));
-        let unknown_audio = [0xb2, 0x08, 11, 0x0a, 9, 0xd2, 0x01, 6, 0xd2, 0x01, 3, 0xa0, 0x06, 1];
-        assert_eq!(validate(&schema, "whatsapp.Message", &unknown_audio, limits), Err(ValidationError::UnknownField));
+        let valid = [
+            0xb2, 0x08, 10, 0x0a, 8, 0xd2, 0x01, 5, 0xd2, 0x01, 2, 0x0a, 0,
+        ];
+        assert_eq!(
+            validate(&schema, "whatsapp.Message", &valid, limits),
+            Ok(())
+        );
+        let unknown_audio = [
+            0xb2, 0x08, 11, 0x0a, 9, 0xd2, 0x01, 6, 0xd2, 0x01, 3, 0xa0, 0x06, 1,
+        ];
+        assert_eq!(
+            validate(&schema, "whatsapp.Message", &unknown_audio, limits),
+            Err(ValidationError::UnknownField)
+        );
         let wrong_audio_wire = [0xb2, 0x08, 8, 0x0a, 6, 0xd2, 0x01, 3, 0xd0, 0x01, 0];
         assert!(validate(&schema, "whatsapp.Message", &wrong_audio_wire, limits).is_err());
     }
@@ -1962,14 +2247,18 @@ mod tests {
         use std::io::Write;
         struct Allow;
         impl SemanticPolicy for Allow {
-            fn allows(&self, _: &RawOccurrence, _: SemanticDisposition) -> bool { true }
+            fn allows(&self, _: &RawOccurrence, _: SemanticDisposition) -> bool {
+                true
+            }
         }
         fn field(tag: u8, payload: &[u8]) -> Vec<u8> {
             let mut bytes = vec![tag, payload.len() as u8];
             bytes.extend_from_slice(payload);
             bytes
         }
-        let audio_sticker = [0xb2, 0x08, 10, 0x0a, 8, 0xd2, 0x01, 5, 0xd2, 0x01, 2, 0x0a, 0];
+        let audio_sticker = [
+            0xb2, 0x08, 10, 0x0a, 8, 0xd2, 0x01, 5, 0xd2, 0x01, 2, 0x0a, 0,
+        ];
         let mut web = field(0x0a, &[]);
         web.extend(field(0x12, &audio_sticker));
         let mut chat = field(0x0a, b"test");
@@ -1979,10 +2268,17 @@ mod tests {
         let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
         encoder.write_all(&history).unwrap();
         let block = encoder.finish().unwrap();
-        let limits = Limits { max_bytes: 1024, max_depth: 16, max_fields: 100 };
+        let limits = Limits {
+            max_bytes: 1024,
+            max_depth: 16,
+            max_fields: 100,
+        };
         let page = extract_all_history_occurrences(&block, 1024, limits, 100, "session-a").unwrap();
         assert!(!page.inconclusive());
-        assert_eq!(page.verify_coverage(&[], &Allow), Err(ValidationError::CoverageIncomplete));
+        assert_eq!(
+            page.verify_coverage(&[], &Allow),
+            Err(ValidationError::CoverageIncomplete)
+        );
     }
 
     #[test]
@@ -2116,14 +2412,26 @@ mod tests {
     fn unknown_history_summary_is_bounded_and_excludes_payload() {
         use std::io::Write;
         let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-        encoder.write_all(&[8, 2, 0xa2, 6, 6, b's', b'e', b'c', b'r', b'e', b't', 0xa8, 6, 1]).unwrap();
+        encoder
+            .write_all(&[
+                8, 2, 0xa2, 6, 6, b's', b'e', b'c', b'r', b'e', b't', 0xa8, 6, 1,
+            ])
+            .unwrap();
         let block = encoder.finish().unwrap();
-        let limits = Limits { max_bytes: 1024, max_depth: 16, max_fields: 100 };
-        let (summary, omitted) = summarize_unknown_history_fields(&block, 1024, limits, 16, 1).unwrap();
+        let limits = Limits {
+            max_bytes: 1024,
+            max_depth: 16,
+            max_fields: 100,
+        };
+        let (summary, omitted) =
+            summarize_unknown_history_fields(&block, 1024, limits, 16, 1).unwrap();
         assert_eq!(summary, vec![(vec![100], "unknown_field", 1)]);
         assert_eq!(omitted, 1);
         assert!(!format!("{summary:?}").contains("secret"));
-        assert_eq!(validate_history_sync_zlib(&block, 1024, limits), Err(ValidationError::UnknownField));
+        assert_eq!(
+            validate_history_sync_zlib(&block, 1024, limits),
+            Err(ValidationError::UnknownField)
+        );
     }
 
     #[test]
@@ -2754,7 +3062,14 @@ mod tests {
                 true,
             ),
             block("group@g.us", "group@g.us", Some(0), None, true, false),
-            block("alice@s.whatsapp.net", "alice@s.whatsapp.net", Some(0), Some("bob@s.whatsapp.net"), true, false),
+            block(
+                "alice@s.whatsapp.net",
+                "alice@s.whatsapp.net",
+                Some(0),
+                Some("bob@s.whatsapp.net"),
+                true,
+                false,
+            ),
         ] {
             assert!(extract(&bytes).verified_received_texts().is_empty());
         }

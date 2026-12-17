@@ -1567,7 +1567,9 @@ mod route_completion_tests {
         let mut ctx = ExecutionContext::new();
         assert!(ensure_route_resolved(&mut ctx).is_ok());
         ctx.insert(SEGWAY_NEXT_KEY.into(), "test:earlier".into());
-        assert!(ensure_route_resolved(&mut ctx).unwrap_err().contains("test:earlier"));
+        assert!(ensure_route_resolved(&mut ctx)
+            .unwrap_err()
+            .contains("test:earlier"));
     }
 
     #[test]

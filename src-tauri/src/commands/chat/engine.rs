@@ -118,7 +118,9 @@ pub async fn run_conversation_loop(
         })
         .await
         .unwrap_or_default();
-    if let Some(trace) = super::retry_trace::current() { trace.mark("foundation_widget_context", context_started); }
+    if let Some(trace) = super::retry_trace::current() {
+        trace.mark("foundation_widget_context", context_started);
+    }
 
     // Load history once — cached in memory for all iterations.
     // Each iteration appends the new assistant + tool_result messages to the cache
@@ -135,7 +137,9 @@ pub async fn run_conversation_loop(
     let history_start = std::time::Instant::now();
     let (mut cached_history, mut cached_tokens) =
         load_conversation_history(executor, conversation_id, agent_config.max_tokens).await?;
-    if let Some(trace) = super::retry_trace::current() { trace.mark("history", history_start); }
+    if let Some(trace) = super::retry_trace::current() {
+        trace.mark("history", history_start);
+    }
     log_backend(
         "debug",
         &format!(
@@ -370,7 +374,9 @@ pub async fn run_conversation_loop(
         };
 
         let tools = build_conversation_tools();
-        if let Some(trace) = super::retry_trace::current() { trace.mark("prompt_and_tools", preparation_started); }
+        if let Some(trace) = super::retry_trace::current() {
+            trace.mark("prompt_and_tools", preparation_started);
+        }
 
         let request = crate::ai::GenerateRequest {
             messages: api_messages,
@@ -422,7 +428,11 @@ pub async fn run_conversation_loop(
         }
         if let Some(trace) = super::retry_trace::current() {
             trace.mark("provider_dispatch", std::time::Instant::now());
-            app.emit("chat-retry-provider-dispatch", serde_json::json!({"attemptId": trace.id, "conversationId": conversation_id})).ok();
+            app.emit(
+                "chat-retry-provider-dispatch",
+                serde_json::json!({"attemptId": trace.id, "conversationId": conversation_id}),
+            )
+            .ok();
         }
         log_backend("info", "[ENGINE] Calling AI provider (streaming)...");
         let llm_start = std::time::Instant::now();
@@ -699,8 +709,13 @@ pub async fn run_conversation_loop(
 
     // All open views receive the terminal phase, including observers of a normal send.
     // A superseded loop must not clear the replacement request's indicator.
-    if !silent && (termination_reason != "cancelled" || cancellation.is_cancelled(conversation_id)) {
-        app.emit("ai-status", serde_json::json!({ "status": null, "conversationId": conversation_id })).ok();
+    if !silent && (termination_reason != "cancelled" || cancellation.is_cancelled(conversation_id))
+    {
+        app.emit(
+            "ai-status",
+            serde_json::json!({ "status": null, "conversationId": conversation_id }),
+        )
+        .ok();
     }
 
     // Save trace (best-effort — never fail the conversation over a trace write error)
@@ -722,8 +737,11 @@ pub async fn run_conversation_loop(
 
     if loop_error.is_none() && termination_reason == "end_turn" {
         super::compaction::schedule_compaction(
-            executor.clone(), app.clone(), conversation_id.to_string(),
-            super::compaction::CompactionConfig::from_agent_config(agent_config), cached_tokens,
+            executor.clone(),
+            app.clone(),
+            conversation_id.to_string(),
+            super::compaction::CompactionConfig::from_agent_config(agent_config),
+            cached_tokens,
         );
     }
     match loop_error {

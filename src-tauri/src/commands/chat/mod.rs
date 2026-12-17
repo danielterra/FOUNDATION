@@ -34,10 +34,7 @@ use settings::{get_max_input_tokens, load_agent_config};
 pub const MAX_OUTPUT_TOKENS: u32 = 64000;
 
 /// Older local assistant messages may have stored the model's private channel in a text block.
-fn filter_stored_gemma_channels(
-    model: Option<&str>,
-    blocks: &mut [ContentBlock],
-) {
+fn filter_stored_gemma_channels(model: Option<&str>, blocks: &mut [ContentBlock]) {
     use crate::ai::local::GemmaChannels;
     use crate::commands::local_model::{MODEL_12B_IDENTIFIER, MODEL_IDENTIFIER};
     if !matches!(model, Some(MODEL_IDENTIFIER | MODEL_12B_IDENTIFIER)) {
@@ -807,7 +804,10 @@ pub async fn chat__get_recent_messages(
     Ok(result)
 }
 
-fn compute_subconscious_for_message(conn: &rusqlite::Connection, message_iri: &str) -> Option<String> {
+fn compute_subconscious_for_message(
+    conn: &rusqlite::Connection,
+    message_iri: &str,
+) -> Option<String> {
     let blocks = super::chat_storage::load_content_blocks(conn, message_iri).unwrap_or_default();
     let text: String = blocks
         .iter()
@@ -832,7 +832,11 @@ fn compute_subconscious_for_message(conn: &rusqlite::Connection, message_iri: &s
     Some(serde_json::to_string(&entities).unwrap_or_else(|_| "[]".to_string()))
 }
 
-fn persist_subconscious_for_message(conn: &mut rusqlite::Connection, message_iri: &str, json: String) {
+fn persist_subconscious_for_message(
+    conn: &mut rusqlite::Connection,
+    message_iri: &str,
+    json: String,
+) {
     let msg = Individual::new(message_iri);
     msg.add_property(
         conn,
@@ -996,12 +1000,15 @@ pub async fn chat__retry_from_message(
     executor: State<'_, DbExecutor>,
     cancellation: State<'_, CancellationState>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let trace = retry_trace::RetryTrace::new(attempt_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()));
-    retry_trace::RETRY_TRACE.scope(trace.clone(), async move {
-    trace.mark("backend_start", std::time::Instant::now());
-    let _cancel_rx = cancellation.begin(&conversation_id);
+    let trace = retry_trace::RetryTrace::new(
+        attempt_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+    );
+    retry_trace::RETRY_TRACE
+        .scope(trace.clone(), async move {
+            trace.mark("backend_start", std::time::Instant::now());
+            let _cancel_rx = cancellation.begin(&conversation_id);
 
-    app.emit(
+            app.emit(
         "ai-status",
         serde_json::json!({
             "status": "Preparando retry...", "phase": "prep", "conversationId": conversation_id
@@ -1009,100 +1016,102 @@ pub async fn chat__retry_from_message(
     )
     .ok();
 
-    let read_started = std::time::Instant::now();
-    let (msg_timestamp, is_user_message) = executor
-        .read(move |conn| {
-            let ind = Individual::get(conn, &message_iri)
-                .map_err(|e| format!("Failed to load message: {}", e))?
-                .ok_or_else(|| format!("Message {} not found", message_iri))?;
+            let read_started = std::time::Instant::now();
+            let (msg_timestamp, is_user_message) = executor
+                .read(move |conn| {
+                    let ind = Individual::get(conn, &message_iri)
+                        .map_err(|e| format!("Failed to load message: {}", e))?
+                        .ok_or_else(|| format!("Message {} not found", message_iri))?;
 
-            let role = ind
-                .properties
-                .iter()
-                .find(|(k, _)| k == "foundation:role")
-                .and_then(|(_, v)| match v {
-                    Object::Literal { value, .. } => Some(value.clone()),
-                    _ => None,
+                    let role = ind
+                        .properties
+                        .iter()
+                        .find(|(k, _)| k == "foundation:role")
+                        .and_then(|(_, v)| match v {
+                            Object::Literal { value, .. } => Some(value.clone()),
+                            _ => None,
+                        })
+                        .ok_or("Missing role")?;
+
+                    if role != "assistant" && role != "user" {
+                        return Err(format!(
+                            "Message {} has unexpected role: {}",
+                            message_iri, role
+                        ));
+                    }
+
+                    let timestamp = ind
+                        .properties
+                        .iter()
+                        .find(|(k, _)| k == "foundation:sentAt")
+                        .and_then(|(_, v)| parse_timestamp(v))
+                        .ok_or("Missing timestamp")?;
+
+                    Ok((timestamp, role == "user"))
                 })
-                .ok_or("Missing role")?;
+                .await?;
+            trace.mark("read_message", read_started);
 
-            if role != "assistant" && role != "user" {
-                return Err(format!(
-                    "Message {} has unexpected role: {}",
-                    message_iri, role
-                ));
+            let conv_id_for_write = conversation_id.clone();
+            let writer_started = std::time::Instant::now();
+            let writer_trace = trace.clone();
+            executor
+                .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
+                    writer_trace.mark("writer_wait", writer_started);
+                    // For user messages: keep the message, delete everything after it.
+                    // For assistant messages: delete from that message onward.
+                    recovery::delete_messages_from_timestamp_traced(
+                        conn,
+                        &conv_id_for_write,
+                        msg_timestamp,
+                        is_user_message,
+                        Some(&writer_trace),
+                    )?;
+
+                    Ok(String::new())
+                })
+                .await?;
+            trace.mark("writer_total", writer_started);
+
+            // A retry repeats the original user input, so use the subconscious snapshot already
+            // persisted on that message. Re-running semantic search here adds a full ontology
+            // scan to the critical path and can make the retry miss its dispatch latency target.
+
+            app.emit(
+                "chat-message-added",
+                serde_json::json!({"conversationId": conversation_id}),
+            )
+            .ok();
+
+            let app_clone = app.clone();
+            let executor_clone = executor.inner().clone();
+            run_conversation_from_current_state(
+                app_clone,
+                executor_clone,
+                conversation_id.clone(),
+                &cancellation,
+                false,
+            )
+            .await?;
+
+            let max_tokens = get_max_input_tokens(&executor).await?;
+            let (history, _) =
+                load_conversation_history(&executor, &conversation_id, max_tokens).await?;
+            let mut response_messages = Vec::new();
+            for msg in history.iter().rev() {
+                if msg.role == "assistant" && msg.timestamp > msg_timestamp {
+                    response_messages.push(serde_json::json!({
+                        "iri": msg.iri,
+                        "role": "assistant",
+                        "content": msg.content,
+                    }));
+                }
             }
+            response_messages.reverse();
 
-            let timestamp = ind
-                .properties
-                .iter()
-                .find(|(k, _)| k == "foundation:sentAt")
-                .and_then(|(_, v)| parse_timestamp(v))
-                .ok_or("Missing timestamp")?;
-
-            Ok((timestamp, role == "user"))
+            Ok(response_messages)
         })
-        .await?;
-    trace.mark("read_message", read_started);
-
-    let conv_id_for_write = conversation_id.clone();
-    let writer_started = std::time::Instant::now();
-    let writer_trace = trace.clone();
-    executor
-        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
-            writer_trace.mark("writer_wait", writer_started);
-            // For user messages: keep the message, delete everything after it.
-            // For assistant messages: delete from that message onward.
-            recovery::delete_messages_from_timestamp_traced(
-                conn,
-                &conv_id_for_write,
-                msg_timestamp,
-                is_user_message,
-                Some(&writer_trace),
-            )?;
-
-            Ok(String::new())
-        })
-        .await?;
-    trace.mark("writer_total", writer_started);
-
-    // A retry repeats the original user input, so use the subconscious snapshot already
-    // persisted on that message. Re-running semantic search here adds a full ontology
-    // scan to the critical path and can make the retry miss its dispatch latency target.
-
-    app.emit(
-        "chat-message-added",
-        serde_json::json!({"conversationId": conversation_id}),
-    )
-    .ok();
-
-    let app_clone = app.clone();
-    let executor_clone = executor.inner().clone();
-    run_conversation_from_current_state(
-        app_clone,
-        executor_clone,
-        conversation_id.clone(),
-        &cancellation,
-        false,
-    )
-    .await?;
-
-    let max_tokens = get_max_input_tokens(&executor).await?;
-    let (history, _) = load_conversation_history(&executor, &conversation_id, max_tokens).await?;
-    let mut response_messages = Vec::new();
-    for msg in history.iter().rev() {
-        if msg.role == "assistant" && msg.timestamp > msg_timestamp {
-            response_messages.push(serde_json::json!({
-                "iri": msg.iri,
-                "role": "assistant",
-                "content": msg.content,
-            }));
-        }
-    }
-    response_messages.reverse();
-
-    Ok(response_messages)
-    }).await
+        .await
 }
 
 pub async fn chat__recover_pending_tools(

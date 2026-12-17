@@ -25,7 +25,11 @@ static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
 static ADMITTED_SCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ADMITTED_RECOVERIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn worker_transition_record(worker_id: &str, phase: &'static str, reason: &'static str) -> serde_json::Value {
+fn worker_transition_record(
+    worker_id: &str,
+    phase: &'static str,
+    reason: &'static str,
+) -> serde_json::Value {
     serde_json::json!({"pid": std::process::id(), "worker_id": worker_id, "phase": phase, "reason": reason, "timestamp": chrono::Utc::now().to_rfc3339(), "test": cfg!(test), "admitted_scans": ADMITTED_SCANS.load(Ordering::Relaxed), "admitted_recoveries": ADMITTED_RECOVERIES.load(Ordering::Relaxed)})
 }
 
@@ -34,11 +38,15 @@ fn worker_transition(worker_id: &str, phase: &'static str, reason: &'static str)
     crate::commands::log_backend("info", &format!("[ingestion-worker-transition] {record}"));
 }
 #[cfg(test)]
-static TEST_SCAN_ADMISSION: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> = Mutex::new(None);
+static TEST_SCAN_ADMISSION: Mutex<
+    Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+> = Mutex::new(None);
 #[cfg(test)]
-static TEST_RECOVERY_FAILURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TEST_RECOVERY_FAILURE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
-static TEST_PROVIDER_FAILURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TEST_PROVIDER_FAILURE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Batch {
@@ -81,16 +89,33 @@ enum RetryDisposition {
     Terminal { attempt: u32 },
 }
 #[derive(Debug, PartialEq, Eq)]
-enum ProcessingOutcome { Completed, Deferred(ProviderAdmission) }
+enum ProcessingOutcome {
+    Completed,
+    Deferred(ProviderAdmission),
+}
 #[derive(Debug, PartialEq, Eq)]
-enum ProviderAdmission { Allowed, Paused, Transient, Invalid }
-enum ProviderResult<T> { Started(T), Deferred(ProviderAdmission) }
+enum ProviderAdmission {
+    Allowed,
+    Paused,
+    Transient,
+    Invalid,
+}
+enum ProviderResult<T> {
+    Started(T),
+    Deferred(ProviderAdmission),
+}
 
 fn admit_recovery(needs_recovery: &std::sync::atomic::AtomicBool, active: bool) -> bool {
     !active && needs_recovery.swap(false, Ordering::AcqRel)
 }
 
-enum RecoveryAttempt { Busy, NoRequest, Paused, Recovered(Vec<String>), Failed(String) }
+enum RecoveryAttempt {
+    Busy,
+    NoRequest,
+    Paused,
+    Recovered(Vec<String>),
+    Failed(String),
+}
 
 async fn wait_for_health_retry(signal: &tokio::sync::Notify, retries: &mut u32, worker_id: &str) {
     if *retries >= 5 {
@@ -105,15 +130,29 @@ async fn wait_for_health_retry(signal: &tokio::sync::Notify, retries: &mut u32, 
     tokio::select! { _ = signal.notified() => { *retries = 0; }, _ = tokio::time::sleep(delay) => {} }
 }
 
-async fn attempt_recovery(executor: &DbExecutor, needs_recovery: &std::sync::atomic::AtomicBool, running: &Mutex<HashSet<String>>) -> RecoveryAttempt {
+async fn attempt_recovery(
+    executor: &DbExecutor,
+    needs_recovery: &std::sync::atomic::AtomicBool,
+    running: &Mutex<HashSet<String>>,
+) -> RecoveryAttempt {
     let active = running.lock().map(|set| !set.is_empty()).unwrap_or(true);
     if !admit_recovery(needs_recovery, active) {
-        return if active { RecoveryAttempt::Busy } else { RecoveryAttempt::NoRequest };
+        return if active {
+            RecoveryAttempt::Busy
+        } else {
+            RecoveryAttempt::NoRequest
+        };
     }
     match recover_processing_sessions(executor).await {
         Ok(Some(sessions)) => RecoveryAttempt::Recovered(sessions),
-        Ok(None) => { needs_recovery.store(true, Ordering::Release); RecoveryAttempt::Paused },
-        Err(error) => { needs_recovery.store(true, Ordering::Release); RecoveryAttempt::Failed(error) },
+        Ok(None) => {
+            needs_recovery.store(true, Ordering::Release);
+            RecoveryAttempt::Paused
+        }
+        Err(error) => {
+            needs_recovery.store(true, Ordering::Release);
+            RecoveryAttempt::Failed(error)
+        }
     }
 }
 
@@ -129,27 +168,72 @@ pub fn start(app: AppHandle) {
     install_control_listener(&app, control_changed.clone(), tracked_controls.clone());
     tauri::async_runtime::spawn(async move {
         loop {
-            let task = tauri::async_runtime::spawn(run(app.clone(), control_changed.clone(), tracked_controls.clone(), worker_id.clone()));
+            let task = tauri::async_runtime::spawn(run(
+                app.clone(),
+                control_changed.clone(),
+                tracked_controls.clone(),
+                worker_id.clone(),
+            ));
             match task.await {
-                Ok(()) => crate::commands::log_backend("error", "[ingestion] worker loop exited unexpectedly; restarting supervisor"),
-                Err(error) => crate::commands::log_backend("error", &format!("[ingestion] worker loop terminated unexpectedly: {error}; restarting")),
+                Ok(()) => crate::commands::log_backend(
+                    "error",
+                    "[ingestion] worker loop exited unexpectedly; restarting supervisor",
+                ),
+                Err(error) => crate::commands::log_backend(
+                    "error",
+                    &format!(
+                        "[ingestion] worker loop terminated unexpectedly: {error}; restarting"
+                    ),
+                ),
             }
             tokio::time::sleep(SCAN_INTERVAL).await;
         }
     });
 }
 
-fn install_control_listener<R: tauri::Runtime>(app: &AppHandle<R>, signal: Arc<tokio::sync::Notify>, tracked: Arc<Mutex<HashSet<String>>>) {
+fn install_control_listener<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    signal: Arc<tokio::sync::Notify>,
+    tracked: Arc<Mutex<HashSet<String>>>,
+) {
     app.listen("entity-changed-internal", move |event| {
-        let Ok(payload) = serde_json::from_str::<serde_json::Value>(event.payload()) else { signal.notify_one(); return };
-        let iri = payload.get("entityId").and_then(|v| v.as_str()).unwrap_or("");
-        let changed = payload.get("writtenPredicates").and_then(|v| v.as_array()).is_some_and(|values| values.iter().any(|v| v.as_str() == Some(crate::core_ontology::ingestion::CONTROL_PAUSED)));
-        let watched = tracked.lock().map(|items| items.contains(iri)).unwrap_or(true);
-        if changed || watched || iri == crate::core_ontology::ingestion::CONTROL_CLASS || iri == crate::core_ontology::ingestion::CONTROL_PAUSED || iri == crate::core_ontology::ingestion::CONTROL_IRI { signal.notify_one(); }
+        let Ok(payload) = serde_json::from_str::<serde_json::Value>(event.payload()) else {
+            signal.notify_one();
+            return;
+        };
+        let iri = payload
+            .get("entityId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let changed = payload
+            .get("writtenPredicates")
+            .and_then(|v| v.as_array())
+            .is_some_and(|values| {
+                values
+                    .iter()
+                    .any(|v| v.as_str() == Some(crate::core_ontology::ingestion::CONTROL_PAUSED))
+            });
+        let watched = tracked
+            .lock()
+            .map(|items| items.contains(iri))
+            .unwrap_or(true);
+        if changed
+            || watched
+            || iri == crate::core_ontology::ingestion::CONTROL_CLASS
+            || iri == crate::core_ontology::ingestion::CONTROL_PAUSED
+            || iri == crate::core_ontology::ingestion::CONTROL_IRI
+        {
+            signal.notify_one();
+        }
     });
 }
 
-async fn run(app: AppHandle, control_changed: Arc<tokio::sync::Notify>, tracked_controls: Arc<Mutex<HashSet<String>>>, worker_id: String) {
+async fn run(
+    app: AppHandle,
+    control_changed: Arc<tokio::sync::Notify>,
+    tracked_controls: Arc<Mutex<HashSet<String>>>,
+    worker_id: String,
+) {
     let executor = app.state::<DbExecutor>().inner().clone();
     let needs_recovery = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let running = Arc::new(Mutex::new(HashSet::<String>::new()));
@@ -159,36 +243,135 @@ async fn run(app: AppHandle, control_changed: Arc<tokio::sync::Notify>, tracked_
     let health_retries = Arc::new(tokio::sync::Mutex::new(0u32));
     let provider_wait = Arc::new(Mutex::new(None::<ProviderAdmission>));
     loop {
-        let deferred = provider_wait.lock().ok().and_then(|mut reason| reason.take());
+        let deferred = provider_wait
+            .lock()
+            .ok()
+            .and_then(|mut reason| reason.take());
         if let Some(reason) = deferred {
             match reason {
-                ProviderAdmission::Transient => { worker_transition(&worker_id, "waiting", "database_unavailable"); wait_for_health_retry(&control_changed, &mut *health_retries.lock().await, &worker_id).await; },
-                ProviderAdmission::Paused | ProviderAdmission::Invalid => { *health_retries.lock().await = 0; },
+                ProviderAdmission::Transient => {
+                    worker_transition(&worker_id, "waiting", "database_unavailable");
+                    wait_for_health_retry(
+                        &control_changed,
+                        &mut *health_retries.lock().await,
+                        &worker_id,
+                    )
+                    .await;
+                }
+                ProviderAdmission::Paused | ProviderAdmission::Invalid => {
+                    *health_retries.lock().await = 0;
+                }
                 ProviderAdmission::Allowed => unreachable!(),
             }
         }
         let tracked = tracked_controls.clone();
-        let allowed = executor.read(move |conn| {
-            let controls = crate::owl::Class::get_instances(conn, crate::core_ontology::ingestion::CONTROL_CLASS).map_err(|e| e.to_string())?;
-            if let Ok(mut watched) = tracked.lock() { *watched = controls.into_iter().collect(); }
-            Ok(crate::core_ontology::ingestion::ingestion_control_state(conn))
-        }).await;
+        let allowed = executor
+            .read(move |conn| {
+                let controls = crate::owl::Class::get_instances(
+                    conn,
+                    crate::core_ontology::ingestion::CONTROL_CLASS,
+                )
+                .map_err(|e| e.to_string())?;
+                if let Ok(mut watched) = tracked.lock() {
+                    *watched = controls.into_iter().collect();
+                }
+                Ok(crate::core_ontology::ingestion::ingestion_control_state(
+                    conn,
+                ))
+            })
+            .await;
         match allowed {
-            Ok(Ok(false)) => { if awaiting_resume { worker_transition(&worker_id, "resumed", "control_allowed"); awaiting_resume = false; } },
-            Ok(Ok(true)) => { *health_retries.lock().await = 0; awaiting_resume = true; worker_transition(&worker_id, "waiting", "pause_confirmed"); control_changed.notified().await; worker_transition(&worker_id, "awakened", "control_changed"); continue; },
-            Ok(Err(crate::core_ontology::ingestion::ControlStateError::Invalid)) => { *health_retries.lock().await = 0; awaiting_resume = true; worker_transition(&worker_id, "waiting", "control_invalid"); control_changed.notified().await; worker_transition(&worker_id, "awakened", "control_changed"); continue; },
-            Ok(Err(crate::core_ontology::ingestion::ControlStateError::Storage)) => { awaiting_resume = true; worker_transition(&worker_id, "waiting", "database_unavailable"); wait_for_health_retry(&control_changed, &mut *health_retries.lock().await, &worker_id).await; continue; },
-            Err(error) => { awaiting_resume = true; if crate::core_ontology::ingestion::transient_control_database_error(&error) { worker_transition(&worker_id, "waiting", "database_unavailable"); wait_for_health_retry(&control_changed, &mut *health_retries.lock().await, &worker_id).await; } else { worker_transition(&worker_id, "waiting", "control_unavailable"); control_changed.notified().await; } continue; },
+            Ok(Ok(false)) => {
+                if awaiting_resume {
+                    worker_transition(&worker_id, "resumed", "control_allowed");
+                    awaiting_resume = false;
+                }
+            }
+            Ok(Ok(true)) => {
+                *health_retries.lock().await = 0;
+                awaiting_resume = true;
+                worker_transition(&worker_id, "waiting", "pause_confirmed");
+                control_changed.notified().await;
+                worker_transition(&worker_id, "awakened", "control_changed");
+                continue;
+            }
+            Ok(Err(crate::core_ontology::ingestion::ControlStateError::Invalid)) => {
+                *health_retries.lock().await = 0;
+                awaiting_resume = true;
+                worker_transition(&worker_id, "waiting", "control_invalid");
+                control_changed.notified().await;
+                worker_transition(&worker_id, "awakened", "control_changed");
+                continue;
+            }
+            Ok(Err(crate::core_ontology::ingestion::ControlStateError::Storage)) => {
+                awaiting_resume = true;
+                worker_transition(&worker_id, "waiting", "database_unavailable");
+                wait_for_health_retry(
+                    &control_changed,
+                    &mut *health_retries.lock().await,
+                    &worker_id,
+                )
+                .await;
+                continue;
+            }
+            Err(error) => {
+                awaiting_resume = true;
+                if crate::core_ontology::ingestion::transient_control_database_error(&error) {
+                    worker_transition(&worker_id, "waiting", "database_unavailable");
+                    wait_for_health_retry(
+                        &control_changed,
+                        &mut *health_retries.lock().await,
+                        &worker_id,
+                    )
+                    .await;
+                } else {
+                    worker_transition(&worker_id, "waiting", "control_unavailable");
+                    control_changed.notified().await;
+                }
+                continue;
+            }
         }
         if needs_recovery.load(Ordering::Acquire) {
             match attempt_recovery(&executor, &needs_recovery, &running).await {
-                RecoveryAttempt::Busy => { session_finished.notified().await; continue; },
+                RecoveryAttempt::Busy => {
+                    session_finished.notified().await;
+                    continue;
+                }
                 RecoveryAttempt::NoRequest => continue,
-                RecoveryAttempt::Recovered(recovered_sessions) => { for session_iri in recovered_sessions {
-                    emit_session_progress(&app, &session_iri, "recovered", "retrying", "Interrupted processing was recovered; the frozen batch will resume", None, None, None);
-                } },
+                RecoveryAttempt::Recovered(recovered_sessions) => {
+                    for session_iri in recovered_sessions {
+                        emit_session_progress(
+                            &app,
+                            &session_iri,
+                            "recovered",
+                            "retrying",
+                            "Interrupted processing was recovered; the frozen batch will resume",
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                }
                 RecoveryAttempt::Paused => continue,
-                RecoveryAttempt::Failed(error) => { awaiting_resume = true; crate::commands::log_backend("error", &format!("[ingestion] recovery failed: {error}")); worker_transition(&worker_id, "waiting", "recovery_failed"); if crate::core_ontology::ingestion::transient_control_database_error(&error) { wait_for_health_retry(&control_changed, &mut *health_retries.lock().await, &worker_id).await; } else { control_changed.notified().await; } continue; },
+                RecoveryAttempt::Failed(error) => {
+                    awaiting_resume = true;
+                    crate::commands::log_backend(
+                        "error",
+                        &format!("[ingestion] recovery failed: {error}"),
+                    );
+                    worker_transition(&worker_id, "waiting", "recovery_failed");
+                    if crate::core_ontology::ingestion::transient_control_database_error(&error) {
+                        wait_for_health_retry(
+                            &control_changed,
+                            &mut *health_retries.lock().await,
+                            &worker_id,
+                        )
+                        .await;
+                    } else {
+                        control_changed.notified().await;
+                    }
+                    continue;
+                }
             }
             continue;
         }
@@ -236,14 +419,20 @@ async fn run(app: AppHandle, control_changed: Arc<tokio::sync::Notify>, tracked_
                     process_session(&app, &session_executor, &session_task).await
                 });
                 match task.await {
-                    Ok(Ok(ProcessingOutcome::Completed)) => { *health_retries.lock().await = 0; }
+                    Ok(Ok(ProcessingOutcome::Completed)) => {
+                        *health_retries.lock().await = 0;
+                    }
                     Ok(Ok(ProcessingOutcome::Deferred(reason))) => {
                         needs_recovery.store(true, Ordering::Release);
-                        if let Ok(mut deferred) = provider_wait.lock() { *deferred = Some(reason); }
+                        if let Ok(mut deferred) = provider_wait.lock() {
+                            *deferred = Some(reason);
+                        }
                     }
                     Ok(Err(error)) => {
                         match mark_session_failed(&executor, &session_iri, &error).await {
-                            Ok(RetryDisposition::Deferred) => { needs_recovery.store(true, Ordering::Release); }
+                            Ok(RetryDisposition::Deferred) => {
+                                needs_recovery.store(true, Ordering::Release);
+                            }
                             Ok(retry) => {
                                 crate::commands::log_backend(
                                     "error",
@@ -253,13 +442,16 @@ async fn run(app: AppHandle, control_changed: Arc<tokio::sync::Notify>, tracked_
                                     RetryDisposition::Deferred => unreachable!(),
                                     RetryDisposition::RetryAt { attempt, at } => (
                                         "retry_scheduled",
-                                        format!("Retrying after an explicit processing failure at {at}"),
+                                        format!(
+                                            "Retrying after an explicit processing failure at {at}"
+                                        ),
                                         "retrying",
                                         Some(attempt),
                                     ),
                                     RetryDisposition::Terminal { attempt } => (
                                         "failed",
-                                        "Processing stopped after a terminal configuration failure".to_string(),
+                                        "Processing stopped after a terminal configuration failure"
+                                            .to_string(),
                                         "failed",
                                         Some(attempt),
                                     ),
@@ -275,42 +467,55 @@ async fn run(app: AppHandle, control_changed: Arc<tokio::sync::Notify>, tracked_
                                     Some(&error),
                                 );
                             }
-                            Err(persist_error) => { needs_recovery.store(true, Ordering::Release); crate::commands::log_backend(
+                            Err(persist_error) => {
+                                needs_recovery.store(true, Ordering::Release);
+                                crate::commands::log_backend(
                                 "error",
                                 &format!("[ingestion] failed to persist error for {session_iri}: {persist_error}"),
-                            ); },
+                            );
+                            }
                         }
                     }
                     Err(tauri::Error::JoinError(error)) if error.is_cancelled() => {
                         match mark_session_cancelled(&executor, &session_iri).await {
-                        Err(persist_error) => { needs_recovery.store(true, Ordering::Release); crate::commands::log_backend(
+                            Err(persist_error) => {
+                                needs_recovery.store(true, Ordering::Release);
+                                crate::commands::log_backend(
                                 "error",
                                 &format!("[ingestion] failed to persist cancellation for {session_iri}: {persist_error}"),
-                            ); },
-                        Ok(false) => { needs_recovery.store(true, Ordering::Release); },
-                        Ok(true) => {
-                            emit_session_progress(
-                                &session_app,
-                                &session_iri,
-                                "cancelled",
-                                "cancelled",
-                                "Ingestion worker cancellation was confirmed",
-                                None,
-                                None,
-                                None,
                             );
-                        }}
+                            }
+                            Ok(false) => {
+                                needs_recovery.store(true, Ordering::Release);
+                            }
+                            Ok(true) => {
+                                emit_session_progress(
+                                    &session_app,
+                                    &session_iri,
+                                    "cancelled",
+                                    "cancelled",
+                                    "Ingestion worker cancellation was confirmed",
+                                    None,
+                                    None,
+                                    None,
+                                );
+                            }
+                        }
                     }
                     Err(error) => {
                         let detail = format!("Ingestion worker task ended unexpectedly: {error}");
                         match mark_session_failed(&executor, &session_iri, &detail).await {
-                            Ok(RetryDisposition::Deferred) => { needs_recovery.store(true, Ordering::Release); }
+                            Ok(RetryDisposition::Deferred) => {
+                                needs_recovery.store(true, Ordering::Release);
+                            }
                             Ok(retry) => {
                                 let (stage, message, status, attempt) = match retry {
                                     RetryDisposition::Deferred => unreachable!(),
                                     RetryDisposition::RetryAt { attempt, at } => (
                                         "retry_scheduled",
-                                        format!("Retrying after an explicit worker failure at {at}"),
+                                        format!(
+                                            "Retrying after an explicit worker failure at {at}"
+                                        ),
                                         "retrying",
                                         Some(attempt),
                                     ),
@@ -332,10 +537,13 @@ async fn run(app: AppHandle, control_changed: Arc<tokio::sync::Notify>, tracked_
                                     Some(&detail),
                                 );
                             }
-                            Err(persist_error) => { needs_recovery.store(true, Ordering::Release); crate::commands::log_backend(
+                            Err(persist_error) => {
+                                needs_recovery.store(true, Ordering::Release);
+                                crate::commands::log_backend(
                                 "error",
                                 &format!("[ingestion] failed to persist task failure for {session_iri}: {persist_error}"),
-                            ); },
+                            );
+                            }
                         }
                     }
                 }
@@ -360,10 +568,14 @@ async fn run(app: AppHandle, control_changed: Arc<tokio::sync::Notify>, tracked_
 async fn recover_processing_sessions(executor: &DbExecutor) -> Result<Option<Vec<String>>, String> {
     executor
         .write(|conn| {
-            if crate::core_ontology::ingestion::ingestion_globally_paused(conn).unwrap_or(true) { return Ok("null".into()); }
+            if crate::core_ontology::ingestion::ingestion_globally_paused(conn).unwrap_or(true) {
+                return Ok("null".into());
+            }
             ADMITTED_RECOVERIES.fetch_add(1, Ordering::Relaxed);
             #[cfg(test)]
-            if TEST_RECOVERY_FAILURE.swap(false, Ordering::AcqRel) { return Err("injected recovery failure".into()); }
+            if TEST_RECOVERY_FAILURE.swap(false, Ordering::AcqRel) {
+                return Err("injected recovery failure".into());
+            }
             let mut recovered_sessions = Individual::find_by_class_and_properties(
                 conn,
                 "foundation:IngestionSession",
@@ -591,7 +803,8 @@ async fn recover_processing_sessions(executor: &DbExecutor) -> Result<Option<Vec
             }
             recovered_sessions.sort();
             recovered_sessions.dedup();
-            Ok(serde_json::to_string(&Some(recovered_sessions)).map_err(|error| error.to_string())?)
+            Ok(serde_json::to_string(&Some(recovered_sessions))
+                .map_err(|error| error.to_string())?)
         })
         .await
         .and_then(|sessions| serde_json::from_str(&sessions).map_err(|error| error.to_string()))
@@ -602,213 +815,223 @@ async fn pending_sessions(executor: &DbExecutor) -> Result<Vec<String>, String> 
     let ready = executor
         .read(|conn| {
             crate::owl::with_read_snapshot(conn, |conn, _snapshot_tx| {
-            if crate::core_ontology::ingestion::ingestion_globally_paused(conn).unwrap_or(true) { return Ok(Vec::new()); }
-            ADMITTED_SCANS.fetch_add(1, Ordering::Relaxed);
-            #[cfg(test)]
-            if let Some((entered, release)) = TEST_SCAN_ADMISSION.lock().unwrap().take() { entered.send(()).unwrap(); release.recv().unwrap(); }
-            let now = chrono::Utc::now();
-            let mut ready_sessions = HashSet::new();
-            for status in ["Pending", "RetryPending"] {
-                let sessions = Individual::find_by_class_and_properties(
-                    conn,
-                    "foundation:IngestionSession",
-                    &[("foundation:ingestionSessionStatus", status)],
-                )
-                .map_err(|error| error.to_string())?;
-                for iri in sessions {
-                    if status == "Pending" {
-                        ready_sessions.insert(iri);
+                if crate::core_ontology::ingestion::ingestion_globally_paused(conn).unwrap_or(true)
+                {
+                    return Ok(Vec::new());
+                }
+                ADMITTED_SCANS.fetch_add(1, Ordering::Relaxed);
+                #[cfg(test)]
+                if let Some((entered, release)) = TEST_SCAN_ADMISSION.lock().unwrap().take() {
+                    entered.send(()).unwrap();
+                    release.recv().unwrap();
+                }
+                let now = chrono::Utc::now();
+                let mut ready_sessions = HashSet::new();
+                for status in ["Pending", "RetryPending"] {
+                    let sessions = Individual::find_by_class_and_properties(
+                        conn,
+                        "foundation:IngestionSession",
+                        &[("foundation:ingestionSessionStatus", status)],
+                    )
+                    .map_err(|error| error.to_string())?;
+                    for iri in sessions {
+                        if status == "Pending" {
+                            ready_sessions.insert(iri);
+                            continue;
+                        }
+                        let Some(session) =
+                            Individual::get(conn, &iri).map_err(|error| error.to_string())?
+                        else {
+                            continue;
+                        };
+                        let retry_at = value_literal(&session, "foundation:ingestionNextRetryAt")
+                            .and_then(|value| chrono::DateTime::parse_from_rfc3339(&value).ok());
+                        if retry_at.is_some_and(|at| at <= now) || retry_at.is_none() {
+                            ready_sessions.insert(iri);
+                        }
+                    }
+                }
+                if crate::core_ontology::whatsapp::whatsapp_ingestion_paused(conn)? {
+                    let mut eligible = HashSet::new();
+                    for iri in ready_sessions {
+                        if let Some(session) =
+                            Individual::get(conn, &iri).map_err(|error| error.to_string())?
+                        {
+                            if !is_whatsapp_session(&session) {
+                                eligible.insert(iri);
+                            }
+                        }
+                    }
+                    ready_sessions = eligible;
+                }
+                // The scheduler is global across channels: prioritize conversations
+                // by their newest pending item, then process one conversation batch. Read all
+                // item metadata in bounded chunks instead of rescanning the same large class once
+                // per session on every scheduler pass.
+                let mut items = HashSet::new();
+                for status in ["Pending", "Processing", "RetryPending", "Failed"] {
+                    items.extend(
+                        Individual::find_by_class_and_properties(
+                            conn,
+                            "foundation:IngestionItem",
+                            &[("foundation:ingestionItemStatus", status)],
+                        )
+                        .map_err(|error| error.to_string())?,
+                    );
+                }
+                let items = items.into_iter().collect::<Vec<_>>();
+                let mut metadata_by_item: std::collections::HashMap<
+                    String,
+                    (Option<String>, Option<i64>, Option<i64>, Option<String>),
+                > = std::collections::HashMap::with_capacity(items.len());
+                for item_chunk in items.chunks(500) {
+                    let item_facts = crate::owl::get_predicates_for_subjects(
+                        conn,
+                        item_chunk,
+                        &[
+                            "foundation:ingestionSession",
+                            "foundation:ingestionReceivedAt",
+                            "foundation:ingestionSequence",
+                            "foundation:ingestionSourceEntity",
+                        ],
+                    )
+                    .map_err(|error| error.to_string())?;
+                    for (item_iri, predicate, value) in item_facts {
+                        let metadata = metadata_by_item
+                            .entry(item_iri)
+                            .or_insert((None, None, None, None));
+                        match predicate.as_str() {
+                            "foundation:ingestionSession" => {
+                                if let Object::Iri(session_iri) = value {
+                                    metadata.0 = Some(session_iri);
+                                }
+                            }
+                            "foundation:ingestionReceivedAt" => {
+                                let value = match value {
+                                    Object::Literal { value, .. } | Object::DateTime(value) => {
+                                        value
+                                    }
+                                    _ => continue,
+                                };
+                                metadata.1 = chrono::DateTime::parse_from_rfc3339(&value)
+                                    .ok()
+                                    .map(|time| time.timestamp_millis());
+                            }
+                            "foundation:ingestionSequence" => {
+                                metadata.2 = match value {
+                                    Object::Literal { value, .. } => value.parse::<i64>().ok(),
+                                    Object::Integer(value) => Some(value),
+                                    _ => None,
+                                };
+                            }
+                            "foundation:ingestionSourceEntity" => {
+                                if let Object::Iri(source_iri) = value {
+                                    metadata.3 = Some(source_iri);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                let whatsapp_source_iris = metadata_by_item
+                    .values()
+                    .filter_map(|(_, _, _, source_iri)| {
+                        source_iri
+                            .as_ref()
+                            .filter(|iri| iri.starts_with("foundation:WhatsAppMessage_"))
+                            .cloned()
+                    })
+                    .collect::<HashSet<_>>();
+                let mut ready_whatsapp_sources = HashSet::new();
+                for source_chunk in whatsapp_source_iris.iter().collect::<Vec<_>>().chunks(100) {
+                    let source_subjects = source_chunk
+                        .iter()
+                        .map(|iri| (*iri).clone())
+                        .collect::<Vec<_>>();
+                    let source_facts = crate::owl::get_predicates_for_subjects(
+                        conn,
+                        &source_subjects,
+                        &[
+                            "foundation:whatsappMessageMediaType",
+                            "foundation:whatsappMessageMediaStatus",
+                            "foundation:whatsappMessageAttachment",
+                        ],
+                    )
+                    .map_err(|error| error.to_string())?;
+                    let mut source_media = std::collections::HashMap::new();
+                    for (source_iri, predicate, value) in source_facts {
+                        let media = source_media
+                            .entry(source_iri)
+                            .or_insert((false, false, false));
+                        match predicate.as_str() {
+                            "foundation:whatsappMessageMediaType" => media.0 = true,
+                            "foundation:whatsappMessageMediaStatus" => {
+                                media.0 = true;
+                                media.1 = matches!(
+                                    value,
+                                    Object::Literal { value, .. } if value == "downloaded"
+                                );
+                            }
+                            "foundation:whatsappMessageAttachment" => {
+                                media.2 = value.as_iri().is_some();
+                            }
+                            _ => {}
+                        }
+                    }
+                    for source_iri in source_chunk {
+                        let (has_media, is_downloaded, has_attachment) = source_media
+                            .get(*source_iri)
+                            .copied()
+                            .unwrap_or((false, false, false));
+                        if !has_media || (is_downloaded && has_attachment) {
+                            ready_whatsapp_sources.insert((*source_iri).clone());
+                        }
+                    }
+                }
+
+                let mut newest_by_session = std::collections::HashMap::new();
+                for (_, (session, received_at, sequence, source_iri)) in metadata_by_item {
+                    if source_iri.as_ref().is_some_and(|source| {
+                        source.starts_with("foundation:WhatsAppMessage_")
+                            && !ready_whatsapp_sources.contains(source)
+                    }) {
                         continue;
                     }
-                    let Some(session) =
-                        Individual::get(conn, &iri).map_err(|error| error.to_string())?
+                    let Some(session) = session.filter(|session| ready_sessions.contains(session))
                     else {
                         continue;
                     };
-                    let retry_at = value_literal(&session, "foundation:ingestionNextRetryAt")
-                        .and_then(|value| chrono::DateTime::parse_from_rfc3339(&value).ok());
-                    if retry_at.is_some_and(|at| at <= now) || retry_at.is_none() {
-                        ready_sessions.insert(iri);
+                    let candidate = (
+                        received_at.unwrap_or_default(),
+                        sequence.unwrap_or_default(),
+                    );
+                    let newest = newest_by_session.entry(session).or_insert(candidate);
+                    if candidate > *newest {
+                        *newest = candidate;
                     }
                 }
-            }
-            if crate::core_ontology::whatsapp::whatsapp_ingestion_paused(conn)? {
-                let mut eligible = HashSet::new();
-                for iri in ready_sessions {
-                    if let Some(session) =
-                        Individual::get(conn, &iri).map_err(|error| error.to_string())?
-                    {
-                        if !is_whatsapp_session(&session) {
-                            eligible.insert(iri);
-                        }
-                    }
-                }
-                ready_sessions = eligible;
-            }
-            // The scheduler is global across channels: prioritize conversations
-            // by their newest pending item, then process one conversation batch. Read all
-            // item metadata in bounded chunks instead of rescanning the same large class once
-            // per session on every scheduler pass.
-            let mut items = HashSet::new();
-            for status in ["Pending", "Processing", "RetryPending", "Failed"] {
-                items.extend(
-                    Individual::find_by_class_and_properties(
-                        conn,
-                        "foundation:IngestionItem",
-                        &[("foundation:ingestionItemStatus", status)],
-                    )
-                    .map_err(|error| error.to_string())?,
-                );
-            }
-            let items = items.into_iter().collect::<Vec<_>>();
-            let mut metadata_by_item: std::collections::HashMap<
-                String,
-                (Option<String>, Option<i64>, Option<i64>, Option<String>),
-            > = std::collections::HashMap::with_capacity(items.len());
-            for item_chunk in items.chunks(500) {
-                let item_facts = crate::owl::get_predicates_for_subjects(
-                    conn,
-                    item_chunk,
-                    &[
-                        "foundation:ingestionSession",
-                        "foundation:ingestionReceivedAt",
-                        "foundation:ingestionSequence",
-                        "foundation:ingestionSourceEntity",
-                    ],
-                )
-                .map_err(|error| error.to_string())?;
-                for (item_iri, predicate, value) in item_facts {
-                    let metadata = metadata_by_item
-                        .entry(item_iri)
-                        .or_insert((None, None, None, None));
-                    match predicate.as_str() {
-                        "foundation:ingestionSession" => {
-                            if let Object::Iri(session_iri) = value {
-                                metadata.0 = Some(session_iri);
-                            }
-                        }
-                        "foundation:ingestionReceivedAt" => {
-                            let value = match value {
-                                Object::Literal { value, .. } | Object::DateTime(value) => value,
-                                _ => continue,
-                            };
-                            metadata.1 = chrono::DateTime::parse_from_rfc3339(&value)
-                                .ok()
-                                .map(|time| time.timestamp_millis());
-                        }
-                        "foundation:ingestionSequence" => {
-                            metadata.2 = match value {
-                                Object::Literal { value, .. } => value.parse::<i64>().ok(),
-                                Object::Integer(value) => Some(value),
-                                _ => None,
-                            };
-                        }
-                        "foundation:ingestionSourceEntity" => {
-                            if let Object::Iri(source_iri) = value {
-                                metadata.3 = Some(source_iri);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-
-            let whatsapp_source_iris = metadata_by_item
-                .values()
-                .filter_map(|(_, _, _, source_iri)| {
-                    source_iri
-                        .as_ref()
-                        .filter(|iri| iri.starts_with("foundation:WhatsAppMessage_"))
-                        .cloned()
-                })
-                .collect::<HashSet<_>>();
-            let mut ready_whatsapp_sources = HashSet::new();
-            for source_chunk in whatsapp_source_iris.iter().collect::<Vec<_>>().chunks(100) {
-                let source_subjects = source_chunk
-                    .iter()
-                    .map(|iri| (*iri).clone())
+                let mut prioritized = newest_by_session
+                    .into_iter()
+                    .filter(|(_, (received_at, _))| {
+                        quiet_window_elapsed(*received_at, now.timestamp_millis())
+                    })
+                    .map(|(session_iri, (received_at, sequence))| {
+                        (received_at, sequence, session_iri)
+                    })
                     .collect::<Vec<_>>();
-                let source_facts = crate::owl::get_predicates_for_subjects(
-                    conn,
-                    &source_subjects,
-                    &[
-                        "foundation:whatsappMessageMediaType",
-                        "foundation:whatsappMessageMediaStatus",
-                        "foundation:whatsappMessageAttachment",
-                    ],
-                )
-                .map_err(|error| error.to_string())?;
-                let mut source_media = std::collections::HashMap::new();
-                for (source_iri, predicate, value) in source_facts {
-                    let media = source_media
-                        .entry(source_iri)
-                        .or_insert((false, false, false));
-                    match predicate.as_str() {
-                        "foundation:whatsappMessageMediaType" => media.0 = true,
-                        "foundation:whatsappMessageMediaStatus" => {
-                            media.0 = true;
-                            media.1 = matches!(
-                                value,
-                                Object::Literal { value, .. } if value == "downloaded"
-                            );
-                        }
-                        "foundation:whatsappMessageAttachment" => {
-                            media.2 = value.as_iri().is_some();
-                        }
-                        _ => {}
-                    }
-                }
-                for source_iri in source_chunk {
-                    let (has_media, is_downloaded, has_attachment) = source_media
-                        .get(*source_iri)
-                        .copied()
-                        .unwrap_or((false, false, false));
-                    if !has_media || (is_downloaded && has_attachment) {
-                        ready_whatsapp_sources.insert((*source_iri).clone());
-                    }
-                }
-            }
-
-            let mut newest_by_session = std::collections::HashMap::new();
-            for (_, (session, received_at, sequence, source_iri)) in metadata_by_item {
-                if source_iri.as_ref().is_some_and(|source| {
-                    source.starts_with("foundation:WhatsAppMessage_")
-                        && !ready_whatsapp_sources.contains(source)
-                }) {
-                    continue;
-                }
-                let Some(session) = session.filter(|session| ready_sessions.contains(session))
-                else {
-                    continue;
-                };
-                let candidate = (
-                    received_at.unwrap_or_default(),
-                    sequence.unwrap_or_default(),
-                );
-                let newest = newest_by_session.entry(session).or_insert(candidate);
-                if candidate > *newest {
-                    *newest = candidate;
-                }
-            }
-            let mut prioritized = newest_by_session
-                .into_iter()
-                .filter(|(_, (received_at, _))| {
-                    quiet_window_elapsed(*received_at, now.timestamp_millis())
-                })
-                .map(|(session_iri, (received_at, sequence))| (received_at, sequence, session_iri))
-                .collect::<Vec<_>>();
-            prioritized.sort_by(|left, right| {
-                right
-                    .0
-                    .cmp(&left.0)
-                    .then_with(|| right.1.cmp(&left.1))
-                    .then_with(|| left.2.cmp(&right.2))
-            });
-            let ready = prioritized
-                .into_iter()
-                .map(|(_, _, session_iri)| session_iri)
-                .collect::<Vec<_>>();
-            Ok(ready)
+                prioritized.sort_by(|left, right| {
+                    right
+                        .0
+                        .cmp(&left.0)
+                        .then_with(|| right.1.cmp(&left.1))
+                        .then_with(|| left.2.cmp(&right.2))
+                });
+                let ready = prioritized
+                    .into_iter()
+                    .map(|(_, _, session_iri)| session_iri)
+                    .collect::<Vec<_>>();
+                Ok(ready)
             })
         })
         .await?;
@@ -841,7 +1064,13 @@ async fn process_session(
     // before selecting another conversation. This preserves conversation context
     // and avoids interleaving unrelated threads between chunks of the same backlog.
     loop {
-        if executor.read(|conn| crate::core_ontology::ingestion::ingestion_globally_paused(conn)).await.unwrap_or(true) { return Ok(ProcessingOutcome::Completed); }
+        if executor
+            .read(|conn| crate::core_ontology::ingestion::ingestion_globally_paused(conn))
+            .await
+            .unwrap_or(true)
+        {
+            return Ok(ProcessingOutcome::Completed);
+        }
         let recovery_active_at_start = app
             .try_state::<crate::commands::WhatsAppService>()
             .is_some_and(|service| service.history_recovery_is_active());
@@ -857,7 +1086,11 @@ async fn process_session(
         };
         let batch_started = std::time::Instant::now();
         let batch_iri = batch.batch_iri.clone();
-        if let ProcessingOutcome::Deferred(reason) = process_frozen_batch(Some(app), executor, batch, config).await? { return Ok(ProcessingOutcome::Deferred(reason)); }
+        if let ProcessingOutcome::Deferred(reason) =
+            process_frozen_batch(Some(app), executor, batch, config).await?
+        {
+            return Ok(ProcessingOutcome::Deferred(reason));
+        }
         let recovery_active = recovery_active_at_start
             || app
                 .try_state::<crate::commands::WhatsAppService>()
@@ -878,7 +1111,6 @@ async fn process_session(
         }
     }
 }
-
 
 #[cfg(test)]
 async fn process_session_with_config(
@@ -931,14 +1163,21 @@ async fn process_frozen_batch(
             message
         })
         .collect();
-    let output = run_if_provider_admitted(executor, run_tool_loop(
+    let output = run_if_provider_admitted(
         executor,
-        app,
-        &config.provider,
-        messages,
-        ingestion_tool_loop_config(&batch, &conv_iri, &config),
-    )).await?;
-    let mut output = match output { ProviderResult::Started(output) => output, ProviderResult::Deferred(reason) => return Ok(ProcessingOutcome::Deferred(reason)) };
+        run_tool_loop(
+            executor,
+            app,
+            &config.provider,
+            messages,
+            ingestion_tool_loop_config(&batch, &conv_iri, &config),
+        ),
+    )
+    .await?;
+    let mut output = match output {
+        ProviderResult::Started(output) => output,
+        ProviderResult::Deferred(reason) => return Ok(ProcessingOutcome::Deferred(reason)),
+    };
     if output.completion.is_none() {
         crate::commands::log_backend(
             "warn",
@@ -997,24 +1236,41 @@ async fn process_frozen_batch(
 }
 
 async fn admit_provider(executor: &DbExecutor) -> ProviderAdmission {
-    let result = executor.write(|conn| {
-        #[cfg(test)]
-        if TEST_PROVIDER_FAILURE.swap(false, Ordering::AcqRel) { return Err("database is busy".into()); }
-        Ok(match crate::core_ontology::ingestion::ingestion_control_state(conn) {
-            Ok(false) => "allowed", Ok(true) => "paused", Err(crate::core_ontology::ingestion::ControlStateError::Storage) => "transient", Err(crate::core_ontology::ingestion::ControlStateError::Invalid) => "invalid",
-        }.to_string())
-    }).await;
+    let result = executor
+        .write(|conn| {
+            #[cfg(test)]
+            if TEST_PROVIDER_FAILURE.swap(false, Ordering::AcqRel) {
+                return Err("database is busy".into());
+            }
+            Ok(
+                match crate::core_ontology::ingestion::ingestion_control_state(conn) {
+                    Ok(false) => "allowed",
+                    Ok(true) => "paused",
+                    Err(crate::core_ontology::ingestion::ControlStateError::Storage) => "transient",
+                    Err(crate::core_ontology::ingestion::ControlStateError::Invalid) => "invalid",
+                }
+                .to_string(),
+            )
+        })
+        .await;
     match result {
         Ok(result) if result == "allowed" => ProviderAdmission::Allowed,
         Ok(result) if result == "paused" => ProviderAdmission::Paused,
         Ok(result) if result == "transient" => ProviderAdmission::Transient,
-        Err(error) if crate::core_ontology::ingestion::transient_control_database_error(&error) => ProviderAdmission::Transient,
+        Err(error) if crate::core_ontology::ingestion::transient_control_database_error(&error) => {
+            ProviderAdmission::Transient
+        }
         _ => ProviderAdmission::Invalid,
     }
 }
 
-async fn run_if_provider_admitted<T, F>(executor: &DbExecutor, future: F) -> Result<ProviderResult<T>, String>
-where F: std::future::Future<Output = Result<T, String>> {
+async fn run_if_provider_admitted<T, F>(
+    executor: &DbExecutor,
+    future: F,
+) -> Result<ProviderResult<T>, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
     match admit_provider(executor).await {
         ProviderAdmission::Allowed => future.await.map(ProviderResult::Started),
         other => Ok(ProviderResult::Deferred(other)),
@@ -2118,7 +2374,9 @@ async fn mark_session_failed(
     let terminal = is_terminal_configuration_error(&detail);
     let state = executor
         .write(move |conn| {
-            if crate::core_ontology::ingestion::ingestion_globally_paused(conn).unwrap_or(true) { return Ok("null".into()); }
+            if crate::core_ontology::ingestion::ingestion_globally_paused(conn).unwrap_or(true) {
+                return Ok("null".into());
+            }
             let now = chrono::Utc::now();
             let mut attempt = 0;
             let mut retry_at = None;
@@ -2309,7 +2567,9 @@ async fn mark_session_failed(
             serde_json::to_string(&(attempt, retry_at)).map_err(|error| error.to_string())
         })
         .await?;
-    if state == "null" { return Ok(RetryDisposition::Deferred); }
+    if state == "null" {
+        return Ok(RetryDisposition::Deferred);
+    }
     let (attempt, retry_at): (u32, Option<String>) =
         serde_json::from_str(&state).map_err(|error| error.to_string())?;
     Ok(match (terminal, retry_at) {
@@ -2323,7 +2583,9 @@ async fn mark_session_cancelled(executor: &DbExecutor, session_iri: &str) -> Res
     let session = session_iri.to_string();
     let state = executor
         .write(move |conn| {
-            if crate::core_ontology::ingestion::ingestion_globally_paused(conn).unwrap_or(true) { return Ok("deferred".into()); }
+            if crate::core_ontology::ingestion::ingestion_globally_paused(conn).unwrap_or(true) {
+                return Ok("deferred".into());
+            }
             let now = date_time_literal(chrono::Utc::now());
             let items = Individual::find_by_class_and_properties(
                 conn,
@@ -2749,19 +3011,41 @@ mod tests {
     async fn health_retry_is_bounded_and_wakes_on_control_event() {
         let signal = tokio::sync::Notify::new();
         let mut retries = 5;
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(30), super::wait_for_health_retry(&signal, &mut retries, "test-worker")).await.is_err());
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(30),
+            super::wait_for_health_retry(&signal, &mut retries, "test-worker")
+        )
+        .await
+        .is_err());
         assert_eq!(retries, 5);
         signal.notify_one();
-        tokio::time::timeout(std::time::Duration::from_secs(1), super::wait_for_health_retry(&signal, &mut retries, "test-worker")).await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            super::wait_for_health_retry(&signal, &mut retries, "test-worker"),
+        )
+        .await
+        .unwrap();
         assert_eq!(retries, 0);
         signal.notify_one();
-        tokio::time::timeout(std::time::Duration::from_secs(1), super::wait_for_health_retry(&signal, &mut retries, "test-worker")).await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            super::wait_for_health_retry(&signal, &mut retries, "test-worker"),
+        )
+        .await
+        .unwrap();
         assert_eq!(retries, 0);
     }
     #[test]
     fn worker_transition_contains_only_aggregate_fields() {
         let id = uuid::Uuid::new_v4().to_string();
-        for (phase, reason) in [("started", "startup"), ("waiting", "pause_confirmed"), ("waiting", "control_unavailable"), ("waiting", "recovery_failed"), ("awakened", "control_changed"), ("resumed", "control_allowed")] {
+        for (phase, reason) in [
+            ("started", "startup"),
+            ("waiting", "pause_confirmed"),
+            ("waiting", "control_unavailable"),
+            ("waiting", "recovery_failed"),
+            ("awakened", "control_changed"),
+            ("resumed", "control_allowed"),
+        ] {
             let value = super::worker_transition_record(&id, phase, reason);
             let object = value.as_object().unwrap();
             assert_eq!(object.len(), 8);
@@ -2808,14 +3092,40 @@ mod tests {
     async fn global_pause_listener_preserves_early_wake_and_ignores_unrelated_entities() {
         let app = tauri::test::mock_app();
         let signal = std::sync::Arc::new(tokio::sync::Notify::new());
-        let tracked = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::from(["test:duplicate".to_string()])));
+        let tracked =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::from([
+                "test:duplicate".to_string(),
+            ])));
         super::install_control_listener(app.handle(), signal.clone(), tracked);
-        crate::realtime::emit_entity_changed_internal(app.handle(), "test:unrelated", &["rdf:type".into()], 1);
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(40), signal.notified()).await.is_err());
-        crate::realtime::emit_entity_changed_internal(app.handle(), "test:duplicate", &["rdf:type".into()], 2);
-        tokio::time::timeout(std::time::Duration::from_secs(1), signal.notified()).await.unwrap();
-        crate::realtime::emit_entity_changed_internal(app.handle(), "test:control", &[crate::core_ontology::ingestion::CONTROL_PAUSED.into()], 3);
-        tokio::time::timeout(std::time::Duration::from_secs(1), signal.notified()).await.unwrap();
+        crate::realtime::emit_entity_changed_internal(
+            app.handle(),
+            "test:unrelated",
+            &["rdf:type".into()],
+            1,
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(40), signal.notified())
+                .await
+                .is_err()
+        );
+        crate::realtime::emit_entity_changed_internal(
+            app.handle(),
+            "test:duplicate",
+            &["rdf:type".into()],
+            2,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(1), signal.notified())
+            .await
+            .unwrap();
+        crate::realtime::emit_entity_changed_internal(
+            app.handle(),
+            "test:control",
+            &[crate::core_ontology::ingestion::CONTROL_PAUSED.into()],
+            3,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(1), signal.notified())
+            .await
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2994,7 +3304,8 @@ mod tests {
                     sender: "15551234567@s.whatsapp.net".into(),
                     sender_identity: "15551234567@s.whatsapp.net".into(),
                     sender_name: Some("Fixture".into()),
-                    sender_is_self: false, direction_observed: Some(false),
+                    sender_is_self: false,
+                    direction_observed: Some(false),
                     recipient_identity: "self".into(),
                     recipient_name: None,
                     recipient_is_self: true,
@@ -3017,7 +3328,7 @@ mod tests {
                         .unwrap()
                         .properties
                         .iter()
-                            .filter(|(p, _)| p == "foundation:identifier")
+                        .filter(|(p, _)| p == "foundation:identifier")
                         .count())
                 })
                 .await
@@ -3035,7 +3346,7 @@ mod tests {
                         .unwrap()
                         .properties
                         .iter()
-                            .filter(|(p, _)| p == "foundation:identifier")
+                        .filter(|(p, _)| p == "foundation:identifier")
                         .count())
                 })
                 .await
@@ -3462,63 +3773,181 @@ mod tests {
         assert!(!status_session.is_empty() && !email_session.is_empty());
         let (resolve_entered_tx, resolve_entered_rx) = std::sync::mpsc::channel();
         let (resolve_release_tx, resolve_release_rx) = std::sync::mpsc::channel();
-        *crate::process_automation::agent_runner::TEST_RESOLUTION_BARRIER.lock().unwrap() = Some((resolve_entered_tx, resolve_release_rx));
+        *crate::process_automation::agent_runner::TEST_RESOLUTION_BARRIER
+            .lock()
+            .unwrap() = Some((resolve_entered_tx, resolve_release_rx));
         let resolve_executor = executor.clone();
-        let resolution = tokio::spawn(async move { crate::process_automation::agent_runner::resolve_agent_config_without_request_deadline(&resolve_executor, "test:agent-without-configuration").await });
-        tokio::task::spawn_blocking(move || resolve_entered_rx.recv().unwrap()).await.unwrap();
+        let resolution = tokio::spawn(async move {
+            crate::process_automation::agent_runner::resolve_agent_config_without_request_deadline(
+                &resolve_executor,
+                "test:agent-without-configuration",
+            )
+            .await
+        });
+        tokio::task::spawn_blocking(move || resolve_entered_rx.recv().unwrap())
+            .await
+            .unwrap();
         let (scan_entered_tx, scan_entered_rx) = std::sync::mpsc::channel();
         let (scan_release_tx, scan_release_rx) = std::sync::mpsc::channel();
         *super::TEST_SCAN_ADMISSION.lock().unwrap() = Some((scan_entered_tx, scan_release_rx));
         let scan_executor = executor.clone();
-        let admitted_scan = tokio::spawn(async move { super::pending_sessions(&scan_executor).await });
-        tokio::task::spawn_blocking(move || scan_entered_rx.recv().unwrap()).await.unwrap();
-        executor.write(|conn| {
-            Individual::new(crate::core_ontology::ingestion::CONTROL_IRI).add_property(conn, crate::core_ontology::ingestion::CONTROL_PAUSED, vec![Object::Boolean(true)], "test").map_err(|e| e.to_string())?;
-            Ok(String::new())
-        }).await.unwrap();
+        let admitted_scan =
+            tokio::spawn(async move { super::pending_sessions(&scan_executor).await });
+        tokio::task::spawn_blocking(move || scan_entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+        executor
+            .write(|conn| {
+                Individual::new(crate::core_ontology::ingestion::CONTROL_IRI)
+                    .add_property(
+                        conn,
+                        crate::core_ontology::ingestion::CONTROL_PAUSED,
+                        vec![Object::Boolean(true)],
+                        "test",
+                    )
+                    .map_err(|e| e.to_string())?;
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
         resolve_release_tx.send(()).unwrap();
         assert!(resolution.await.unwrap().is_err());
-        assert!(matches!(super::mark_session_failed(&executor, email_session, "config resolution failed").await.unwrap(), super::RetryDisposition::Deferred));
+        assert!(matches!(
+            super::mark_session_failed(&executor, email_session, "config resolution failed")
+                .await
+                .unwrap(),
+            super::RetryDisposition::Deferred
+        ));
         scan_release_tx.send(()).unwrap();
-        assert!(admitted_scan.await.unwrap().unwrap().contains(email_session));
-        assert!(super::freeze_ready_batch(&executor, email_session, usize::MAX).await.unwrap().is_none());
-        executor.write(|conn| {
-            Individual::new(crate::core_ontology::ingestion::CONTROL_IRI).add_property(conn, crate::core_ontology::ingestion::CONTROL_PAUSED, vec![Object::Boolean(false)], "test").map_err(|e| e.to_string())?;
-            Ok(String::new())
-        }).await.unwrap();
+        assert!(admitted_scan
+            .await
+            .unwrap()
+            .unwrap()
+            .contains(email_session));
+        assert!(
+            super::freeze_ready_batch(&executor, email_session, usize::MAX)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        executor
+            .write(|conn| {
+                Individual::new(crate::core_ontology::ingestion::CONTROL_IRI)
+                    .add_property(
+                        conn,
+                        crate::core_ontology::ingestion::CONTROL_PAUSED,
+                        vec![Object::Boolean(false)],
+                        "test",
+                    )
+                    .map_err(|e| e.to_string())?;
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let pause_executor = executor.clone();
-        let pause = tokio::spawn(async move { pause_executor.write(move |conn| {
-            entered_tx.send(()).unwrap(); release_rx.recv().unwrap();
-            Individual::new(crate::core_ontology::ingestion::CONTROL_IRI).add_property(conn, crate::core_ontology::ingestion::CONTROL_PAUSED, vec![Object::Boolean(true)], "test").map_err(|e| e.to_string())?;
-            Ok(String::new())
-        }).await });
-        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap()).await.unwrap();
-        let competing_executor = executor.clone(); let competing_session = email_session.clone();
-        let competing = tokio::spawn(async move { super::freeze_ready_batch(&competing_executor, &competing_session, usize::MAX).await });
+        let pause = tokio::spawn(async move {
+            pause_executor
+                .write(move |conn| {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Individual::new(crate::core_ontology::ingestion::CONTROL_IRI)
+                        .add_property(
+                            conn,
+                            crate::core_ontology::ingestion::CONTROL_PAUSED,
+                            vec![Object::Boolean(true)],
+                            "test",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    Ok(String::new())
+                })
+                .await
+        });
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+        let competing_executor = executor.clone();
+        let competing_session = email_session.clone();
+        let competing = tokio::spawn(async move {
+            super::freeze_ready_batch(&competing_executor, &competing_session, usize::MAX).await
+        });
         release_tx.send(()).unwrap();
         pause.await.unwrap().unwrap();
         assert!(competing.await.unwrap().unwrap().is_none());
         assert!(super::pending_sessions(&executor).await.unwrap().is_empty());
-        assert!(super::recover_processing_sessions(&executor).await.unwrap().is_none());
-        assert!(matches!(super::mark_session_failed(&executor, email_session, "config failure").await.unwrap(), super::RetryDisposition::Deferred));
-        assert!(!super::mark_session_cancelled(&executor, email_session).await.unwrap());
+        assert!(super::recover_processing_sessions(&executor)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            super::mark_session_failed(&executor, email_session, "config failure")
+                .await
+                .unwrap(),
+            super::RetryDisposition::Deferred
+        ));
+        assert!(!super::mark_session_cancelled(&executor, email_session)
+            .await
+            .unwrap());
         let consumed_event = tokio::sync::Notify::new();
         consumed_event.notify_one();
         consumed_event.notified().await;
-        executor.write(|conn| { Individual::new(crate::core_ontology::ingestion::CONTROL_IRI).add_property(conn, crate::core_ontology::ingestion::CONTROL_PAUSED, vec![Object::Boolean(false)], "test").map_err(|e| e.to_string())?; Ok(String::new()) }).await.unwrap();
-        assert_eq!(super::admit_provider(&executor).await, super::ProviderAdmission::Allowed);
-        executor.write(|conn| { Individual::new(crate::core_ontology::ingestion::CONTROL_IRI).add_property(conn, crate::core_ontology::ingestion::CONTROL_PAUSED, vec![Object::Boolean(true)], "test").map_err(|e| e.to_string())?; Ok(String::new()) }).await.unwrap();
+        executor
+            .write(|conn| {
+                Individual::new(crate::core_ontology::ingestion::CONTROL_IRI)
+                    .add_property(
+                        conn,
+                        crate::core_ontology::ingestion::CONTROL_PAUSED,
+                        vec![Object::Boolean(false)],
+                        "test",
+                    )
+                    .map_err(|e| e.to_string())?;
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            super::admit_provider(&executor).await,
+            super::ProviderAdmission::Allowed
+        );
+        executor
+            .write(|conn| {
+                Individual::new(crate::core_ontology::ingestion::CONTROL_IRI)
+                    .add_property(
+                        conn,
+                        crate::core_ontology::ingestion::CONTROL_PAUSED,
+                        vec![Object::Boolean(true)],
+                        "test",
+                    )
+                    .map_err(|e| e.to_string())?;
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
         consumed_event.notify_one();
-        tokio::time::timeout(std::time::Duration::from_secs(1), consumed_event.notified()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), consumed_event.notified())
+            .await
+            .unwrap();
         for session in [&session_iri, status_session, email_session] {
-            assert!(super::freeze_ready_batch(&executor, session, usize::MAX).await.unwrap().is_none());
+            assert!(super::freeze_ready_batch(&executor, session, usize::MAX)
+                .await
+                .unwrap()
+                .is_none());
         }
-        executor.write(|conn| {
-            Individual::new(crate::core_ontology::ingestion::CONTROL_IRI).add_property(conn, crate::core_ontology::ingestion::CONTROL_PAUSED, vec![Object::Boolean(false)], "test").map_err(|e| e.to_string())?;
-            Ok(String::new())
-        }).await.unwrap();
+        executor
+            .write(|conn| {
+                Individual::new(crate::core_ontology::ingestion::CONTROL_IRI)
+                    .add_property(
+                        conn,
+                        crate::core_ontology::ingestion::CONTROL_PAUSED,
+                        vec![Object::Boolean(false)],
+                        "test",
+                    )
+                    .map_err(|e| e.to_string())?;
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
         let ready = super::pending_sessions(&executor).await.unwrap();
         assert!(ready.contains(email_session));
         assert!(!ready.contains(status_session));
@@ -3532,71 +3961,229 @@ mod tests {
             .await
             .unwrap()
             .expect("email remains eligible during WhatsApp pause");
-        assert_eq!(super::admit_provider(&executor).await, super::ProviderAdmission::Allowed);
-        executor.write(|conn| {
-            Individual::new(crate::core_ontology::ingestion::CONTROL_IRI).add_property(conn, crate::core_ontology::ingestion::CONTROL_PAUSED, vec![Object::Boolean(true)], "test").map_err(|e| e.to_string())?;
-            Ok(String::new())
-        }).await.unwrap();
-        assert_eq!(super::admit_provider(&executor).await, super::ProviderAdmission::Paused);
-        assert!(matches!(super::mark_session_failed(&executor, email_session, "batch failure").await.unwrap(), super::RetryDisposition::Deferred));
-        assert!(!super::mark_session_cancelled(&executor, email_session).await.unwrap());
+        assert_eq!(
+            super::admit_provider(&executor).await,
+            super::ProviderAdmission::Allowed
+        );
+        executor
+            .write(|conn| {
+                Individual::new(crate::core_ontology::ingestion::CONTROL_IRI)
+                    .add_property(
+                        conn,
+                        crate::core_ontology::ingestion::CONTROL_PAUSED,
+                        vec![Object::Boolean(true)],
+                        "test",
+                    )
+                    .map_err(|e| e.to_string())?;
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            super::admit_provider(&executor).await,
+            super::ProviderAdmission::Paused
+        );
+        assert!(matches!(
+            super::mark_session_failed(&executor, email_session, "batch failure")
+                .await
+                .unwrap(),
+            super::RetryDisposition::Deferred
+        ));
+        assert!(!super::mark_session_cancelled(&executor, email_session)
+            .await
+            .unwrap());
         let provider = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let provider_address = provider.local_addr().unwrap();
-        let blocked = super::run_if_provider_admitted(&executor, async move { tokio::net::TcpStream::connect(provider_address).await.map(|_| ()).map_err(|e| e.to_string()) }).await.unwrap();
-        assert!(matches!(blocked, super::ProviderResult::Deferred(super::ProviderAdmission::Paused)));
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(30), provider.accept()).await.is_err());
-        executor.write(|conn| {
-            Individual::new(crate::core_ontology::ingestion::CONTROL_IRI).add_property(conn, crate::core_ontology::ingestion::CONTROL_PAUSED, vec![Object::Boolean(false)], "test").map_err(|e| e.to_string())?;
-            Ok(String::new())
-        }).await.unwrap();
+        let blocked = super::run_if_provider_admitted(&executor, async move {
+            tokio::net::TcpStream::connect(provider_address)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            blocked,
+            super::ProviderResult::Deferred(super::ProviderAdmission::Paused)
+        ));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), provider.accept())
+                .await
+                .is_err()
+        );
+        executor
+            .write(|conn| {
+                Individual::new(crate::core_ontology::ingestion::CONTROL_IRI)
+                    .add_property(
+                        conn,
+                        crate::core_ontology::ingestion::CONTROL_PAUSED,
+                        vec![Object::Boolean(false)],
+                        "test",
+                    )
+                    .map_err(|e| e.to_string())?;
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
         super::TEST_PROVIDER_FAILURE.store(true, std::sync::atomic::Ordering::Release);
-        let failed = super::run_if_provider_admitted(&executor, async move { tokio::net::TcpStream::connect(provider_address).await.map(|_| ()).map_err(|e| e.to_string()) }).await.unwrap();
-        assert!(matches!(failed, super::ProviderResult::Deferred(super::ProviderAdmission::Transient)));
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(30), provider.accept()).await.is_err());
+        let failed = super::run_if_provider_admitted(&executor, async move {
+            tokio::net::TcpStream::connect(provider_address)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            failed,
+            super::ProviderResult::Deferred(super::ProviderAdmission::Transient)
+        ));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), provider.accept())
+                .await
+                .is_err()
+        );
         let retry_signal = tokio::sync::Notify::new();
         let mut retries = 0;
         let scans_before = super::ADMITTED_SCANS.load(std::sync::atomic::Ordering::Relaxed);
-        let recoveries_before = super::ADMITTED_RECOVERIES.load(std::sync::atomic::Ordering::Relaxed);
+        let recoveries_before =
+            super::ADMITTED_RECOVERIES.load(std::sync::atomic::Ordering::Relaxed);
         for _ in 0..5 {
             super::TEST_PROVIDER_FAILURE.store(true, std::sync::atomic::Ordering::Release);
-            let denied = super::run_if_provider_admitted(&executor, async move { tokio::net::TcpStream::connect(provider_address).await.map(|_| ()).map_err(|e| e.to_string()) }).await.unwrap();
-            assert!(matches!(denied, super::ProviderResult::Deferred(super::ProviderAdmission::Transient)));
+            let denied = super::run_if_provider_admitted(&executor, async move {
+                tokio::net::TcpStream::connect(provider_address)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                denied,
+                super::ProviderResult::Deferred(super::ProviderAdmission::Transient)
+            ));
             super::wait_for_health_retry(&retry_signal, &mut retries, "test-worker").await;
-            super::recover_processing_sessions(&executor).await.unwrap().unwrap();
-            assert!(super::pending_sessions(&executor).await.unwrap().contains(email_session));
-            let retried = super::freeze_ready_batch(&executor, email_session, usize::MAX).await.unwrap().unwrap();
+            super::recover_processing_sessions(&executor)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(super::pending_sessions(&executor)
+                .await
+                .unwrap()
+                .contains(email_session));
+            let retried = super::freeze_ready_batch(&executor, email_session, usize::MAX)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(retried.batch_iri, email_batch.batch_iri);
         }
         assert_eq!(retries, 5);
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(30), super::wait_for_health_retry(&retry_signal, &mut retries, "test-worker")).await.is_err());
-        assert_eq!(super::ADMITTED_SCANS.load(std::sync::atomic::Ordering::Relaxed) - scans_before, 5);
-        assert_eq!(super::ADMITTED_RECOVERIES.load(std::sync::atomic::Ordering::Relaxed) - recoveries_before, 5);
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(30), provider.accept()).await.is_err());
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(30),
+            super::wait_for_health_retry(&retry_signal, &mut retries, "test-worker")
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            super::ADMITTED_SCANS.load(std::sync::atomic::Ordering::Relaxed) - scans_before,
+            5
+        );
+        assert_eq!(
+            super::ADMITTED_RECOVERIES.load(std::sync::atomic::Ordering::Relaxed)
+                - recoveries_before,
+            5
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), provider.accept())
+                .await
+                .is_err()
+        );
         retry_signal.notify_one();
         super::wait_for_health_retry(&retry_signal, &mut retries, "test-worker").await;
         assert_eq!(retries, 0);
         let (provider_admitted_tx, provider_admitted_rx) = tokio::sync::oneshot::channel();
         let (provider_release_tx, provider_release_rx) = tokio::sync::oneshot::channel();
         let provider_executor = executor.clone();
-        let admitted = tokio::spawn(async move { super::run_if_provider_admitted(&provider_executor, async move { provider_admitted_tx.send(()).unwrap(); provider_release_rx.await.unwrap(); tokio::net::TcpStream::connect(provider_address).await.map(|_| ()).map_err(|e| e.to_string()) }).await });
+        let admitted = tokio::spawn(async move {
+            super::run_if_provider_admitted(&provider_executor, async move {
+                provider_admitted_tx.send(()).unwrap();
+                provider_release_rx.await.unwrap();
+                tokio::net::TcpStream::connect(provider_address)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })
+            .await
+        });
         provider_admitted_rx.await.unwrap();
-        executor.write(|conn| { Individual::new(crate::core_ontology::ingestion::CONTROL_IRI).add_property(conn, crate::core_ontology::ingestion::CONTROL_PAUSED, vec![Object::Boolean(true)], "test").map_err(|e| e.to_string())?; Ok(String::new()) }).await.unwrap();
+        executor
+            .write(|conn| {
+                Individual::new(crate::core_ontology::ingestion::CONTROL_IRI)
+                    .add_property(
+                        conn,
+                        crate::core_ontology::ingestion::CONTROL_PAUSED,
+                        vec![Object::Boolean(true)],
+                        "test",
+                    )
+                    .map_err(|e| e.to_string())?;
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
         provider_release_tx.send(()).unwrap();
-        assert!(matches!(admitted.await.unwrap().unwrap(), super::ProviderResult::Started(())));
-        tokio::time::timeout(std::time::Duration::from_secs(1), provider.accept()).await.unwrap().unwrap();
-        executor.write(|conn| { Individual::new(crate::core_ontology::ingestion::CONTROL_IRI).add_property(conn, crate::core_ontology::ingestion::CONTROL_PAUSED, vec![Object::Boolean(false)], "test").map_err(|e| e.to_string())?; Ok(String::new()) }).await.unwrap();
+        assert!(matches!(
+            admitted.await.unwrap().unwrap(),
+            super::ProviderResult::Started(())
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(1), provider.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        executor
+            .write(|conn| {
+                Individual::new(crate::core_ontology::ingestion::CONTROL_IRI)
+                    .add_property(
+                        conn,
+                        crate::core_ontology::ingestion::CONTROL_PAUSED,
+                        vec![Object::Boolean(false)],
+                        "test",
+                    )
+                    .map_err(|e| e.to_string())?;
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
         let pending_recovery = std::sync::atomic::AtomicBool::new(true);
-        let running = std::sync::Mutex::new(std::collections::HashSet::from(["task-a".to_string(), "task-b".to_string()]));
-        assert!(matches!(super::attempt_recovery(&executor, &pending_recovery, &running).await, super::RecoveryAttempt::Busy));
+        let running = std::sync::Mutex::new(std::collections::HashSet::from([
+            "task-a".to_string(),
+            "task-b".to_string(),
+        ]));
+        assert!(matches!(
+            super::attempt_recovery(&executor, &pending_recovery, &running).await,
+            super::RecoveryAttempt::Busy
+        ));
         running.lock().unwrap().remove("task-a");
-        assert!(matches!(super::attempt_recovery(&executor, &pending_recovery, &running).await, super::RecoveryAttempt::Busy));
+        assert!(matches!(
+            super::attempt_recovery(&executor, &pending_recovery, &running).await,
+            super::RecoveryAttempt::Busy
+        ));
         running.lock().unwrap().remove("task-b");
         super::TEST_RECOVERY_FAILURE.store(true, std::sync::atomic::Ordering::Release);
-        assert!(matches!(super::attempt_recovery(&executor, &pending_recovery, &running).await, super::RecoveryAttempt::Failed(_)));
+        assert!(matches!(
+            super::attempt_recovery(&executor, &pending_recovery, &running).await,
+            super::RecoveryAttempt::Failed(_)
+        ));
         assert!(pending_recovery.load(std::sync::atomic::Ordering::Acquire));
-        let recovered = match super::attempt_recovery(&executor, &pending_recovery, &running).await { super::RecoveryAttempt::Recovered(sessions) => sessions, _ => panic!("recovery should run after all tasks drain") };
+        let recovered = match super::attempt_recovery(&executor, &pending_recovery, &running).await
+        {
+            super::RecoveryAttempt::Recovered(sessions) => sessions,
+            _ => panic!("recovery should run after all tasks drain"),
+        };
         assert!(recovered.contains(email_session));
-        let resumed_batch = super::freeze_ready_batch(&executor, email_session, usize::MAX).await.unwrap().expect("frozen batch resumes");
+        let resumed_batch = super::freeze_ready_batch(&executor, email_session, usize::MAX)
+            .await
+            .unwrap()
+            .expect("frozen batch resumes");
         assert_eq!(email_batch.batch_iri, resumed_batch.batch_iri);
         super::complete_batch(&executor, &resumed_batch)
             .await

@@ -19,7 +19,10 @@ pub fn property_presentation(
 
 pub const SECRET_MASK: &str = "••••••••";
 
-const ALWAYS_SECRET: &[&str] = &["foundation:credentialValue", "foundation:fileProtectionCursor"];
+const ALWAYS_SECRET: &[&str] = &[
+    "foundation:credentialValue",
+    "foundation:fileProtectionCursor",
+];
 
 pub fn secret_property_iris(conn: &Connection) -> owl::Result<HashSet<String>> {
     let mut properties: HashSet<String> = ALWAYS_SECRET.iter().map(|iri| iri.to_string()).collect();
@@ -34,9 +37,17 @@ pub fn secret_property_iris(conn: &Connection) -> owl::Result<HashSet<String>> {
                 Object::Boolean(value) => *value,
                 Object::Literal { value, .. } if value == "true" || value == "1" => true,
                 Object::Literal { value, .. } if value == "false" || value == "0" => false,
-                _ => return Err(owl::OwlError::InvalidOperation("Invalid secret property configuration".to_string())),
+                _ => {
+                    return Err(owl::OwlError::InvalidOperation(
+                        "Invalid secret property configuration".to_string(),
+                    ))
+                }
             },
-            _ => return Err(owl::OwlError::InvalidOperation("Invalid secret property configuration".to_string())),
+            _ => {
+                return Err(owl::OwlError::InvalidOperation(
+                    "Invalid secret property configuration".to_string(),
+                ))
+            }
         };
         if is_secret {
             properties.insert(property_iri);

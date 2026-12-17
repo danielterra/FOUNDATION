@@ -28,12 +28,16 @@ pub fn datasync_status(conn: &Connection, args: &Value) -> ToolResult {
     } else {
         let limit = args["limit"].as_i64().unwrap_or(50).max(1);
         let cursor = match args.get("cursor").filter(|value| !value.is_null()) {
-            Some(value) => match serde_json::from_value::<crate::core_ontology::data_sync::EntityPageCursor>(value.clone()) {
+            Some(value) => match serde_json::from_value::<
+                crate::core_ontology::data_sync::EntityPageCursor,
+            >(value.clone())
+            {
                 Ok(cursor) if cursor.tx > 0 && !cursor.iri.is_empty() => Some(cursor),
                 _ => return tool_result(Err("Invalid data source cursor".into())),
             },
-            None if args.get("after_tx").is_some_and(|value| !value.is_null()) =>
-                return tool_result(Err("Use the complete next_cursor as cursor".into())),
+            None if args.get("after_tx").is_some_and(|value| !value.is_null()) => {
+                return tool_result(Err("Use the complete next_cursor as cursor".into()))
+            }
             None => None,
         };
         crate::core_ontology::data_sync::list_data_source_statuses(conn, limit, cursor).map(

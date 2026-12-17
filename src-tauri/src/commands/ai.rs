@@ -9,17 +9,28 @@ use tauri_plugin_opener::OpenerExt;
 const OPENROUTER_MODELS_PAGE_SIZE: u64 = 1_000;
 
 #[derive(Default)]
-struct RecoveryRequests { running: bool, pending: bool }
+struct RecoveryRequests {
+    running: bool,
+    pending: bool,
+}
 
 impl RecoveryRequests {
     fn request(&mut self) -> bool {
         self.pending = true;
-        if self.running { return false; }
+        if self.running {
+            return false;
+        }
         self.running = true;
         true
     }
     fn next(&mut self) -> bool {
-        if self.pending { self.pending = false; true } else { self.running = false; false }
+        if self.pending {
+            self.pending = false;
+            true
+        } else {
+            self.running = false;
+            false
+        }
     }
 }
 
@@ -41,13 +52,21 @@ mod recovery_request_tests {
     }
 }
 
-static AI_RECOVERY_REQUESTS: Mutex<RecoveryRequests> = Mutex::new(RecoveryRequests { running: false, pending: false });
+static AI_RECOVERY_REQUESTS: Mutex<RecoveryRequests> = Mutex::new(RecoveryRequests {
+    running: false,
+    pending: false,
+});
 
-struct RecoveryWorkerGuard { armed: bool }
+struct RecoveryWorkerGuard {
+    armed: bool,
+}
 impl Drop for RecoveryWorkerGuard {
     fn drop(&mut self) {
         if self.armed {
-            AI_RECOVERY_REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).running = false;
+            AI_RECOVERY_REQUESTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .running = false;
         }
     }
 }
@@ -1623,48 +1642,57 @@ pub async fn ai__initialize(
     app: AppHandle,
     _executor: State<'_, DbExecutor>,
 ) -> Result<(), String> {
-    if !AI_RECOVERY_REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).request() {
+    if !AI_RECOVERY_REQUESTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .request()
+    {
         return Ok(());
     }
     let app_for_recovery = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut guard = RecoveryWorkerGuard { armed: true };
         loop {
-        {
-            let mut requests = AI_RECOVERY_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
-            if !requests.next() { guard.armed = false; break; }
-        }
-        let retention_gate = app_for_recovery
-            .state::<super::setup::StartupRetentionGate>()
-            .inner()
-            .clone();
-        retention_gate.wait().await;
-        let executor_state = app_for_recovery.state::<DbExecutor>();
-        let cancellation_state = app_for_recovery.state::<super::chat::AiCancellationState>();
-        match super::chat::chat__recover_pending_tools(
-            app_for_recovery.clone(),
-            executor_state,
-            cancellation_state,
-        )
-        .await
-        {
-            Ok(count) if count > 0 => {
-                super::log_backend(
-                    "info",
-                    &format!("[RECOVERY] Recovered {} pending tool execution(s)", count),
-                );
+            {
+                let mut requests = AI_RECOVERY_REQUESTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !requests.next() {
+                    guard.armed = false;
+                    break;
+                }
             }
-            Ok(_) => {}
-            Err(e) => {
-                super::log_backend(
-                    "warn",
-                    &format!("[RECOVERY] Failed to check pending tools: {}", e),
-                );
-                app_for_recovery
-                    .emit("ai-error", serde_json::json!({ "message": e }))
-                    .ok();
+            let retention_gate = app_for_recovery
+                .state::<super::setup::StartupRetentionGate>()
+                .inner()
+                .clone();
+            retention_gate.wait().await;
+            let executor_state = app_for_recovery.state::<DbExecutor>();
+            let cancellation_state = app_for_recovery.state::<super::chat::AiCancellationState>();
+            match super::chat::chat__recover_pending_tools(
+                app_for_recovery.clone(),
+                executor_state,
+                cancellation_state,
+            )
+            .await
+            {
+                Ok(count) if count > 0 => {
+                    super::log_backend(
+                        "info",
+                        &format!("[RECOVERY] Recovered {} pending tool execution(s)", count),
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    super::log_backend(
+                        "warn",
+                        &format!("[RECOVERY] Failed to check pending tools: {}", e),
+                    );
+                    app_for_recovery
+                        .emit("ai-error", serde_json::json!({ "message": e }))
+                        .ok();
+                }
             }
-        }
         }
     });
 

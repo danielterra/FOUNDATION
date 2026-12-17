@@ -12,26 +12,73 @@ pub(crate) const CONTROL_PAUSED: &str = "foundation:ingestionGlobalPaused";
 fn sync_ingestion_control(conn: &mut Connection) -> Result<(), String> {
     crate::owl::with_transaction(conn, |conn| {
         let class_existed = Class::exists(conn, CONTROL_CLASS);
-        let property_existed = Property::get(conn, CONTROL_PAUSED).map_err(|e| e.to_string())?.is_some();
-        if class_existed != property_existed { return Err("Partial ingestion control schema".into()); }
+        let property_existed = Property::get(conn, CONTROL_PAUSED)
+            .map_err(|e| e.to_string())?
+            .is_some();
+        if class_existed != property_existed {
+            return Err("Partial ingestion control schema".into());
+        }
         if !class_existed {
-            Class::new(CONTROL_CLASS).assert(conn, ClassType::OwlClass, "Ingestion Control", "pause_circle", Some("foundation:AbstractContinuant"), ORIGIN).map_err(|e| e.to_string())?;
+            Class::new(CONTROL_CLASS)
+                .assert(
+                    conn,
+                    ClassType::OwlClass,
+                    "Ingestion Control",
+                    "pause_circle",
+                    Some("foundation:AbstractContinuant"),
+                    ORIGIN,
+                )
+                .map_err(|e| e.to_string())?;
         }
         if let Some(property) = Property::get(conn, CONTROL_PAUSED).map_err(|e| e.to_string())? {
-            if property.property_type != PropertyType::DatatypeProperty || property.domains != [CONTROL_CLASS] || property.ranges != ["xsd:boolean"] {
+            if property.property_type != PropertyType::DatatypeProperty
+                || property.domains != [CONTROL_CLASS]
+                || property.ranges != ["xsd:boolean"]
+            {
                 return Err("Incompatible ingestion control schema".into());
             }
         } else {
-            Property::new(CONTROL_PAUSED).assert(conn, PropertyType::DatatypeProperty, "Ingestion Globally Paused", None, &[CONTROL_CLASS], Some("xsd:boolean"), None, ORIGIN).map_err(|e| e.to_string())?;
+            Property::new(CONTROL_PAUSED)
+                .assert(
+                    conn,
+                    PropertyType::DatatypeProperty,
+                    "Ingestion Globally Paused",
+                    None,
+                    &[CONTROL_CLASS],
+                    Some("xsd:boolean"),
+                    None,
+                    ORIGIN,
+                )
+                .map_err(|e| e.to_string())?;
         }
-        crate::owl::cardinality::add_class_max_cardinality(conn, CONTROL_CLASS, CONTROL_PAUSED, 1, ORIGIN).map_err(|e| e.to_string())?;
+        crate::owl::cardinality::add_class_max_cardinality(
+            conn,
+            CONTROL_CLASS,
+            CONTROL_PAUSED,
+            1,
+            ORIGIN,
+        )
+        .map_err(|e| e.to_string())?;
         let controls = Class::get_instances(conn, CONTROL_CLASS).map_err(|e| e.to_string())?;
         if controls.is_empty() && !class_existed && !property_existed {
-            if Individual::exists(conn, CONTROL_IRI).map_err(|e| e.to_string())? { return Ok(()); }
+            if Individual::exists(conn, CONTROL_IRI).map_err(|e| e.to_string())? {
+                return Ok(());
+            }
             let control = Individual::new(CONTROL_IRI);
-            control.assert_without_icon(conn, CONTROL_CLASS, "Controle global de ingestão", ORIGIN).map_err(|e| e.to_string())?;
-            control.add_property(conn, "foundation:hasStatus", vec![Object::Iri("foundation:Pending".into())], ORIGIN).map_err(|e| e.to_string())?;
-            control.add_property(conn, CONTROL_PAUSED, vec![Object::Boolean(false)], ORIGIN).map_err(|e| e.to_string())?;
+            control
+                .assert_without_icon(conn, CONTROL_CLASS, "Controle global de ingestão", ORIGIN)
+                .map_err(|e| e.to_string())?;
+            control
+                .add_property(
+                    conn,
+                    "foundation:hasStatus",
+                    vec![Object::Iri("foundation:Pending".into())],
+                    ORIGIN,
+                )
+                .map_err(|e| e.to_string())?;
+            control
+                .add_property(conn, CONTROL_PAUSED, vec![Object::Boolean(false)], ORIGIN)
+                .map_err(|e| e.to_string())?;
         }
         Ok(())
     })
@@ -42,7 +89,10 @@ pub fn ingestion_globally_paused(conn: &Connection) -> Result<bool, String> {
 }
 
 #[derive(Debug)]
-pub(crate) enum ControlStateError { Invalid, Storage }
+pub(crate) enum ControlStateError {
+    Invalid,
+    Storage,
+}
 
 pub(crate) fn transient_control_database_error(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
@@ -51,26 +101,64 @@ pub(crate) fn transient_control_database_error(message: &str) -> bool {
 
 fn classify_control_read_error(error: crate::owl::OwlError) -> ControlStateError {
     match error {
-        crate::owl::OwlError::DatabaseError(message) if transient_control_database_error(&message) => ControlStateError::Storage,
+        crate::owl::OwlError::DatabaseError(message)
+            if transient_control_database_error(&message) =>
+        {
+            ControlStateError::Storage
+        }
         _ => ControlStateError::Invalid,
     }
 }
 
 pub(crate) fn ingestion_control_state(conn: &Connection) -> Result<bool, ControlStateError> {
     use ControlStateError::Invalid;
-    let types = crate::owl::query_by_entity_predicate(conn, CONTROL_CLASS, "rdf:type").map_err(classify_control_read_error)?.triples;
-    if !types.iter().any(|t| matches!(&t.object, Object::Iri(iri) if iri == "owl:Class" || iri == "rdfs:Class")) { return Err(Invalid); }
-    let property = Property::get(conn, CONTROL_PAUSED).map_err(classify_control_read_error)?.ok_or(Invalid)?;
-    if property.property_type != PropertyType::DatatypeProperty || property.domains != [CONTROL_CLASS] || property.ranges != ["xsd:boolean"] { return Err(Invalid); }
-    let restrictions = crate::owl::cardinality::get_class_cardinality_restrictions(conn, CONTROL_CLASS).map_err(classify_control_read_error)?;
-    if !restrictions.iter().any(|r| r.property_iri == CONTROL_PAUSED && r.max == Some(1)) { return Err(Invalid); }
-    let controls = Class::get_instances(conn, CONTROL_CLASS).map_err(classify_control_read_error)?;
-    if controls.len() != 1 { return Err(Invalid); }
-    let values = crate::owl::query_by_entity_predicate(conn, &controls[0], CONTROL_PAUSED).map_err(classify_control_read_error)?.triples;
+    let types = crate::owl::query_by_entity_predicate(conn, CONTROL_CLASS, "rdf:type")
+        .map_err(classify_control_read_error)?
+        .triples;
+    if !types
+        .iter()
+        .any(|t| matches!(&t.object, Object::Iri(iri) if iri == "owl:Class" || iri == "rdfs:Class"))
+    {
+        return Err(Invalid);
+    }
+    let property = Property::get(conn, CONTROL_PAUSED)
+        .map_err(classify_control_read_error)?
+        .ok_or(Invalid)?;
+    if property.property_type != PropertyType::DatatypeProperty
+        || property.domains != [CONTROL_CLASS]
+        || property.ranges != ["xsd:boolean"]
+    {
+        return Err(Invalid);
+    }
+    let restrictions =
+        crate::owl::cardinality::get_class_cardinality_restrictions(conn, CONTROL_CLASS)
+            .map_err(classify_control_read_error)?;
+    if !restrictions
+        .iter()
+        .any(|r| r.property_iri == CONTROL_PAUSED && r.max == Some(1))
+    {
+        return Err(Invalid);
+    }
+    let controls =
+        Class::get_instances(conn, CONTROL_CLASS).map_err(classify_control_read_error)?;
+    if controls.len() != 1 {
+        return Err(Invalid);
+    }
+    let values = crate::owl::query_by_entity_predicate(conn, &controls[0], CONTROL_PAUSED)
+        .map_err(classify_control_read_error)?
+        .triples;
     match values.as_slice() {
         [triple] => match &triple.object {
             Object::Boolean(value) => Ok(*value),
-            Object::Literal { value, datatype: Some(datatype), language: None } if datatype == "xsd:boolean" => match value.as_str() { "true" | "1" => Ok(true), "false" | "0" => Ok(false), _ => Err(Invalid) },
+            Object::Literal {
+                value,
+                datatype: Some(datatype),
+                language: None,
+            } if datatype == "xsd:boolean" => match value.as_str() {
+                "true" | "1" => Ok(true),
+                "false" | "0" => Ok(false),
+                _ => Err(Invalid),
+            },
             _ => Err(Invalid),
         },
         _ => Err(Invalid),
@@ -105,9 +193,6 @@ struct EnqueueTiming {
     phases: Vec<(&'static str, Duration)>,
 }
 
-
-
-
 impl EnqueueTiming {
     fn new() -> Self {
         let now = Instant::now();
@@ -132,13 +217,25 @@ impl Drop for EnqueueTiming {
         if total < Duration::from_millis(500) && self.id % 100 != 0 {
             return;
         }
-        let phases = self.phases.iter().map(|(name, duration)| {
-            format!("{name}_ms={}", duration.as_millis())
-        }).collect::<Vec<_>>().join(" ");
+        let phases = self
+            .phases
+            .iter()
+            .map(|(name, duration)| format!("{name}_ms={}", duration.as_millis()))
+            .collect::<Vec<_>>()
+            .join(" ");
         emit_enqueue_timing(
-            if total >= Duration::from_millis(500) { "warn" } else { "info" },
-            format!("[INGESTION_ENQUEUE] trace={} total_ms={} {} remaining_ms={}",
-                self.id, total.as_millis(), phases, self.last.elapsed().as_millis()),
+            if total >= Duration::from_millis(500) {
+                "warn"
+            } else {
+                "info"
+            },
+            format!(
+                "[INGESTION_ENQUEUE] trace={} total_ms={} {} remaining_ms={}",
+                self.id,
+                total.as_millis(),
+                phases,
+                self.last.elapsed().as_millis()
+            ),
         );
     }
 }
@@ -242,7 +339,12 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
         }
     }
     if let Err(error) = sync_ingestion_control(conn) {
-        crate::diagnostics::log_backend("warn", &format!("[ingestion] control initialization failed; ingestion remains paused: {error}"));
+        crate::diagnostics::log_backend(
+            "warn",
+            &format!(
+                "[ingestion] control initialization failed; ingestion remains paused: {error}"
+            ),
+        );
     }
     Ok(())
 }
@@ -400,8 +502,8 @@ pub fn enqueue_source_item_with_descriptor(
         return Ok(true);
     }
 
-    let session_exists = Individual::exists(conn, &session_iri)
-        .map_err(|error| error.to_string())?;
+    let session_exists =
+        Individual::exists(conn, &session_iri).map_err(|error| error.to_string())?;
     timing.mark("session_lookup");
     if !session_exists {
         let session = Individual::new(&session_iri);
@@ -586,7 +688,6 @@ pub fn enqueue_source_item_with_descriptor(
             "ingestion",
         )
         .map_err(|error| error.to_string())?;
-
 
     let item = Individual::new(&item_iri);
     item.assert(
@@ -973,18 +1074,36 @@ mod tests {
 
     #[test]
     fn global_control_migration_preserves_pause_and_fails_closed_on_bad_data() {
-        let dir = tempfile::tempdir().unwrap(); let path = dir.path().join("control.sqlite");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.sqlite");
         let mut conn = crate::owl::initialize_db(&path).unwrap();
         super::sync_schema(&mut conn).unwrap();
         assert_eq!(super::ingestion_globally_paused(&conn).unwrap(), false);
-        Individual::new(super::CONTROL_IRI).add_property(&mut conn, super::CONTROL_PAUSED, vec![crate::owl::Object::Boolean(true)], "test").unwrap();
+        Individual::new(super::CONTROL_IRI)
+            .add_property(
+                &mut conn,
+                super::CONTROL_PAUSED,
+                vec![crate::owl::Object::Boolean(true)],
+                "test",
+            )
+            .unwrap();
         super::sync_schema(&mut conn).unwrap();
         assert_eq!(super::ingestion_globally_paused(&conn).unwrap(), true);
-        Individual::new("test:duplicate-control").assert_without_icon(&mut conn, super::CONTROL_CLASS, "Duplicate", "test").unwrap();
+        Individual::new("test:duplicate-control")
+            .assert_without_icon(&mut conn, super::CONTROL_CLASS, "Duplicate", "test")
+            .unwrap();
         assert!(super::ingestion_globally_paused(&conn).is_err());
         Individual::retract(&mut conn, "test:duplicate-control", "test").unwrap();
         assert_eq!(super::ingestion_globally_paused(&conn).unwrap(), true);
-        let invalid = crate::owl::Triple::new(super::CONTROL_IRI, super::CONTROL_PAUSED, crate::owl::Object::Literal { value: "bogus".into(), datatype: Some("xsd:string".into()), language: None });
+        let invalid = crate::owl::Triple::new(
+            super::CONTROL_IRI,
+            super::CONTROL_PAUSED,
+            crate::owl::Object::Literal {
+                value: "bogus".into(),
+                datatype: Some("xsd:string".into()),
+                language: None,
+            },
+        );
         crate::owl::assert_raw_triples_with_tx(&mut conn, &[invalid], "test").unwrap();
         assert!(super::ingestion_globally_paused(&conn).is_err());
         drop(conn);
@@ -994,45 +1113,81 @@ mod tests {
 
     #[test]
     fn missing_or_partially_installed_control_does_not_resume_automatically() {
-        let dir = tempfile::tempdir().unwrap(); let path = dir.path().join("missing.sqlite");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.sqlite");
         let mut conn = crate::owl::initialize_db(&path).unwrap();
         super::sync_schema(&mut conn).unwrap();
         Individual::retract(&mut conn, super::CONTROL_IRI, "test").unwrap();
         assert!(super::ingestion_globally_paused(&conn).is_err());
         super::sync_schema(&mut conn).unwrap();
         assert!(super::ingestion_globally_paused(&conn).is_err());
-        assert!(Class::get_instances(&conn, super::CONTROL_CLASS).unwrap().is_empty());
+        assert!(Class::get_instances(&conn, super::CONTROL_CLASS)
+            .unwrap()
+            .is_empty());
         let other = dir.path().join("partial.sqlite");
         let mut partial = crate::owl::initialize_db(&other).unwrap();
-        Class::new(super::CONTROL_CLASS).assert(&mut partial, ClassType::OwlClass, "Ingestion Control", "pause_circle", None, "test").unwrap();
+        Class::new(super::CONTROL_CLASS)
+            .assert(
+                &mut partial,
+                ClassType::OwlClass,
+                "Ingestion Control",
+                "pause_circle",
+                None,
+                "test",
+            )
+            .unwrap();
         super::sync_schema(&mut partial).unwrap();
         assert!(super::ingestion_globally_paused(&partial).is_err());
-        assert!(Property::get(&partial, super::CONTROL_PAUSED).unwrap().is_none());
-        assert!(Class::get_instances(&partial, super::CONTROL_CLASS).unwrap().is_empty());
+        assert!(Property::get(&partial, super::CONTROL_PAUSED)
+            .unwrap()
+            .is_none());
+        assert!(Class::get_instances(&partial, super::CONTROL_CLASS)
+            .unwrap()
+            .is_empty());
     }
     #[test]
     fn bootstrap_failure_rolls_back_control_schema() {
         let mut conn = setup_test_db();
         assert!(super::sync_ingestion_control(&mut conn).is_err());
         assert!(!Class::exists(&conn, super::CONTROL_CLASS));
-        assert!(Property::get(&conn, super::CONTROL_PAUSED).unwrap().is_none());
+        assert!(Property::get(&conn, super::CONTROL_PAUSED)
+            .unwrap()
+            .is_none());
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_control_initialization_creates_only_one_instance() {
-        let dir = tempfile::tempdir().unwrap(); let path = dir.path().join("concurrent.sqlite");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("concurrent.sqlite");
         let conn = crate::owl::initialize_db(&path).unwrap();
         let executor = crate::owl::DbExecutor::new(conn, path);
         let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..2 {
             let executor = executor.clone();
-            tasks.spawn(async move { executor.write(|conn| { super::sync_ingestion_control(conn)?; Ok(String::new()) }).await });
+            tasks.spawn(async move {
+                executor
+                    .write(|conn| {
+                        super::sync_ingestion_control(conn)?;
+                        Ok(String::new())
+                    })
+                    .await
+            });
         }
-        while let Some(result) = tasks.join_next().await { result.unwrap().unwrap(); }
-        executor.read(|conn| {
-            assert_eq!(Class::get_instances(conn, super::CONTROL_CLASS).unwrap().len(), 1);
-            assert!(!super::ingestion_globally_paused(conn)?);
-            Ok(String::new())
-        }).await.unwrap();
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap().unwrap();
+        }
+        executor
+            .read(|conn| {
+                assert_eq!(
+                    Class::get_instances(conn, super::CONTROL_CLASS)
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                assert!(!super::ingestion_globally_paused(conn)?);
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
     }
 
     fn test_connection() -> crate::owl::Connection {
@@ -1064,7 +1219,11 @@ mod tests {
                 PropertyType::ObjectProperty,
                 "Has Status",
                 None,
-                &["foundation:IngestionSession", "foundation:IngestionItem", "foundation:IngestionControl"],
+                &[
+                    "foundation:IngestionSession",
+                    "foundation:IngestionItem",
+                    "foundation:IngestionControl",
+                ],
                 Some("foundation:Status"),
                 None,
                 "test",
@@ -1090,20 +1249,46 @@ mod tests {
     fn enqueue_late_validation_failure_rolls_back_item_and_sequence() {
         let mut conn = test_connection();
         crate::owl::with_transaction(&mut conn, |conn| {
-            enqueue_source_item(conn, "imap_email", "rollback-thread", "foundation:Email_fixture", "first")?;
+            enqueue_source_item(
+                conn,
+                "imap_email",
+                "rollback-thread",
+                "foundation:Email_fixture",
+                "first",
+            )?;
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
         let session = stable_iri("IngestionSession", &["imap_email", "rollback-thread"]);
         let failed_item = stable_iri("IngestionItem", &["imap_email", "second"]);
-        let derived_property = crate::owl::Triple::new("foundation:ingestionReceivedAt", "foundation:formula", crate::owl::Object::Literal { value: "fixture".into(), datatype: Some("xsd:string".into()), language: None });
+        let derived_property = crate::owl::Triple::new(
+            "foundation:ingestionReceivedAt",
+            "foundation:formula",
+            crate::owl::Object::Literal {
+                value: "fixture".into(),
+                datatype: Some("xsd:string".into()),
+                language: None,
+            },
+        );
         crate::owl::assert_raw_triples_with_tx(&mut conn, &[derived_property], "test").unwrap();
         let failed = crate::owl::with_transaction(&mut conn, |conn| {
-            enqueue_source_item(conn, "imap_email", "rollback-thread", "foundation:Email_fixture", "second")?;
+            enqueue_source_item(
+                conn,
+                "imap_email",
+                "rollback-thread",
+                "foundation:Email_fixture",
+                "second",
+            )?;
             Ok(())
         });
         assert!(failed.is_err());
         assert!(!Individual::exists(&conn, &failed_item).unwrap());
-        assert_eq!(get_literal_property(&conn, &session, "foundation:ingestionNextSequence").unwrap().as_deref(), Some("2"));
+        assert_eq!(
+            get_literal_property(&conn, &session, "foundation:ingestionNextSequence")
+                .unwrap()
+                .as_deref(),
+            Some("2")
+        );
     }
 
     #[test]
@@ -1205,7 +1390,9 @@ mod tests {
                     .unwrap();
             }
             let previous = Individual::get(&conn, &session).unwrap().unwrap();
-            let expected = previous.properties.iter()
+            let expected = previous
+                .properties
+                .iter()
                 .find(|(predicate, _)| predicate == property)
                 .and_then(|(_, value)| super::object_string(value))
                 .and_then(|value| value.parse::<i64>().ok())
@@ -1215,7 +1402,8 @@ mod tests {
             assert!(enqueue_source_item(&mut conn, "imap_email", thread, source, &key).unwrap());
             assert_eq!(
                 get_literal_property(&conn, &item, "foundation:ingestionSequence")
-                    .unwrap().as_deref(),
+                    .unwrap()
+                    .as_deref(),
                 Some(expected.to_string().as_str())
             );
         }
@@ -1235,10 +1423,26 @@ mod tests {
         });
         assert_eq!(result.unwrap_err(), "forced rollback");
         assert!(!Individual::exists(&conn, &item).unwrap());
-        assert_eq!(get_literal_property(&conn, &session, "foundation:ingestionNextSequence").unwrap().as_deref(), Some("2"));
-        assert!(enqueue_source_item(&mut conn, "imap_email", thread, source, "rollback-second").unwrap());
-        assert!(!enqueue_source_item(&mut conn, "imap_email", thread, source, "rollback-second").unwrap());
-        assert_eq!(get_literal_property(&conn, &item, "foundation:ingestionSequence").unwrap().as_deref(), Some("2"));
+        assert_eq!(
+            get_literal_property(&conn, &session, "foundation:ingestionNextSequence")
+                .unwrap()
+                .as_deref(),
+            Some("2")
+        );
+        assert!(
+            enqueue_source_item(&mut conn, "imap_email", thread, source, "rollback-second")
+                .unwrap()
+        );
+        assert!(
+            !enqueue_source_item(&mut conn, "imap_email", thread, source, "rollback-second")
+                .unwrap()
+        );
+        assert_eq!(
+            get_literal_property(&conn, &item, "foundation:ingestionSequence")
+                .unwrap()
+                .as_deref(),
+            Some("2")
+        );
     }
 
     #[test]

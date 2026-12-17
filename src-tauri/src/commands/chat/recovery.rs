@@ -9,7 +9,13 @@ pub fn delete_messages_from_timestamp(
     from_timestamp: i64,
     exclude_exact: bool,
 ) -> Result<(), String> {
-    delete_messages_from_timestamp_traced(conn, conversation_iri, from_timestamp, exclude_exact, None)
+    delete_messages_from_timestamp_traced(
+        conn,
+        conversation_iri,
+        from_timestamp,
+        exclude_exact,
+        None,
+    )
 }
 
 pub(super) fn delete_messages_from_timestamp_traced(
@@ -26,7 +32,9 @@ pub(super) fn delete_messages_from_timestamp_traced(
         &[("foundation:partOfConversation", conversation_iri)],
     )
     .map_err(|e| format!("Failed to query messages: {}", e))?;
-    if let Some(trace) = trace { trace.mark("scan_conversation_messages", scan_started); }
+    if let Some(trace) = trace {
+        trace.mark("scan_conversation_messages", scan_started);
+    }
 
     let retract_started = std::time::Instant::now();
     for iri in message_iris {
@@ -56,7 +64,9 @@ pub(super) fn delete_messages_from_timestamp_traced(
                 .map_err(|e| format!("Failed to retract message {}: {}", iri, e))?;
         }
     }
-    if let Some(trace) = trace { trace.mark("inspect_and_retract_messages", retract_started); }
+    if let Some(trace) = trace {
+        trace.mark("inspect_and_retract_messages", retract_started);
+    }
 
     Ok(())
 }
@@ -158,7 +168,9 @@ pub async fn run_conversation_from_current_state(
             ))
         })
         .await?;
-    if let Some(trace) = super::retry_trace::current() { trace.mark("read_conversation_active", validation_started); }
+    if let Some(trace) = super::retry_trace::current() {
+        trace.mark("read_conversation_active", validation_started);
+    }
     if !is_active {
         crate::commands::log_backend(
             "info",
@@ -177,7 +189,9 @@ pub async fn run_conversation_from_current_state(
         &conversation_id,
     )
     .await?;
-    if let Some(trace) = super::retry_trace::current() { trace.mark("model_catalog", catalog_started); }
+    if let Some(trace) = super::retry_trace::current() {
+        trace.mark("model_catalog", catalog_started);
+    }
 
     let conv_id_for_config = conversation_id.clone();
     let app_for_config = app.clone();
@@ -185,7 +199,9 @@ pub async fn run_conversation_from_current_state(
     let agent_config = executor
         .read(move |conn| load_agent_config(conn, &conv_id_for_config, &app_for_config))
         .await?;
-    if let Some(trace) = super::retry_trace::current() { trace.mark("agent_config", config_started); }
+    if let Some(trace) = super::retry_trace::current() {
+        trace.mark("agent_config", config_started);
+    }
 
     // Re-inject stored subconscious context so retry/recovery behaves like a fresh send.
     let conv_id_for_sc = conversation_id.clone();
@@ -195,7 +211,9 @@ pub async fn run_conversation_from_current_state(
         .await
         .ok()
         .flatten();
-    if let Some(trace) = super::retry_trace::current() { trace.mark("recovery_context", context_started); }
+    if let Some(trace) = super::retry_trace::current() {
+        trace.mark("recovery_context", context_started);
+    }
 
     super::engine::run_conversation_loop(
         &app,

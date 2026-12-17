@@ -287,18 +287,18 @@ async fn schedule(app: AppHandle) {
     }
 }
 
-    // Predicates that can change whether a Task appears in collect_scheduled_tasks:
-    // rdf:type (creation), foundation:scheduledAt (new/updated schedule),
-    // foundation:assignee (new assignment), foundation:hasStatus (Blocked/Rejected exclusion), foundation:startedAt (already
-    // running), foundation:result (already done). A write not touching any of these
-    // cannot flip a task in or out of the scheduled set.
+// Predicates that can change whether a Task appears in collect_scheduled_tasks:
+// rdf:type (creation), foundation:scheduledAt (new/updated schedule),
+// foundation:assignee (new assignment), foundation:hasStatus (Blocked/Rejected exclusion), foundation:startedAt (already
+// running), foundation:result (already done). A write not touching any of these
+// cannot flip a task in or out of the scheduled set.
 const SCHEDULING_PREDICATES: &[&str] = &[
-        "rdf:type",
-        "foundation:scheduledAt",
-        "foundation:assignee",
-        "foundation:hasStatus",
-        "foundation:startedAt",
-        "foundation:result",
+    "rdf:type",
+    "foundation:scheduledAt",
+    "foundation:assignee",
+    "foundation:hasStatus",
+    "foundation:startedAt",
+    "foundation:result",
 ];
 
 pub fn listen_for_scheduled_tasks(app: AppHandle) {
@@ -424,7 +424,11 @@ mod tests {
         let task = "foundation:Task_late_assignment";
         let agent = "foundation:Agent_late_assignment";
         let mut triples = agent_task_triples(task, agent, Some("2099-01-01T10:00:00Z"));
-        let assignment = triples.iter().find(|t| t.predicate == "foundation:assignee").unwrap().clone();
+        let assignment = triples
+            .iter()
+            .find(|t| t.predicate == "foundation:assignee")
+            .unwrap()
+            .clone();
         triples.retain(|t| t.predicate != "foundation:assignee");
         insert(&mut conn, &triples);
         assert!(collect_scheduled_tasks(&conn).unwrap().is_empty());
@@ -782,9 +786,21 @@ mod tests {
             ("test:pending", "foundation:Pending"),
             ("test:finished", "foundation:InProgress"),
         ] {
-            triples.extend(agent_task_triples(task, "test:agent", Some("2099-01-01T10:00:00Z")));
-            triples.push(Triple::new(task, "foundation:startedAt", literal("2025-01-01T10:00:00Z")));
-            triples.push(Triple::new(task, "foundation:hasStatus", Object::Iri(status.into())));
+            triples.extend(agent_task_triples(
+                task,
+                "test:agent",
+                Some("2099-01-01T10:00:00Z"),
+            ));
+            triples.push(Triple::new(
+                task,
+                "foundation:startedAt",
+                literal("2025-01-01T10:00:00Z"),
+            ));
+            triples.push(Triple::new(
+                task,
+                "foundation:hasStatus",
+                Object::Iri(status.into()),
+            ));
         }
         triples.push(Triple::new(
             "test:finished",
@@ -796,9 +812,14 @@ mod tests {
             },
         ));
         insert(&mut conn, &triples);
-        assert_eq!(collect_interrupted_tasks(&conn).unwrap(), vec!["test:running"]);
         assert_eq!(
-            get_literal_property(&conn, "test:running", "foundation:scheduledAt").unwrap().as_deref(),
+            collect_interrupted_tasks(&conn).unwrap(),
+            vec!["test:running"]
+        );
+        assert_eq!(
+            get_literal_property(&conn, "test:running", "foundation:scheduledAt")
+                .unwrap()
+                .as_deref(),
             Some("2099-01-01T10:00:00+00:00")
         );
     }

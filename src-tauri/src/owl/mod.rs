@@ -4,6 +4,8 @@ pub use foundation_core::eavto::query::{
     RelatedCollectionFieldKind, RelatedCollectionItem, RelatedCollectionPage,
     RelatedCollectionValue, RelatedProjectionField, RelatedProjectionRow,
 };
+#[cfg(any(feature = "synthetic-harness", feature = "paired-journal-pilot"))]
+pub use foundation_core::eavto::query::{bounded_reference_state_as_of, bounded_string_literal_state_as_of};
 pub use foundation_core::owl::*;
 
 pub fn with_transaction<T, F>(conn: &mut Connection, operation: F) -> std::result::Result<T, String>
@@ -13,7 +15,10 @@ where
     foundation_core::eavto::with_transaction(conn, operation)
 }
 
-pub fn get_origin_name(conn: &Connection, origin_id: i64) -> std::result::Result<Option<String>, String> {
+pub fn get_origin_name(
+    conn: &Connection,
+    origin_id: i64,
+) -> std::result::Result<Option<String>, String> {
     foundation_core::eavto::query::get_origin_name(conn, origin_id)
         .map_err(|error| error.to_string())
 }
@@ -47,27 +52,90 @@ mod transaction_tests {
         use crate::eavto::{store, Object, Triple};
         let mut conn = setup_test_db();
         conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_cur_pos ON triples(predicate,object,object_value) WHERE is_current=1 AND retracted=0; CREATE INDEX IF NOT EXISTS idx_pos ON triples(predicate,object,object_value,subject,tx,origin_id)").unwrap();
-        let lit = |value: &str, datatype: &str| Object::Literal { value: value.into(), datatype: Some(datatype.into()), language: None };
-        store::assert_triples(&mut conn, &[
-            Triple::new("test:a", "test:key", lit("shared", "xsd:string")),
-            Triple::new("test:b", "test:key", lit("shared", "xsd:string")),
-            Triple::new("test:c", "test:key", lit("shared", "xsd:string")),
-            Triple::new("test:z", "test:key", lit("shared", "test:other")),
-        ], "test").unwrap();
+        let lit = |value: &str, datatype: &str| Object::Literal {
+            value: value.into(),
+            datatype: Some(datatype.into()),
+            language: None,
+        };
+        store::assert_triples(
+            &mut conn,
+            &[
+                Triple::new("test:a", "test:key", lit("shared", "xsd:string")),
+                Triple::new("test:b", "test:key", lit("shared", "xsd:string")),
+                Triple::new("test:c", "test:key", lit("shared", "xsd:string")),
+                Triple::new("test:z", "test:key", lit("shared", "test:other")),
+            ],
+            "test",
+        )
+        .unwrap();
         let snapshot = super::current_snapshot_tx(&conn).unwrap();
-        assert!(super::literal_subjects_page_as_of(&conn, "test:key", "xsd:string", "shared", snapshot, None, 2).is_err());
+        assert!(super::literal_subjects_page_as_of(
+            &conn,
+            "test:key",
+            "xsd:string",
+            "shared",
+            snapshot,
+            None,
+            2
+        )
+        .is_err());
         conn.execute_batch("BEGIN").unwrap();
-        let first = super::literal_subjects_page_as_of(&conn, "test:key", "xsd:string", "shared", snapshot, None, 2).unwrap();
+        let first = super::literal_subjects_page_as_of(
+            &conn,
+            "test:key",
+            "xsd:string",
+            "shared",
+            snapshot,
+            None,
+            2,
+        )
+        .unwrap();
         assert_eq!(first.subjects, vec!["test:a", "test:b"]);
         assert!(first.has_more && first.has_incompatible_datatype);
-        let second = super::literal_subjects_page_as_of(&conn, "test:key", "xsd:string", "shared", snapshot, Some("test:b"), 2).unwrap();
+        let second = super::literal_subjects_page_as_of(
+            &conn,
+            "test:key",
+            "xsd:string",
+            "shared",
+            snapshot,
+            Some("test:b"),
+            2,
+        )
+        .unwrap();
         assert_eq!(second.subjects, vec!["test:c"]);
         assert!(!second.has_more && second.has_incompatible_datatype);
-        assert!(super::literal_subjects_page_as_of(&conn, "test:key", "xsd:string", "shared", snapshot, None, 0).is_err());
+        assert!(super::literal_subjects_page_as_of(
+            &conn,
+            "test:key",
+            "xsd:string",
+            "shared",
+            snapshot,
+            None,
+            0
+        )
+        .is_err());
         conn.execute_batch("ROLLBACK").unwrap();
-        store::retract_triples(&mut conn, &[Triple::new("test:c", "test:key", lit("shared", "xsd:string"))], "test").unwrap();
+        store::retract_triples(
+            &mut conn,
+            &[Triple::new(
+                "test:c",
+                "test:key",
+                lit("shared", "xsd:string"),
+            )],
+            "test",
+        )
+        .unwrap();
         conn.execute_batch("BEGIN").unwrap();
-        let historical = super::literal_subjects_page_as_of(&conn, "test:key", "xsd:string", "shared", snapshot, Some("test:b"), 2).unwrap();
+        let historical = super::literal_subjects_page_as_of(
+            &conn,
+            "test:key",
+            "xsd:string",
+            "shared",
+            snapshot,
+            Some("test:b"),
+            2,
+        )
+        .unwrap();
         assert_eq!(historical.subjects, vec!["test:c"]);
         conn.execute_batch("ROLLBACK").unwrap();
     }
@@ -143,10 +211,13 @@ pub fn get_property_values_page(
         rows.truncate(limit);
     }
 
-    let next_cursor = rows.last().filter(|_| has_more)
+    let next_cursor = rows
+        .last()
+        .filter(|_| has_more)
         .map(|row| property_cursor(subject, snapshot_tx, row))
         .transpose()?;
-    let items = rows.into_iter()
+    let items = rows
+        .into_iter()
         .map(|row| property_value_triple(subject, row))
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
@@ -163,7 +234,9 @@ fn property_cursor(
     snapshot_tx: i64,
     row: &foundation_core::eavto::query::PropertyValueRow,
 ) -> std::result::Result<PropertyValueCursor, String> {
-    let value_key = row.object.clone()
+    let value_key = row
+        .object
+        .clone()
         .or_else(|| row.object_value.clone())
         .ok_or_else(|| "Property value row is missing its cursor key".to_string())?;
     Ok(PropertyValueCursor {
@@ -183,20 +256,26 @@ fn property_value_triple(
     row: foundation_core::eavto::query::PropertyValueRow,
 ) -> std::result::Result<Triple, String> {
     let object = match row.object_type.as_str() {
-        "iri" => Object::Iri(row.object.ok_or_else(|| {
-            "Property value row is missing its IRI object".to_string()
-        })?),
-        "blank" => Object::Blank(row.object.ok_or_else(|| {
-            "Property value row is missing its blank-node object".to_string()
-        })?),
+        "iri" => Object::Iri(
+            row.object
+                .ok_or_else(|| "Property value row is missing its IRI object".to_string())?,
+        ),
+        "blank" => Object::Blank(
+            row.object
+                .ok_or_else(|| "Property value row is missing its blank-node object".to_string())?,
+        ),
         "literal" => Object::Literal {
-            value: row.object_value.ok_or_else(|| {
-                "Property value row is missing its literal value".to_string()
-            })?,
+            value: row
+                .object_value
+                .ok_or_else(|| "Property value row is missing its literal value".to_string())?,
             datatype: row.object_datatype,
             language: row.object_language,
         },
-        object_type => return Err(format!("Unsupported property value object type: {object_type}")),
+        object_type => {
+            return Err(format!(
+                "Unsupported property value object type: {object_type}"
+            ))
+        }
     };
     let mut triple = Triple::new(subject, row.predicate, object);
     triple.tx = row.value_tx;
@@ -213,16 +292,22 @@ pub fn get_initial_property_pages(
     excluded_predicates: &[&str],
 ) -> std::result::Result<Vec<PropertyValuePage>, String> {
     let rows = foundation_core::eavto::query::get_property_values_grouped_limited(
-        conn, subject, limit, excluded_predicates,
-    ).map_err(|error| error.to_string())?;
+        conn,
+        subject,
+        limit,
+        excluded_predicates,
+    )
+    .map_err(|error| error.to_string())?;
     let mut groups = std::collections::BTreeMap::<String, PropertyValuePage>::new();
     for row in rows {
-        let page = groups.entry(row.predicate.clone()).or_insert_with(|| PropertyValuePage {
-            items: Vec::new(),
-            has_more: row.group_total > limit,
-            snapshot_tx,
-            next_cursor: None,
-        });
+        let page = groups
+            .entry(row.predicate.clone())
+            .or_insert_with(|| PropertyValuePage {
+                items: Vec::new(),
+                has_more: row.group_total > limit,
+                snapshot_tx,
+                next_cursor: None,
+            });
         if page.has_more && page.items.len() + 1 == limit {
             page.next_cursor = Some(property_cursor(subject, snapshot_tx, &row)?);
         }
@@ -358,8 +443,17 @@ pub fn get_current_incoming_top_one(
     snapshot_tx: i64,
 ) -> std::result::Result<Vec<RelatedProjectionRow>, String> {
     foundation_core::eavto::query::get_current_incoming_top_one(
-        conn, "incoming", "desc", parent_iris, relation, class, ordering, fields, snapshot_tx,
-    ).map_err(|error| error.to_string())
+        conn,
+        "incoming",
+        "desc",
+        parent_iris,
+        relation,
+        class,
+        ordering,
+        fields,
+        snapshot_tx,
+    )
+    .map_err(|error| error.to_string())
 }
 
 pub fn get_related_projection_page(
@@ -640,11 +734,28 @@ mod property_value_page_tests {
                 .unwrap();
         let grouped = get_initial_property_pages(&conn, "ex:entity", snapshot_tx, 3, &[]).unwrap();
         assert_eq!(grouped.len(), 1);
-        assert_eq!(grouped[0].items.iter().map(|item| (&item.subject, &item.predicate, &item.object, item.tx)).collect::<Vec<_>>(), first.items.iter().map(|item| (&item.subject, &item.predicate, &item.object, item.tx)).collect::<Vec<_>>());
+        assert_eq!(
+            grouped[0]
+                .items
+                .iter()
+                .map(|item| (&item.subject, &item.predicate, &item.object, item.tx))
+                .collect::<Vec<_>>(),
+            first
+                .items
+                .iter()
+                .map(|item| (&item.subject, &item.predicate, &item.object, item.tx))
+                .collect::<Vec<_>>()
+        );
         assert_eq!(grouped[0].has_more, first.has_more);
-        assert_eq!(serde_json::to_value(&grouped[0].next_cursor).unwrap(), serde_json::to_value(&first.next_cursor).unwrap());
+        assert_eq!(
+            serde_json::to_value(&grouped[0].next_cursor).unwrap(),
+            serde_json::to_value(&first.next_cursor).unwrap()
+        );
         assert!(first.has_more);
-        assert!(first.items.iter().all(|triple| triple.tx == snapshot_tx), "property values must retain their actual transaction");
+        assert!(
+            first.items.iter().all(|triple| triple.tx == snapshot_tx),
+            "property values must retain their actual transaction"
+        );
         let cursor = first.next_cursor.unwrap();
         assert_eq!(cursor.entity_iri, "ex:entity");
         assert_eq!(cursor.predicate, "ex:property");

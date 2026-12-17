@@ -2,10 +2,10 @@ use mailparse::MailHeaderMap;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
 use std::sync::{Arc, Mutex, OnceLock};
-use tokio::sync::{watch, Mutex as AsyncMutex};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::{watch, Mutex as AsyncMutex};
 
 use crate::imap::extractor::{store_email, ParsedAttachment, ParsedEmail};
 use crate::owl::{DbExecutor, Individual, Object};
@@ -98,7 +98,9 @@ struct AccountWorkers {
 impl AccountWorkers {
     fn replace(&self, iri: &str) -> (watch::Receiver<bool>, Arc<AsyncMutex<()>>) {
         let mut entries = self.entries.lock().unwrap();
-        let gate = entries.get(iri).map(|(_, gate)| gate.clone())
+        let gate = entries
+            .get(iri)
+            .map(|(_, gate)| gate.clone())
             .unwrap_or_else(|| Arc::new(AsyncMutex::new(())));
         if let Some((previous, _)) = entries.remove(iri) {
             let _ = previous.send(true);
@@ -111,7 +113,9 @@ impl AccountWorkers {
 
 fn spawn_account_sync(executor: DbExecutor, app: AppHandle, account: AccountConfig) {
     static WORKERS: OnceLock<AccountWorkers> = OnceLock::new();
-    let (cancel, gate) = WORKERS.get_or_init(AccountWorkers::default).replace(&account.iri);
+    let (cancel, gate) = WORKERS
+        .get_or_init(AccountWorkers::default)
+        .replace(&account.iri);
     tauri::async_runtime::spawn(async move {
         // Wait for any in-flight sync/IDLE to finish before starting the replacement.
         let _guard = gate.lock().await;
@@ -126,12 +130,19 @@ fn spawn_account_sync(executor: DbExecutor, app: AppHandle, account: AccountConf
 // @ac foundation:AcceptanceCriterion_1780781150164
 // @ac foundation:AcceptanceCriterion_1780781150205
 // @ac foundation:AcceptanceCriterion_1780781150286
-async fn run_account_loop(executor: DbExecutor, app: AppHandle, account: AccountConfig, mut cancel: watch::Receiver<bool>) {
+async fn run_account_loop(
+    executor: DbExecutor,
+    app: AppHandle,
+    account: AccountConfig,
+    mut cancel: watch::Receiver<bool>,
+) {
     const BACKOFFS: [u64; 3] = [5, 30, 120];
     let mut failure_count: usize = 0;
 
     loop {
-        if *cancel.borrow() { return; }
+        if *cancel.borrow() {
+            return;
+        }
         let _ = app.emit(
             "imap-sync-started",
             serde_json::json!({
@@ -152,7 +163,9 @@ async fn run_account_loop(executor: DbExecutor, app: AppHandle, account: Account
         let result =
             tokio::task::spawn_blocking(move || sync_account_blocking(&account_clone)).await;
         // A superseded fetch must not persist results from the previous folder selection.
-        if *cancel.borrow() { return; }
+        if *cancel.borrow() {
+            return;
+        }
 
         match result {
             Ok(Ok(emails)) => {
@@ -257,9 +270,11 @@ async fn run_account_loop(executor: DbExecutor, app: AppHandle, account: Account
                 // After delivering emails, wait for server push notification before fetching again.
                 let account_for_idle = account.clone();
                 let cancel_for_idle = cancel.clone();
-                tokio::task::spawn_blocking(move || idle_wait_blocking(&account_for_idle, &cancel_for_idle))
-                    .await
-                    .ok();
+                tokio::task::spawn_blocking(move || {
+                    idle_wait_blocking(&account_for_idle, &cancel_for_idle)
+                })
+                .await
+                .ok();
             }
             err => {
                 let msg = match err {
@@ -601,7 +616,15 @@ fn idle_tls(account: &AccountConfig, cancel: &watch::Receiver<bool>) -> Result<(
     let mut session = imap::Client::new(tls_stream)
         .login(&account.username, &account.password)
         .map_err(|(e, _)| format!("login: {}", e))?;
-    session.select(account.monitored_folders.first().map(String::as_str).unwrap_or("INBOX")).map_err(|e| e.to_string())?;
+    session
+        .select(
+            account
+                .monitored_folders
+                .first()
+                .map(String::as_str)
+                .unwrap_or("INBOX"),
+        )
+        .map_err(|e| e.to_string())?;
     while !*cancel.borrow() {
         let outcome = session
             .idle()
@@ -626,7 +649,15 @@ fn idle_plain(account: &AccountConfig, cancel: &watch::Receiver<bool>) -> Result
     let mut session = imap::Client::new(tcp)
         .login(&account.username, &account.password)
         .map_err(|(e, _)| format!("login: {}", e))?;
-    session.select(account.monitored_folders.first().map(String::as_str).unwrap_or("INBOX")).map_err(|e| e.to_string())?;
+    session
+        .select(
+            account
+                .monitored_folders
+                .first()
+                .map(String::as_str)
+                .unwrap_or("INBOX"),
+        )
+        .map_err(|e| e.to_string())?;
     while !*cancel.borrow() {
         let outcome = session
             .idle()
@@ -1314,7 +1345,9 @@ mod simulated_idle_tests {
             let mut selected = Vec::new();
             for _ in 0..2 {
                 let (stream, _) = listener.accept().unwrap();
-                stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
                 let mut output = stream.try_clone().unwrap();
                 let mut input = BufReader::new(stream);
                 output.write_all(b"* OK synthetic IMAP ready\r\n").unwrap();
@@ -1329,7 +1362,11 @@ mod simulated_idle_tests {
                         "LOGIN" => write!(output, "{tag} OK login\r\n").unwrap(),
                         "SELECT" => {
                             selected.push(words.next().unwrap().to_string());
-                            write!(output, "* 0 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\n{tag} OK select\r\n").unwrap();
+                            write!(
+                                output,
+                                "* 0 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\n{tag} OK select\r\n"
+                            )
+                            .unwrap();
                         }
                         "IDLE" => {
                             idle_tag = tag.to_string();
@@ -1343,7 +1380,9 @@ mod simulated_idle_tests {
                         }
                         _ => panic!("unexpected command {command} {idle_tag}"),
                     }
-                    if tag == "DONE" { unreachable!() }
+                    if tag == "DONE" {
+                        unreachable!()
+                    }
                     // DONE is untagged and is handled by the next read below.
                     if command == "IDLE" {
                         let mut done = String::new();
@@ -1357,9 +1396,16 @@ mod simulated_idle_tests {
         });
         let workers = AccountWorkers::default();
         let (old_cancel, gate) = workers.replace("test");
-        let account = AccountConfig { iri: "test".into(), host: "127.0.0.1".into(), port, use_tls: false,
-            username: "test".into(), password: "test".into(), sync_interval_minutes: 1,
-            monitored_folders: vec!["Old".into()] };
+        let account = AccountConfig {
+            iri: "test".into(),
+            host: "127.0.0.1".into(),
+            port,
+            use_tls: false,
+            username: "test".into(),
+            password: "test".into(),
+            sync_interval_minutes: 1,
+            monitored_folders: vec!["Old".into()],
+        };
         let old_account = account.clone();
         let old_gate = gate.clone();
         let old = tokio::task::spawn_blocking(move || {

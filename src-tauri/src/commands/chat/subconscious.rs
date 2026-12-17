@@ -396,7 +396,10 @@ fn enrich(
 ) -> Option<SubconsciousEntity> {
     let all_type_iris =
         crate::owl::get_all_iri_properties(conn, iri, "rdf:type").unwrap_or_default();
-    if all_type_iris.iter().any(|iri| iri == crate::core_ontology::whatsapp::PROTOCOL_RECORD_CLASS) {
+    if all_type_iris
+        .iter()
+        .any(|iri| iri == crate::core_ontology::whatsapp::PROTOCOL_RECORD_CLASS)
+    {
         return None;
     }
 
@@ -542,17 +545,41 @@ mod tests {
             datatype: Some("xsd:string".into()),
             language: None,
         };
-        store::assert_triples(&mut conn, &[
-            Triple::new("ex:protocol", "rdf:type", Object::Iri(PROTOCOL_RECORD_CLASS.into())),
-            Triple::new("ex:protocol", "rdfs:label", literal("Protocol record fixture")),
-            Triple::new("ex:protocol", PROTOCOL_PAYLOAD_PROPERTY, literal("synthetic protocol data")),
-            Triple::new("ex:ordinary", "rdfs:comment", literal("synthetic ordinary data")),
-        ], "test").unwrap();
+        store::assert_triples(
+            &mut conn,
+            &[
+                Triple::new(
+                    "ex:protocol",
+                    "rdf:type",
+                    Object::Iri(PROTOCOL_RECORD_CLASS.into()),
+                ),
+                Triple::new(
+                    "ex:protocol",
+                    "rdfs:label",
+                    literal("Protocol record fixture"),
+                ),
+                Triple::new(
+                    "ex:protocol",
+                    PROTOCOL_PAYLOAD_PROPERTY,
+                    literal("synthetic protocol data"),
+                ),
+                Triple::new(
+                    "ex:ordinary",
+                    "rdfs:comment",
+                    literal("synthetic ordinary data"),
+                ),
+            ],
+            "test",
+        )
+        .unwrap();
 
         let terms = ["synthetic".into()];
         assert!(super::fetch_property_hits(&conn, "ex:protocol", &terms).is_empty());
         assert!(super::enrich(&conn, "ex:protocol", 1.0, &terms).is_none());
-        assert_eq!(super::fetch_property_hits(&conn, "ex:ordinary", &terms).len(), 1);
+        assert_eq!(
+            super::fetch_property_hits(&conn, "ex:ordinary", &terms).len(),
+            1
+        );
     }
 
     #[test]

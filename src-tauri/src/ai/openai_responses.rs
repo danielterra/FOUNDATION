@@ -482,14 +482,16 @@ fn repair_missing_function_call_outputs(input: &mut Vec<Value>) -> Vec<String> {
     let output_ids: HashSet<String> = input
         .iter()
         .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output"))
-        .filter_map(|item| item.get("call_id").and_then(Value::as_str).map(str::to_string))
+        .filter_map(|item| {
+            item.get("call_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
         .collect();
     let calls: Vec<(usize, String)> = input
         .iter()
         .enumerate()
-        .filter(|(_, item)| {
-            item.get("type").and_then(Value::as_str) == Some("function_call")
-        })
+        .filter(|(_, item)| item.get("type").and_then(Value::as_str) == Some("function_call"))
         .filter_map(|(index, item)| {
             item.get("call_id")
                 .and_then(Value::as_str)
@@ -508,10 +510,7 @@ fn repair_missing_function_call_outputs(input: &mut Vec<Value>) -> Vec<String> {
     for (index, call_id) in missing.iter().rev() {
         input.insert(
             index + 1,
-            response_function_call_output(
-                call_id,
-                &Value::String(INTERRUPTED_OUTPUT.to_string()),
-            ),
+            response_function_call_output(call_id, &Value::String(INTERRUPTED_OUTPUT.to_string())),
         );
     }
 
@@ -521,8 +520,8 @@ fn repair_missing_function_call_outputs(input: &mut Vec<Value>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        response_function_call_output, response_tool_output, ContentBlock,
-        OpenAIResponsesProvider, ResponseStreamAccumulator, StreamEvent,
+        response_function_call_output, response_tool_output, ContentBlock, OpenAIResponsesProvider,
+        ResponseStreamAccumulator, StreamEvent,
     };
     use crate::ai::{ChatMessage, GenerateRequest};
     use serde_json::{json, Value};

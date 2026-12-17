@@ -12,7 +12,8 @@ const COMPACTION_THRESHOLD: f64 = 0.80;
 
 /// Schedule non-critical compaction after the final response is persisted.
 fn active_compactions() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
-    static ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    static ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
     ACTIVE.get_or_init(Default::default)
 }
 
@@ -20,17 +21,26 @@ struct CompactionGuard(String);
 
 impl Drop for CompactionGuard {
     fn drop(&mut self) {
-        active_compactions().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.0);
+        active_compactions()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
     }
 }
 
 fn schedule_if_needed<F>(conversation: String, tokens: usize, max_tokens: usize, work: F) -> bool
-where F: std::future::Future<Output = ()> + Send + 'static {
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     if max_tokens == 0 || tokens < (max_tokens as f64 * COMPACTION_THRESHOLD) as usize {
         return false;
     }
-    let mut active = active_compactions().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !active.insert(conversation.clone()) { return false; }
+    let mut active = active_compactions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !active.insert(conversation.clone()) {
+        return false;
+    }
     let guard = CompactionGuard(conversation);
     tokio::spawn(async move {
         let _guard = guard;
@@ -39,12 +49,21 @@ where F: std::future::Future<Output = ()> + Send + 'static {
     true
 }
 
-pub fn schedule_compaction(executor: DbExecutor, app: tauri::AppHandle, conversation_id: String, cfg: CompactionConfig, tokens: usize) {
+pub fn schedule_compaction(
+    executor: DbExecutor,
+    app: tauri::AppHandle,
+    conversation_id: String,
+    cfg: CompactionConfig,
+    tokens: usize,
+) {
     let id = conversation_id.clone();
     let max_tokens = cfg.max_tokens;
     schedule_if_needed(conversation_id, tokens, max_tokens, async move {
         if let Err(error) = run_compaction(executor, app, id, cfg).await {
-            log_backend("warn", &format!("[COMPACTION] Failed (non-critical): {error}"));
+            log_backend(
+                "warn",
+                &format!("[COMPACTION] Failed (non-critical): {error}"),
+            );
         }
     });
 }
@@ -291,10 +310,15 @@ mod background_tests {
     async fn response_does_not_wait_for_compaction_and_duplicate_is_rejected() {
         let (release, wait) = tokio::sync::oneshot::channel();
         let (finished, done) = tokio::sync::oneshot::channel();
-        assert!(schedule_if_needed("test:chat".into(), 80, 100, async move {
-            let _ = wait.await;
-            let _ = finished.send(());
-        }));
+        assert!(schedule_if_needed(
+            "test:chat".into(),
+            80,
+            100,
+            async move {
+                let _ = wait.await;
+                let _ = finished.send(());
+            }
+        ));
         assert!(!schedule_if_needed("test:chat".into(), 90, 100, async {}));
         // The caller has returned while the compaction is still suspended.
         release.send(()).unwrap();

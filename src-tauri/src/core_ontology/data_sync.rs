@@ -348,7 +348,13 @@ pub fn list_data_source_statuses(
         conn,
         TYPE_PREDICATE,
         DATA_SOURCE_CLASS,
-        cursor.as_ref().map(|c| crate::owl::EntityPropertyCursor { tx: c.tx, iri: c.iri.clone() }).as_ref(),
+        cursor
+            .as_ref()
+            .map(|c| crate::owl::EntityPropertyCursor {
+                tx: c.tx,
+                iri: c.iri.clone(),
+            })
+            .as_ref(),
         fetch_limit,
     )
     .map_err(|e| e.to_string())?;
@@ -358,7 +364,10 @@ pub fn list_data_source_statuses(
     }
     let next_cursor = has_more.then(|| {
         let (iri, tx) = page.last().expect("non-empty page");
-        EntityPageCursor { tx: *tx, iri: iri.clone() }
+        EntityPageCursor {
+            tx: *tx,
+            iri: iri.clone(),
+        }
     });
     let items = page
         .into_iter()
@@ -816,21 +825,21 @@ pub fn increment_retry_count(
         .unwrap_or(0);
     let next = current.checked_add(1).ok_or("retryCount overflow")?;
     crate::owl::with_transaction(conn, |conn| {
-    Individual::clear_property(conn, raw_iri, "foundation:retryCount", "data_sync")
-        .map_err(|e| format!("retryCount clear: {e}"))?;
-    Individual::new(raw_iri)
-        .add_property(
-            conn,
-            "foundation:retryCount",
-            vec![Object::Literal {
-                value: next.to_string(),
-                datatype: Some("xsd:integer".to_string()),
-                language: None,
-            }],
-            "data_sync",
-        )
-        .map_err(|e| format!("retryCount: {}", e))?;
-    Ok(())
+        Individual::clear_property(conn, raw_iri, "foundation:retryCount", "data_sync")
+            .map_err(|e| format!("retryCount clear: {e}"))?;
+        Individual::new(raw_iri)
+            .add_property(
+                conn,
+                "foundation:retryCount",
+                vec![Object::Literal {
+                    value: next.to_string(),
+                    datatype: Some("xsd:integer".to_string()),
+                    language: None,
+                }],
+                "data_sync",
+            )
+            .map_err(|e| format!("retryCount: {}", e))?;
+        Ok(())
     })?;
     Ok(next)
 }
@@ -942,19 +951,51 @@ mod retry_count_tests {
     fn increments_single_current_count_and_reports_write_failure() {
         let mut conn = crate::eavto::test_helpers::setup_test_db();
         let raw = "test:raw";
-        crate::eavto::store::assert_triples(&mut conn, &[crate::eavto::Triple::new(raw, "rdf:type", crate::eavto::Object::Iri("foundation:RawDataRecord".into()))], "fixture").unwrap();
-        crate::eavto::store::assert_triples(&mut conn, &[
-            crate::eavto::Triple::new("foundation:retryCount", "rdf:type", crate::eavto::Object::Iri("owl:DatatypeProperty".into())),
-            crate::eavto::Triple::new("foundation:retryCount", "rdfs:domain", crate::eavto::Object::Iri("foundation:RawDataRecord".into())),
-            crate::eavto::Triple::new("foundation:retryCount", "rdfs:range", crate::eavto::Object::Iri("xsd:integer".into())),
-        ], "fixture").unwrap();
+        crate::eavto::store::assert_triples(
+            &mut conn,
+            &[crate::eavto::Triple::new(
+                raw,
+                "rdf:type",
+                crate::eavto::Object::Iri("foundation:RawDataRecord".into()),
+            )],
+            "fixture",
+        )
+        .unwrap();
+        crate::eavto::store::assert_triples(
+            &mut conn,
+            &[
+                crate::eavto::Triple::new(
+                    "foundation:retryCount",
+                    "rdf:type",
+                    crate::eavto::Object::Iri("owl:DatatypeProperty".into()),
+                ),
+                crate::eavto::Triple::new(
+                    "foundation:retryCount",
+                    "rdfs:domain",
+                    crate::eavto::Object::Iri("foundation:RawDataRecord".into()),
+                ),
+                crate::eavto::Triple::new(
+                    "foundation:retryCount",
+                    "rdfs:range",
+                    crate::eavto::Object::Iri("xsd:integer".into()),
+                ),
+            ],
+            "fixture",
+        )
+        .unwrap();
         assert_eq!(super::increment_retry_count(&mut conn, raw).unwrap(), 1);
         assert_eq!(super::increment_retry_count(&mut conn, raw).unwrap(), 2);
-        let values = crate::owl::get_all_literal_properties(&conn, raw, "foundation:retryCount").unwrap();
+        let values =
+            crate::owl::get_all_literal_properties(&conn, raw, "foundation:retryCount").unwrap();
         assert_eq!(values, vec!["2".to_string()]);
         conn.execute_batch("PRAGMA query_only=ON").unwrap();
         assert!(super::increment_retry_count(&mut conn, raw).is_err());
-        assert_eq!(crate::owl::get_literal_property(&conn, raw, "foundation:retryCount").unwrap().as_deref(), Some("2"));
+        assert_eq!(
+            crate::owl::get_literal_property(&conn, raw, "foundation:retryCount")
+                .unwrap()
+                .as_deref(),
+            Some("2")
+        );
     }
 }
 
@@ -968,8 +1009,16 @@ mod entity_page_cursor_tests {
         let mut conn = crate::eavto::test_helpers::setup_test_db();
         let mut triples = Vec::new();
         for iri in ["test:A", "test:B", "test:C"] {
-            triples.push(Triple::new(iri, "rdf:type", Object::Iri("foundation:DataSource".into())));
-            triples.push(Triple::new(iri, "foundation:hasStatus", Object::Iri("foundation:Pending".into())));
+            triples.push(Triple::new(
+                iri,
+                "rdf:type",
+                Object::Iri("foundation:DataSource".into()),
+            ));
+            triples.push(Triple::new(
+                iri,
+                "foundation:hasStatus",
+                Object::Iri("foundation:Pending".into()),
+            ));
         }
         store::assert_triples(&mut conn, &triples, "test").unwrap();
         let mut cursor = None;
@@ -977,7 +1026,9 @@ mod entity_page_cursor_tests {
         loop {
             let page = super::list_data_source_statuses(&conn, 1, cursor).unwrap();
             all.extend(page.items.into_iter().map(|item| item.data_source_iri));
-            if !page.has_more { break; }
+            if !page.has_more {
+                break;
+            }
             cursor = page.next_cursor;
         }
         assert_eq!(all, ["test:A", "test:B", "test:C"]);
@@ -985,11 +1036,20 @@ mod entity_page_cursor_tests {
 
     #[test]
     fn cursor_round_trip_preserves_equal_transaction_tiebreaker() {
-        let first = EntityPageCursor { tx: 12, iri: "foundation:First".into() };
-        let second = EntityPageCursor { tx: 12, iri: "foundation:Second".into() };
+        let first = EntityPageCursor {
+            tx: 12,
+            iri: "foundation:First".into(),
+        };
+        let second = EntityPageCursor {
+            tx: 12,
+            iri: "foundation:Second".into(),
+        };
         for cursor in [first, second] {
             let encoded = serde_json::to_value(&cursor).unwrap();
-            assert_eq!(serde_json::from_value::<EntityPageCursor>(encoded).unwrap(), cursor);
+            assert_eq!(
+                serde_json::from_value::<EntityPageCursor>(encoded).unwrap(),
+                cursor
+            );
         }
         assert!(serde_json::from_str::<EntityPageCursor>("12").is_err());
         assert!(serde_json::from_str::<EntityPageCursor>(r#"{"tx":12}"#).is_err());

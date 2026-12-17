@@ -5,26 +5,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use whatsapp_rust::prelude::MessageExt;
-use whatsapp_rust::store::signal_overlay::{
-    SignalAtomicStore, SignalEnvelopeKind, SignalStanzaEnvelope, SignalStanzaResult,
-    SignalStoredEnvelope, UninterpretedStanzaLease,
-};
-use whatsapp_rust::types::durability_hook::ReplayDomainContext;
+#[cfg(any())]
 use whatsapp_rust::wacore::{messages::MessageUtils, types::events::InboundMessage};
-use whatsapp_rust::waproto::{buffa::Message as _, whatsapp as wa};
+use whatsapp_rust::waproto::{protobuf::Message as _, whatsapp as wa};
 
 use crate::owl::DbExecutor;
 use crate::whatsapp_store::{
-    self as store, HistoryEventData, HistoryEventKey, LiveCaptureOutput, LiveNonMessage,
-    OntologyWhatsAppBackend,
+    self as store, HistoryEventData, HistoryEventKey, OntologyWhatsAppBackend,
 };
 
 use super::history_transform::{is_operational_message, reaction_target};
+use super::WhatsAppClientExt;
 
 static INVALID_STANZA_ROOT_LOG_BUDGET: AtomicUsize = AtomicUsize::new(10);
-static MISSING_INBOUND_MARKER_LOG_BUDGET: AtomicUsize = AtomicUsize::new(10);
-static MARKERLESS_RECOVERY_LOG_BUDGET: AtomicUsize = AtomicUsize::new(20);
-static MARKERLESS_POST_RECOVERY_LOG_BUDGET: AtomicUsize = AtomicUsize::new(100);
+const LIVE_RAW_DELTA_GROUP_LIMIT: usize = 4_096;
 
 pub(super) struct LiveTransform<'a> {
     pub(super) executor: &'a DbExecutor,
@@ -32,16 +26,22 @@ pub(super) struct LiveTransform<'a> {
     pub(super) client: &'a Arc<whatsapp_rust::Client>,
     pub(super) account: &'a str,
     pub(super) scope: &'a str,
+    pub(super) service: &'a super::WhatsAppService,
+    pub(super) history_events: &'a tokio::sync::broadcast::Sender<super::HistorySyncPageResult>,
+    pub(super) history_cache_config: &'a whatsapp_rust::cache_config::CacheConfig,
 }
 
 pub(super) struct CaptureScan {
     snapshot: Option<i64>,
     cursor: Option<(String, String)>,
     captures: VecDeque<String>,
+    recent_head: Option<i64>,
+    recent_floor: Option<i64>,
+    recent_seeded: bool,
     recently_failed: HashSet<String>,
     recently_failed_order: VecDeque<String>,
     more_pages: bool,
-    newest_page_only: bool,
+    newest_first: bool,
     pub(super) done: bool,
     next_revisit: Instant,
 }
@@ -52,10 +52,13 @@ impl Default for CaptureScan {
             snapshot: None,
             cursor: None,
             captures: VecDeque::new(),
+            recent_head: None,
+            recent_floor: None,
+            recent_seeded: false,
             recently_failed: HashSet::new(),
             recently_failed_order: VecDeque::new(),
             more_pages: true,
-            newest_page_only: false,
+            newest_first: false,
             done: false,
             next_revisit: Instant::now(),
         }
@@ -64,7 +67,157 @@ impl Default for CaptureScan {
 
 impl CaptureScan {
     pub(super) fn newest_pass() -> Self {
-        Self { newest_page_only: true, ..Self::default() }
+        Self {
+            newest_first: true,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn restart_newest(&mut self, floor: Option<i64>) {
+        self.snapshot = None;
+        self.cursor = None;
+        self.captures.clear();
+        self.more_pages = true;
+        self.newest_first = true;
+        self.recent_head = None;
+        self.recent_floor = floor;
+        self.done = false;
+    }
+
+    pub(super) fn recent_head(&self) -> Option<i64> {
+        self.recent_head.clone()
+    }
+
+    pub(super) async fn seed_recent_head(
+        &mut self,
+        backend: &OntologyWhatsAppBackend,
+        _scope: &str,
+    ) -> Result<(), String> {
+        if !self.recent_seeded {
+            self.recent_head = Some(backend.live_raw_capture_snapshot_tx().await?);
+            self.recent_seeded = true;
+        }
+        Ok(())
+    }
+
+    pub(super) fn advance_recent_head(&mut self, head: Option<i64>) {
+        if let Some(head) = head {
+            if self.recent_head.as_ref().is_none_or(|old| head > *old) {
+                self.recent_head = Some(head);
+            }
+        }
+    }
+
+    pub(super) fn defer_pass(&mut self) {
+        self.finish_pass();
+    }
+
+    #[cfg(test)]
+    pub(super) fn finish_for_test(&mut self) {
+        self.defer_pass();
+    }
+
+    pub(super) async fn next_record(
+        &mut self,
+        backend: &OntologyWhatsAppBackend,
+        scope: &str,
+    ) -> Result<Option<String>, String> {
+        if self.done {
+            return Ok(None);
+        }
+        let mut record = self.take_ready_capture();
+        if record.is_none() {
+            if self.finish_if_page_exhausted() {
+                return Ok(None);
+            }
+            let page_started = Instant::now();
+            let (records, snapshot, next, more) = if self.newest_first {
+                let (records, snapshot, processed, more) = backend
+                    .live_raw_capture_delta_page(
+                        scope.to_owned(),
+                        self.recent_floor.unwrap_or(0),
+                        self.snapshot,
+                    )
+                    .await?;
+                self.recent_floor = Some(processed);
+                self.recent_head = Some(processed);
+                (records, snapshot, None, more)
+            } else {
+                let (records, snapshot, next, more) = backend
+                    .live_raw_capture_keyed_page(
+                        scope.to_owned(),
+                        self.snapshot,
+                        self.cursor.clone(),
+                        false,
+                    )
+                    .await?;
+                (
+                    records.into_iter().map(|(_, iri)| iri).collect(),
+                    snapshot,
+                    next,
+                    more,
+                )
+            };
+            let page_ms = page_started.elapsed().as_millis();
+            if page_ms >= 100 {
+                crate::diagnostics::log_backend(
+                    "info",
+                    &format!(
+                        "[whatsapp] live capture page page_ms={page_ms} records={} more={more}",
+                        records.len()
+                    ),
+                );
+            }
+            let capture_limit = if self.newest_first {
+                LIVE_RAW_DELTA_GROUP_LIMIT
+            } else {
+                store::LIVE_RAW_CAPTURE_PAGE_SIZE
+            };
+            if records.len() > capture_limit {
+                return Err("Live RAW capture page exceeded its memory bound".into());
+            }
+            self.snapshot = Some(snapshot);
+            if let Some(next) = next {
+                self.cursor = Some(next);
+            }
+            self.more_pages = more;
+            self.captures.extend(records);
+            record = self.take_ready_capture();
+            if record.is_none() {
+                self.finish_if_page_exhausted();
+            }
+        }
+        Ok(record)
+    }
+
+    pub(super) async fn promote_next<F, Fut>(
+        &mut self,
+        backend: &OntologyWhatsAppBackend,
+        scope: &str,
+        promote: F,
+    ) -> Result<bool, String>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: std::future::Future<Output = Result<(), String>>,
+    {
+        let Some(record) = self.next_record(backend, scope).await? else {
+            return Ok(false);
+        };
+        match promote(record.clone()).await {
+            Ok(()) => {
+                super::capture_metrics::record(super::capture_metrics::Stage::PromotionSucceeded);
+                Ok(true)
+            }
+            Err(error) => {
+                super::capture_metrics::record(super::capture_metrics::Stage::PromotionDeferred);
+                crate::diagnostics::log_backend(
+                    "warn",
+                    &format!("[whatsapp] live capture promotion deferred error={error}"),
+                );
+                self.remember_failed_capture(record);
+                Ok(false)
+            }
+        }
     }
 
     pub(super) fn begin_pass(&mut self, new_data_arrived: bool) -> bool {
@@ -72,7 +225,13 @@ impl CaptureScan {
             return false;
         }
         if Instant::now() >= self.next_revisit {
-            *self = Self::default();
+            let head = self.recent_head.take();
+            let seeded = self.recent_seeded;
+            *self = Self {
+                recent_head: head,
+                recent_seeded: seeded,
+                ..Self::default()
+            };
             return true;
         }
         if !new_data_arrived {
@@ -86,14 +245,16 @@ impl CaptureScan {
         self.cursor = None;
         self.captures.clear();
         self.more_pages = true;
-        self.newest_page_only = true;
+        self.newest_first = true;
+        self.recent_floor = self.recent_head.clone();
+        self.recent_head = None;
         self.done = false;
         true
     }
 
     fn take_ready_capture(&mut self) -> Option<String> {
         while let Some(record) = self.captures.pop_front() {
-            if self.newest_page_only && self.recently_failed.contains(&record) {
+            if self.newest_first && self.recently_failed.contains(&record) {
                 continue;
             }
             return Some(record);
@@ -118,7 +279,7 @@ impl CaptureScan {
         if !self.captures.is_empty() {
             return false;
         }
-        if self.snapshot.is_some() && (self.newest_page_only || !self.more_pages) {
+        if self.snapshot.is_some() && !self.more_pages {
             self.finish_pass();
             return true;
         }
@@ -126,10 +287,10 @@ impl CaptureScan {
     }
 
     fn finish_pass(&mut self) {
-        let was_newest_page_only = self.newest_page_only;
+        let was_newest_first = self.newest_first;
         self.done = true;
-        self.newest_page_only = false;
-        if !was_newest_page_only {
+        self.newest_first = false;
+        if !was_newest_first {
             self.next_revisit = Instant::now() + Duration::from_secs(300);
         }
     }
@@ -146,51 +307,9 @@ impl LiveTransform<'_> {
                 == Some(self.account)
     }
 
-    // @story foundation:UserStory_1796129943147
-    // @ac foundation:AcceptanceCriterion_1796129963314
-    pub(super) async fn repair_marker_for_settled_live_raw(
-        &self,
-        event: &str,
-        job: &str,
-    ) -> Result<(), String> {
-        if !self.account_is_current() {
-            return Err("WhatsApp account changed".into());
-        }
-        match self.backend.load_signal_notification(job).await {
-            Ok(_) => return Ok(()),
-            Err(error) if error == "Inbound stanza marker missing" => {}
-            Err(error) => return Err(error),
-        }
-        let recovery = self
-            .backend
-            .load_markerless_inbound_recovery_at(
-                event.to_owned(),
-                job.to_owned(),
-                self.scope.to_owned(),
-                crate::paths::whatsapp_private_dir("whatsapp_inbound_envelopes"),
-            )
-            .await?;
-        for notification in &recovery.notifications {
-            let candidate = SignalStoredEnvelope {
-                node_bytes: recovery.stanza.node_bytes.clone(),
-                notification: notification.clone(),
-            };
-            let info = self.client.validate_stored_inbound(&candidate).await?;
-            if info.id.to_string() != recovery.stanza.identity.message_id
-                || info.source.chat.to_string() != recovery.stanza.identity.chat
-                || info.source.sender.to_string() != recovery.stanza.identity.sender
-            {
-                return Err("Markerless inbound notification identity conflict".into());
-            }
-        }
-        if !self.account_is_current() {
-            return Err("WhatsApp account changed".into());
-        }
-        self.backend
-            .commit_markerless_inbound_recovery(recovery)
-            .await
-    }
-
+    // Legacy Signal RAW replay is deliberately disabled after migration to the
+    // public 0.8 capture hooks. Existing rows stay Pending and visible.
+    #[cfg(any())]
     pub(super) async fn promote_page(&self, scan: &mut CaptureScan) -> Result<bool, String> {
         if scan.done {
             return Ok(false);
@@ -200,86 +319,31 @@ impl LiveTransform<'_> {
             scan.snapshot = None;
             scan.cursor = None;
             scan.captures.clear();
+            scan.newest_first = false;
             scan.next_revisit = Instant::now();
             return Ok(false);
         }
-        let mut record = scan.take_ready_capture();
-        if record.is_none() {
-            if scan.finish_if_page_exhausted() {
-                return Ok(false);
-            }
-            let page_started = Instant::now();
-            let (records, snapshot, next, more) = self
-                .backend
-                .live_raw_capture_page(
-                    self.scope.to_owned(),
-                    scan.snapshot,
-                    scan.cursor.clone(),
-                    scan.newest_page_only,
-                )
-                .await?;
-            let page_ms = page_started.elapsed().as_millis();
-            if page_ms >= 100 {
-                crate::diagnostics::log_backend(
-                    "info",
-                    &format!(
-                        "[whatsapp] live capture page page_ms={page_ms} records={} more={more}",
-                        records.len(),
-                    ),
-                );
-            }
-            if records.len() > store::LIVE_RAW_CAPTURE_PAGE_SIZE {
-                return Err("Live RAW capture page exceeded its memory bound".into());
-            }
-            scan.snapshot = Some(snapshot);
-            if let Some(next) = next {
-                scan.cursor = Some(next);
-            }
-            scan.more_pages = more;
-            scan.captures.extend(records);
-            if scan.captures.is_empty() {
-                scan.finish_if_page_exhausted();
-                return Ok(false);
-            }
-            record = scan.take_ready_capture();
-        }
-
-        // Yield after each durable capture. The RAW stanza remains Pending
-        // until promote() verifies and atomically publishes every output, so
-        // this in-memory page cursor never becomes a second source of truth.
-        let Some(record) = record else {
-            scan.finish_if_page_exhausted();
-            return Ok(false);
-        };
+        let this = self;
+        let promoted = scan
+            .promote_next(self.backend, self.scope, move |record| async move {
+                if !this.account_is_current() {
+                    return Err("WhatsApp account changed".into());
+                }
+                this.promote(record).await
+            })
+            .await?;
         if !self.account_is_current() {
             scan.done = true;
             scan.snapshot = None;
             scan.cursor = None;
             scan.captures.clear();
-            scan.newest_page_only = false;
+            scan.newest_first = false;
             scan.next_revisit = Instant::now();
-            return Ok(false);
         }
-        match self.promote(record.clone()).await {
-            Ok(()) => {
-                super::capture_metrics::record(super::capture_metrics::Stage::PromotionSucceeded);
-                Ok(true)
-            }
-            Err(error) => {
-                super::capture_metrics::record(super::capture_metrics::Stage::PromotionDeferred);
-                // Keep the durable Pending capture discoverable, but defer it
-                // until the next scan pass so one bad stanza cannot starve
-                // other captures in this snapshot.
-                crate::diagnostics::log_backend(
-                    "warn",
-                    &format!("[whatsapp] live capture promotion deferred error={error}"),
-                );
-                scan.remember_failed_capture(record);
-                Ok(false)
-            }
-        }
+        Ok(promoted)
     }
 
+    #[cfg(any())]
     async fn promote(&self, record: String) -> Result<(), String> {
         let total_started = std::time::Instant::now();
         let stanza_load_started = std::time::Instant::now();
@@ -301,7 +365,14 @@ impl LiveTransform<'_> {
         let stage_started = std::time::Instant::now();
         let (staged, lease) = match self
             .client
-            .stage_isolated_stanza_v2(self.backend.clone(), &node)
+            .stage_isolated_stanza_v2_with_capture(
+                self.backend.clone(),
+                &node,
+                stanza
+                    .capture_ref
+                    .clone()
+                    .ok_or("Live RAW capture reference missing")?,
+            )
             .await
         {
             Ok(staged) => staged,
@@ -406,214 +477,40 @@ impl LiveTransform<'_> {
         Ok(())
     }
 
-    // @story foundation:UserStory_1796129943147
-    // @ac foundation:AcceptanceCriterion_1796129963253
+    #[cfg(any())]
     pub(super) async fn transform(&self, event: String, job: String) -> Result<(), String> {
         if !self.account_is_current() {
             return Err("WhatsApp account changed".into());
         }
-        let mut marker_recovered = false;
         let envelope = match self.backend.load_signal_notification(&job).await {
             Ok(envelope) => envelope,
             Err(error) if error == "Inbound stanza marker missing" => {
-                if MARKERLESS_RECOVERY_LOG_BUDGET
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                        if left > 0 {
-                            Some(left - 1)
-                        } else {
-                            None
-                        }
-                    })
-                    .is_ok()
-                {
-                    crate::diagnostics::log_backend(
-                        "info",
-                        &format!("[whatsapp] markerless recovery attempt event={event} job={job}"),
-                    );
-                }
-                let recovery = match self
-                    .backend
-                    .load_markerless_inbound_recovery_at(
-                        event.clone(),
-                        job.clone(),
-                        self.scope.to_owned(),
-                        crate::paths::whatsapp_private_dir("whatsapp_inbound_envelopes"),
-                    )
-                    .await
-                {
-                    Ok(recovery) => recovery,
-                    Err(error) => {
-                        if MARKERLESS_RECOVERY_LOG_BUDGET
-                            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                                if left > 0 {
-                                    Some(left - 1)
-                                } else {
-                                    None
-                                }
-                            })
-                            .is_ok()
-                        {
-                            crate::diagnostics::log_backend(
-                                "warn",
-                                &format!(
-                                    "[whatsapp] markerless recovery deferred event={event} job={job} prerequisite={error}"
-                                ),
-                            );
-                        }
-                        return Err(error);
-                    }
-                };
-                for notification in &recovery.notifications {
-                    let candidate = SignalStoredEnvelope {
-                        node_bytes: recovery.stanza.node_bytes.clone(),
-                        notification: notification.clone(),
-                    };
-                    let info = match self.client.validate_stored_inbound(&candidate).await {
-                        Ok(info) => info,
-                        Err(error) => {
-                            if MARKERLESS_RECOVERY_LOG_BUDGET
-                                .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                                    if left > 0 {
-                                        Some(left - 1)
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .is_ok()
-                            {
-                                crate::diagnostics::log_backend(
-                                    "warn",
-                                    &format!(
-                                        "[whatsapp] markerless recovery deferred event={event} job={job} prerequisite=notification_validation:{error}"
-                                    ),
-                                );
-                            }
-                            return Err(error);
-                        }
-                    };
-                    if info.id.to_string() != recovery.stanza.identity.message_id
-                        || info.source.chat.to_string() != recovery.stanza.identity.chat
-                        || info.source.sender.to_string() != recovery.stanza.identity.sender
-                    {
-                        let error = "Markerless inbound notification identity conflict";
-                        if MARKERLESS_RECOVERY_LOG_BUDGET
-                            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                                if left > 0 {
-                                    Some(left - 1)
-                                } else {
-                                    None
-                                }
-                            })
-                            .is_ok()
-                        {
-                            crate::diagnostics::log_backend(
-                                "warn",
-                                &format!(
-                                    "[whatsapp] markerless recovery deferred event={event} job={job} prerequisite=notification_identity"
-                                ),
-                            );
-                        }
-                        return Err(error.into());
-                    }
-                }
-                if !self.account_is_current() {
-                    return Err("WhatsApp account changed".into());
-                }
-                if let Err(error) = self
-                    .backend
-                    .commit_markerless_inbound_recovery(recovery)
-                    .await
-                {
-                    if MARKERLESS_RECOVERY_LOG_BUDGET
-                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                            if left > 0 {
-                                Some(left - 1)
-                            } else {
-                                None
-                            }
-                        })
-                        .is_ok()
-                    {
-                        crate::diagnostics::log_backend(
-                            "warn",
-                            &format!(
-                                "[whatsapp] markerless recovery deferred event={event} job={job} prerequisite=atomic_marker_commit:{error}"
-                            ),
-                        );
-                    }
-                    return Err(error);
-                }
-                crate::diagnostics::log_backend(
-                    "info",
-                    &format!(
-                        "[whatsapp] recovered missing inbound stanza marker event={event} job={job}"
-                    ),
-                );
-                let envelope = match self.backend.load_signal_notification(&job).await {
-                    Ok(envelope) => envelope,
-                    Err(error) => {
-                        if MARKERLESS_POST_RECOVERY_LOG_BUDGET
-                            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                                if left > 0 {
-                                    Some(left - 1)
-                                } else {
-                                    None
-                                }
-                            })
-                            .is_ok()
-                        {
-                            crate::diagnostics::log_backend(
-                                "error",
-                                &format!(
-                                    "[whatsapp] marker-recovered transform failed event={event} job={job} stage=reload_notification error={error}"
-                                ),
-                            );
-                        }
-                        return Err(error);
-                    }
-                };
-                marker_recovered = true;
-                envelope
+                return Err("Live inbound stanza marker missing; automatic repair disabled".into());
             }
             Err(error) => return Err(error),
         };
-        let mut stage = "validate_notification_kind";
-        let log_event = event.clone();
-        let log_job = job.clone();
         let result = async {
             if envelope.notification.kind != SignalEnvelopeKind::Message {
                 return Err("Live RAW output requires a different interpreter".into());
             }
-            stage = "load_stanza_identity";
             let identity = match self.backend.inbound_job_stanza_identity(job.clone()).await {
-            Ok(identity) => identity,
-            Err(error) => {
-                if error == "Inbound stanza marker missing"
-                    && MISSING_INBOUND_MARKER_LOG_BUDGET
-                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                            if left > 0 { Some(left - 1) } else { None }
-                        })
-                        .is_ok()
-                {
-                    crate::diagnostics::log_backend(
-                        "warn",
-                        &format!(
-                            "[whatsapp] live transform deferred event={event} job={job} error={error}"
-                        ),
+                Ok(identity) => identity,
+                Err(error) if error == "Inbound stanza marker missing" => {
+                    return Err(
+                        "Live inbound stanza marker missing; automatic repair disabled".into(),
                     );
                 }
-                return Err(error);
-            }
-        };
-            stage = "acquire_stanza_lease";
+                Err(error) => return Err(error),
+            };
             let scope = self.scope.to_owned();
             let strand = SignalStanzaEnvelope {
                 identity: identity.clone(),
                 node_bytes: envelope.node_bytes.clone(),
+
+                capture_ref: None,
             };
             let lease = UninterpretedStanzaLease::acquire(self.backend.clone(), strand)
                 .ok_or("Live RAW message already being processed")?;
-            stage = "validate_stored_notification";
             let info = self.client.validate_stored_inbound(&envelope).await?;
             if info.id.to_string() != identity.message_id
                 || info.source.chat.to_string() != identity.chat
@@ -621,7 +518,6 @@ impl LiveTransform<'_> {
             {
                 return Err("Live RAW text identity conflict".into());
             }
-            stage = "decode_message";
             let plaintext = MessageUtils::unpad_message_ref(
                 &envelope.notification.plaintext,
                 envelope.notification.padding_version,
@@ -630,114 +526,109 @@ impl LiveTransform<'_> {
             let message = wa::Message::decode_from_slice(plaintext)
                 .map_err(|_| "Live RAW text decode failed")?;
             let chat = info.source.chat.to_string();
-            stage = "interpret_non_message";
             if supports_non_message(plaintext, &message, chat == "status@broadcast") {
-            let meaning = if let Some(call) = supported_call_log(&message) {
-                LiveNonMessage::Call {
-                    envelope: HistoryEventKey {
-                        remote_jid: Some(chat),
-                        from_me: Some(info.source.is_from_me),
-                        id: Some(identity.message_id),
-                        participant: Some(identity.sender),
-                    },
-                    call,
-                }
-            } else if let Some(reaction) = message.reaction_message.as_option() {
-                let key = reaction
-                    .key
-                    .as_option()
-                    .ok_or("Live RAW reaction target key missing")?;
-                let target =
-                    reaction_target(key, &chat).ok_or("Live RAW reaction target key invalid")?;
-                LiveNonMessage::Reaction {
-                    envelope: HistoryEventKey {
-                        remote_jid: Some(chat),
-                        from_me: Some(info.source.is_from_me),
-                        id: Some(identity.message_id),
-                        participant: Some(identity.sender),
-                    },
-                    reaction: HistoryEventData::Reaction {
-                        key: Some(super::history_event_key(key)),
-                        text: reaction.text.clone(),
-                        grouping_key: reaction.grouping_key.clone(),
-                        timestamp_ms: reaction.sender_timestamp_ms,
-                        unread: None,
-                    },
-                    target,
-                }
-            } else if let Some(update) = supported_encrypted_event_response(&message) {
-                stage = "decrypt_event_response";
-                let target = reaction_target(
-                    update
-                        .event_creation_message_key
+                let meaning = if let Some(call) = supported_call_log(&message) {
+                    LiveNonMessage::Call {
+                        envelope: HistoryEventKey {
+                            remote_jid: Some(chat),
+                            from_me: Some(info.source.is_from_me),
+                            id: Some(identity.message_id),
+                            participant: Some(identity.sender),
+                        },
+                        call,
+                    }
+                } else if let Some(reaction) = message.reaction_message.as_option() {
+                    let key = reaction
+                        .key
                         .as_option()
-                        .ok_or("RAW event target missing")?,
-                    &chat,
-                )
-                .ok_or("RAW event target invalid")?;
-                let (target, response) = self
-                    .decrypt_event_response(store::EncryptedRawEventResponse {
+                        .ok_or("Live RAW reaction target key missing")?;
+                    let target = reaction_target(key, &chat)
+                        .ok_or("Live RAW reaction target key invalid")?;
+                    LiveNonMessage::Reaction {
+                        envelope: HistoryEventKey {
+                            remote_jid: Some(chat),
+                            from_me: Some(info.source.is_from_me),
+                            id: Some(identity.message_id),
+                            participant: Some(identity.sender),
+                        },
+                        reaction: HistoryEventData::Reaction {
+                            key: Some(super::history_event_key(key)),
+                            text: reaction.text.clone(),
+                            grouping_key: reaction.grouping_key.clone(),
+                            timestamp_ms: reaction.sender_timestamp_ms,
+                            unread: None,
+                        },
                         target,
-                        responder: identity.sender,
-                        from_me: info.source.is_from_me,
-                        id: identity.message_id,
-                        encrypted: update.clone(),
-                    })
-                    .await?;
-                LiveNonMessage::EventResponse { target, response }
-            } else if let Some(update) = supported_encrypted_vote(&message) {
-                stage = "decrypt_poll_vote";
-                let target = reaction_target(
-                    update
-                        .poll_creation_message_key
-                        .as_option()
-                        .ok_or("RAW poll target missing")?,
-                    &chat,
-                )
-                .ok_or("RAW poll target invalid")?;
-                let (target, vote) = self
-                    .decrypt_poll_vote(store::EncryptedRawPollVote {
-                        target,
-                        voter: identity.sender,
-                        from_me: info.source.is_from_me,
-                        id: identity.message_id,
-                        sent_at_ms: update.sender_timestamp_ms,
-                        encrypted: update
-                            .vote
+                    }
+                } else if let Some(update) = supported_encrypted_event_response(&message) {
+                    let target = reaction_target(
+                        update
+                            .event_creation_message_key
                             .as_option()
-                            .ok_or("RAW poll ciphertext missing")?
-                            .clone(),
+                            .ok_or("RAW event target missing")?,
+                        &chat,
+                    )
+                    .ok_or("RAW event target invalid")?;
+                    let (target, response) = self
+                        .decrypt_event_response(store::EncryptedRawEventResponse {
+                            target,
+                            responder: identity.sender,
+                            from_me: info.source.is_from_me,
+                            id: identity.message_id,
+                            encrypted: update.clone(),
+                        })
+                        .await?;
+                    LiveNonMessage::EventResponse { target, response }
+                } else if let Some(update) = supported_encrypted_vote(&message) {
+                    let target = reaction_target(
+                        update
+                            .poll_creation_message_key
+                            .as_option()
+                            .ok_or("RAW poll target missing")?,
+                        &chat,
+                    )
+                    .ok_or("RAW poll target invalid")?;
+                    let (target, vote) = self
+                        .decrypt_poll_vote(store::EncryptedRawPollVote {
+                            target,
+                            voter: identity.sender,
+                            from_me: info.source.is_from_me,
+                            id: identity.message_id,
+                            sent_at_ms: update.sender_timestamp_ms,
+                            encrypted: update
+                                .vote
+                                .as_option()
+                                .ok_or("RAW poll ciphertext missing")?
+                                .clone(),
+                        })
+                        .await?;
+                    LiveNonMessage::PollVote { target, vote }
+                } else if let Some(protocol) = supported_protocol(&message) {
+                    LiveNonMessage::Protocol(store::RawProtocolEffect {
+                        protocol: protocol.clone(),
+                        chat,
+                        actor: identity.sender,
+                        from_me: info.source.is_from_me,
                     })
-                    .await?;
-                LiveNonMessage::PollVote { target, vote }
-            } else if let Some(protocol) = supported_protocol(&message) {
-                LiveNonMessage::Protocol(store::RawProtocolEffect {
-                    protocol: protocol.clone(),
-                    chat,
-                    actor: identity.sender,
-                    from_me: info.source.is_from_me,
-                })
-            } else {
-                LiveNonMessage::Operational
-            };
-            if !self.account_is_current() {
-                return Err("WhatsApp account changed".into());
+                } else {
+                    LiveNonMessage::Operational
+                };
+                if !self.account_is_current() {
+                    return Err("WhatsApp account changed".into());
+                }
+                return self
+                    .backend
+                    .persist_live_non_message(
+                        self.client,
+                        &lease,
+                        event,
+                        job,
+                        scope,
+                        meaning,
+                        supports_non_message,
+                    )
+                    .await;
             }
-            stage = "persist_non_message";
-            return self
-                .backend
-                .persist_live_non_message(
-                    self.client,
-                    &lease,
-                    event,
-                    job,
-                    scope,
-                    meaning,
-                    supports_non_message,
-                )
-                .await;
-            }
-            stage = "classify_domain_message";
             if !supports_domain(
                 plaintext,
                 &message,
@@ -745,7 +636,6 @@ impl LiveTransform<'_> {
             ) {
                 return Err("Live RAW output requires a different interpreter".into());
             }
-            stage = "authenticate_inbound_attempt";
             let baseline = self
                 .backend
                 .gate_inbound_attempts(self.client, &lease, supports_domain)
@@ -763,13 +653,11 @@ impl LiveTransform<'_> {
                 stanza: None,
             };
             if inbound.info.source.chat.to_string() == "status@broadcast" {
-                stage = "normalize_status";
                 let mut status = super::normalize_live_status(&inbound)
                     .ok_or("Live RAW status cannot be normalized")?;
                 if status.media.is_none() {
                     status.raw_payload = None;
                 }
-                stage = "persist_status";
                 return store::persist_verified_live_status(
                     self.executor,
                     event,
@@ -779,7 +667,6 @@ impl LiveTransform<'_> {
                 )
                 .await;
             }
-            stage = "normalize_message";
             let mut message = super::normalize_live_message(&inbound)
                 .ok_or("Live RAW content cannot be normalized")?;
             let structured = supported_structured_message(inbound.message.as_ref());
@@ -806,37 +693,9 @@ impl LiveTransform<'_> {
                 message.raw_payload = None;
             }
             message.direction_observed = Some(message.sender_is_self);
-            stage = "persist_message";
             store::persist_verified_live_text(self.executor, event, scope, message, context).await
         }
         .await;
-        if marker_recovered {
-            if MARKERLESS_POST_RECOVERY_LOG_BUDGET
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                    if left > 0 {
-                        Some(left - 1)
-                    } else {
-                        None
-                    }
-                })
-                .is_ok()
-            {
-                match &result {
-                    Ok(()) => crate::diagnostics::log_backend(
-                        "info",
-                        &format!(
-                            "[whatsapp] marker-recovered transform completed event={log_event} job={log_job} stage=domain_persisted"
-                        ),
-                    ),
-                    Err(error) => crate::diagnostics::log_backend(
-                        "error",
-                        &format!(
-                            "[whatsapp] marker-recovered transform failed event={log_event} job={log_job} stage={stage} error={error}"
-                        ),
-                    ),
-                }
-            }
-        }
         super::capture_metrics::record(if result.is_ok() {
             super::capture_metrics::Stage::TransformSucceeded
         } else {
@@ -905,7 +764,7 @@ mod tests {
         assert!(scan.done);
         assert!(scan.begin_pass(true));
         assert!(!scan.done);
-        assert!(scan.newest_page_only);
+        assert!(scan.newest_first);
 
         scan.captures
             .extend(["new-arrival".into(), format!("capture-999-{}", limit - 1)]);
@@ -916,7 +775,7 @@ mod tests {
         scan.next_revisit = Instant::now() - Duration::from_secs(1);
         assert!(scan.begin_pass(false));
         assert!(!scan.done);
-        assert!(!scan.newest_page_only);
+        assert!(!scan.newest_first);
         assert!(scan.recently_failed.is_empty());
     }
 
@@ -929,7 +788,7 @@ mod tests {
 
         for index in 0..10 {
             assert!(scan.begin_pass(true));
-            assert!(scan.newest_page_only);
+            assert!(scan.newest_first);
             scan.captures
                 .extend([format!("new-{index}"), "stuck".to_string()]);
             let new_capture = scan.take_ready_capture().unwrap();
@@ -944,25 +803,27 @@ mod tests {
     }
 
     #[test]
-    fn newest_page_only_stops_after_one_nonempty_page_but_full_scan_continues() {
+    fn newest_and_full_scans_continue_across_pages() {
         let mut scan = CaptureScan::default();
         scan.finish_pass();
         assert!(scan.begin_pass(true));
-        assert!(scan.newest_page_only);
+        assert!(scan.newest_first);
         assert!(!scan.finish_if_page_exhausted());
         assert!(!scan.done);
 
-        // Model a fetched, nonempty newest page where the backend reports more
-        // pages. The wake pass must finish after these records instead of
-        // requesting the next historical page.
+        // A wake may represent multiple pages of new captures. Keep the
+        // cursor after this page so the next step can continue it.
         scan.snapshot = Some(10);
         scan.more_pages = true;
         scan.captures.extend(["new-1".into(), "new-2".into()]);
         assert_eq!(scan.take_ready_capture().as_deref(), Some("new-1"));
         assert_eq!(scan.take_ready_capture().as_deref(), Some("new-2"));
+        assert!(!scan.finish_if_page_exhausted());
+        assert!(!scan.done);
+        scan.more_pages = false;
         assert!(scan.finish_if_page_exhausted());
         assert!(scan.done);
-        assert!(!scan.newest_page_only);
+        assert!(!scan.newest_first);
         assert!(!scan.begin_pass(false));
 
         // Once the full scan is due, a nonempty page with more data must leave
@@ -1070,7 +931,7 @@ pub(crate) async fn decrypt_scoped_poll_vote(
     };
     let options = client
         .polls()
-        .decrypt_vote(
+        .decrypt_vote_raw(
             ciphertext,
             &secret,
             &input.target.message_id,
@@ -1109,10 +970,10 @@ pub(super) fn supported_media(message: &wa::Message) -> Option<(&'static str, &w
     {
         return None;
     }
-    let mut only = wa::Message {
+    let mut only = whatsapp_rust::waproto::proto!(wa::Message {
         message_context_info: message.message_context_info.clone(),
         ..Default::default()
-    };
+    });
     let (kind, contents) = if message.image_message.is_set() {
         only.image_message = message.image_message.clone();
         ("imageMessage", message)
@@ -1180,18 +1041,18 @@ pub(super) fn supported_media(message: &wa::Message) -> Option<(&'static str, &w
 }
 
 pub(crate) fn protected_temporary_kind(message: &wa::Message) -> Option<&'static str> {
-    let mut only = wa::Message {
+    let mut only = whatsapp_rust::waproto::proto!(wa::Message {
         message_context_info: message.message_context_info.clone(),
         ..Default::default()
-    };
+    });
     let mut current = message;
     let mut wrapped_view_once = false;
     let mut ephemeral = false;
     for _ in 0..4 {
-        let mut witness = wa::Message {
+        let mut witness = whatsapp_rust::waproto::proto!(wa::Message {
             message_context_info: current.message_context_info.clone(),
             ..Default::default()
-        };
+        });
         let inner = if let Some(wrapper) = current.ephemeral_message.as_option() {
             if ephemeral {
                 return None;
@@ -1298,10 +1159,10 @@ pub(crate) fn apply_temporary_message(
 }
 
 pub(crate) fn supported_structured_message(message: &wa::Message) -> Option<&'static str> {
-    let mut only = wa::Message {
+    let mut only = whatsapp_rust::waproto::proto!(wa::Message {
         message_context_info: message.message_context_info.clone(),
         ..Default::default()
-    };
+    });
     macro_rules! candidate {
         ($field:ident, $name:literal) => {
             if message.$field.is_set() {
@@ -1376,11 +1237,11 @@ fn supports_non_message(_: &[u8], message: &wa::Message, status: bool) -> bool {
         .as_option()
         .is_some_and(|reaction| reaction.key.is_set())
         && message.encode_to_vec()
-            == wa::Message {
+            == whatsapp_rust::waproto::proto!(wa::Message {
                 reaction_message: message.reaction_message.clone(),
                 message_context_info: message.message_context_info.clone(),
                 ..Default::default()
-            }
+            })
             .encode_to_vec();
     reaction
         || supported_call_log(message).is_some()
@@ -1395,11 +1256,11 @@ pub(super) fn supported_call_log(message: &wa::Message) -> Option<HistoryEventDa
     if call.participants.len() > 1023 || call.duration_secs.is_some_and(|seconds| seconds < 0) {
         return None;
     }
-    let recognized = wa::Message {
+    let recognized = whatsapp_rust::waproto::proto!(wa::Message {
         call_log_messsage: message.call_log_messsage.clone(),
         message_context_info: message.message_context_info.clone(),
         ..Default::default()
-    };
+    });
     (recognized.encode_to_vec() == message.encode_to_vec()).then(|| HistoryEventData::Call {
         is_video: call.is_video,
         outcome: call.call_outcome.map(|value| value as i32),
@@ -1429,11 +1290,11 @@ pub(super) fn supported_encrypted_event_response(
     {
         return None;
     }
-    (wa::Message {
+    (whatsapp_rust::waproto::proto!(wa::Message {
         enc_event_response_message: message.enc_event_response_message.clone(),
         message_context_info: message.message_context_info.clone(),
         ..Default::default()
-    }
+    })
     .encode_to_vec()
         == message.encode_to_vec())
     .then_some(update)
@@ -1456,11 +1317,11 @@ pub(super) fn supported_encrypted_vote(
     {
         return None;
     }
-    (wa::Message {
+    (whatsapp_rust::waproto::proto!(wa::Message {
         poll_update_message: message.poll_update_message.clone(),
         message_context_info: message.message_context_info.clone(),
         ..Default::default()
-    }
+    })
     .encode_to_vec()
         == message.encode_to_vec())
     .then_some(update)
@@ -1468,11 +1329,11 @@ pub(super) fn supported_encrypted_vote(
 pub(super) fn supported_protocol(message: &wa::Message) -> Option<&wa::message::ProtocolMessage> {
     use wa::message::protocol_message::Type;
     let protocol = message.protocol_message.as_option()?;
-    let mut only = wa::message::ProtocolMessage {
+    let mut only = whatsapp_rust::waproto::proto!(wa::message::ProtocolMessage {
         r#type: protocol.r#type,
         key: protocol.key.clone(),
         ..Default::default()
-    };
+    });
     match protocol.r#type? {
         Type::MESSAGE_EDIT => {
             let edited = protocol.edited_message.as_option()?;
@@ -1493,11 +1354,11 @@ pub(super) fn supported_protocol(message: &wa::Message) -> Option<&wa::message::
         _ => return None,
     }
     (protocol.encode_to_vec() == only.encode_to_vec()
-        && wa::Message {
+        && whatsapp_rust::waproto::proto!(wa::Message {
             protocol_message: message.protocol_message.clone(),
             message_context_info: message.message_context_info.clone(),
             ..Default::default()
-        }
+        })
         .encode_to_vec()
             == message.encode_to_vec())
     .then_some(protocol)
@@ -1507,10 +1368,10 @@ pub(crate) fn supports_text(raw: &[u8], message: &wa::Message, status: bool) -> 
     if status {
         return false;
     }
-    let mut supported = wa::Message {
+    let mut supported = whatsapp_rust::waproto::proto!(wa::Message {
         message_context_info: message.message_context_info.clone(),
         ..Default::default()
-    };
+    });
     let text = if let Some(text) = message.conversation.as_deref() {
         supported.conversation = message.conversation.clone();
         Some(text)
@@ -1534,11 +1395,11 @@ mod wake_during_full_scan_tests {
         scan.cursor = Some(("page-1".into(), "cursor".into()));
         scan.more_pages = true;
         assert!(!scan.begin_pass(true));
-        assert!(!scan.newest_page_only);
+        assert!(!scan.newest_first);
         assert!(!scan.done);
         assert_eq!(scan.snapshot, Some(1));
         scan.finish_pass();
         assert!(scan.begin_pass(true));
-        assert!(scan.newest_page_only);
+        assert!(scan.newest_first);
     }
 }

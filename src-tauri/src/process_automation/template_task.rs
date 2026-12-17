@@ -69,7 +69,9 @@ pub async fn execute_template_task(
             Ok(String::new())
         })
         .await
-        .map_err(|error| format!("[template_task] node {node_iri} failed to write outputProperty: {error}"))?;
+        .map_err(|error| {
+            format!("[template_task] node {node_iri} failed to write outputProperty: {error}")
+        })?;
 
     Ok(resolved)
 }
@@ -99,14 +101,19 @@ mod tests {
         let mut conn = crate::eavto::test_helpers::setup_test_db();
         write_template_output(&mut conn, "test:control", "test:output", "rendered").unwrap();
         assert_eq!(
-            get_literal_property(&conn, "test:control", "test:output").unwrap().as_deref(),
+            get_literal_property(&conn, "test:control", "test:output")
+                .unwrap()
+                .as_deref(),
             Some("rendered")
         );
         conn.execute_batch("PRAGMA query_only = ON").unwrap();
-        let error = write_template_output(&mut conn, "test:control", "test:output", "replacement").unwrap_err();
+        let error = write_template_output(&mut conn, "test:control", "test:output", "replacement")
+            .unwrap_err();
         assert!(!error.is_empty());
         assert_eq!(
-            get_literal_property(&conn, "test:control", "test:output").unwrap().as_deref(),
+            get_literal_property(&conn, "test:control", "test:output")
+                .unwrap()
+                .as_deref(),
             Some("rendered")
         );
     }

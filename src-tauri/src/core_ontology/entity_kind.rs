@@ -91,23 +91,52 @@ mod tests {
         let type_fact = |subject: &str, value: &str| {
             Triple::new(subject, "rdf:type", Object::Iri(value.into()))
         };
-        let fact = Triple::new("test:retired", "rdfs:label", Object::Literal {
-            value: "retired".into(), datatype: None, language: None,
-        });
+        let fact = Triple::new(
+            "test:retired",
+            "rdfs:label",
+            Object::Literal {
+                value: "retired".into(),
+                datatype: None,
+                language: None,
+            },
+        );
         let mut records = vec![
             fact.clone(),
             type_fact("test:class", "test:Ordinary"),
             type_fact("test:class", "owl:Class"),
             type_fact("test:rdfs", "rdfs:Class"),
             type_fact("owl:Thing", "test:Ordinary"),
-            Triple::new("test:reference", "test:link", Object::Iri("test:retired".into())),
-            Triple::new("test:literal-type", "rdf:type", Object::Literal {
-                value: "owl:Class".into(), datatype: None, language: None,
-            }),
+            Triple::new(
+                "test:reference",
+                "test:link",
+                Object::Iri("test:retired".into()),
+            ),
+            Triple::new(
+                "test:literal-type",
+                "rdf:type",
+                Object::Literal {
+                    value: "owl:Class".into(),
+                    datatype: None,
+                    language: None,
+                },
+            ),
         ];
-        let mut iris = vec!["test:retired", "test:reference", "test:missing", "test:class", "test:rdfs",
-            "test:literal-type", "owl:Thing", "rdfs:Class", "rdfs:Resource", "owl:Class", "test:class"]
-            .into_iter().map(String::from).collect::<Vec<_>>();
+        let mut iris = vec![
+            "test:retired",
+            "test:reference",
+            "test:missing",
+            "test:class",
+            "test:rdfs",
+            "test:literal-type",
+            "owl:Thing",
+            "rdfs:Class",
+            "rdfs:Resource",
+            "owl:Class",
+            "test:class",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>();
         for i in 0..320 {
             let iri = format!("test:instance-{i}");
             records.push(type_fact(&iri, "test:Ordinary"));
@@ -117,15 +146,26 @@ mod tests {
         store::retract_triples(&mut conn, &[fact], "test").unwrap();
         crate::owl::with_read_snapshot(&conn, |conn, _| {
             let started = std::time::Instant::now();
-            let point = iris.iter().filter_map(|iri| resolve_entity_kind(conn, iri).unwrap().map(|kind| (iri.clone(), kind))).collect();
+            let point = iris
+                .iter()
+                .filter_map(|iri| {
+                    resolve_entity_kind(conn, iri)
+                        .unwrap()
+                        .map(|kind| (iri.clone(), kind))
+                })
+                .collect();
             let point_us = started.elapsed().as_micros();
             let started = std::time::Instant::now();
             let batch = resolve_entity_kinds(conn, &iris).unwrap();
             let batch_us = started.elapsed().as_micros();
             assert_eq!(batch, point);
-            eprintln!("entity_kind_equivalence subjects={} point_us={point_us} batch_us={batch_us}", iris.len());
+            eprintln!(
+                "entity_kind_equivalence subjects={} point_us={point_us} batch_us={batch_us}",
+                iris.len()
+            );
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
     }
 
     #[test]

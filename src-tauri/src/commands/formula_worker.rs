@@ -334,11 +334,17 @@ impl FormulaWorker {
                         correlations,
                         barrier_ids,
                         generation,
+                    } => (job, generation, 0, correlations, barrier_ids),
+                    WorkerCommand::Retry {
+                        job,
+                        generation,
+                        attempt,
                     } => {
-                        (job, generation, 0, correlations, barrier_ids)
-                    }
-                    WorkerCommand::Retry { job, generation, attempt } => {
-                        let key = (job.property_iri.clone(), job.instance_iri.clone(), generation);
+                        let key = (
+                            job.property_iri.clone(),
+                            job.instance_iri.clone(),
+                            generation,
+                        );
                         let subscribers = app
                             .try_state::<FormulaWorker>()
                             .map(|worker| {
@@ -358,7 +364,11 @@ impl FormulaWorker {
                         )
                     }
                 };
-                let key = (job.property_iri.clone(), job.instance_iri.clone(), generation);
+                let key = (
+                    job.property_iri.clone(),
+                    job.instance_iri.clone(),
+                    generation,
+                );
                 let Some(worker) = app.try_state::<FormulaWorker>() else {
                     continue;
                 };
@@ -382,7 +392,9 @@ impl FormulaWorker {
                 match result {
                     Ok(()) if subscribers.rerun_requested => {
                         let barriers = subscribers.barrier_ids.iter().copied().collect::<Vec<_>>();
-                        if let Err(error) = worker.enqueue(job, subscribers.correlations, barriers.clone()) {
+                        if let Err(error) =
+                            worker.enqueue(job, subscribers.correlations, barriers.clone())
+                        {
                             fail_barriers(&app, &barriers, MaterializationTerminal::Failed(error));
                         }
                     }
@@ -798,7 +810,11 @@ fn schedule_formula_retry<R: Runtime + 'static>(
     generation: u64,
     attempt: u32,
 ) {
-    let key = (job.property_iri.clone(), job.instance_iri.clone(), generation);
+    let key = (
+        job.property_iri.clone(),
+        job.instance_iri.clone(),
+        generation,
+    );
     let Some(worker) = app.try_state::<FormulaWorker>() else {
         return;
     };
@@ -1751,9 +1767,9 @@ async fn process_job<R: Runtime>(
             source_update_id: None,
             source_tx: None,
             startup_batch_id: job.startup_batch_id.clone(),
-    startup_total_work: job.startup_total_work,
+            startup_total_work: job.startup_total_work,
             startup_batch_terminal: None,
-},
+        },
         correlations,
     );
     let class_iri = if job.class_iri.is_empty() {
@@ -1799,9 +1815,9 @@ async fn process_job<R: Runtime>(
             source_update_id: None,
             source_tx: None,
             startup_batch_id: job.startup_batch_id.clone(),
-    startup_total_work: job.startup_total_work,
+            startup_total_work: job.startup_total_work,
             startup_batch_terminal: None,
-},
+        },
         correlations,
     );
     let mut class_wide_dependents_seen = HashSet::new();
@@ -1896,8 +1912,10 @@ async fn process_job<R: Runtime>(
                     let evaluation = executor
                         .read(move |conn| {
                             crate::owl::with_read_snapshot(conn, |conn, snapshot_tx| {
-                                let dependencies = formula_dependency_keys(conn, &instance, &property);
-                                let value = evaluate_formula_for_instance(conn, &instance, &property);
+                                let dependencies =
+                                    formula_dependency_keys(conn, &instance, &property);
+                                let value =
+                                    evaluate_formula_for_instance(conn, &instance, &property);
                                 Ok((snapshot_tx, value, dependencies))
                             })
                         })
@@ -1905,15 +1923,19 @@ async fn process_job<R: Runtime>(
                         .map_err(MaterializationTerminal::Failed)?;
                     let source_snapshot_tx = evaluation.0;
                     let write = match evaluation.1 {
-                        Ok(candidate_value) => crate::core_ontology::materialization::append_formula_result_if_fresh(
-                            executor,
-                            instance_iri.clone(),
-                            job.property_iri.clone(),
-                            candidate_value.clone(),
-                            computed.0.clone(),
-                            source_snapshot_tx,
-                            evaluation.2,
-                        ).await.map(|_| candidate_value),
+                        Ok(candidate_value) => {
+                            crate::core_ontology::materialization::append_formula_result_if_fresh(
+                                executor,
+                                instance_iri.clone(),
+                                job.property_iri.clone(),
+                                candidate_value.clone(),
+                                computed.0.clone(),
+                                source_snapshot_tx,
+                                evaluation.2,
+                            )
+                            .await
+                            .map(|_| candidate_value)
+                        }
                         Err(error) if is_missing_formula_input(&error) => {
                             waiting_for_input = true;
                             crate::core_ontology::materialization::append_formula_waiting_if_fresh(
@@ -1922,7 +1944,9 @@ async fn process_job<R: Runtime>(
                                 job.property_iri.clone(),
                                 source_snapshot_tx,
                                 evaluation.2,
-                            ).await.map(|_| String::new())
+                            )
+                            .await
+                            .map(|_| String::new())
                         }
                         Err(error) => return Err(MaterializationTerminal::Failed(error)),
                     };
@@ -1931,7 +1955,9 @@ async fn process_job<R: Runtime>(
                             committed = true;
                             break;
                         }
-                        Err(error) if error.starts_with("calculated-property snapshot conflict") => {
+                        Err(error)
+                            if error.starts_with("calculated-property snapshot conflict") =>
+                        {
                             last_conflict = error;
                             tokio::task::yield_now().await;
                         }
@@ -1939,11 +1965,13 @@ async fn process_job<R: Runtime>(
                     }
                 }
                 if !committed {
-                    return Err(MaterializationTerminal::Failed(if last_conflict.is_empty() {
-                        "formula could not obtain a stable source snapshot".into()
-                    } else {
-                        format!("formula remained contended after retries: {last_conflict}")
-                    }));
+                    return Err(MaterializationTerminal::Failed(
+                        if last_conflict.is_empty() {
+                            "formula could not obtain a stable source snapshot".into()
+                        } else {
+                            format!("formula remained contended after retries: {last_conflict}")
+                        },
+                    ));
                 }
                 if waiting_for_input {
                     // The explicit materialization marker is the checkpoint.
@@ -1991,7 +2019,7 @@ async fn process_job<R: Runtime>(
                 instance_iri: dependent.instance_iri,
                 startup_batch_id: job.startup_batch_id.clone(),
                 startup_total_work: None,
-};
+            };
             let worker = app.try_state::<FormulaWorker>().ok_or_else(|| {
                 MaterializationTerminal::Failed(
                     "formula worker state disappeared while queuing dependent work".to_string(),
@@ -2019,9 +2047,9 @@ async fn process_job<R: Runtime>(
                     source_update_id: None,
                     source_tx: None,
                     startup_batch_id: job.startup_batch_id.clone(),
-    startup_total_work: job.startup_total_work,
-            startup_batch_terminal: None,
-},
+                    startup_total_work: job.startup_total_work,
+                    startup_batch_terminal: None,
+                },
                 correlations,
             );
         }
@@ -2119,13 +2147,12 @@ fn formula_dependency_keys(
             for reference in foundation_core::owl::formula::extract_references(&formula) {
                 dependencies.insert((Some(instance_iri.to_string()), reference.clone()));
                 dependencies.insert((Some(reference.clone()), "rdfs:range".into()));
-                let referenced_formula = crate::owl::query_by_entity_predicate(
-                    conn,
-                    &reference,
-                    "foundation:formula",
-                )
-                .ok()
-                .and_then(|result| result.triples.into_iter().max_by_key(|triple| triple.tx));
+                let referenced_formula =
+                    crate::owl::query_by_entity_predicate(conn, &reference, "foundation:formula")
+                        .ok()
+                        .and_then(|result| {
+                            result.triples.into_iter().max_by_key(|triple| triple.tx)
+                        });
                 if referenced_formula.is_some() {
                     pending.push(reference.clone());
                 } else if let Some(aggregation) = crate::owl::query_by_entity_predicate(
@@ -2138,9 +2165,15 @@ fn formula_dependency_keys(
                 .and_then(|triple| triple.object.as_literal())
                 {
                     dependencies.insert((Some(reference.clone()), "foundation:aggregation".into()));
-                    if let Ok(call) = foundation_core::owl::aggregation::parse_aggregation_call(&aggregation) {
+                    if let Ok(call) =
+                        foundation_core::owl::aggregation::parse_aggregation_call(&aggregation)
+                    {
                         dependencies.insert((None, call.source_prop));
-                        dependencies.extend(call.filters.into_iter().map(|filter| (None, filter.property_iri)));
+                        dependencies.extend(
+                            call.filters
+                                .into_iter()
+                                .map(|filter| (None, filter.property_iri)),
+                        );
                     }
                 }
             }
@@ -2187,11 +2220,7 @@ fn formula_output_exists(conn: &Connection, instance_iri: &str, property_iri: &s
 }
 
 #[cfg(test)]
-fn formula_needs_startup_recalc(
-    conn: &Connection,
-    instance_iri: &str,
-    property_iri: &str,
-) -> bool {
+fn formula_needs_startup_recalc(conn: &Connection, instance_iri: &str, property_iri: &str) -> bool {
     if !formula_output_exists(conn, instance_iri, property_iri) {
         return true;
     }
@@ -2340,8 +2369,8 @@ pub async fn cancel_and_create_property_job(
                 class_label,
                 instance_iri: None,
                 startup_batch_id: None,
-    startup_total_work: None
-})
+                startup_total_work: None,
+            })
         })
         .await?;
     Ok(job)
@@ -2479,8 +2508,8 @@ fn collect_reverse_aggregation_recalc_jobs(
                 class_label: Some(class_label.clone()),
                 instance_iri: Some(parent_iri.clone()),
                 startup_batch_id: None,
-    startup_total_work: None
-});
+                startup_total_work: None,
+            });
         }
     }
 
@@ -2529,8 +2558,8 @@ fn collect_clock_dependent_recalc_jobs(conn: &Connection) -> Vec<NewFormulaRecal
             class_label: Some(fetch_label(conn, &class_iri)),
             instance_iri: None,
             startup_batch_id: None,
-    startup_total_work: None
-});
+            startup_total_work: None,
+        });
     }
 
     jobs
@@ -2630,8 +2659,8 @@ fn collect_class_calculated_recalc_jobs(
                 class_label: Some(class_label),
                 instance_iri: Some(instance_iri.to_string()),
                 startup_batch_id: None,
-    startup_total_work: None
-});
+                startup_total_work: None,
+            });
         }
     }
 
@@ -2842,8 +2871,8 @@ async fn create_instance_recalc_jobs_with_snapshots(
                     class_label: intent.class_label,
                     instance_iri: intent.instance_iri,
                     startup_batch_id: None,
-    startup_total_work: None
-})
+                    startup_total_work: None,
+                })
                 .collect::<Vec<_>>();
             Ok(jobs)
         })
@@ -2881,7 +2910,9 @@ struct StartupMaterializationMarker {
     source_snapshot_tx: i64,
 }
 
-fn startup_calculated_properties(conn: &Connection) -> Result<Vec<StartupCalculatedProperty>, String> {
+fn startup_calculated_properties(
+    conn: &Connection,
+) -> Result<Vec<StartupCalculatedProperty>, String> {
     let mut calculated = HashSet::new();
     for predicate in ["foundation:formula", "foundation:aggregation"] {
         calculated.extend(
@@ -2934,20 +2965,23 @@ fn startup_missing_jobs_page(
     // The finder internally computes a total for pagination. We deliberately
     // ignore it: discovery is a stream, and the UI uses an indeterminate state
     // until the bounded scan finishes.
-    let (instances, _) = foundation_core::owl::Individual::find_by_class_and_properties_with_options(
-        conn,
-        domain,
-        &[filter],
-        false,
-        STARTUP_RECALC_PAGE_SIZE,
-        0,
-        None,
-    )
-    .map_err(|error| error.to_string())?;
+    let (instances, _) =
+        foundation_core::owl::Individual::find_by_class_and_properties_with_options(
+            conn,
+            domain,
+            &[filter],
+            false,
+            STARTUP_RECALC_PAGE_SIZE,
+            0,
+            None,
+        )
+        .map_err(|error| error.to_string())?;
     let now = now_millis();
     Ok(instances
         .into_iter()
-        .filter(|instance_iri| !formula_is_waiting_without_new_inputs(conn, instance_iri, &property.property_iri))
+        .filter(|instance_iri| {
+            !formula_is_waiting_without_new_inputs(conn, instance_iri, &property.property_iri)
+        })
         .map(|instance_iri| NewFormulaRecalcJob {
             id: format!(
                 "startup_{now}_{}_{}",
@@ -3041,19 +3075,20 @@ fn startup_stale_jobs_page(
         &property.property_iri,
         "=",
     );
-    let (marker_iris, _) = foundation_core::owl::Individual::find_by_class_and_properties_with_options(
-        conn,
-        "foundation:CalculatedValueMaterialization",
-        &[property_filter],
-        false,
-        STARTUP_RECALC_PAGE_SIZE,
-        offset,
-        Some(&SortSpec {
-            property_iri: "foundation:materializationSubject".into(),
-            direction: SortDirection::Asc,
-        }),
-    )
-    .map_err(|error| error.to_string())?;
+    let (marker_iris, _) =
+        foundation_core::owl::Individual::find_by_class_and_properties_with_options(
+            conn,
+            "foundation:CalculatedValueMaterialization",
+            &[property_filter],
+            false,
+            STARTUP_RECALC_PAGE_SIZE,
+            offset,
+            Some(&SortSpec {
+                property_iri: "foundation:materializationSubject".into(),
+                direction: SortDirection::Asc,
+            }),
+        )
+        .map_err(|error| error.to_string())?;
     if marker_iris.is_empty() {
         return Ok((Vec::new(), 0));
     }
@@ -3062,19 +3097,15 @@ fn startup_stale_jobs_page(
     let scanned_count = marker_iris.len();
     let mut markers = Vec::with_capacity(scanned_count);
     for marker_iri in marker_iris {
-        let Some(instance_iri) = read_marker_iri(
-            conn,
-            &marker_iri,
-            "foundation:materializationSubject",
-        ) else {
+        let Some(instance_iri) =
+            read_marker_iri(conn, &marker_iri, "foundation:materializationSubject")
+        else {
             continue;
         };
-        let Some(source_snapshot_tx) = read_marker_value(
-            conn,
-            &marker_iri,
-            "foundation:sourceSnapshotTx",
-        )
-        .and_then(|value| value.parse::<i64>().ok()) else {
+        let Some(source_snapshot_tx) =
+            read_marker_value(conn, &marker_iri, "foundation:sourceSnapshotTx")
+                .and_then(|value| value.parse::<i64>().ok())
+        else {
             // A malformed/incomplete provenance row is not sufficient grounds
             // to mass-recompute the legacy value.
             continue;
@@ -3093,7 +3124,13 @@ fn startup_stale_jobs_page(
         .map(|marker| {
             formula_startup_dependencies(conn, &marker.instance_iri, &property.property_iri)
                 .into_iter()
-                .map(|dependency| (marker.instance_iri.clone(), marker.source_snapshot_tx, dependency))
+                .map(|dependency| {
+                    (
+                        marker.instance_iri.clone(),
+                        marker.source_snapshot_tx,
+                        dependency,
+                    )
+                })
                 .collect::<Vec<_>>()
         })
         .flatten()
@@ -3130,7 +3167,9 @@ fn startup_stale_jobs_page(
                 for (instance, source_tx, (subject, dependency_predicate)) in &dependencies {
                     if *source_tx < change.cursor.tx
                         && dependency_predicate == &change.cursor.predicate
-                        && subject.as_deref().is_none_or(|expected| expected == change.cursor.subject)
+                        && subject
+                            .as_deref()
+                            .is_none_or(|expected| expected == change.cursor.subject)
                     {
                         stale_instances.insert(instance.clone());
                     }
@@ -3506,12 +3545,18 @@ mod tests {
 
     #[test]
     fn transient_database_classifier_does_not_retry_semantic_formula_errors() {
-        assert!(super::transient_database_error("unable to open database file"));
-        assert!(super::transient_database_error("SQLite_BUSY: database is locked"));
+        assert!(super::transient_database_error(
+            "unable to open database file"
+        ));
+        assert!(super::transient_database_error(
+            "SQLite_BUSY: database is locked"
+        ));
         assert!(!super::transient_database_error(
             "Missing value for {{foundation:stepFinishedAt}}"
         ));
-        assert!(!super::transient_database_error("Property has no formula or aggregation"));
+        assert!(!super::transient_database_error(
+            "Property has no formula or aggregation"
+        ));
     }
 
     #[test]
@@ -3664,8 +3709,8 @@ mod tests {
             class_label: Some("Account".into()),
             instance_iri: Some("foundation:Account_1".into()),
             startup_batch_id: None,
-    startup_total_work: None
-};
+            startup_total_work: None,
+        };
         worker.enqueue(make_job(), vec![], vec![1]).unwrap();
         worker.enqueue(make_job(), vec![], vec![2]).unwrap();
 
@@ -3710,8 +3755,8 @@ mod tests {
             class_label: None,
             instance_iri: None,
             startup_batch_id: None,
-    startup_total_work: None
-};
+            startup_total_work: None,
+        };
         for index in 0..1024 {
             worker
                 .enqueue_waiting_for_capacity(make_job(index), vec![], vec![1])
@@ -3763,8 +3808,8 @@ mod tests {
             class_label: None,
             instance_iri: Some(format!("test:instance-{index}")),
             startup_batch_id: None,
-    startup_total_work: None
-};
+            startup_total_work: None,
+        };
         for index in 0..FORMULA_WORKER_PENDING_CAPACITY + 1 {
             worker.enqueue(make_job(index), vec![], vec![]).unwrap();
         }
@@ -3805,8 +3850,8 @@ mod tests {
             class_label: None,
             instance_iri: Some("test:instance".into()),
             startup_batch_id: None,
-    startup_total_work: None
-};
+            startup_total_work: None,
+        };
 
         worker.enqueue(make_job("first"), vec![], vec![1]).unwrap();
         worker
@@ -3897,8 +3942,8 @@ mod tests {
             class_label: None,
             instance_iri: None,
             startup_batch_id: None,
-    startup_total_work: None
-};
+            startup_total_work: None,
+        };
         worker.enqueue(make_job(), vec![], vec![]).unwrap();
         assert!(worker.is_generation_current("foundation:total", 0));
         worker.cancel_property("foundation:total");
@@ -3961,29 +4006,69 @@ mod tests {
         let conn = setup_test_db();
         let instance = "test:instance";
         let property = "test:computed";
-        triple(&conn, property, "foundation:formula", None, Some("{{test:input}} * 2"));
+        triple(
+            &conn,
+            property,
+            "foundation:formula",
+            None,
+            Some("{{test:input}} * 2"),
+        );
         triple(&conn, property, "rdfs:domain", Some("test:Class"), None);
         triple(&conn, instance, "rdf:type", Some("test:Class"), None);
 
-        assert!(formula_needs_startup_recalc(&conn, instance, property), "missing outputs are eligible");
+        assert!(
+            formula_needs_startup_recalc(&conn, instance, property),
+            "missing outputs are eligible"
+        );
         triple(&conn, instance, property, None, Some("10"));
-        assert!(!formula_needs_startup_recalc(&conn, instance, property), "legacy results without provenance stay unchanged");
+        assert!(
+            !formula_needs_startup_recalc(&conn, instance, property),
+            "legacy results without provenance stay unchanged"
+        );
 
-        let record = crate::core_ontology::materialization::formula_materialization_iri(instance, property);
-        triple(&conn, &record, "rdf:type", Some("foundation:CalculatedValueMaterialization"), None);
-        triple(&conn, &record, "foundation:materializationSubject", Some(instance), None);
-        triple(&conn, &record, "foundation:materializationProperty", Some(property), None);
+        let record =
+            crate::core_ontology::materialization::formula_materialization_iri(instance, property);
+        triple(
+            &conn,
+            &record,
+            "rdf:type",
+            Some("foundation:CalculatedValueMaterialization"),
+            None,
+        );
+        triple(
+            &conn,
+            &record,
+            "foundation:materializationSubject",
+            Some(instance),
+            None,
+        );
+        triple(
+            &conn,
+            &record,
+            "foundation:materializationProperty",
+            Some(property),
+            None,
+        );
         conn.execute(
             "INSERT INTO triples (subject,predicate,object_value,object_type,object_datatype,tx) VALUES (?1,'foundation:sourceSnapshotTx','0','literal','xsd:integer',0)",
             [&record],
         ).unwrap();
-        assert!(!formula_needs_startup_recalc(&conn, instance, property), "unchanged stamped values are skipped");
+        assert!(
+            !formula_needs_startup_recalc(&conn, instance, property),
+            "unchanged stamped values are skipped"
+        );
 
         insert_test_fact(&conn, 1, instance, "test:input", "5", false);
-        assert!(formula_needs_startup_recalc(&conn, instance, property), "a dependency addition after the source snapshot invalidates the result");
+        assert!(
+            formula_needs_startup_recalc(&conn, instance, property),
+            "a dependency addition after the source snapshot invalidates the result"
+        );
 
         insert_test_fact(&conn, 2, instance, "test:input", "5", true);
-        assert!(formula_needs_startup_recalc(&conn, instance, property), "a later retraction invalidates the result");
+        assert!(
+            formula_needs_startup_recalc(&conn, instance, property),
+            "a later retraction invalidates the result"
+        );
     }
 
     #[test]
@@ -3991,39 +4076,90 @@ mod tests {
         let conn = setup_test_db();
         let instance = "test:instance";
         let property = "test:computed";
-        triple(&conn, property, "foundation:formula", None, Some("{{test:input}} * 2"));
+        triple(
+            &conn,
+            property,
+            "foundation:formula",
+            None,
+            Some("{{test:input}} * 2"),
+        );
         triple(&conn, property, "rdfs:domain", Some("test:Class"), None);
         triple(&conn, instance, "rdf:type", Some("test:Class"), None);
-        let marker = crate::core_ontology::materialization::formula_materialization_iri(instance, property);
-        triple(&conn, &marker, "foundation:materializationState", None, Some("awaiting_input"));
+        let marker =
+            crate::core_ontology::materialization::formula_materialization_iri(instance, property);
+        triple(
+            &conn,
+            &marker,
+            "foundation:materializationState",
+            None,
+            Some("awaiting_input"),
+        );
         conn.execute(
             "INSERT INTO triples (subject,predicate,object_value,object_type,object_datatype,tx) VALUES (?1,'foundation:sourceSnapshotTx','0','literal','xsd:integer',0)",
             [&marker],
         ).unwrap();
-        assert!(formula_is_waiting_without_new_inputs(&conn, instance, property));
+        assert!(formula_is_waiting_without_new_inputs(
+            &conn, instance, property
+        ));
         insert_test_fact(&conn, 1, instance, "test:input", "8", false);
-        assert!(!formula_is_waiting_without_new_inputs(&conn, instance, property));
+        assert!(!formula_is_waiting_without_new_inputs(
+            &conn, instance, property
+        ));
     }
 
     #[test]
     fn startup_stale_marker_replay_finds_retracted_dependency_changes() {
         let conn = setup_test_db();
-        conn.execute_batch("CREATE INDEX idx_tx ON triples(tx)").unwrap();
+        conn.execute_batch("CREATE INDEX idx_tx ON triples(tx)")
+            .unwrap();
         let instance = "test:instance";
         let property = StartupCalculatedProperty {
             property_iri: "test:computed".into(),
             domains: vec!["test:Class".into()],
             property_label: "Computed".into(),
         };
-        triple(&conn, &property.property_iri, "foundation:formula", None, Some("{{test:input}} * 2"));
-        triple(&conn, &property.property_iri, "rdfs:domain", Some("test:Class"), None);
+        triple(
+            &conn,
+            &property.property_iri,
+            "foundation:formula",
+            None,
+            Some("{{test:input}} * 2"),
+        );
+        triple(
+            &conn,
+            &property.property_iri,
+            "rdfs:domain",
+            Some("test:Class"),
+            None,
+        );
         triple(&conn, instance, "rdf:type", Some("test:Class"), None);
         triple(&conn, instance, &property.property_iri, None, Some("10"));
 
-        let marker = crate::core_ontology::materialization::formula_materialization_iri(instance, &property.property_iri);
-        triple(&conn, &marker, "rdf:type", Some("foundation:CalculatedValueMaterialization"), None);
-        triple(&conn, &marker, "foundation:materializationSubject", Some(instance), None);
-        triple(&conn, &marker, "foundation:materializationProperty", Some(&property.property_iri), None);
+        let marker = crate::core_ontology::materialization::formula_materialization_iri(
+            instance,
+            &property.property_iri,
+        );
+        triple(
+            &conn,
+            &marker,
+            "rdf:type",
+            Some("foundation:CalculatedValueMaterialization"),
+            None,
+        );
+        triple(
+            &conn,
+            &marker,
+            "foundation:materializationSubject",
+            Some(instance),
+            None,
+        );
+        triple(
+            &conn,
+            &marker,
+            "foundation:materializationProperty",
+            Some(&property.property_iri),
+            None,
+        );
         conn.execute(
             "INSERT INTO triples (subject,predicate,object_value,object_type,object_datatype,tx) VALUES (?1,'foundation:sourceSnapshotTx','0','literal','xsd:integer',0)",
             [&marker],
@@ -4236,7 +4372,7 @@ mod tests {
             startup_batch_id: None,
             startup_total_work: None,
             startup_batch_terminal: None,
-};
+        };
         let payload = serde_json::to_value(event).unwrap();
 
         assert_eq!(payload["sourceEntityIri"], "foundation:Conversation_1");
@@ -4263,7 +4399,7 @@ mod tests {
             startup_batch_id: None,
             startup_total_work: None,
             startup_batch_terminal: None,
-};
+        };
         let payload = serde_json::to_value(event).unwrap();
         assert!(payload.get("percent").is_none());
         assert_eq!(payload["status"], "failed");
@@ -4293,11 +4429,16 @@ mod tests {
         };
         worker.cancel_property("test:total");
         app.manage(worker);
-        let job = cancel_and_create_property_job(&executor, "test:total").await.unwrap();
+        let job = cancel_and_create_property_job(&executor, "test:total")
+            .await
+            .unwrap();
         let result = process_job(app.handle(), &executor, &job, 0, &[], &[1]).await;
         let terminal = result.expect_err("cancelled job must not complete");
         fail_barriers(app.handle(), &[1], terminal);
-        assert!(matches!(receiver.await.unwrap(), Err(MaterializationTerminal::Cancelled(_))));
+        assert!(matches!(
+            receiver.await.unwrap(),
+            Err(MaterializationTerminal::Cancelled(_))
+        ));
     }
 
     #[tokio::test]

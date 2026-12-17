@@ -2693,7 +2693,10 @@ mod property_presentation_tests {
             use crate::core_ontology::property_configuration::property_presentation;
             let mut expected_properties = make_rows(&forward, 24);
             let mut expected_backlinks = make_rows(&inverse, 297);
-            for row in expected_properties.iter_mut().chain(&mut expected_backlinks) {
+            for row in expected_properties
+                .iter_mut()
+                .chain(&mut expected_backlinks)
+            {
                 let presentation = property_presentation(conn, &row.property).unwrap();
                 row.presentation = presentation.mode;
                 row.language = presentation.language;

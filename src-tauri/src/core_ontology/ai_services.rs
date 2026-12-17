@@ -74,7 +74,9 @@ fn ensure_local_gemma_12b(conn: &mut Connection) -> Result<(), String> {
     };
     let Some(service) = model.properties.iter().find_map(|(predicate, value)| {
         if predicate == "foundation:offeredBy" {
-            if let Object::Iri(iri) = value { return Some(iri.clone()); }
+            if let Object::Iri(iri) = value {
+                return Some(iri.clone());
+            }
         }
         None
     }) else {
@@ -85,15 +87,32 @@ fn ensure_local_gemma_12b(conn: &mut Connection) -> Result<(), String> {
         let iri = "foundation:AIModel_Gemma4_12B_Instruct";
         let model = Individual::new(iri);
         if !Individual::exists(conn, iri).map_err(|error| error.to_string())? {
-            model.assert_without_icon(conn, "foundation:AIModel", "Gemma 4 12B Instruct (Q4_K_M)", "core_ontology_sync")
+            model
+                .assert_without_icon(
+                    conn,
+                    "foundation:AIModel",
+                    "Gemma 4 12B Instruct (Q4_K_M)",
+                    "core_ontology_sync",
+                )
                 .map_err(|error| error.to_string())?;
         }
         for (property, value) in [
-            ("foundation:hasStatus", Object::Iri("foundation:Completed".to_string())),
-            ("foundation:modelIdentifier", Object::Literal { value: identifier.to_string(), datatype: Some("xsd:string".to_string()), language: None }),
+            (
+                "foundation:hasStatus",
+                Object::Iri("foundation:Completed".to_string()),
+            ),
+            (
+                "foundation:modelIdentifier",
+                Object::Literal {
+                    value: identifier.to_string(),
+                    datatype: Some("xsd:string".to_string()),
+                    language: None,
+                },
+            ),
             ("foundation:offeredBy", Object::Iri(service)),
         ] {
-            model.add_property(conn, property, vec![value], "core_ontology_sync")
+            model
+                .add_property(conn, property, vec![value], "core_ontology_sync")
                 .map_err(|error| error.to_string())?;
         }
         Ok(())

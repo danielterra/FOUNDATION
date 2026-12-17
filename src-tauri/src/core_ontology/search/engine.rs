@@ -328,7 +328,11 @@ pub(super) fn search_global(
 ) -> Result<(Vec<SearchResult>, usize)> {
     use crate::eavto::query;
 
-    let index_ready = candidates.as_ref().map_or_else(crate::search::is_initialized, |prepared| prepared.0.is_some());
+    let index_ready = candidates
+        .as_ref()
+        .map_or_else(crate::search::is_initialized, |prepared| {
+            prepared.0.is_some()
+        });
     if !index_ready {
         return search_global_sql_fallback(conn, tokens, entity_type_filter, limit, offset);
     }
@@ -388,7 +392,11 @@ pub(super) fn search_global(
 
     let iris = match candidates {
         Some(prepared) => prepared.0.unwrap_or_default(),
-        None => crate::search::search(&tokens.join(" "), class_iri, text_candidate_limit(limit, offset)),
+        None => crate::search::search(
+            &tokens.join(" "),
+            class_iri,
+            text_candidate_limit(limit, offset),
+        ),
     };
 
     if iris.is_empty() {
@@ -414,10 +422,17 @@ pub(super) fn search_global(
             entity_type_matches(type_iri, entity_type_filter).then_some((iri, score))
         })
         .collect();
-    filtered.sort_by(|(left, left_score), (right, right_score)| right_score.cmp(left_score).then_with(|| left.cmp(right)));
+    filtered.sort_by(|(left, left_score), (right, right_score)| {
+        right_score.cmp(left_score).then_with(|| left.cmp(right))
+    });
 
     let total = filtered.len();
-    let page: Vec<&String> = filtered.into_iter().skip(offset).take(limit).map(|(iri, _)| iri).collect();
+    let page: Vec<&String> = filtered
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|(iri, _)| iri)
+        .collect();
 
     let results: Vec<SearchResult> = page
         .iter()

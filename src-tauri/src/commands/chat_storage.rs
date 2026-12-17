@@ -1870,9 +1870,7 @@ fn repair_missing_tool_result_pairs(messages: &mut Vec<AIConversationMessage>) -
             .content
             .iter()
             .filter_map(|block| match block {
-                ContentBlock::ToolUse { id, name, .. }
-                    if !id.is_empty() =>
-                {
+                ContentBlock::ToolUse { id, name, .. } if !id.is_empty() => {
                     Some((id.clone(), name != "ask_question"))
                 }
                 _ => None,
@@ -1928,10 +1926,8 @@ fn repair_missing_tool_result_pairs(messages: &mut Vec<AIConversationMessage>) -
             .collect();
 
         if message.role == "user" {
-            let expected: std::collections::HashSet<&str> = previous_calls
-                .iter()
-                .map(|(id, _)| id.as_str())
-                .collect();
+            let expected: std::collections::HashSet<&str> =
+                previous_calls.iter().map(|(id, _)| id.as_str()).collect();
             message.content.retain(|block| match block {
                 ContentBlock::ToolResult { tool_use_id, .. } => {
                     expected.contains(tool_use_id.as_str())
@@ -1944,9 +1940,7 @@ fn repair_missing_tool_result_pairs(messages: &mut Vec<AIConversationMessage>) -
                     .content
                     .iter()
                     .filter_map(|block| match block {
-                        ContentBlock::ToolResult { tool_use_id, .. } => {
-                            Some(tool_use_id.as_str())
-                        }
+                        ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
                         _ => None,
                     })
                     .collect();
@@ -1963,9 +1957,7 @@ fn repair_missing_tool_result_pairs(messages: &mut Vec<AIConversationMessage>) -
                         .iter()
                         .position(|block| !matches!(block, ContentBlock::ToolResult { .. }))
                         .unwrap_or(message.content.len());
-                    message
-                        .content
-                        .splice(insert_at..insert_at, result_blocks);
+                    message.content.splice(insert_at..insert_at, result_blocks);
                 }
             }
         } else if !pending.is_empty() {

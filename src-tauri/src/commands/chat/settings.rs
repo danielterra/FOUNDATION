@@ -100,50 +100,58 @@ pub fn load_agent_config(
 
     let snapshot_tx = crate::owl::current_snapshot_tx(conn)
         .map_err(|e| format!("Failed to capture agent configuration snapshot: {e}"))?;
-    if !Individual::exists(conn, &agent_iri)
-        .map_err(|e| format!("Failed to get agent: {}", e))?
-    {
+    if !Individual::exists(conn, &agent_iri).map_err(|e| format!("Failed to get agent: {}", e))? {
         return Err(format!("Agent {} not found", agent_iri));
     }
-    let agent_value = |property| Individual::first_property_value_as_of(conn, &agent_iri, property, snapshot_tx)
-        .map_err(|e| format!("Failed to read agent property {property}: {e}"));
+    let agent_value = |property| {
+        Individual::first_property_value_as_of(conn, &agent_iri, property, snapshot_tx)
+            .map_err(|e| format!("Failed to read agent property {property}: {e}"))
+    };
 
     let system_prompt = agent_value("foundation:basePrompt")?
         .and_then(|v| v.as_literal())
         .unwrap_or_default();
 
-    let max_output_tokens = agent_value("foundation:maxOutputTokens")?
-        .and_then(|v| {
-            if let Object::Integer(n) = v {
-                Some(n as u32)
-            } else {
-                None
-            }
-        });
+    let max_output_tokens = agent_value("foundation:maxOutputTokens")?.and_then(|v| {
+        if let Object::Integer(n) = v {
+            Some(n as u32)
+        } else {
+            None
+        }
+    });
 
-    if !Individual::exists(conn, &model_iri)
-        .map_err(|e| format!("Failed to get model: {}", e))?
-    {
+    if !Individual::exists(conn, &model_iri).map_err(|e| format!("Failed to get model: {}", e))? {
         return Err(format!("Model {} not found", model_iri));
     }
-    let model_value = |property| Individual::first_property_value_as_of(conn, &model_iri, property, snapshot_tx)
-        .map_err(|e| format!("Failed to read model property {property}: {e}"));
+    let model_value = |property| {
+        Individual::first_property_value_as_of(conn, &model_iri, property, snapshot_tx)
+            .map_err(|e| format!("Failed to read model property {property}: {e}"))
+    };
 
-    let preferred_tokens = agent_value("foundation:maxInputTokensPreference")?
-        .and_then(|v| match v {
+    let preferred_tokens =
+        agent_value("foundation:maxInputTokensPreference")?.and_then(|v| match v {
             Object::Integer(n) => Some(n as usize),
             Object::Literal { value, .. } => value.parse::<usize>().ok(),
             _ => None,
         });
     let model_tokens = model_value("foundation:maxInputTokens")?.and_then(|v| match v {
-        Object::Integer(n) => Some(n as usize), _ => None,
+        Object::Integer(n) => Some(n as usize),
+        _ => None,
     });
-    let max_tokens = preferred_tokens.or(model_tokens)
+    let max_tokens = preferred_tokens
+        .or(model_tokens)
         .unwrap_or(DEFAULT_MAX_INPUT_TOKENS);
 
-    let supports_web_tools = crate::owl::entity_predicate_values_as_of(conn, &model_iri, "foundation:modelCapability", snapshot_tx)
-        .map_err(|e| format!("Failed to read model capabilities: {e}"))?
-        .iter().take(5).any(|triple| matches!(&triple.object, Object::Literal { value, .. } if value == "web_tools"));
+    let supports_web_tools = crate::owl::entity_predicate_values_as_of(
+        conn,
+        &model_iri,
+        "foundation:modelCapability",
+        snapshot_tx,
+    )
+    .map_err(|e| format!("Failed to read model capabilities: {e}"))?
+    .iter()
+    .take(5)
+    .any(|triple| matches!(&triple.object, Object::Literal { value, .. } if value == "web_tools"));
 
     let timeout_secs = Individual::get(conn, "foundation:DefaultAPIRequestTimeoutSetting")
         .ok()
@@ -159,7 +167,14 @@ pub fn load_agent_config(
 
     let base_system_prompt = load_base_system_prompt(conn);
 
-    crate::commands::log_backend("info", &format!("[CHAT_CONFIG_READ] conversation={} elapsed_ms={}", conversation_iri, config_started.elapsed().as_millis()));
+    crate::commands::log_backend(
+        "info",
+        &format!(
+            "[CHAT_CONFIG_READ] conversation={} elapsed_ms={}",
+            conversation_iri,
+            config_started.elapsed().as_millis()
+        ),
+    );
     Ok(AgentConfig {
         api_key,
         authentication_mode,

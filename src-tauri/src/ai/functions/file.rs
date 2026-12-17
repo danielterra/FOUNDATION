@@ -6,34 +6,55 @@ use std::io::{BufRead, BufReader, Read};
 const DEFAULT_MAX_LINE_CHARS: usize = 4096;
 
 fn unavailable_file() -> ToolResult {
-    ToolResult { success: false, result: None, error: Some("File is unavailable".to_string()), concept: None }
+    ToolResult {
+        success: false,
+        result: None,
+        error: Some("File is unavailable".to_string()),
+        concept: None,
+    }
 }
 
 fn is_internal_file(conn: &Connection, file_iri: &str, path: &std::path::Path) -> Result<bool, ()> {
-    if crate::core_ontology::file_protection::has_internal_identity(conn, file_iri).map_err(|_| ())? {
+    if crate::core_ontology::file_protection::has_internal_identity(conn, file_iri)
+        .map_err(|_| ())?
+    {
         return Ok(true);
     }
-    for predicate in ["foundation:whatsappMessageRawPayload", "foundation:whatsappStatusRawPayload"] {
+    for predicate in [
+        "foundation:whatsappMessageRawPayload",
+        "foundation:whatsappStatusRawPayload",
+    ] {
         if !crate::owl::query_by_predicate_object(conn, predicate, file_iri)
-            .map_err(|_| ())?.triples.is_empty() {
+            .map_err(|_| ())?
+            .triples
+            .is_empty()
+        {
             return Ok(true);
         }
     }
     let raw_links = crate::owl::query_by_predicate_object(conn, "foundation:rawFile", file_iri)
         .map_err(|_| ())?;
     for link in raw_links.triples {
-        let external_id = crate::owl::get_literal_property(conn, &link.subject, "foundation:externalId")
-            .map_err(|_| ())?;
-        let source = crate::owl::get_literal_property(conn, &link.subject, "foundation:rawSourceRef")
-            .map_err(|_| ())?;
+        let external_id =
+            crate::owl::get_literal_property(conn, &link.subject, "foundation:externalId")
+                .map_err(|_| ())?;
+        let source =
+            crate::owl::get_literal_property(conn, &link.subject, "foundation:rawSourceRef")
+                .map_err(|_| ())?;
         if source.as_deref() == Some("foundation:WhatsAppSession_local")
-            && !external_id.as_deref().is_some_and(|id| id.starts_with("location-thumbnail-v1:")) {
+            && !external_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("location-thumbnail-v1:"))
+        {
             return Ok(true);
         }
     }
     let canonical = std::fs::canonicalize(path).map_err(|_| ())?;
     let search_dir = dirs::data_local_dir()
-        .map(|dir| dir.join(foundation_core::paths::app_namespace()).join("search"))
+        .map(|dir| {
+            dir.join(foundation_core::paths::app_namespace())
+                .join("search")
+        })
         .unwrap_or_else(|| std::path::PathBuf::from("search"));
     if std::fs::canonicalize(search_dir).is_ok_and(|dir| canonical.starts_with(dir)) {
         return Ok(true);
@@ -50,27 +71,69 @@ fn is_internal_file(conn: &Connection, file_iri: &str, path: &std::path::Path) -
         .iter()
         .any(|root| crate::paths::is_whatsapp_private_path(&canonical, root))
         || canonical.components().any(|component| {
-        matches!(component.as_os_str().to_str(), Some("whatsapp_history_raw" | "whatsapp_history_notifications" | "whatsapp_inbound_envelopes" | "whatsapp_quoted_snapshots"))
-    });
-    let internal_name = canonical.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
-        name.ends_with(".pb") && (name.starts_with("whatsapp_message_") || name.starts_with("whatsapp_status_"))
-    });
+            matches!(
+                component.as_os_str().to_str(),
+                Some(
+                    "whatsapp_history_raw"
+                        | "whatsapp_history_notifications"
+                        | "whatsapp_inbound_envelopes"
+                        | "whatsapp_quoted_snapshots"
+                )
+            )
+        });
+    let internal_name = canonical
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.ends_with(".pb")
+                && (name.starts_with("whatsapp_message_") || name.starts_with("whatsapp_status_"))
+        });
     Ok(internal_dir || internal_name)
 }
 
-fn open_checked_path(conn: &Connection, file_iri: &str, path: &std::path::Path) -> Result<(String, std::fs::File, crate::core_ontology::file_protection::FileReadLease), ToolResult> {
-    let epoch = crate::core_ontology::file_protection::read_epoch().map_err(|_| unavailable_file())?;
+fn open_checked_path(
+    conn: &Connection,
+    file_iri: &str,
+    path: &std::path::Path,
+) -> Result<
+    (
+        String,
+        std::fs::File,
+        crate::core_ontology::file_protection::FileReadLease,
+    ),
+    ToolResult,
+> {
+    let epoch =
+        crate::core_ontology::file_protection::read_epoch().map_err(|_| unavailable_file())?;
     let file = std::fs::File::open(path).map_err(|_| unavailable_file())?;
-    let identity = crate::core_ontology::file_protection::physical_identity(&file).map_err(|_| unavailable_file())?;
+    let identity = crate::core_ontology::file_protection::physical_identity(&file)
+        .map_err(|_| unavailable_file())?;
     let own_transaction = conn.is_autocommit();
-    if own_transaction { conn.execute_batch("BEGIN").map_err(|_| unavailable_file())?; }
+    if own_transaction {
+        conn.execute_batch("BEGIN")
+            .map_err(|_| unavailable_file())?;
+    }
     let identity_check = (|| {
         let snapshot = crate::owl::current_snapshot_tx(conn).map_err(|_| ())?;
-        let page = crate::owl::literal_subjects_page_as_of(conn, crate::core_ontology::file_protection::IDENTITY_PROPERTY, "xsd:string", &identity, snapshot, None, 1).map_err(|_| ())?;
+        let page = crate::owl::literal_subjects_page_as_of(
+            conn,
+            crate::core_ontology::file_protection::IDENTITY_PROPERTY,
+            "xsd:string",
+            &identity,
+            snapshot,
+            None,
+            1,
+        )
+        .map_err(|_| ())?;
         Ok::<_, ()>(page.has_incompatible_datatype || !page.subjects.is_empty())
     })();
-    if own_transaction { conn.execute_batch("ROLLBACK").map_err(|_| unavailable_file())?; }
-    if identity_check.map_err(|_| unavailable_file())? { return Err(unavailable_file()); }
+    if own_transaction {
+        conn.execute_batch("ROLLBACK")
+            .map_err(|_| unavailable_file())?;
+    }
+    if identity_check.map_err(|_| unavailable_file())? {
+        return Err(unavailable_file());
+    }
     if is_internal_file(conn, file_iri, path).map_err(|_| unavailable_file())? {
         return Err(unavailable_file());
     }
@@ -97,12 +160,23 @@ fn open_checked_path(conn: &Connection, file_iri: &str, path: &std::path::Path) 
     return Err(unavailable_file());
     #[cfg(any(unix, windows))]
     {
-        let lease = crate::core_ontology::file_protection::begin_file_read(&file, epoch).map_err(|_| unavailable_file())?;
+        let lease = crate::core_ontology::file_protection::begin_file_read(&file, epoch)
+            .map_err(|_| unavailable_file())?;
         Ok((canonical.to_string_lossy().into_owned(), file, lease))
     }
 }
 
-fn resolve_file_path(conn: &Connection, file_iri: &str) -> Result<(String, std::fs::File, crate::core_ontology::file_protection::FileReadLease), ToolResult> {
+fn resolve_file_path(
+    conn: &Connection,
+    file_iri: &str,
+) -> Result<
+    (
+        String,
+        std::fs::File,
+        crate::core_ontology::file_protection::FileReadLease,
+    ),
+    ToolResult,
+> {
     let stored = match crate::owl::get_literal_property(conn, file_iri, "foundation:filePath") {
         Ok(Some(p)) => p,
         Ok(None) => {
@@ -183,7 +257,9 @@ pub fn read_binary_file(conn: &Connection, args: &Value) -> ToolResult {
     };
 
     let mut raw = Vec::new();
-    if file.read_to_end(&mut raw).is_err() { return unavailable_file(); }
+    if file.read_to_end(&mut raw).is_err() {
+        return unavailable_file();
+    }
 
     let media_type = detect_mime_type(&raw);
 
@@ -750,10 +826,7 @@ fn target_individual_exists(conn: &Connection, target_iri: &str) -> Result<bool,
 }
 
 fn log_step(stage: &str, _file_name: &str, detail: &str) {
-    crate::commands::log_backend(
-        "info",
-        &format!("[MCP attach_file] {} | {}", stage, detail),
-    );
+    crate::commands::log_backend("info", &format!("[MCP attach_file] {} | {}", stage, detail));
 }
 
 pub fn attach_file_to_individual(conn: &mut Connection, args: &Value) -> ToolResult {
@@ -805,7 +878,9 @@ pub fn attach_file_to_individual(conn: &mut Connection, args: &Value) -> ToolRes
                 .unwrap_or_else(|| "unnamed".to_string());
             log_step("read", &derived_name, "source=file");
             let mut bytes = Vec::new();
-            if source_file.read_to_end(&mut bytes).is_err() { return unavailable_file(); }
+            if source_file.read_to_end(&mut bytes).is_err() {
+                return unavailable_file();
+            }
             (Some(src), bytes, derived_name)
         }
         (None, Some(b64)) => {
@@ -854,11 +929,7 @@ pub fn attach_file_to_individual(conn: &mut Connection, args: &Value) -> ToolRes
     if let Err(e) = std::fs::write(&permanent_path, &raw) {
         return err(format!("Failed to write file to attachments dir: {}", e));
     }
-    log_step(
-        "store",
-        &file_name,
-        "stored",
-    );
+    log_step("store", &file_name, "stored");
 
     let stored_path = crate::paths::to_portable_path(&permanent_path);
     let file_iri = format!("foundation:File_{}", timestamp);
@@ -905,11 +976,7 @@ pub fn attach_file_to_individual(conn: &mut Connection, args: &Value) -> ToolRes
 
     if let Some(src) = &source_path_opt {
         if std::fs::remove_file(src).is_err() {
-            log_step(
-                "cleanup",
-                &file_name,
-                "source cleanup failed",
-            );
+            log_step("cleanup", &file_name, "source cleanup failed");
         }
     }
 
@@ -1004,61 +1071,152 @@ mod tests {
         std::fs::create_dir(&internal).unwrap();
         let path = internal.join("secret.bin");
         std::fs::write(&path, b"synthetic-private-fixture").unwrap();
-        register_file(&mut conn, "foundation:InternalFileFixture", path.to_str().unwrap());
+        register_file(
+            &mut conn,
+            "foundation:InternalFileFixture",
+            path.to_str().unwrap(),
+        );
         let args = serde_json::json!({"file_iri":"foundation:InternalFileFixture", "page":1,"start_line":1,"end_line":1});
-        for result in [read_binary_file(&conn, &args), read_pdf_page(&conn, &args), head_text_file(&conn, &args), read_text_lines(&conn, &args), unzip_file(&conn, &args)] {
+        for result in [
+            read_binary_file(&conn, &args),
+            read_pdf_page(&conn, &args),
+            head_text_file(&conn, &args),
+            read_text_lines(&conn, &args),
+            unzip_file(&conn, &args),
+        ] {
             assert!(!result.success);
             assert_eq!(result.error.as_deref(), Some("File is unavailable"));
             assert!(result.result.is_none());
         }
-        let copied = attach_file_to_individual(&mut conn, &serde_json::json!({
+        let copied = attach_file_to_individual(
+            &mut conn,
+            &serde_json::json!({
             "target_iri": "foundation:OrdinaryTargetFixture", "file_path": path.to_str().unwrap()
-        }));
+            }),
+        );
         assert!(!copied.success);
         assert_eq!(copied.error.as_deref(), Some("File is unavailable"));
         let ordinary = dir.path().join("ordinary.txt");
         std::fs::write(&ordinary, b"ordinary").unwrap();
-        register_file(&mut conn, "foundation:OrdinaryFileFixture", ordinary.to_str().unwrap());
-        assert!(read_binary_file(&conn, &serde_json::json!({"file_iri":"foundation:OrdinaryFileFixture"})).success);
-        #[cfg(any(unix, windows))] {
+        register_file(
+            &mut conn,
+            "foundation:OrdinaryFileFixture",
+            ordinary.to_str().unwrap(),
+        );
+        assert!(
+            read_binary_file(
+                &conn,
+                &serde_json::json!({"file_iri":"foundation:OrdinaryFileFixture"})
+            )
+            .success
+        );
+        #[cfg(any(unix, windows))]
+        {
             crate::owl::Property::new(crate::core_ontology::file_protection::IDENTITY_PROPERTY)
-                .assert(&mut conn, crate::owl::PropertyType::DatatypeProperty, "Internal identity", None, &["foundation:File"], Some("xsd:string"), None, "test").unwrap();
-            let internal_identity = crate::core_ontology::file_protection::physical_identity(&std::fs::File::open(&path).unwrap()).unwrap();
-            Individual::new("foundation:InternalFileFixture").add_property(
-                &mut conn,
-                crate::core_ontology::file_protection::IDENTITY_PROPERTY,
-                vec![Object::Literal { value: internal_identity, datatype: Some("xsd:string".into()), language: None }],
-                "test",
-            ).unwrap();
-            #[cfg(unix)] {
+                .assert(
+                    &mut conn,
+                    crate::owl::PropertyType::DatatypeProperty,
+                    "Internal identity",
+                    None,
+                    &["foundation:File"],
+                    Some("xsd:string"),
+                    None,
+                    "test",
+                )
+                .unwrap();
+            let internal_identity = crate::core_ontology::file_protection::physical_identity(
+                &std::fs::File::open(&path).unwrap(),
+            )
+            .unwrap();
+            Individual::new("foundation:InternalFileFixture")
+                .add_property(
+                    &mut conn,
+                    crate::core_ontology::file_protection::IDENTITY_PROPERTY,
+                    vec![Object::Literal {
+                        value: internal_identity,
+                        datatype: Some("xsd:string".into()),
+                        language: None,
+                    }],
+                    "test",
+                )
+                .unwrap();
+            #[cfg(unix)]
+            {
                 let symlink = dir.path().join("alias.txt");
                 std::os::unix::fs::symlink(&path, &symlink).unwrap();
-                register_file(&mut conn, "foundation:SymlinkFileFixture", symlink.to_str().unwrap());
-                assert!(!read_binary_file(&conn, &serde_json::json!({"file_iri":"foundation:SymlinkFileFixture"})).success);
+                register_file(
+                    &mut conn,
+                    "foundation:SymlinkFileFixture",
+                    symlink.to_str().unwrap(),
+                );
+                assert!(
+                    !read_binary_file(
+                        &conn,
+                        &serde_json::json!({"file_iri":"foundation:SymlinkFileFixture"})
+                    )
+                    .success
+                );
             }
             let hardlink = dir.path().join("hardlink.txt");
             std::fs::hard_link(&path, &hardlink).unwrap();
-            register_file(&mut conn, "foundation:HardlinkFileFixture", hardlink.to_str().unwrap());
-            assert!(!read_binary_file(&conn, &serde_json::json!({"file_iri":"foundation:HardlinkFileFixture"})).success);
+            register_file(
+                &mut conn,
+                "foundation:HardlinkFileFixture",
+                hardlink.to_str().unwrap(),
+            );
+            assert!(
+                !read_binary_file(
+                    &conn,
+                    &serde_json::json!({"file_iri":"foundation:HardlinkFileFixture"})
+                )
+                .success
+            );
             let ordinary_hardlink = dir.path().join("ordinary-hardlink.txt");
             std::fs::hard_link(&ordinary, &ordinary_hardlink).unwrap();
-            register_file(&mut conn, "foundation:OrdinaryHardlinkFixture", ordinary_hardlink.to_str().unwrap());
-            assert!(read_binary_file(&conn, &serde_json::json!({"file_iri":"foundation:OrdinaryHardlinkFixture"})).success);
+            register_file(
+                &mut conn,
+                "foundation:OrdinaryHardlinkFixture",
+                ordinary_hardlink.to_str().unwrap(),
+            );
+            assert!(
+                read_binary_file(
+                    &conn,
+                    &serde_json::json!({"file_iri":"foundation:OrdinaryHardlinkFixture"})
+                )
+                .success
+            );
 
             let protected = dir.path().join("before-move.bin");
             let moved = dir.path().join("after-move.bin");
             std::fs::write(&protected, b"protected by physical identity").unwrap();
             let opened = std::fs::File::open(&protected).unwrap();
-            let identity = crate::core_ontology::file_protection::physical_identity(&opened).unwrap();
-            Individual::new("foundation:InternalFileFixture").add_property(
-                &mut conn,
-                crate::core_ontology::file_protection::IDENTITY_PROPERTY,
-                vec![Object::Literal { value: identity, datatype: Some("xsd:string".into()), language: None }],
-                "test",
-            ).unwrap();
+            let identity =
+                crate::core_ontology::file_protection::physical_identity(&opened).unwrap();
+            Individual::new("foundation:InternalFileFixture")
+                .add_property(
+                    &mut conn,
+                    crate::core_ontology::file_protection::IDENTITY_PROPERTY,
+                    vec![Object::Literal {
+                        value: identity,
+                        datatype: Some("xsd:string".into()),
+                        language: None,
+                    }],
+                    "test",
+                )
+                .unwrap();
             std::fs::rename(&protected, &moved).unwrap();
-            register_file(&mut conn, "foundation:MovedFileFixture", moved.to_str().unwrap());
-            assert!(!read_binary_file(&conn, &serde_json::json!({"file_iri":"foundation:MovedFileFixture"})).success);
+            register_file(
+                &mut conn,
+                "foundation:MovedFileFixture",
+                moved.to_str().unwrap(),
+            );
+            assert!(
+                !read_binary_file(
+                    &conn,
+                    &serde_json::json!({"file_iri":"foundation:MovedFileFixture"})
+                )
+                .success
+            );
         }
     }
 

@@ -1,7 +1,7 @@
 use crate::owl::{DbExecutor, Object, Triple};
 
 use async_trait::async_trait;
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -13,13 +13,23 @@ use whatsapp_rust::wacore::store::traits::{
     self, AppStateSyncKey, AppSyncStore, DeviceStore, LidPnMappingEntry, MsgSecretEntry,
     MsgSecretStore, PendingInboundKey, PendingInboundRow, ProtocolStore, SignalStore, TcTokenEntry,
 };
-use whatsapp_rust::waproto::buffa::Message as _;
+use whatsapp_rust::waproto::protobuf::Message as _;
 
 const ORIGIN: &str = "whatsapp_local_store";
 const PENDING_HISTORY_TRANSFORM_PAGE_SIZE: usize = 300;
 const BOUNDED_PROPERTY_SUBJECTS_PER_QUERY: usize = 100;
 pub(crate) const LIVE_RAW_CAPTURE_PAGE_SIZE: usize = 32;
 static INBOUND_MARKER_MISSING_LOG_BUDGET: AtomicUsize = AtomicUsize::new(10);
+
+/// App-local proof used by the legacy RAW receipt/recovery path. The official
+/// SDK exposes durable capture hooks rather than a receipt-guard trait; keeping
+/// this contract here avoids depending on the SDK's former private module.
+// @story foundation:UserStory_1796129943147
+// @ac foundation:AcceptanceCriterion_1796129963314
+#[async_trait::async_trait]
+pub(crate) trait RawHistoryReceiptGuard: Send + Sync {
+    async fn validate(&self) -> Result<(), String>;
+}
 
 fn stanza_record_iri(key: &str, digest: &str, scope: Option<&str>) -> String {
     let identity = match scope {
@@ -32,15 +42,21 @@ fn stanza_record_iri(key: &str, digest: &str, scope: Option<&str>) -> String {
     stable_iri("WhatsAppInboundStanzaRecord", &identity)
 }
 
+fn opaque_stanza_capture_iri(scope: &str, digest: &str) -> String {
+    stable_iri(
+        "WhatsAppInboundStanzaRecord",
+        &format!("opaque-capture-v1\0{scope}\0{digest}"),
+    )
+}
+
+#[cfg(any())]
 pub(crate) fn protocol_attention_record(
     stanza: &whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope,
     account: &whatsapp_rust::Jid,
 ) -> Option<(String, String)> {
     let account = crate::commands::whatsapp::normalized_phone_from_pn_jid(account.clone())?;
     let scope = stable_iri("WhatsAppImportScope", &format!("account-v1\0{account}"));
-    let key = atomic_stanza_key(&stanza.identity).ok()?;
-    let digest = crate::files::sha256_hex(&stanza.node_bytes);
-    Some((stanza_record_iri(&key, &digest, Some(&scope)), scope))
+    Some((stanza.capture_ref.clone()?, scope))
 }
 
 fn stanza_record_matches(
@@ -51,40 +67,55 @@ fn stanza_record_matches(
 ) -> Result<bool, String> {
     let scope = crate::owl::get_iri_property(conn, record, "foundation:whatsappRawStanzaScope")
         .map_err(|e| e.to_string())?;
-    Ok(record == stanza_record_iri(key, digest, scope.as_deref()))
+    Ok(record == stanza_record_iri(key, digest, scope.as_deref())
+        || scope
+            .as_deref()
+            .is_some_and(|scope| record == opaque_stanza_capture_iri(scope, digest)))
 }
 
+// @story foundation:UserStory_1796129943147
+// @ac foundation:AcceptanceCriterion_1796129963314
 fn link_authenticated_stanza_jobs(
     conn: &mut crate::owl::Connection,
     logical: &str,
     digest: &str,
     scope: Option<&str>,
+    capture_ref: Option<&str>,
     jobs: &[(u32, String, String, u8, String, String)],
 ) -> Result<(), String> {
     let Some(scope) = scope else {
         return Ok(());
     };
-    let record = stanza_record_iri(logical, digest, Some(scope));
-    if !crate::owl::Individual::exists(conn, &record).map_err(|e| e.to_string())? {
+    let Some(record) = capture_ref else {
         return Ok(());
-    }
-    if !stanza_record_matches(conn, &record, logical, digest)?
-        || crate::owl::get_iri_property(conn, &record, "foundation:whatsappRawStanzaScope")
+    };
+    let snapshot = crate::owl::current_snapshot_tx(conn).map_err(|e| e.to_string())?;
+    let classes = crate::owl::match_instances_batch_as_of(
+        conn,
+        "foundation:WhatsAppInboundStanzaRecord",
+        &[record.to_owned()],
+        snapshot,
+    )
+    .map_err(|e| e.to_string())?;
+    if classes.len() != 1
+        || !classes[0].matches
+        || classes[0].has_malformed_type
+        || crate::owl::get_iri_property(conn, record, "foundation:whatsappRawStanzaScope")
             .map_err(|e| e.to_string())?
             .as_deref()
             != Some(scope)
-        || crate::owl::get_literal_property(conn, &record, "foundation:inboundStanzaVersion")
+        || crate::owl::get_literal_property(conn, record, "foundation:inboundStanzaVersion")
             .map_err(|e| e.to_string())?
             .as_deref()
             != Some("1")
-        || crate::owl::get_literal_property(conn, &record, "foundation:inboundStanzaKey")
+        || crate::owl::get_literal_property(conn, record, "foundation:inboundStanzaKey")
             .map_err(|e| e.to_string())?
             .as_deref()
             != Some(logical)
     {
         return Err("Authenticated stanza provenance conflict".into());
     }
-    let raw = crate::owl::get_iri_property(conn, &record, "foundation:inboundStanzaRawRecord")
+    let raw = crate::owl::get_iri_property(conn, record, "foundation:inboundStanzaRawRecord")
         .map_err(|e| e.to_string())?
         .ok_or("Authenticated stanza source missing")?;
     let file = crate::owl::get_iri_property(conn, &raw, "foundation:rawFile")
@@ -97,8 +128,53 @@ fn link_authenticated_stanza_jobs(
     {
         return Err("Authenticated stanza digest conflict".into());
     }
-    let existing = crate::owl::get_all_iri_properties(conn, &record, "foundation:inboundStanzaJob")
+    let existing = crate::owl::get_all_iri_properties(conn, record, "foundation:inboundStanzaJob")
         .map_err(|e| e.to_string())?;
+    let mut marker_complete = true;
+    for (_, job, _, _, _, _) in jobs {
+        if crate::owl::get_iri_property(conn, job, "foundation:whatsappInboundJobScope")
+            .map_err(|error| error.to_string())?
+            .as_deref()
+            != Some(scope)
+        {
+            return Err("Authenticated stanza job scope conflict".into());
+        }
+        match crate::owl::get_literal_property(conn, job, "foundation:inboundJobState")
+            .map_err(|error| error.to_string())?
+            .as_deref()
+        {
+            Some("processed") => {}
+            Some("pending") => marker_complete = false,
+            _ => return Err("Authenticated stanza job state invalid".into()),
+        }
+    }
+    let missing_jobs = jobs
+        .iter()
+        .any(|(_, job, _, _, _, _)| !existing.contains(job));
+    if marker_complete && missing_jobs {
+        // This receipt arrived after its semantic jobs had already settled.
+        // Keep the RAW pending and visible, but do not attach it retroactively.
+        let state = crate::owl::get_literal_property(conn, record, "foundation:inboundStanzaState")
+            .map_err(|error| error.to_string())?;
+        if state.as_deref() == Some("pending") {
+            let item = crate::owl::Individual::new(record);
+            item.replace_property_literals(
+                conn,
+                "foundation:inboundStanzaDeferralReason",
+                vec![history_event_text("duplicate_after_job_completion")],
+                ORIGIN,
+            )
+            .map_err(|error| error.to_string())?;
+            item.replace_property_literals(
+                conn,
+                "foundation:inboundStanzaDeferredAt",
+                vec![Object::DateTime(chrono::Utc::now().to_rfc3339())],
+                ORIGIN,
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        return Ok(());
+    }
     let mut missing = Vec::new();
     for (_, job, _, _, _, _) in jobs {
         if crate::owl::get_iri_property(conn, job, "foundation:whatsappInboundJobScope")
@@ -113,7 +189,7 @@ fn link_authenticated_stanza_jobs(
         }
     }
     if !missing.is_empty() {
-        crate::owl::Individual::new(&record)
+        crate::owl::Individual::new(record)
             .append_property(conn, "foundation:inboundStanzaJob", missing, ORIGIN)
             .map_err(|e| e.to_string())?;
     }
@@ -128,6 +204,7 @@ fn uninterpreted_stanza_leases() -> &'static std::sync::Mutex<std::collections::
     LEASES.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
 
+#[cfg(any())]
 fn uninterpreted_stanza_lease_key(
     stanza: &whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope,
 ) -> Option<String> {
@@ -147,6 +224,7 @@ struct AtomicInboundStanza {
     jobs: Vec<(u32, String, String, u8, String, String)>,
 }
 
+#[cfg(any())]
 pub(crate) struct MarkerlessInboundRecovery {
     pub(crate) stanza: whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope,
     pub(crate) notifications: Vec<whatsapp_rust::store::signal_overlay::SignalNotification>,
@@ -173,10 +251,7 @@ fn markerless_recovery_job_state_is_supported(state: &str) -> bool {
     matches!(state, "pending" | "processed")
 }
 
-fn markerless_recovery_states_match_jobs(
-    jobs: &[String],
-    states: &[(String, String)],
-) -> bool {
+fn markerless_recovery_states_match_jobs(jobs: &[String], states: &[(String, String)]) -> bool {
     jobs.len() == states.len()
         && jobs.iter().all(|job| {
             states
@@ -186,10 +261,7 @@ fn markerless_recovery_states_match_jobs(
         })
 }
 
-fn markerless_recovery_job_state<'a>(
-    states: &'a [(String, String)],
-    job: &str,
-) -> Option<&'a str> {
+fn markerless_recovery_job_state<'a>(states: &'a [(String, String)], job: &str) -> Option<&'a str> {
     states
         .iter()
         .find(|(candidate, _)| candidate == job)
@@ -245,6 +317,7 @@ fn inbound_signal_encoding_for_ordinal(
     Ok(encoding)
 }
 
+#[cfg(any())]
 pub(crate) fn inbound_manifest_structure(
     node: &[u8],
     outputs: &[whatsapp_rust::types::durability_hook::ReplayStanzaOutput],
@@ -343,6 +416,7 @@ fn inbound_manifest_digest(
     Ok(crate::files::sha256_hex(&input))
 }
 
+#[cfg(any())]
 pub(crate) async fn prepare_bot_manifest(
     executor: &DbExecutor,
     preflight: &whatsapp_rust::types::durability_hook::ReplayBotPreflight<'_>,
@@ -672,6 +746,7 @@ pub(crate) async fn prepare_bot_manifest(
         .map(|_| ())
 }
 
+#[cfg(any())]
 pub(crate) async fn capture_bot_domain_context(
     executor: &DbExecutor,
     client: &whatsapp_rust::Client,
@@ -1012,6 +1087,7 @@ pub(crate) struct BotDomainContext {
 
 #[derive(Clone)]
 enum DomainWriteContext {
+    #[cfg(any())]
     Signal(whatsapp_rust::types::durability_hook::ReplayDomainContext),
     Bot(BotDomainContext),
 }
@@ -1370,18 +1446,22 @@ fn settle_bot_domain_output(
     Ok(())
 }
 
+fn atomic_stanza_key_fields(
+    message_id: &str,
+    chat: &str,
+    sender: &str,
+) -> Result<String, String> {
+    if message_id.is_empty() || chat.is_empty() || sender.is_empty() {
+        return Err("History stanza identity invalid".into());
+    }
+    serde_json::to_string(&(message_id, chat, sender)).map_err(|e| e.to_string())
+}
+
+#[cfg(any())]
 fn atomic_stanza_key(
     stanza: &whatsapp_rust::store::signal_overlay::SignalStanzaIdentity,
 ) -> Result<String, String> {
-    if stanza.message_id.is_empty() || stanza.chat.is_empty() || stanza.sender.is_empty() {
-        return Err("History stanza identity invalid".into());
-    }
-    serde_json::to_string(&(
-        stanza.message_id.as_str(),
-        stanza.chat.as_str(),
-        stanza.sender.as_str(),
-    ))
-    .map_err(|e| e.to_string())
+    atomic_stanza_key_fields(&stanza.message_id, &stanza.chat, &stanza.sender)
 }
 
 fn inbound_attempt_key(logical: &str, fingerprint: &[u8; 32]) -> Result<String, String> {
@@ -1499,6 +1579,7 @@ fn inbound_attempt_parts(key: &str) -> Result<Option<(Option<String>, String, [u
 
 /// Compares original plaintexts only after validating both complete protobufs.
 /// This is an equivalence check, not evidence that their semantics are supported.
+#[cfg(any())]
 pub(crate) fn equivalent_inbound_attempt_plaintexts(
     left: &whatsapp_rust::store::signal_overlay::SignalNotification,
     right: &whatsapp_rust::store::signal_overlay::SignalNotification,
@@ -1552,12 +1633,7 @@ fn inbound_logical_key(key: &str) -> Result<String, String> {
         {
             let identity: (String, String, String) =
                 serde_json::from_str(&logical).map_err(|_| "Inbound logical key invalid")?;
-            let stanza = whatsapp_rust::store::signal_overlay::SignalStanzaIdentity {
-                message_id: identity.0,
-                chat: identity.1,
-                sender: identity.2,
-            };
-            if atomic_stanza_key(&stanza)? == logical {
+            if atomic_stanza_key_fields(&identity.0, &identity.1, &identity.2)? == logical {
                 return Ok(logical);
             }
         }
@@ -1573,27 +1649,75 @@ fn inbound_logical_key(key: &str) -> Result<String, String> {
         {
             let identity: (String, String, String) =
                 serde_json::from_str(&logical).map_err(|_| "Inbound logical key invalid")?;
-            let stanza = whatsapp_rust::store::signal_overlay::SignalStanzaIdentity {
-                message_id: identity.0,
-                chat: identity.1,
-                sender: identity.2,
-            };
-            if atomic_stanza_key(&stanza)? == logical {
+            if atomic_stanza_key_fields(&identity.0, &identity.1, &identity.2)? == logical {
                 return Ok(logical);
             }
         }
     }
     let (message_id, chat, sender) = serde_json::from_str::<(String, String, String)>(key)
         .map_err(|_| "Inbound logical key invalid")?;
-    let stanza = whatsapp_rust::store::signal_overlay::SignalStanzaIdentity {
-        message_id,
-        chat,
-        sender,
-    };
-    if atomic_stanza_key(&stanza)? != key {
+    if atomic_stanza_key_fields(&message_id, &chat, &sender)? != key {
         return Err("Inbound logical key invalid".into());
     }
     Ok(key.to_string())
+}
+
+/// Compute the retry identity used by Foundation's inbound-attempt records.
+/// The transport's changing `enc.count` is ignored only after validating that
+/// every such attribute is a single numeric value; all other stanza data is
+/// retained. This lives at the Foundation integration boundary so the app
+/// does not depend on a private SDK module.
+pub(crate) fn retry_envelope_fingerprint(bytes: &bytes::Bytes) -> Result<[u8; 32], String> {
+    fn normalize(
+        node: &mut whatsapp_rust::wacore_binary::Node,
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > 64 {
+            return Err("stanza nesting exceeds limit".into());
+        }
+        if node.tag.as_ref() == "enc" {
+            let mut found_count = false;
+            for (key, value) in node.attrs.iter() {
+                if key.as_ref() == "count" {
+                    if found_count {
+                        return Err("duplicate retry count".into());
+                    }
+                    found_count = true;
+                    match value {
+                        whatsapp_rust::wacore_binary::NodeValue::String(value)
+                            if value.parse::<u8>().is_ok() => {}
+                        _ => return Err("invalid retry count".into()),
+                    }
+                }
+            }
+            node.attrs.0.retain(|(key, _)| key.as_ref() != "count");
+        }
+        if let Some(whatsapp_rust::wacore_binary::NodeContent::Nodes(children)) = &mut node.content
+        {
+            for child in children {
+                normalize(child, depth + 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    let parsed = whatsapp_rust::OwnedNodeRef::new(bytes.clone())
+        .map_err(|_| "invalid retry stanza".to_string())?;
+    if parsed.get().tag.as_ref() != "message" {
+        return Err("invalid retry stanza root".into());
+    }
+    let mut node = parsed.get().to_owned();
+    normalize(&mut node, 0)?;
+    let encoded = whatsapp_rust::wacore_binary::marshal::marshal_ref(&node.as_node_ref())
+        .map_err(|_| "could not canonicalize retry stanza".to_string())?;
+    if encoded.first() != Some(&0) {
+        return Err("unsupported retry stanza encoding".into());
+    }
+    use sha2::Digest as _;
+    let mut hash = sha2::Sha256::new();
+    hash.update(b"foundation.whatsapp.inbound.attempt.v1\0");
+    hash.update(&encoded[1..]);
+    Ok(hash.finalize().into())
 }
 
 #[derive(Clone)]
@@ -1635,6 +1759,7 @@ pub(crate) struct LiveCaptureOutput {
     pub applied_group_distribution: bool,
 }
 
+#[cfg(any())]
 pub(crate) fn applied_group_distribution(
     envelope: &whatsapp_rust::store::signal_overlay::SignalStoredEnvelope,
     info: &whatsapp_rust::wacore::types::message::MessageInfo,
@@ -2086,6 +2211,132 @@ fn pending_live_job(
     Ok(Some((job, state.as_deref() == Some("processed"))))
 }
 
+fn linked_authenticated_captures_for_job_at(
+    conn: &crate::owl::Connection,
+    job: &str,
+    key: &str,
+    scope: &str,
+    marker: &AtomicInboundStanza,
+) -> Result<Vec<String>, String> {
+    let snapshot = crate::owl::current_snapshot_tx(conn).map_err(|error| error.to_string())?;
+    let candidates =
+        crate::owl::query_by_predicate_object(conn, "foundation:inboundStanzaJob", job)
+            .map_err(|error| error.to_string())?
+            .triples;
+    if candidates.len() > 100 {
+        return Err("Inbound capture job link limit exceeded".into());
+    }
+    let logical = inbound_logical_key(key)?;
+    let envelope_file =
+        crate::owl::get_iri_property(conn, &marker.envelope_record, "foundation:rawFile")
+            .map_err(|error| error.to_string())?
+            .ok_or("Inbound marker envelope file missing")?;
+    let expected_digest =
+        crate::owl::get_literal_property(conn, &envelope_file, "foundation:fileHash")
+            .map_err(|error| error.to_string())?
+            .ok_or("Inbound marker envelope digest missing")?;
+    let mut pending = Vec::new();
+    for candidate in candidates {
+        let record = candidate.subject;
+        let classes = crate::owl::match_instances_batch_as_of(
+            conn,
+            "foundation:WhatsAppInboundStanzaRecord",
+            &[record.clone()],
+            snapshot,
+        )
+        .map_err(|error| error.to_string())?;
+        if classes.len() != 1 || !classes[0].matches || classes[0].has_malformed_type {
+            return Err("Inbound authenticated capture type invalid".into());
+        }
+        if crate::owl::get_iri_property(conn, &record, "foundation:whatsappRawStanzaScope")
+            .map_err(|error| error.to_string())?
+            .as_deref()
+            != Some(scope)
+            || crate::owl::get_literal_property(conn, &record, "foundation:inboundStanzaKey")
+                .map_err(|error| error.to_string())?
+                .as_deref()
+                != Some(logical.as_str())
+        {
+            return Err("Inbound capture provenance conflicts with linked job".into());
+        }
+        let scope_values = crate::owl::get_property_values_page(
+            conn,
+            &record,
+            "foundation:whatsappRawStanzaScope",
+            2,
+            snapshot,
+            None,
+        )?;
+        if scope_values.has_more || scope_values.items.len() > 1 {
+            return Err("Inbound capture scope ambiguous".into());
+        }
+        if !matches!(
+            scope_values.items.first().map(|item| &item.object),
+            Some(crate::owl::Object::Iri(candidate)) if candidate == scope
+        ) {
+            return Err("Inbound capture scope conflicts with linked job".into());
+        }
+
+        let version = crate::owl::get_property_values_page(
+            conn,
+            &record,
+            "foundation:inboundStanzaVersion",
+            2,
+            snapshot,
+            None,
+        )?;
+        if version.has_more || version.items.len() != 1 {
+            return Err("Inbound capture version ambiguous".into());
+        }
+        if !matches!(
+            version.items.first().map(|item| &item.object),
+            Some(crate::owl::Object::Literal { value, datatype: Some(datatype), language: None })
+                if value == "1" && datatype == "xsd:string"
+        ) {
+            continue;
+        }
+
+        let state = crate::owl::get_property_values_page(
+            conn,
+            &record,
+            "foundation:inboundStanzaState",
+            2,
+            snapshot,
+            None,
+        )?;
+        if state.has_more || state.items.len() != 1 {
+            return Err("Inbound authenticated capture state ambiguous".into());
+        }
+        let raw = crate::owl::get_iri_property(conn, &record, "foundation:inboundStanzaRawRecord")
+            .map_err(|error| error.to_string())?
+            .ok_or("Inbound capture raw record missing")?;
+        let file = crate::owl::get_iri_property(conn, &raw, "foundation:rawFile")
+            .map_err(|error| error.to_string())?
+            .ok_or("Inbound capture file missing")?;
+        let digest = crate::owl::get_literal_property(conn, &file, "foundation:fileHash")
+            .map_err(|error| error.to_string())?
+            .ok_or("Inbound capture digest missing")?;
+        if digest != expected_digest || !stanza_record_matches(conn, &record, &logical, &digest)? {
+            return Err("Inbound linked capture digest conflicts with marker".into());
+        }
+        match state.items.first().map(|item| &item.object) {
+            Some(crate::owl::Object::Literal {
+                value,
+                datatype: Some(datatype),
+                language: None,
+            }) if datatype == "xsd:string" && value == "pending" => pending.push(record),
+            Some(crate::owl::Object::Literal {
+                value,
+                datatype: Some(datatype),
+                language: None,
+            }) if datatype == "xsd:string" && value == "processed" => {}
+            _ => return Err("Inbound authenticated capture state invalid".into()),
+        }
+    }
+    Ok(pending)
+}
+
+#[cfg(test)]
 pub(crate) async fn link_live_domain_transform(
     executor: &DbExecutor,
     event: String,
@@ -2097,75 +2348,126 @@ pub(crate) async fn link_live_domain_transform(
     link_live_domain_transform_with_source(executor, event, job, scope, source).await
 }
 
+#[cfg(test)]
 async fn link_live_domain_transform_with_source(
-    executor: &DbExecutor, event: String, job: String, scope: String, source: VerifiedLiveRawSet,
+    executor: &DbExecutor,
+    event: String,
+    job: String,
+    scope: String,
+    source: VerifiedLiveRawSet,
 ) -> Result<(), String> {
-    link_live_domain_transform_with_validation_hook(executor, event, job, scope, source, || async {}).await
+    link_live_domain_transform_with_validation_hook(executor, event, job, scope, source, || async {
+    })
+    .await
 }
 
+#[cfg(test)]
 async fn link_live_domain_transform_with_validation_hook<F, Fut>(
-    executor: &DbExecutor, event: String, job: String, scope: String, source: VerifiedLiveRawSet,
+    executor: &DbExecutor,
+    event: String,
+    job: String,
+    scope: String,
+    source: VerifiedLiveRawSet,
     before_write: F,
 ) -> Result<(), String>
-where F: FnOnce() -> Fut, Fut: std::future::Future<Output = ()>,
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
 {
     let backend = OntologyWhatsAppBackend::new(executor.clone());
     let lookup_job = job.clone();
     let lookup_scope = scope.clone();
-    let candidate = executor.read(move |conn| {
-        crate::owl::with_read_snapshot(conn, |conn, snapshot| {
-            let (_, chat, _) = validate_inbound_replay_job_iri(conn, &lookup_job)?;
-            let property = if chat == "status@broadcast" {
-                "foundation:whatsappStatusInboundBaseline"
-            } else {
-                "foundation:whatsappMessageInboundBaseline"
-            };
-            let direct = crate::owl::single_reference_candidates_page_as_of(
-                conn, property, &lookup_job, None, 2, snapshot,
-            ).map_err(|e| e.to_string())?;
-            if direct.has_more || direct.has_malformed_possible_match || !direct.candidates.is_empty() {
-                return Ok(None);
-            }
-            if crate::owl::get_iri_property(conn, &lookup_job, "foundation:whatsappInboundJobScope")
-                .map_err(|e| e.to_string())?.as_deref() != Some(lookup_scope.as_str()) {
-                return Err("Live RAW account conflict".into());
-            }
-            let identity = validate_inbound_replay_job_iri(conn, &lookup_job)?;
-            let (id, chat, sender) = &identity;
-            if chat == "status@broadcast" { return Ok(None); }
-            let mut found = Vec::new();
-            for direction in [false, true] {
-                let key = format!("{id}|{sender}|{direction}");
-                let iri = stable_iri("WhatsAppMessage", &format!("{chat}|{key}"));
-                if let Some(DomainMessageBaseline::Inbound(baseline)) =
-                    OntologyWhatsAppBackend::domain_message_baseline_at(conn, &iri, snapshot, false)?
+    let candidate = executor
+        .read(move |conn| {
+            crate::owl::with_read_snapshot(conn, |conn, snapshot| {
+                let (_, chat, _) = validate_inbound_replay_job_iri(conn, &lookup_job)?;
+                let property = if chat == "status@broadcast" {
+                    "foundation:whatsappStatusInboundBaseline"
+                } else {
+                    "foundation:whatsappMessageInboundBaseline"
+                };
+                let direct = crate::owl::single_reference_candidates_page_as_of(
+                    conn,
+                    property,
+                    &lookup_job,
+                    None,
+                    2,
+                    snapshot,
+                )
+                .map_err(|e| e.to_string())?;
+                if direct.has_more
+                    || direct.has_malformed_possible_match
+                    || !direct.candidates.is_empty()
                 {
-                if baseline.job != lookup_job {
-                    if crate::owl::get_iri_property(conn, &baseline.job, "foundation:whatsappInboundJobScope")
-                        .map_err(|e| e.to_string())?.as_deref() != Some(lookup_scope.as_str())
-                        || validate_inbound_replay_job_iri(conn, &baseline.job)? != identity {
-                        return Err("Live RAW message identity conflict".into());
+                    return Ok(None);
+                }
+                if crate::owl::get_iri_property(
+                    conn,
+                    &lookup_job,
+                    "foundation:whatsappInboundJobScope",
+                )
+                .map_err(|e| e.to_string())?
+                .as_deref()
+                    != Some(lookup_scope.as_str())
+                {
+                    return Err("Live RAW account conflict".into());
+                }
+                let identity = validate_inbound_replay_job_iri(conn, &lookup_job)?;
+                let (id, chat, sender) = &identity;
+                if chat == "status@broadcast" {
+                    return Ok(None);
+                }
+                let mut found = Vec::new();
+                for direction in [false, true] {
+                    let key = format!("{id}|{sender}|{direction}");
+                    let iri = stable_iri("WhatsAppMessage", &format!("{chat}|{key}"));
+                    if let Some(DomainMessageBaseline::Inbound(baseline)) =
+                        OntologyWhatsAppBackend::domain_message_baseline_at(
+                            conn, &iri, snapshot, false,
+                        )?
+                    {
+                        if baseline.job != lookup_job {
+                            if crate::owl::get_iri_property(
+                                conn,
+                                &baseline.job,
+                                "foundation:whatsappInboundJobScope",
+                            )
+                            .map_err(|e| e.to_string())?
+                            .as_deref()
+                                != Some(lookup_scope.as_str())
+                                || validate_inbound_replay_job_iri(conn, &baseline.job)? != identity
+                            {
+                                return Err("Live RAW message identity conflict".into());
+                            }
+                            found.push(baseline);
+                        }
                     }
-                    found.push(baseline);
                 }
+                if found.len() > 1 {
+                    return Err("Live RAW message identity conflict".into());
                 }
-            }
-            if found.len() > 1 { return Err("Live RAW message identity conflict".into()); }
-            Ok(found.pop())
+                Ok(found.pop())
+            })
         })
-    }).await?;
+        .await?;
     // A replacement baseline is usable only when both protected, validated
     // notifications decode to equivalent content. Keep both file leases through
     // the writer's revision check.
     let replacement = if let Some(baseline) = candidate {
-        let (original, mut guards) = backend.load_inbound_job_guarded_at(job.clone(), source.directory.clone()).await?;
-        let (current, current_guards) = backend.load_inbound_job_guarded_at(baseline.job.clone(), source.directory.clone()).await?;
+        let (original, mut guards) = backend
+            .load_inbound_job_guarded_at(job.clone(), source.directory.clone())
+            .await?;
+        let (current, current_guards) = backend
+            .load_inbound_job_guarded_at(baseline.job.clone(), source.directory.clone())
+            .await?;
         guards.extend(current_guards);
         if !equivalent_inbound_attempt_plaintexts(&original.notification, &current.notification)? {
             return Err("Inbound attempt conflicts with historical message".into());
         }
         Some((baseline, guards))
-    } else { None };
+    } else {
+        None
+    };
     let replacement_baseline = replacement.as_ref().map(|(baseline, _)| baseline.clone());
     let revisions = source.revision_snapshot();
     before_write().await;
@@ -2207,20 +2509,45 @@ where F: FnOnce() -> Fut, Fut: std::future::Future<Output = ()>,
                     conn, baseline, &job, None, 2, snapshot,
                 )
                 .map_err(|error| error.to_string())?;
-                if messages.candidates.is_empty() && !messages.has_more && !messages.has_malformed_possible_match {
+                if messages.candidates.is_empty()
+                    && !messages.has_more
+                    && !messages.has_malformed_possible_match
+                {
                     if let Some(replacement) = &replacement_baseline {
                         if OntologyWhatsAppBackend::domain_message_baseline_at(
-                            conn, &replacement.message, snapshot, false,
-                        )? != Some(DomainMessageBaseline::Inbound(replacement.clone())) {
+                            conn,
+                            &replacement.message,
+                            snapshot,
+                            false,
+                        )? != Some(DomainMessageBaseline::Inbound(replacement.clone()))
+                        {
                             return Err("Inbound domain baseline changed during validation".into());
                         }
                         let iri = replacement.message.as_str();
-                        let key_value = crate::owl::get_literal_property(conn, iri, key).map_err(|e| e.to_string())?;
-                        let key_matches = [false, true].iter().any(|direction| key_value.as_deref() == Some(format!("{message_id}|{sender}|{direction}").as_str()));
-                        if !key_matches || !crate::owl::is_instance_of(conn, iri, class)
-                            || crate::owl::get_iri_property(conn, iri, "foundation:whatsappMessageConversation").map_err(|e| e.to_string())?.as_deref() != Some(stable_iri("WhatsAppConversation", &chat).as_str())
-                        { return Err("Live RAW message identity conflict".into()); }
-                        crate::core_ontology::data_sync::mark_raw_transformed(conn, &event, &[iri])?;
+                        let key_value = crate::owl::get_literal_property(conn, iri, key)
+                            .map_err(|e| e.to_string())?;
+                        let key_matches = [false, true].iter().any(|direction| {
+                            key_value.as_deref()
+                                == Some(format!("{message_id}|{sender}|{direction}").as_str())
+                        });
+                        if !key_matches
+                            || !crate::owl::is_instance_of(conn, iri, class)
+                            || crate::owl::get_iri_property(
+                                conn,
+                                iri,
+                                "foundation:whatsappMessageConversation",
+                            )
+                            .map_err(|e| e.to_string())?
+                            .as_deref()
+                                != Some(stable_iri("WhatsAppConversation", &chat).as_str())
+                        {
+                            return Err("Live RAW message identity conflict".into());
+                        }
+                        crate::core_ontology::data_sync::mark_raw_transformed(
+                            conn,
+                            &event,
+                            &[iri],
+                        )?;
                         return Ok(String::new());
                     }
                 }
@@ -3985,6 +4312,7 @@ fn persist_linked_reaction(
     Ok(iri)
 }
 
+#[cfg(any())]
 struct VerifiedInboundContent {
     logical: String,
     attempts: Vec<(String, Vec<String>)>,
@@ -4005,6 +4333,7 @@ fn finish_history_message_transform(
     let raw = match transform {
         RawMessageTransform::Live { event, .. } => event,
         RawMessageTransform::History { source, .. } => &source.event,
+        RawMessageTransform::Official { event, .. } => event,
     };
     // A reply can be displayed before its source arrives. Keep the RAW event
     // Pending with its durable partial output, so every unresolved quote gets
@@ -4064,6 +4393,9 @@ fn finish_history_message_transform(
             }
             let targets = targets.iter().map(String::as_str).collect::<Vec<_>>();
             crate::core_ontology::data_sync::mark_raw_transformed(conn, &source.event, &targets)
+        }
+        RawMessageTransform::Official { event, .. } => {
+            crate::core_ontology::data_sync::mark_raw_transformed(conn, event, &[message])
         }
     }?;
     Ok(true)
@@ -4217,13 +4549,337 @@ pub(crate) async fn stage_unclassified_history(
     Ok(proof)
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub(crate) struct RawHistoryHeader {
     pub chat_key: Option<String>,
     pub message_id: Option<String>,
     pub from_me: Option<bool>,
     pub timestamp_ms: Option<i64>,
     pub participant: Option<String>,
+    #[serde(default)]
+    pub sender_alt: Option<String>,
+    #[serde(default)]
+    pub recipient: Option<String>,
+    #[serde(default)]
+    pub is_group: Option<bool>,
+    #[serde(default)]
+    pub push_name: Option<String>,
+    #[serde(default)]
+    pub is_status_stanza: Option<bool>,
+    #[serde(default)]
+    pub ephemeral_expiration_seconds: Option<u32>,
+    #[serde(default)]
+    pub history_sync_type: Option<i32>,
+    #[serde(default)]
+    pub history_chunk_order: Option<u32>,
+    #[serde(default)]
+    pub history_progress: Option<u32>,
+    #[serde(default)]
+    pub history_request_id: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct PendingOfficialRawCapture {
+    pub event: String,
+    pub scope: String,
+    pub kind: String,
+    pub identity: String,
+    pub header: RawHistoryHeader,
+    pub proof: HistoryRawProof,
+}
+
+/// Read a bounded page of exact, durable official-SDK captures for recovery.
+/// The page is scoped before any payload is opened; malformed or cross-scope
+/// rows fail closed instead of being handed to the semantic worker.
+pub(crate) async fn pending_official_raw_captures(
+    executor: &DbExecutor,
+    scope: String,
+    after: Option<String>,
+    limit: usize,
+) -> Result<(Vec<PendingOfficialRawCapture>, Option<String>), String> {
+    let limit = limit.clamp(1, 64);
+    executor
+        .read(move |conn| {
+            crate::owl::with_read_snapshot(conn, |conn, snapshot| {
+                let after_subject = parse_pending_history_transform_cursor(after.as_deref())?;
+                let (events, more) = crate::owl::current_iri_reference_subjects_page(
+                    conn,
+                    RAW_EVENT_SCOPE,
+                    &scope,
+                    after_subject.as_deref(),
+                    limit,
+                )
+                .map_err(|error| error.to_string())?;
+                let next = if more {
+                    events.last().map(|event| format_subject_cursor(event))
+                } else {
+                    None
+                };
+                let mut pending = Vec::new();
+                let mut invalid_counts = std::collections::BTreeMap::<&'static str, usize>::new();
+                for event in events {
+                    let item = (|| -> Result<Option<PendingOfficialRawCapture>, String> {
+                    if crate::owl::get_iri_property_as_of(
+                        conn,
+                        &event,
+                        "foundation:hasStatus",
+                        snapshot,
+                    )
+                    .map_err(|error| error.to_string())?
+                    .as_deref()
+                        != Some("foundation:Pending")
+                    {
+                        return Ok(None);
+                    }
+                    if crate::owl::get_iri_property_as_of(conn, &event, RAW_EVENT_SCOPE, snapshot)
+                        .map_err(|error| error.to_string())?
+                        .as_deref()
+                        != Some(scope.as_str())
+                    {
+                        return Err("official_raw_invalid:scope_conflict".into());
+                    }
+                    let kind = crate::owl::get_literal_property_as_of(
+                        conn,
+                        &event,
+                        "foundation:whatsappRawEventKind",
+                        snapshot,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    if !matches!(
+                        kind.as_deref(),
+                        Some(
+                            "official_inbound_capture"
+                                | "official_status_capture"
+                                | "official_history_notification"
+                                | "official_history_chunk"
+                        )
+                    ) {
+                        return Ok(None);
+                    }
+                    let types = crate::owl::match_instances_batch_as_of(
+                        conn,
+                        RAW_EVENT_CLASS,
+                        &[event.clone()],
+                        snapshot,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    if types.len() != 1 || !types[0].matches || types[0].has_malformed_type {
+                        return Err("official_raw_invalid:event_type_invalid".into());
+                    }
+                    if crate::owl::get_iri_property_as_of(
+                        conn,
+                        &event,
+                        "foundation:whatsappRawEventSession",
+                        snapshot,
+                    )
+                    .map_err(|error| error.to_string())?
+                    .as_deref()
+                        != Some(crate::core_ontology::whatsapp::SESSION_IRI)
+                        || crate::owl::get_literal_property_as_of(
+                            conn,
+                            &event,
+                            "foundation:whatsappRawEventLocatorVersion",
+                            snapshot,
+                        )
+                        .map_err(|error| error.to_string())?
+                        .as_deref()
+                            != Some("1")
+                    {
+                        return Err("official_raw_invalid:event_metadata_invalid".into());
+                    }
+                    let identity = crate::owl::get_literal_property_as_of(
+                        conn,
+                        &event,
+                        "foundation:externalId",
+                        snapshot,
+                    )
+                    .map_err(|error| error.to_string())?
+                    .ok_or("official_raw_invalid:identity_missing")?;
+                    let header_text = crate::owl::get_literal_property_as_of(
+                        conn,
+                        &event,
+                        "foundation:whatsappRawEventHeader",
+                        snapshot,
+                    )
+                    .map_err(|error| error.to_string())?
+                    .ok_or("official_raw_invalid:header_missing")?;
+                    let header: RawHistoryHeader = serde_json::from_str(&header_text)
+                        .map_err(|_| "official_raw_invalid:header_invalid")?;
+                    let (Some(chat), Some(message_id), Some(participant)) = (
+                        header.chat_key.as_deref(),
+                        header.message_id.as_deref(),
+                        header.participant.as_deref(),
+                    ) else {
+                        return Err("official_raw_invalid:header_incomplete".into());
+                    };
+                    let expected_identity = match kind.as_deref() {
+                        Some("official_history_chunk") => format!(
+                            "official-history-chunk-v1\0{scope}\0{chat}\0{participant}\0{message_id}\0{:?}\0{:?}",
+                            header.history_sync_type,
+                            header.history_chunk_order
+                        ),
+                        Some("official_history_notification") => format!(
+                            "official-history-notification-v1\0{scope}\0{chat}\0{participant}\0{message_id}\0{:?}",
+                            header.history_sync_type
+                        ),
+                        _ => format!(
+                            "official-live-v1\0{scope}\0{chat}\0{participant}\0{message_id}"
+                        ),
+                    };
+                    if identity != expected_identity {
+                        return Err("official_raw_invalid:identity_conflict".into());
+                    }
+                    let expected_event_path = serde_json::to_string(&(
+                        "official-capture-v1",
+                        kind.as_deref().unwrap_or_default(),
+                        &identity,
+                    )).map_err(|_| "official_raw_invalid:locator_invalid")?;
+                    if crate::owl::get_literal_property_as_of(
+                        conn, &event, "foundation:whatsappRawEventPath", snapshot,
+                    ).map_err(|error| error.to_string())?.as_deref() != Some(expected_event_path.as_str()) {
+                        return Err("official_raw_invalid:locator_conflict".into());
+                    }
+                    let record = crate::owl::get_iri_property_as_of(
+                        conn,
+                        &event,
+                        "foundation:whatsappRawEventSourceRecord",
+                        snapshot,
+                    )
+                    .map_err(|error| error.to_string())?
+                    .ok_or("official_raw_invalid:source_missing")?;
+                    let record_types = crate::owl::match_instances_batch_as_of(
+                        conn,
+                        "foundation:RawDataRecord",
+                        &[record.clone()],
+                        snapshot,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    if record_types.len() != 1
+                        || !record_types[0].matches
+                        || record_types[0].has_malformed_type
+                    {
+                        return Err("official_raw_invalid:source_type_invalid".into());
+                    }
+                    let external = crate::owl::get_literal_property_as_of(
+                        conn,
+                        &record,
+                        "foundation:externalId",
+                        snapshot,
+                    )
+                    .map_err(|error| error.to_string())?
+                    .ok_or("official_raw_invalid:source_identity_missing")?;
+                    let (prefix, extension) = match kind.as_deref() {
+                        Some("official_history_chunk") => ("zlib-v1:", "zlib"),
+                        Some("official_history_notification") => {
+                            ("history-notification-v1:", "pb")
+                        }
+                        _ => ("inbound-message-v1:", "pb"),
+                    };
+                    let digest = external
+                        .strip_prefix(prefix)
+                        .ok_or("official_raw_invalid:source_identity_conflict")?
+                        .to_owned();
+                    if crate::owl::get_literal_property_as_of(
+                        conn, &record, "foundation:rawSourceRef", snapshot,
+                    ).map_err(|error| error.to_string())?.as_deref()
+                        != Some(crate::core_ontology::whatsapp::SESSION_IRI)
+                    {
+                        return Err("official_raw_invalid:source_session_conflict".into());
+                    }
+                    let file = crate::owl::get_iri_property_as_of(
+                        conn,
+                        &record,
+                        "foundation:rawFile",
+                        snapshot,
+                    )
+                    .map_err(|error| error.to_string())?
+                    .ok_or("official_raw_invalid:file_missing")?;
+                    let path = crate::owl::get_literal_property_as_of(
+                        conn,
+                        &file,
+                        "foundation:filePath",
+                        snapshot,
+                    )
+                    .map_err(|error| error.to_string())?
+                    .ok_or("official_raw_invalid:file_path_missing")?;
+                    let file_types = crate::owl::match_instances_batch_as_of(
+                        conn, "foundation:File", &[file.clone()], snapshot,
+                    ).map_err(|error| error.to_string())?;
+                    let file_hash = crate::owl::get_literal_property_as_of(
+                        conn, &file, "foundation:fileHash", snapshot,
+                    ).map_err(|error| error.to_string())?;
+                    let expected_path = crate::paths::to_portable_path(
+                        &crate::paths::whatsapp_private_dir("whatsapp_inbound_envelopes").join(
+                            format!("whatsapp_history_{}.{extension}", digest.trim_start_matches("sha256:"))
+                        ),
+                    );
+                    if file_types.len() != 1 || !file_types[0].matches || file_types[0].has_malformed_type
+                        || file_hash.as_deref() != Some(digest.as_str()) || path != expected_path {
+                        return Err("official_raw_invalid:file_provenance_conflict".into());
+                    }
+                    let size = crate::owl::get_literal_property_as_of(
+                        conn,
+                        &file,
+                        "foundation:fileSize",
+                        snapshot,
+                    )
+                    .map_err(|error| error.to_string())?
+                    .and_then(|value| value.parse::<i64>().ok())
+                    .filter(|size| *size > 0)
+                    .ok_or("official_raw_invalid:file_size_invalid")?;
+                    Ok(Some(PendingOfficialRawCapture {
+                        event,
+                        scope: scope.clone(),
+                        kind: kind.unwrap_or_default(),
+                        identity,
+                        header,
+                        proof: HistoryRawProof {
+                            record,
+                            file,
+                            digest,
+                            path,
+                            size,
+                        },
+                    }))
+                    })();
+                    match item {
+                        Ok(Some(item)) => pending.push(item),
+                        Ok(None) => {},
+                        Err(error) if error.starts_with("official_raw_invalid:") => {
+                            let reason = match error.as_str() {
+                                "official_raw_invalid:scope_conflict" => "scope_conflict",
+                                "official_raw_invalid:event_type_invalid" => "event_type_invalid",
+                                "official_raw_invalid:event_metadata_invalid" => "event_metadata_invalid",
+                                "official_raw_invalid:identity_missing" => "identity_missing",
+                                "official_raw_invalid:header_missing" => "header_missing",
+                                "official_raw_invalid:header_invalid" => "header_invalid",
+                                "official_raw_invalid:header_incomplete" => "header_incomplete",
+                                "official_raw_invalid:identity_conflict" => "identity_conflict",
+                                "official_raw_invalid:locator_invalid" => "locator_invalid",
+                                "official_raw_invalid:locator_conflict" => "locator_conflict",
+                                "official_raw_invalid:source_missing" => "source_missing",
+                                "official_raw_invalid:source_type_invalid" => "source_type_invalid",
+                                "official_raw_invalid:source_identity_missing" => "source_identity_missing",
+                                "official_raw_invalid:source_identity_conflict" => "source_identity_conflict",
+                                "official_raw_invalid:source_session_conflict" => "source_session_conflict",
+                                "official_raw_invalid:file_missing" => "file_missing",
+                                "official_raw_invalid:file_path_missing" => "file_path_missing",
+                                "official_raw_invalid:file_provenance_conflict" => "file_provenance_conflict",
+                                "official_raw_invalid:file_size_invalid" => "file_size_invalid",
+                                _ => "invalid",
+                            };
+                            *invalid_counts.entry(reason).or_default() += 1;
+                        },
+                        Err(error) => return Err(error),
+                    }
+                }
+                for (reason, count) in invalid_counts {
+                    crate::diagnostics::log_backend("warn", &format!("[whatsapp] official RAW recovery skipped_invalid reason={reason} count={count}"));
+                }
+                Ok((pending, next))
+            })
+        })
+        .await
 }
 
 pub(crate) async fn ensure_whatsapp_import_scope(
@@ -4289,6 +4945,31 @@ pub(crate) async fn ensure_whatsapp_import_scope(
             })
         })
         .await
+}
+
+fn validate_account_import_scope_at(
+    conn: &crate::owl::Connection,
+    scope: &str,
+    snapshot: i64,
+) -> Result<(), String> {
+    let matches = crate::owl::match_instances_batch_as_of(
+        conn,
+        "foundation:WhatsAppImportScope",
+        &[scope.to_owned()],
+        snapshot,
+    )
+    .map_err(|error| error.to_string())?;
+    if matches.len() != 1
+        || !matches[0].matches
+        || matches[0].has_malformed_type
+        || crate::owl::get_literal_property(conn, scope, "foundation:whatsappImportScopeKind")
+            .map_err(|error| error.to_string())?
+            .as_deref()
+            != Some("account")
+    {
+        return Err("WhatsApp import scope invalid".into());
+    }
+    Ok(())
 }
 
 pub(crate) async fn scope_raw_history_page(
@@ -4860,6 +5541,542 @@ pub(crate) async fn persist_history_raw_occurrence(
     .map(|(iri, _created)| iri)
 }
 
+/// Persist bytes and an account-scoped RAW occurrence from an upstream SDK hook.
+/// The hook returns success only after both the protected blob and graph record
+/// are durable, so the SDK may then acknowledge the source item.
+fn official_capture_headers_compatible(stored: &str, incoming: &str) -> Result<bool, String> {
+    let mut old: RawHistoryHeader = serde_json::from_str(stored).map_err(|_| "Official RAW stored header malformed")?;
+    let mut new: RawHistoryHeader = serde_json::from_str(incoming).map_err(|_| "Official RAW incoming header malformed")?;
+    let compatible_optional = |a: &Option<String>, b: &Option<String>| a.is_none() || b.is_none() || a == b;
+    if !compatible_optional(&old.push_name, &new.push_name) ||
+       (old.ephemeral_expiration_seconds.is_some() && new.ephemeral_expiration_seconds.is_some() && old.ephemeral_expiration_seconds != new.ephemeral_expiration_seconds) {
+        return Ok(false);
+    }
+    old.push_name = None;
+    new.push_name = None;
+    old.ephemeral_expiration_seconds = None;
+    new.ephemeral_expiration_seconds = None;
+    Ok(old == new)
+}
+
+pub(crate) struct OfficialRawCaptureInput {
+    pub identity: String,
+    pub kind: &'static str,
+    pub payload: bytes::Bytes,
+    pub format: &'static str,
+    pub extension: &'static str,
+    pub header: RawHistoryHeader,
+}
+
+pub(crate) async fn persist_official_raw_capture(
+    executor: &DbExecutor, scope: String, identity: String, kind: &'static str,
+    payload: bytes::Bytes, format: &'static str, extension: &'static str, header: RawHistoryHeader,
+) -> Result<String, String> {
+    let mut events = persist_official_raw_batch(executor, scope, vec![OfficialRawCaptureInput {
+        identity, kind, payload, format, extension, header,
+    }]).await?;
+    events.pop().ok_or_else(|| "Official RAW batch was empty".into())
+}
+
+pub(crate) async fn persist_official_raw_batch(
+    executor: &DbExecutor, scope: String, inputs: Vec<OfficialRawCaptureInput>,
+) -> Result<Vec<String>, String> {
+    if scope.is_empty() || inputs.iter().any(|i| i.identity.is_empty() || i.payload.is_empty()) {
+        return Err("Official RAW capture identity or payload is empty".into());
+    }
+    let validation_scope = scope.clone();
+    executor.read(move |conn| crate::owl::with_read_snapshot(conn, |conn, snapshot| {
+        validate_account_import_scope_at(conn, &validation_scope, snapshot)
+    })).await?;
+    let directory = crate::paths::whatsapp_private_dir("whatsapp_inbound_envelopes");
+    let session = crate::core_ontology::whatsapp::SESSION_IRI.to_string();
+    let mut prepared = Vec::with_capacity(inputs.len());
+    let mut staged_by_file = std::collections::HashMap::<(String, &'static str), PreparedWhatsappRaw>::new();
+    for input in inputs {
+        let OfficialRawCaptureInput { identity, kind, payload, format, extension, header } = input;
+        let digest = crate::files::sha256_hex(&payload);
+        let raw_identity = format!("{session}\0{format}\0{digest}");
+        let digest_key = digest.clone();
+        let path = directory.join(format!("whatsapp_history_{}.{extension}", digest.trim_start_matches("sha256:")));
+        let proof = HistoryRawProof {
+            record: stable_iri("RawDataRecord", &raw_identity),
+            file: stable_iri("File", &raw_identity), digest,
+            path: crate::paths::to_portable_path(&path),
+            size: i64::try_from(payload.len()).map_err(|_| "Official RAW capture is too large")?,
+        };
+        let staged = if let Some(existing) = staged_by_file.get(&(digest_key.clone(), extension)) {
+            existing.clone()
+        } else {
+            let value = prepare_whatsapp_raw_at(executor, payload, directory.clone(), 64 * 1024 * 1024, format, extension, "WhatsApp inbound capture").await?;
+            staged_by_file.insert((digest_key, extension), value.clone());
+            value
+        };
+        let event_path = serde_json::to_string(&("official-capture-v1", kind, &identity)).map_err(|_| "Official RAW capture locator failed")?;
+        let event_header = serde_json::to_string(&header).map_err(|_| "Official RAW capture metadata failed")?;
+        let event = official_raw_capture_event_iri(&scope, &identity);
+        prepared.push((identity, kind, format, header, proof, event_path, event_header, event, staged));
+    }
+    let result: Vec<String> = prepared.iter().map(|entry| entry.7.clone()).collect();
+    let migrated_locators = executor.write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
+        crate::owl::with_transaction(conn, |conn| {
+            let mut migrated_locators = Vec::<String>::new();
+            for (identity, kind, format, header, proof, event_path, event_header, event, staged) in prepared {
+                let registered = register_whatsapp_raw_at(conn, &staged)?;
+                let (registered_record, legacy) = registered.split_once("\nlegacy:").map_or((registered.as_str(), None), |(record, old)| (record, Some(old)));
+                if registered_record != proof.record { return Err("Official RAW source identity conflict".into()); }
+                if let Some(legacy) = legacy { migrated_locators.push(legacy.to_owned()); }
+                let session = session.clone();
+                let snapshot = crate::owl::current_snapshot_tx(conn).map_err(|e| e.to_string())?;
+                validate_account_import_scope_at(conn, &scope, snapshot)?;
+                let raw_type = crate::owl::match_instances_batch_as_of(
+                    conn,
+                    "foundation:RawDataRecord",
+                    &[proof.record.clone()],
+                    snapshot,
+                )
+                .map_err(|e| e.to_string())?;
+                if raw_type.len() != 1 || !raw_type[0].matches || raw_type[0].has_malformed_type {
+                    return Err("Official RAW source record unavailable".into());
+                }
+                let source_file = crate::owl::get_iri_property_as_of(
+                    conn,
+                    &proof.record,
+                    "foundation:rawFile",
+                    snapshot,
+                )
+                .map_err(|e| e.to_string())?
+                .ok_or("Official RAW source file unavailable")?;
+                let expected_external_id = format!("{format}:{}", proof.digest);
+                if source_file != proof.file
+                    || crate::owl::get_literal_property_as_of(
+                        conn,
+                        &proof.record,
+                        "foundation:externalId",
+                        snapshot,
+                    )
+                    .map_err(|e| e.to_string())?
+                    .as_deref()
+                        != Some(expected_external_id.as_str())
+                {
+                    return Err("Official RAW source provenance conflict".into());
+                }
+
+                if crate::owl::Individual::exists(conn, &event).map_err(|e| e.to_string())? {
+                    let types = crate::owl::match_instances_batch_as_of(
+                        conn,
+                        "foundation:WhatsAppRawEvent",
+                        &[event.clone()],
+                        snapshot,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if types.len() != 1
+                        || !types[0].matches
+                        || types[0].has_malformed_type
+                        || crate::owl::get_iri_property_as_of(
+                            conn,
+                            &event,
+                            "foundation:whatsappRawEventSourceRecord",
+                            snapshot,
+                        )
+                        .map_err(|e| e.to_string())?
+                        .as_deref()
+                            != Some(proof.record.as_str())
+                        || crate::owl::get_iri_property_as_of(
+                            conn,
+                            &event,
+                            "foundation:whatsappRawEventScope",
+                            snapshot,
+                        )
+                        .map_err(|e| e.to_string())?
+                        .as_deref()
+                            != Some(scope.as_str())
+                        || crate::owl::get_literal_property_as_of(
+                            conn,
+                            &event,
+                            "foundation:externalId",
+                            snapshot,
+                        )
+                        .map_err(|e| e.to_string())?
+                        .as_deref()
+                            != Some(identity.as_str())
+                        || !crate::owl::get_literal_property_as_of(
+                            conn,
+                            &event,
+                            "foundation:whatsappRawEventHeader",
+                            snapshot,
+                        )
+                        .map_err(|e| e.to_string())?
+                        .map(|stored| official_capture_headers_compatible(&stored, &event_header))
+                        .transpose()?
+                        .unwrap_or(false)
+                    {
+                        return Err("Official RAW event identity conflict".into());
+                    }
+                    continue;
+                }
+
+                let item = crate::owl::Individual::new(&event);
+                item.assert_without_icon(
+                    conn,
+                    "foundation:WhatsAppRawEvent",
+                    "Evento bruto WhatsApp",
+                    ORIGIN,
+                )
+                .map_err(|e| e.to_string())?;
+                let mut fields = vec![
+                    (
+                        "foundation:hasStatus",
+                        Object::Iri("foundation:Pending".into()),
+                    ),
+                    (
+                        "foundation:whatsappRawEventSourceRecord",
+                        Object::Iri(proof.record.clone()),
+                    ),
+                    ("foundation:whatsappRawEventSession", Object::Iri(session)),
+                    ("foundation:whatsappRawEventScope", Object::Iri(scope.clone())),
+                    (
+                        "foundation:whatsappRawEventPath",
+                        history_event_text(event_path),
+                    ),
+                    (
+                        "foundation:whatsappRawEventLocatorVersion",
+                        history_event_text("1"),
+                    ),
+                    ("foundation:whatsappRawEventKind", history_event_text(kind)),
+                    ("foundation:externalId", history_event_text(identity)),
+                    (
+                        "foundation:whatsappRawEventHeader",
+                        history_event_text(event_header),
+                    ),
+                    (
+                        "foundation:receivedAt",
+                        Object::DateTime(chrono::Utc::now().to_rfc3339()),
+                    ),
+                ];
+                if let Some(value) = header.chat_key {
+                    fields.push((
+                        "foundation:whatsappRawEventChatKey",
+                        history_event_text(value),
+                    ));
+                }
+                if let Some(value) = header.message_id {
+                    fields.push((
+                        "foundation:whatsappRawEventMessageId",
+                        history_event_text(value),
+                    ));
+                }
+                if let Some(value) = header.from_me {
+                    fields.push(("foundation:whatsappRawEventFromMe", Object::Boolean(value)));
+                }
+                if let Some(value) = header.timestamp_ms {
+                    fields.push((
+                        "foundation:whatsappRawEventTimestampMs",
+                        Object::Integer(value),
+                    ));
+                }
+                if let Some(value) = header.participant {
+                    fields.push((
+                        "foundation:whatsappRawEventParticipant",
+                        history_event_text(value),
+                    ));
+                }
+                item.add_properties(
+                    conn,
+                    fields
+                        .into_iter()
+                        .map(|(property, value)| (property.to_owned(), vec![value]))
+                        .collect(),
+                    ORIGIN,
+                )
+                .map_err(|e| e.to_string())?;
+
+            }
+            serde_json::to_string(&migrated_locators).map_err(|_| "Legacy RAW cleanup list serialization failed".into())
+        })
+    }).await?;
+    let migrated_locators: Vec<String> = serde_json::from_str(&migrated_locators).map_err(|_| "Legacy RAW cleanup list malformed")?;
+    for locator in migrated_locators { cleanup_legacy_whatsapp_file_best_effort(&locator); }
+    Ok(result)
+}
+
+pub(crate) fn official_raw_capture_event_iri(scope: &str, identity: &str) -> String {
+    stable_iri(
+        "WhatsAppRawEvent",
+        &format!("official-ingress-v1\0{scope}\0{identity}"),
+    )
+}
+
+/// Settle a captured live occurrence only after its semantic target is durable.
+pub(crate) async fn settle_official_raw_capture(
+    executor: &DbExecutor,
+    event: String,
+    scope: String,
+    target: String,
+) -> Result<(), String> {
+    executor
+        .write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
+            crate::owl::with_transaction(conn, |conn| {
+                let snapshot = crate::owl::current_snapshot_tx(conn).map_err(|e| e.to_string())?;
+                let kind = crate::owl::get_literal_property_as_of(
+                    conn,
+                    &event,
+                    "foundation:whatsappRawEventKind",
+                    snapshot,
+                )
+                .map_err(|e| e.to_string())?;
+                let event_types = crate::owl::match_instances_batch_as_of(
+                    conn,
+                    "foundation:WhatsAppRawEvent",
+                    &[event.clone()],
+                    snapshot,
+                )
+                .map_err(|e| e.to_string())?;
+                if event_types.len() != 1
+                    || !event_types[0].matches
+                    || event_types[0].has_malformed_type
+                    || crate::owl::get_iri_property_as_of(
+                        conn,
+                        &event,
+                        "foundation:whatsappRawEventScope",
+                        snapshot,
+                    )
+                    .map_err(|e| e.to_string())?
+                    .as_deref()
+                        != Some(scope.as_str())
+                    || !matches!(
+                        kind.as_deref(),
+                        Some("official_inbound_capture" | "official_status_capture")
+                    )
+                {
+                    return Err("Official RAW settlement source conflict".into());
+                }
+                let target_class = match kind.as_deref() {
+                    Some("official_inbound_capture") => "foundation:WhatsAppMessage",
+                    Some("official_status_capture") => "foundation:WhatsAppStatus",
+                    _ => return Err("Official RAW settlement source kind invalid".into()),
+                };
+                let target_types = crate::owl::match_instances_batch_as_of(
+                    conn,
+                    target_class,
+                    &[target.clone()],
+                    snapshot,
+                )
+                .map_err(|e| e.to_string())?;
+                if target_types.len() != 1
+                    || !target_types[0].matches
+                    || target_types[0].has_malformed_type
+                {
+                    return Err("Official RAW settlement target unavailable".into());
+                }
+                crate::core_ontology::data_sync::mark_raw_transformed(
+                    conn,
+                    &event,
+                    &[target.as_str()],
+                )?;
+                Ok(String::new())
+            })
+        })
+        .await?;
+    Ok(())
+}
+
+fn validate_official_raw_event_tx(
+    conn: &crate::owl::Connection,
+    event: &str,
+    scope: &str,
+    expected_kind: &str,
+    expected_identity: &str,
+    expected_record: &str,
+    expected_digest: &str,
+) -> Result<(), String> {
+    let snapshot = crate::owl::current_snapshot_tx(conn).map_err(|error| error.to_string())?;
+    validate_account_import_scope_at(conn, scope, snapshot)?;
+    let types = crate::owl::match_instances_batch_as_of(
+        conn,
+        RAW_EVENT_CLASS,
+        &[event.to_owned()],
+        snapshot,
+    )
+    .map_err(|error| error.to_string())?;
+    if types.len() != 1
+        || !types[0].matches
+        || types[0].has_malformed_type
+        || crate::owl::get_iri_property_as_of(conn, event, RAW_EVENT_SCOPE, snapshot)
+            .map_err(|error| error.to_string())?
+            .as_deref()
+            != Some(scope)
+        || crate::owl::get_iri_property_as_of(conn, event, "foundation:hasStatus", snapshot)
+            .map_err(|error| error.to_string())?
+            .as_deref()
+            != Some("foundation:Pending")
+        || crate::owl::get_literal_property_as_of(
+            conn,
+            event,
+            "foundation:whatsappRawEventKind",
+            snapshot,
+        )
+        .map_err(|error| error.to_string())?
+        .as_deref()
+            != Some(expected_kind)
+        || crate::owl::get_iri_property_as_of(
+            conn,
+            event,
+            "foundation:whatsappRawEventSession",
+            snapshot,
+        )
+        .map_err(|error| error.to_string())?
+        .as_deref()
+            != Some(crate::core_ontology::whatsapp::SESSION_IRI)
+        || crate::owl::get_literal_property_as_of(conn, event, "foundation:externalId", snapshot)
+            .map_err(|error| error.to_string())?
+            .as_deref()
+            != Some(expected_identity)
+        || crate::owl::get_iri_property_as_of(
+            conn,
+            event,
+            "foundation:whatsappRawEventSourceRecord",
+            snapshot,
+        )
+        .map_err(|error| error.to_string())?
+        .as_deref()
+            != Some(expected_record)
+    {
+        return Err("Official RAW event is no longer pending in the authenticated scope".into());
+    }
+    let record_types = crate::owl::match_instances_batch_as_of(
+        conn,
+        "foundation:RawDataRecord",
+        &[expected_record.to_owned()],
+        snapshot,
+    )
+    .map_err(|error| error.to_string())?;
+    let record_external = crate::owl::get_literal_property_as_of(
+        conn,
+        expected_record,
+        "foundation:externalId",
+        snapshot,
+    )
+    .map_err(|error| error.to_string())?;
+    let file =
+        crate::owl::get_iri_property_as_of(conn, expected_record, "foundation:rawFile", snapshot)
+            .map_err(|error| error.to_string())?;
+    let file_hash = match file {
+        Some(file) => {
+            crate::owl::get_literal_property_as_of(conn, &file, "foundation:fileHash", snapshot)
+                .map_err(|error| error.to_string())?
+        }
+        None => None,
+    };
+    let expected_format = match expected_kind {
+        "official_inbound_capture" | "official_status_capture" => "inbound-message-v1",
+        "official_history_notification" => "history-notification-v1",
+        "official_history_chunk" => "zlib-v1",
+        _ => return Err("Official RAW event kind is unsupported".into()),
+    };
+    let expected_record_external = format!("{expected_format}:{expected_digest}");
+    if record_types.len() != 1
+        || !record_types[0].matches
+        || record_types[0].has_malformed_type
+        || record_external.as_deref() != Some(expected_record_external.as_str())
+        || file_hash.as_deref() != Some(expected_digest)
+    {
+        return Err("Official RAW source provenance changed before settlement".into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn validate_official_raw_capture_pending(
+    executor: &DbExecutor,
+    event: String,
+    scope: String,
+    kind: String,
+    identity: String,
+    proof: HistoryRawProof,
+) -> Result<(), String> {
+    executor
+        .read(move |conn| {
+            validate_official_raw_event_tx(
+                conn,
+                &event,
+                &scope,
+                &kind,
+                &identity,
+                &proof.record,
+                &proof.digest,
+            )
+        })
+        .await
+}
+
+pub(crate) async fn finish_official_raw_capture(
+    executor: &DbExecutor,
+    event: String,
+    scope: String,
+    kind: String,
+    identity: String,
+    proof: HistoryRawProof,
+    transformed_into: Vec<String>,
+) -> Result<(), String> {
+    executor
+        .write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
+            crate::owl::with_transaction(conn, |conn| {
+                validate_official_raw_event_tx(
+                    conn,
+                    &event,
+                    &scope,
+                    &kind,
+                    &identity,
+                    &proof.record,
+                    &proof.digest,
+                )?;
+                let snapshot =
+                    crate::owl::current_snapshot_tx(conn).map_err(|error| error.to_string())?;
+                let target_types = crate::owl::match_instances_batch_as_of(
+                    conn,
+                    "foundation:RawDataRecord",
+                    &transformed_into,
+                    snapshot,
+                )
+                .map_err(|error| error.to_string())?;
+                if target_types.len() != transformed_into.len()
+                    || target_types
+                        .iter()
+                        .any(|target| !target.matches || target.has_malformed_type)
+                {
+                    return Err("Official history capture output is unavailable".into());
+                }
+                let targets = transformed_into
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                crate::core_ontology::data_sync::mark_raw_transformed(conn, &event, &targets)?;
+                Ok(String::new())
+            })
+        })
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn finish_official_history_capture(
+    executor: &DbExecutor,
+    event: String,
+    scope: String,
+    identity: String,
+    proof: HistoryRawProof,
+    transformed_into: Vec<String>,
+) -> Result<(), String> {
+    finish_official_raw_capture(
+        executor,
+        event,
+        scope,
+        "official_history_chunk".to_owned(),
+        identity,
+        proof,
+        transformed_into,
+    )
+    .await
+}
+
 fn raw_history_event_properties(
     source_record: &str,
     session: &str,
@@ -5354,9 +6571,8 @@ async fn history_notification_jobs_page(
                 let (id, chat, sender, _padding): (String, String, String, u8) = serde_json::from_str(&key).map_err(|_| "History notification key invalid")?;
                 let expected = stable_iri("WhatsAppHistoryNotificationJob", &format!("{}\0{chat}\0{sender}\0{id}", crate::core_ontology::whatsapp::SESSION_IRI));
                 if &expected != job {
-                    let stanza = whatsapp_rust::store::signal_overlay::SignalStanzaIdentity { message_id: id, chat, sender };
-                    let stanza_key = atomic_stanza_key(&stanza)?;
-                    let marker = OntologyWhatsAppBackend::verified_atomic_stanza(conn, &stanza, &stanza_key)?.ok_or("History notification identity conflict")?;
+                    let stanza_key = atomic_stanza_key_fields(&id, &chat, &sender)?;
+                    let marker = OntologyWhatsAppBackend::verified_atomic_stanza(conn, &id, &chat, &sender, &stanza_key)?.ok_or("History notification identity conflict")?;
                     if !marker.jobs.iter().any(|(_, marker_job, _, _)| marker_job == job) { return Err("History notification identity conflict".into()); }
                 }
                 if literal(job, "foundation:whatsappHistoryNotificationVersion")? != "1" { return Err("History notification version invalid".into()); }
@@ -5683,14 +6899,56 @@ fn finish_sensitive_publication(
         .map_err(|e| e.to_string())
 }
 
+#[derive(Clone)]
+enum SensitivePayloadInput {
+    Owned(bytes::Bytes),
+    #[cfg(any(feature = "synthetic-harness", feature = "paired-journal-pilot"))]
+    Pending(whatsapp_rust::wacore::store::traits::PendingInboundPayload),
+}
+
+impl SensitivePayloadInput {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            #[cfg(any(feature = "synthetic-harness", feature = "paired-journal-pilot"))]
+            Self::Pending(payload) => payload.bytes(),
+        }
+    }
+}
+
+fn verify_sensitive_file_bytes(file: &mut std::fs::File, expected: &[u8]) -> Result<(), String> {
+    use std::io::Read;
+    let mut buffer = [0u8; 64 * 1024];
+    let mut offset = 0usize;
+    loop {
+        let count = file.read(&mut buffer).map_err(|_| "Private file verification failed")?;
+        if count == 0 { break; }
+        let end = offset.checked_add(count).ok_or("Private file size invalid")?;
+        if end > expected.len() || buffer[..count] != expected[offset..end] {
+            return Err("Private file conflict".into());
+        }
+        offset = end;
+    }
+    if offset != expected.len() { return Err("Private file conflict".into()); }
+    Ok(())
+}
+
 async fn stage_sensitive_payload(
     executor: &DbExecutor,
     path: &std::path::Path,
     payload: &[u8],
 ) -> Result<SensitivePayloadLease, String> {
-    let digest = crate::files::sha256_hex(payload);
+    stage_sensitive_payload_shared(executor, path, SensitivePayloadInput::Owned(bytes::Bytes::copy_from_slice(payload))).await
+}
+
+async fn stage_sensitive_payload_shared(
+    executor: &DbExecutor,
+    path: &std::path::Path,
+    payload: SensitivePayloadInput,
+) -> Result<SensitivePayloadLease, String> {
+    let digest = crate::files::sha256_hex(payload.as_bytes());
     for attempt in 0..40 {
-        match stage_sensitive_payload_once(executor, path, payload, &digest).await {
+        match stage_sensitive_payload_once(executor, path, payload.clone(), &digest).await {
             Err(error) if error == "File is in use" && attempt < 39 => {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await
             }
@@ -5703,7 +6961,7 @@ async fn stage_sensitive_payload(
 async fn stage_sensitive_payload_once(
     executor: &DbExecutor,
     path: &std::path::Path,
-    payload: &[u8],
+    payload: SensitivePayloadInput,
     digest: &str,
 ) -> Result<SensitivePayloadLease, String> {
     #[cfg(not(unix))]
@@ -5778,7 +7036,7 @@ async fn stage_sensitive_payload_once(
         let marker = stable_iri("File", &format!("internal-file-identity\0{physical}"));
         let expected_digest = digest.to_string();
         let expected_size =
-            i64::try_from(payload.len()).map_err(|_| "Private file size invalid")?;
+            i64::try_from(payload.as_bytes().len()).map_err(|_| "Private file size invalid")?;
         let marker_for_check = marker.clone();
         let integrity_digest = expected_digest.clone();
         let known_integrity = if existing {
@@ -5898,7 +7156,6 @@ async fn stage_sensitive_payload_once(
                 })
             })
             .await?;
-        let payload = payload.to_vec();
         let target = path.to_path_buf();
         let identity = physical.clone();
         let verify_existing_bytes = !known_integrity;
@@ -5914,33 +7171,22 @@ async fn stage_sensitive_payload_once(
                         .metadata()
                         .map_err(|_| "Private file verification failed")?;
                     if !metadata.file_type().is_file()
-                        || metadata.len() != payload.len() as u64
+                        || metadata.len() != payload.as_bytes().len() as u64
                         || metadata.dev() != opened.dev()
                         || metadata.ino() != opened.ino()
                     {
                         return Err("Private file conflict".into());
                     }
                     if verify_existing_bytes {
-                        let mut bytes = Vec::new();
-                        file.read_to_end(&mut bytes)
-                            .map_err(|_| "Private file verification failed")?;
-                        if bytes != payload {
-                            return Err("Private file conflict".into());
-                        }
+                        verify_sensitive_file_bytes(&mut file, payload.as_bytes())?;
                     }
                 } else {
-                    file.write_all(&payload)
+                    file.write_all(payload.as_bytes())
                         .map_err(|_| "Private file write failed")?;
                     file.sync_all().map_err(|_| "Private file sync failed")?;
                     let mut check = std::fs::File::open(&temporary)
                         .map_err(|_| "Private file verification failed")?;
-                    let mut bytes = Vec::new();
-                    check
-                        .read_to_end(&mut bytes)
-                        .map_err(|_| "Private file verification failed")?;
-                    if bytes != payload {
-                        return Err("Private file conflict".into());
-                    }
+                    verify_sensitive_file_bytes(&mut check, payload.as_bytes())?;
                     if let Err(error) = std::fs::hard_link(&temporary, &target) {
                         if error.kind() == std::io::ErrorKind::AlreadyExists {
                             let _ = std::fs::remove_file(&temporary);
@@ -5963,13 +7209,7 @@ async fn stage_sensitive_payload_once(
                             out.sync_all().map_err(|_| "Private file sync failed")?;
                             let mut check = std::fs::File::open(&target_temporary)
                                 .map_err(|_| "Private file copy verification failed")?;
-                            let mut bytes = Vec::new();
-                            check
-                                .read_to_end(&mut bytes)
-                                .map_err(|_| "Private file copy verification failed")?;
-                            if bytes != payload {
-                                return Err("Private file conflict".into());
-                            }
+                            verify_sensitive_file_bytes(&mut check, payload.as_bytes())?;
                             match std::fs::hard_link(&target_temporary, &target) {
                                 Ok(()) => {}
                                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -6018,15 +7258,173 @@ async fn stage_sensitive_payload_once(
     }
 }
 
-async fn stage_whatsapp_raw_at(
-    executor: &DbExecutor,
-    payload: bytes::Bytes,
-    directory: std::path::PathBuf,
-    limit: usize,
+#[derive(Clone)]
+struct PreparedWhatsappRaw {
+    digest: String,
+    file_name: String,
+    path: std::path::PathBuf,
+    size: i64,
     format: &'static str,
-    extension: &'static str,
     label: &'static str,
-) -> Result<String, String> {
+    staged_sensitive: Option<SensitivePayloadLease>,
+}
+
+/// Test-only integration boundary. The task owns the SDK payload and lease
+/// until all detached storage and transactional work has completed.
+#[cfg(any(feature = "synthetic-harness", feature = "paired-journal-pilot"))]
+pub struct SyntheticPendingGate {
+    pub staged: tokio::sync::oneshot::Sender<()>,
+    pub proceed: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(any(feature = "synthetic-harness", feature = "paired-journal-pilot"))]
+pub async fn synthetic_stage_and_put_pending(
+    executor: DbExecutor,
+    scope: String,
+    chat: String,
+    sender: String,
+    id: String,
+    expected_group_revision: Option<i64>,
+    expected_row_revision: Option<i64>,
+    payload: whatsapp_rust::wacore::store::traits::PendingInboundPayload,
+    max_bytes: usize,
+    gate: Option<SyntheticPendingGate>,
+) -> Result<bool, String> {
+    if payload.bytes().len() > max_bytes || max_bytes > 64 * 1024 * 1024 {
+        return Err("pending payload exceeds bound".into());
+    }
+    tokio::spawn(async move {
+        let lease = payload.lease();
+        let digest = crate::files::sha256_hex(payload.bytes());
+        let directory = crate::paths::ensure_whatsapp_private_dir("whatsapp_inbound_envelopes")?;
+        let row_hash = crate::whatsapp_pending_index::row_key(&scope, &chat, &sender, &id)?;
+        let file_name = format!("journal_{}_{}.pending", row_hash, digest.trim_start_matches("sha256:"));
+        let path = directory.join(&file_name);
+        let size = i64::try_from(payload.bytes().len()).map_err(|_| "pending payload exceeds bound")?;
+        let staged = stage_sensitive_payload_shared(&executor, &path, SensitivePayloadInput::Pending(payload)).await?;
+        if let Some(gate) = gate {
+            let _ = gate.staged.send(());
+            gate.proceed.await.map_err(|_| "pending staging gate closed")?;
+        }
+        let physical_identity = crate::core_ontology::file_protection::physical_identity(&staged._published_file)?;
+        let proof = crate::whatsapp_pending_index::PendingFileRef {
+            marker: staged.marker.clone(), identity: physical_identity, row_hash,
+            digest, path: crate::paths::to_portable_path(&path), size,
+        };
+        let result = executor.write(move |conn| {
+            let _lease = lease;
+            crate::whatsapp_pending_index::put_pending_metadata(
+                conn, &scope, &chat, &sender, &id, expected_group_revision, expected_row_revision,
+                &proof, |conn| {
+                    finish_sensitive_publication(conn, &staged)
+                },
+            ).map(|applied| if applied { "applied" } else { "conflict" }.to_string())
+        }).await?;
+        Ok(result == "applied")
+    }).await.map_err(|_| "pending file worker failed".to_string())?
+}
+
+/// Test-only bounded journal read. Group selection, pending reference and
+/// graph provenance are checked in one snapshot; the detached task retains
+/// the SDK lease through file verification.
+#[cfg(any(feature = "synthetic-harness", feature = "paired-journal-pilot"))]
+pub async fn synthetic_read_pending_file(
+    executor: DbExecutor,
+    scope: String,
+    chat: String,
+    sender: String,
+    id: String,
+    max_bytes: usize,
+    lease: whatsapp_rust::wacore::store::traits::PendingInboundLease,
+    group: bool,
+) -> Result<Option<(String, whatsapp_rust::wacore::store::traits::PendingInboundRecord)>, String> {
+    tokio::spawn(async move {
+        let read_lease = lease.clone();
+        let selected = executor.read(move |conn| {
+            let _lease = read_lease;
+            crate::owl::with_read_snapshot(conn, |conn, snapshot| {
+                let selected = if group {
+                    crate::whatsapp_pending_index::read_group_pending_metadata(conn, &scope, &chat, &sender, &id)?
+                } else {
+                    let state = crate::whatsapp_pending_index::read_pending_metadata(conn, &scope, &chat, &sender, &id)?;
+                    if state.file.is_some() { Some((sender.clone(), state)) } else { None }
+                };
+                let Some((physical_sender, state)) = selected else { return Ok(None); };
+                let proof = state.file.ok_or("pending file reference unavailable")?;
+                crate::whatsapp_pending_index::verify_pending_file_reference_at(conn, &proof, snapshot)?;
+                Ok(Some((physical_sender, proof)))
+            })
+        }).await?;
+        let Some((physical_sender, proof)) = selected else { return Ok(None); };
+        let path = crate::paths::resolve_path(&proof.path);
+        let record = synthetic_load_pending_file_bounded(proof, path, max_bytes, lease).await?;
+        Ok(Some((physical_sender, record)))
+    }).await.map_err(|_| "pending read worker failed".to_string())?
+}
+
+/// Test-only cleanup of one known journal file. The writer transaction and
+/// the SDK lease are held through inode verification, unlink, and marker retire.
+#[cfg(all(feature = "synthetic-harness", unix))]
+pub async fn synthetic_cleanup_pending_file(
+    executor: DbExecutor,
+    proof: crate::whatsapp_pending_index::PendingFileRef,
+    lease: whatsapp_rust::wacore::store::traits::PendingInboundLease,
+    fail_after_unlink: bool,
+) -> Result<bool, String> {
+    proof.validate().map_err(str::to_string)?;
+    tokio::spawn(async move {
+        let outcome = executor.write(move |conn| {
+            let _lease = lease;
+            crate::owl::with_transaction(conn, |conn| {
+                if !crate::whatsapp_pending_index::pending_cleanup_is_safe(conn, &proof)? {
+                    return Ok("not-safe".to_string());
+                }
+                let snapshot = crate::owl::current_snapshot_tx(conn).map_err(|_| "pending cleanup unavailable")?;
+                crate::whatsapp_pending_index::verify_pending_file_reference_at(conn, &proof, snapshot)?;
+                let path = crate::paths::resolve_path(&proof.path);
+                let parent = crate::paths::whatsapp_private_dir("whatsapp_inbound_envelopes");
+                if path.parent() != Some(parent.as_path()) { return Err("pending cleanup path invalid".into()); }
+                let dir_meta = std::fs::symlink_metadata(&parent).map_err(|_| "pending cleanup directory unavailable")?;
+                use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+                if !dir_meta.file_type().is_dir() || dir_meta.permissions().mode() & 0o077 != 0 {
+                    return Err("pending cleanup directory invalid".into());
+                }
+                match std::fs::symlink_metadata(&path) {
+                    Ok(path_meta) => {
+                        if !path_meta.file_type().is_file() { return Err("pending cleanup file invalid".into()); }
+                        let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                            .open(&path).map_err(|_| "pending cleanup file unavailable")?;
+                        let opened = file.metadata().map_err(|_| "pending cleanup file unavailable")?;
+                        if path_meta.dev() != opened.dev() || path_meta.ino() != opened.ino()
+                            || crate::core_ontology::file_protection::physical_identity(&file)? != proof.identity {
+                            return Err("pending cleanup identity conflict".into());
+                        }
+                        let _file_lease = crate::core_ontology::file_protection::begin_internal_publish(&file)?;
+                        std::fs::remove_file(&path).map_err(|_| "pending cleanup unlink failed")?;
+                        std::fs::File::open(&parent).and_then(|dir| dir.sync_all()).map_err(|_| "pending cleanup sync failed")?;
+                        if fail_after_unlink { return Err("synthetic failure after unlink".into()); }
+                        if !crate::whatsapp_pending_index::finish_pending_cleanup(conn, &proof)? {
+                            return Err("pending cleanup state changed".into());
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        if !crate::whatsapp_pending_index::finish_pending_cleanup(conn, &proof)? {
+                            return Err("pending cleanup state changed".into());
+                        }
+                    }
+                    Err(_) => return Err("pending cleanup file unavailable".into()),
+                }
+                Ok("cleaned".to_string())
+            })
+        }).await?;
+        Ok(outcome == "cleaned")
+    }).await.map_err(|_| "pending cleanup worker failed".to_string())?
+}
+
+async fn prepare_whatsapp_raw_at(
+    executor: &DbExecutor, payload: bytes::Bytes, directory: std::path::PathBuf,
+    limit: usize, format: &'static str, extension: &'static str, label: &'static str,
+) -> Result<PreparedWhatsappRaw, String> {
     if payload.len() > limit {
         return Err("History raw block exceeds configured limit".into());
     }
@@ -6147,14 +7545,19 @@ async fn stage_whatsapp_raw_at(
     })
     .await
     .map_err(|_| "History raw file task failed")??;
+    let size = i64::try_from(payload.len()).map_err(|_| "History raw block size invalid")?;
+    Ok(PreparedWhatsappRaw { digest, file_name, path, size, format, label, staged_sensitive })
+}
+
+fn register_whatsapp_raw_at(conn: &mut crate::owl::Connection, prepared: &PreparedWhatsappRaw) -> Result<String, String> {
+    let PreparedWhatsappRaw { digest, file_name, path, size, format, label, staged_sensitive } = prepared.clone();
     let session = crate::core_ontology::whatsapp::SESSION_IRI.to_string();
     let identity = format!("{}\0{}\0{}", session, format, digest);
     let record_iri = stable_iri("RawDataRecord", &identity);
     let file_iri = stable_iri("File", &identity);
     let stored_path = crate::paths::to_portable_path(&path);
-    let size = i64::try_from(payload.len()).map_err(|_| "History raw block size invalid")?;
     let staged_sensitive_for_write = staged_sensitive.clone();
-    let outcome = executor.write_with_priority(crate::write_priority::BACKGROUND, move |conn| crate::owl::with_transaction(conn, |conn| {
+
         if crate::owl::Individual::exists(conn, &record_iri).map_err(|e| e.to_string())? {
             let snapshot = crate::owl::current_snapshot_tx(conn).map_err(|e| e.to_string())?;
             let external_id = format!("{format}:{digest}");
@@ -6216,15 +7619,19 @@ async fn stage_whatsapp_raw_at(
         }
         if let Some(staged) = &staged_sensitive_for_write { finish_sensitive_publication(conn, staged)?; }
         Ok(record_iri)
-    })).await?;
-    drop(staged_sensitive);
-    let (record_iri, old_locator) = outcome
-        .split_once("\nlegacy:")
-        .map(|(record, old)| (record.to_owned(), Some(old.to_owned())))
-        .unwrap_or((outcome, None));
-    if let Some(old_locator) = old_locator {
-        cleanup_legacy_whatsapp_file_best_effort(&old_locator);
-    }
+
+}
+
+async fn stage_whatsapp_raw_at(
+    executor: &DbExecutor, payload: bytes::Bytes, directory: std::path::PathBuf,
+    limit: usize, format: &'static str, extension: &'static str, label: &'static str,
+) -> Result<String, String> {
+    let prepared = prepare_whatsapp_raw_at(executor, payload, directory, limit, format, extension, label).await?;
+    let for_write = prepared.clone();
+    let outcome = executor.write_with_priority(crate::write_priority::BACKGROUND, move |conn| crate::owl::with_transaction(conn, |conn| register_whatsapp_raw_at(conn, &for_write))).await?;
+    drop(prepared);
+    let (record_iri, old_locator) = outcome.split_once("\nlegacy:").map(|(record, old)| (record.to_owned(), Some(old.to_owned()))).unwrap_or((outcome, None));
+    if let Some(old_locator) = old_locator { cleanup_legacy_whatsapp_file_best_effort(&old_locator); }
     Ok(record_iri)
 }
 
@@ -11321,6 +12728,54 @@ pub(crate) async fn pending_history_provenance(
         .await
 }
 
+/// Synthetic journal boundary: the lease is moved into the detached worker, so
+/// cancellation cannot release the SDK reservation while file I/O continues.
+#[cfg(any(feature = "synthetic-harness", feature = "paired-journal-pilot"))]
+pub async fn synthetic_load_pending_file_bounded(
+    proof: crate::whatsapp_pending_index::PendingFileRef,
+    path: std::path::PathBuf,
+    max_bytes: usize,
+    lease: whatsapp_rust::wacore::store::traits::PendingInboundLease,
+) -> Result<whatsapp_rust::wacore::store::traits::PendingInboundRecord, String> {
+    use whatsapp_rust::wacore::store::traits::PendingInboundRecord;
+    proof.validate().map_err(str::to_string)?;
+    if u64::try_from(proof.size).map_err(|_| "pending file size invalid")?
+        > u64::try_from(max_bytes).map_err(|_| "pending file size invalid")? {
+        return Err("pending file exceeds bound".into());
+    }
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        #[cfg(unix)]
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let epoch = crate::core_ontology::file_protection::read_epoch()?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let mut file = options.open(path).map_err(|_| "pending file unavailable")?;
+        let _file_lease = crate::core_ontology::file_protection::begin_file_read(&file, epoch)?;
+        let metadata = file.metadata().map_err(|_| "pending file unavailable")?;
+        if !metadata.is_file() || metadata.len() != proof.size as u64
+            || crate::core_ontology::file_protection::physical_identity(&file)? != proof.identity {
+            return Err("pending file size conflict".into());
+        }
+        #[cfg(unix)]
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err("pending file is not private".into());
+        }
+        let mut raw = Vec::new();
+        std::io::Read::by_ref(&mut file).take(proof.size as u64).read_to_end(&mut raw).map_err(|_| "pending file unavailable")?;
+        let mut extra = [0u8; 1];
+        let trailing = file.read(&mut extra).map_err(|_| "pending file unavailable")?;
+        if trailing != 0 || raw.len() as i64 != proof.size
+            || file.metadata().map_err(|_| "pending file unavailable")?.len() != proof.size as u64
+            || crate::files::sha256_hex(&raw) != proof.digest {
+            return Err("pending file integrity conflict".into());
+        }
+        Ok(PendingInboundRecord::new(raw, lease))
+    }).await.map_err(|_| "pending file worker failed")?
+}
+
 pub(crate) async fn load_history_provenance_block(
     proof: &HistoryRawProof,
 ) -> Result<
@@ -11358,6 +12813,7 @@ pub(crate) async fn load_history_provenance_block(
     .map_err(|_| "History provenance read failed")?
 }
 
+#[cfg(any())]
 pub(crate) async fn load_preserved_history_blob(
     executor: &DbExecutor,
     job: String,
@@ -11372,6 +12828,7 @@ pub(crate) async fn load_preserved_history_blob(
     .await
 }
 
+#[cfg(any())]
 pub(crate) async fn load_preserved_history_blob_with_proof(
     executor: &DbExecutor,
     job: String,
@@ -11386,6 +12843,7 @@ pub(crate) async fn load_preserved_history_blob_with_proof(
     .await
 }
 
+#[cfg(any())]
 pub(crate) async fn persist_live_raw_event(
     executor: &DbExecutor,
     job: String,
@@ -11456,6 +12914,7 @@ pub(crate) fn raw_bot_ingress_counts() -> (u64, u64, u64) {
     (RAW_BOT_INGRESS_COUNTS.received.load(Relaxed), RAW_BOT_INGRESS_COUNTS.persisted.load(Relaxed), RAW_BOT_INGRESS_COUNTS.failed.load(Relaxed))
 }
 
+#[cfg(any())]
 pub(crate) async fn persist_raw_bot_stanza(
     executor: &DbExecutor,
     stanza: &whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope,
@@ -11477,6 +12936,7 @@ pub(crate) async fn persist_raw_bot_stanza(
     result
 }
 
+#[cfg(any())]
 async fn persist_raw_bot_stanza_at(
     executor: &DbExecutor,
     stanza: &whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope,
@@ -11801,6 +13261,7 @@ async fn persist_raw_bot_stanza_at(
 
 // @story foundation:UserStory_1794857495179
 // @ac foundation:AcceptanceCriterion_1794898585915
+#[cfg(any())]
 async fn persist_live_raw_event_at(
     executor: &DbExecutor,
     job: String,
@@ -12025,6 +13486,7 @@ pub(crate) async fn classify_live_raw_message(
         .map(|_| ())
 }
 
+#[cfg(any())]
 async fn load_preserved_history_blob_at(
     executor: &DbExecutor,
     job: String,
@@ -12038,6 +13500,7 @@ async fn load_preserved_history_blob_at(
     )
 }
 
+#[cfg(any())]
 async fn load_preserved_history_blob_with_proof_at(
     executor: &DbExecutor,
     job: String,
@@ -12448,6 +13911,7 @@ impl VerifiedHistoryNotification {
 
 const HISTORY_NOTIFICATION_EVIDENCE_CHANGED: &str = "History notification evidence changed";
 
+#[cfg(any())]
 pub(crate) async fn bind_raw_history_page_job_with_retry(
     executor: &DbExecutor,
     proof: HistoryRawProof,
@@ -12466,6 +13930,7 @@ pub(crate) async fn bind_raw_history_page_job_with_retry(
     .await
 }
 
+#[cfg(any())]
 async fn bind_raw_history_page_job_with_retry_at(
     executor: &DbExecutor,
     proof: HistoryRawProof,
@@ -12499,6 +13964,7 @@ async fn bind_raw_history_page_job_with_retry_at(
     }
 }
 
+#[cfg(any())]
 pub(crate) async fn history_notification_has_scope(
     executor: &DbExecutor,
     job: String,
@@ -12586,6 +14052,7 @@ pub(crate) async fn bind_raw_history_page_job(
         .map(|_| ())
 }
 
+#[cfg(any())]
 pub(crate) async fn verified_history_notification_request(
     executor: &DbExecutor,
     job: String,
@@ -12601,6 +14068,7 @@ pub(crate) async fn verified_history_notification_request(
     .await
 }
 
+#[cfg(any())]
 pub(crate) async fn verified_history_receipt(
     executor: &DbExecutor,
     job: String,
@@ -12616,6 +14084,7 @@ pub(crate) async fn verified_history_receipt(
     .await
 }
 
+#[cfg(any())]
 async fn verified_history_notification_request_at(
     executor: &DbExecutor,
     job: String,
@@ -12632,6 +14101,7 @@ async fn verified_history_notification_request_at(
     .await
 }
 
+#[cfg(any())]
 async fn verified_history_notification_request_at_with_signals(
     executor: &DbExecutor,
     job: String,
@@ -12827,7 +14297,10 @@ pub enum IncomingWhatsAppMedia {
 impl IncomingWhatsAppMedia {
     pub async fn download(&self, client: &whatsapp_rust::Client) -> Result<Vec<u8>, String> {
         client
-            .download(self.downloadable())
+            .download(
+                self.downloadable(),
+                whatsapp_rust::download::DownloadLimits::default(),
+            )
             .await
             .map_err(|error| error.to_string())
     }
@@ -12952,6 +14425,16 @@ struct StoredValue<T> {
     namespace: String,
     key: String,
     value: T,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct StoredChatLabelProjection {
+    labels: std::collections::BTreeMap<String, whatsapp_rust::wacore::types::labels::ChatLabel>,
+    memberships: std::collections::BTreeMap<
+        String,
+        whatsapp_rust::wacore::types::labels::ChatLabelMembership,
+    >,
+    sync_state: Option<(u64, bool)>,
 }
 
 pub(crate) struct HistorySecretCommitProof {
@@ -13234,8 +14717,24 @@ pub(crate) async fn persist_verified_history_secret(
 pub struct OntologyWhatsAppBackend {
     executor: DbExecutor,
     secret_policy: Option<whatsapp_rust::cache_config::MsgSecretPolicy>,
+    #[cfg(any(feature = "synthetic-harness", feature = "paired-journal-pilot"))]
+    synthetic_journal_scope: Option<String>,
 }
 
+#[cfg(feature = "paired-journal-pilot")]
+fn paired_journal_scope_for_device(device: &whatsapp_rust::wacore::store::Device) -> Option<String> {
+    let account = device.pn.clone().and_then(crate::commands::whatsapp::normalized_phone_from_pn_jid)?;
+    let public_key = device.identity_key.public_key.public_key_bytes();
+    let mut hash = Sha256::new();
+    hash.update(b"foundation-whatsapp-paired-journal-v1\0");
+    hash.update((account.len() as u64).to_be_bytes());
+    hash.update(account.as_bytes());
+    hash.update((public_key.len() as u64).to_be_bytes());
+    hash.update(public_key);
+    Some(format!("paired-journal:{}", hex::encode(hash.finalize())))
+}
+
+#[cfg(any())]
 struct UninterpretedReceiptProof {
     backend: OntologyWhatsAppBackend,
     record: String,
@@ -13246,10 +14745,22 @@ struct UninterpretedReceiptProof {
     _file: std::fs::File,
 }
 
+struct OpaqueRawIngressReceiptProof {
+    backend: OntologyWhatsAppBackend,
+    record: String,
+    raw_record: String,
+    scope: String,
+    digest: String,
+    _file_lease: crate::core_ontology::file_protection::FileReadLease,
+    _file: std::fs::File,
+}
+
+#[cfg(any())]
 #[async_trait::async_trait]
-impl whatsapp_rust::history_sync::RawHistoryReceiptGuard for UninterpretedReceiptProof {
+impl crate::whatsapp_store::RawHistoryReceiptGuard for UninterpretedReceiptProof {
     async fn validate(&self) -> Result<(), String> {
-        let result = self.backend
+        let result = self
+            .backend
             .verify_uninterpreted_receipt_at(
                 self.record.clone(),
                 self.scope.clone(),
@@ -13258,12 +14769,426 @@ impl whatsapp_rust::history_sync::RawHistoryReceiptGuard for UninterpretedReceip
             )
             .await;
         use crate::commands::whatsapp::capture_metrics::{record, Stage};
-        record(if result.is_ok() { Stage::ReceiptProofPassed } else { Stage::ReceiptProofFailed });
+        record(if result.is_ok() {
+            Stage::ReceiptProofPassed
+        } else {
+            Stage::ReceiptProofFailed
+        });
         result
     }
 }
 
+#[async_trait::async_trait]
+impl crate::whatsapp_store::RawHistoryReceiptGuard for OpaqueRawIngressReceiptProof {
+    async fn validate(&self) -> Result<(), String> {
+        self.backend
+            .verify_opaque_raw_ingress_capture(
+                self.record.clone(),
+                self.raw_record.clone(),
+                self.scope.clone(),
+                self.digest.clone(),
+            )
+            .await
+    }
+}
+
 impl OntologyWhatsAppBackend {
+    async fn verify_opaque_raw_ingress_capture(
+        &self,
+        record: String,
+        raw_record: String,
+        scope: String,
+        digest: String,
+    ) -> Result<(), String> {
+        self.executor
+            .read(move |conn| {
+                crate::owl::with_read_snapshot(conn, |conn, snapshot| {
+                    validate_account_import_scope_at(conn, &scope, snapshot)?;
+                    let classes = crate::owl::match_instances_batch_as_of(
+                        conn,
+                        "foundation:WhatsAppInboundStanzaRecord",
+                        &[record.clone()],
+                        snapshot,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    if classes.len() != 1 || !classes[0].matches || classes[0].has_malformed_type {
+                        return Err("RAW ingress capture type invalid".into());
+                    }
+                    if crate::owl::get_iri_property(
+                        conn,
+                        &record,
+                        "foundation:whatsappRawStanzaScope",
+                    )
+                    .map_err(|error| error.to_string())?
+                    .as_deref()
+                        != Some(scope.as_str())
+                        || crate::owl::get_iri_property(
+                            conn,
+                            &record,
+                            "foundation:inboundStanzaRawRecord",
+                        )
+                        .map_err(|error| error.to_string())?
+                        .as_deref()
+                            != Some(raw_record.as_str())
+                    {
+                        return Err("RAW ingress capture provenance changed".into());
+                    }
+                    let version = crate::owl::get_literal_property(
+                        conn,
+                        &record,
+                        "foundation:inboundStanzaVersion",
+                    )
+                    .map_err(|error| error.to_string())?;
+                    if !matches!(version.as_deref(), Some("0" | "1")) {
+                        return Err("RAW ingress capture version invalid".into());
+                    }
+                    if !matches!(
+                        crate::owl::get_literal_property(
+                            conn,
+                            &record,
+                            "foundation:inboundStanzaState"
+                        )
+                        .map_err(|error| error.to_string())?
+                        .as_deref(),
+                        Some("pending" | "processed")
+                    ) {
+                        return Err("RAW ingress capture state invalid".into());
+                    }
+                    let raw_classes = crate::owl::match_instances_batch_as_of(
+                        conn,
+                        "foundation:RawDataRecord",
+                        &[raw_record.clone()],
+                        snapshot,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    if raw_classes.len() != 1
+                        || !raw_classes[0].matches
+                        || raw_classes[0].has_malformed_type
+                        || crate::owl::get_literal_property(
+                            conn,
+                            &raw_record,
+                            "foundation:externalId",
+                        )
+                        .map_err(|error| error.to_string())?
+                        .as_deref()
+                            != Some(format!("inbound-stanza-unclassified-v1:{digest}").as_str())
+                    {
+                        return Err("RAW ingress source record invalid".into());
+                    }
+                    let file =
+                        crate::owl::get_iri_property(conn, &raw_record, "foundation:rawFile")
+                            .map_err(|error| error.to_string())?
+                            .ok_or("RAW ingress file reference missing")?;
+                    let file_classes = crate::owl::match_instances_batch_as_of(
+                        conn,
+                        "foundation:File",
+                        &[file.clone()],
+                        snapshot,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    if file_classes.len() != 1
+                        || !file_classes[0].matches
+                        || file_classes[0].has_malformed_type
+                        || crate::owl::get_literal_property(conn, &file, "foundation:fileHash")
+                            .map_err(|error| error.to_string())?
+                            .as_deref()
+                            != Some(digest.as_str())
+                    {
+                        return Err("RAW ingress file digest invalid".into());
+                    }
+                    Ok(())
+                })
+            })
+            .await
+    }
+
+#[cfg(any())]
+    async fn spool_opaque_raw_ingress(
+        &self,
+        node_bytes: bytes::Bytes,
+        account: whatsapp_rust::Jid,
+    ) -> Result<whatsapp_rust::store::signal_overlay::RawIngressCapture, String> {
+        let account = crate::commands::whatsapp::normalized_phone_from_pn_jid(account)
+            .ok_or("RAW ingress authenticated account unavailable")?;
+        let digest = crate::files::sha256_hex(&node_bytes);
+        let directory = crate::paths::whatsapp_private_dir("whatsapp_inbound_envelopes");
+        // The wire bytes are staged before stanza parsing or identity lookup.
+        let raw_record = stage_whatsapp_raw_at(
+            &self.executor,
+            node_bytes,
+            directory.clone(),
+            64 * 1024 * 1024,
+            "inbound-stanza-unclassified-v1",
+            "bin",
+            "Stanza não interpretado do WhatsApp",
+        )
+        .await?;
+        let scope = ensure_whatsapp_import_scope(&self.executor, &account).await?;
+        let record = opaque_stanza_capture_iri(&scope, &digest);
+        let record_for_write = record.clone();
+        let raw_record_for_write = raw_record.clone();
+        let scope_for_write = scope.clone();
+        self.executor
+            .write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
+                crate::owl::with_transaction(conn, |conn| {
+                    if crate::owl::Individual::exists(conn, &record_for_write)
+                        .map_err(|error| error.to_string())?
+                    {
+                        let snapshot = crate::owl::current_snapshot_tx(conn)
+                            .map_err(|error| error.to_string())?;
+                        let classes = crate::owl::match_instances_batch_as_of(
+                            conn,
+                            "foundation:WhatsAppInboundStanzaRecord",
+                            &[record_for_write.clone()],
+                            snapshot,
+                        )
+                        .map_err(|error| error.to_string())?;
+                        if classes.len() != 1
+                            || !classes[0].matches
+                            || classes[0].has_malformed_type
+                            || crate::owl::get_iri_property(
+                                conn,
+                                &record_for_write,
+                                "foundation:whatsappRawStanzaScope",
+                            )
+                            .map_err(|error| error.to_string())?
+                            .as_deref()
+                                != Some(scope_for_write.as_str())
+                            || crate::owl::get_iri_property(
+                                conn,
+                                &record_for_write,
+                                "foundation:inboundStanzaRawRecord",
+                            )
+                            .map_err(|error| error.to_string())?
+                            .as_deref()
+                                != Some(raw_record_for_write.as_str())
+                        {
+                            return Err("RAW ingress capture conflict".into());
+                        }
+                        return Ok(String::new());
+                    }
+                    let item = crate::owl::Individual::new(&record_for_write);
+                    item.assert_without_icon(
+                        conn,
+                        "foundation:WhatsAppInboundStanzaRecord",
+                        "Stanza recebido",
+                        ORIGIN,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    for (property, value) in [
+                        (
+                            "foundation:hasStatus",
+                            Object::Iri("foundation:Pending".into()),
+                        ),
+                        (
+                            "foundation:inboundStanzaSession",
+                            Object::Iri(crate::core_ontology::whatsapp::SESSION_IRI.into()),
+                        ),
+                        (
+                            "foundation:inboundStanzaRawRecord",
+                            Object::Iri(raw_record_for_write),
+                        ),
+                        (
+                            "foundation:whatsappRawStanzaScope",
+                            Object::Iri(scope_for_write),
+                        ),
+                        ("foundation:inboundStanzaVersion", history_event_text("0")),
+                        (
+                            "foundation:inboundStanzaState",
+                            history_event_text("pending"),
+                        ),
+                        (
+                            "foundation:inboundStanzaDeferralReason",
+                            history_event_text("awaiting_metadata_parse"),
+                        ),
+                    ] {
+                        item.add_property(conn, property, vec![value], ORIGIN)
+                            .map_err(|error| error.to_string())?;
+                    }
+                    Ok(String::new())
+                })
+            })
+            .await?;
+
+        let path = directory.join(format!(
+            "whatsapp_history_{}.bin",
+            digest.trim_start_matches("sha256:")
+        ));
+        let expected_digest = digest.clone();
+        let (lease, file) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            use std::io::Read;
+            use std::os::unix::fs::OpenOptionsExt;
+            let canonical_dir = directory
+                .canonicalize()
+                .map_err(|_| "RAW ingress directory unavailable")?;
+            let canonical = path
+                .canonicalize()
+                .map_err(|_| "RAW ingress file unavailable")?;
+            if canonical.parent() != Some(canonical_dir.as_path()) {
+                return Err("RAW ingress file path invalid".into());
+            }
+            let epoch = crate::core_ontology::file_protection::read_epoch()?;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&canonical)
+                .map_err(|_| "RAW ingress file unavailable")?;
+            let lease = crate::core_ontology::file_protection::begin_file_read(&file, epoch)?;
+            if file
+                .metadata()
+                .map_err(|_| "RAW ingress file unavailable")?
+                .len()
+                > 64 * 1024 * 1024
+            {
+                return Err("RAW ingress file exceeds limit".into());
+            }
+            let mut check = file
+                .try_clone()
+                .map_err(|_| "RAW ingress file unavailable")?;
+            let mut bytes = Vec::new();
+            check
+                .read_to_end(&mut bytes)
+                .map_err(|_| "RAW ingress file unavailable")?;
+            if crate::files::sha256_hex(&bytes) != expected_digest {
+                return Err("RAW ingress digest mismatch".into());
+            }
+            Ok((lease, file))
+        })
+        .await
+        .map_err(|_| "RAW ingress file task failed")??;
+        self.verify_opaque_raw_ingress_capture(
+            record.clone(),
+            raw_record.clone(),
+            scope.clone(),
+            digest.clone(),
+        )
+        .await?;
+        Ok(whatsapp_rust::store::signal_overlay::RawIngressCapture {
+            reference: record.clone(),
+            guard: Box::new(OpaqueRawIngressReceiptProof {
+                backend: self.clone(),
+                record,
+                raw_record,
+                scope,
+                digest,
+                _file_lease: lease,
+                _file: file,
+            }),
+        })
+    }
+
+#[cfg(any())]
+    async fn bind_opaque_raw_ingress(
+        &self,
+        capture_ref: &str,
+        stanza: whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope,
+    ) -> Result<(), String> {
+        // Validation is deliberately after the opaque bytes have been durably spooled.
+        if stanza.capture_ref.as_deref() != Some(capture_ref) {
+            return Err("RAW ingress capture reference mismatch".into());
+        }
+        whatsapp_rust::OwnedNodeRef::new(stanza.node_bytes.clone())
+            .map_err(|_| "Inbound stanza node invalid")?;
+        let key = atomic_stanza_key(&stanza.identity)?;
+        let digest = crate::files::sha256_hex(&stanza.node_bytes);
+        let capture = capture_ref.to_owned();
+        self.executor
+            .write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
+                crate::owl::with_transaction(conn, |conn| {
+                    if !crate::owl::Individual::exists(conn, &capture)
+                        .map_err(|error| error.to_string())?
+                    {
+                        return Err("RAW ingress capture missing".into());
+                    }
+                    let snapshot =
+                        crate::owl::current_snapshot_tx(conn).map_err(|error| error.to_string())?;
+                    validate_account_import_scope_at(
+                        conn,
+                        &crate::owl::get_iri_property(
+                            conn,
+                            &capture,
+                            "foundation:whatsappRawStanzaScope",
+                        )
+                        .map_err(|error| error.to_string())?
+                        .ok_or("RAW ingress scope missing")?,
+                        snapshot,
+                    )?;
+                    let version = crate::owl::get_literal_property(
+                        conn,
+                        &capture,
+                        "foundation:inboundStanzaVersion",
+                    )
+                    .map_err(|error| error.to_string())?;
+                    let raw = crate::owl::get_iri_property(
+                        conn,
+                        &capture,
+                        "foundation:inboundStanzaRawRecord",
+                    )
+                    .map_err(|error| error.to_string())?
+                    .ok_or("RAW ingress raw reference missing")?;
+                    if crate::owl::get_literal_property(conn, &raw, "foundation:externalId")
+                        .map_err(|error| error.to_string())?
+                        .as_deref()
+                        != Some(format!("inbound-stanza-unclassified-v1:{digest}").as_str())
+                    {
+                        return Err("RAW ingress digest conflict".into());
+                    }
+                    let file = crate::owl::get_iri_property(conn, &raw, "foundation:rawFile")
+                        .map_err(|error| error.to_string())?
+                        .ok_or("RAW ingress file reference missing")?;
+                    if crate::owl::get_literal_property(conn, &file, "foundation:fileHash")
+                        .map_err(|error| error.to_string())?
+                        .as_deref()
+                        != Some(digest.as_str())
+                    {
+                        return Err("RAW ingress file hash conflict".into());
+                    }
+                    if version.as_deref() == Some("1") {
+                        if crate::owl::get_literal_property(
+                            conn,
+                            &capture,
+                            "foundation:inboundStanzaKey",
+                        )
+                        .map_err(|error| error.to_string())?
+                        .as_deref()
+                            != Some(key.as_str())
+                        {
+                            return Err("RAW ingress identity conflict".into());
+                        }
+                        return Ok(String::new());
+                    }
+                    if version.as_deref() != Some("0") {
+                        return Err("RAW ingress capture version invalid".into());
+                    }
+                    let item = crate::owl::Individual::new(&capture);
+                    item.add_property(
+                        conn,
+                        "foundation:inboundStanzaKey",
+                        vec![history_event_text(key)],
+                        ORIGIN,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    item.replace_property_literals(
+                        conn,
+                        "foundation:inboundStanzaVersion",
+                        vec![history_event_text("1")],
+                        ORIGIN,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    crate::owl::Individual::clear_property(
+                        conn,
+                        &capture,
+                        "foundation:inboundStanzaDeferralReason",
+                        ORIGIN,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    Ok(String::new())
+                })
+            })
+            .await
+            .map(|_| ())
+    }
+
     pub(crate) async fn get_scoped_poll_secret(
         &self,
         scope: String,
@@ -13334,6 +15259,7 @@ impl OntologyWhatsAppBackend {
 
     /// Retire the encrypted capture from discovery only after the immutable
     /// Signal attempt and every protected RAW output have been verified.
+#[cfg(any())]
     pub(crate) async fn promote_live_signal_capture(
         self: &std::sync::Arc<Self>,
         capture: String,
@@ -13353,6 +15279,7 @@ impl OntologyWhatsAppBackend {
         .await
     }
 
+#[cfg(any())]
     async fn promote_live_signal_capture_at(
         self: &std::sync::Arc<Self>,
         capture: String,
@@ -13367,20 +15294,15 @@ impl OntologyWhatsAppBackend {
         if !std::sync::Arc::ptr_eq(&lease.store_for(&stanza.identity)?, &expected_store) {
             return Err("Live RAW capture store mismatch".into());
         }
-        let fingerprint = whatsapp_rust::message::isolated_decrypt::retry_envelope_fingerprint(
-            &stanza.node_bytes,
-        )?;
-        if whatsapp_rust::message::isolated_decrypt::retry_envelope_fingerprint(
-            &lease.envelope().node_bytes,
-        )? != fingerprint
-        {
+        if stanza.capture_ref.as_deref() != Some(capture.as_str()) {
+            return Err("Live RAW capture reference mismatch".into());
+        }
+        let fingerprint = retry_envelope_fingerprint(&stanza.node_bytes)?;
+        if retry_envelope_fingerprint(&lease.envelope().node_bytes)? != fingerprint {
             return Err("Live RAW capture fingerprint changed".into());
         }
         let logical = atomic_stanza_key(&stanza.identity)?;
         let capture_digest = crate::files::sha256_hex(&stanza.node_bytes);
-        if capture != stanza_record_iri(&logical, &capture_digest, Some(&scope)) {
-            return Err("Live RAW capture identity mismatch".into());
-        }
         let events = outputs
             .iter()
             .map(|output| output.raw_event.clone())
@@ -13398,16 +15320,32 @@ impl OntologyWhatsAppBackend {
                         "foundation:whatsappRawStanzaScope",
                     )
                     .map_err(|error| error.to_string())?;
-                    let account = Self::current::<whatsapp_rust::wacore::store::Device>(
-                        conn, "device", "active",
-                    )?
-                    .and_then(|device| device.pn)
-                    .and_then(crate::commands::whatsapp::normalized_phone_from_pn_jid)
-                    .ok_or("WhatsApp account unavailable during RAW promotion")?;
+                    let snapshot =
+                        crate::owl::current_snapshot_tx(conn).map_err(|error| error.to_string())?;
+                    let capture_key = crate::owl::get_literal_property(
+                        conn,
+                        &capture,
+                        "foundation:inboundStanzaKey",
+                    )
+                    .map_err(|error| error.to_string())?;
+                    let raw_record = crate::owl::get_iri_property(
+                        conn,
+                        &capture,
+                        "foundation:inboundStanzaRawRecord",
+                    )
+                    .map_err(|error| error.to_string())?
+                    .ok_or("Live RAW source missing")?;
+                    let file =
+                        crate::owl::get_iri_property(conn, &raw_record, "foundation:rawFile")
+                            .map_err(|error| error.to_string())?
+                            .ok_or("Live RAW file missing")?;
+                    let stored_digest =
+                        crate::owl::get_literal_property(conn, &file, "foundation:fileHash")
+                            .map_err(|error| error.to_string())?;
                     if capture_scope.as_deref() != Some(scope.as_str())
-                        || stable_iri("WhatsAppImportScope", &format!("account-v1\0{account}"))
-                            != scope
-                        || !stanza_record_matches(conn, &capture, &logical, &capture_digest)?
+                        || capture_key.as_deref() != Some(logical.as_str())
+                        || stored_digest.as_deref() != Some(capture_digest.as_str())
+                        || validate_account_import_scope_at(conn, &scope, snapshot).is_err()
                         || crate::owl::get_literal_property(
                             conn,
                             &capture,
@@ -13439,6 +15377,46 @@ impl OntologyWhatsAppBackend {
                     if expected != actual || expected.len() != outputs.len() {
                         return Err("Live Signal output inventory mismatch".into());
                     }
+                    let linked_page = crate::owl::get_property_values_page(
+                        conn,
+                        &capture,
+                        "foundation:inboundStanzaJob",
+                        101,
+                        snapshot,
+                        None,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    if linked_page.has_more {
+                        return Err("Live RAW capture job inventory exceeds limit".into());
+                    }
+                    let linked_jobs = linked_page
+                        .items
+                        .into_iter()
+                        .map(|item| {
+                            item.object.as_iri().map(str::to_owned).ok_or_else(|| {
+                                "Live RAW capture job reference malformed".to_string()
+                            })
+                        })
+                        .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+                    let expected_jobs = marker
+                        .jobs
+                        .iter()
+                        .map(|(_, job, _, _, _, _)| job.clone())
+                        .collect::<std::collections::BTreeSet<_>>();
+                    if linked_jobs != expected_jobs {
+                        return Err("Live RAW capture job links missing or conflicting".into());
+                    }
+                    // Settle the capture inside this transaction before the
+                    // group-key path completes its inbound job below. A later
+                    // error rolls this state change back with the outputs.
+                    crate::owl::Individual::new(&capture)
+                        .replace_property_literals(
+                            conn,
+                            "foundation:inboundStanzaState",
+                            vec![history_event_text("processed")],
+                            ORIGIN,
+                        )
+                        .map_err(|error| error.to_string())?;
                     for output in &outputs {
                         let job = &output.job;
                         let event = &output.raw_event;
@@ -13481,14 +15459,6 @@ impl OntologyWhatsAppBackend {
                             Self::complete_inbound_job_at(conn, job, true)?;
                         }
                     }
-                    crate::owl::Individual::new(&capture)
-                        .replace_property_literals(
-                            conn,
-                            "foundation:inboundStanzaState",
-                            vec![history_event_text("processed")],
-                            ORIGIN,
-                        )
-                        .map_err(|error| error.to_string())?;
                     Ok(String::new())
                 })
             })
@@ -13497,6 +15467,7 @@ impl OntologyWhatsAppBackend {
         Ok(())
     }
 
+#[cfg(any())]
     async fn group_distribution_already_applied(
         &self,
         job: String,
@@ -13539,6 +15510,7 @@ impl OntologyWhatsAppBackend {
             .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn live_raw_capture_page(
         &self,
         scope: String,
@@ -13546,6 +15518,24 @@ impl OntologyWhatsAppBackend {
         cursor: Option<(String, String)>,
         newest_first: bool,
     ) -> Result<(Vec<String>, i64, Option<(String, String)>, bool), String> {
+        let (items, snapshot, next, more) = self
+            .live_raw_capture_keyed_page(scope, snapshot_tx, cursor, newest_first)
+            .await?;
+        Ok((
+            items.into_iter().map(|(_, iri)| iri).collect(),
+            snapshot,
+            next,
+            more,
+        ))
+    }
+
+    pub(crate) async fn live_raw_capture_keyed_page(
+        &self,
+        scope: String,
+        snapshot_tx: Option<i64>,
+        cursor: Option<(String, String)>,
+        newest_first: bool,
+    ) -> Result<(Vec<(String, String)>, i64, Option<(String, String)>, bool), String> {
         self.executor
             .read(move |conn| {
                 crate::owl::with_read_snapshot(conn, |conn, latest| {
@@ -13570,49 +15560,147 @@ impl OntologyWhatsAppBackend {
                         .items
                         .last()
                         .map(|item| (item.key_value.clone(), item.subject.clone()));
-                    let captures = page.items.into_iter().map(|item| item.subject).collect();
+                    let captures = page
+                        .items
+                        .into_iter()
+                        .map(|item| (item.key_value, item.subject))
+                        .collect();
                     Ok((captures, snapshot, next, page.has_more))
                 })
             })
             .await
     }
 
+    pub(crate) async fn live_raw_capture_delta_page(
+        &self,
+        scope: String,
+        since_tx: i64,
+        snapshot_tx: Option<i64>,
+    ) -> Result<(Vec<String>, i64, i64, bool), String> {
+        self.executor
+            .read(move |conn| {
+                crate::owl::with_read_snapshot(conn, |conn, latest| {
+                    let snapshot = snapshot_tx.unwrap_or(latest);
+                    let page = foundation_core::eavto::query::replay_predicate_value_deltas(
+                        conn,
+                        &["foundation:whatsappRawStanzaScope".to_owned()],
+                        since_tx,
+                        Some(snapshot),
+                        1,
+                        4_096,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    let mut records = Vec::new();
+                    for transaction in page.transactions {
+                        for change in transaction.changes {
+                            if change.predicate != "foundation:whatsappRawStanzaScope"
+                                || !change.added.iter().any(
+                                    |value| matches!(value, crate::owl::Object::Iri(iri) if iri == &scope),
+                                )
+                            {
+                                continue;
+                            }
+                            let property_matches = |subject: &str, predicate: &str, expected: &str, iri: bool| {
+                                let page = crate::owl::get_property_values_page(
+                                    conn, subject, predicate, 2, snapshot, None,
+                                )?;
+                                Ok::<_, String>(
+                                    !page.has_more
+                                        && page.items.len() == 1
+                                        && page.items[0].object == if iri {
+                                            crate::owl::Object::Iri(expected.to_owned())
+                                        } else {
+                                            crate::owl::Object::Literal {
+                                                value: expected.to_owned(),
+                                                datatype: Some("xsd:string".into()),
+                                                language: None,
+                                            }
+                                        },
+                                )
+                            };
+                            let subject = change.subject;
+                            if property_matches(
+                                &subject,
+                                "foundation:whatsappRawStanzaScope",
+                                &scope,
+                                true,
+                            )? && property_matches(
+                                &subject,
+                                "foundation:inboundStanzaVersion",
+                                "1",
+                                false,
+                            )? && property_matches(
+                                &subject,
+                                "foundation:inboundStanzaState",
+                                "pending",
+                                false,
+                            )? {
+                                records.push(subject);
+                            }
+                        }
+                    }
+                    Ok((
+                        records,
+                        page.snapshot_tx,
+                        page.processed_through_tx,
+                        page.has_more,
+                    ))
+                })
+            })
+            .await
+    }
+
+    pub(crate) async fn live_raw_capture_snapshot_tx(&self) -> Result<i64, String> {
+        self.executor
+            .read(|conn| crate::owl::current_snapshot_tx(conn).map_err(|error| error.to_string()))
+            .await
+    }
+
+#[cfg(any())]
     async fn persist_uninterpreted_for_ack_at(
         &self,
         stanza: whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope,
         directory: std::path::PathBuf,
         expected_account: String,
-    ) -> Result<Box<dyn whatsapp_rust::history_sync::RawHistoryReceiptGuard>, String> {
+    ) -> Result<Box<dyn crate::whatsapp_store::RawHistoryReceiptGuard>, String> {
         self.persist_uninterpreted_for_ack_observed_at(
             stanza,
             directory,
-            expected_account,
+            expected_account.clone(),
             chrono::Utc::now(),
         )
         .await
     }
 
+#[cfg(any())]
     async fn persist_uninterpreted_for_ack_observed_at(
         &self,
         stanza: whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope,
         directory: std::path::PathBuf,
         expected_account: String,
         observed_at: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Box<dyn whatsapp_rust::history_sync::RawHistoryReceiptGuard>, String> {
+    ) -> Result<Box<dyn crate::whatsapp_store::RawHistoryReceiptGuard>, String> {
         use crate::commands::whatsapp::capture_metrics::{record, Stage};
         record(Stage::PersistenceAttempt);
-        let result = self.persist_uninterpreted_for_ack_inner(stanza, directory, expected_account, observed_at).await;
-        record(if result.is_ok() { Stage::Persisted } else { Stage::PersistenceFailed });
+        let result = self
+            .persist_uninterpreted_for_ack_inner(stanza, directory, expected_account, observed_at)
+            .await;
+        record(if result.is_ok() {
+            Stage::Persisted
+        } else {
+            Stage::PersistenceFailed
+        });
         result
     }
 
+#[cfg(any())]
     async fn persist_uninterpreted_for_ack_inner(
         &self,
         stanza: whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope,
         directory: std::path::PathBuf,
         expected_account: String,
         observed_at: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Box<dyn whatsapp_rust::history_sync::RawHistoryReceiptGuard>, String> {
+    ) -> Result<Box<dyn crate::whatsapp_store::RawHistoryReceiptGuard>, String> {
         let record = self
             .persist_uninterpreted_stanza_for_account_at(
                 stanza.clone(),
@@ -13652,6 +15740,7 @@ impl OntologyWhatsAppBackend {
             _file: file,
         }))
     }
+#[cfg(any())]
     pub(crate) async fn verify_uninterpreted_receipt(
         &self,
         record: String,
@@ -13667,6 +15756,7 @@ impl OntologyWhatsAppBackend {
         .await
     }
 
+#[cfg(any())]
     async fn verify_uninterpreted_receipt_at(
         &self,
         record: String,
@@ -13677,15 +15767,9 @@ impl OntologyWhatsAppBackend {
         let record_check = record.clone();
         self.executor
             .read(move |conn| {
-                let account = Self::current::<whatsapp_rust::wacore::store::Device>(
-                    conn, "device", "active",
-                )?
-                .and_then(|device| device.pn)
-                .and_then(crate::commands::whatsapp::normalized_phone_from_pn_jid)
-                .ok_or("Active WhatsApp account unavailable")?;
-                let current = stable_iri("WhatsAppImportScope", &format!("account-v1\0{account}"));
-                if current != scope
-                    || crate::owl::get_iri_property(
+                crate::owl::with_read_snapshot(conn, |conn, snapshot| {
+                    validate_account_import_scope_at(conn, &scope, snapshot)?;
+                    if crate::owl::get_iri_property(
                         conn,
                         &record_check,
                         "foundation:whatsappRawStanzaScope",
@@ -13693,10 +15777,11 @@ impl OntologyWhatsAppBackend {
                     .map_err(|e| e.to_string())?
                     .as_deref()
                         != Some(scope.as_str())
-                {
-                    return Err("RAW stanza account scope changed".into());
-                }
-                Ok(())
+                    {
+                        return Err("RAW stanza account scope changed".into());
+                    }
+                    Ok(())
+                })
             })
             .await?;
         let saved = self
@@ -13711,6 +15796,8 @@ impl OntologyWhatsAppBackend {
         Self {
             executor,
             secret_policy: None,
+            #[cfg(any(feature = "synthetic-harness", feature = "paired-journal-pilot"))]
+            synthetic_journal_scope: None,
         }
     }
 
@@ -13721,7 +15808,59 @@ impl OntologyWhatsAppBackend {
         Self {
             executor,
             secret_policy: Some(policy),
+            #[cfg(any(feature = "synthetic-harness", feature = "paired-journal-pilot"))]
+            synthetic_journal_scope: None,
         }
+    }
+
+    /// Synthetic fixture only: production scope binding is not implemented.
+    #[cfg(feature = "synthetic-harness")]
+    pub fn synthetic_with_journal_scope(mut self, scope: String) -> Result<Self, String> {
+        if scope.is_empty() || scope.len() > 1024 { return Err("invalid synthetic scope".into()); }
+        self.synthetic_journal_scope = Some(scope);
+        Ok(self)
+    }
+
+    /// Bind the pilot journal once to the previously paired device and account.
+    /// Never derive it from inbound message contents or log its components.
+    #[cfg(feature = "paired-journal-pilot")]
+    pub(crate) async fn with_paired_journal_scope(mut self) -> Result<(Self, String), String> {
+        let device = <Self as DeviceStore>::load(&self).await
+            .map_err(|_| "Paired WhatsApp device unavailable".to_string())?
+            .ok_or("Paired WhatsApp device unavailable")?;
+        let account = device.pn.clone()
+            .and_then(crate::commands::whatsapp::normalized_phone_from_pn_jid)
+            .ok_or("Paired WhatsApp account unavailable")?;
+        let scope = paired_journal_scope_for_device(&device).ok_or("Paired WhatsApp account unavailable")?;
+        self.synthetic_journal_scope = Some(scope);
+        Ok((self, account))
+    }
+
+    #[cfg(any(feature = "synthetic-harness", feature = "paired-journal-pilot"))]
+    async fn synthetic_pending_snapshot(
+        &self, chat: String, sender: String, id: String, max_bytes: usize,
+        lease: whatsapp_rust::wacore::store::traits::PendingInboundLease,
+    ) -> Result<(crate::whatsapp_pending_index::PendingMetadataSnapshot, Option<whatsapp_rust::wacore::store::traits::PendingInboundRecord>), String> {
+        let scope = self.synthetic_journal_scope.clone().ok_or("pending scope unavailable")?;
+        let read_lease = lease.clone();
+        let metadata = self.executor.read(move |conn| {
+            let _lease = read_lease;
+            crate::owl::with_read_snapshot(conn, |conn, snapshot| {
+                let metadata = crate::whatsapp_pending_index::read_pending_metadata(conn, &scope, &chat, &sender, &id)?;
+                if let Some(proof) = &metadata.file {
+                    crate::whatsapp_pending_index::verify_pending_file_reference_at(conn, proof, snapshot)?;
+                }
+                Ok(metadata)
+            })
+        }).await?;
+        let record = match metadata.file.clone() {
+            Some(proof) => {
+                let path = crate::paths::resolve_path(&proof.path);
+                Some(synthetic_load_pending_file_bounded(proof, path, max_bytes, lease).await?)
+            }
+            None => None,
+        };
+        Ok((metadata, record))
     }
 
     fn validate_plaintext_policy(&self, _has_plaintext: bool) -> Result<(), String> {
@@ -13730,6 +15869,7 @@ impl OntologyWhatsAppBackend {
         Ok(())
     }
 
+#[cfg(any())]
     fn validate_plaintext_notifications(
         &self,
         _notifications: &[whatsapp_rust::store::signal_overlay::SignalNotification],
@@ -14158,6 +16298,7 @@ impl OntologyWhatsAppBackend {
             .transpose()
     }
 
+#[cfg(any())]
     fn signal_key(
         key: &whatsapp_rust::store::signal_overlay::SignalKey,
     ) -> Result<(&'static str, String), String> {
@@ -14291,6 +16432,7 @@ impl OntologyWhatsAppBackend {
             .transpose()
     }
 
+    #[cfg(any())]
     fn signal_value(
         conn: &crate::owl::Connection,
         namespace: &str,
@@ -14302,15 +16444,18 @@ impl OntologyWhatsAppBackend {
                 let device = Self::signal_current_as_of::<whatsapp_rust::wacore::store::Device>(
                     conn, "device", "active", snapshot,
                 )?;
-                Ok(device.map(|device| {
-                    if namespace == "device_identity" {
+                match (namespace, device) {
+                    ("device_identity", Some(device)) => {
                         let identity: whatsapp_rust::wacore::libsignal::protocol::IdentityKeyPair =
                             device.identity_key.into();
-                        identity.serialize().into_vec()
-                    } else {
-                        device.registration_id.to_le_bytes().to_vec()
+                        Ok(Some(identity.serialize().map_err(|error| error.to_string())?))
                     }
-                }))
+                    ("device_registration", Some(device)) => {
+                        Ok(Some(device.registration_id.to_le_bytes().to_vec()))
+                    }
+                    (_, None) => Ok(None),
+                    _ => Err("Unsupported local Signal namespace".into()),
+                }
             }
             "identity" => Ok(Self::signal_current_as_of::<[u8; 32]>(
                 conn, namespace, key, snapshot,
@@ -14329,11 +16474,10 @@ impl OntologyWhatsAppBackend {
                 >(conn, "device", "active", snapshot)?
                 {
                     if requested == device.signed_pre_key_id {
-                        let mut record = whatsapp_rust::wacore::libsignal::store::record_helpers::new_signed_pre_key_record(
+                        let record = whatsapp_rust::wacore::libsignal::store::record_helpers::new_signed_pre_key_record(
                             device.signed_pre_key_id, &device.signed_pre_key, device.signed_pre_key_signature,
-                            whatsapp_rust::wacore::time::now_utc(),
-                        );
-                        record.timestamp = None;
+                            chrono::Utc::now().timestamp(),
+                        ).map_err(|error| error.to_string())?;
                         return Ok(Some(
                             whatsapp_rust::waproto::codec::signed_pre_key_record_to_vec(&record),
                         ));
@@ -14345,6 +16489,7 @@ impl OntologyWhatsAppBackend {
         }
     }
 
+#[cfg(any())]
     pub(crate) async fn signal_snapshot(
         &self,
         keys: Vec<whatsapp_rust::store::signal_overlay::SignalKey>,
@@ -14391,7 +16536,9 @@ impl OntologyWhatsAppBackend {
 
     fn verified_atomic_stanza(
         conn: &crate::owl::Connection,
-        stanza: &whatsapp_rust::store::signal_overlay::SignalStanzaIdentity,
+        expected_message_id: &str,
+        expected_chat: &str,
+        expected_sender: &str,
         key: &str,
     ) -> Result<Option<AtomicHistoryStanza>, String> {
         let snapshot = crate::owl::current_snapshot_tx(conn).map_err(|e| e.to_string())?;
@@ -14417,7 +16564,7 @@ impl OntologyWhatsAppBackend {
             let (id, chat, sender, _): (String, String, String, u8) =
                 serde_json::from_str(message_key)
                     .map_err(|_| "Atomic history stanza key invalid")?;
-            if id != stanza.message_id || chat != stanza.chat || sender != stanza.sender {
+            if id != expected_message_id || chat != expected_chat || sender != expected_sender {
                 return Err("Atomic history stanza identity conflict".into());
             }
             let expected_job = stable_iri(
@@ -14482,6 +16629,7 @@ impl OntologyWhatsAppBackend {
         Ok(Some(marker))
     }
 
+#[cfg(any())]
     async fn find_atomic_stanza(
         &self,
         stanza: whatsapp_rust::store::signal_overlay::SignalStanzaIdentity,
@@ -15381,6 +17529,7 @@ impl OntologyWhatsAppBackend {
         )
     }
 
+#[cfg(any())]
     async fn load_history_baseline_message(
         &self,
         baseline: &HistoryMessageBaseline,
@@ -15531,6 +17680,7 @@ impl OntologyWhatsAppBackend {
     }
 
     #[allow(clippy::too_many_arguments)]
+#[cfg(any())]
     pub(crate) async fn persist_live_non_message(
         self: &std::sync::Arc<Self>,
         client: &whatsapp_rust::Client,
@@ -15555,6 +17705,7 @@ impl OntologyWhatsAppBackend {
     }
 
     #[allow(clippy::too_many_arguments)]
+#[cfg(any())]
     async fn persist_live_non_message_at(
         self: &std::sync::Arc<Self>,
         client: &whatsapp_rust::Client,
@@ -15773,6 +17924,7 @@ impl OntologyWhatsAppBackend {
         Ok(())
     }
 
+#[cfg(any())]
     pub(crate) async fn verify_bot_signal_preflight(
         &self,
         client: &whatsapp_rust::Client,
@@ -15864,6 +18016,7 @@ impl OntologyWhatsAppBackend {
         Ok((attempts, file_guards))
     }
 
+#[cfg(any())]
     pub(crate) async fn gate_inbound_attempts(
         self: &std::sync::Arc<Self>,
         client: &whatsapp_rust::Client,
@@ -15879,6 +18032,7 @@ impl OntologyWhatsAppBackend {
         .await
     }
 
+#[cfg(any())]
     async fn verify_inbound_content(
         self: &std::sync::Arc<Self>,
         client: &whatsapp_rust::Client,
@@ -16018,6 +18172,7 @@ impl OntologyWhatsAppBackend {
         })
     }
 
+#[cfg(any())]
     async fn gate_inbound_attempts_at(
         self: &std::sync::Arc<Self>,
         client: &whatsapp_rust::Client,
@@ -16106,6 +18261,7 @@ impl OntologyWhatsAppBackend {
         )
     }
 
+#[cfg(any())]
     async fn find_inbound_stanza(
         &self,
         stanza: whatsapp_rust::store::signal_overlay::SignalStanzaIdentity,
@@ -16126,6 +18282,7 @@ impl OntologyWhatsAppBackend {
             .await
     }
 
+#[cfg(any())]
     async fn find_inbound_stanza_exact_at(
         &self,
         stanza: &whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope,
@@ -16142,15 +18299,14 @@ impl OntologyWhatsAppBackend {
         Ok(Some(jobs))
     }
 
+#[cfg(any())]
     async fn find_inbound_attempt_v2_at(
         &self,
         stanza: &whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope,
         fingerprint: [u8; 32],
         directory: std::path::PathBuf,
     ) -> Result<Option<Vec<String>>, String> {
-        if whatsapp_rust::message::isolated_decrypt::retry_envelope_fingerprint(&stanza.node_bytes)?
-            != fingerprint
-        {
+        if retry_envelope_fingerprint(&stanza.node_bytes)? != fingerprint {
             return Err("Inbound attempt fingerprint conflict".into());
         }
         let logical = atomic_stanza_key(&stanza.identity)?;
@@ -16192,16 +18348,14 @@ impl OntologyWhatsAppBackend {
         if let Some(jobs) = &jobs {
             let first = jobs.first().ok_or("Inbound attempt jobs missing")?;
             let saved = self.load_inbound_job_at(first.clone(), directory).await?;
-            if whatsapp_rust::message::isolated_decrypt::retry_envelope_fingerprint(
-                &saved.node_bytes,
-            )? != fingerprint
-            {
+            if retry_envelope_fingerprint(&saved.node_bytes)? != fingerprint {
                 return Err("Inbound attempt stored fingerprint conflict".into());
             }
         }
         Ok(jobs)
     }
 
+#[cfg(any())]
     async fn persist_uninterpreted_stanza_at(
         &self,
         stanza: whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope,
@@ -16211,6 +18365,7 @@ impl OntologyWhatsAppBackend {
             .await
     }
 
+#[cfg(any())]
     async fn persist_uninterpreted_stanza_for_account_at(
         &self,
         stanza: whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope,
@@ -16218,30 +18373,38 @@ impl OntologyWhatsAppBackend {
         expected_account: Option<String>,
         network_observed_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<String, String> {
-        let account =
-            self.executor
-                .read(|conn| {
-                    Ok(Self::current::<whatsapp_rust::wacore::store::Device>(
-                        conn, "device", "active",
-                    )?
-                    .and_then(|device| device.pn)
-                    .and_then(crate::commands::whatsapp::normalized_phone_from_pn_jid))
-                })
-                .await?;
-        if expected_account
-            .as_deref()
-            .is_some_and(|expected| account.as_deref() != Some(expected))
-        {
-            return Err("RAW stanza client account mismatch".into());
-        }
+        // This expected account comes from the authenticated Client ingress
+        // callback. Keep it as the RAW's authority even if the active device
+        // changes while durable storage runs.
+        let account_is_session_stamped = expected_account.is_some();
+        let account = match expected_account {
+            Some(account)
+                if account.starts_with('+')
+                    && (8..=16).contains(&account.len())
+                    && account[1..].bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                Some(account)
+            }
+            Some(_) => return Err("Authenticated RAW stanza account invalid".into()),
+            None => {
+                self.executor
+                    .read(|conn| {
+                        Ok(Self::current::<whatsapp_rust::wacore::store::Device>(
+                            conn, "device", "active",
+                        )?
+                        .and_then(|device| device.pn)
+                        .and_then(crate::commands::whatsapp::normalized_phone_from_pn_jid))
+                    })
+                    .await?
+            }
+        };
         let scope = match account.as_deref() {
             Some(account) => Some(ensure_whatsapp_import_scope(&self.executor, account).await?),
             None => None,
         };
         let key = atomic_stanza_key(&stanza.identity)?;
-        whatsapp_rust::OwnedNodeRef::new(stanza.node_bytes.clone())
-            .map_err(|_| "Inbound stanza node invalid")?;
         let digest = crate::files::sha256_hex(&stanza.node_bytes);
+        let node_bytes_for_validation = stanza.node_bytes.clone();
         let raw = stage_whatsapp_raw_at(
             &self.executor,
             stanza.node_bytes,
@@ -16252,18 +18415,22 @@ impl OntologyWhatsAppBackend {
             "Stanza não interpretado do WhatsApp",
         )
         .await?;
+        whatsapp_rust::OwnedNodeRef::new(node_bytes_for_validation)
+            .map_err(|_| "Inbound stanza node invalid")?;
         let record = stanza_record_iri(&key, &digest, scope.as_deref());
         self.executor
             .write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
                 crate::owl::with_transaction(conn, |conn| {
-                    if let Some(expected) = account.as_deref() {
-                        let current = Self::current::<whatsapp_rust::wacore::store::Device>(
-                            conn, "device", "active",
-                        )?
-                        .and_then(|device| device.pn)
-                        .and_then(crate::commands::whatsapp::normalized_phone_from_pn_jid);
-                        if current.as_deref() != Some(expected) {
-                            return Err("Inbound stanza account changed".into());
+                    if !account_is_session_stamped {
+                        if let Some(expected) = account.as_deref() {
+                            let current = Self::current::<whatsapp_rust::wacore::store::Device>(
+                                conn, "device", "active",
+                            )?
+                            .and_then(|device| device.pn)
+                            .and_then(crate::commands::whatsapp::normalized_phone_from_pn_jid);
+                            if current.as_deref() != Some(expected) {
+                                return Err("Inbound stanza account changed".into());
+                            }
                         }
                     }
                     let mut fields: HistoryEventFields = vec![
@@ -16618,6 +18785,7 @@ impl OntologyWhatsAppBackend {
                         .map_err(|e| e.to_string())?
                         .as_deref()
                         {
+                            Some("0") => continue,
                             Some("1") => {}
                             Some("2" | "3") => continue,
                             _ => return Err("Inbound stanza version invalid".into()),
@@ -16630,7 +18798,19 @@ impl OntologyWhatsAppBackend {
                         .map_err(|e| e.to_string())?
                         .as_deref()
                         {
-                            Some("pending") => pending.push(iri.clone()),
+                            Some("pending") => {
+                                let deferral = crate::owl::get_literal_property(
+                                    conn,
+                                    iri,
+                                    "foundation:inboundStanzaDeferralReason",
+                                )
+                                .map_err(|e| e.to_string())?;
+                                // A late duplicate remains durable and visible for review, but
+                                // does not hot-loop through an already completed job.
+                                if deferral.as_deref() != Some("duplicate_after_job_completion") {
+                                    pending.push(iri.clone());
+                                }
+                            }
                             Some("processed") => {}
                             _ => return Err("Inbound stanza state invalid".into()),
                         }
@@ -16651,6 +18831,7 @@ impl OntologyWhatsAppBackend {
             .await
     }
 
+#[cfg(any())]
     async fn load_uninterpreted_stanza_guarded_at(
         &self,
         record: String,
@@ -16664,7 +18845,7 @@ impl OntologyWhatsAppBackend {
         String,
     > {
         use whatsapp_rust::store::signal_overlay::{SignalStanzaEnvelope, SignalStanzaIdentity};
-        let (identity, path, hash) = self
+        let (identity, path, hash, capture_ref) = self
             .executor
             .read(move |conn| {
                 crate::owl::with_read_snapshot(conn, |conn, snapshot| {
@@ -16742,7 +18923,6 @@ impl OntologyWhatsAppBackend {
                         != format!("inbound-stanza-unclassified-v1:{hash}")
                         || string(&raw, "foundation:rawSourceRef")?
                             != crate::core_ontology::whatsapp::SESSION_IRI
-                        || !stanza_record_matches(conn, &record, &key, &hash)?
                     {
                         return Err("Inbound stanza identity conflict".into());
                     }
@@ -16754,7 +18934,7 @@ impl OntologyWhatsAppBackend {
                         } if matches!(datatype.as_str(), "xsd:string" | "xsd:anyURI") => value,
                         _ => return Err("Inbound stanza path invalid".into()),
                     };
-                    Ok((identity, path, hash))
+                    Ok((identity, path, hash, record.clone()))
                 })
             })
             .await?;
@@ -16807,12 +18987,14 @@ impl OntologyWhatsAppBackend {
             SignalStanzaEnvelope {
                 identity,
                 node_bytes: bytes::Bytes::from(node),
+                capture_ref: Some(capture_ref),
             },
             lease,
             file,
         ))
     }
 
+#[cfg(any())]
     async fn load_uninterpreted_stanza_at(
         &self,
         record: String,
@@ -16824,6 +19006,7 @@ impl OntologyWhatsAppBackend {
         Ok(stanza)
     }
 
+#[cfg(any())]
     pub(crate) async fn load_uninterpreted_stanza(
         &self,
         record: String,
@@ -16835,6 +19018,7 @@ impl OntologyWhatsAppBackend {
         .await
     }
 
+#[cfg(any())]
     async fn related_bot_stanzas_at(
         &self,
         identity: &whatsapp_rust::store::signal_overlay::SignalStanzaIdentity,
@@ -16928,6 +19112,7 @@ impl OntologyWhatsAppBackend {
         Ok((stanzas, next))
     }
 
+#[cfg(any())]
     pub(crate) async fn complete_uninterpreted_stanza(
         &self,
         record: String,
@@ -17009,6 +19194,7 @@ impl OntologyWhatsAppBackend {
         Ok(false)
     }
 
+#[cfg(any())]
     fn bot_settlement_at(
         conn: &crate::owl::Connection,
         record: &str,
@@ -17453,6 +19639,7 @@ impl OntologyWhatsAppBackend {
             .await
     }
 
+#[cfg(any())]
     async fn load_atomic_notification_at(
         &self,
         job: String,
@@ -17587,6 +19774,7 @@ impl OntologyWhatsAppBackend {
         Ok((id, bytes::Bytes::from(plaintext), padding))
     }
 
+#[cfg(any())]
     async fn load_inbound_job_at(
         &self,
         job: String,
@@ -17596,6 +19784,7 @@ impl OntologyWhatsAppBackend {
         Ok(envelope)
     }
 
+#[cfg(any())]
     pub(crate) async fn load_markerless_inbound_recovery_at(
         &self,
         event: String,
@@ -17964,10 +20153,8 @@ impl OntologyWhatsAppBackend {
         let node_bytes = loaded
             .get(&envelope_file)
             .ok_or("Inbound envelope file not loaded")?;
-        let fingerprint = whatsapp_rust::message::isolated_decrypt::retry_envelope_fingerprint(
-            &bytes::Bytes::copy_from_slice(node_bytes),
-        )
-        .map_err(|e| e.to_string())?;
+        let fingerprint = retry_envelope_fingerprint(&bytes::Bytes::copy_from_slice(node_bytes))
+            .map_err(|e| e.to_string())?;
         let (scoped, logical, expected_fingerprint) =
             inbound_attempt_parts(&key)?.ok_or("Markerless inbound attempt identity missing")?;
         if scoped.as_deref() != Some(scope.as_str()) || expected_fingerprint != fingerprint {
@@ -18056,6 +20243,8 @@ impl OntologyWhatsAppBackend {
         let stanza = SignalStanzaEnvelope {
             identity,
             node_bytes: bytes::Bytes::copy_from_slice(node_bytes),
+
+            capture_ref: None,
         };
         if atomic_stanza_key(&stanza.identity)? != logical {
             return Err("Markerless inbound identity changed".into());
@@ -18079,6 +20268,7 @@ impl OntologyWhatsAppBackend {
         })
     }
 
+#[cfg(any())]
     pub(crate) async fn commit_markerless_inbound_recovery(
         &self,
         recovery: MarkerlessInboundRecovery,
@@ -18105,6 +20295,7 @@ impl OntologyWhatsAppBackend {
         }
     }
 
+#[cfg(any())]
     async fn load_inbound_job_guarded_at(
         &self,
         job: String,
@@ -18293,22 +20484,38 @@ impl OntologyWhatsAppBackend {
         ))
     }
 
+    #[cfg(any())]
     pub(crate) async fn complete_inbound_job(&self, job: String) -> Result<(), String> {
         self.complete_inbound_job_with_protocol_proof(job, false)
             .await
     }
 
     /// Called only after the protocol-key worker authenticates and persists the key.
+    #[cfg(any())]
     pub(crate) async fn complete_protocol_key_job(&self, job: String) -> Result<(), String> {
         self.complete_inbound_job_with_protocol_proof(job, true)
             .await
     }
 
+#[cfg(any())]
     async fn complete_inbound_job_with_protocol_proof(
         &self,
         job: String,
         protocol_key: bool,
     ) -> Result<(), String> {
+        let identity = self.inbound_job_stanza_identity(job.clone()).await?;
+        let store: std::sync::Arc<dyn whatsapp_rust::store::signal_overlay::SignalAtomicStore> =
+            std::sync::Arc::new(self.clone());
+        let stanza_lease = whatsapp_rust::store::signal_overlay::UninterpretedStanzaLease::acquire(
+            store,
+            whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope {
+                identity,
+                node_bytes: bytes::Bytes::new(),
+
+                capture_ref: None,
+            },
+        )
+        .ok_or("Inbound stanza already processing; completion deferred")?;
         self.executor
             .write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
                 crate::owl::with_transaction(conn, |conn| {
@@ -18317,7 +20524,9 @@ impl OntologyWhatsAppBackend {
                 })
             })
             .await
-            .map(|_| ())
+            .map(|_| ())?;
+        drop(stanza_lease);
+        Ok(())
     }
 
     fn complete_inbound_job_at(
@@ -18337,6 +20546,16 @@ impl OntologyWhatsAppBackend {
         {
             return Err("Inbound job not in marker".into());
         }
+        // Only explicitly linked captures participate in settlement. This
+        // closes the check/complete race without associating older records.
+        let linked_captures = if let Some(scope) =
+            crate::owl::get_iri_property(conn, job, "foundation:whatsappInboundJobScope")
+                .map_err(|error| error.to_string())?
+        {
+            linked_authenticated_captures_for_job_at(conn, job, &key, &scope, &marker)?
+        } else {
+            Vec::new()
+        };
         let attempt = if let Some((scope, logical, fingerprint)) = inbound_attempt_parts(&key)? {
             Self::verify_inbound_attempt_scoped(
                 conn,
@@ -18404,6 +20623,65 @@ impl OntologyWhatsAppBackend {
                     .map_err(|e| e.to_string())?;
             }
         }
+        for capture in linked_captures {
+            let snapshot =
+                crate::owl::current_snapshot_tx(conn).map_err(|error| error.to_string())?;
+            let linked_job_page = crate::owl::get_property_values_page(
+                conn,
+                &capture,
+                "foundation:inboundStanzaJob",
+                101,
+                snapshot,
+                None,
+            )
+            .map_err(|error| error.to_string())?;
+            if linked_job_page.has_more {
+                return Err("Inbound capture job inventory exceeds limit".into());
+            }
+            let linked_jobs = linked_job_page
+                .items
+                .into_iter()
+                .map(|item| {
+                    item.object
+                        .as_iri()
+                        .map(str::to_owned)
+                        .ok_or_else(|| "Inbound capture job reference malformed".to_string())
+                })
+                .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+            let expected_jobs = marker
+                .jobs
+                .iter()
+                .map(|(_, job, _, _, _, _)| job.clone())
+                .collect::<std::collections::BTreeSet<_>>();
+            if linked_jobs != expected_jobs {
+                return Err("Inbound capture job inventory conflicts with marker".into());
+            }
+            let mut complete = true;
+            for linked_job in &expected_jobs {
+                match crate::owl::get_literal_property(
+                    conn,
+                    linked_job,
+                    "foundation:inboundJobState",
+                )
+                .map_err(|error| error.to_string())?
+                .as_deref()
+                {
+                    Some("processed") => {}
+                    Some("pending") => complete = false,
+                    _ => return Err("Inbound linked job state invalid".into()),
+                }
+            }
+            if complete {
+                crate::owl::Individual::new(&capture)
+                    .replace_property_literals(
+                        conn,
+                        "foundation:inboundStanzaState",
+                        vec![history_event_text("processed")],
+                        ORIGIN,
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
+        }
         Ok(())
     }
 
@@ -18456,6 +20734,7 @@ impl OntologyWhatsAppBackend {
             .await
     }
 
+#[cfg(any())]
     pub(crate) async fn inbound_job_stanza_identity(
         &self,
         job: String,
@@ -18627,6 +20906,7 @@ impl OntologyWhatsAppBackend {
             .await
     }
 
+#[cfg(any())]
     async fn commit_signal_notification_at(
         &self,
         delta: whatsapp_rust::store::signal_overlay::SignalDelta,
@@ -18641,6 +20921,7 @@ impl OntologyWhatsAppBackend {
             .ok_or_else(|| "History notification job missing".into())
     }
 
+#[cfg(any())]
     async fn commit_signal_notifications_at(
         &self,
         delta: whatsapp_rust::store::signal_overlay::SignalDelta,
@@ -18656,6 +20937,7 @@ impl OntologyWhatsAppBackend {
         .await
     }
 
+#[cfg(any())]
     async fn commit_signal_notifications_classified(
         &self,
         delta: whatsapp_rust::store::signal_overlay::SignalDelta,
@@ -18720,6 +21002,7 @@ impl OntologyWhatsAppBackend {
         serde_json::from_str(&result).map_err(|e| e.to_string())
     }
 
+#[cfg(any())]
     async fn commit_atomic_stanza_at(
         &self,
         delta: whatsapp_rust::store::signal_overlay::SignalDelta,
@@ -18834,6 +21117,7 @@ impl OntologyWhatsAppBackend {
         }
     }
 
+#[cfg(any())]
     async fn commit_inbound_stanza_at(
         &self,
         delta: whatsapp_rust::store::signal_overlay::SignalDelta,
@@ -18845,6 +21129,7 @@ impl OntologyWhatsAppBackend {
             .await
     }
 
+#[cfg(any())]
     async fn commit_inbound_stanza_versioned_at(
         &self,
         delta: whatsapp_rust::store::signal_overlay::SignalDelta,
@@ -18864,6 +21149,7 @@ impl OntologyWhatsAppBackend {
         .await
     }
 
+#[cfg(any())]
     async fn commit_inbound_stanza_versioned_guarded_at(
         &self,
         delta: whatsapp_rust::store::signal_overlay::SignalDelta,
@@ -18894,10 +21180,8 @@ impl OntologyWhatsAppBackend {
         };
         let logical = atomic_stanza_key(&stanza.identity).map_err(SignalCommitError::Storage)?;
         if let Some(expected) = fingerprint {
-            let actual = whatsapp_rust::message::isolated_decrypt::retry_envelope_fingerprint(
-                &stanza.node_bytes,
-            )
-            .map_err(SignalCommitError::Storage)?;
+            let actual = retry_envelope_fingerprint(&stanza.node_bytes)
+                .map_err(SignalCommitError::Storage)?;
             if actual != expected {
                 return Err(SignalCommitError::Storage(
                     "Inbound attempt fingerprint conflict".into(),
@@ -19125,6 +21409,7 @@ impl OntologyWhatsAppBackend {
                             &logical,
                             &stanza_digest,
                             scope.as_deref(),
+                            stanza.capture_ref.as_deref(),
                             &existing.jobs,
                         )?;
                         return serde_json::to_string(&(
@@ -19304,6 +21589,7 @@ impl OntologyWhatsAppBackend {
                         &logical,
                         &stanza_digest,
                         scope.as_deref(),
+                        stanza.capture_ref.as_deref(),
                         &marker.jobs,
                     )?;
                     serde_json::to_string(&(
@@ -19339,6 +21625,7 @@ impl OntologyWhatsAppBackend {
         }
     }
 
+#[cfg(any())]
     fn apply_signal_delta(
         conn: &mut crate::owl::Connection,
         delta: &whatsapp_rust::store::signal_overlay::SignalDelta,
@@ -19390,6 +21677,7 @@ impl OntologyWhatsAppBackend {
         Ok(())
     }
 
+#[cfg(any())]
     async fn commit_signal_delta(
         &self,
         delta: whatsapp_rust::store::signal_overlay::SignalDelta,
@@ -19401,6 +21689,7 @@ impl OntologyWhatsAppBackend {
         .await
     }
 
+#[cfg(any())]
     async fn commit_signal_delta_classified(
         &self,
         delta: whatsapp_rust::store::signal_overlay::SignalDelta,
@@ -19478,6 +21767,124 @@ impl OntologyWhatsAppBackend {
         }
         Ok(())
     }
+
+    fn keys_with_prefix_in_transaction(
+        conn: &crate::owl::Connection,
+        namespace: &str,
+        key_prefix: &str,
+    ) -> Result<Vec<String>, String> {
+        let rows = foundation_core::eavto::query::get_by_predicate(conn, PREDICATE)
+            .map_err(|error| error.to_string())?;
+        Ok(rows
+            .triples
+            .into_iter()
+            .filter_map(|triple| {
+                let raw = triple.object.as_literal()?;
+                let stored = serde_json::from_str::<StoredValue<serde_json::Value>>(&raw).ok()?;
+                (stored.namespace == namespace && stored.key.starts_with(key_prefix))
+                    .then_some(stored.key)
+            })
+            .collect())
+    }
+
+    fn remove_storage_keys_in_transaction(
+        conn: &mut crate::owl::Connection,
+        namespace: &str,
+        keys: &[String],
+    ) -> Result<(), String> {
+        let mut triples = Vec::new();
+        for key in keys {
+            let subject = Self::subject(namespace, key);
+            let entity = foundation_core::eavto::query::get_by_entity(conn, &subject)
+                .map_err(|error| error.to_string())?;
+            triples.extend(entity.triples);
+        }
+        if !triples.is_empty() {
+            foundation_core::eavto::store::retract_triples(conn, &triples, ORIGIN)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn apply_chat_label_commit_in_transaction(
+        conn: &mut crate::owl::Connection,
+        name: &str,
+        state: &whatsapp_rust::wacore::appstate::hash::HashState,
+        previous: Option<&whatsapp_rust::wacore::appstate::hash::HashState>,
+        commit: Option<whatsapp_rust::wacore::types::labels::LabelCommit<'_>>,
+        snapshot: bool,
+    ) -> Result<(), String> {
+        use whatsapp_rust::wacore::types::labels::LabelMutationOp;
+
+        if name != whatsapp_rust::schemas::WAPatchName::Regular.as_str() {
+            return Ok(());
+        }
+        let projection_key = "regular".to_string();
+        let Some(commit) = commit else {
+            if snapshot {
+                Self::remove_storage_keys_in_transaction(
+                    conn,
+                    "chat_labels",
+                    std::slice::from_ref(&projection_key),
+                )?;
+            }
+            return Ok(());
+        };
+
+        let fresh_genesis =
+            previous.is_none_or(|previous| previous.version == 0 && previous.hash == [0u8; 128]);
+        let mut projection =
+            Self::current::<StoredChatLabelProjection>(conn, "chat_labels", &projection_key)?
+                .unwrap_or_default();
+        if commit.replace || fresh_genesis {
+            projection.labels.clear();
+            projection.memberships.clear();
+            projection.sync_state = None;
+        } else if projection.sync_state.map(|(version, _)| version)
+            != previous.map(|previous| previous.version)
+        {
+            Self::remove_storage_keys_in_transaction(
+                conn,
+                "chat_labels",
+                std::slice::from_ref(&projection_key),
+            )?;
+            return Ok(());
+        }
+
+        for operation in commit.ops {
+            match operation {
+                LabelMutationOp::UpsertLabel(label) => {
+                    let mut merged = label.clone();
+                    if merged.order_index.is_none() {
+                        if let Some(previous) = projection.labels.get(&merged.id) {
+                            merged.order_index = previous.order_index;
+                        }
+                    }
+                    projection.labels.insert(merged.id.clone(), merged);
+                }
+                LabelMutationOp::DeleteLabel { label_id } => {
+                    projection.labels.remove(label_id);
+                    projection
+                        .memberships
+                        .retain(|_, membership| membership.label_id != *label_id);
+                }
+                LabelMutationOp::UpsertMembership(membership) => {
+                    let key = format!("{}\0{}", membership.label_id, membership.chat_jid);
+                    projection.memberships.insert(key, membership.clone());
+                }
+                LabelMutationOp::RemoveMembership { label_id, chat_jid } => {
+                    projection
+                        .memberships
+                        .remove(&format!("{label_id}\0{chat_jid}"));
+                }
+            }
+        }
+        projection.sync_state = Some((
+            state.version,
+            state.bootstrapped && !state.mac_mismatch_fatal,
+        ));
+        Self::write_batch(conn, "chat_labels", &[(projection_key, projection)])
+    }
 }
 
 fn database_error(error: String) -> whatsapp_rust::wacore::store::error::StoreError {
@@ -19499,50 +21906,14 @@ trait Pipe: Sized {
 }
 impl<T> Pipe for T {}
 
-fn signal_overlay_key(
-    key: traits::SignalRecordKey,
-) -> whatsapp_rust::store::signal_overlay::SignalKey {
-    use traits::SignalRecordKind as Source;
-    use whatsapp_rust::store::signal_overlay::SignalKeyKind as Target;
-    whatsapp_rust::store::signal_overlay::SignalKey {
-        kind: match key.kind {
-            Source::Session => Target::Session,
-            Source::Identity => Target::Identity,
-            Source::PreKey => Target::PreKey,
-            Source::SignedPreKey => Target::SignedPreKey,
-            Source::SenderKey => Target::SenderKey,
-            Source::LocalIdentity => Target::LocalIdentity,
-            Source::RegistrationId => Target::RegistrationId,
-        },
-        id: key.id,
-    }
-}
-
-fn signal_record_key(
-    key: whatsapp_rust::store::signal_overlay::SignalKey,
-) -> traits::SignalRecordKey {
-    use traits::SignalRecordKind as Target;
-    use whatsapp_rust::store::signal_overlay::SignalKeyKind as Source;
-    traits::SignalRecordKey {
-        kind: match key.kind {
-            Source::Session => Target::Session,
-            Source::Identity => Target::Identity,
-            Source::PreKey => Target::PreKey,
-            Source::SignedPreKey => Target::SignedPreKey,
-            Source::SenderKey => Target::SenderKey,
-            Source::LocalIdentity => Target::LocalIdentity,
-            Source::RegistrationId => Target::RegistrationId,
-        },
-        id: key.id,
-    }
-}
-
 #[async_trait]
+#[cfg(any())]
 impl whatsapp_rust::store::signal_overlay::SignalAtomicStore for OntologyWhatsAppBackend {
     fn msg_secret_policy(&self) -> Option<whatsapp_rust::cache_config::MsgSecretPolicy> {
         self.secret_policy
     }
 
+#[cfg(any())]
     async fn related_bot_stanzas(
         &self,
         identity: &whatsapp_rust::store::signal_overlay::SignalStanzaIdentity,
@@ -19565,12 +21936,14 @@ impl whatsapp_rust::store::signal_overlay::SignalAtomicStore for OntologyWhatsAp
         .await
     }
 
+#[cfg(any())]
     async fn validate_plaintext_policy(
         &self,
         notifications: &[whatsapp_rust::store::signal_overlay::SignalNotification],
     ) -> Result<(), String> {
         self.validate_plaintext_notifications(notifications)
     }
+#[cfg(any())]
     async fn find_signal_attempt_v2(
         &self,
         stanza: &whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope,
@@ -19584,6 +21957,7 @@ impl whatsapp_rust::store::signal_overlay::SignalAtomicStore for OntologyWhatsAp
         .await
     }
 
+#[cfg(any())]
     async fn commit_signal_attempt_v2(
         &self,
         delta: whatsapp_rust::store::signal_overlay::SignalDelta,
@@ -19609,6 +21983,7 @@ impl whatsapp_rust::store::signal_overlay::SignalAtomicStore for OntologyWhatsAp
     async fn is_inbound_job_complete(&self, job: &str) -> Result<bool, String> {
         OntologyWhatsAppBackend::is_inbound_job_complete(self, job.to_string()).await
     }
+#[cfg(any())]
     fn claim_uninterpreted_stanza(
         &self,
         stanza: &whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope,
@@ -19622,6 +21997,7 @@ impl whatsapp_rust::store::signal_overlay::SignalAtomicStore for OntologyWhatsAp
             .insert(key)
     }
 
+#[cfg(any())]
     fn release_uninterpreted_stanza(
         &self,
         stanza: &whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope,
@@ -19633,6 +22009,7 @@ impl whatsapp_rust::store::signal_overlay::SignalAtomicStore for OntologyWhatsAp
                 .remove(&key);
         }
     }
+#[cfg(any())]
     async fn signal_snapshot(
         &self,
         keys: Vec<whatsapp_rust::store::signal_overlay::SignalKey>,
@@ -19640,6 +22017,7 @@ impl whatsapp_rust::store::signal_overlay::SignalAtomicStore for OntologyWhatsAp
         OntologyWhatsAppBackend::signal_snapshot(self, keys).await
     }
 
+#[cfg(any())]
     async fn commit_signal_delta(
         &self,
         delta: whatsapp_rust::store::signal_overlay::SignalDelta,
@@ -19662,6 +22040,7 @@ impl whatsapp_rust::store::signal_overlay::SignalAtomicStore for OntologyWhatsAp
             })
     }
 
+#[cfg(any())]
     async fn find_signal_stanza_commit(
         &self,
         stanza: &whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope,
@@ -19673,6 +22052,7 @@ impl whatsapp_rust::store::signal_overlay::SignalAtomicStore for OntologyWhatsAp
         .await
     }
 
+#[cfg(any())]
     async fn load_signal_notification(
         &self,
         job: &str,
@@ -19688,6 +22068,7 @@ impl whatsapp_rust::store::signal_overlay::SignalAtomicStore for OntologyWhatsAp
         OntologyWhatsAppBackend::complete_inbound_job(self, job.to_string()).await
     }
 
+#[cfg(any())]
     async fn persist_uninterpreted_stanza(
         &self,
         stanza: whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope,
@@ -19700,11 +22081,12 @@ impl whatsapp_rust::store::signal_overlay::SignalAtomicStore for OntologyWhatsAp
         .map(|_| ())
     }
 
+#[cfg(any())]
     async fn persist_uninterpreted_for_ack(
         &self,
         stanza: whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope,
         account: whatsapp_rust::Jid,
-    ) -> Result<Box<dyn whatsapp_rust::history_sync::RawHistoryReceiptGuard>, String> {
+    ) -> Result<Box<dyn crate::whatsapp_store::RawHistoryReceiptGuard>, String> {
         let account = crate::commands::whatsapp::normalized_phone_from_pn_jid(account)
             .ok_or("RAW stanza client account unavailable")?;
         self.persist_uninterpreted_for_ack_at(
@@ -19715,6 +22097,25 @@ impl whatsapp_rust::store::signal_overlay::SignalAtomicStore for OntologyWhatsAp
         .await
     }
 
+#[cfg(any())]
+    async fn spool_uninterpreted_bytes_for_ack(
+        &self,
+        node_bytes: bytes::Bytes,
+        account: whatsapp_rust::Jid,
+    ) -> Result<whatsapp_rust::store::signal_overlay::RawIngressCapture, String> {
+        self.spool_opaque_raw_ingress(node_bytes, account).await
+    }
+
+#[cfg(any())]
+    async fn bind_uninterpreted_capture(
+        &self,
+        capture_ref: &str,
+        stanza: whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope,
+    ) -> Result<(), String> {
+        self.bind_opaque_raw_ingress(capture_ref, stanza).await
+    }
+
+#[cfg(any())]
     async fn commit_signal_notifications(
         &self,
         delta: whatsapp_rust::store::signal_overlay::SignalDelta,
@@ -19733,72 +22134,6 @@ impl whatsapp_rust::store::signal_overlay::SignalAtomicStore for OntologyWhatsAp
 
 #[async_trait]
 impl SignalStore for OntologyWhatsAppBackend {
-    fn supports_versioned_signal(&self) -> bool {
-        true
-    }
-
-    async fn signal_snapshot_versioned(
-        &self,
-        keys: &[traits::SignalRecordKey],
-    ) -> WaResult<traits::SignalRecordSnapshot> {
-        let snapshot = OntologyWhatsAppBackend::signal_snapshot(
-            self,
-            keys.iter().cloned().map(signal_overlay_key).collect(),
-        )
-        .await
-        .map_err(database_error)?;
-        Ok(traits::SignalRecordSnapshot {
-            generation: snapshot.generation,
-            records: snapshot
-                .entries
-                .into_iter()
-                .map(|(key, value)| traits::VersionedSignalRecord {
-                    key: signal_record_key(key),
-                    revision: value.revision.0,
-                    value: value.value.map(bytes::Bytes::from),
-                })
-                .collect(),
-        })
-    }
-
-    async fn signal_commit_conditional(
-        &self,
-        delta: traits::ConditionalSignalDelta,
-    ) -> WaResult<()> {
-        use whatsapp_rust::store::signal_overlay::{SignalDelta, SignalRevision};
-        let mut reads = std::collections::BTreeMap::new();
-        for (key, revision) in delta.reads {
-            if reads
-                .insert(signal_overlay_key(key), SignalRevision(revision))
-                .is_some()
-            {
-                return Err(database_error("Duplicate Signal read".into()));
-            }
-        }
-        let mut writes = std::collections::BTreeMap::new();
-        for write in delta.writes {
-            if writes
-                .insert(
-                    signal_overlay_key(write.key),
-                    write.value.map(|value| value.to_vec()),
-                )
-                .is_some()
-            {
-                return Err(database_error("Duplicate Signal write".into()));
-            }
-        }
-        OntologyWhatsAppBackend::commit_signal_delta(
-            self,
-            SignalDelta {
-                base_generation: delta.base_generation,
-                reads,
-                writes,
-            },
-        )
-        .await
-        .map_err(database_error)
-    }
-
     async fn put_identity(&self, address: &str, key: [u8; 32]) -> WaResult<()> {
         self.put("identity", address.to_string(), key).await
     }
@@ -19986,16 +22321,32 @@ impl AppSyncStore for OntologyWhatsAppBackend {
     async fn get_version(
         &self,
         name: &str,
-    ) -> WaResult<whatsapp_rust::wacore::appstate::hash::HashState> {
-        Ok(self
-            .get("app_state_version", name.to_string())
-            .await?
-            .unwrap_or_else(|| whatsapp_rust::wacore::appstate::hash::HashState {
-                version: 0,
-                hash: [0; 128],
-                index_value_map: Default::default(),
-                mac_mismatch_fatal: false,
-            }))
+    ) -> WaResult<Option<whatsapp_rust::wacore::appstate::hash::HashState>> {
+        self.get("app_state_version", name.to_string()).await
+    }
+    async fn delete_version(&self, name: &str) -> WaResult<()> {
+        let name = name.to_owned();
+        self.executor
+            .write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
+                crate::owl::with_transaction(conn, |conn| {
+                    Self::remove_storage_keys_in_transaction(
+                        conn,
+                        "app_state_version",
+                        std::slice::from_ref(&name),
+                    )?;
+                    if name == whatsapp_rust::WAPatchName::Regular.as_str() {
+                        Self::remove_storage_keys_in_transaction(
+                            conn,
+                            "chat_labels",
+                            &["regular".to_string()],
+                        )?;
+                    }
+                    Ok(String::new())
+                })
+            })
+            .await
+            .map(|_| ())
+            .map_err(database_error)
     }
     async fn set_version(
         &self,
@@ -20081,12 +22432,230 @@ impl AppSyncStore for OntologyWhatsAppBackend {
             .collect();
         self.remove_keys("mutation_mac", keys).await
     }
+    async fn commit_patch(
+        &self,
+        name: &str,
+        state: whatsapp_rust::wacore::appstate::hash::HashState,
+        removed_index_macs: &[Vec<u8>],
+        added: &[whatsapp_rust::wacore::appstate::processor::AppStateMutationMAC],
+    ) -> WaResult<()> {
+        self.commit_patch_with_labels(name, state, removed_index_macs, added, None)
+            .await
+    }
+    async fn commit_patch_with_labels(
+        &self,
+        name: &str,
+        state: whatsapp_rust::wacore::appstate::hash::HashState,
+        removed_index_macs: &[Vec<u8>],
+        added: &[whatsapp_rust::wacore::appstate::processor::AppStateMutationMAC],
+        label_commit: Option<whatsapp_rust::wacore::types::labels::LabelCommit<'_>>,
+    ) -> WaResult<()> {
+        let name = name.to_owned();
+        let label_commit = label_commit.map(|commit| (commit.replace, commit.ops.to_vec()));
+        let removed = removed_index_macs
+            .iter()
+            .map(|index| format!("|{}", hex_key(index)))
+            .collect::<std::collections::HashSet<_>>();
+        let mac_rows = added
+            .iter()
+            .map(|mac| {
+                (
+                    format!("{name}|{}|{}", state.version, hex_key(&mac.index_mac)),
+                    mac.value_mac.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let state_for_labels = state.clone();
+        self.executor
+            .write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
+                crate::owl::with_transaction(conn, |conn| {
+                    let version_key = name.clone();
+                    let previous = Self::current::<
+                        whatsapp_rust::wacore::appstate::hash::HashState,
+                    >(conn, "app_state_version", &version_key)?;
+                    let prefix = format!("{name}|");
+                    let existing = Self::keys_with_prefix_in_transaction(
+                        conn,
+                        "mutation_mac",
+                        &prefix,
+                    )?;
+                    let remove_keys = existing
+                        .into_iter()
+                        .filter(|key| {
+                            removed
+                                .iter()
+                                .any(|suffix| key.ends_with(suffix.as_str()))
+                        })
+                        .collect::<Vec<_>>();
+                    Self::remove_storage_keys_in_transaction(
+                        conn,
+                        "mutation_mac",
+                        &remove_keys,
+                    )?;
+                    Self::write_batch(
+                        conn,
+                        "app_state_version",
+                        &[(name.clone(), state)],
+                    )?;
+                    Self::write_batch(conn, "mutation_mac", &mac_rows)?;
+                    let label_commit = label_commit
+                        .as_ref()
+                        .map(|(replace, ops)| whatsapp_rust::wacore::types::labels::LabelCommit {
+                            replace: *replace,
+                            ops,
+                        });
+                    Self::apply_chat_label_commit_in_transaction(
+                        conn,
+                        &name,
+                        &state_for_labels,
+                        previous.as_ref(),
+                        label_commit,
+                        false,
+                    )?;
+                    Ok(String::new())
+                })
+            })
+            .await
+            .map(|_| ())
+            .map_err(database_error)
+    }
+    async fn commit_snapshot_with_labels(
+        &self,
+        name: &str,
+        state: whatsapp_rust::wacore::appstate::hash::HashState,
+        mutation_macs: &[whatsapp_rust::wacore::appstate::processor::AppStateMutationMAC],
+        label_commit: Option<whatsapp_rust::wacore::types::labels::LabelCommit<'_>>,
+    ) -> WaResult<()> {
+        let name = name.to_owned();
+        let label_commit = label_commit.map(|commit| (commit.replace, commit.ops.to_vec()));
+        let prefix = format!("{name}|");
+        let mac_rows = mutation_macs
+            .iter()
+            .map(|mac| {
+                (
+                    format!("{name}|{}|{}", state.version, hex_key(&mac.index_mac)),
+                    mac.value_mac.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        self.executor
+            .write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
+                crate::owl::with_transaction(conn, |conn| {
+                    let version_key = name.clone();
+                    let previous = Self::current::<
+                        whatsapp_rust::wacore::appstate::hash::HashState,
+                    >(conn, "app_state_version", &version_key)?;
+                    let existing = Self::keys_with_prefix_in_transaction(
+                        conn,
+                        "mutation_mac",
+                        &prefix,
+                    )?;
+                    Self::remove_storage_keys_in_transaction(conn, "mutation_mac", &existing)?;
+                    Self::write_batch(
+                        conn,
+                        "app_state_version",
+                        &[(name.clone(), state.clone())],
+                    )?;
+                    Self::write_batch(conn, "mutation_mac", &mac_rows)?;
+                    let label_commit = label_commit
+                        .as_ref()
+                        .map(|(replace, ops)| whatsapp_rust::wacore::types::labels::LabelCommit {
+                            replace: *replace,
+                            ops,
+                        });
+                    Self::apply_chat_label_commit_in_transaction(
+                        conn,
+                        &name,
+                        &state,
+                        previous.as_ref(),
+                        label_commit,
+                        true,
+                    )?;
+                    Ok(String::new())
+                })
+            })
+            .await
+            .map(|_| ())
+            .map_err(database_error)
+    }
+    async fn set_version_with_labels(
+        &self,
+        name: &str,
+        state: whatsapp_rust::wacore::appstate::hash::HashState,
+        label_commit: Option<whatsapp_rust::wacore::types::labels::LabelCommit<'_>>,
+    ) -> WaResult<()> {
+        let name = name.to_owned();
+        let label_commit = label_commit.map(|commit| (commit.replace, commit.ops.to_vec()));
+        self.executor
+            .write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
+                crate::owl::with_transaction(conn, |conn| {
+                    let previous = Self::current::<
+                        whatsapp_rust::wacore::appstate::hash::HashState,
+                    >(conn, "app_state_version", &name)?;
+                    Self::write_batch(
+                        conn,
+                        "app_state_version",
+                        &[(name.clone(), state.clone())],
+                    )?;
+                    let label_commit = label_commit
+                        .as_ref()
+                        .map(|(replace, ops)| whatsapp_rust::wacore::types::labels::LabelCommit {
+                            replace: *replace,
+                            ops,
+                        });
+                    Self::apply_chat_label_commit_in_transaction(
+                        conn,
+                        &name,
+                        &state,
+                        previous.as_ref(),
+                        label_commit,
+                        false,
+                    )?;
+                    Ok(String::new())
+                })
+            })
+            .await
+            .map(|_| ())
+            .map_err(database_error)
+    }
     async fn get_latest_sync_key_id(&self) -> WaResult<Option<Vec<u8>>> {
         let keys = self.entries::<AppStateSyncKey>("sync_key").await?;
         Ok(keys
             .into_iter()
             .max_by_key(|(_, key)| key.timestamp)
             .and_then(|(id, _)| parse_hex(&id)))
+    }
+    async fn read_chat_labels(
+        &self,
+    ) -> WaResult<whatsapp_rust::wacore::types::labels::ChatLabelsView> {
+        use whatsapp_rust::wacore::types::labels::build_chat_labels_view;
+
+        let version = self
+            .get_version(whatsapp_rust::WAPatchName::Regular.as_str())
+            .await?;
+        let projection = self
+            .get::<StoredChatLabelProjection>("chat_labels", "regular".to_string())
+            .await?;
+        let Some(projection) = projection else {
+            return Ok(whatsapp_rust::wacore::types::labels::ChatLabelsView::uninitialized());
+        };
+        let raw_memberships = projection
+            .memberships
+            .into_values()
+            .map(|membership| {
+                (
+                    membership.label_id,
+                    membership.chat_jid.to_string(),
+                    membership.action_timestamp_ms,
+                )
+            })
+            .collect();
+        Ok(build_chat_labels_view(
+            version.as_ref(),
+            projection.sync_state,
+            projection.labels.into_values().collect(),
+            raw_memberships,
+        ))
     }
 }
 
@@ -20123,6 +22692,7 @@ pub async fn persist_whatsapp_batch(
     persist_whatsapp_batch_with_boundary(executor, conversations, messages, || Ok(())).await
 }
 
+#[cfg(any())]
 pub(crate) async fn persist_whatsapp_message_with_inbound_baseline(
     executor: &DbExecutor,
     message: IncomingWhatsAppMessage,
@@ -20798,33 +23368,70 @@ pub(crate) fn scoped_whatsapp_sender_person_at(
     source: &str,
     tx: i64,
 ) -> Result<Option<String>, String> {
-    let keys = vec![canonical.to_string(), source.to_string()];
-    let matches = crate::owl::literal_candidates_as_of(conn, "foundation:whatsappIdentityKey", "xsd:string", &keys, tx)
-        .map_err(|e| e.to_string())?;
+    let mut keys = vec![canonical.to_string()];
+    if source != canonical {
+        keys.push(source.to_string());
+    }
+    let matches = crate::owl::literal_candidates_as_of(
+        conn,
+        "foundation:whatsappIdentityKey",
+        "xsd:string",
+        &keys,
+        tx,
+    )
+    .map_err(|e| e.to_string())?;
     let mut people = std::collections::HashSet::new();
     for row in matches {
+        if row.subjects.is_empty() {
+            continue;
+        }
         if row.has_more || row.has_incompatible_datatype || row.subjects.len() != 1 {
             return Err("Ambiguous WhatsApp contact identity".into());
         }
         let identity = &row.subjects[0];
         let identity_type = crate::owl::match_instances_batch_as_of(
-            conn, "foundation:WhatsAppContactIdentity", &[identity.clone()], tx
-        ).map_err(|e| e.to_string())?;
-        if identity_type.len() != 1 || !identity_type[0].matches || identity_type[0].has_malformed_type {
+            conn,
+            "foundation:WhatsAppContactIdentity",
+            &[identity.clone()],
+            tx,
+        )
+        .map_err(|e| e.to_string())?;
+        if identity_type.len() != 1
+            || !identity_type[0].matches
+            || identity_type[0].has_malformed_type
+        {
             return Err("Invalid WhatsApp contact identity".into());
         }
-        let sessions = crate::owl::get_all_iri_properties_as_of(conn, identity, "foundation:whatsappIdentitySession", tx)?;
+        let sessions = crate::owl::get_all_iri_properties_as_of(
+            conn,
+            identity,
+            "foundation:whatsappIdentitySession",
+            tx,
+        )?;
         if sessions.len() != 1 || sessions[0] != crate::core_ontology::whatsapp::SESSION_IRI {
             return Err("WhatsApp contact identity session conflict".into());
         }
-        let linked = crate::owl::get_all_iri_properties_as_of(conn, identity, "foundation:whatsappIdentityPerson", tx)?;
+        let linked = crate::owl::get_all_iri_properties_as_of(
+            conn,
+            identity,
+            "foundation:whatsappIdentityPerson",
+            tx,
+        )?;
         if linked.len() > 1 {
             return Err("Ambiguous WhatsApp contact person".into());
         }
         for person in linked {
-            let person_type = crate::owl::match_instances_batch_as_of(conn, "foundation:Person", &[person.clone()], tx)
-                .map_err(|e| e.to_string())?;
-            if person_type.len() != 1 || !person_type[0].matches || person_type[0].has_malformed_type {
+            let person_type = crate::owl::match_instances_batch_as_of(
+                conn,
+                "foundation:Person",
+                &[person.clone()],
+                tx,
+            )
+            .map_err(|e| e.to_string())?;
+            if person_type.len() != 1
+                || !person_type[0].matches
+                || person_type[0].has_malformed_type
+            {
                 return Err("Invalid WhatsApp contact person".into());
             }
             people.insert(person);
@@ -20844,12 +23451,20 @@ pub(crate) fn project_legacy_whatsapp_senders(
     tx: i64,
 ) -> Result<std::collections::HashMap<String, String>, String> {
     if conn.is_autocommit() {
-        return crate::owl::with_read_snapshot(conn, |conn, _| project_legacy_whatsapp_senders(conn, senders, tx));
+        return crate::owl::with_read_snapshot(conn, |conn, _| {
+            project_legacy_whatsapp_senders(conn, senders, tx)
+        });
     }
-    let mut senders: Vec<_> = senders.iter().filter(|s| s.as_str() != "foundation:ThisUser").cloned().collect();
+    let mut senders: Vec<_> = senders
+        .iter()
+        .filter(|s| s.as_str() != "foundation:ThisUser")
+        .cloned()
+        .collect();
     senders.sort();
     senders.dedup();
-    if senders.is_empty() { return Ok(Default::default()); }
+    if senders.is_empty() {
+        return Ok(Default::default());
+    }
     // Core type matching accepts at most 50 subjects per call.
     if senders.len() > 50 {
         let mut result = std::collections::HashMap::new();
@@ -20859,61 +23474,148 @@ pub(crate) fn project_legacy_whatsapp_senders(
         return Ok(result);
     }
     let values = crate::owl::bounded_property_values_as_of(
-        conn, &senders, &["foundation:whatsappParticipantKey".into(), "rdfs:label".into()], tx
-    ).map_err(|e| e.to_string())?;
+        conn,
+        &senders,
+        &[
+            "foundation:whatsappParticipantKey".into(),
+            "rdfs:label".into(),
+        ],
+        tx,
+    )
+    .map_err(|e| e.to_string())?;
     let mut candidates = std::collections::HashMap::new();
     for sender in &senders {
-        let Some(keys) = values.iter().find(|v| &v.subject == sender && v.predicate == "foundation:whatsappParticipantKey") else { continue };
-        let Some(labels) = values.iter().find(|v| &v.subject == sender && v.predicate == "rdfs:label") else { continue };
-        if keys.has_more || labels.has_more || labels.values.len() != 1 { continue; }
-        let Some(label) = labels.values[0].value.as_deref() else { continue };
-        if label != "Contato do WhatsApp" && label != "Remetente não identificado" && !label.starts_with("Contato +") { continue; }
-        if keys.values.iter().any(|v| v.object_type != "literal" || v.datatype.as_deref() != Some("xsd:string") || v.language.is_some()) { continue; }
-        let matching: Vec<_> = keys.values.iter().filter_map(|v| v.value.as_deref())
-            .filter(|key| stable_iri("WhatsAppPerson", key) == *sender).collect();
+        let Some(keys) = values
+            .iter()
+            .find(|v| &v.subject == sender && v.predicate == "foundation:whatsappParticipantKey")
+        else {
+            continue;
+        };
+        let Some(labels) = values
+            .iter()
+            .find(|v| &v.subject == sender && v.predicate == "rdfs:label")
+        else {
+            continue;
+        };
+        if keys.has_more || labels.has_more || labels.values.len() != 1 {
+            continue;
+        }
+        let Some(label) = labels.values[0].value.as_deref() else {
+            continue;
+        };
+        if label != "Contato do WhatsApp"
+            && label != "Remetente não identificado"
+            && !label.starts_with("Contato +")
+        {
+            continue;
+        }
+        if keys.values.iter().any(|v| {
+            v.object_type != "literal"
+                || v.datatype.as_deref() != Some("xsd:string")
+                || v.language.is_some()
+        }) {
+            continue;
+        }
+        let matching: Vec<_> = keys
+            .values
+            .iter()
+            .filter_map(|v| v.value.as_deref())
+            .filter(|key| stable_iri("WhatsAppPerson", key) == *sender)
+            .collect();
         if let [key] = matching.as_slice() {
             candidates.insert(key.to_string(), sender.clone());
         }
     }
-    if candidates.is_empty() { return Ok(Default::default()); }
+    if candidates.is_empty() {
+        return Ok(Default::default());
+    }
     let keys: Vec<_> = candidates.keys().cloned().collect();
-    let matches = crate::owl::literal_candidates_as_of(conn, "foundation:whatsappIdentityKey", "xsd:string", &keys, tx)
-        .map_err(|e| e.to_string())?;
-    let mut identities: Vec<_> = matches.iter().filter(|r| !r.has_more && !r.has_incompatible_datatype && r.subjects.len() == 1)
-        .map(|r| r.subjects[0].clone()).collect();
+    let matches = crate::owl::literal_candidates_as_of(
+        conn,
+        "foundation:whatsappIdentityKey",
+        "xsd:string",
+        &keys,
+        tx,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut identities: Vec<_> = matches
+        .iter()
+        .filter(|r| !r.has_more && !r.has_incompatible_datatype && r.subjects.len() == 1)
+        .map(|r| r.subjects[0].clone())
+        .collect();
     identities.sort();
     identities.dedup();
-    if identities.is_empty() { return Ok(Default::default()); }
-    let types = crate::owl::match_instances_batch_as_of(conn, "foundation:WhatsAppContactIdentity", &identities, tx).map_err(|e| e.to_string())?;
-    let facts = crate::owl::bounded_property_values_as_of(conn, &identities,
-        &["foundation:whatsappIdentitySession".into(), "foundation:whatsappIdentityPerson".into()], tx).map_err(|e| e.to_string())?;
+    if identities.is_empty() {
+        return Ok(Default::default());
+    }
+    let types = crate::owl::match_instances_batch_as_of(
+        conn,
+        "foundation:WhatsAppContactIdentity",
+        &identities,
+        tx,
+    )
+    .map_err(|e| e.to_string())?;
+    let facts = crate::owl::bounded_property_values_as_of(
+        conn,
+        &identities,
+        &[
+            "foundation:whatsappIdentitySession".into(),
+            "foundation:whatsappIdentityPerson".into(),
+        ],
+        tx,
+    )
+    .map_err(|e| e.to_string())?;
     let mut links = std::collections::HashMap::new();
     for row in matches {
-        if row.has_more || row.has_incompatible_datatype || row.subjects.len() != 1 { continue; }
+        if row.has_more || row.has_incompatible_datatype || row.subjects.len() != 1 {
+            continue;
+        }
         let identity = &row.subjects[0];
-        let Some(index) = identities.iter().position(|i| i == identity) else { continue };
-        if !types[index].matches || types[index].has_malformed_type { continue; }
+        let Some(index) = identities.iter().position(|i| i == identity) else {
+            continue;
+        };
+        if !types[index].matches || types[index].has_malformed_type {
+            continue;
+        }
         let get_iri = |predicate: &str| -> Option<String> {
-            let f = facts.iter().find(|f| &f.subject == identity && f.predicate == predicate)?;
-            if f.has_more || f.values.len() != 1 || f.values[0].object_type != "iri" { return None; }
+            let f = facts
+                .iter()
+                .find(|f| &f.subject == identity && f.predicate == predicate)?;
+            if f.has_more || f.values.len() != 1 || f.values[0].object_type != "iri" {
+                return None;
+            }
             f.values[0].object.clone()
         };
-        if get_iri("foundation:whatsappIdentitySession").as_deref() != Some(crate::core_ontology::whatsapp::SESSION_IRI) { continue; }
+        if get_iri("foundation:whatsappIdentitySession").as_deref()
+            != Some(crate::core_ontology::whatsapp::SESSION_IRI)
+        {
+            continue;
+        }
         if let Some(person) = get_iri("foundation:whatsappIdentityPerson") {
-            if let Some(sender) = candidates.get(&row.value) { links.insert(sender.clone(), person); }
+            if let Some(sender) = candidates.get(&row.value) {
+                links.insert(sender.clone(), person);
+            }
         }
     }
     let mut people: Vec<_> = links.values().cloned().collect();
     people.sort();
     people.dedup();
-    if people.is_empty() { return Ok(Default::default()); }
-    let types = crate::owl::match_instances_batch_as_of(conn, "foundation:Person", &people, tx).map_err(|e| e.to_string())?;
-    let valid: std::collections::HashSet<_> = people.into_iter().zip(types)
-        .filter(|(_, kind)| kind.matches && !kind.has_malformed_type).map(|(person, _)| person).collect();
+    if people.is_empty() {
+        return Ok(Default::default());
+    }
+    let types = crate::owl::match_instances_batch_as_of(conn, "foundation:Person", &people, tx)
+        .map_err(|e| e.to_string())?;
+    let valid: std::collections::HashSet<_> = people
+        .into_iter()
+        .zip(types)
+        .filter(|(_, kind)| kind.matches && !kind.has_malformed_type)
+        .map(|(person, _)| person)
+        .collect();
     links.retain(|sender, person| sender != person && valid.contains(person));
     Ok(links)
 }
 
+#[cfg(any())]
 fn validate_inbound_message_context(
     conn: &crate::owl::Connection,
     context: &whatsapp_rust::types::durability_hook::ReplayDomainContext,
@@ -20935,6 +23637,7 @@ fn validate_inbound_message_context(
     Ok(())
 }
 
+#[cfg(any())]
 fn record_signal_message_baseline(
     conn: &mut crate::owl::Connection,
     iri: &str,
@@ -20964,6 +23667,7 @@ fn record_signal_message_baseline(
     Ok(())
 }
 
+#[cfg(any())]
 fn validate_inbound_replay_job(
     conn: &crate::owl::Connection,
     context: &whatsapp_rust::types::durability_hook::ReplayDomainContext,
@@ -21210,6 +23914,40 @@ pub(crate) async fn persist_history_transform_message(
     .map(|_| ())
 }
 
+pub(crate) async fn persist_official_raw_message(
+    executor: &DbExecutor,
+    event: String,
+    scope: String,
+    identity: String,
+    proof: HistoryRawProof,
+    message: IncomingWhatsAppMessage,
+    ephemeral_duration: Option<u32>,
+) -> Result<(), String> {
+    let source_path = crate::paths::whatsapp_private_dir("whatsapp_inbound_envelopes");
+    let structured = stage_transform_message_context(executor, &message, &source_path).await?;
+    let payloads = stage_raw_message_media(executor, &message, &source_path).await?;
+    let phone_index = history_transform_phone_index(executor).await?;
+    persist_whatsapp_batch_chunk(
+        executor,
+        Vec::new(),
+        vec![message],
+        payloads,
+        phone_index,
+        structured,
+        None,
+        Some(RawMessageTransform::Official {
+            event,
+            scope,
+            identity,
+            proof,
+            ephemeral_duration,
+        }),
+    )
+    .await
+    .map(|_| ())
+}
+
+#[cfg(any())]
 pub(crate) async fn persist_verified_live_text(
     executor: &DbExecutor,
     event: String,
@@ -21221,6 +23959,7 @@ pub(crate) async fn persist_verified_live_text(
     persist_live_text_with_proof(executor, event, message, context, source).await
 }
 
+#[cfg(any())]
 async fn persist_live_text_with_proof(
     executor: &DbExecutor,
     event: String,
@@ -21270,6 +24009,13 @@ enum RawMessageTransform {
         revisions: Vec<(String, Option<i64>)>,
         scope: String,
     },
+    Official {
+        event: String,
+        scope: String,
+        identity: String,
+        proof: HistoryRawProof,
+        ephemeral_duration: Option<u32>,
+    },
 }
 
 impl RawMessageTransform {
@@ -21277,6 +24023,7 @@ impl RawMessageTransform {
         match self {
             Self::History { source, .. } => &source.scope,
             Self::Live { scope, .. } => scope,
+            Self::Official { scope, .. } => scope,
         }
     }
 }
@@ -21381,6 +24128,23 @@ async fn persist_whatsapp_batch_chunk(
                             {
                                 return Err("Live RAW event is no longer pending".into());
                             }
+                        }
+                        RawMessageTransform::Official {
+                            event,
+                            scope,
+                            identity,
+                            proof,
+                            ..
+                        } => {
+                            validate_official_raw_event_tx(
+                                conn,
+                                event,
+                                scope,
+                                "official_inbound_capture",
+                                identity,
+                                &proof.record,
+                                &proof.digest,
+                            )?;
                         }
                     }
                 } else if let Some(timestamp) = oldest_chunk_message_at.as_deref() {
@@ -21534,6 +24298,7 @@ async fn persist_whatsapp_batch_chunk(
                     };
                     if let Some(context) = &inbound_context {
                         match context {
+                            #[cfg(any())]
                             DomainWriteContext::Signal(context) => {
                                 validate_inbound_message_context(
                                     conn,
@@ -21558,12 +24323,30 @@ async fn persist_whatsapp_batch_chunk(
                     }
                     let message_exists = crate::owl::Individual::exists(conn, &message_iri)
                         .map_err(|error| error.to_string())?;
+                    if let Some(RawMessageTransform::Official { scope, .. }) = &history_transform {
+                        if message_exists {
+                            if crate::owl::get_iri_property(
+                                conn,
+                                &message_iri,
+                                "foundation:whatsappMessageImportScope",
+                            )
+                            .map_err(|error| error.to_string())?
+                            .as_deref()
+                                != Some(scope.as_str())
+                            {
+                                return Err("Official RAW target account scope conflict".into());
+                            }
+                        }
+                    }
                     if !message_exists
                         && message.payload_type == "ephemeralMessage"
                         && foundation_core::eavto::query::get_retraction_tx(conn, &message_iri)
-                            .map_err(|error| error.to_string())?.is_some()
+                            .map_err(|error| error.to_string())?
+                            .is_some()
                     {
-                        return Err("Retracted WhatsApp message cannot be restored by replay".into());
+                        return Err(
+                            "Retracted WhatsApp message cannot be restored by replay".into()
+                        );
                     }
                     // An outgoing echo is transport evidence for the durable
                     // intent created by the composer. Keep the same entity and
@@ -21622,7 +24405,12 @@ async fn persist_whatsapp_batch_chunk(
                             source_identity.as_ref().ok_or("RAW message key invalid")?,
                             message.timestamp_seconds,
                         )?;
-                        persist_history_ephemeral_duration(conn, &message_iri, transform, &message)?;
+                        persist_history_ephemeral_duration(
+                            conn,
+                            &message_iri,
+                            transform,
+                            &message,
+                        )?;
                         // @story foundation:UserStory_1796129943147
                         // @ac foundation:AcceptanceCriterion_1797335080221
                         // Recover previously restricted readable text on replay,
@@ -21632,7 +24420,12 @@ async fn persist_whatsapp_batch_chunk(
                             && can_restore_ephemeral_content(conn, &message_iri, &message.content)?
                         {
                             ensure_message_content(conn, &message_iri, &message.content)?;
-                            ensure_message_literal(conn, &message_iri, "foundation:whatsappMessageExtractionStatus", "available")?;
+                            ensure_message_literal(
+                                conn,
+                                &message_iri,
+                                "foundation:whatsappMessageExtractionStatus",
+                                "available",
+                            )?;
                         }
                         if let Some(payload) = raw_payload_files.get(&identity) {
                             if let Some(media) = message.media.as_ref() {
@@ -21715,6 +24508,7 @@ async fn persist_whatsapp_batch_chunk(
                                 staged.and_then(|value| value.thumbnail.as_deref()),
                             )?;
                         }
+                        #[cfg(any())]
                         record_signal_message_baseline(conn, &message_iri, &inbound_context)?;
                         quote_pending |= !finish_history_message_transform(
                             conn,
@@ -21804,6 +24598,14 @@ async fn persist_whatsapp_batch_chunk(
                                 }],
                             ),
                         ];
+                        if let Some(RawMessageTransform::Official { scope, .. }) =
+                            &history_transform
+                        {
+                            properties.push((
+                                "foundation:whatsappMessageImportScope".to_string(),
+                                vec![Object::Iri(scope.clone())],
+                            ));
+                        }
                         if let Some(media_type) = message.media_type.as_ref() {
                             properties.push((
                                 "foundation:whatsappMessageMediaType".to_string(),
@@ -21832,7 +24634,12 @@ async fn persist_whatsapp_batch_chunk(
                         persisted += 1;
                     }
                     if let Some(transform) = &history_transform {
-                        persist_history_ephemeral_duration(conn, &message_iri, transform, &message)?;
+                        persist_history_ephemeral_duration(
+                            conn,
+                            &message_iri,
+                            transform,
+                            &message,
+                        )?;
                     }
                     if let Some(raw) = message.raw_payload.as_deref() {
                         let source =
@@ -21913,8 +24720,13 @@ async fn persist_whatsapp_batch_chunk(
                     let entity = crate::owl::Individual::new(&message_iri);
                     let restore_allowed = !message_exists
                         || message.payload_type != "ephemeralMessage"
-                        || crate::owl::get_literal_property(conn, &message_iri, "foundation:whatsappMessageContent")
-                            .map_err(|error| error.to_string())?.is_some_and(|value| !value.trim().is_empty())
+                        || crate::owl::get_literal_property(
+                            conn,
+                            &message_iri,
+                            "foundation:whatsappMessageContent",
+                        )
+                        .map_err(|error| error.to_string())?
+                        .is_some_and(|value| !value.trim().is_empty())
                         || can_restore_ephemeral_content(conn, &message_iri, &message.content)?;
                     if !source_message_is_older_than_edit && restore_allowed {
                         ensure_message_content(conn, &message_iri, &message.content)?;
@@ -22085,6 +24897,14 @@ async fn persist_whatsapp_batch_chunk(
                         if let Some(media) = message.media.as_ref() {
                             persist_transform_media_metadata(conn, &message_iri, media)?;
                         }
+                        if matches!(transform, RawMessageTransform::Official { .. }) {
+                            enqueue_whatsapp_source_item(
+                                conn,
+                                &message_iri,
+                                &message.conversation_key,
+                                message_exists,
+                            )?;
+                        }
                         quote_pending |= !finish_history_message_transform(
                             conn,
                             transform,
@@ -22099,6 +24919,7 @@ async fn persist_whatsapp_batch_chunk(
                             message_exists,
                         )?;
                     }
+                    #[cfg(any())]
                     record_signal_message_baseline(conn, &message_iri, &inbound_context)?;
                     if let Some(DomainWriteContext::Bot(context)) = &inbound_context {
                         settle_bot_domain_output(conn, context)?;
@@ -22164,6 +24985,7 @@ pub async fn persist_whatsapp_statuses(
     .await
 }
 
+#[cfg(any())]
 pub(crate) async fn persist_whatsapp_status_with_inbound_baseline(
     executor: &DbExecutor,
     status: IncomingWhatsAppStatus,
@@ -22205,6 +25027,12 @@ enum RawStatusTransform {
         job: String,
         revisions: Vec<(String, Option<i64>)>,
     },
+    Official {
+        event: String,
+        scope: String,
+        identity: String,
+        proof: HistoryRawProof,
+    },
 }
 
 pub(crate) async fn persist_history_transform_status(
@@ -22226,6 +25054,32 @@ pub(crate) async fn persist_history_transform_status(
     .map(|_| ())
 }
 
+pub(crate) async fn persist_official_raw_status(
+    executor: &DbExecutor,
+    event: String,
+    scope: String,
+    identity: String,
+    proof: HistoryRawProof,
+    status: IncomingWhatsAppStatus,
+) -> Result<(), String> {
+    persist_whatsapp_statuses_inner(
+        executor,
+        vec![status],
+        None,
+        Some(RawStatusTransform::Official {
+            event,
+            scope,
+            identity,
+            proof,
+        }),
+        #[cfg(test)]
+        None,
+    )
+    .await
+    .map(|_| ())
+}
+
+#[cfg(any())]
 pub(crate) async fn persist_verified_live_status(
     executor: &DbExecutor,
     event: String,
@@ -22383,10 +25237,27 @@ async fn persist_whatsapp_statuses_inner(
                                     return Err("Live RAW status is no longer pending".into());
                                 }
                             }
+                            RawStatusTransform::Official {
+                                event,
+                                scope,
+                                identity,
+                                proof,
+                            } => {
+                                validate_official_raw_event_tx(
+                                    conn,
+                                    event,
+                                    scope,
+                                    "official_status_capture",
+                                    identity,
+                                    &proof.record,
+                                    &proof.digest,
+                                )?;
+                            }
                         }
                     }
                     if let Some(context) = &inbound_context {
                         match context {
+                            #[cfg(any())]
                             DomainWriteContext::Signal(context) => {
                                 if context.baseline.subject_iri != status_iri
                                     || crate::owl::entity_last_tx(conn, &status_iri)
@@ -22450,6 +25321,20 @@ async fn persist_whatsapp_statuses_inner(
                     let exists = crate::owl::Individual::get(conn, &status_iri)
                         .map_err(|error| error.to_string())?
                         .is_some();
+                    if let Some(RawStatusTransform::Official { scope, .. }) = &raw_transform {
+                        if exists
+                            && crate::owl::get_iri_property(
+                                conn,
+                                &status_iri,
+                                "foundation:whatsappStatusImportScope",
+                            )
+                            .map_err(|error| error.to_string())?
+                            .as_deref()
+                                != Some(scope.as_str())
+                        {
+                            return Err("Official RAW status account scope conflict".into());
+                        }
+                    }
                     if exists && raw_transform.is_some() {
                         let published = crate::owl::get_literal_property(
                             conn,
@@ -22496,6 +25381,16 @@ async fn persist_whatsapp_statuses_inner(
                         "foundation:whatsappStatusSession",
                         crate::core_ontology::whatsapp::SESSION_IRI,
                     )?;
+                    if !exists {
+                        if let Some(RawStatusTransform::Official { scope, .. }) = &raw_transform {
+                            ensure_message_reference(
+                                conn,
+                                &status_iri,
+                                "foundation:whatsappStatusImportScope",
+                                scope,
+                            )?;
+                        }
+                    }
                     ensure_status_literal(conn, &status_iri, "rdfs:label", &label)?;
                     ensure_status_literal(
                         conn,
@@ -22597,6 +25492,7 @@ async fn persist_whatsapp_statuses_inner(
                             finish_sensitive_publication(conn, &payload.staged)?;
                         }
                     }
+                    #[cfg(any())]
                     if let Some(DomainWriteContext::Signal(context)) = &inbound_context {
                         let snapshot =
                             crate::owl::current_snapshot_tx(conn).map_err(|e| e.to_string())?;
@@ -22632,9 +25528,29 @@ async fn persist_whatsapp_statuses_inner(
                         if let Some(media) = publication.media.as_ref() {
                             persist_transform_media_metadata(conn, &status_iri, media)?;
                         }
+                        if matches!(transform, RawStatusTransform::Official { .. }) {
+                            let label =
+                                crate::owl::get_literal_property(conn, &status_iri, "rdfs:label")
+                                    .map_err(|error| error.to_string())?
+                                    .unwrap_or_else(|| "Status do WhatsApp".into());
+                            crate::core_ontology::ingestion::enqueue_source_item_with_descriptor(
+                                conn,
+                                &crate::core_ontology::ingestion::IngestionSourceDescriptor {
+                                    source_kind: "whatsapp_status",
+                                    source_type: "publication",
+                                    source_key: &publication.status_key,
+                                    source_label: Some(&label),
+                                    source_entity: Some(&status_iri),
+                                    source_conversation: None,
+                                },
+                                &status_iri,
+                                &publication.status_key,
+                            )?;
+                        }
                         let event = match transform {
                             RawStatusTransform::History(source) => &source.event,
                             RawStatusTransform::Live { event, .. } => event,
+                            RawStatusTransform::Official { event, .. } => event,
                         };
                         crate::core_ontology::data_sync::mark_raw_transformed(
                             conn,
@@ -23615,7 +26531,7 @@ fn ensure_structured_individual(
 pub(crate) fn supported_message_context(
     source: &whatsapp_rust::waproto::whatsapp::Message,
 ) -> Result<Option<whatsapp_rust::waproto::whatsapp::ContextInfo>, String> {
-    use whatsapp_rust::waproto::buffa::Message;
+    use whatsapp_rust::waproto::protobuf::Message;
     let source = source.get_base_message();
     let mut contexts = Vec::new();
     macro_rules! context {
@@ -23888,7 +26804,9 @@ fn raw_message_dependencies_ready(
 pub(crate) fn album_association(
     message: &whatsapp_rust::waproto::whatsapp::Message,
 ) -> Result<Option<&whatsapp_rust::waproto::whatsapp::MessageAssociation>, String> {
-    use whatsapp_rust::waproto::{buffa::Message, whatsapp::message_association::AssociationType};
+    use whatsapp_rust::waproto::{
+        protobuf::Message, whatsapp::message_association::AssociationType,
+    };
     fn association(
         message: &whatsapp_rust::waproto::whatsapp::Message,
     ) -> Option<&whatsapp_rust::waproto::whatsapp::MessageAssociation> {
@@ -25598,17 +28516,20 @@ fn can_restore_ephemeral_content(
 ) -> Result<bool, String> {
     if content.trim().is_empty()
         || crate::owl::get_literal_property(conn, subject, "foundation:whatsappMessageEditedAt")
-            .map_err(|error| error.to_string())?.is_some()
+            .map_err(|error| error.to_string())?
+            .is_some()
         || crate::owl::get_literal_property(conn, subject, "foundation:whatsappMessageContent")
-            .map_err(|error| error.to_string())?.is_some_and(|value| !value.trim().is_empty())
+            .map_err(|error| error.to_string())?
+            .is_some_and(|value| !value.trim().is_empty())
     {
         return Ok(false);
     }
     let retracted = foundation_core::eavto::query::get_retracted_by_entity(conn, subject)
         .map_err(|error| error.to_string())?;
-    Ok(!retracted.triples.iter().any(|triple| {
-        triple.predicate == "foundation:whatsappMessageContent"
-    }))
+    Ok(!retracted
+        .triples
+        .iter()
+        .any(|triple| triple.predicate == "foundation:whatsappMessageContent"))
 }
 
 fn persist_history_ephemeral_duration(
@@ -25622,12 +28543,20 @@ fn persist_history_ephemeral_duration(
     if message.payload_type != "ephemeralMessage" {
         return Ok(());
     }
-    let RawMessageTransform::History { ephemeral_duration: Some(seconds), .. } = transform else {
-        return Ok(());
+    let seconds = match transform {
+        RawMessageTransform::History {
+            ephemeral_duration: Some(seconds),
+            ..
+        }
+        | RawMessageTransform::Official {
+            ephemeral_duration: Some(seconds),
+            ..
+        } => seconds,
+        _ => return Ok(()),
     };
-    let existing = crate::owl::get_literal_property(
-        conn, subject, "foundation:whatsappExpirationSeconds"
-    ).map_err(|error| error.to_string())?;
+    let existing =
+        crate::owl::get_literal_property(conn, subject, "foundation:whatsappExpirationSeconds")
+            .map_err(|error| error.to_string())?;
     if existing.is_none() {
         ensure_structured_fact(
             conn,
@@ -27731,6 +30660,11 @@ pub(crate) fn stable_iri(entity_type: &str, key: &str) -> String {
     format!("foundation:{entity_type}_{encoded}")
 }
 
+#[cfg(any(feature = "synthetic-harness", feature = "paired-journal-pilot"))]
+fn synthetic_pending_error() -> whatsapp_rust::wacore::store::error::StoreError {
+    whatsapp_rust::wacore::store::error::StoreError::Io(std::io::Error::other("pending journal unavailable"))
+}
+
 #[async_trait]
 impl ProtocolStore for OntologyWhatsAppBackend {
     async fn get_sender_key_devices(&self, group_jid: &str) -> WaResult<Vec<(String, bool)>> {
@@ -27861,7 +30795,7 @@ impl ProtocolStore for OntologyWhatsAppBackend {
         &self,
         record: whatsapp_rust::wacore::store::traits::DeviceListRecord,
     ) -> WaResult<()> {
-        self.put("device_list", record.user.clone(), record).await
+        self.put("device_list", record.user.to_string(), record).await
     }
     async fn update_device_lists(
         &self,
@@ -27871,7 +30805,7 @@ impl ProtocolStore for OntologyWhatsAppBackend {
             "device_list",
             records
                 .into_iter()
-                .map(|record| (record.user.clone(), record))
+                .map(|record| (record.user.to_string(), record))
                 .collect(),
         )
         .await
@@ -28046,6 +30980,72 @@ impl ProtocolStore for OntologyWhatsAppBackend {
         self.remove_keys("sent_message", expired).await?;
         Ok(count)
     }
+    #[cfg(any(feature = "synthetic-harness", feature = "paired-journal-pilot"))]
+    async fn read_pending_inbound_bounded(
+        &self, key: PendingInboundKey<'_>, max_bytes: usize,
+        lease: whatsapp_rust::wacore::store::traits::PendingInboundLease,
+    ) -> WaResult<Option<whatsapp_rust::wacore::store::traits::PendingInboundRecord>> {
+        self.synthetic_pending_snapshot(key.chat.to_owned(), key.sender.to_owned(), key.id.to_owned(), max_bytes, lease)
+            .await.map(|(_, record)| record).map_err(|_| synthetic_pending_error())
+    }
+
+    #[cfg(any(feature = "synthetic-harness", feature = "paired-journal-pilot"))]
+    async fn read_pending_inbound_group_bounded(
+        &self, key: PendingInboundKey<'_>, max_bytes: usize,
+        lease: whatsapp_rust::wacore::store::traits::PendingInboundLease,
+    ) -> WaResult<Option<(String, whatsapp_rust::wacore::store::traits::PendingInboundRecord)>> {
+        let scope = self.synthetic_journal_scope.clone().ok_or_else(synthetic_pending_error)?;
+        synthetic_read_pending_file(self.executor.clone(), scope, key.chat.to_owned(), key.sender.to_owned(), key.id.to_owned(), max_bytes, lease, true)
+            .await.map_err(|_| synthetic_pending_error())
+    }
+
+    #[cfg(any(feature = "synthetic-harness", feature = "paired-journal-pilot"))]
+    async fn replace_pending_inbound_if(
+        &self, key: PendingInboundKey<'_>, expected: whatsapp_rust::wacore::store::traits::PendingInboundRevision,
+        replacement: whatsapp_rust::wacore::store::traits::PendingInboundPayload, max_bytes: usize,
+    ) -> WaResult<whatsapp_rust::wacore::store::traits::PendingInboundMutation> {
+        use whatsapp_rust::wacore::store::traits::{PendingInboundMutation, PendingInboundRevision};
+        let scope = self.synthetic_journal_scope.clone().ok_or_else(synthetic_pending_error)?;
+        let lease = replacement.lease();
+        let replacement_revision = replacement.revision();
+        let (metadata, current) = self.synthetic_pending_snapshot(key.chat.to_owned(), key.sender.to_owned(), key.id.to_owned(), max_bytes, lease.clone())
+            .await.map_err(|_| synthetic_pending_error())?;
+        let actual = current.as_ref().map(|r| r.revision()).unwrap_or(PendingInboundRevision::missing());
+        if actual != expected {
+            return Ok(if actual == replacement_revision { PendingInboundMutation::Applied } else { PendingInboundMutation::Conflict });
+        }
+        if actual == replacement_revision { return Ok(PendingInboundMutation::Applied); }
+        let applied = synthetic_stage_and_put_pending(self.executor.clone(), scope, key.chat.to_owned(), key.sender.to_owned(), key.id.to_owned(),
+            metadata.group_revision, metadata.row_revision, replacement, max_bytes, None).await.map_err(|_| synthetic_pending_error())?;
+        if applied { return Ok(PendingInboundMutation::Applied); }
+        let (_, current) = self.synthetic_pending_snapshot(key.chat.to_owned(), key.sender.to_owned(), key.id.to_owned(), max_bytes, lease)
+            .await.map_err(|_| synthetic_pending_error())?;
+        Ok(if current.as_ref().is_some_and(|r| r.revision() == replacement_revision) { PendingInboundMutation::Applied } else { PendingInboundMutation::Conflict })
+    }
+
+    #[cfg(any(feature = "synthetic-harness", feature = "paired-journal-pilot"))]
+    async fn delete_pending_inbound_if(
+        &self, key: PendingInboundKey<'_>, expected: whatsapp_rust::wacore::store::traits::PendingInboundRevision,
+        max_bytes: usize, lease: whatsapp_rust::wacore::store::traits::PendingInboundLease,
+    ) -> WaResult<whatsapp_rust::wacore::store::traits::PendingInboundMutation> {
+        use whatsapp_rust::wacore::store::traits::{PendingInboundMutation, PendingInboundRevision};
+        let scope = self.synthetic_journal_scope.clone().ok_or_else(synthetic_pending_error)?;
+        let (metadata, current) = self.synthetic_pending_snapshot(key.chat.to_owned(), key.sender.to_owned(), key.id.to_owned(), max_bytes, lease.clone())
+            .await.map_err(|_| synthetic_pending_error())?;
+        let actual = current.as_ref().map(|r| r.revision()).unwrap_or(PendingInboundRevision::missing());
+        if actual != expected { return Ok(PendingInboundMutation::Conflict); }
+        let Some(proof) = metadata.file else { return Ok(PendingInboundMutation::Applied); };
+        let chat = key.chat.to_owned(); let sender = key.sender.to_owned(); let id = key.id.to_owned();
+        let result = self.executor.write(move |conn| {
+            let _lease = lease;
+            crate::whatsapp_pending_index::delete_pending_metadata(conn, &scope, &chat, &sender, &id,
+                metadata.group_revision, metadata.row_revision, metadata.row_value.as_deref(),
+                |conn| crate::whatsapp_pending_index::register_pending_cleanup(conn, &proof))
+                .map(|applied| if applied { "applied" } else { "conflict" }.to_string())
+        }).await.map_err(|_| synthetic_pending_error())?;
+        Ok(if result == "applied" { PendingInboundMutation::Applied } else { PendingInboundMutation::Conflict })
+    }
+
     async fn store_pending_inbound(
         &self,
         chat: &str,
@@ -28158,15 +31158,20 @@ impl MsgSecretStore for OntologyWhatsAppBackend {
             .await
             .map(|entry| entry.map(|entry| entry.secret.to_vec()))
     }
-    async fn get_msg_secret_with_ts(
+    // @story foundation:UserStory_1796129943147
+    // @ac foundation:AcceptanceCriterion_1796129963314
+    async fn get_stored_msg_secret(
         &self,
         chat: &str,
         sender: &str,
         msg_id: &str,
-    ) -> WaResult<Option<(Vec<u8>, i64)>> {
+    ) -> WaResult<Option<traits::StoredMessageSecret>> {
         self.get::<MsgSecretEntry>("message_secret", format!("{chat}|{sender}|{msg_id}"))
-            .await
-            .map(|entry| entry.map(|entry| (entry.secret.to_vec(), entry.message_ts)))
+            .await?
+            .map(|entry| {
+                traits::StoredMessageSecret::from_stored_bytes(&entry.secret, entry.message_ts)
+            })
+            .transpose()
     }
     async fn delete_expired_msg_secrets(&self, cutoff_timestamp: i64) -> WaResult<u32> {
         let expired = self
@@ -28612,7 +31617,7 @@ mod tests {
         use std::io::Write;
         use whatsapp_rust::wacore::msg_secret::MsgSecretPolicy;
         use whatsapp_rust::waproto::{
-            buffa::{Message as _, MessageField},
+            protobuf::{Message as _, MessageField},
             whatsapp as wa,
         };
         let (directory, path) = fixture_path();
@@ -29078,7 +32083,7 @@ mod tests {
         use std::io::Write;
         use whatsapp_rust::wacore::msg_secret::MsgSecretPolicy;
         use whatsapp_rust::waproto::{
-            buffa::{Message as _, MessageField},
+            protobuf::{Message as _, MessageField},
             whatsapp as wa,
         };
         let (directory, path) = fixture_path();
@@ -29359,7 +32364,7 @@ mod tests {
     async fn history_text_candidate_delivery_ack_only_after_full_proof() {
         use std::io::Write;
         use whatsapp_rust::waproto::{
-            buffa::{Message as _, MessageField},
+            protobuf::{Message as _, MessageField},
             whatsapp as wa,
         };
         let (directory, path) = fixture_path();
@@ -29697,7 +32702,7 @@ mod tests {
     async fn history_text_proof_requires_exact_committed_unedited_facts() {
         use std::io::Write;
         use whatsapp_rust::waproto::{
-            buffa::{Message as _, MessageField},
+            protobuf::{Message as _, MessageField},
             whatsapp as wa,
         };
         let (directory, path) = fixture_path();
@@ -30126,10 +33131,7 @@ mod tests {
                 identity,
                 vec![("msg", bytes::Bytes::from_static(b"cipher-one"))],
             );
-            let fingerprint = whatsapp_rust::message::isolated_decrypt::retry_envelope_fingerprint(
-                &stanza.node_bytes,
-            )
-            .unwrap();
+            let fingerprint = retry_envelope_fingerprint(&stanza.node_bytes).unwrap();
             let delta =
                 SignalOverlay::new(backend.signal_snapshot(Vec::new()).await.unwrap()).delta();
             let mut notice = received.clone();
@@ -30174,11 +33176,7 @@ mod tests {
                 stanza.identity.clone(),
                 vec![("msg", bytes::Bytes::from_static(b"cipher-two"))],
             );
-            let conflict_fingerprint =
-                whatsapp_rust::message::isolated_decrypt::retry_envelope_fingerprint(
-                    &conflict.node_bytes,
-                )
-                .unwrap();
+            let conflict_fingerprint = retry_envelope_fingerprint(&conflict.node_bytes).unwrap();
             notice.plaintext = bytes::Bytes::from(MessageUtils::encode_and_pad(&wa::Message {
                 conversation: Some("different".into()),
                 ..Default::default()
@@ -31621,7 +34619,7 @@ mod tests {
     #[tokio::test]
     async fn member_label_control_updates_membership_without_importing_message() {
         use whatsapp_rust::waproto::{
-            buffa::{Message as _, MessageField},
+            protobuf::{Message as _, MessageField},
             whatsapp as wa,
         };
         let (_directory, path) = fixture_path();
@@ -31837,7 +34835,7 @@ mod tests {
 
     #[tokio::test]
     async fn raw_member_label_without_inner_key_uses_verified_envelope_sender() {
-        use whatsapp_rust::waproto::{buffa::MessageField, whatsapp as wa};
+        use whatsapp_rust::waproto::{protobuf::MessageField, whatsapp as wa};
 
         let (_directory, path) = fixture_path();
         let executor = fixture_executor(&path);
@@ -31934,7 +34932,7 @@ mod tests {
 
     #[test]
     fn image_context_accepts_known_unpaired_defaults_but_not_unknown_pairing() {
-        use whatsapp_rust::waproto::{buffa::MessageField, whatsapp as wa};
+        use whatsapp_rust::waproto::{protobuf::MessageField, whatsapp as wa};
         let mut source = wa::Message {
             image_message: MessageField::some(wa::message::ImageMessage {
                 context_info: MessageField::some(wa::ContextInfo {
@@ -32043,7 +35041,7 @@ mod tests {
     #[tokio::test]
     async fn member_label_delivery_rejects_failed_write_and_acks_idempotent_replay() {
         use whatsapp_rust::waproto::{
-            buffa::{Message as _, MessageField},
+            protobuf::{Message as _, MessageField},
             whatsapp as wa,
         };
         fn stored_zlib(data: &[u8]) -> Vec<u8> {
@@ -32217,7 +35215,7 @@ mod tests {
 
     #[tokio::test]
     async fn strict_replay_edit_waits_for_original_and_is_idempotent() {
-        use whatsapp_rust::waproto::{buffa::MessageField, whatsapp as wa};
+        use whatsapp_rust::waproto::{protobuf::MessageField, whatsapp as wa};
         let (_directory, path) = fixture_path();
         let executor = fixture_executor(&path);
         let chat = "15550001111@s.whatsapp.net";
@@ -32291,7 +35289,7 @@ mod tests {
 
     #[tokio::test]
     async fn structured_location_and_poll_preserve_values_and_reject_uninterpreted_fields() {
-        use whatsapp_rust::waproto::{buffa::MessageField, whatsapp as wa};
+        use whatsapp_rust::waproto::{protobuf::MessageField, whatsapp as wa};
         let (_directory, path) = fixture_path();
         let executor = fixture_executor(&path);
         let location = wa::Message {
@@ -32426,7 +35424,7 @@ mod tests {
 
     #[test]
     fn incompatible_nested_context_is_rejected() {
-        use whatsapp_rust::waproto::{buffa::MessageField, whatsapp as wa};
+        use whatsapp_rust::waproto::{protobuf::MessageField, whatsapp as wa};
         let first = wa::ContextInfo {
             stanza_id: Some("one".into()),
             ..Default::default()
@@ -32451,7 +35449,7 @@ mod tests {
 
     #[test]
     fn isolated_chat_disappearing_mode_context_is_supported_but_unknown_variants_are_not() {
-        use whatsapp_rust::waproto::{buffa::MessageField, whatsapp as wa};
+        use whatsapp_rust::waproto::{protobuf::MessageField, whatsapp as wa};
         let recognized = wa::ContextInfo {
             disappearing_mode: MessageField::some(wa::DisappearingMode {
                 initiator: Some(wa::disappearing_mode::Initiator::CHANGED_IN_CHAT),
@@ -32495,7 +35493,7 @@ mod tests {
 
     #[tokio::test]
     async fn message_context_resolves_only_unique_people_and_quote() {
-        use whatsapp_rust::waproto::{buffa::MessageField, whatsapp as wa};
+        use whatsapp_rust::waproto::{protobuf::MessageField, whatsapp as wa};
         let (_directory, path) = fixture_path();
         let executor = fixture_executor(&path);
         let known = "15550000001@s.whatsapp.net";
@@ -33496,75 +36494,258 @@ mod tests {
             let person = "test:known-person";
             let identity = "test:identity";
             let rows = [
-                Triple::new(&generic, "rdf:type", Object::Iri("foundation:Person".into())),
-                Triple::new(&generic, "foundation:whatsappParticipantKey", Object::Literal { value: key.into(), datatype: Some("xsd:string".into()), language: None }),
+                Triple::new(
+                    &generic,
+                    "rdf:type",
+                    Object::Iri("foundation:Person".into()),
+                ),
+                Triple::new(
+                    &generic,
+                    "foundation:whatsappParticipantKey",
+                    Object::Literal {
+                        value: key.into(),
+                        datatype: Some("xsd:string".into()),
+                        language: None,
+                    },
+                ),
                 Triple::new(person, "rdf:type", Object::Iri("foundation:Person".into())),
-                Triple::new(person, "foundation:whatsappParticipantKey", Object::Literal { value: key.into(), datatype: Some("xsd:string".into()), language: None }),
-                Triple::new(person, "foundation:name", Object::Literal { value: "Ana".into(), datatype: Some("xsd:string".into()), language: None }),
-                Triple::new(person, "rdfs:label", Object::Literal { value: "Ana".into(), datatype: Some("xsd:string".into()), language: None }),
-                Triple::new(identity, "rdf:type", Object::Iri("foundation:WhatsAppContactIdentity".into())),
-                Triple::new(identity, "foundation:whatsappIdentitySession", Object::Iri(crate::core_ontology::whatsapp::SESSION_IRI.into())),
-                Triple::new(identity, "foundation:whatsappIdentityKey", Object::Literal { value: key.into(), datatype: Some("xsd:string".into()), language: None }),
-                Triple::new(identity, "foundation:whatsappIdentityPerson", Object::Iri(person.into())),
+                Triple::new(
+                    person,
+                    "foundation:whatsappParticipantKey",
+                    Object::Literal {
+                        value: key.into(),
+                        datatype: Some("xsd:string".into()),
+                        language: None,
+                    },
+                ),
+                Triple::new(
+                    person,
+                    "foundation:name",
+                    Object::Literal {
+                        value: "Ana".into(),
+                        datatype: Some("xsd:string".into()),
+                        language: None,
+                    },
+                ),
+                Triple::new(
+                    person,
+                    "rdfs:label",
+                    Object::Literal {
+                        value: "Ana".into(),
+                        datatype: Some("xsd:string".into()),
+                        language: None,
+                    },
+                ),
+                Triple::new(
+                    identity,
+                    "rdf:type",
+                    Object::Iri("foundation:WhatsAppContactIdentity".into()),
+                ),
+                Triple::new(
+                    identity,
+                    "foundation:whatsappIdentitySession",
+                    Object::Iri(crate::core_ontology::whatsapp::SESSION_IRI.into()),
+                ),
+                Triple::new(
+                    identity,
+                    "foundation:whatsappIdentityKey",
+                    Object::Literal {
+                        value: key.into(),
+                        datatype: Some("xsd:string".into()),
+                        language: None,
+                    },
+                ),
+                Triple::new(
+                    identity,
+                    "foundation:whatsappIdentityPerson",
+                    Object::Iri(person.into()),
+                ),
             ];
-            crate::owl::assert_raw_triples_with_tx(conn, &rows, "fixture").map_err(|e| e.to_string())?;
-            let (actual, name) = super::ensure_sender_person(conn, key, None, false, &Default::default())?;
+            crate::owl::assert_raw_triples_with_tx(conn, &rows, "fixture")
+                .map_err(|e| e.to_string())?;
+            let (actual, name) =
+                super::ensure_sender_person(conn, key, None, false, &Default::default())?;
             assert_eq!(actual, person);
             assert_eq!(name, "Ana");
             assert_eq!(crate::owl::Thing::get(conn, &actual).label, "Ana");
             let (own, _) = super::ensure_sender_person(conn, key, None, true, &Default::default())?;
             assert_eq!(own, "foundation:ThisUser");
             // A group message still resolves its participant, never the group.
-            let (group_sender, _) = super::ensure_sender_person(conn, key, None, false, &Default::default())?;
+            let (group_sender, _) =
+                super::ensure_sender_person(conn, key, None, false, &Default::default())?;
             assert_eq!(group_sender, person);
-            crate::owl::replace_all_property_iris(conn, identity, "foundation:whatsappIdentitySession",
-                &["test:other-session"], "fixture").map_err(|e| e.to_string())?;
-            assert!(super::ensure_sender_person(conn, key, None, false, &Default::default()).is_err());
-            assert_eq!(super::ensure_sender_person(conn, key, None, true, &Default::default())?.0, "foundation:ThisUser");
+            crate::owl::replace_all_property_iris(
+                conn,
+                identity,
+                "foundation:whatsappIdentitySession",
+                &["test:other-session"],
+                "fixture",
+            )
+            .map_err(|e| e.to_string())?;
+            assert!(
+                super::ensure_sender_person(conn, key, None, false, &Default::default()).is_err()
+            );
+            assert_eq!(
+                super::ensure_sender_person(conn, key, None, true, &Default::default())?.0,
+                "foundation:ThisUser"
+            );
             Ok(String::new())
-        })).unwrap();
+        }))
+        .unwrap();
+    }
+
+    #[test]
+    fn scoped_sender_identity_deduplicates_canonical_phone_lookup_key() {
+        let (_directory, path) = fixture_path();
+        let executor = fixture_executor(&path);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(executor.write(|conn| {
+            let key = "15557654321@s.whatsapp.net";
+            let person = "test:phone-person";
+            let identity = "test:phone-identity";
+            let missing = crate::owl::with_read_snapshot(conn, |conn, snapshot| {
+                super::scoped_whatsapp_sender_person_at(
+                    conn,
+                    "15557650000@s.whatsapp.net",
+                    "15557650000@s.whatsapp.net",
+                    snapshot,
+                )
+            })?;
+            assert_eq!(missing, None, "no matching identity is not ambiguous");
+            let rows = [
+                Triple::new(person, "rdf:type", Object::Iri("foundation:Person".into())),
+                Triple::new(
+                    identity,
+                    "rdf:type",
+                    Object::Iri("foundation:WhatsAppContactIdentity".into()),
+                ),
+                Triple::new(
+                    identity,
+                    "foundation:whatsappIdentitySession",
+                    Object::Iri(crate::core_ontology::whatsapp::SESSION_IRI.into()),
+                ),
+                Triple::new(
+                    identity,
+                    "foundation:whatsappIdentityKey",
+                    Object::Literal {
+                        value: key.into(),
+                        datatype: Some("xsd:string".into()),
+                        language: None,
+                    },
+                ),
+                Triple::new(
+                    identity,
+                    "foundation:whatsappIdentityPerson",
+                    Object::Iri(person.into()),
+                ),
+            ];
+            crate::owl::assert_raw_triples_with_tx(conn, &rows, "fixture")
+                .map_err(|e| e.to_string())?;
+            let found = crate::owl::with_read_snapshot(conn, |conn, snapshot| {
+                super::scoped_whatsapp_sender_person_at(conn, key, key, snapshot)
+            })?;
+            assert_eq!(found, Some(person.into()));
+            Ok(String::new())
+        }))
+        .unwrap();
     }
 
     #[tokio::test]
     async fn sender_binding_rejects_ambiguous_session_identities() {
         let (_directory, path) = fixture_path();
         let executor = fixture_executor(&path);
-        executor.write(|conn| {
-            let mut rows = Vec::new();
-            for (identity, person) in [("test:identity-a", "test:person-a"), ("test:identity-b", "test:person-b")] {
-                rows.push(Triple::new(person, "rdf:type", Object::Iri("foundation:Person".into())));
-                rows.push(Triple::new(identity, "rdf:type", Object::Iri("foundation:WhatsAppContactIdentity".into())));
-                rows.push(Triple::new(identity, "foundation:whatsappIdentitySession", Object::Iri(crate::core_ontology::whatsapp::SESSION_IRI.into())));
-                rows.push(Triple::new(identity, "foundation:whatsappIdentityKey", Object::Literal {
-                    value: "123@lid".into(), datatype: Some("xsd:string".into()), language: None,
-                }));
-                rows.push(Triple::new(identity, "foundation:whatsappIdentityPerson", Object::Iri(person.into())));
-            }
-            crate::owl::assert_raw_triples_with_tx(conn, &rows, "fixture").map_err(|e| e.to_string())?;
-            assert!(super::ensure_sender_person(conn, "123@lid", None, false, &Default::default()).is_err());
-            assert_eq!(super::ensure_sender_person(conn, "123@lid", None, true, &Default::default())?.0, "foundation:ThisUser");
-            Ok(String::new())
-        }).await.unwrap();
+        executor
+            .write(|conn| {
+                let mut rows = Vec::new();
+                for (identity, person) in [
+                    ("test:identity-a", "test:person-a"),
+                    ("test:identity-b", "test:person-b"),
+                ] {
+                    rows.push(Triple::new(
+                        person,
+                        "rdf:type",
+                        Object::Iri("foundation:Person".into()),
+                    ));
+                    rows.push(Triple::new(
+                        identity,
+                        "rdf:type",
+                        Object::Iri("foundation:WhatsAppContactIdentity".into()),
+                    ));
+                    rows.push(Triple::new(
+                        identity,
+                        "foundation:whatsappIdentitySession",
+                        Object::Iri(crate::core_ontology::whatsapp::SESSION_IRI.into()),
+                    ));
+                    rows.push(Triple::new(
+                        identity,
+                        "foundation:whatsappIdentityKey",
+                        Object::Literal {
+                            value: "123@lid".into(),
+                            datatype: Some("xsd:string".into()),
+                            language: None,
+                        },
+                    ));
+                    rows.push(Triple::new(
+                        identity,
+                        "foundation:whatsappIdentityPerson",
+                        Object::Iri(person.into()),
+                    ));
+                }
+                crate::owl::assert_raw_triples_with_tx(conn, &rows, "fixture")
+                    .map_err(|e| e.to_string())?;
+                assert!(super::ensure_sender_person(
+                    conn,
+                    "123@lid",
+                    None,
+                    false,
+                    &Default::default()
+                )
+                .is_err());
+                assert_eq!(
+                    super::ensure_sender_person(conn, "123@lid", None, true, &Default::default())?
+                        .0,
+                    "foundation:ThisUser"
+                );
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
     }
 
     #[test]
     fn legacy_sender_projection_batches_distinct_and_repeated_senders() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static COUNT: AtomicUsize = AtomicUsize::new(0);
-        unsafe extern "C" fn trace(_: std::ffi::c_uint, _: *mut std::ffi::c_void,
-            _: *mut std::ffi::c_void, _: *mut std::ffi::c_void) -> std::ffi::c_int {
+        unsafe extern "C" fn trace(
+            _: std::ffi::c_uint,
+            _: *mut std::ffi::c_void,
+            _: *mut std::ffi::c_void,
+            _: *mut std::ffi::c_void,
+        ) -> std::ffi::c_int {
             COUNT.fetch_add(1, Ordering::Relaxed);
             0
         }
         let (_directory, path) = fixture_path();
         let mut conn = foundation_core::eavto::initialize_db(&path).unwrap();
         let iri = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Iri(v.into()));
-        let lit = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Literal {
-            value: v.into(), datatype: Some("xsd:string".into()), language: None,
-        });
+        let lit = |s: &str, p: &str, v: &str| {
+            Triple::new(
+                s,
+                p,
+                Object::Literal {
+                    value: v.into(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                },
+            )
+        };
         let mut rows = vec![
             iri("foundation:Person", "rdf:type", "owl:Class"),
-            iri("foundation:WhatsAppContactIdentity", "rdf:type", "owl:Class"),
+            iri(
+                "foundation:WhatsAppContactIdentity",
+                "rdf:type",
+                "owl:Class",
+            ),
         ];
         let mut senders = Vec::new();
         for i in 0..60 {
@@ -33577,7 +36758,11 @@ mod tests {
                 lit(&sender, "foundation:whatsappParticipantKey", &key),
                 lit(&sender, "rdfs:label", "Contato do WhatsApp"),
                 iri(&identity, "rdf:type", "foundation:WhatsAppContactIdentity"),
-                iri(&identity, "foundation:whatsappIdentitySession", crate::core_ontology::whatsapp::SESSION_IRI),
+                iri(
+                    &identity,
+                    "foundation:whatsappIdentitySession",
+                    crate::core_ontology::whatsapp::SESSION_IRI,
+                ),
                 lit(&identity, "foundation:whatsappIdentityKey", &key),
                 iri(&identity, "foundation:whatsappIdentityPerson", &person),
                 iri(&person, "rdf:type", "foundation:Person"),
@@ -33588,10 +36773,18 @@ mod tests {
         let tx = crate::owl::current_snapshot_tx(&conn).unwrap();
         let measure = |requested: &[String]| {
             COUNT.store(0, Ordering::Relaxed);
-            unsafe { rusqlite::ffi::sqlite3_trace_v2(conn.handle(), rusqlite::ffi::SQLITE_TRACE_STMT as u32,
-                Some(trace), std::ptr::null_mut()); }
+            unsafe {
+                rusqlite::ffi::sqlite3_trace_v2(
+                    conn.handle(),
+                    rusqlite::ffi::SQLITE_TRACE_STMT as u32,
+                    Some(trace),
+                    std::ptr::null_mut(),
+                );
+            }
             let result = super::project_legacy_whatsapp_senders(&conn, requested, tx);
-            unsafe { rusqlite::ffi::sqlite3_trace_v2(conn.handle(), 0, None, std::ptr::null_mut()); }
+            unsafe {
+                rusqlite::ffi::sqlite3_trace_v2(conn.handle(), 0, None, std::ptr::null_mut());
+            }
             (result.unwrap(), COUNT.load(Ordering::Relaxed))
         };
         let (one, one_count) = measure(&senders[..1]);
@@ -33604,7 +36797,10 @@ mod tests {
         assert_eq!(repeated_one.len(), 1);
         assert_eq!(many.len(), 60);
         assert_eq!(one_count, repeated_count);
-        assert_eq!(unique_count, many_count, "unique={unique_count} repeated={many_count}");
+        assert_eq!(
+            unique_count, many_count,
+            "unique={unique_count} repeated={many_count}"
+        );
         conn.execute_batch("DROP INDEX idx_cur_spo").unwrap();
         assert!(super::project_legacy_whatsapp_senders(&conn, &senders[..1], tx).is_err());
     }
@@ -33615,46 +36811,99 @@ mod tests {
         let executor = fixture_executor(&path);
         let person = "test:known-person";
         let key = "123@lid";
-        executor.write(move |conn| {
-            let generic = super::stable_iri("WhatsAppPerson", key);
-            let literal = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Literal {
-                value: v.into(), datatype: Some("xsd:string".into()), language: None,
-            });
-            let rows = [
-                Triple::new(&generic, "rdf:type", Object::Iri("foundation:Person".into())),
-                literal(&generic, "foundation:whatsappParticipantKey", key),
-                literal(&generic, "rdfs:label", "Contato do WhatsApp"),
-                Triple::new(person, "rdf:type", Object::Iri("foundation:Person".into())),
-                literal(person, "foundation:whatsappParticipantKey", key),
-                literal(person, "foundation:name", "Ana"),
-                literal(person, "rdfs:label", "Ana"),
-                Triple::new("test:identity", "rdf:type", Object::Iri("foundation:WhatsAppContactIdentity".into())),
-                Triple::new("test:identity", "foundation:whatsappIdentitySession", Object::Iri(crate::core_ontology::whatsapp::SESSION_IRI.into())),
-                literal("test:identity", "foundation:whatsappIdentityKey", key),
-                Triple::new("test:identity", "foundation:whatsappIdentityPerson", Object::Iri(person.into())),
-            ];
-            crate::owl::assert_raw_triples_with_tx(conn, &rows, "fixture").map_err(|e| e.to_string())?;
-            Ok(String::new())
-        }).await.unwrap();
+        executor
+            .write(move |conn| {
+                let generic = super::stable_iri("WhatsAppPerson", key);
+                let literal = |s: &str, p: &str, v: &str| {
+                    Triple::new(
+                        s,
+                        p,
+                        Object::Literal {
+                            value: v.into(),
+                            datatype: Some("xsd:string".into()),
+                            language: None,
+                        },
+                    )
+                };
+                let rows = [
+                    Triple::new(
+                        &generic,
+                        "rdf:type",
+                        Object::Iri("foundation:Person".into()),
+                    ),
+                    literal(&generic, "foundation:whatsappParticipantKey", key),
+                    literal(&generic, "rdfs:label", "Contato do WhatsApp"),
+                    Triple::new(person, "rdf:type", Object::Iri("foundation:Person".into())),
+                    literal(person, "foundation:whatsappParticipantKey", key),
+                    literal(person, "foundation:name", "Ana"),
+                    literal(person, "rdfs:label", "Ana"),
+                    Triple::new(
+                        "test:identity",
+                        "rdf:type",
+                        Object::Iri("foundation:WhatsAppContactIdentity".into()),
+                    ),
+                    Triple::new(
+                        "test:identity",
+                        "foundation:whatsappIdentitySession",
+                        Object::Iri(crate::core_ontology::whatsapp::SESSION_IRI.into()),
+                    ),
+                    literal("test:identity", "foundation:whatsappIdentityKey", key),
+                    Triple::new(
+                        "test:identity",
+                        "foundation:whatsappIdentityPerson",
+                        Object::Iri(person.into()),
+                    ),
+                ];
+                crate::owl::assert_raw_triples_with_tx(conn, &rows, "fixture")
+                    .map_err(|e| e.to_string())?;
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
         let message = IncomingWhatsAppMessage {
-            conversation_key: "group@g.us".into(), conversation_name: None,
-            message_key: "fixture-message|123@lid|false".into(), sender: key.into(),
-            sender_identity: key.into(), sender_name: None, sender_is_self: false,
-            direction_observed: Some(false), recipient_identity: "self".into(),
-            recipient_name: None, recipient_is_self: true, recipient_is_conversation: false,
-            content: "Synthetic".into(), payload_type: "conversation".into(),
-            extraction_status: "available".into(), raw_payload: None,
-            timestamp_seconds: 1_800_000_000, media_type: None, media: None, origin: "live",
+            conversation_key: "group@g.us".into(),
+            conversation_name: None,
+            message_key: "fixture-message|123@lid|false".into(),
+            sender: key.into(),
+            sender_identity: key.into(),
+            sender_name: None,
+            sender_is_self: false,
+            direction_observed: Some(false),
+            recipient_identity: "self".into(),
+            recipient_name: None,
+            recipient_is_self: true,
+            recipient_is_conversation: false,
+            content: "Synthetic".into(),
+            payload_type: "conversation".into(),
+            extraction_status: "available".into(),
+            raw_payload: None,
+            timestamp_seconds: 1_800_000_000,
+            media_type: None,
+            media: None,
+            origin: "live",
         };
-        let message_iri = super::stable_iri("WhatsAppMessage", &format!("{}|{}", message.conversation_key, message.message_key));
-        persist_received_messages(&executor, vec![message]).await.unwrap();
-        executor.read(move |conn| {
-            let sender = crate::owl::get_iri_property(conn, &message_iri, "foundation:whatsappMessageSender")
-                .map_err(|e| e.to_string())?.ok_or("Missing sender")?;
-            assert_eq!(sender, person);
-            assert_eq!(crate::owl::Thing::get(conn, &sender).label, "Ana");
-            Ok(())
-        }).await.unwrap();
+        let message_iri = super::stable_iri(
+            "WhatsAppMessage",
+            &format!("{}|{}", message.conversation_key, message.message_key),
+        );
+        persist_received_messages(&executor, vec![message])
+            .await
+            .unwrap();
+        executor
+            .read(move |conn| {
+                let sender = crate::owl::get_iri_property(
+                    conn,
+                    &message_iri,
+                    "foundation:whatsappMessageSender",
+                )
+                .map_err(|e| e.to_string())?
+                .ok_or("Missing sender")?;
+                assert_eq!(sender, person);
+                assert_eq!(crate::owl::Thing::get(conn, &sender).label, "Ana");
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -34410,6 +37659,7 @@ mod tests {
         whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope {
             identity,
             node_bytes: bytes::Bytes::copy_from_slice(&bytes[1..]),
+            capture_ref: None,
         }
     }
 
@@ -34837,6 +38087,8 @@ mod tests {
             whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope {
                 identity: identity.clone(),
                 node_bytes: bytes::Bytes::copy_from_slice(&bytes[1..]),
+
+                capture_ref: None,
             }
         } else {
             fixture_signal_stanza(
@@ -34844,7 +38096,7 @@ mod tests {
                 vec![("msg", bytes::Bytes::from_static(b"ciphertext"))],
             )
         };
-        use whatsapp_rust::waproto::buffa::MessageField;
+        use whatsapp_rust::waproto::protobuf::MessageField;
         use whatsapp_rust::waproto::whatsapp as wa;
         let message = if kind == 1 {
             wa::Message {
@@ -35737,72 +38989,147 @@ mod tests {
         };
         let (directory, path) = fixture_path();
         let executor = fixture_executor(&path);
-        executor.write(|conn| {
-            crate::core_ontology::whatsapp::ensure_session(conn)?;
-            Ok(String::new())
-        }).await.unwrap();
+        executor
+            .write(|conn| {
+                crate::core_ontology::whatsapp::ensure_session(conn)?;
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
         let backend = configured_test_backend(executor.clone());
         let mut device = whatsapp_rust::wacore::store::Device::new();
         device.pn = Some("15551234567@s.whatsapp.net".parse().unwrap());
         DeviceStore::save(&backend, &device).await.unwrap();
-        let scope = ensure_whatsapp_import_scope(&executor, "+15551234567").await.unwrap();
-        let stanza = fixture_signal_stanza(SignalStanzaIdentity {
-            message_id: "fixture-state-replay".into(),
-            chat: "15550001111@s.whatsapp.net".into(),
-            sender: "15550001111@s.whatsapp.net".into(),
-        }, vec![("msg", bytes::Bytes::from_static(b"synthetic"))]);
-        let fingerprint = whatsapp_rust::message::isolated_decrypt::retry_envelope_fingerprint(&stanza.node_bytes).unwrap();
+        let scope = ensure_whatsapp_import_scope(&executor, "+15551234567")
+            .await
+            .unwrap();
+        let stanza = fixture_signal_stanza(
+            SignalStanzaIdentity {
+                message_id: "fixture-state-replay".into(),
+                chat: "15550001111@s.whatsapp.net".into(),
+                sender: "15550001111@s.whatsapp.net".into(),
+            },
+            vec![("msg", bytes::Bytes::from_static(b"synthetic"))],
+        );
+        let fingerprint = retry_envelope_fingerprint(&stanza.node_bytes).unwrap();
         let logical = atomic_stanza_key(&stanza.identity).unwrap();
         let record = inbound_attempt_record_scoped(&scope, &logical, &fingerprint);
         let raw = directory.path().join("raw");
-        let notifications = || vec![SignalNotification {
-            ordinal: 0, padding_version: 2, plaintext: bytes::Bytes::from_static(b"fixture"),
-            kind: SignalEnvelopeKind::Message, enc_type: SignalEnvelopeEncoding::Session,
-        }];
+        let notifications = || {
+            vec![SignalNotification {
+                ordinal: 0,
+                padding_version: 2,
+                plaintext: bytes::Bytes::from_static(b"fixture"),
+                kind: SignalEnvelopeKind::Message,
+                enc_type: SignalEnvelopeEncoding::Session,
+            }]
+        };
         let delta = SignalOverlay::new(backend.signal_snapshot(Vec::new()).await.unwrap()).delta();
-        backend.commit_inbound_stanza_versioned_at(delta, stanza.clone(), notifications(), raw.clone(), Some(fingerprint)).await.unwrap();
+        backend
+            .commit_inbound_stanza_versioned_at(
+                delta,
+                stanza.clone(),
+                notifications(),
+                raw.clone(),
+                Some(fingerprint),
+            )
+            .await
+            .unwrap();
         for state in ["validated", "processed", "invalid"] {
-            executor.write({
-                let record = record.clone();
-                let logical = logical.clone();
-                let scope = scope.clone();
-                move |conn| {
-                    crate::owl::Individual::new(&record).replace_property_literals(
-                        conn, "foundation:inboundStanzaState", vec![history_event_text(state)], "test",
-                    ).map_err(|e| e.to_string())?;
-                    let marker = OntologyWhatsAppBackend::subject("inbound_atomic_stanza", &inbound_attempt_key_scoped(&scope, &logical, &fingerprint)?);
-                    crate::owl::Individual::clear_property(conn, &marker, PREDICATE, "test").map_err(|e| e.to_string())?;
-                    Ok(String::new())
-                }
-            }).await.unwrap();
-            let delta = SignalOverlay::new(backend.signal_snapshot(Vec::new()).await.unwrap()).delta();
-            let result = backend.commit_inbound_stanza_versioned_at(delta, stanza.clone(), notifications(), raw.clone(), Some(fingerprint)).await;
+            executor
+                .write({
+                    let record = record.clone();
+                    let logical = logical.clone();
+                    let scope = scope.clone();
+                    move |conn| {
+                        crate::owl::Individual::new(&record)
+                            .replace_property_literals(
+                                conn,
+                                "foundation:inboundStanzaState",
+                                vec![history_event_text(state)],
+                                "test",
+                            )
+                            .map_err(|e| e.to_string())?;
+                        let marker = OntologyWhatsAppBackend::subject(
+                            "inbound_atomic_stanza",
+                            &inbound_attempt_key_scoped(&scope, &logical, &fingerprint)?,
+                        );
+                        crate::owl::Individual::clear_property(conn, &marker, PREDICATE, "test")
+                            .map_err(|e| e.to_string())?;
+                        Ok(String::new())
+                    }
+                })
+                .await
+                .unwrap();
+            let delta =
+                SignalOverlay::new(backend.signal_snapshot(Vec::new()).await.unwrap()).delta();
+            let result = backend
+                .commit_inbound_stanza_versioned_at(
+                    delta,
+                    stanza.clone(),
+                    notifications(),
+                    raw.clone(),
+                    Some(fingerprint),
+                )
+                .await;
             if state == "invalid" {
                 assert!(result.is_err());
             } else {
                 assert!(result.is_ok(), "{state}: {result:?}");
             }
-            let current = executor.read({
-                let record = record.clone();
-                move |conn| crate::owl::get_literal_property(conn, &record, "foundation:inboundStanzaState").map_err(|e| e.to_string())
-            }).await.unwrap();
+            let current = executor
+                .read({
+                    let record = record.clone();
+                    move |conn| {
+                        crate::owl::get_literal_property(
+                            conn,
+                            &record,
+                            "foundation:inboundStanzaState",
+                        )
+                        .map_err(|e| e.to_string())
+                    }
+                })
+                .await
+                .unwrap();
             assert_eq!(current.as_deref(), Some(state));
         }
-        executor.write({
-            let record = record.clone();
-            move |conn| {
-                let individual = crate::owl::Individual::new(&record);
-                individual.replace_property_literals(conn, "foundation:inboundStanzaState",
-                    vec![history_event_text("processed")], "test").map_err(|e| e.to_string())?;
-                individual.replace_property_literals(conn, "foundation:inboundStanzaCipherFingerprint",
-                    vec![history_event_text("conflicting")], "test").map_err(|e| e.to_string())?;
-                Ok(String::new())
-            }
-        }).await.unwrap();
+        executor
+            .write({
+                let record = record.clone();
+                move |conn| {
+                    let individual = crate::owl::Individual::new(&record);
+                    individual
+                        .replace_property_literals(
+                            conn,
+                            "foundation:inboundStanzaState",
+                            vec![history_event_text("processed")],
+                            "test",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    individual
+                        .replace_property_literals(
+                            conn,
+                            "foundation:inboundStanzaCipherFingerprint",
+                            vec![history_event_text("conflicting")],
+                            "test",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    Ok(String::new())
+                }
+            })
+            .await
+            .unwrap();
         let delta = SignalOverlay::new(backend.signal_snapshot(Vec::new()).await.unwrap()).delta();
-        assert!(backend.commit_inbound_stanza_versioned_at(
-            delta, stanza, notifications(), raw, Some(fingerprint),
-        ).await.is_err());
+        assert!(backend
+            .commit_inbound_stanza_versioned_at(
+                delta,
+                stanza,
+                notifications(),
+                raw,
+                Some(fingerprint),
+            )
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -35824,62 +39151,102 @@ mod tests {
         let mut device = whatsapp_rust::wacore::store::Device::new();
         device.pn = Some("15551234567@s.whatsapp.net".parse().unwrap());
         DeviceStore::save(&backend, &device).await.unwrap();
-        let scope = ensure_whatsapp_import_scope(&executor, "+15551234567").await.unwrap();
+        let scope = ensure_whatsapp_import_scope(&executor, "+15551234567")
+            .await
+            .unwrap();
         let stanza = fixture_signal_stanza(
             SignalStanzaIdentity {
                 message_id: "synthetic-recovery".into(),
                 chat: "15550001111@s.whatsapp.net".into(),
                 sender: "15550001111@s.whatsapp.net".into(),
             },
-            vec![("msg", bytes::Bytes::from_static(b"a")), ("msg", bytes::Bytes::from_static(b"b"))],
+            vec![
+                ("msg", bytes::Bytes::from_static(b"a")),
+                ("msg", bytes::Bytes::from_static(b"b")),
+            ],
         );
-        let fingerprint = whatsapp_rust::message::isolated_decrypt::retry_envelope_fingerprint(
-            &stanza.node_bytes,
-        ).unwrap();
+        let fingerprint = retry_envelope_fingerprint(&stanza.node_bytes).unwrap();
         let raw = directory.path().canonicalize().unwrap().join("raw");
         let delta = SignalOverlay::new(backend.signal_snapshot(Vec::new()).await.unwrap()).delta();
-        let notifications = (0..2).map(|ordinal| SignalNotification {
-            ordinal,
-            padding_version: 2,
-            plaintext: bytes::Bytes::from(vec![ordinal as u8 + 1]),
-            kind: SignalEnvelopeKind::Message,
-            enc_type: SignalEnvelopeEncoding::Session,
-        }).collect();
-        let jobs = backend.commit_inbound_stanza_versioned_at(
-            delta, stanza, notifications, raw.clone(), Some(fingerprint),
-        ).await.unwrap();
-        let event = persist_live_raw_event_at(&executor, jobs[1].clone(), scope.clone(), raw.clone())
-            .await.unwrap();
-        let key = executor.read({
-            let job = jobs[0].clone();
-            move |conn| crate::owl::get_literal_property(conn, &job, "foundation:inboundJobStanzaKey")
-                .map_err(|e| e.to_string())
-        }).await.unwrap().unwrap();
-        executor.write({
-            let processed = jobs[0].clone();
-            let marker = OntologyWhatsAppBackend::subject("inbound_atomic_stanza", &key);
-            move |conn| {
-                crate::owl::Individual::new(&processed).replace_property_literals(
-                    conn, "foundation:inboundJobState", vec![history_event_text("processed")], "test",
-                ).map_err(|e| e.to_string())?;
-                crate::owl::Individual::clear_property(conn, &marker, PREDICATE, "test")
-                    .map_err(|e| e.to_string())?;
-                Ok(String::new())
-            }
-        }).await.unwrap();
-        let recovery = backend.load_markerless_inbound_recovery_at(
-            event, jobs[1].clone(), scope, raw,
-        ).await.unwrap();
-        backend.commit_markerless_inbound_recovery(recovery).await.unwrap();
+        let notifications = (0..2)
+            .map(|ordinal| SignalNotification {
+                ordinal,
+                padding_version: 2,
+                plaintext: bytes::Bytes::from(vec![ordinal as u8 + 1]),
+                kind: SignalEnvelopeKind::Message,
+                enc_type: SignalEnvelopeEncoding::Session,
+            })
+            .collect();
+        let jobs = backend
+            .commit_inbound_stanza_versioned_at(
+                delta,
+                stanza,
+                notifications,
+                raw.clone(),
+                Some(fingerprint),
+            )
+            .await
+            .unwrap();
+        let event =
+            persist_live_raw_event_at(&executor, jobs[1].clone(), scope.clone(), raw.clone())
+                .await
+                .unwrap();
+        let key = executor
+            .read({
+                let job = jobs[0].clone();
+                move |conn| {
+                    crate::owl::get_literal_property(conn, &job, "foundation:inboundJobStanzaKey")
+                        .map_err(|e| e.to_string())
+                }
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        executor
+            .write({
+                let processed = jobs[0].clone();
+                let marker = OntologyWhatsAppBackend::subject("inbound_atomic_stanza", &key);
+                move |conn| {
+                    crate::owl::Individual::new(&processed)
+                        .replace_property_literals(
+                            conn,
+                            "foundation:inboundJobState",
+                            vec![history_event_text("processed")],
+                            "test",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    crate::owl::Individual::clear_property(conn, &marker, PREDICATE, "test")
+                        .map_err(|e| e.to_string())?;
+                    Ok(String::new())
+                }
+            })
+            .await
+            .unwrap();
+        let recovery = backend
+            .load_markerless_inbound_recovery_at(event, jobs[1].clone(), scope, raw)
+            .await
+            .unwrap();
+        backend
+            .commit_markerless_inbound_recovery(recovery)
+            .await
+            .unwrap();
         for (job, expected) in jobs.iter().zip(["processed", "pending"]) {
-            let state = executor.read({
-                let job = job.clone();
-                move |conn| crate::owl::get_literal_property(conn, &job, "foundation:inboundJobState")
-                    .map_err(|e| e.to_string())
-            }).await.unwrap();
+            let state = executor
+                .read({
+                    let job = job.clone();
+                    move |conn| {
+                        crate::owl::get_literal_property(conn, &job, "foundation:inboundJobState")
+                            .map_err(|e| e.to_string())
+                    }
+                })
+                .await
+                .unwrap();
             assert_eq!(state.as_deref(), Some(expected));
         }
-        assert!(backend.load_inbound_job_guarded_at(jobs[1].clone(), directory.path().join("raw")).await.is_ok());
+        assert!(backend
+            .load_inbound_job_guarded_at(jobs[1].clone(), directory.path().join("raw"))
+            .await
+            .is_ok());
     }
 
     #[tokio::test]
@@ -36097,7 +39464,7 @@ mod tests {
     async fn history_status_provenance_is_separate_and_reconciles() {
         use std::io::Write;
         use whatsapp_rust::waproto::{
-            buffa::{Message as _, MessageField},
+            protobuf::{Message as _, MessageField},
             whatsapp as wa,
         };
         let (directory, path) = fixture_path();
@@ -36232,7 +39599,7 @@ mod tests {
             SignalEnvelopeEncoding, SignalEnvelopeKind, SignalNotification, SignalOverlay,
             SignalStanzaIdentity,
         };
-        use whatsapp_rust::waproto::{buffa::MessageField, whatsapp as wa};
+        use whatsapp_rust::waproto::{protobuf::MessageField, whatsapp as wa};
         let (directory, path) = fixture_path();
         let executor = fixture_executor(&path);
         executor
@@ -36276,10 +39643,7 @@ mod tests {
             },
             vec![("msg", bytes::Bytes::from_static(b"ciphertext"))],
         );
-        let fp = whatsapp_rust::message::isolated_decrypt::retry_envelope_fingerprint(
-            &stanza.node_bytes,
-        )
-        .unwrap();
+        let fp = retry_envelope_fingerprint(&stanza.node_bytes).unwrap();
         let delta = SignalOverlay::new(disabled.signal_snapshot(Vec::new()).await.unwrap()).delta();
         let secret = wa::Message {
             conversation: Some("sintético".into()),
@@ -36468,7 +39832,7 @@ mod tests {
             evidence: VerifiedLiveRawSet,
         }
         #[async_trait::async_trait]
-        impl whatsapp_rust::history_sync::RawHistoryReceiptGuard for ReceiptGuard {
+        impl crate::whatsapp_store::RawHistoryReceiptGuard for ReceiptGuard {
             async fn validate(&self) -> Result<(), String> {
                 let revisions = self.evidence.revision_snapshot();
                 self.executor
@@ -36514,10 +39878,7 @@ mod tests {
             .persist_uninterpreted_stanza_at(stanza.clone(), raw_dir.clone())
             .await
             .unwrap();
-        let fingerprint = whatsapp_rust::message::isolated_decrypt::retry_envelope_fingerprint(
-            &stanza.node_bytes,
-        )
-        .unwrap();
+        let fingerprint = retry_envelope_fingerprint(&stanza.node_bytes).unwrap();
         let delta = SignalOverlay::new(backend.signal_snapshot(Vec::new()).await.unwrap()).delta();
         let notice = SignalNotification {
             ordinal: 0,
@@ -36762,10 +40123,7 @@ mod tests {
             },
             vec![("msg", bytes::Bytes::from_static(b"ciphertext"))],
         );
-        let fingerprint = whatsapp_rust::message::isolated_decrypt::retry_envelope_fingerprint(
-            &stanza.node_bytes,
-        )
-        .unwrap();
+        let fingerprint = retry_envelope_fingerprint(&stanza.node_bytes).unwrap();
         let notification = SignalNotification {
             ordinal: 0,
             padding_version: 2,
@@ -36859,12 +40217,134 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn authenticated_raw_stamp_survives_active_account_change_and_serializes_replay() {
+        use std::sync::Arc;
+        use whatsapp_rust::store::signal_overlay::{
+            SignalStanzaIdentity, UninterpretedStanzaLease,
+        };
+        let (directory, path) = fixture_path();
+        let executor = fixture_executor(&path);
+        executor
+            .write(|conn| {
+                crate::core_ontology::whatsapp::ensure_session(conn)?;
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
+        let backend = Arc::new(configured_test_backend(executor.clone()));
+        let mut device = whatsapp_rust::wacore::store::Device::new();
+        device.pn = Some("15551230002@s.whatsapp.net".parse().unwrap());
+        DeviceStore::save(&*backend, &device).await.unwrap();
+        let account_a = "+15551230001";
+        let account_b = "+15551230002";
+        let scope_a = ensure_whatsapp_import_scope(&executor, account_a)
+            .await
+            .unwrap();
+        let scope_b = ensure_whatsapp_import_scope(&executor, account_b)
+            .await
+            .unwrap();
+        let stanza = fixture_signal_stanza(
+            SignalStanzaIdentity {
+                message_id: "same-external-id".into(),
+                chat: "15557654321@s.whatsapp.net".into(),
+                sender: "15557654321@s.whatsapp.net".into(),
+            },
+            vec![("msg", bytes::Bytes::from_static(b"opaque-ciphertext"))],
+        );
+        let key = atomic_stanza_key(&stanza.identity).unwrap();
+        let capture = stanza_record_iri(
+            &key,
+            &crate::files::sha256_hex(&stanza.node_bytes),
+            Some(&scope_a),
+        );
+        let replay_store: Arc<dyn whatsapp_rust::store::signal_overlay::SignalAtomicStore> =
+            backend.clone();
+        let replay_lease = UninterpretedStanzaLease::acquire(replay_store, stanza.clone()).unwrap();
+        assert!(
+            backend
+                .persist_uninterpreted_for_ack_at(
+                    stanza.clone(),
+                    directory.path().join("raw"),
+                    account_a.into(),
+                )
+                .await
+                .is_err(),
+            "active replay lease prevents ACK ingress racing its completion"
+        );
+        assert!(
+            backend
+                .is_pending_scoped_raw_stanza(capture.clone(), scope_a.clone())
+                .await
+                .unwrap(),
+            "busy lease leaves the already-durable RAW pending"
+        );
+        drop(replay_lease);
+
+        let receipt = backend
+            .persist_uninterpreted_for_ack_at(
+                stanza.clone(),
+                directory.path().join("raw"),
+                account_a.into(),
+            )
+            .await
+            .unwrap();
+        receipt.validate().await.unwrap();
+        assert!(backend
+            .is_pending_scoped_raw_stanza(capture.clone(), scope_a.clone())
+            .await
+            .unwrap());
+        assert!(
+            backend
+                .is_pending_scoped_raw_stanza(capture.clone(), scope_b.clone())
+                .await
+                .is_err(),
+            "an external ID in account A cannot be attributed to B"
+        );
+
+        let duplicate = backend
+            .persist_uninterpreted_for_ack_at(
+                stanza.clone(),
+                directory.path().join("raw"),
+                account_a.into(),
+            )
+            .await;
+        assert!(
+            duplicate.is_err(),
+            "receipt keeps the stanza lease through ACK"
+        );
+        drop(receipt);
+        let receipt_b = backend
+            .persist_uninterpreted_for_ack_at(
+                stanza.clone(),
+                directory.path().join("raw"),
+                account_b.into(),
+            )
+            .await
+            .unwrap();
+        receipt_b.validate().await.unwrap();
+        let capture_b = stanza_record_iri(
+            &key,
+            &crate::files::sha256_hex(&stanza.node_bytes),
+            Some(&scope_b),
+        );
+        assert_ne!(
+            capture, capture_b,
+            "same external stanza ID is scoped per account"
+        );
+        assert!(backend
+            .is_pending_scoped_raw_stanza(capture_b, scope_b)
+            .await
+            .unwrap());
+        drop(receipt_b);
+    }
+
     #[test]
     fn inbound_attempt_comparison_rejects_unknown_fields_and_edits() {
         use whatsapp_rust::store::signal_overlay::{
             SignalEnvelopeEncoding, SignalEnvelopeKind, SignalNotification,
         };
-        use whatsapp_rust::waproto::{buffa::MessageField, whatsapp as wa};
+        use whatsapp_rust::waproto::{protobuf::MessageField, whatsapp as wa};
         let notification = |raw: Vec<u8>| SignalNotification {
             ordinal: 0,
             padding_version: 3,
@@ -36913,7 +40393,6 @@ mod tests {
 
     #[tokio::test]
     async fn inbound_attempt_v2_retries_and_reopens_without_conflating_ciphertexts() {
-        use whatsapp_rust::message::isolated_decrypt::retry_envelope_fingerprint;
         use whatsapp_rust::store::signal_overlay::{
             SignalEnvelopeEncoding, SignalEnvelopeKind, SignalKey, SignalKeyKind,
             SignalNotification, SignalOverlay, SignalStanzaIdentity,
@@ -36971,6 +40450,8 @@ mod tests {
             whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope {
                 identity: identity.clone(),
                 node_bytes: bytes::Bytes::copy_from_slice(&bytes[1..]),
+
+                capture_ref: None,
             }
         };
         let first = stanza("1", b"cipher-a");
@@ -38189,8 +41670,8 @@ mod tests {
             SignalStanzaIdentity,
         };
         use whatsapp_rust::wacore::messages::MessageUtils;
-        use whatsapp_rust::waproto::buffa::Message;
-        use whatsapp_rust::waproto::{buffa::MessageField, whatsapp as wa};
+        use whatsapp_rust::waproto::protobuf::Message;
+        use whatsapp_rust::waproto::{protobuf::MessageField, whatsapp as wa};
         struct ReceiptGuard {
             executor: DbExecutor,
             evidence: VerifiedHistoryNotification,
@@ -38199,7 +41680,7 @@ mod tests {
             job: String,
         }
         #[async_trait::async_trait]
-        impl whatsapp_rust::history_sync::RawHistoryReceiptGuard for ReceiptGuard {
+        impl crate::whatsapp_store::RawHistoryReceiptGuard for ReceiptGuard {
             async fn validate(&self) -> Result<(), String> {
                 let revisions = self.evidence.revision_snapshot();
                 let page = self.page.clone();
@@ -38714,10 +42195,7 @@ mod tests {
             identity,
             vec![("msg", bytes::Bytes::from_static(b"cipher"))],
         );
-        let fp = whatsapp_rust::message::isolated_decrypt::retry_envelope_fingerprint(
-            &stanza.node_bytes,
-        )
-        .unwrap();
+        let fp = retry_envelope_fingerprint(&stanza.node_bytes).unwrap();
         let raw = wa::Message {
             conversation: Some("hello".into()),
             ..Default::default()
@@ -39049,7 +42527,7 @@ mod tests {
         use whatsapp_rust::types::durability_hook::ReplayDomainContext;
         use whatsapp_rust::wacore::messages::MessageUtils;
         use whatsapp_rust::waproto::{
-            buffa::{Message as _, MessageField},
+            protobuf::{Message as _, MessageField},
             whatsapp as wa,
         };
 
@@ -39084,7 +42562,7 @@ mod tests {
             let scope = scope.clone();
             let dir = dir.clone();
             async move {
-                let stanza = fixture_signal_stanza(
+                let mut stanza = fixture_signal_stanza(
                     SignalStanzaIdentity {
                         message_id: id.into(),
                         chat: chat.into(),
@@ -39092,6 +42570,10 @@ mod tests {
                     },
                     vec![("msg", bytes::Bytes::from_static(cipher))],
                 );
+                let stanza_key = atomic_stanza_key(&stanza.identity).unwrap();
+                let stanza_digest = crate::files::sha256_hex(&stanza.node_bytes);
+                stanza.capture_ref =
+                    Some(stanza_record_iri(&stanza_key, &stanza_digest, Some(&scope)));
                 let receipt = backend
                     .persist_uninterpreted_for_ack_at(stanza.clone(), dir.clone(), account.into())
                     .await
@@ -39110,11 +42592,7 @@ mod tests {
                     Some(&scope),
                 );
                 assert!(queued.contains(&capture));
-                let fingerprint =
-                    whatsapp_rust::message::isolated_decrypt::retry_envelope_fingerprint(
-                        &stanza.node_bytes,
-                    )
-                    .unwrap();
+                let fingerprint = retry_envelope_fingerprint(&stanza.node_bytes).unwrap();
                 let notification = SignalNotification {
                     ordinal: 0,
                     padding_version: 2,
@@ -39135,6 +42613,22 @@ mod tests {
                     .await
                     .unwrap();
                 let job = jobs[0].clone();
+                assert!(executor
+                    .read({
+                        let capture = capture.clone();
+                        let job = job.clone();
+                        move |conn| {
+                            crate::owl::get_all_iri_properties(
+                                conn,
+                                &capture,
+                                "foundation:inboundStanzaJob",
+                            )
+                            .map(|linked| linked.contains(&job))
+                            .map_err(|error| error.to_string())
+                        }
+                    })
+                    .await
+                    .unwrap());
                 let raw =
                     persist_live_raw_event_at(&executor, job.clone(), scope.clone(), dir.clone())
                         .await
@@ -39256,153 +42750,443 @@ mod tests {
         drop(lease);
 
         let retry_id = "fixture-live-relink";
-        let wire = wa::Message { conversation: Some("hello".into()), ..Default::default() };
+        let wire = wa::Message {
+            conversation: Some("hello".into()),
+            ..Default::default()
+        };
         let (first_job, first_raw, first_lease) = stage(retry_id, wire.clone()).await;
         let fixture_message = || IncomingWhatsAppMessage {
-            conversation_key: chat.into(), conversation_name: None,
-            message_key: format!("{retry_id}|{chat}|false"), sender: chat.into(),
-            sender_identity: chat.into(), sender_name: None, sender_is_self: false,
-            direction_observed: Some(false), recipient_identity: "self".into(),
-            recipient_name: None, recipient_is_self: true, recipient_is_conversation: false,
-            content: "hello".into(), payload_type: "conversation".into(),
-            extraction_status: "available".into(), raw_payload: None,
-            timestamp_seconds: 1_800_000_000, media_type: None, media: None, origin: "live",
+            conversation_key: chat.into(),
+            conversation_name: None,
+            message_key: format!("{retry_id}|{chat}|false"),
+            sender: chat.into(),
+            sender_identity: chat.into(),
+            sender_name: None,
+            sender_is_self: false,
+            direction_observed: Some(false),
+            recipient_identity: "self".into(),
+            recipient_name: None,
+            recipient_is_self: true,
+            recipient_is_conversation: false,
+            content: "hello".into(),
+            payload_type: "conversation".into(),
+            extraction_status: "available".into(),
+            raw_payload: None,
+            timestamp_seconds: 1_800_000_000,
+            media_type: None,
+            media: None,
+            origin: "live",
         };
-        let first_baseline = backend.gate_inbound_attempts_at(
-            &client, &first_lease, crate::commands::whatsapp::live_transform::supports_text, dir.clone(),
-        ).await.unwrap();
-        persist_whatsapp_message_with_inbound_baseline(&executor, fixture_message(),
-            ReplayDomainContext { job_iri: first_job.clone(), baseline: first_baseline, stanza: None },
+        let first_baseline = backend
+            .gate_inbound_attempts_at(
+                &client,
+                &first_lease,
+                crate::commands::whatsapp::live_transform::supports_text,
+                dir.clone(),
+            )
+            .await
+            .unwrap();
+        persist_whatsapp_message_with_inbound_baseline(
+            &executor,
+            fixture_message(),
+            ReplayDomainContext {
+                job_iri: first_job.clone(),
+                baseline: first_baseline,
+                stanza: None,
+            },
             Some(directory.path()),
-        ).await.unwrap();
-        backend.complete_inbound_job(first_job.clone()).await.unwrap();
+        )
+        .await
+        .unwrap();
+        backend
+            .complete_inbound_job(first_job.clone())
+            .await
+            .unwrap();
         drop(first_lease);
-        let (second_job, second_raw, second_lease) = stage_with_cipher(retry_id, wire, b"second-ciphertext").await;
-        let second_baseline = backend.gate_inbound_attempts_at(
-            &client, &second_lease, crate::commands::whatsapp::live_transform::supports_text, dir.clone(),
-        ).await.unwrap();
-        persist_whatsapp_message_with_inbound_baseline(&executor, fixture_message(),
-            ReplayDomainContext { job_iri: second_job.clone(), baseline: second_baseline, stanza: None },
+        let (second_job, second_raw, second_lease) =
+            stage_with_cipher(retry_id, wire, b"second-ciphertext").await;
+        let second_baseline = backend
+            .gate_inbound_attempts_at(
+                &client,
+                &second_lease,
+                crate::commands::whatsapp::live_transform::supports_text,
+                dir.clone(),
+            )
+            .await
+            .unwrap();
+        persist_whatsapp_message_with_inbound_baseline(
+            &executor,
+            fixture_message(),
+            ReplayDomainContext {
+                job_iri: second_job.clone(),
+                baseline: second_baseline,
+                stanza: None,
+            },
             Some(directory.path()),
-        ).await.unwrap();
-        backend.complete_inbound_job(second_job.clone()).await.unwrap();
+        )
+        .await
+        .unwrap();
+        backend
+            .complete_inbound_job(second_job.clone())
+            .await
+            .unwrap();
         drop(second_lease);
-        let direct_source = verify_live_raw_set_at(&executor, vec![second_raw.clone()], scope.clone(), None, dir.clone()).await.unwrap();
-        link_live_domain_transform_with_source(&executor, second_raw, second_job.clone(), scope.clone(), direct_source).await.unwrap();
+        let direct_source = verify_live_raw_set_at(
+            &executor,
+            vec![second_raw.clone()],
+            scope.clone(),
+            None,
+            dir.clone(),
+        )
+        .await
+        .unwrap();
+        link_live_domain_transform_with_source(
+            &executor,
+            second_raw,
+            second_job.clone(),
+            scope.clone(),
+            direct_source,
+        )
+        .await
+        .unwrap();
         // Wrong account scope cannot produce a link, even for equal content.
-        let source = verify_live_raw_set_at(&executor, vec![first_raw.clone()], scope.clone(), None, dir.clone()).await.unwrap();
-        assert!(link_live_domain_transform_with_source(&executor, first_raw.clone(), first_job.clone(),
-            "foundation:OtherScope".into(), source).await.is_err());
+        let source = verify_live_raw_set_at(
+            &executor,
+            vec![first_raw.clone()],
+            scope.clone(),
+            None,
+            dir.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(link_live_domain_transform_with_source(
+            &executor,
+            first_raw.clone(),
+            first_job.clone(),
+            "foundation:OtherScope".into(),
+            source
+        )
+        .await
+        .is_err());
         // A different authenticated notification cannot be treated as an equivalent delivery.
         let (conflicting_job, conflicting_raw, conflicting_lease) = stage_with_cipher(
-            retry_id, wa::Message { conversation: Some("different".into()), ..Default::default() }, b"conflicting-ciphertext",
-        ).await;
-        assert!(backend.gate_inbound_attempts_at(&client, &conflicting_lease,
-            crate::commands::whatsapp::live_transform::supports_text, dir.clone()).await.is_err());
+            retry_id,
+            wa::Message {
+                conversation: Some("different".into()),
+                ..Default::default()
+            },
+            b"conflicting-ciphertext",
+        )
+        .await;
+        assert!(backend
+            .gate_inbound_attempts_at(
+                &client,
+                &conflicting_lease,
+                crate::commands::whatsapp::live_transform::supports_text,
+                dir.clone()
+            )
+            .await
+            .is_err());
         // Model a previously validated/settled job with conflicting content.
         // The link boundary must independently reject it even if the gate was bypassed.
-        let conflicting_key = executor.read({ let job = conflicting_job.clone(); move |conn| {
-            crate::owl::get_literal_property(conn, &job, "foundation:inboundJobStanzaKey")
-                .map_err(|e| e.to_string())?.ok_or("Fixture stanza missing".into())
-        }}).await.unwrap();
-        let (conflict_scope, logical, fingerprint) = inbound_attempt_parts(&conflicting_key).unwrap().unwrap();
-        let conflict_record = inbound_attempt_record_scoped(conflict_scope.as_deref().unwrap(), &logical, &fingerprint);
-        executor.write(move |conn| crate::owl::with_transaction(conn, |conn| {
-            crate::owl::Individual::new(&conflict_record).replace_property_literals(conn,
-                "foundation:inboundStanzaState", vec![history_event_text("validated")], ORIGIN).map_err(|e| e.to_string())?;
-            Ok(String::new())
-        })).await.unwrap();
-        backend.complete_inbound_job(conflicting_job.clone()).await.unwrap();
-        let source = verify_live_raw_set_at(&executor, vec![conflicting_raw.clone()], scope.clone(), None, dir.clone()).await.unwrap();
-        let conflict = link_live_domain_transform_with_source(&executor, conflicting_raw, conflicting_job.clone(), scope.clone(), source).await;
-        assert_eq!(conflict.unwrap_err(), "Inbound attempt conflicts with historical message");
+        let conflicting_key = executor
+            .read({
+                let job = conflicting_job.clone();
+                move |conn| {
+                    crate::owl::get_literal_property(conn, &job, "foundation:inboundJobStanzaKey")
+                        .map_err(|e| e.to_string())?
+                        .ok_or("Fixture stanza missing".into())
+                }
+            })
+            .await
+            .unwrap();
+        let (conflict_scope, logical, fingerprint) =
+            inbound_attempt_parts(&conflicting_key).unwrap().unwrap();
+        let conflict_record = inbound_attempt_record_scoped(
+            conflict_scope.as_deref().unwrap(),
+            &logical,
+            &fingerprint,
+        );
+        executor
+            .write(move |conn| {
+                crate::owl::with_transaction(conn, |conn| {
+                    crate::owl::Individual::new(&conflict_record)
+                        .replace_property_literals(
+                            conn,
+                            "foundation:inboundStanzaState",
+                            vec![history_event_text("validated")],
+                            ORIGIN,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    Ok(String::new())
+                })
+            })
+            .await
+            .unwrap();
+        backend
+            .complete_inbound_job(conflicting_job.clone())
+            .await
+            .unwrap();
+        let source = verify_live_raw_set_at(
+            &executor,
+            vec![conflicting_raw.clone()],
+            scope.clone(),
+            None,
+            dir.clone(),
+        )
+        .await
+        .unwrap();
+        let conflict = link_live_domain_transform_with_source(
+            &executor,
+            conflicting_raw,
+            conflicting_job.clone(),
+            scope.clone(),
+            source,
+        )
+        .await;
+        assert_eq!(
+            conflict.unwrap_err(),
+            "Inbound attempt conflicts with historical message"
+        );
         drop(conflicting_lease);
         assert_ne!(conflicting_job, second_job);
         // An ambiguous direction must never select one of two candidates.
         let ambiguous = stable_iri("WhatsAppMessage", &format!("{chat}|{retry_id}|{chat}|true"));
         let duplicate = ambiguous.clone();
         let duplicate_job = second_job.clone();
-        executor.write(move |conn| crate::owl::with_transaction(conn, |conn| {
-            crate::owl::Individual::new(&duplicate).assert_without_icon(conn, "foundation:WhatsAppMessage", "Fixture", ORIGIN).map_err(|e| e.to_string())?;
-            crate::owl::replace_all_property_iris(conn, &duplicate, "foundation:whatsappMessageInboundBaseline", &[&duplicate_job], ORIGIN).map_err(|e| e.to_string())?;
-            Ok(String::new())
-        })).await.unwrap();
-        let source = verify_live_raw_set_at(&executor, vec![first_raw.clone()], scope.clone(), None, dir.clone()).await.unwrap();
-        assert!(link_live_domain_transform_with_source(&executor, first_raw.clone(), first_job.clone(), scope.clone(), source).await.is_err());
-        executor.write(move |conn| {
-            crate::owl::Individual::retract(conn, &ambiguous, ORIGIN).map_err(|e| e.to_string())?;
-            Ok(String::new())
-        }).await.unwrap();
+        executor
+            .write(move |conn| {
+                crate::owl::with_transaction(conn, |conn| {
+                    crate::owl::Individual::new(&duplicate)
+                        .assert_without_icon(conn, "foundation:WhatsAppMessage", "Fixture", ORIGIN)
+                        .map_err(|e| e.to_string())?;
+                    crate::owl::replace_all_property_iris(
+                        conn,
+                        &duplicate,
+                        "foundation:whatsappMessageInboundBaseline",
+                        &[&duplicate_job],
+                        ORIGIN,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(String::new())
+                })
+            })
+            .await
+            .unwrap();
+        let source = verify_live_raw_set_at(
+            &executor,
+            vec![first_raw.clone()],
+            scope.clone(),
+            None,
+            dir.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(link_live_domain_transform_with_source(
+            &executor,
+            first_raw.clone(),
+            first_job.clone(),
+            scope.clone(),
+            source
+        )
+        .await
+        .is_err());
+        executor
+            .write(move |conn| {
+                crate::owl::Individual::retract(conn, &ambiguous, ORIGIN)
+                    .map_err(|e| e.to_string())?;
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
         // A baseline changed after validation must not be linked by the writer.
-        let source = verify_live_raw_set_at(&executor, vec![first_raw.clone()], scope.clone(), None, dir.clone()).await.unwrap();
+        let source = verify_live_raw_set_at(
+            &executor,
+            vec![first_raw.clone()],
+            scope.clone(),
+            None,
+            dir.clone(),
+        )
+        .await
+        .unwrap();
         let changing_executor = executor.clone();
         let changing_message = bot_message_subject(&fixture_message());
         let raced = link_live_domain_transform_with_validation_hook(
-            &executor, first_raw.clone(), first_job.clone(), scope.clone(), source, || async move {
-                changing_executor.write(move |conn| crate::owl::with_transaction(conn, |conn| {
-                    crate::owl::replace_all_property_iris(conn, &changing_message,
-                        "foundation:whatsappMessageInboundBaseline", &[], ORIGIN).map_err(|e| e.to_string())?;
-                    Ok(String::new())
-                })).await.unwrap();
+            &executor,
+            first_raw.clone(),
+            first_job.clone(),
+            scope.clone(),
+            source,
+            || async move {
+                changing_executor
+                    .write(move |conn| {
+                        crate::owl::with_transaction(conn, |conn| {
+                            crate::owl::replace_all_property_iris(
+                                conn,
+                                &changing_message,
+                                "foundation:whatsappMessageInboundBaseline",
+                                &[],
+                                ORIGIN,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            Ok(String::new())
+                        })
+                    })
+                    .await
+                    .unwrap();
             },
-        ).await;
-        assert_eq!(raced.unwrap_err(), "Inbound domain baseline missing or ambiguous");
+        )
+        .await;
+        assert_eq!(
+            raced.unwrap_err(),
+            "Inbound domain baseline missing or ambiguous"
+        );
         // Restore the baseline removed by the preceding race before testing retraction.
         let restored_message = bot_message_subject(&fixture_message());
         let restored_job = second_job.clone();
-        executor.write(move |conn| crate::owl::with_transaction(conn, |conn| {
-            crate::owl::replace_all_property_iris(conn, &restored_message,
-                "foundation:whatsappMessageInboundBaseline", &[&restored_job], ORIGIN).map_err(|e| e.to_string())?;
-            Ok(String::new())
-        })).await.unwrap();
+        executor
+            .write(move |conn| {
+                crate::owl::with_transaction(conn, |conn| {
+                    crate::owl::replace_all_property_iris(
+                        conn,
+                        &restored_message,
+                        "foundation:whatsappMessageInboundBaseline",
+                        &[&restored_job],
+                        ORIGIN,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(String::new())
+                })
+            })
+            .await
+            .unwrap();
         // A retracted entity must not be revived or linked using its old baseline.
-        let source = verify_live_raw_set_at(&executor, vec![first_raw.clone()], scope.clone(), None, dir.clone()).await.unwrap();
+        let source = verify_live_raw_set_at(
+            &executor,
+            vec![first_raw.clone()],
+            scope.clone(),
+            None,
+            dir.clone(),
+        )
+        .await
+        .unwrap();
         let retract_executor = executor.clone();
         let retract_message = bot_message_subject(&fixture_message());
         let hook_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let hook_marker = hook_ran.clone();
         let retracted = link_live_domain_transform_with_validation_hook(
-            &executor, first_raw.clone(), first_job.clone(), scope.clone(), source, || async move {
-                retract_executor.write(move |conn| crate::owl::with_transaction(conn, |conn| {
-                    crate::owl::Individual::retract(conn, &retract_message, ORIGIN).map_err(|e| e.to_string())?;
-                    Ok(String::new())
-                })).await.unwrap();
+            &executor,
+            first_raw.clone(),
+            first_job.clone(),
+            scope.clone(),
+            source,
+            || async move {
+                retract_executor
+                    .write(move |conn| {
+                        crate::owl::with_transaction(conn, |conn| {
+                            crate::owl::Individual::retract(conn, &retract_message, ORIGIN)
+                                .map_err(|e| e.to_string())?;
+                            Ok(String::new())
+                        })
+                    })
+                    .await
+                    .unwrap();
                 hook_marker.store(true, std::sync::atomic::Ordering::SeqCst);
             },
-        ).await;
-        assert!(hook_ran.load(std::sync::atomic::Ordering::SeqCst), "retraction hook must execute");
+        )
+        .await;
+        assert!(
+            hook_ran.load(std::sync::atomic::Ordering::SeqCst),
+            "retraction hook must execute"
+        );
         assert!(retracted.is_err(), "retracted message must not be linked");
         let raw = first_raw.clone();
         let message = bot_message_subject(&fixture_message());
-        executor.read(move |conn| {
-            assert_eq!(crate::owl::get_iri_property(conn, &raw, "foundation:hasStatus")
-                .map_err(|e| e.to_string())?.as_deref(),
-                Some(crate::core_ontology::data_sync::STATUS_PENDING));
-            assert!(crate::owl::get_all_iri_properties(conn, &raw, "foundation:transformedInto")
-                .map_err(|e| e.to_string())?.is_empty());
-            assert!(foundation_core::eavto::query::get_retraction_tx(conn, &message)
-                .map_err(|e| e.to_string())?.is_some(), "message must remain retracted");
-            Ok(())
-        }).await.unwrap();
+        executor
+            .read(move |conn| {
+                assert_eq!(
+                    crate::owl::get_iri_property(conn, &raw, "foundation:hasStatus")
+                        .map_err(|e| e.to_string())?
+                        .as_deref(),
+                    Some(crate::core_ontology::data_sync::STATUS_PENDING)
+                );
+                assert!(crate::owl::get_all_iri_properties(
+                    conn,
+                    &raw,
+                    "foundation:transformedInto"
+                )
+                .map_err(|e| e.to_string())?
+                .is_empty());
+                assert!(
+                    foundation_core::eavto::query::get_retraction_tx(conn, &message)
+                        .map_err(|e| e.to_string())?
+                        .is_some(),
+                    "message must remain retracted"
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
         let restored_message = bot_message_subject(&fixture_message());
         let restored_job = second_job.clone();
-        executor.write(move |conn| crate::owl::with_transaction(conn, |conn| {
-            crate::owl::Individual::restore(conn, &restored_message, ORIGIN).map_err(|e| e.to_string())?;
-            crate::owl::replace_all_property_iris(conn, &restored_message,
-                "foundation:whatsappMessageInboundBaseline", &[&restored_job], ORIGIN).map_err(|e| e.to_string())?;
-            Ok(String::new())
-        })).await.unwrap();
+        executor
+            .write(move |conn| {
+                crate::owl::with_transaction(conn, |conn| {
+                    crate::owl::Individual::restore(conn, &restored_message, ORIGIN)
+                        .map_err(|e| e.to_string())?;
+                    crate::owl::replace_all_property_iris(
+                        conn,
+                        &restored_message,
+                        "foundation:whatsappMessageInboundBaseline",
+                        &[&restored_job],
+                        ORIGIN,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(String::new())
+                })
+            })
+            .await
+            .unwrap();
         let restored_message = bot_message_subject(&fixture_message());
         let restored_job = second_job.clone();
-        executor.write(move |conn| crate::owl::with_transaction(conn, |conn| {
-            crate::owl::replace_all_property_iris(conn, &restored_message,
-                "foundation:whatsappMessageInboundBaseline", &[&restored_job], ORIGIN).map_err(|e| e.to_string())?;
-            Ok(String::new())
-        })).await.unwrap();
-        let source = verify_live_raw_set_at(&executor, vec![first_raw.clone()], scope.clone(), None, dir.clone()).await.unwrap();
+        executor
+            .write(move |conn| {
+                crate::owl::with_transaction(conn, |conn| {
+                    crate::owl::replace_all_property_iris(
+                        conn,
+                        &restored_message,
+                        "foundation:whatsappMessageInboundBaseline",
+                        &[&restored_job],
+                        ORIGIN,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(String::new())
+                })
+            })
+            .await
+            .unwrap();
+        let source = verify_live_raw_set_at(
+            &executor,
+            vec![first_raw.clone()],
+            scope.clone(),
+            None,
+            dir.clone(),
+        )
+        .await
+        .unwrap();
         // The normal worker links a settled job to its RAW after replay.
-        let result = link_live_domain_transform_with_source(&executor, first_raw.clone(), first_job.clone(), scope.clone(), source).await;
-        assert!(result.is_ok(), "equivalent delivery must retain link: {result:?}");
+        let result = link_live_domain_transform_with_source(
+            &executor,
+            first_raw.clone(),
+            first_job.clone(),
+            scope.clone(),
+            source,
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "equivalent delivery must retain link: {result:?}"
+        );
 
         // @story foundation:UserStory_1796129943147
         // @ac foundation:AcceptanceCriterion_1797335080221
@@ -39486,12 +43270,18 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(backend.is_inbound_job_complete(temporary_job).await.unwrap());
+        assert!(backend
+            .is_inbound_job_complete(temporary_job)
+            .await
+            .unwrap());
         drop(temporary_lease);
         executor
             .read(move |conn| {
                 for (property, expected) in [
-                    ("foundation:whatsappMessageContent", "Texto temporário sintético"),
+                    (
+                        "foundation:whatsappMessageContent",
+                        "Texto temporário sintético",
+                    ),
                     ("foundation:whatsappMessageExtractionStatus", "available"),
                     ("foundation:whatsappEphemeral", "true"),
                     ("foundation:whatsappExpirationSeconds", "60"),
@@ -39510,13 +43300,17 @@ mod tests {
                         conn,
                         &temporary_iri,
                         "foundation:whatsappMessageConversation"
-                    ).map_err(|error| error.to_string())?,
+                    )
+                    .map_err(|error| error.to_string())?,
                     Some(stable_iri("WhatsAppConversation", chat))
                 );
                 assert_eq!(
                     crate::owl::get_iri_property(
-                        conn, &temporary_iri, "foundation:whatsappMessageSender"
-                    ).map_err(|error| error.to_string())?,
+                        conn,
+                        &temporary_iri,
+                        "foundation:whatsappMessageSender"
+                    )
+                    .map_err(|error| error.to_string())?,
                     Some(stable_iri("WhatsAppPerson", chat))
                 );
                 Ok(())
@@ -39812,23 +43606,30 @@ mod tests {
             )
             .build();
         let node = whatsapp_rust::wacore_binary::marshal::marshal_ref(&wire.as_node_ref()).unwrap();
-        let group_stanza = whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope {
+        let group_scope = ensure_whatsapp_import_scope(&executor, account)
+            .await
+            .unwrap();
+        let mut group_stanza = whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope {
             identity: SignalStanzaIdentity {
                 message_id: group_id.into(),
                 chat: group.into(),
                 sender: chat.into(),
             },
             node_bytes: bytes::Bytes::copy_from_slice(&node[1..]),
+
+            capture_ref: None,
         };
+        group_stanza.capture_ref = Some(stanza_record_iri(
+            &atomic_stanza_key(&group_stanza.identity).unwrap(),
+            &crate::files::sha256_hex(&group_stanza.node_bytes),
+            Some(&group_scope),
+        ));
         let receipt = backend
             .persist_uninterpreted_for_ack_at(group_stanza.clone(), dir.clone(), account.into())
             .await
             .unwrap();
         receipt.validate().await.unwrap();
         drop(receipt);
-        let group_scope = ensure_whatsapp_import_scope(&executor, account)
-            .await
-            .unwrap();
         let group_capture = stanza_record_iri(
             &atomic_stanza_key(&group_stanza.identity).unwrap(),
             &crate::files::sha256_hex(&group_stanza.node_bytes),
@@ -39862,10 +43663,7 @@ mod tests {
             enc_type,
         })
         .collect();
-        let fingerprint = whatsapp_rust::message::isolated_decrypt::retry_envelope_fingerprint(
-            &group_stanza.node_bytes,
-        )
-        .unwrap();
+        let fingerprint = retry_envelope_fingerprint(&group_stanza.node_bytes).unwrap();
         let delta = SignalOverlay::new(backend.signal_snapshot(Vec::new()).await.unwrap()).delta();
         let jobs = backend
             .commit_inbound_stanza_versioned_at(
@@ -39877,6 +43675,25 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(
+            executor
+                .read({
+                    let group_capture = group_capture.clone();
+                    move |conn| {
+                        crate::owl::get_all_iri_properties(
+                            conn,
+                            &group_capture,
+                            "foundation:inboundStanzaJob",
+                        )
+                        .map_err(|error| error.to_string())
+                    }
+                })
+                .await
+                .unwrap()
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+            jobs.iter().cloned().collect()
+        );
         let mut outputs = Vec::new();
         for (index, job) in jobs.iter().enumerate() {
             let envelope = backend
@@ -39910,7 +43727,7 @@ mod tests {
             UninterpretedStanzaLease::acquire(backend.clone(), group_stanza.clone()).unwrap();
         backend
             .promote_live_signal_capture_at(
-                group_capture,
+                group_capture.clone(),
                 group_scope.clone(),
                 &group_stanza,
                 &lease,
@@ -39919,6 +43736,26 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(
+            backend
+                .executor
+                .read({
+                    let group_capture = group_capture.clone();
+                    move |conn| {
+                        crate::owl::get_all_iri_properties(
+                            conn,
+                            &group_capture,
+                            "foundation:inboundStanzaJob",
+                        )
+                        .map_err(|error| error.to_string())
+                    }
+                })
+                .await
+                .unwrap()
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+            jobs.iter().cloned().collect()
+        );
         assert!(backend
             .is_inbound_job_complete(jobs[0].clone())
             .await
@@ -40161,11 +43998,10 @@ mod tests {
                 sender: author.into(),
             },
             node_bytes: bytes::Bytes::copy_from_slice(&encoded[1..]),
+
+            capture_ref: None,
         };
-        let fp = whatsapp_rust::message::isolated_decrypt::retry_envelope_fingerprint(
-            &stanza.node_bytes,
-        )
-        .unwrap();
+        let fp = retry_envelope_fingerprint(&stanza.node_bytes).unwrap();
         let raw = wa::Message {
             conversation: Some("status fixture".into()),
             ..Default::default()
@@ -40295,11 +44131,11 @@ mod tests {
     async fn protocol_attention_applies_current_key_before_older_raw_backlog() {
         use std::sync::Arc;
         use whatsapp_rust::store::signal_overlay::{
-            SignalAtomicStore, SignalEnvelopeEncoding, SignalEnvelopeKind, SignalNotification,
-            SignalOverlay, SignalStanzaIdentity,
+            SignalEnvelopeEncoding, SignalEnvelopeKind, SignalNotification, SignalOverlay,
+            SignalStanzaIdentity,
         };
         use whatsapp_rust::wacore::messages::MessageUtils;
-        use whatsapp_rust::waproto::{buffa::MessageField, whatsapp as wa};
+        use whatsapp_rust::waproto::{protobuf::MessageField, whatsapp as wa};
         const CHILD_ENV: &str = "FOUNDATION_PROTOCOL_ATTENTION_TEST_DIR";
         let data_dir = dirs::data_local_dir().expect("isolated application data directory");
         let root = if let Ok(dir) = std::env::var(CHILD_ENV) {
@@ -40423,10 +44259,7 @@ mod tests {
             kind: SignalEnvelopeKind::Message,
             enc_type: SignalEnvelopeEncoding::Session,
         };
-        let fingerprint = whatsapp_rust::message::isolated_decrypt::retry_envelope_fingerprint(
-            &stanza.node_bytes,
-        )
-        .unwrap();
+        let fingerprint = retry_envelope_fingerprint(&stanza.node_bytes).unwrap();
         let delta = SignalOverlay::new(backend.signal_snapshot(Vec::new()).await.unwrap()).delta();
         let jobs = backend
             .commit_inbound_stanza_versioned_at(
@@ -40483,11 +44316,11 @@ mod tests {
     async fn protocol_key_job_retries_after_storage_failure_and_reopen() {
         use std::sync::Arc;
         use whatsapp_rust::store::signal_overlay::{
-            SignalAtomicStore, SignalEnvelopeEncoding, SignalEnvelopeKind, SignalNotification,
-            SignalOverlay, SignalStanzaIdentity, UninterpretedStanzaLease,
+            SignalEnvelopeEncoding, SignalEnvelopeKind, SignalNotification, SignalOverlay,
+            SignalStanzaIdentity, UninterpretedStanzaLease,
         };
         use whatsapp_rust::wacore::messages::MessageUtils;
-        use whatsapp_rust::waproto::{buffa::MessageField, whatsapp as wa};
+        use whatsapp_rust::waproto::{protobuf::MessageField, whatsapp as wa};
         let (directory, path) = fixture_path();
         let executor = fixture_executor(&path);
         executor
@@ -40571,10 +44404,7 @@ mod tests {
             kind: SignalEnvelopeKind::Message,
             enc_type: SignalEnvelopeEncoding::Session,
         };
-        let fingerprint = whatsapp_rust::message::isolated_decrypt::retry_envelope_fingerprint(
-            &stanza.node_bytes,
-        )
-        .unwrap();
+        let fingerprint = retry_envelope_fingerprint(&stanza.node_bytes).unwrap();
         let delta = SignalOverlay::new(backend.signal_snapshot(Vec::new()).await.unwrap()).delta();
         let jobs = backend
             .commit_inbound_stanza_versioned_at(
@@ -40728,8 +44558,12 @@ mod tests {
         );
         let after = crate::commands::whatsapp::capture_metrics::counts_for_test();
         use crate::commands::whatsapp::capture_metrics::Stage;
-        assert!(after[Stage::PersistenceAttempt as usize] > before[Stage::PersistenceAttempt as usize]);
-        assert!(after[Stage::PersistenceFailed as usize] > before[Stage::PersistenceFailed as usize]);
+        assert!(
+            after[Stage::PersistenceAttempt as usize] > before[Stage::PersistenceAttempt as usize]
+        );
+        assert!(
+            after[Stage::PersistenceFailed as usize] > before[Stage::PersistenceFailed as usize]
+        );
         assert!(
             backend
                 .persist_uninterpreted_for_ack_at(
@@ -40787,7 +44621,10 @@ mod tests {
         let before_proof = crate::commands::whatsapp::capture_metrics::counts_for_test();
         guard.validate().await.unwrap();
         let after_proof = crate::commands::whatsapp::capture_metrics::counts_for_test();
-        assert!(after_proof[Stage::ReceiptProofPassed as usize] > before_proof[Stage::ReceiptProofPassed as usize]);
+        assert!(
+            after_proof[Stage::ReceiptProofPassed as usize]
+                > before_proof[Stage::ReceiptProofPassed as usize]
+        );
         drop(guard);
         let read_receipt = |executor: DbExecutor, record: String| async move {
             executor
@@ -41281,7 +45118,7 @@ mod tests {
         use std::sync::Arc;
         use whatsapp_rust::store::signal_overlay::SignalStanzaIdentity;
         use whatsapp_rust::wacore::bot_message::{encrypt_bot_message, BotMessageContext};
-        use whatsapp_rust::waproto::{buffa::Message, whatsapp as wa};
+        use whatsapp_rust::waproto::{protobuf::Message, whatsapp as wa};
         let (directory, path) = fixture_path();
         let executor = fixture_executor(&path);
         executor
@@ -41370,6 +45207,8 @@ mod tests {
                 sender: chat.into(),
             },
             node_bytes: bytes::Bytes::copy_from_slice(&raw[1..]),
+
+            capture_ref: None,
         };
         let record = backend
             .persist_uninterpreted_stanza_at(stanza.clone(), directory.path().join("raw"))
@@ -41590,7 +45429,7 @@ mod tests {
             ProtocolAddress, UsePQRatchet,
         };
         use whatsapp_rust::wacore::messages::MessageUtils;
-        use whatsapp_rust::waproto::{buffa::Message, whatsapp as wa};
+        use whatsapp_rust::waproto::{protobuf::Message, whatsapp as wa};
         for (bot_first, embedded_secret) in
             [(false, false), (true, false), (false, true), (true, true)]
         {
@@ -41668,7 +45507,7 @@ mod tests {
             let signal_text = MessageUtils::encode_and_pad(&wa::Message {
                 conversation: Some("Signal".into()),
                 message_context_info: if embedded_secret {
-                    whatsapp_rust::waproto::buffa::MessageField::some(wa::MessageContextInfo {
+                    whatsapp_rust::waproto::protobuf::MessageField::some(wa::MessageContextInfo {
                         message_secret: Some(secret.to_vec()),
                         ..Default::default()
                     })
@@ -41747,6 +45586,8 @@ mod tests {
                     sender: chat.into(),
                 },
                 node_bytes: bytes::Bytes::copy_from_slice(&encoded[1..]),
+
+                capture_ref: None,
             };
             let record = backend
                 .persist_uninterpreted_stanza_at(stanza.clone(), directory.path().join("raw"))
@@ -41870,7 +45711,7 @@ mod tests {
             ProtocolAddress, UsePQRatchet,
         };
         use whatsapp_rust::wacore::messages::MessageUtils;
-        use whatsapp_rust::waproto::{buffa::MessageField, whatsapp as wa};
+        use whatsapp_rust::waproto::{protobuf::MessageField, whatsapp as wa};
         for history in [false, true] {
             let (_sender_dir, sender_path) = fixture_path();
             let (receiver_dir, receiver_path) = fixture_path();
@@ -42806,6 +46647,8 @@ mod tests {
                     sender: info.source.sender.to_string(),
                 },
                 node_bytes: saved.node_bytes,
+
+                capture_ref: None,
             };
             let lease = whatsapp_rust::store::signal_overlay::UninterpretedStanzaLease::acquire(
                 client_backend.clone(),
@@ -42918,6 +46761,8 @@ mod tests {
             let different_stanza = whatsapp_rust::store::signal_overlay::SignalStanzaEnvelope {
                 identity: stanza.identity.clone(),
                 node_bytes: different_node,
+
+                capture_ref: None,
             };
             let different_raw_record = client_backend
                 .persist_uninterpreted_stanza_at(
@@ -46011,7 +49856,7 @@ mod tests {
         };
         use std::io::Write;
         use whatsapp_rust::waproto::{
-            buffa::{Message as _, MessageField as Field},
+            protobuf::{Message as _, MessageField as Field},
             whatsapp as wa,
         };
 
@@ -46058,7 +49903,8 @@ mod tests {
                             "expired-ephemeral" => Some(now - 600),
                             _ => None,
                         },
-                        ephemeral_duration: matches!(id, "ephemeral" | "expired-ephemeral").then_some(300),
+                        ephemeral_duration: matches!(id, "ephemeral" | "expired-ephemeral")
+                            .then_some(300),
                         ephemeral_expiration_timestamp: match id {
                             "ephemeral" => Some(now + 300),
                             "expired-ephemeral" => Some(now - 300),
@@ -46494,20 +50340,31 @@ mod tests {
                     let expired = find(conn, "expired-ephemeral").unwrap();
                     assert_eq!(
                         crate::owl::get_literal_property(
-                            conn, &expired, "foundation:whatsappExpirationSeconds"
-                        ).unwrap().as_deref(),
+                            conn,
+                            &expired,
+                            "foundation:whatsappExpirationSeconds"
+                        )
+                        .unwrap()
+                        .as_deref(),
                         Some("300")
                     );
                     assert_eq!(
                         crate::owl::get_iri_property(
-                            conn, &expired, "foundation:whatsappMessageSender"
-                        ).unwrap(),
+                            conn,
+                            &expired,
+                            "foundation:whatsappMessageSender"
+                        )
+                        .unwrap(),
                         Some(stable_iri("WhatsAppPerson", peer))
                     );
                     assert_eq!(
                         crate::owl::get_literal_property(
-                            conn, &expired, "foundation:whatsappMessageContent"
-                        ).unwrap().as_deref(),
+                            conn,
+                            &expired,
+                            "foundation:whatsappMessageContent"
+                        )
+                        .unwrap()
+                        .as_deref(),
                         Some("Texto expirado sintético")
                     );
                     for (property, expected) in [
@@ -46575,7 +50432,9 @@ mod tests {
             "Prévia transitória"
         );
         let retracted = executor
-            .read(move |conn| crate::owl::with_read_snapshot(conn, |conn, _| find(conn, "ephemeral")))
+            .read(move |conn| {
+                crate::owl::with_read_snapshot(conn, |conn, _| find(conn, "ephemeral"))
+            })
             .await
             .unwrap();
         let retracted_for_write = retracted.clone();
@@ -46583,13 +50442,19 @@ mod tests {
             .write(move |conn| {
                 crate::owl::with_transaction(conn, |conn| {
                     let facts = crate::owl::query_by_entity_predicate(
-                        conn, &retracted_for_write, "foundation:whatsappMessageContent"
-                    ).map_err(|error| error.to_string())?.triples;
+                        conn,
+                        &retracted_for_write,
+                        "foundation:whatsappMessageContent",
+                    )
+                    .map_err(|error| error.to_string())?
+                    .triples;
                     assert_eq!(facts.len(), 1);
                     crate::owl::retract_raw_triples(conn, &facts, "test-explicit-retraction")
                         .map_err(|error| error.to_string())?;
                     assert!(!can_restore_ephemeral_content(
-                        conn, &retracted_for_write, "Prévia transitória"
+                        conn,
+                        &retracted_for_write,
+                        "Prévia transitória"
                     )?);
                     Ok(String::new())
                 })
@@ -46622,8 +50487,12 @@ mod tests {
         executor
             .read(move |conn| {
                 assert!(crate::owl::get_literal_property(
-                    conn, &retracted, "foundation:whatsappMessageContent"
-                ).map_err(|error| error.to_string())?.is_none_or(|value| value.is_empty()));
+                    conn,
+                    &retracted,
+                    "foundation:whatsappMessageContent"
+                )
+                .map_err(|error| error.to_string())?
+                .is_none_or(|value| value.is_empty()));
                 Ok(())
             })
             .await
@@ -46690,7 +50559,7 @@ mod tests {
         use std::io::Write;
         use wa::message::protocol_message::Type;
         use whatsapp_rust::waproto::{
-            buffa::{Message as _, MessageField},
+            protobuf::{Message as _, MessageField},
             whatsapp as wa,
         };
         let (directory, path) = fixture_path();
@@ -47144,7 +51013,7 @@ mod tests {
             AudioMessage, DocumentMessage, ImageMessage, StickerMessage, VideoMessage,
         };
         use whatsapp_rust::waproto::{
-            buffa::{Message as _, MessageField},
+            protobuf::{Message as _, MessageField},
             whatsapp as wa,
         };
         let (directory, db_path) = fixture_path();
@@ -47492,7 +51361,7 @@ mod tests {
     async fn raw_history_transform_resumes_without_duplicate_or_false_message() {
         use std::io::Write;
         use whatsapp_rust::waproto::{
-            buffa::{Message as _, MessageField},
+            protobuf::{Message as _, MessageField},
             whatsapp as wa,
         };
 
@@ -48893,7 +52762,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn synthetic_history_page_rejects_failed_message_then_acks_replay() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use whatsapp_rust::waproto::{buffa::Message as _, buffa::MessageField, whatsapp as wa};
+        use whatsapp_rust::waproto::{
+            protobuf::Message as _, protobuf::MessageField, whatsapp as wa,
+        };
 
         async fn coverage(executor: &DbExecutor, key: &str) -> Option<String> {
             let iri = stable_iri("WhatsAppConversation", key);
@@ -50326,20 +54197,37 @@ mod live_page_snapshot_regression {
             .unwrap();
         assert_eq!(first.len(), LIVE_RAW_CAPTURE_PAGE_SIZE);
         assert!(more && cursor.is_some());
-        seed(
-            executor.clone(),
-            "test:new".into(),
-            "2026-01-01T00:00:50Z".into(),
-        )
-        .await;
+        // More than one page can arrive after the full scan's snapshot and
+        // before its single coalesced wake is consumed.
+        for index in 0..33 {
+            seed(
+                executor.clone(),
+                format!("test:new-{index:02}"),
+                format!("2026-01-02T00:00:{index:02}Z"),
+            )
+            .await;
+        }
         let wake = tokio::sync::Notify::new();
         wake.notify_one();
         wake.notified().await;
-        let (newest, _, _, _) = backend
+        let (newest, newest_snapshot, newest_cursor, newest_more) = backend
             .live_raw_capture_page("test:scope".into(), None, None, true)
             .await
             .unwrap();
-        assert_eq!(newest.first().map(String::as_str), Some("test:new"));
+        assert_eq!(newest.len(), LIVE_RAW_CAPTURE_PAGE_SIZE);
+        assert_eq!(newest.first().map(String::as_str), Some("test:new-32"));
+        assert!(newest_more && newest_cursor.is_some());
+        assert!(!newest.iter().any(|record| record == "test:new-00"));
+        let (overflow, _, _, _) = backend
+            .live_raw_capture_page(
+                "test:scope".into(),
+                Some(newest_snapshot),
+                newest_cursor,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(overflow.first().map(String::as_str), Some("test:new-00"));
         let (remaining, same_snapshot, _, _) = backend
             .live_raw_capture_page("test:scope".into(), Some(snapshot), cursor, false)
             .await
@@ -50348,7 +54236,7 @@ mod live_page_snapshot_regression {
         assert_eq!(remaining.len(), 8);
         assert!(remaining
             .iter()
-            .all(|record| record != "test:new" && !first.contains(record)));
+            .all(|record| !record.starts_with("test:new-") && !first.contains(record)));
         let mut all = first;
         all.extend(remaining);
         all.sort();

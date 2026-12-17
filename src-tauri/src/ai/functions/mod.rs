@@ -473,13 +473,17 @@ fn get_automation_tool(conn: &rusqlite::Connection, args: &Value) -> ToolResult 
 }
 
 fn format_automation_edge(edge: &crate::commands::automation::AutomationGraphEdge) -> String {
-        let condition = edge
-            .condition_expression
-            .as_deref()
-            .map(|c| format!(" [if: {}]", c))
-            .unwrap_or_default();
-        format!("- {} → {}{}", edge.source, edge.target, condition) +
-            if edge.source_handle.as_deref() == Some("error") { " [on error]" } else { "" }
+    let condition = edge
+        .condition_expression
+        .as_deref()
+        .map(|c| format!(" [if: {}]", c))
+        .unwrap_or_default();
+    format!("- {} → {}{}", edge.source, edge.target, condition)
+        + if edge.source_handle.as_deref() == Some("error") {
+            " [on error]"
+        } else {
+            ""
+        }
 }
 
 #[cfg(test)]
@@ -488,12 +492,19 @@ mod automation_edge_format_tests {
     #[test]
     fn distinguishes_normal_and_error_routes() {
         let mut edge = crate::commands::automation::AutomationGraphEdge {
-            id: "test".into(), source: "a".into(), target: "b".into(),
-            label: None, condition_expression: Some("ready".into()), source_handle: None,
+            id: "test".into(),
+            source: "a".into(),
+            target: "b".into(),
+            label: None,
+            condition_expression: Some("ready".into()),
+            source_handle: None,
         };
         assert_eq!(format_automation_edge(&edge), "- a → b [if: ready]");
         edge.source_handle = Some("error".into());
-        assert_eq!(format_automation_edge(&edge), "- a → b [if: ready] [on error]");
+        assert_eq!(
+            format_automation_edge(&edge),
+            "- a → b [if: ready] [on error]"
+        );
     }
 }
 
@@ -813,8 +824,8 @@ fn add_widget_to_blackboard_tool(
     // @ac foundation:AcceptanceCriterion_1780780686458
     // @ac foundation:AcceptanceCriterion_1780780686524
     use crate::commands::widget::{
-        owl_get_widgets_for_blackboard, owl_insert_widget,
-        resolve_widget_type, Position, Widget, WindowState,
+        owl_get_widgets_for_blackboard, owl_insert_widget, resolve_widget_type, Position, Widget,
+        WindowState,
     };
     use tauri::Emitter;
 
@@ -883,22 +894,23 @@ fn add_widget_to_blackboard_tool(
             };
         }
     };
-    let (default_width, default_height, default_width_role) = match valid_types.into_iter().find(|t| t.id == widget_type) {
-        Some(t) => (
-            crate::commands::widget::width_for_role(&t.default_width_role)
-                .expect("blackboard__list_widget_types only returns valid width roles"),
-            t.default_height,
-            t.default_width_role,
-        ),
-        None => {
-            return ToolResult {
-                success: false,
-                result: None,
-                error: Some(format!("Invalid widget type: {}", widget_type)),
-                concept: None,
+    let (default_width, default_height, default_width_role) =
+        match valid_types.into_iter().find(|t| t.id == widget_type) {
+            Some(t) => (
+                crate::commands::widget::width_for_role(&t.default_width_role)
+                    .expect("blackboard__list_widget_types only returns valid width roles"),
+                t.default_height,
+                t.default_width_role,
+            ),
+            None => {
+                return ToolResult {
+                    success: false,
+                    result: None,
+                    error: Some(format!("Invalid widget type: {}", widget_type)),
+                    concept: None,
+                }
             }
-        }
-    };
+        };
 
     let sanitized_entity = entity_iri.replace([':', '/', '#', ' '], "_");
     let sanitized_bb = bb_iri.replace([':', '/', '#', ' '], "_");

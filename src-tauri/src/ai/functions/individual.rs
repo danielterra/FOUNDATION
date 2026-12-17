@@ -226,15 +226,20 @@ pub(crate) fn search_with_candidates(
     // Generic agent search must not reveal whether an entity matches a secret
     // literal. Resolve this once per request and fail closed if configuration
     // is malformed.
-    let secret_properties = match crate::core_ontology::property_configuration::secret_property_iris(conn) {
-        Ok(properties) => properties,
-        Err(error) => return ToolResult {
-            success: false,
-            result: None,
-            error: Some(format!("Secret-property configuration is unavailable: {error}")),
-            concept: None,
-        },
-    };
+    let secret_properties =
+        match crate::core_ontology::property_configuration::secret_property_iris(conn) {
+            Ok(properties) => properties,
+            Err(error) => {
+                return ToolResult {
+                    success: false,
+                    result: None,
+                    error: Some(format!(
+                        "Secret-property configuration is unavailable: {error}"
+                    )),
+                    concept: None,
+                }
+            }
+        };
 
     let filters_owned: Option<Vec<(String, String, String)>> =
         args.get("filters").and_then(|v| v.as_array()).map(|arr| {
@@ -278,7 +283,11 @@ pub(crate) fn search_with_candidates(
 
     let filters_ref: Option<&[(String, String, String)]> = filters_owned.as_deref();
 
-    if filters_ref.is_some_and(|filters| filters.iter().any(|(property, _, _)| secret_properties.contains(property))) {
+    if filters_ref.is_some_and(|filters| {
+        filters
+            .iter()
+            .any(|(property, _, _)| secret_properties.contains(property))
+    }) {
         return ToolResult {
             success: false,
             result: None,
@@ -313,7 +322,8 @@ pub(crate) fn search_with_candidates(
                 let mut secret_matches_removed = false;
                 results.retain(|result| {
                     let matched_secret_property = result.matched_properties.iter().any(|matched| {
-                        matched.get("detail_iri")
+                        matched
+                            .get("detail_iri")
                             .and_then(Value::as_str)
                             .is_some_and(|property| secret_properties.contains(property))
                     });
@@ -398,14 +408,20 @@ pub fn read_property_page(conn: &Connection, args: &Value) -> ToolResult {
         return internal_property_unavailable();
     }
     match crate::core_ontology::property_configuration::secret_property_iris(conn) {
-        Ok(properties) if properties.contains(property_iri) => return secret_property_unavailable(),
+        Ok(properties) if properties.contains(property_iri) => {
+            return secret_property_unavailable()
+        }
         Ok(_) => {}
-        Err(error) => return ToolResult {
-            success: false,
-            result: None,
-            error: Some(format!("Secret-property configuration is unavailable: {error}")),
-            concept: None,
-        },
+        Err(error) => {
+            return ToolResult {
+                success: false,
+                result: None,
+                error: Some(format!(
+                    "Secret-property configuration is unavailable: {error}"
+                )),
+                concept: None,
+            }
+        }
     }
 
     let page = args
@@ -650,14 +666,20 @@ fn describe_individual_property_page(conn: &Connection, args: &Value) -> ToolRes
         return internal_property_unavailable();
     }
     match crate::core_ontology::property_configuration::secret_property_iris(conn) {
-        Ok(properties) if properties.contains(property_iri) => return secret_property_unavailable(),
+        Ok(properties) if properties.contains(property_iri) => {
+            return secret_property_unavailable()
+        }
         Ok(_) => {}
-        Err(error) => return ToolResult {
-            success: false,
-            result: None,
-            error: Some(format!("Secret-property configuration is unavailable: {error}")),
-            concept: None,
-        },
+        Err(error) => {
+            return ToolResult {
+                success: false,
+                result: None,
+                error: Some(format!(
+                    "Secret-property configuration is unavailable: {error}"
+                )),
+                concept: None,
+            }
+        }
     }
     if args.get("iris").is_some_and(|value| !value.is_null()) {
         return ToolResult {
@@ -818,7 +840,8 @@ fn describe_individual_one(conn: &Connection, args: &Value) -> ToolResult {
     match (|| {
         let snapshot_tx =
             crate::owl::current_snapshot_tx(conn).map_err(crate::owl::OwlError::DatabaseError)?;
-        let secret_properties = crate::core_ontology::property_configuration::secret_property_iris(conn)?;
+        let secret_properties =
+            crate::core_ontology::property_configuration::secret_property_iris(conn)?;
         const PROPERTY_PAGE_SIZE: usize = 5;
 
         let individual = Individual::get_with_property_page(
@@ -995,10 +1018,10 @@ fn describe_individual_one(conn: &Connection, args: &Value) -> ToolResult {
 
         if include_retracted {
             let retracted_triples = Individual::get_retracted_properties(conn, iri)?;
-            for triple in retracted_triples
-                .iter()
-                .filter(|triple| !is_internal_payload_property(&triple.predicate) && !secret_properties.contains(&triple.predicate))
-            {
+            for triple in retracted_triples.iter().filter(|triple| {
+                !is_internal_payload_property(&triple.predicate)
+                    && !secret_properties.contains(&triple.predicate)
+            }) {
                 properties.push(serde_json::json!({
                     "property": triple.predicate,
                     "values": [describe_object_value(&triple.object)],
@@ -2383,7 +2406,10 @@ mod property_page_tests {
                 "cursor": pagination["cursor"],
             }),
         );
-        assert!(!continuation.success, "secret continuation must be rejected");
+        assert!(
+            !continuation.success,
+            "secret continuation must be rejected"
+        );
         let result = read_property_page(
             &conn,
             &serde_json::json!({
@@ -2401,7 +2427,10 @@ mod property_page_tests {
                 "property_iri": "foundation:credentialValue",
             }),
         );
-        assert!(!always_secret.success, "credential value page must be rejected");
+        assert!(
+            !always_secret.success,
+            "credential value page must be rejected"
+        );
         store::assert_triples(
             &mut conn,
             &[Triple::new(
@@ -2432,7 +2461,10 @@ mod property_page_tests {
             &serde_json::json!({"query":"secret-value-0", "class_iri":"owl:Thing"}),
         );
         assert!(found.success, "{:?}", found.error);
-        assert!(found.result.unwrap()["entities"].as_array().unwrap().is_empty());
+        assert!(found.result.unwrap()["entities"]
+            .as_array()
+            .unwrap()
+            .is_empty());
         store::assert_triples(
             &mut conn,
             &[Triple::new(
@@ -2454,7 +2486,10 @@ mod property_page_tests {
                 "property_iri": "foundation:credentialValue",
             }),
         );
-        assert!(!credential.success, "malformed secret config must fail closed");
+        assert!(
+            !credential.success,
+            "malformed secret config must fail closed"
+        );
     }
 }
 

@@ -7,7 +7,10 @@ use engine::{enrich_from_triples, search_global, search_structured};
 pub(crate) struct GlobalTextCandidates(Option<Vec<String>>);
 
 fn search_tokens(query: &str) -> Vec<String> {
-    query.split_whitespace().map(|token| token.to_lowercase()).collect()
+    query
+        .split_whitespace()
+        .map(|token| token.to_lowercase())
+        .collect()
 }
 
 pub(crate) async fn prepare_global_text_candidates(
@@ -24,7 +27,9 @@ pub(crate) async fn prepare_global_text_candidates(
             &tokens.join(" "),
             engine::text_candidate_limit(limit, offset),
         ))
-    }).await.ok()
+    })
+    .await
+    .ok()
 }
 
 /// Rich search result for instances, including matched properties, concept type and status.
@@ -88,7 +93,8 @@ pub(crate) fn search_instances_with_candidates(
 
     let tokens = search_tokens(query);
 
-    let (mut results, _total) = search_with_candidates(conn, &tokens, None, None, None, false, limit, 0, candidates)?;
+    let (mut results, _total) =
+        search_with_candidates(conn, &tokens, None, None, None, false, limit, 0, candidates)?;
 
     if let Some(hit) = iri_hit {
         results.retain(|r| r.id != hit.id);
@@ -249,7 +255,17 @@ pub fn search(
     limit: usize,
     offset: usize,
 ) -> Result<(Vec<SearchResult>, usize)> {
-    search_with_candidates(conn, tokens, entity_type_filter, class_iri, filters, include_retracted, limit, offset, None)
+    search_with_candidates(
+        conn,
+        tokens,
+        entity_type_filter,
+        class_iri,
+        filters,
+        include_retracted,
+        limit,
+        offset,
+        None,
+    )
 }
 
 pub(crate) fn search_with_candidates(
@@ -264,9 +280,9 @@ pub(crate) fn search_with_candidates(
     candidates: Option<GlobalTextCandidates>,
 ) -> Result<(Vec<SearchResult>, usize)> {
     if filters.is_some_and(|filters| {
-        filters.iter().any(|(predicate, _, _)| {
-            super::whatsapp::is_internal_payload_property(predicate)
-        })
+        filters
+            .iter()
+            .any(|(predicate, _, _)| super::whatsapp::is_internal_payload_property(predicate))
     }) {
         return Err(crate::owl::OwlError::InvalidOperation(
             "Internal property is unavailable as a search filter".into(),
@@ -291,7 +307,15 @@ pub(crate) fn search_with_candidates(
             offset,
         )
     } else {
-        search_global(conn, tokens, entity_type_filter, class_iri, limit, offset, candidates)
+        search_global(
+            conn,
+            tokens,
+            entity_type_filter,
+            class_iri,
+            limit,
+            offset,
+            candidates,
+        )
     };
     let elapsed = t0.elapsed().as_millis();
     crate::commands::log_backend(
@@ -316,35 +340,75 @@ mod class_browse_tests {
         let mut conn = setup_test_db();
         let iri = |value: &str| Object::Iri(value.into());
         let literal = |value: &str| Object::Literal {
-            value: value.into(), datatype: Some("xsd:string".into()), language: None,
+            value: value.into(),
+            datatype: Some("xsd:string".into()),
+            language: None,
         };
-        store::assert_triples(&mut conn, &[
-            Triple::new("test:Target", "rdf:type", iri("owl:Class")),
-            Triple::new("test:Empty", "rdf:type", iri("owl:Class")),
-            Triple::new("test:A", "rdf:type", iri("test:Target")),
-            Triple::new("test:A", "rdfs:label", literal("A")),
-            Triple::new("test:B", "rdf:type", iri("test:Target")),
-            Triple::new("test:B", "rdfs:label", literal("B")),
-            Triple::new("test:Other", "rdf:type", iri("test:OtherClass")),
-            Triple::new("test:Other", "rdfs:label", literal("Other")),
-        ], "class-browse-test").unwrap();
-        let response = crate::ai::functions::individual::search(&conn, &serde_json::json!({
+        store::assert_triples(
+            &mut conn,
+            &[
+                Triple::new("test:Target", "rdf:type", iri("owl:Class")),
+                Triple::new("test:Empty", "rdf:type", iri("owl:Class")),
+                Triple::new("test:A", "rdf:type", iri("test:Target")),
+                Triple::new("test:A", "rdfs:label", literal("A")),
+                Triple::new("test:B", "rdf:type", iri("test:Target")),
+                Triple::new("test:B", "rdfs:label", literal("B")),
+                Triple::new("test:Other", "rdf:type", iri("test:OtherClass")),
+                Triple::new("test:Other", "rdfs:label", literal("Other")),
+            ],
+            "class-browse-test",
+        )
+        .unwrap();
+        let response = crate::ai::functions::individual::search(
+            &conn,
+            &serde_json::json!({
             "class_iri": "test:Target", "query": "", "filters": [],
             "type": "individual", "limit": 1, "offset": 1
-        }));
+            }),
+        );
         assert!(response.success, "{:?}", response.error);
         let payload = response.result.unwrap();
         assert_eq!(payload["total"], 2);
         assert_eq!(payload["entities"][0]["id"], "test:B");
         let empty = Vec::new();
-        let (results, total) = super::search(&conn, &[], Some("individual"), Some("test:Target"), Some(&empty), false, 1, 1).unwrap();
+        let (results, total) = super::search(
+            &conn,
+            &[],
+            Some("individual"),
+            Some("test:Target"),
+            Some(&empty),
+            false,
+            1,
+            1,
+        )
+        .unwrap();
         assert_eq!(total, 2);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].id, "test:B");
-        let (_, total) = super::search(&conn, &[], Some("individual"), Some("test:Empty"), Some(&empty), false, 10, 0).unwrap();
+        let (_, total) = super::search(
+            &conn,
+            &[],
+            Some("individual"),
+            Some("test:Empty"),
+            Some(&empty),
+            false,
+            10,
+            0,
+        )
+        .unwrap();
         assert_eq!(total, 0);
         let filters = [("rdfs:label".into(), "A".into(), "=".into())];
-        let (results, total) = super::search(&conn, &[], Some("individual"), Some("test:Target"), Some(&filters), false, 10, 0).unwrap();
+        let (results, total) = super::search(
+            &conn,
+            &[],
+            Some("individual"),
+            Some("test:Target"),
+            Some(&filters),
+            false,
+            10,
+            0,
+        )
+        .unwrap();
         assert_eq!(total, 1);
         assert_eq!(results[0].id, "test:A");
     }
@@ -357,35 +421,81 @@ mod secret_index_tests {
         const CHILD: &str = "FOUNDATION_SECRET_INDEX_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", concat!(module_path!(), "::search_matches_secret_literals_without_echoing_them")
-                    .split_once("::").unwrap().1, "--nocapture"])
+                .args([
+                    "--exact",
+                    concat!(
+                        module_path!(),
+                        "::search_matches_secret_literals_without_echoing_them"
+                    )
+                    .split_once("::")
+                    .unwrap()
+                    .1,
+                    "--nocapture",
+                ])
                 .env(CHILD, "1")
                 .output()
                 .unwrap();
-            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
             return;
         }
         use crate::core_ontology::whatsapp::PROTOCOL_PAYLOAD_PROPERTY;
         use crate::eavto::{store, test_helpers::setup_test_db, Object, Triple};
         let mut conn = setup_test_db();
-        let literal = |value: &str| Object::Literal { value: value.into(), datatype: None, language: None };
-        store::assert_triples(&mut conn, &[
-            Triple::new("test:private", "foundation:isSecret", Object::Boolean(true)),
-            Triple::new("test:item", "rdfs:label", literal("ordinary label")),
-            Triple::new("test:item", "test:private", literal("sensitiveuniqueword")),
-            Triple::new("test:item", "foundation:credentialValue", literal("credentialuniqueword")),
-            Triple::new("test:item", "foundation:fileProtectionCursor", literal("privatecursoruniqueword")),
-            Triple::new("test:item", PROTOCOL_PAYLOAD_PROPERTY, literal("protocoluniqueword")),
-        ], "test").unwrap();
+        let literal = |value: &str| Object::Literal {
+            value: value.into(),
+            datatype: None,
+            language: None,
+        };
+        store::assert_triples(
+            &mut conn,
+            &[
+                Triple::new("test:private", "foundation:isSecret", Object::Boolean(true)),
+                Triple::new("test:item", "rdfs:label", literal("ordinary label")),
+                Triple::new("test:item", "test:private", literal("sensitiveuniqueword")),
+                Triple::new(
+                    "test:item",
+                    "foundation:credentialValue",
+                    literal("credentialuniqueword"),
+                ),
+                Triple::new(
+                    "test:item",
+                    "foundation:fileProtectionCursor",
+                    literal("privatecursoruniqueword"),
+                ),
+                Triple::new(
+                    "test:item",
+                    PROTOCOL_PAYLOAD_PROPERTY,
+                    literal("protocoluniqueword"),
+                ),
+            ],
+            "test",
+        )
+        .unwrap();
 
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let assert_search_results = || {
             let internal_tokens = ["protocoluniqueword".into()];
-            let internal_filter = [(PROTOCOL_PAYLOAD_PROPERTY.into(), "protocoluniqueword".into(), "=".into())];
-            let (global, total) = super::search(&conn, &internal_tokens, None, None, None, false, 10, 0).unwrap();
+            let internal_filter = [(
+                PROTOCOL_PAYLOAD_PROPERTY.into(),
+                "protocoluniqueword".into(),
+                "=".into(),
+            )];
+            let (global, total) =
+                super::search(&conn, &internal_tokens, None, None, None, false, 10, 0).unwrap();
             assert!(global.is_empty());
             assert_eq!(total, 0);
-            assert!(super::search(&conn, &[], None, None, Some(&internal_filter), false, 10, 0).is_err());
+            assert!(
+                super::search(&conn, &[], None, None, Some(&internal_filter), false, 10, 0)
+                    .is_err()
+            );
             for (predicate, term) in [
                 ("test:private", "sensitiveuniqueword"),
                 ("foundation:credentialValue", "credentialuniqueword"),
@@ -393,20 +503,32 @@ mod secret_index_tests {
             ] {
                 let tokens = [term.to_string()];
                 let filters = [(predicate.to_string(), term.to_string(), "=".to_string())];
-                let (global, _) = super::search(&conn, &tokens, None, None, None, false, 10, 0).unwrap();
-                let (structured, _) = super::search(&conn, &tokens, None, None, Some(&filters), false, 10, 0).unwrap();
+                let (global, _) =
+                    super::search(&conn, &tokens, None, None, None, false, 10, 0).unwrap();
+                let (structured, _) =
+                    super::search(&conn, &tokens, None, None, Some(&filters), false, 10, 0)
+                        .unwrap();
                 let local = super::search_instances(&conn, term, 10).unwrap();
                 let tool = crate::ai::functions::individual::search;
                 let args = serde_json::json!({"query": term, "limit": 10});
-                let prepared = runtime.block_on(crate::ai::functions::individual::prepare_search_candidates(&args));
+                let prepared = runtime.block_on(
+                    crate::ai::functions::individual::prepare_search_candidates(&args),
+                );
                 assert!(prepared.is_some());
-                let scheduled = crate::ai::functions::individual::search_with_candidates(&conn, &args, prepared);
-                assert_eq!(serde_json::to_value(scheduled).unwrap(), serde_json::to_value(tool(&conn, &args)).unwrap());
+                let scheduled = crate::ai::functions::individual::search_with_candidates(
+                    &conn, &args, prepared,
+                );
+                assert_eq!(
+                    serde_json::to_value(scheduled).unwrap(),
+                    serde_json::to_value(tool(&conn, &args)).unwrap()
+                );
                 for results in [global, structured, local] {
                     assert_eq!(results.len(), 1);
                     assert_eq!(results[0].id, "test:item");
                     assert_eq!(results[0].label, "ordinary label");
-                    assert!(results[0].matched_properties.contains(&serde_json::json!({"detail_iri": predicate})));
+                    assert!(results[0]
+                        .matched_properties
+                        .contains(&serde_json::json!({"detail_iri": predicate})));
                     assert!(!serde_json::to_string(&results).unwrap().contains(term));
                 }
             }
@@ -418,7 +540,10 @@ mod secret_index_tests {
         let directory = tempfile::tempdir().unwrap();
         foundation_core::search::init(directory.path(), &conn);
         assert!(foundation_core::search::is_initialized());
-        assert_eq!(foundation_core::search::search("credentialuniqueword", None, 10), vec!["test:item"]);
+        assert_eq!(
+            foundation_core::search::search("credentialuniqueword", None, 10),
+            vec!["test:item"]
+        );
         assert_search_results();
     }
 }
