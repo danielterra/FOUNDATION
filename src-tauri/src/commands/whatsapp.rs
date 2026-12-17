@@ -8670,6 +8670,8 @@ impl WhatsAppService {
         self.connect_locked(app, executor, "connecting").await
     }
 
+    // @story foundation:UserStory_1794857495179
+    // @ac foundation:AcceptanceCriterion_1794898585915
     async fn connect_locked(
         &self,
         app: AppHandle,
@@ -8748,7 +8750,7 @@ impl WhatsAppService {
             history_cache_config.msg_secret_policy,
         );
         #[cfg(feature = "paired-journal-pilot")]
-        let (backend, paired_account) = match backend.with_paired_journal_scope().await {
+        let (backend, pending_journal_scope) = match backend.with_paired_journal_scope().await {
             Ok(bound) => bound,
             Err(error) => {
                 self.connecting.store(false, Ordering::Release);
@@ -8776,7 +8778,7 @@ impl WhatsAppService {
             self.raw_transform_wake.clone(),
         );
         #[cfg(feature = "paired-journal-pilot")]
-        let official_capture = official_capture.with_expected_account(paired_account);
+        let official_capture = official_capture.with_pending_journal_scope(pending_journal_scope);
         let official_capture = Arc::new(official_capture);
         let event_official_capture = official_capture.clone();
         let bot = Bot::builder()
@@ -8812,7 +8814,15 @@ impl WhatsAppService {
                 let event_raw_wake = event_raw_wake.clone();
                 let event_attempt_id = event_attempt_id.clone();
                 async move {
-                    official_capture.observe_authenticated_client(&client);
+                    let account_binding = official_capture.observe_authenticated_client(&client);
+                    if let Err(error) = account_binding {
+                        if matches!(&*event, Event::Connected(_)) {
+                            crate::commands::log_backend(
+                                "error",
+                                &format!("[whatsapp] authenticated journal binding failed: {error}"),
+                            );
+                        }
+                    }
                     match &*event {
                         #[cfg(any())]
                         Event::CriticalSyncProgress(progress) => {
@@ -9117,7 +9127,13 @@ impl WhatsAppService {
                     }
                 }
             })
-            .build().await.map_err(|_| "Não foi possível preparar o cliente WhatsApp Web".to_string());
+            .build().await.map_err(|error| {
+                crate::commands::log_backend(
+                    "error",
+                    &format!("[whatsapp] client builder failed: {error}"),
+                );
+                "Não foi possível preparar o cliente WhatsApp Web".to_string()
+            });
 
         let bot = match bot {
             Ok(bot) => bot,

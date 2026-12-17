@@ -3,6 +3,7 @@ members = ["."]
 resolver = "2"
 
 [features]
+default = ["paired-journal-pilot"]
 synthetic-harness = []
 paired-journal-pilot = []
 

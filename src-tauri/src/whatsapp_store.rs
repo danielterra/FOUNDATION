@@ -14759,21 +14759,154 @@ pub(crate) async fn persist_verified_history_secret(
 pub struct OntologyWhatsAppBackend {
     executor: DbExecutor,
     secret_policy: Option<whatsapp_rust::cache_config::MsgSecretPolicy>,
-    #[cfg(any(feature = "synthetic-harness", feature = "paired-journal-pilot"))]
+    #[cfg(feature = "synthetic-harness")]
     synthetic_journal_scope: Option<String>,
+    #[cfg(feature = "paired-journal-pilot")]
+    paired_journal_scope: Option<PendingJournalScope>,
 }
 
 #[cfg(feature = "paired-journal-pilot")]
-fn paired_journal_scope_for_device(device: &whatsapp_rust::wacore::store::Device) -> Option<String> {
-    let account = device.pn.clone().and_then(crate::commands::whatsapp::normalized_phone_from_pn_jid)?;
-    let public_key = device.identity_key.public_key.public_key_bytes();
+#[derive(Clone)]
+pub(crate) struct PendingJournalScope {
+    identity_public_key: Option<Vec<u8>>,
+    state: std::sync::Arc<std::sync::RwLock<PendingJournalScopeState>>,
+}
+
+#[cfg(feature = "paired-journal-pilot")]
+#[derive(Clone)]
+struct PendingJournalScopeState {
+    account: Option<String>,
+    scope: String,
+    fixed: bool,
+}
+
+#[cfg(feature = "paired-journal-pilot")]
+impl PendingJournalScope {
+    fn for_device(device: &whatsapp_rust::wacore::store::Device) -> Self {
+        let identity_public_key = device
+            .identity_key
+            .public_key
+            .public_key_bytes()
+            .to_vec();
+        let account = device
+            .pn
+            .clone()
+            .and_then(crate::commands::whatsapp::normalized_phone_from_pn_jid);
+        let scope = account
+            .as_deref()
+            .map(|account| paired_journal_scope_for_account(account, &identity_public_key))
+            .unwrap_or_else(|| bootstrap_journal_scope(&identity_public_key));
+
+        Self {
+            identity_public_key: Some(identity_public_key),
+            state: std::sync::Arc::new(std::sync::RwLock::new(
+                PendingJournalScopeState {
+                    account,
+                    scope,
+                    fixed: false,
+                },
+            )),
+        }
+    }
+
+    #[cfg(feature = "synthetic-harness")]
+    fn fixed(scope: String) -> Self {
+        Self {
+            identity_public_key: None,
+            state: std::sync::Arc::new(std::sync::RwLock::new(
+                PendingJournalScopeState {
+                    account: None,
+                    scope,
+                    fixed: true,
+                },
+            )),
+        }
+    }
+
+    pub(crate) fn account(&self) -> Option<String> {
+        self.state
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .account
+            .clone()
+    }
+
+    pub(crate) fn current_scope(&self) -> String {
+        self.state
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .scope
+            .clone()
+    }
+
+    fn is_fixed(&self) -> bool {
+        self.state
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .fixed
+    }
+
+    pub(crate) fn bind_account(&self, account: &str) -> Result<(), String> {
+        let Some(identity_public_key) = self.identity_public_key.as_deref() else {
+            return if self.is_fixed() {
+                Ok(())
+            } else {
+                Err("WhatsApp journal identity is unavailable".into())
+            };
+        };
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        match state.account.as_deref() {
+            Some(current) if current != account => {
+                Err("Authenticated WhatsApp account changed".into())
+            }
+            Some(_) => Ok(()),
+            None => {
+                state.scope = paired_journal_scope_for_account(account, identity_public_key);
+                state.account = Some(account.to_owned());
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(feature = "paired-journal-pilot")]
+fn paired_journal_scope_for_account(account: &str, public_key: &[u8]) -> String {
     let mut hash = Sha256::new();
     hash.update(b"foundation-whatsapp-paired-journal-v1\0");
     hash.update((account.len() as u64).to_be_bytes());
     hash.update(account.as_bytes());
     hash.update((public_key.len() as u64).to_be_bytes());
     hash.update(public_key);
-    Some(format!("paired-journal:{}", hex::encode(hash.finalize())))
+    format!("paired-journal:{}", hex::encode(hash.finalize()))
+}
+
+#[cfg(feature = "paired-journal-pilot")]
+fn bootstrap_journal_scope(public_key: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"foundation-whatsapp-unpaired-journal-probe-v1\0");
+    hash.update((public_key.len() as u64).to_be_bytes());
+    hash.update(public_key);
+    format!("paired-journal-bootstrap:{}", hex::encode(hash.finalize()))
+}
+
+#[cfg(feature = "paired-journal-pilot")]
+fn is_sdk_durability_probe_id(id: &str) -> bool {
+    let Some(body) = id
+        .strip_prefix("__wa_durability_probe_")
+        .and_then(|body| body.strip_suffix("__"))
+    else {
+        return false;
+    };
+    let Some((nonce, sequence)) = body.split_once('_') else {
+        return false;
+    };
+    !nonce.is_empty()
+        && nonce.bytes().all(|byte| byte.is_ascii_digit())
+        && !sequence.is_empty()
+        && sequence.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 #[cfg(any())]
@@ -15838,8 +15971,10 @@ impl OntologyWhatsAppBackend {
         Self {
             executor,
             secret_policy: None,
-            #[cfg(any(feature = "synthetic-harness", feature = "paired-journal-pilot"))]
+            #[cfg(feature = "synthetic-harness")]
             synthetic_journal_scope: None,
+            #[cfg(feature = "paired-journal-pilot")]
+            paired_journal_scope: None,
         }
     }
 
@@ -15850,40 +15985,128 @@ impl OntologyWhatsAppBackend {
         Self {
             executor,
             secret_policy: Some(policy),
-            #[cfg(any(feature = "synthetic-harness", feature = "paired-journal-pilot"))]
+            #[cfg(feature = "synthetic-harness")]
             synthetic_journal_scope: None,
+            #[cfg(feature = "paired-journal-pilot")]
+            paired_journal_scope: None,
         }
     }
 
-    /// Synthetic fixture only: production scope binding is not implemented.
+    /// Synthetic fixture only; production uses the device and authenticated account.
     #[cfg(feature = "synthetic-harness")]
     pub fn synthetic_with_journal_scope(mut self, scope: String) -> Result<Self, String> {
         if scope.is_empty() || scope.len() > 1024 { return Err("invalid synthetic scope".into()); }
-        self.synthetic_journal_scope = Some(scope);
+        self.synthetic_journal_scope = Some(scope.clone());
+        #[cfg(feature = "paired-journal-pilot")]
+        {
+            self.paired_journal_scope = Some(PendingJournalScope::fixed(scope));
+        }
         Ok(self)
     }
 
-    /// Bind the pilot journal once to the previously paired device and account.
-    /// Never derive it from inbound message contents or log its components.
+    // @story foundation:UserStory_1794857495179
+    // @ac foundation:AcceptanceCriterion_1794898585915
     #[cfg(feature = "paired-journal-pilot")]
-    pub(crate) async fn with_paired_journal_scope(mut self) -> Result<(Self, String), String> {
-        let device = <Self as DeviceStore>::load(&self).await
-            .map_err(|_| "Paired WhatsApp device unavailable".to_string())?
-            .ok_or("Paired WhatsApp device unavailable")?;
-        let account = device.pn.clone()
-            .and_then(crate::commands::whatsapp::normalized_phone_from_pn_jid)
-            .ok_or("Paired WhatsApp account unavailable")?;
-        let scope = paired_journal_scope_for_device(&device).ok_or("Paired WhatsApp account unavailable")?;
-        self.synthetic_journal_scope = Some(scope);
-        Ok((self, account))
+    async fn pending_journal_scope_for(
+        &self,
+        id: &str,
+    ) -> WaResult<String> {
+        let scope = self
+            .paired_journal_scope
+            .as_ref()
+            .ok_or_else(synthetic_pending_error)?;
+        if scope.is_fixed() || scope.account().is_some() {
+            return Ok(scope.current_scope());
+        }
+        if is_sdk_durability_probe_id(id) {
+            return Ok(scope.current_scope());
+        }
+
+        let account = <Self as DeviceStore>::load(self)
+            .await?
+            .and_then(|device| device.pn)
+            .and_then(crate::commands::whatsapp::normalized_phone_from_pn_jid);
+        if let Some(account) = account {
+            scope.bind_account(&account).map_err(|_| synthetic_pending_error())?;
+            return Ok(scope.current_scope());
+        }
+        if scope.account().is_some() {
+            return Ok(scope.current_scope());
+        }
+        Err(synthetic_pending_error())
+    }
+
+    #[cfg(all(feature = "synthetic-harness", not(feature = "paired-journal-pilot")))]
+    async fn pending_journal_scope_for(
+        &self,
+        _id: &str,
+    ) -> WaResult<String> {
+        self.synthetic_journal_scope
+            .clone()
+            .ok_or_else(synthetic_pending_error)
+    }
+
+    /// Persist the device identity before pairing and bind its journal after authentication.
+    // @story foundation:UserStory_1794857495179
+    // @ac foundation:AcceptanceCriterion_1794898585915
+    #[cfg(feature = "paired-journal-pilot")]
+    pub(crate) async fn with_paired_journal_scope(
+        mut self,
+    ) -> Result<(Self, PendingJournalScope), String> {
+        let device = match <Self as DeviceStore>::load(&self)
+            .await
+            .map_err(|error| format!("WhatsApp device lookup failed: {error}"))?
+        {
+            Some(device) => device,
+            None => {
+                let device = whatsapp_rust::wacore::store::Device::new();
+                let persisted_device = device.clone();
+                self.executor
+                    .write(move |conn| {
+                        crate::owl::with_transaction(conn, |conn| {
+                            if Self::current::<i32>(conn, "device_id", "active")?.is_some()
+                                || Self::current::<whatsapp_rust::wacore::store::Device>(
+                                    conn,
+                                    "device",
+                                    "active",
+                                )?
+                                .is_some()
+                            {
+                                return Err(
+                                    "WhatsApp device record is incomplete; refusing to replace the saved pairing"
+                                        .into(),
+                                );
+                            }
+                            Self::write_batch(
+                                conn,
+                                "device_id",
+                                &[("active".to_string(), 1i32)],
+                            )?;
+                            Self::write_batch(
+                                conn,
+                                "device",
+                                &[("active".to_string(), persisted_device)],
+                            )?;
+                            Ok(String::new())
+                        })
+                    })
+                    .await
+                    .map_err(|error| {
+                        format!("WhatsApp device initialization failed: {error}")
+                    })?;
+                device
+            }
+        };
+        let scope = PendingJournalScope::for_device(&device);
+        self.paired_journal_scope = Some(scope.clone());
+        Ok((self, scope))
     }
 
     #[cfg(any(feature = "synthetic-harness", feature = "paired-journal-pilot"))]
     async fn synthetic_pending_snapshot(
-        &self, chat: String, sender: String, id: String, max_bytes: usize,
+        &self, scope: String, chat: String, sender: String, id: String, max_bytes: usize,
         lease: whatsapp_rust::wacore::store::traits::PendingInboundLease,
     ) -> Result<(crate::whatsapp_pending_index::PendingMetadataSnapshot, Option<whatsapp_rust::wacore::store::traits::PendingInboundRecord>), String> {
-        let scope = self.synthetic_journal_scope.clone().ok_or("pending scope unavailable")?;
         let read_lease = lease.clone();
         let metadata = self.executor.read(move |conn| {
             let _lease = read_lease;
@@ -31027,7 +31250,8 @@ impl ProtocolStore for OntologyWhatsAppBackend {
         &self, key: PendingInboundKey<'_>, max_bytes: usize,
         lease: whatsapp_rust::wacore::store::traits::PendingInboundLease,
     ) -> WaResult<Option<whatsapp_rust::wacore::store::traits::PendingInboundRecord>> {
-        self.synthetic_pending_snapshot(key.chat.to_owned(), key.sender.to_owned(), key.id.to_owned(), max_bytes, lease)
+        let scope = self.pending_journal_scope_for(key.id).await?;
+        self.synthetic_pending_snapshot(scope, key.chat.to_owned(), key.sender.to_owned(), key.id.to_owned(), max_bytes, lease)
             .await.map(|(_, record)| record).map_err(|_| synthetic_pending_error())
     }
 
@@ -31036,7 +31260,7 @@ impl ProtocolStore for OntologyWhatsAppBackend {
         &self, key: PendingInboundKey<'_>, max_bytes: usize,
         lease: whatsapp_rust::wacore::store::traits::PendingInboundLease,
     ) -> WaResult<Option<(String, whatsapp_rust::wacore::store::traits::PendingInboundRecord)>> {
-        let scope = self.synthetic_journal_scope.clone().ok_or_else(synthetic_pending_error)?;
+        let scope = self.pending_journal_scope_for(key.id).await?;
         synthetic_read_pending_file(self.executor.clone(), scope, key.chat.to_owned(), key.sender.to_owned(), key.id.to_owned(), max_bytes, lease, true)
             .await.map_err(|_| synthetic_pending_error())
     }
@@ -31047,20 +31271,20 @@ impl ProtocolStore for OntologyWhatsAppBackend {
         replacement: whatsapp_rust::wacore::store::traits::PendingInboundPayload, max_bytes: usize,
     ) -> WaResult<whatsapp_rust::wacore::store::traits::PendingInboundMutation> {
         use whatsapp_rust::wacore::store::traits::{PendingInboundMutation, PendingInboundRevision};
-        let scope = self.synthetic_journal_scope.clone().ok_or_else(synthetic_pending_error)?;
+        let scope = self.pending_journal_scope_for(key.id).await?;
         let lease = replacement.lease();
         let replacement_revision = replacement.revision();
-        let (metadata, current) = self.synthetic_pending_snapshot(key.chat.to_owned(), key.sender.to_owned(), key.id.to_owned(), max_bytes, lease.clone())
+        let (metadata, current) = self.synthetic_pending_snapshot(scope.clone(), key.chat.to_owned(), key.sender.to_owned(), key.id.to_owned(), max_bytes, lease.clone())
             .await.map_err(|_| synthetic_pending_error())?;
         let actual = current.as_ref().map(|r| r.revision()).unwrap_or(PendingInboundRevision::missing());
         if actual != expected {
             return Ok(if actual == replacement_revision { PendingInboundMutation::Applied } else { PendingInboundMutation::Conflict });
         }
         if actual == replacement_revision { return Ok(PendingInboundMutation::Applied); }
-        let applied = synthetic_stage_and_put_pending(self.executor.clone(), scope, key.chat.to_owned(), key.sender.to_owned(), key.id.to_owned(),
+        let applied = synthetic_stage_and_put_pending(self.executor.clone(), scope.clone(), key.chat.to_owned(), key.sender.to_owned(), key.id.to_owned(),
             metadata.group_revision, metadata.row_revision, replacement, max_bytes, None).await.map_err(|_| synthetic_pending_error())?;
         if applied { return Ok(PendingInboundMutation::Applied); }
-        let (_, current) = self.synthetic_pending_snapshot(key.chat.to_owned(), key.sender.to_owned(), key.id.to_owned(), max_bytes, lease)
+        let (_, current) = self.synthetic_pending_snapshot(scope, key.chat.to_owned(), key.sender.to_owned(), key.id.to_owned(), max_bytes, lease)
             .await.map_err(|_| synthetic_pending_error())?;
         Ok(if current.as_ref().is_some_and(|r| r.revision() == replacement_revision) { PendingInboundMutation::Applied } else { PendingInboundMutation::Conflict })
     }
@@ -31071,8 +31295,8 @@ impl ProtocolStore for OntologyWhatsAppBackend {
         max_bytes: usize, lease: whatsapp_rust::wacore::store::traits::PendingInboundLease,
     ) -> WaResult<whatsapp_rust::wacore::store::traits::PendingInboundMutation> {
         use whatsapp_rust::wacore::store::traits::{PendingInboundMutation, PendingInboundRevision};
-        let scope = self.synthetic_journal_scope.clone().ok_or_else(synthetic_pending_error)?;
-        let (metadata, current) = self.synthetic_pending_snapshot(key.chat.to_owned(), key.sender.to_owned(), key.id.to_owned(), max_bytes, lease.clone())
+        let scope = self.pending_journal_scope_for(key.id).await?;
+        let (metadata, current) = self.synthetic_pending_snapshot(scope.clone(), key.chat.to_owned(), key.sender.to_owned(), key.id.to_owned(), max_bytes, lease.clone())
             .await.map_err(|_| synthetic_pending_error())?;
         let actual = current.as_ref().map(|r| r.revision()).unwrap_or(PendingInboundRevision::missing());
         if actual != expected { return Ok(PendingInboundMutation::Conflict); }
@@ -31425,6 +31649,98 @@ mod tests {
             whatsapp_rust::cache_config::MsgSecretPolicy::Managed,
         )
     }
+
+    #[cfg(feature = "paired-journal-pilot")]
+    #[tokio::test]
+    async fn first_pair_journal_allows_only_the_sdk_probe_until_account_binding() {
+        use whatsapp_rust::wacore::store::traits::{PendingInboundKey, PendingInboundLease};
+
+        let (_directory, path) = fixture_path();
+        let backend = configured_test_backend(fixture_executor(&path));
+        let (backend, scope) = backend.with_paired_journal_scope().await.unwrap();
+        let bootstrap_scope = scope.current_scope();
+        assert!(scope.account().is_none());
+        assert!(bootstrap_scope.starts_with("paired-journal-bootstrap:"));
+
+        let lease = || PendingInboundLease::new(std::sync::Arc::new(()));
+        let probe_id = "__wa_durability_probe_123_0__";
+        assert!(backend
+            .read_pending_inbound_bounded(
+                PendingInboundKey {
+                    chat: "probe@s.whatsapp.net",
+                    sender: "probe@s.whatsapp.net",
+                    id: probe_id,
+                },
+                128,
+                lease(),
+            )
+            .await
+            .unwrap()
+            .is_none());
+
+        assert!(backend
+            .read_pending_inbound_bounded(
+                PendingInboundKey {
+                    chat: "chat@s.whatsapp.net",
+                    sender: "sender@s.whatsapp.net",
+                    id: "__wa_durability_probe_fake__",
+                },
+                128,
+                lease(),
+            )
+            .await
+            .is_err());
+        assert!(backend
+            .read_pending_inbound_bounded(
+                PendingInboundKey {
+                    chat: "chat@s.whatsapp.net",
+                    sender: "sender@s.whatsapp.net",
+                    id: "unpaired-message",
+                },
+                128,
+                lease(),
+            )
+            .await
+            .is_err());
+
+        scope.bind_account("15551234567").unwrap();
+        assert_eq!(scope.account().as_deref(), Some("15551234567"));
+        assert_ne!(scope.current_scope(), bootstrap_scope);
+        let authenticated_scope = scope.current_scope();
+        assert!(scope.bind_account("15557654321").is_err());
+        assert_eq!(scope.current_scope(), authenticated_scope);
+        assert!(backend
+            .read_pending_inbound_bounded(
+                PendingInboundKey {
+                    chat: "chat@s.whatsapp.net",
+                    sender: "sender@s.whatsapp.net",
+                    id: "authenticated-message",
+                },
+                128,
+                lease(),
+            )
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[cfg(feature = "paired-journal-pilot")]
+    #[tokio::test]
+    async fn incomplete_saved_device_does_not_get_replaced_during_pairing() {
+        let (_directory, path) = fixture_path();
+        let backend = configured_test_backend(fixture_executor(&path));
+        <super::OntologyWhatsAppBackend as whatsapp_rust::wacore::store::traits::DeviceStore>::create(
+            &backend,
+        )
+        .await
+        .unwrap();
+
+        match backend.with_paired_journal_scope().await {
+            Err(error) => assert!(error.contains("refusing to replace the saved pairing")),
+            Ok(_) => panic!("incomplete saved device must not be overwritten"),
+        }
+    }
+
     #[tokio::test]
     async fn audio_sticker_parts_resume_without_losing_the_first_attachment() {
         let (directory, path) = fixture_path();

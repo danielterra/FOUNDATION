@@ -32,7 +32,7 @@ pub(crate) struct OfficialWhatsAppCapture {
     worker_wake: Arc<tokio::sync::Notify>,
     authenticated_account: Arc<std::sync::RwLock<Option<String>>>,
     #[cfg(feature = "paired-journal-pilot")]
-    expected_account: Option<String>,
+    pending_journal_scope: Option<crate::whatsapp_store::PendingJournalScope>,
 }
 
 impl OfficialWhatsAppCapture {
@@ -42,38 +42,48 @@ impl OfficialWhatsAppCapture {
             worker_wake,
             authenticated_account: Arc::new(std::sync::RwLock::new(None)),
             #[cfg(feature = "paired-journal-pilot")]
-            expected_account: None,
+            pending_journal_scope: None,
         }
     }
 
     #[cfg(feature = "paired-journal-pilot")]
-    pub(crate) fn with_expected_account(mut self, account: String) -> Self {
-        self.expected_account = Some(account);
+    pub(crate) fn with_pending_journal_scope(
+        mut self,
+        scope: crate::whatsapp_store::PendingJournalScope,
+    ) -> Self {
+        self.pending_journal_scope = Some(scope);
         self
     }
 
-    pub(crate) fn observe_authenticated_client(&self, client: &Client) {
+    // @story foundation:UserStory_1794857495179
+    // @ac foundation:AcceptanceCriterion_1794898585915
+    pub(crate) fn observe_authenticated_client(&self, client: &Client) -> Result<(), String> {
         if let Some(account) = client
             .pn()
             .and_then(crate::commands::whatsapp::normalized_phone_from_pn_jid)
         {
             #[cfg(feature = "paired-journal-pilot")]
-            if self.expected_account.as_deref() != Some(account.as_str()) { return; }
+            if let Some(scope) = &self.pending_journal_scope {
+                scope.bind_account(&account)?;
+            }
             *self
                 .authenticated_account
                 .write()
                 .unwrap_or_else(|error| error.into_inner()) = Some(account);
         }
+        Ok(())
     }
 
+    // @story foundation:UserStory_1794857495179
+    // @ac foundation:AcceptanceCriterion_1794898585915
     async fn account_scope(&self, client: &Client) -> HookResult<String> {
         let account = client
             .pn()
             .and_then(crate::commands::whatsapp::normalized_phone_from_pn_jid)
             .ok_or_else(|| std::io::Error::other("Authenticated WhatsApp account unavailable"))?;
         #[cfg(feature = "paired-journal-pilot")]
-        if self.expected_account.as_deref() != Some(account.as_str()) {
-            return Err(std::io::Error::other("Authenticated WhatsApp account changed").into());
+        if let Some(scope) = &self.pending_journal_scope {
+            scope.bind_account(&account).map_err(std::io::Error::other)?;
         }
         *self
             .authenticated_account
