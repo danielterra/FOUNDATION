@@ -864,4 +864,29 @@ mod tests {
         assert_eq!(parsed.tool_calls[0].id, "call-1");
         assert_eq!(parsed.tool_calls[1].id, "call-2");
     }
+
+    #[test]
+    fn offline_replay_dispatches_duplicate_once_and_rejects_empty_arguments() {
+        use crate::ai::functions::{execute_read_only_tool, ToolCall as DispatchCall};
+        let mut conn = crate::eavto::test_helpers::setup_test_db();
+        crate::eavto::store::assert_triples(&mut conn, &[crate::eavto::Triple::new(
+            "foundation:Person", "rdf:type", crate::eavto::Object::Iri("owl:Thing".to_string()),
+        )], "widget-replay").unwrap();
+        let call = json!({"type":"function_call", "call_id":"call-1", "name":"describe_individual", "arguments":"{\"iris\":[\"foundation:Person\"],\"individual_iri\":null,\"property_iri\":null,\"snapshot_tx\":null,\"cursor\":null}"});
+        let parsed = OpenAIResponsesProvider::parse_completed(&json!({"output":[call.clone(), call]})).unwrap();
+        let mut dispatch_count = 0;
+        for tool in parsed.tool_calls {
+            dispatch_count += 1;
+            let result = execute_read_only_tool(&conn, &DispatchCall { name: tool.name, arguments: tool.input });
+            assert!(result.success, "{:?}", result.error);
+        }
+        assert_eq!(dispatch_count, 1);
+        let invalid = json!({"output":[{"type":"function_call", "call_id":"bad", "name":"describe_individual", "arguments":""}]});
+        let mut invalid_dispatches = 0;
+        if let Ok(response) = OpenAIResponsesProvider::parse_completed(&invalid) {
+            for _ in response.tool_calls { invalid_dispatches += 1; }
+        }
+        assert_eq!(invalid_dispatches, 0);
+        assert!(OpenAIResponsesProvider::parse_completed(&invalid).unwrap_err().contains("empty arguments"));
+    }
 }
