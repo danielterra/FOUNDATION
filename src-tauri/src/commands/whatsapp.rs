@@ -11868,6 +11868,13 @@ pub async fn whatsapp__cancel_connect_attempt(
     .map_err(|error| error.to_string())
 }
 
+#[cfg(test)]
+pub(crate) fn normalize_live_message_for_test(
+    inbound: &whatsapp_rust::wacore::types::events::InboundMessage,
+) -> Option<IncomingWhatsAppMessage> {
+    normalize_live_message(inbound)
+}
+
 fn normalize_live_message(
     inbound: &whatsapp_rust::wacore::types::events::InboundMessage,
 ) -> Option<IncomingWhatsAppMessage> {

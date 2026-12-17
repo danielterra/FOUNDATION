@@ -38853,6 +38853,192 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verified_raw_retry_preserves_single_materialization() {
+        use std::io::Write;
+        use std::sync::Arc;
+        use whatsapp_rust::store::signal_overlay::{
+            SignalEnvelopeEncoding, SignalEnvelopeKind, SignalNotification, SignalOverlay,
+            SignalStanzaIdentity, UninterpretedStanzaLease,
+        };
+        use whatsapp_rust::types::durability_hook::ReplayDomainContext;
+        use whatsapp_rust::wacore::messages::MessageUtils;
+        use whatsapp_rust::waproto::{
+            buffa::{Message as _, MessageField},
+            whatsapp as wa,
+        };
+
+        let (directory, path) = fixture_path();
+        let executor = fixture_executor(&path);
+        executor
+            .write(|conn| {
+                crate::core_ontology::whatsapp::ensure_session(conn)?;
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
+        let backend = Arc::new(configured_test_backend(executor.clone()));
+        let account = "+15551234567";
+        let chat = "15557654321@s.whatsapp.net";
+        let mut device = whatsapp_rust::wacore::store::Device::new();
+        device.pn = Some("15551234567@s.whatsapp.net".parse().unwrap());
+        DeviceStore::save(&*backend, &device).await.unwrap();
+        let bot = whatsapp_rust::prelude::Bot::builder()
+            .with_backend_arc(backend.clone())
+            .build()
+            .await
+            .unwrap();
+        let client = bot.client();
+        let scope = ensure_whatsapp_import_scope(&executor, account)
+            .await
+            .unwrap();
+        let dir = directory.path().join("live-raw");
+        let stage = |id: &'static str, message: wa::Message| {
+            let backend = backend.clone();
+            let executor = executor.clone();
+            let scope = scope.clone();
+            let dir = dir.clone();
+            async move {
+                let stanza = fixture_signal_stanza(
+                    SignalStanzaIdentity {
+                        message_id: id.into(),
+                        chat: chat.into(),
+                        sender: chat.into(),
+                    },
+                    vec![("msg", bytes::Bytes::from_static(b"staged-ciphertext"))],
+                );
+                let receipt = backend
+                    .persist_uninterpreted_for_ack_at(stanza.clone(), dir.clone(), account.into())
+                    .await
+                    .unwrap();
+                receipt.validate().await.unwrap();
+                drop(receipt);
+                let queued = backend
+                    .live_raw_capture_page(scope.clone(), None, None, false)
+                    .await
+                    .unwrap()
+                    .0;
+                let key = atomic_stanza_key(&stanza.identity).unwrap();
+                let capture = stanza_record_iri(
+                    &key,
+                    &crate::files::sha256_hex(&stanza.node_bytes),
+                    Some(&scope),
+                );
+                assert!(queued.contains(&capture));
+                let fingerprint =
+                    whatsapp_rust::message::isolated_decrypt::retry_envelope_fingerprint(
+                        &stanza.node_bytes,
+                    )
+                    .unwrap();
+                let notification = SignalNotification {
+                    ordinal: 0,
+                    padding_version: 2,
+                    plaintext: bytes::Bytes::from(MessageUtils::encode_and_pad(&message)),
+                    kind: SignalEnvelopeKind::Message,
+                    enc_type: SignalEnvelopeEncoding::Session,
+                };
+                let delta =
+                    SignalOverlay::new(backend.signal_snapshot(Vec::new()).await.unwrap()).delta();
+                let jobs = backend
+                    .commit_inbound_stanza_versioned_at(
+                        delta,
+                        stanza.clone(),
+                        vec![notification],
+                        dir.clone(),
+                        Some(fingerprint),
+                    )
+                    .await
+                    .unwrap();
+                let job = jobs[0].clone();
+                let raw =
+                    persist_live_raw_event_at(&executor, job.clone(), scope.clone(), dir.clone())
+                        .await
+                        .unwrap();
+                let lease =
+                    UninterpretedStanzaLease::acquire(backend.clone(), stanza.clone()).unwrap();
+                let outputs = vec![LiveCaptureOutput {
+                    job: job.clone(),
+                    raw_event: raw.clone(),
+                    applied_group_distribution: false,
+                }];
+                backend
+                    .promote_live_signal_capture_at(
+                        capture.clone(),
+                        scope.clone(),
+                        &stanza,
+                        &lease,
+                        outputs.clone(),
+                        dir.clone(),
+                    )
+                    .await
+                    .unwrap();
+                backend
+                    .promote_live_signal_capture_at(
+                        capture.clone(),
+                        scope.clone(),
+                        &stanza,
+                        &lease,
+                        outputs,
+                        dir.clone(),
+                    )
+                    .await
+                    .unwrap();
+                backend
+                    .verify_uninterpreted_receipt_at(capture.clone(), scope.clone(), &stanza, &dir)
+                    .await
+                    .unwrap();
+                assert!(!backend
+                    .is_pending_scoped_raw_stanza(capture, scope)
+                    .await
+                    .unwrap());
+                (job, raw, lease)
+            }
+        };
+
+
+        let wire = wa::Message { conversation: Some("fixture".into()), ..Default::default() };
+        // Exercise the same metadata parser used by the library before the
+        // durability hook. Ciphertext/decryption remains a synthetic boundary.
+        let node = whatsapp_rust::NodeBuilder::new("message")
+            .attr("id", "fixture-retry")
+            .attr("from", chat)
+            .build();
+        let own = "15551234567@s.whatsapp.net".parse().unwrap();
+        let parsed = whatsapp_rust::wacore::messages::parse_message_info(
+            &node.as_node_ref(), &own, None
+        ).unwrap();
+        assert_eq!(parsed.id, "fixture-retry");
+        assert_eq!(parsed.source.chat.to_string(), chat);
+        assert_eq!(parsed.source.sender.to_string(), chat);
+        assert!(!parsed.source.is_from_me);
+        let (job, raw, lease) = stage("fixture-retry", wire.clone()).await;
+        let failed = verify_live_raw_set_at(&executor, vec![raw.clone()], "test:wrong-scope".into(), None, dir.clone()).await;
+        assert!(failed.is_err(), "verification must reject wrong scope");
+        let baseline = backend.gate_inbound_attempts_at(&client, &lease, crate::commands::whatsapp::live_transform::supports_text, dir.clone()).await.unwrap();
+        let inbound = whatsapp_rust::wacore::types::events::InboundMessage::builder()
+            .message(Arc::new(wire))
+            .info(Arc::new(parsed))
+            .build();
+        let mut message = crate::commands::whatsapp::normalize_live_message_for_test(&inbound).unwrap();
+        message.direction_observed = Some(message.sender_is_self);
+        assert_eq!(message.content, "fixture");
+        assert_eq!(message.conversation_key, chat);
+        let proof = verify_live_raw_set_at(&executor, vec![raw.clone()], scope.clone(), None, dir.clone()).await.unwrap();
+        persist_live_text_with_proof(&executor, raw.clone(), message, ReplayDomainContext {
+            job_iri: job.clone(), baseline, stanza: None
+        }, proof).await.unwrap();
+        assert!(backend.is_inbound_job_complete(job).await.unwrap());
+        let count = executor.read(|conn| {
+            crate::owl::Class::get_instances(conn, "foundation:WhatsAppMessage").map(|v| v.len()).map_err(|e| e.to_string())
+        }).await.unwrap();
+        let repeated = verify_live_raw_set_at(&executor, vec![raw], scope, None, dir).await;
+        assert!(repeated.is_ok(), "verified RAW remains readable after materialization");
+        let after = executor.read(|conn| {
+            crate::owl::Class::get_instances(conn, "foundation:WhatsAppMessage").map(|v| v.len()).map_err(|e| e.to_string())
+        }).await.unwrap();
+        assert_eq!((count, after), (1, 1), "verification retry must not create messages");
+    }
+
+    #[tokio::test]
     async fn live_raw_transform_promotes_staged_capture_and_links_text_and_reaction() {
         use std::io::Write;
         use std::sync::Arc;
