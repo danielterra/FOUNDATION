@@ -81,9 +81,15 @@ export type SemanticEntityAvatarState = {
 };
 
 export type ContextualGroupMemberName = { state: 'resolved' | 'absent' | 'ambiguous' | 'error'; label: string | null; readTx: number };
+export type OptimisticOutgoingMessage = { requestId: string; conversationIri: string; text: string; messageIri?: string; state: 'saving' | 'sending' };
 
 export type EntityBindingContext = {
   getSourceEntityIri?(): string;
+  getOptimisticOutgoingMessages?(conversationIri: string): OptimisticOutgoingMessage[];
+  startOptimisticOutgoingMessage?(message: OptimisticOutgoingMessage): void;
+  persistOptimisticOutgoingMessage?(requestId: string, messageIri: string): void;
+  failOptimisticOutgoingMessage?(requestId: string): void;
+  removeOptimisticOutgoingMessage?(requestId: string): void;
   get(propertyIri: string): BoundPropertyState | undefined;
   loadMore(propertyIri: string): void;
   retry(propertyIri: string): void;

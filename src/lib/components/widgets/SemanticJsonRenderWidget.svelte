@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount, setContext } from 'svelte';
+  import { onDestroy, onMount, setContext, tick } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { createEntitySubscription } from '#lib/realtime/subscriptions';
   import type { Spec } from '@json-render/core';
@@ -14,7 +14,6 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalesce
   import { onDevInvokeReady } from '#lib/devInvokeReadiness';
   import { createWhatsAppIdentityLoader, identityLabel, type WhatsAppConversationIdentity } from '#lib/whatsappConversationIdentities';
   import { createWhatsAppGroupMemberLoader, type WhatsAppGroupMemberName } from '#lib/whatsappGroupMemberNames';
-  import { persistAndRefreshWhatsAppMessage } from '#lib/whatsappOutgoingMessage.js';
   import {
     ENTITY_BINDING_CONTEXT,
     type BoundPropertyItem,
@@ -23,6 +22,7 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalesce
     type SemanticRecordsCriteria,
     type SemanticEntityAvatarState,
     type SemanticFileAssetState,
+    type OptimisticOutgoingMessage,
     type SemanticRecordsPageState,
     type SemanticRecordsRow,
   } from '#lib/json-render/semantic/entityBindingContext';
@@ -136,11 +136,33 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalesce
   let identityTargetIri = '';
   let discoveredWhatsAppConversation = $state(false);
   let isWhatsAppConversation = $derived(isWhatsAppConversationWidget || discoveredWhatsAppConversation);
+  function startOptimisticOutgoingMessage(message: OptimisticOutgoingMessage) {
+    optimisticOutgoingMessages = [...optimisticOutgoingMessages.filter((item) => item.requestId !== message.requestId), message];
+  }
+  function persistOptimisticOutgoingMessage(requestId: string, messageIri: string) {
+    optimisticOutgoingMessages = optimisticOutgoingMessages.map((message) => message.requestId === requestId
+      ? { ...message, messageIri, state: 'sending' }
+      : message);
+  }
+  function failOptimisticOutgoingMessage(requestId: string) {
+    optimisticOutgoingMessages = optimisticOutgoingMessages.filter((message) => message.requestId !== requestId);
+  }
+  function removeOptimisticOutgoingMessage(requestId: string) {
+    failOptimisticOutgoingMessage(requestId);
+  }
   async function sendWhatsAppText(text: string, clientRequestId: string) {
-    await persistAndRefreshWhatsAppMessage(
-      () => invoke<string>('whatsapp__send_text', { conversationIri: sourceEntityIri || entityId, clientRequestId, text }),
-      () => refreshSourceSnapshot(),
-    );
+    const conversationIri = sourceEntityIri || entityId;
+    startOptimisticOutgoingMessage({ requestId: clientRequestId, conversationIri, text, state: 'saving' });
+    try {
+      const messageIri = await invoke<string>('whatsapp__send_text', { conversationIri, clientRequestId, text });
+      if (!messageIri?.trim()) throw new Error('A mensagem não retornou uma identidade persistida.');
+      await tick();
+      persistOptimisticOutgoingMessage(clientRequestId, messageIri);
+      void refreshSourceSnapshot().catch((error) => console.error('Could not refresh the WhatsApp transcript after persistence', error));
+    } catch (error) {
+      failOptimisticOutgoingMessage(clientRequestId);
+      throw error;
+    }
   }
   const conversationIdentityLoader = createWhatsAppIdentityLoader((values, error) => {
     conversationIdentity = values[identityTargetIri];
@@ -159,6 +181,7 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalesce
   let entityAvatarStates = $state<Record<string, SemanticEntityAvatarState>>({});
   const recordsRequestGeneration: Record<string, number> = {};
   let sourceEntityIri = $state('');
+  let optimisticOutgoingMessages = $state<OptimisticOutgoingMessage[]>([]);
   let sourceSnapshotTx = 0;
   let templateEntityIri = '';
   let templateSnapshotTx = 0;
@@ -192,6 +215,11 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalesce
 
   const entityBindingContext: EntityBindingContext = {
     getSourceEntityIri: () => sourceEntityIri || entityId,
+    getOptimisticOutgoingMessages: (targetConversationIri) => optimisticOutgoingMessages.filter((message) => message.conversationIri === targetConversationIri),
+    startOptimisticOutgoingMessage,
+    persistOptimisticOutgoingMessage,
+    failOptimisticOutgoingMessage,
+    removeOptimisticOutgoingMessage,
     get: (propertyIri) => bindingStates[propertyIri],
     loadMore: (propertyIri) => { void loadMoreProperty(propertyIri); },
     retry: (propertyIri) => { void loadProperty(propertyIri, true); },

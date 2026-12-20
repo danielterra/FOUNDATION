@@ -11,7 +11,7 @@
   import QueryConfigEditor from '#lib/components/widgets/inspector/QueryConfigEditor.svelte';
   import RecurrenceEditor from '#lib/components/widgets/inspector/RecurrenceEditor.svelte';
   import OntologyEntityReferenceChip from '#lib/components/widgets/inspector/OntologyEntityReferenceChip.svelte';
-  import { ENTITY_BINDING_CONTEXT, type BoundPropertyItem, type EntityBindingContext, type SemanticRecordsCriteria, type SemanticRecordsRow } from './entityBindingContext';
+  import { ENTITY_BINDING_CONTEXT, type BoundPropertyItem, type EntityBindingContext, type OptimisticOutgoingMessage, type SemanticRecordsCriteria, type SemanticRecordsRow } from './entityBindingContext';
   import { semanticCatalog } from './catalog';
   import { informationFactLabelVisible, informationPrimaryChildSpans as shouldSpanPrimaryInformationChild, informationSummaryVisible, SEMANTIC_COMPONENT_CONTRACT_VERSIONS } from './runtimeSpec';
   import { createSemanticDomIds } from './domIds';
@@ -20,6 +20,7 @@
   import { formatLocalizedDate, formatLocalizedDateTime, formatRelativeCalendarDate, formatRelativeTime } from '#lib/utils/dateFormatters';
   import { onDestroy, onMount } from 'svelte';
   import { createVisibleMemberObserver } from './visibleMemberObserver';
+  import { isTranscriptionAtBottom, resolveIncomingTranscriptionScrollTop } from './transcriptionScroll.js';
   import ArchitectureRelationshipBinding from '#lib/components/widgets/ArchitectureRelationshipBinding.svelte';
   import { legacyWhatsAppPlaceholderMediaType, transcriptionAvatarInitials, transcriptionExtractionStatusMessage, transcriptionIngestionPresentation, transcriptionMediaPresentation, transcriptionMediaStatusMessage, transcriptionPayloadHasMedia, transcriptionPayloadPresentation } from './transcriptionPresentation';
 
@@ -117,6 +118,16 @@
   let transcriptionScrollContainer = $state<HTMLDivElement | undefined>(undefined);
   let initialTranscriptionPositioned = false;
   let pendingTranscriptionAnchor: { entityIri: string; offset: number; scrollTop: number; scrollHeight: number; rowCount: number } | null = null;
+  let pendingIncomingTranscriptionViewport = $state<{
+    wasAtBottom: boolean;
+    scrollTop: number;
+    anchorIri: string;
+    anchorOffset: number | null;
+  } | null>(null);
+  let optimisticOutgoingMessages = $derived(componentType === 'Transcription'
+    ? entityBindingContext?.getOptimisticOutgoingMessages?.(entityBindingContext.getSourceEntityIri?.() ?? '') ?? []
+    : []);
+  let observedOutgoingRequestIds = new Set<string>();
   const visibleMemberObserver = createVisibleMemberObserver((iri) => entityBindingContext?.observeGroupMember?.(iri));
   const observeTranscriptionMember = visibleMemberObserver.observe;
   type TemporaryPreview = { text: string; expiresAtMs: number };
@@ -173,23 +184,31 @@
     visibleMemberObserver.destroy();
     clearTemporaryPreview();
   });
-  let memberScrollGeneration = 0;
   $effect.pre(() => {
+    const rowSnapshot = componentType === 'Transcription'
+      ? recordsPage?.rows.map((row) => row.entityIri).join('\u0000') ?? ''
+      : '';
     entityBindingContext?.getGroupMemberRevision?.();
     const container = transcriptionScrollContainer;
-    if (componentType !== 'Transcription' || !container || !initialTranscriptionPositioned) return;
+    if (componentType !== 'Transcription' || !rowSnapshot || !container || !initialTranscriptionPositioned || pendingTranscriptionAnchor) return;
+    const optimisticIris = new Set(optimisticOutgoingMessages.map((message) => message.messageIri).filter(Boolean));
+    if (recordsPage?.rows.some((row) => optimisticIris.has(row.entityIri))) {
+      // The snapshot refresh after our own send is not an incoming message.
+      // Do not let incoming-message anchoring undo the explicit send scroll.
+      pendingIncomingTranscriptionViewport = null;
+      return;
+    }
     const scrollTop = container.scrollTop;
-    const atBottom = container.scrollHeight - container.clientHeight - scrollTop <= 4;
+    const wasAtBottom = isTranscriptionAtBottom({ scrollTop, clientHeight: container.clientHeight, scrollHeight: container.scrollHeight });
     const containerTop = container.getBoundingClientRect().top;
     const anchor = Array.from(container.querySelectorAll<HTMLElement>('[data-message-iri]'))
       .find((node) => node.getBoundingClientRect().bottom > containerTop);
-    const offset = anchor ? anchor.getBoundingClientRect().top - containerTop : 0;
-    const generation = ++memberScrollGeneration;
-    void tick().then(() => {
-      if (generation !== memberScrollGeneration || !container.isConnected || container.scrollTop !== scrollTop) return;
-      if (atBottom) container.scrollTop = container.scrollHeight;
-      else if (anchor?.isConnected) container.scrollTop += anchor.getBoundingClientRect().top - container.getBoundingClientRect().top - offset;
-    });
+    pendingIncomingTranscriptionViewport = {
+      wasAtBottom,
+      scrollTop,
+      anchorIri: anchor?.dataset.messageIri ?? '',
+      anchorOffset: anchor ? anchor.getBoundingClientRect().top - containerTop : null,
+    };
   });
 
 
@@ -238,6 +257,28 @@
     entityBindingContext?.loadRecords(recordsElementId, page.criteria, page.pageInfo.nextCursor);
   }
 
+  function scrollTranscriptionToLatest() {
+    // An outgoing send intentionally takes the user to the new bubble, even
+    // when they were reading older history. Cancel any older-page anchor
+    // restoration that was started by reaching the top at the same time.
+    pendingTranscriptionAnchor = null;
+    pendingIncomingTranscriptionViewport = null;
+    void tick().then(() => {
+      requestAnimationFrame(() => {
+        const container = transcriptionScrollContainer;
+        if (container?.isConnected) container.scrollTop = container.scrollHeight;
+      });
+    });
+  }
+
+  $effect(() => {
+    const pending = componentType === 'Transcription' ? optimisticOutgoingMessages : [];
+    const requestIds = new Set(pending.map((message) => message.requestId));
+    const hasNewOutgoingMessage = [...requestIds].some((requestId) => !observedOutgoingRequestIds.has(requestId));
+    observedOutgoingRequestIds = requestIds;
+    if (hasNewOutgoingMessage) scrollTranscriptionToLatest();
+  });
+
   $effect(() => {
     const page = recordsPage;
     const container = transcriptionScrollContainer;
@@ -255,6 +296,24 @@
       pendingTranscriptionAnchor = null;
       return;
     }
+    if (pendingIncomingTranscriptionViewport) {
+      const viewport = pendingIncomingTranscriptionViewport;
+      pendingIncomingTranscriptionViewport = null;
+      const containerTop = container.getBoundingClientRect().top;
+      const anchor = viewport.anchorIri
+        ? Array.from(container.querySelectorAll<HTMLElement>('[data-message-iri]')).find((node) => node.dataset.messageIri === viewport.anchorIri)
+        : undefined;
+      const currentAnchorOffset = anchor ? anchor.getBoundingClientRect().top - containerTop : null;
+      const nextScrollTop = resolveIncomingTranscriptionScrollTop({
+        wasAtBottom: viewport.wasAtBottom,
+        previousScrollTop: viewport.scrollTop,
+        currentScrollTop: container.scrollTop,
+        scrollHeight: container.scrollHeight,
+        previousAnchorOffset: viewport.anchorOffset,
+        currentAnchorOffset,
+      });
+      if (nextScrollTop !== null) container.scrollTop = Math.max(0, nextScrollTop);
+    }
     if (!initialTranscriptionPositioned) {
       initialTranscriptionPositioned = true;
       requestAnimationFrame(() => {
@@ -262,6 +321,18 @@
           transcriptionScrollContainer.scrollTop = transcriptionInitialWindow === 'latest' ? transcriptionScrollContainer.scrollHeight : 0;
         }
       });
+    }
+  });
+
+  $effect(() => {
+    const pending = optimisticOutgoingMessages;
+    const rows = recordsPage?.rows;
+    if (!pending.length || !rows?.length) return;
+    const persistedIris = new Set(rows.map((row) => row.entityIri));
+    for (const message of pending) {
+      if (message.messageIri && persistedIris.has(message.messageIri)) {
+        entityBindingContext?.removeOptimisticOutgoingMessage?.(message.requestId);
+      }
     }
   });
   async function openTranscriptionFile(filePath: string) {
@@ -1236,6 +1307,20 @@
             </article>
           </li>
         {/each}
+        {#each optimisticOutgoingMessages as optimistic (optimistic.requestId)}
+          <li class="transcription-message-row outgoing" data-optimistic-request-id={optimistic.requestId}>
+            <article class="transcription-message outgoing optimistic-outgoing-message" aria-label="Mensagem enviada por você">
+              <p class="optimistic-outgoing-content">{optimistic.text}</p>
+              <footer class="transcription-message-meta">
+                <time class="semantic-metadata transcription-time">Agora</time>
+                <span class="transcription-delivery-status sending" role="status" aria-label={optimistic.state === 'saving' ? 'Salvando mensagem' : 'Enviando'} title={optimistic.state === 'saving' ? 'Salvando mensagem' : 'Enviando'}>
+                  <span class="material-symbols-outlined" aria-hidden="true">{optimistic.state === 'saving' ? 'progress_activity' : 'schedule'}</span>
+                  <span class="visually-hidden">{optimistic.state === 'saving' ? 'Salvando mensagem' : 'Enviando'}</span>
+                </span>
+              </footer>
+            </article>
+          </li>
+        {/each}
       </ol>
       </div>
       <footer class="records-pagination" aria-live="polite">
@@ -1408,6 +1493,8 @@
   .transcription-avatar .material-symbols-outlined { font-size: var(--type-icon-small); }
   .transcription-message { display: grid; gap: var(--spacing-label-to-value); width: fit-content; max-width: min(84%, 48rem); min-width: 0; padding: var(--spacing-control-internal) var(--spacing-widget-inset); border-radius: var(--radius); background: var(--color-chat-bubble-assistant); }
   .transcription-message.outgoing { background: var(--color-chat-bubble-user); }
+  .optimistic-outgoing-message { opacity: 0.88; }
+  .optimistic-outgoing-content { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
   .transcription-message[tabindex="0"] { cursor: pointer; }
   .transcription-message[tabindex="0"]:hover { background-color: var(--color-action-hover-surface); }
   .transcription-message[tabindex="0"]:focus-visible { outline: var(--size-hud-frame-line) solid var(--color-selection); outline-offset: 2px; }
