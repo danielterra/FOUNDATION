@@ -154,6 +154,97 @@ pub fn assert_file_individual(
     Ok(())
 }
 
+/// Persist ordinary attachment bytes and upsert the corresponding `File`
+/// entity without linking it to a domain entity. Callers can include the
+/// returned IRI in their own atomic domain write.
+pub async fn persist_attachment_bytes(
+    executor: &crate::owl::DbExecutor,
+    file_name: &str,
+    mime_type: &str,
+    bytes: Vec<u8>,
+    origin: &str,
+) -> Result<String, String> {
+    let safe_name = sanitize_filename(file_name).trim().to_string();
+    if safe_name.is_empty() || mime_type.trim().is_empty() || bytes.is_empty() {
+        return Err("attachment_metadata_invalid".into());
+    }
+    let digest = sha256_hex(&bytes);
+    let digest_hex = digest.strip_prefix("sha256:").unwrap_or(&digest);
+    let extension = std::path::Path::new(&safe_name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty() && value.len() <= 12 && value.chars().all(|c| c.is_ascii_alphanumeric()))
+        .map(str::to_ascii_lowercase)
+        .or_else(|| mime_extension(mime_type).map(str::to_string))
+        .unwrap_or_else(|| "bin".to_string());
+    let file_iri = format!("foundation:File_{digest_hex}");
+    let name = if std::path::Path::new(&safe_name).extension().is_some() {
+        safe_name
+    } else {
+        format!("{safe_name}.{extension}")
+    };
+    let directory = crate::paths::attachments_dir();
+    tokio::fs::create_dir_all(&directory)
+        .await
+        .map_err(|_| "attachment_storage_unavailable".to_string())?;
+    let path = directory.join(format!("attachment_{digest_hex}.{extension}"));
+    let already_valid = tokio::fs::read(&path)
+        .await
+        .ok()
+        .is_some_and(|existing| sha256_hex(&existing) == digest);
+    if !already_valid {
+        let temporary = directory.join(format!(".attachment_{}.tmp", uuid::Uuid::new_v4()));
+        tokio::fs::write(&temporary, bytes)
+            .await
+            .map_err(|_| "attachment_storage_unavailable".to_string())?;
+        tokio::fs::rename(&temporary, &path)
+            .await
+            .map_err(|_| "attachment_storage_unavailable".to_string())?;
+    }
+    let stored_path = crate::paths::to_portable_path(&path);
+    let size = tokio::fs::metadata(&path)
+        .await
+        .map_err(|_| "attachment_storage_unavailable".to_string())?
+        .len() as i64;
+    let origin = origin.to_string();
+    let file_iri_for_write = file_iri.clone();
+    let name_for_write = name.clone();
+    let stored_path_for_write = stored_path.clone();
+    let digest_for_write = digest.clone();
+    let mime_type = mime_type.to_string();
+    executor.write(move |conn| {
+        crate::owl::with_transaction(conn, |conn| {
+            assert_file_individual(conn, &FileMetadata {
+                iri: &file_iri_for_write,
+                class_iri: "foundation:File",
+                icon: "attach_file",
+                file_name: &name_for_write,
+                stored_path: &stored_path_for_write,
+                size,
+                hash: &digest_for_write,
+                mime_type: &mime_type,
+                timestamp_ms: chrono::Utc::now().timestamp_millis(),
+                origin: &origin,
+            })?;
+            Ok(file_iri_for_write)
+        })
+    }).await
+}
+
+fn mime_extension(mime_type: &str) -> Option<&'static str> {
+    match mime_type.split(';').next()?.trim().to_ascii_lowercase().as_str() {
+        "image/jpeg" => Some("jpg"),
+        "image/png" => Some("png"),
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        "video/mp4" => Some("mp4"),
+        "audio/ogg" => Some("ogg"),
+        "audio/mpeg" => Some("mp3"),
+        "application/pdf" => Some("pdf"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::mime_to_file_type_iri;

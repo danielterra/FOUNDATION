@@ -2,12 +2,7 @@ use chrono::Utc;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::files::{assert_file_individual, FileMetadata};
 use crate::owl::{DbExecutor, Individual, Object};
-
-/// Maximum byte length stored inline as `rawPayload`. Payloads larger than
-/// this are written to a File on disk and linked via `rawFile`.
-const INLINE_LIMIT_BYTES: usize = 64 * 1024;
 
 /// Status IRI for a newly staged RawDataRecord (awaiting transform).
 const STATUS_PENDING: &str = "foundation:Pending";
@@ -53,14 +48,114 @@ pub struct StagingInput<'a> {
     pub source_ref: String,
 }
 
+/// A decoded source event. Unlike `StagingInput`, this contract never moves
+/// structured event data to a file: `structured_payload` is the persisted item.
+pub struct StructuredEventInput<'a> {
+    pub data_source_iri: &'a str,
+    pub structured_payload: String,
+    pub external_id: Option<String>,
+    /// Distinguishes revisions when a source reuses an external ID.
+    pub revision: Option<String>,
+    pub source_ref: String,
+}
+
+/// Stage one decoded event as one RawDataRecord in a single writer transaction.
+/// Missing source identity is retained as Pending with an explicit reason and
+/// receives a unique occurrence IRI, so distinct deliveries are never merged.
+pub async fn stage_structured_event(
+    executor: &DbExecutor,
+    input: StructuredEventInput<'_>,
+) -> Result<String, String> {
+    let data_source_iri = input.data_source_iri.to_string();
+    let now_ms = Utc::now().timestamp_millis();
+    let record_iri = structured_event_iri(
+        &data_source_iri,
+        input.external_id.as_deref(),
+        input.revision.as_deref(),
+    );
+    let source_ref = input.source_ref;
+    let external_id = input.external_id;
+    let payload = input.structured_payload;
+    let record_for_write = record_iri.clone();
+    let ds_for_write = data_source_iri.clone();
+    let result = executor
+        .write(move |conn| {
+            crate::owl::with_transaction(conn, |conn| {
+                if raw_record_exists(conn, &record_for_write)? {
+                    let existing_payload = crate::owl::query_by_entity_predicate(
+                        conn,
+                        &record_for_write,
+                        "foundation:rawPayload",
+                    )
+                    .map_err(|e| e.to_string())?
+                    .triples
+                    .into_iter()
+                    .find_map(|triple| triple.object.as_literal());
+                    if existing_payload.as_deref() != Some(payload.as_str()) {
+                        return Err(format!(
+                            "Structured source event identity conflict for DataSource {}",
+                            ds_for_write
+                        ));
+                    }
+                    return serde_json::to_string(&(record_for_write, false))
+                        .map_err(|e| e.to_string());
+                }
+                write_record_header(
+                    conn,
+                    &record_for_write,
+                    &ds_for_write,
+                    external_id.as_deref(),
+                    &source_ref,
+                    now_ms,
+                    STATUS_PENDING,
+                )?;
+                Individual::new(&record_for_write)
+                    .add_property(
+                        conn,
+                        "foundation:rawPayload",
+                        vec![str_lit(payload)],
+                        "data_sync",
+                    )
+                    .map_err(|e| format!("rawPayload: {e}"))?;
+                if external_id.is_none() {
+                    Individual::new(&record_for_write)
+                        .add_property(
+                            conn,
+                            "foundation:transformError",
+                            vec![str_lit("Source event has no stable external identifier")],
+                            "data_sync",
+                        )
+                        .map_err(|e| format!("transformError: {e}"))?;
+                }
+                serde_json::to_string(&(record_for_write, true)).map_err(|e| e.to_string())
+            })
+        })
+        .await?;
+    let (iri, _created): (String, bool) =
+        serde_json::from_str(&result).map_err(|e| e.to_string())?;
+    Ok(iri)
+}
+
+fn structured_event_iri(source: &str, external_id: Option<&str>, revision: Option<&str>) -> String {
+    match external_id {
+        Some(id) => {
+            let identity = format!("{source}\0{id}\0{}", revision.unwrap_or(""));
+            format!(
+                "foundation:RawDataRecord_{}",
+                hex::encode(Sha256::digest(identity.as_bytes()))
+            )
+        }
+        None => format!("foundation:RawDataRecord_{}", Uuid::new_v4()),
+    }
+}
+
 /// Materialises exactly one `foundation:RawDataRecord` inside a single
 /// `DbExecutor::write` call so the notify path fires and the realtime layer
 /// picks it up without any manual emit.
 ///
-/// Small payloads (≤ INLINE_LIMIT_BYTES) are stored as `rawPayload` inline.
-/// Larger payloads are written to disk first, then linked via `rawFile`. The
-/// file write happens *before* the triple is asserted so a crash mid-way leaves
-/// the DB consistent (no dangling rawFile reference).
+/// Stores the extracted item directly in `rawPayload`. Data Sync HTTP items
+/// are serialized JSON, so they must be valid UTF-8; the database is the sole
+/// persistence location for new staged RAW records.
 ///
 /// Returns the IRI of the created `RawDataRecord`.
 // @story foundation:UserStory_1780503991296
@@ -94,18 +189,8 @@ pub async fn stage_raw_record(
         }
     }
 
-    let large_payload = (payload.len() > INLINE_LIMIT_BYTES)
-        .then(|| persist_raw_file(&payload))
-        .transpose()?;
-    let payload_str = if large_payload.is_none() {
-        Some(String::from_utf8_lossy(&payload).into_owned())
-    } else {
-        None
-    };
-    let payload_hash = large_payload
-        .as_ref()
-        .map(|_| format!("sha256:{}", hex::encode(Sha256::digest(&payload))));
-    let payload_size = payload.len() as i64;
+    let payload_str = String::from_utf8(payload)
+        .map_err(|_| "Data Sync HTTP item payload must be UTF-8 JSON".to_string())?;
     let status_iri = if external_id.is_some() {
         STATUS_PENDING
     } else {
@@ -115,20 +200,6 @@ pub async fn stage_raw_record(
     let data_source_for_write = data_source_iri.clone();
     let source_ref_for_write = source_ref.clone();
     let external_id_for_write = external_id.clone();
-    let payload_file_for_write = large_payload
-        .as_ref()
-        .map(|(stored_path, _)| stored_path.clone());
-    let payload_hash_for_write = payload_hash.clone();
-    let payload_filename = large_payload
-        .as_ref()
-        .map(|(_, absolute_path)| {
-            absolute_path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .ok_or_else(|| "Raw payload file is missing its file name".to_string())
-        })
-        .transpose()?;
-
     let write_result = executor
         .write(move |conn| {
             if external_id_for_write.is_some() && raw_record_exists(conn, &record_iri_for_write)? {
@@ -146,48 +217,14 @@ pub async fn stage_raw_record(
                 status_iri,
             )?;
 
-            if let Some(payload_str) = payload_str {
-                Individual::new(&record_iri_for_write)
-                    .add_property(
-                        conn,
-                        "foundation:rawPayload",
-                        vec![str_lit(payload_str)],
-                        "data_sync",
-                    )
-                    .map_err(|e| format!("rawPayload: {}", e))?;
-            }
-
-            if let (Some(stored_path), Some(hash), Some(file_name)) = (
-                payload_file_for_write,
-                payload_hash_for_write,
-                payload_filename,
-            ) {
-                let file_iri = format!("foundation:RawFile_{}", Uuid::new_v4());
-                assert_file_individual(
+            Individual::new(&record_iri_for_write)
+                .add_property(
                     conn,
-                    &FileMetadata {
-                        iri: &file_iri,
-                        class_iri: "foundation:File",
-                        icon: "description",
-                        file_name: &file_name,
-                        stored_path: &stored_path,
-                        size: payload_size,
-                        hash: &hash,
-                        mime_type: "application/json",
-                        timestamp_ms: now_ms,
-                        origin: "data_sync",
-                    },
-                )?;
-
-                Individual::new(&record_iri_for_write)
-                    .add_property(
-                        conn,
-                        "foundation:rawFile",
-                        vec![Object::Iri(file_iri)],
-                        "data_sync",
-                    )
-                    .map_err(|e| format!("rawFile: {}", e))?;
-            }
+                    "foundation:rawPayload",
+                    vec![str_lit(payload_str)],
+                    "data_sync",
+                )
+                .map_err(|e| format!("rawPayload: {}", e))?;
 
             if let Some(external_id) = external_id_for_write.as_deref() {
                 crate::core_ontology::ingestion::enqueue_source_item(
@@ -203,20 +240,10 @@ pub async fn stage_raw_record(
         })
         .await;
 
-    match write_result {
-        Ok(serialized) => {
-            let (record_iri, created): (String, bool) =
-                serde_json::from_str(&serialized).map_err(|e| e.to_string())?;
-            if !created {
-                cleanup_persisted_file(&large_payload);
-            }
-            Ok(record_iri)
-        }
-        Err(error) => {
-            cleanup_persisted_file(&large_payload);
-            Err(error)
-        }
-    }
+    let serialized = write_result?;
+    let (record_iri, _created): (String, bool) =
+        serde_json::from_str(&serialized).map_err(|e| e.to_string())?;
+    Ok(record_iri)
 }
 
 fn deterministic_record_iri(data_source_iri: &str, external_id: &str) -> String {
@@ -236,12 +263,6 @@ fn raw_record_exists(conn: &crate::owl::Connection, record_iri: &str) -> Result<
                 .any(|triple| triple.object.as_iri() == Some("foundation:RawDataRecord"))
         })
         .map_err(|e| e.to_string())
-}
-
-fn cleanup_persisted_file(file: &Option<(String, std::path::PathBuf)>) {
-    if let Some((_, absolute_path)) = file {
-        let _ = std::fs::remove_file(absolute_path);
-    }
 }
 
 fn write_record_header(
@@ -315,15 +336,6 @@ fn write_record_header(
         .map_err(|e| format!("retryCount: {}", e))?;
 
     Ok(())
-}
-
-fn persist_raw_file(payload: &[u8]) -> Result<(String, std::path::PathBuf), String> {
-    let dir = crate::paths::foundation_dir().join("data_sync_raw");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("create data_sync_raw dir: {}", e))?;
-    let file_name = format!("raw_{}.json", Uuid::new_v4());
-    let abs_path = dir.join(&file_name);
-    std::fs::write(&abs_path, payload).map_err(|e| format!("write raw file: {}", e))?;
-    Ok((crate::paths::to_portable_path(&abs_path), abs_path))
 }
 
 #[cfg(test)]

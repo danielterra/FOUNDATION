@@ -1,11 +1,37 @@
 use chrono::Utc;
+use sha2::{Digest, Sha256};
 
 use crate::commands::connector::test_connector_auth;
 use crate::core_ontology::data_sync::DATASOURCE_STATUS_ACTIVE;
+pub use crate::data_sync::integrated_library::{
+    TRANSFORM_TRIGGER_AFTER_EVENT, TRANSFORM_TRIGGER_AFTER_EXTRACT, TRANSFORM_TRIGGER_MANUAL,
+    TRANSPORT_INTEGRATED_LIBRARY, TRANSPORT_REQUEST,
+};
 use crate::owl::{DbExecutor, Individual, Object};
 
-/// Status IRI for active/running BPMN flow nodes and timer definitions.
-const BPMN_STATUS_ACTIVE: &str = "foundation:Status_1773183515321";
+/// First visible step of the versioned generic Data Sync transform Automation.
+/// It returns only a bounded list of RawDataRecord IRIs; payloads stay in their
+/// records and are inspected by later steps.
+pub(crate) fn data_sync_select_pending_script() -> String {
+    r#"
+let data_source_iri = ctx_get("inputIRIs");
+if data_source_iri == "" { throw "DataSource input is missing"; }
+let response = parse_json(mcp("datasync_list_raw", to_json(#{
+    "data_source_iri": data_source_iri,
+    "transform_status": "foundation:Pending",
+    "include_unsupported": false,
+    "limit": 100
+})));
+if !response["success"] { throw response["error"]; }
+let selected = [];
+for item in response["result"]["items"] {
+    let raw_iri = item["iri"];
+    if raw_iri != () && raw_iri != "" { selected.push(raw_iri); }
+}
+if selected.len() == 0 { "" } else { selected.join("\n") }
+"#
+    .to_string()
+}
 
 fn str_lit(v: impl Into<String>) -> Object {
     Object::Literal {
@@ -27,6 +53,34 @@ pub struct CreateDataSourceParams {
     /// When provided, a transform Automation is created and linked via
     /// `foundation:transformAutomation` on the DataSource.
     pub transform_script: Option<String>,
+}
+
+/// Compatibility wrapper for the generic integrated-library DataSource
+/// provisioner. This does not link or execute a transform Automation.
+pub async fn ensure_integrated_library_data_source(
+    executor: &DbExecutor,
+    source_namespace: &str,
+    source_key: &str,
+) -> Result<String, String> {
+    crate::data_sync::integrated_library::ensure_data_source(
+        executor,
+        source_namespace,
+        source_key,
+    )
+    .await
+}
+
+/// Provision the account-scoped WhatsApp DataSource. No transform Automation is
+/// linked here; transformation is configured separately on the DataSource.
+pub async fn ensure_whatsapp_data_source(
+    executor: &DbExecutor,
+    authenticated_account_key: &str,
+) -> Result<String, String> {
+    ensure_integrated_library_data_source(executor, "whatsapp", authenticated_account_key).await
+}
+
+pub(crate) fn integrated_library_data_source_iri(source_namespace: &str, source_key: &str) -> String {
+    crate::data_sync::integrated_library::data_source_iri(source_namespace, source_key)
 }
 
 /// Creates a `foundation:DataSource`, validates the connector credential,
@@ -77,7 +131,7 @@ pub async fn create_data_source(
             ind.add_property(
                 conn,
                 "foundation:transportKind",
-                vec![str_lit("request")],
+                vec![str_lit(TRANSPORT_REQUEST)],
                 "data_sync",
             )
             .map_err(|e| format!("transportKind: {}", e))?;
@@ -227,6 +281,7 @@ if r.success {{ "ok" }} else {{ throw r.error }}"#,
 
     executor
         .write(move |conn| {
+            let bpmn_status_active = crate::core_ontology::status::resolve_active_status(conn)?;
             // Automation root
             Individual::new(&auto_iri_clone)
                 .assert(conn, "foundation:Automation", &label, "bolt", "data_sync")
@@ -264,7 +319,7 @@ if r.success {{ "ok" }} else {{ throw r.error }}"#,
                 .add_property(
                     conn,
                     "foundation:hasStatus",
-                    vec![Object::Iri(BPMN_STATUS_ACTIVE.to_string())],
+                    vec![Object::Iri(bpmn_status_active.clone())],
                     "data_sync",
                 )
                 .map_err(|e| format!("timer def hasStatus: {}", e))?;
@@ -291,7 +346,7 @@ if r.success {{ "ok" }} else {{ throw r.error }}"#,
                 .add_property(
                     conn,
                     "foundation:hasStatus",
-                    vec![Object::Iri(BPMN_STATUS_ACTIVE.to_string())],
+                    vec![Object::Iri(bpmn_status_active.clone())],
                     "data_sync",
                 )
                 .map_err(|e| format!("start event hasStatus: {}", e))?;
@@ -326,7 +381,7 @@ if r.success {{ "ok" }} else {{ throw r.error }}"#,
                 .add_property(
                     conn,
                     "foundation:hasStatus",
-                    vec![Object::Iri(BPMN_STATUS_ACTIVE.to_string())],
+                    vec![Object::Iri(bpmn_status_active.clone())],
                     "data_sync",
                 )
                 .map_err(|e| format!("code task hasStatus: {}", e))?;
@@ -361,7 +416,7 @@ if r.success {{ "ok" }} else {{ throw r.error }}"#,
                 .add_property(
                     conn,
                     "foundation:hasStatus",
-                    vec![Object::Iri(BPMN_STATUS_ACTIVE.to_string())],
+                    vec![Object::Iri(bpmn_status_active.clone())],
                     "data_sync",
                 )
                 .map_err(|e| format!("end event hasStatus: {}", e))?;
@@ -388,7 +443,7 @@ if r.success {{ "ok" }} else {{ throw r.error }}"#,
                 .add_property(
                     conn,
                     "foundation:hasStatus",
-                    vec![Object::Iri(BPMN_STATUS_ACTIVE.to_string())],
+                    vec![Object::Iri(bpmn_status_active.clone())],
                     "data_sync",
                 )
                 .map_err(|e| format!("sf1 hasStatus: {}", e))?;
@@ -431,7 +486,7 @@ if r.success {{ "ok" }} else {{ throw r.error }}"#,
                 .add_property(
                     conn,
                     "foundation:hasStatus",
-                    vec![Object::Iri(BPMN_STATUS_ACTIVE.to_string())],
+                    vec![Object::Iri(bpmn_status_active.clone())],
                     "data_sync",
                 )
                 .map_err(|e| format!("sf2 hasStatus: {}", e))?;
@@ -475,13 +530,16 @@ async fn seed_transform_automation(
     ds_label: &str,
     script: &str,
 ) -> Result<(), String> {
-    let now_ms = Utc::now().timestamp_millis();
-    let auto_iri = format!("foundation:Automation_transform_{}", now_ms);
-    let start_iri = format!("foundation:FlowNode_tstart_{}", now_ms);
-    let task_iri = format!("foundation:FlowNode_ttask_{}", now_ms);
-    let end_iri = format!("foundation:FlowNode_tend_{}", now_ms);
-    let sf1_iri = format!("foundation:SeqFlow_tts_{}", now_ms);
-    let sf2_iri = format!("foundation:SeqFlow_tte_{}", now_ms);
+    crate::process_automation::script_validator::compile_script(script)
+        .map_err(|error| format!("transform CodeTask script validation failed: {error}"))?;
+    let identity = hex::encode(Sha256::digest(data_source_iri.as_bytes()));
+    let key = &identity[..24];
+    let auto_iri = format!("foundation:Automation_transform_{}", key);
+    let start_iri = format!("foundation:FlowNode_tstart_{}", key);
+    let task_iri = format!("foundation:FlowNode_ttask_{}", key);
+    let end_iri = format!("foundation:FlowNode_tend_{}", key);
+    let sf1_iri = format!("foundation:SeqFlow_tts_{}", key);
+    let sf2_iri = format!("foundation:SeqFlow_tte_{}", key);
 
     let ds_iri = data_source_iri.to_string();
     let label = format!("Transform — {}", ds_label);
@@ -491,6 +549,13 @@ async fn seed_transform_automation(
 
     executor
         .write(move |conn| {
+            crate::owl::with_transaction(conn, |conn| {
+            let bpmn_status_active = crate::core_ontology::status::resolve_active_status(conn)?;
+                if crate::owl::get_iri_property(conn, &ds_iri_clone, "foundation:transformAutomation")
+                    .map_err(|error| error.to_string())?.is_some()
+                {
+                    return Ok(String::new());
+                }
             // Automation root
             Individual::new(&auto_iri_clone)
                 .assert(conn, "foundation:Automation", &label, "sync", "data_sync")
@@ -528,7 +593,7 @@ async fn seed_transform_automation(
                 .add_property(
                     conn,
                     "foundation:hasStatus",
-                    vec![Object::Iri(BPMN_STATUS_ACTIVE.to_string())],
+                    vec![Object::Iri(bpmn_status_active.clone())],
                     "data_sync",
                 )
                 .map_err(|e| format!("transform start hasStatus: {}", e))?;
@@ -555,7 +620,7 @@ async fn seed_transform_automation(
                 .add_property(
                     conn,
                     "foundation:hasStatus",
-                    vec![Object::Iri(BPMN_STATUS_ACTIVE.to_string())],
+                    vec![Object::Iri(bpmn_status_active.clone())],
                     "data_sync",
                 )
                 .map_err(|e| format!("transform code task hasStatus: {}", e))?;
@@ -590,7 +655,7 @@ async fn seed_transform_automation(
                 .add_property(
                     conn,
                     "foundation:hasStatus",
-                    vec![Object::Iri(BPMN_STATUS_ACTIVE.to_string())],
+                    vec![Object::Iri(bpmn_status_active.clone())],
                     "data_sync",
                 )
                 .map_err(|e| format!("transform end hasStatus: {}", e))?;
@@ -617,7 +682,7 @@ async fn seed_transform_automation(
                 .add_property(
                     conn,
                     "foundation:hasStatus",
-                    vec![Object::Iri(BPMN_STATUS_ACTIVE.to_string())],
+                    vec![Object::Iri(bpmn_status_active.clone())],
                     "data_sync",
                 )
                 .map_err(|e| format!("transform sf1 hasStatus: {}", e))?;
@@ -660,7 +725,7 @@ async fn seed_transform_automation(
                 .add_property(
                     conn,
                     "foundation:hasStatus",
-                    vec![Object::Iri(BPMN_STATUS_ACTIVE.to_string())],
+                    vec![Object::Iri(bpmn_status_active.clone())],
                     "data_sync",
                 )
                 .map_err(|e| format!("transform sf2 hasStatus: {}", e))?;
@@ -700,6 +765,7 @@ async fn seed_transform_automation(
                 .map_err(|e| format!("transformAutomation link: {}", e))?;
 
             Ok(String::new())
+            })
         })
         .await?;
 
@@ -709,7 +775,9 @@ async fn seed_transform_automation(
 /// Reads the configuration needed to build the extract URL for a DataSource.
 pub struct DataSourceConfig {
     pub data_source_iri: String,
-    pub connector_iri: String,
+    pub connector_iri: Option<String>,
+    pub transport_kind: String,
+    pub transform_trigger_mode: String,
     pub sync_namespace: String,
     pub sync_schedule: String,
     pub target_endpoint: String,
@@ -726,10 +794,44 @@ pub async fn load_data_source_config(
     let ds_iri = data_source_iri.to_string();
     executor
         .read(move |conn| {
+            let transport_kind =
+                crate::owl::get_literal_property(conn, &ds_iri, "foundation:transportKind")
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or_else(|| TRANSPORT_REQUEST.to_string());
+
+            let configured_trigger_mode = crate::owl::get_literal_property(
+                conn,
+                &ds_iri,
+                "foundation:transformTriggerMode",
+            )
+            .map_err(|e| e.to_string())?;
+            let transform_trigger_mode = configured_trigger_mode.unwrap_or_else(|| {
+                if transport_kind == TRANSPORT_INTEGRATED_LIBRARY {
+                    TRANSFORM_TRIGGER_AFTER_EVENT.to_string()
+                } else {
+                    // Preserve the legacy HTTP contract: transform after a
+                    // completed extraction unless a DataSource opts out.
+                    TRANSFORM_TRIGGER_AFTER_EXTRACT.to_string()
+                }
+            });
+            if !matches!(
+                transform_trigger_mode.as_str(),
+                TRANSFORM_TRIGGER_AFTER_EVENT
+                    | TRANSFORM_TRIGGER_AFTER_EXTRACT
+                    | TRANSFORM_TRIGGER_MANUAL
+            ) {
+                return Err(format!(
+                    "DataSource {} has unsupported transformTriggerMode",
+                    ds_iri
+                ));
+            }
+
             let connector_iri =
                 crate::owl::get_iri_property(conn, &ds_iri, "foundation:usesConnector")
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("DataSource {} has no usesConnector", ds_iri))?;
+                    .map_err(|e| e.to_string())?;
+            if transport_kind == TRANSPORT_REQUEST && connector_iri.is_none() {
+                return Err(format!("DataSource {} has no usesConnector", ds_iri));
+            }
 
             let sync_namespace =
                 crate::owl::get_literal_property(conn, &ds_iri, "foundation:syncNamespace")
@@ -750,14 +852,22 @@ pub async fn load_data_source_config(
                 .map_err(|e| e.to_string())?
                 .unwrap_or_default();
 
-            let base_url =
-                crate::owl::get_literal_property(conn, &connector_iri, "foundation:baseUrl")
-                    .map_err(|e| e.to_string())?
-                    .unwrap_or_default();
+            let base_url = match connector_iri.as_deref() {
+                Some(connector_iri) => {
+                    crate::owl::get_literal_property(conn, connector_iri, "foundation:baseUrl")
+                        .map_err(|e| e.to_string())?
+                        .unwrap_or_default()
+                }
+                None => String::new(),
+            };
 
-            let cred_iri =
-                crate::owl::get_iri_property(conn, &connector_iri, "foundation:hasCredential")
-                    .map_err(|e| e.to_string())?;
+            let cred_iri = match connector_iri.as_deref() {
+                Some(connector_iri) => {
+                    crate::owl::get_iri_property(conn, connector_iri, "foundation:hasCredential")
+                        .map_err(|e| e.to_string())?
+                }
+                None => None,
+            };
 
             let transform_automation_iri =
                 crate::owl::get_iri_property(conn, &ds_iri, "foundation:transformAutomation")
@@ -765,6 +875,8 @@ pub async fn load_data_source_config(
 
             Ok(DataSourceConfig {
                 data_source_iri: ds_iri.clone(),
+                transport_kind,
+                transform_trigger_mode,
                 connector_iri,
                 sync_namespace,
                 sync_schedule,
@@ -776,4 +888,94 @@ pub async fn load_data_source_config(
             })
         })
         .await
+}
+
+#[cfg(test)]
+mod integrated_source_tests {
+    use super::*;
+
+    fn temp_executor() -> (tempfile::TempDir, DbExecutor) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("integrated-source-test.db");
+        let mut conn = crate::eavto::connection::initialize_db(&path).unwrap();
+        crate::owl::seed_icon_library(&mut conn);
+        (dir, DbExecutor::new(conn, path))
+    }
+
+    #[test]
+    fn generic_data_sync_selection_step_compiles_against_the_production_validator() {
+        crate::process_automation::script_validator::compile_script(
+            &data_sync_select_pending_script(),
+        )
+        .expect("the generic bounded RAW-selection CodeTask must compile");
+    }
+
+
+    #[tokio::test]
+    async fn integrated_library_data_source_is_idempotent_per_opaque_account_identity() {
+        let (_dir, executor) = temp_executor();
+        let first =
+            ensure_integrated_library_data_source(&executor, "whatsapp", "synthetic-account-a")
+                .await
+                .unwrap();
+        let repeated =
+            ensure_integrated_library_data_source(&executor, "whatsapp", "synthetic-account-a")
+                .await
+                .unwrap();
+        let other =
+            ensure_integrated_library_data_source(&executor, "whatsapp", "synthetic-account-b")
+                .await
+                .unwrap();
+
+        assert_eq!(first, repeated);
+        assert_ne!(first, other);
+        assert!(!first.contains("synthetic-account"));
+        assert!(!other.contains("synthetic-account"));
+        let first_config = load_data_source_config(&executor, &first).await.unwrap();
+        assert_eq!(first_config.transport_kind, TRANSPORT_INTEGRATED_LIBRARY);
+        assert_eq!(
+            first_config.transform_trigger_mode,
+            TRANSFORM_TRIGGER_AFTER_EVENT
+        );
+        assert!(first_config.connector_iri.is_none());
+        assert!(load_data_source_config(&executor, &other).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn request_data_source_still_requires_its_http_connector() {
+        let (_dir, executor) = temp_executor();
+        let data_source_iri = "foundation:DataSource_request_without_connector";
+        let data_source = Individual::new(data_source_iri);
+        executor
+            .write(move |conn| {
+                data_source
+                    .assert_without_icon(
+                        conn,
+                        "foundation:DataSource",
+                        "Synthetic HTTP source",
+                        "data_sync",
+                    )
+                    .map_err(|error| error.to_string())?;
+                data_source
+                    .add_property(
+                        conn,
+                        "foundation:transportKind",
+                        vec![str_lit(TRANSPORT_REQUEST)],
+                        "test",
+                    )
+                    .map_err(|error| error.to_string())?;
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
+
+        let error = load_data_source_config(&executor, data_source_iri)
+            .await
+            .err()
+            .expect("request source without connector must fail");
+        assert!(
+            error.contains("has no usesConnector"),
+            "unexpected error: {error}"
+        );
+    }
 }

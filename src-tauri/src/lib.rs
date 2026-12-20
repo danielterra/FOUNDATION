@@ -53,7 +53,6 @@ pub(crate) mod whatsapp_pending_index;
 #[cfg(feature = "synthetic-harness")]
 #[doc(hidden)]
 pub mod whatsapp_pending_index;
-pub mod whatsapp_raw_recovery;
 pub mod whatsapp_store;
 pub mod whatsapp_wire_validator;
 pub mod write_priority;
@@ -164,6 +163,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::initialize_app,
             commands::whatsapp__get_status,
+            commands::whatsapp__provision_data_sync_source,
             commands::whatsapp__get_connection_snapshot,
             commands::whatsapp__retry_restore,
             commands::whatsapp__get_hub_snapshot,

@@ -1,7 +1,7 @@
 use tauri::{AppHandle, Manager};
 
 use crate::commands::log_backend;
-use crate::data_sync::source::{load_data_source_config, DataSourceConfig};
+use crate::data_sync::source::{load_data_source_config, DataSourceConfig, TRANSPORT_REQUEST};
 use crate::data_sync::staging::{stage_raw_record, StagingInput};
 use crate::owl::DbExecutor;
 
@@ -24,6 +24,12 @@ pub async fn run_extract_cycle(
     let executor = app.state::<DbExecutor>();
 
     let config = load_data_source_config(&executor, data_source_iri).await?;
+    if config.transport_kind != TRANSPORT_REQUEST {
+        return Err(format!(
+            "DataSource {} uses transport '{}', not the HTTP request worker",
+            data_source_iri, config.transport_kind
+        ));
+    }
 
     // Opened before the request so a cycle that dies mid-flight still leaves a
     // record. A run written only on success hides exactly the ones worth seeing.

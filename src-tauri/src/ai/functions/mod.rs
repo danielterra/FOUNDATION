@@ -195,6 +195,7 @@ pub fn is_async_tool(name: &str) -> bool {
             | "datasync_run"
             | "datasync_retry_transform"
             | "datasync_upsert_item"
+            | "datasync_materialize_attachment"
             | "datasync_set_transform"
     )
 }
@@ -233,6 +234,9 @@ pub(crate) async fn execute_async_tool_with_idempotency(
         "datasync_run" => data_sync::datasync_run_tool(args, app).await,
         "datasync_retry_transform" => data_sync::datasync_retry_transform_tool(args, app).await,
         "datasync_upsert_item" => data_sync::datasync_upsert_item_tool(args, app).await,
+        "datasync_materialize_attachment" => {
+            data_sync::datasync_materialize_attachment_tool(args, app).await
+        }
         "datasync_set_transform" => data_sync::datasync_set_transform_tool(args, app).await,
         _ => ToolResult {
             success: false,
@@ -268,6 +272,7 @@ pub fn is_read_only_tool(name: &str) -> bool {
             | "datasync_list_runs"
             | "datasync_list_raw"
             | "datasync_inspect_raw"
+            | "datasync_lookup_sync_target"
     )
 }
 
@@ -321,6 +326,7 @@ pub fn execute_read_only_tool(conn: &Connection, call: &ToolCall) -> ToolResult 
         "datasync_list_runs" => data_sync::datasync_list_runs(conn, args),
         "datasync_list_raw" => data_sync::datasync_list_raw(conn, args),
         "datasync_inspect_raw" => data_sync::datasync_inspect_raw(conn, args),
+        "datasync_lookup_sync_target" => data_sync::datasync_lookup_sync_target(conn, args),
         _ => ToolResult {
             success: false,
             result: None,
@@ -385,6 +391,9 @@ pub fn execute_tool(
         "datasync_list_runs" => data_sync::datasync_list_runs(conn, args),
         "datasync_list_raw" => data_sync::datasync_list_raw(conn, args),
         "datasync_inspect_raw" => data_sync::datasync_inspect_raw(conn, args),
+        "datasync_lookup_sync_target" => data_sync::datasync_lookup_sync_target(conn, args),
+        "datasync_mark_raw_error" => data_sync::datasync_mark_raw_error(conn, args),
+        "datasync_requeue_deferred" => data_sync::datasync_requeue_deferred(conn, args),
         _ => ToolResult {
             success: false,
             result: None,

@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::owl::{
     find_entities_with_property_bounded, find_entities_with_property_keyset, get_iri_property,
-    get_literal_property, list_records_page, Connection, Individual, Object, RecordListQuery,
+    get_literal_property, list_records_page, Class, ClassType, Connection, Individual, Object,
+    Property, PropertyType, RecordListQuery,
 };
 
 /// Status IRIs for RawDataRecord transform outcomes.
@@ -23,12 +24,416 @@ pub const SYNCRECORD_STATUS_SYNCED: &str = "foundation:Status_1781300928637";
 pub const SYNCRECORD_STATUS_PENDING: &str = "foundation:Pending";
 pub const SYNCRECORD_STATUS_CONFLICT: &str = "foundation:Status_1781300928665";
 
+/// Resolve one entity by an exact property/value pair, creating it at a
+/// caller-provided cross-source IRI only when no current match exists. The
+/// caller must already be inside its write transaction.
+pub fn resolve_or_create_unique_entity_in_transaction(
+    conn: &mut Connection,
+    class_iri: &str,
+    property_iri: &str,
+    value: &Object,
+    create_iri: &str,
+    label: &str,
+    require_single_value: bool,
+    initial_status_iri: &str,
+) -> Result<String, String> {
+    if !Class::exists(conn, class_iri) {
+        return Err(format!("resolve_unique class {class_iri} does not exist"));
+    }
+    if create_iri.trim().is_empty() {
+        return Err("resolve_unique create_iri is required".into());
+    }
+    let property = Property::get(conn, property_iri)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("resolve_unique property {property_iri} does not exist"))?;
+    if property.property_type == PropertyType::DatatypeProperty {
+        return Err("resolve_unique currently requires an object property value".into());
+    }
+    if property.domains.is_empty()
+        || !property
+            .domains
+            .iter()
+            .any(|domain| crate::owl::is_subclass_of(conn, class_iri, domain))
+    {
+        return Err(format!(
+            "resolve_unique class {class_iri} is outside property {property_iri} domain"
+        ));
+    }
+    let target_iri = value
+        .as_iri()
+        .ok_or_else(|| "resolve_unique value must be an @iri reference".to_string())?;
+    if property.ranges.is_empty()
+        || !property.ranges.iter().any(|range| {
+            range == "owl:Thing" || crate::owl::is_instance_of(conn, target_iri, range)
+        })
+    {
+        return Err(format!(
+            "resolve_unique value is outside property {property_iri} range"
+        ));
+    }
+
+    let matches = crate::owl::query_by_predicate_object(conn, property_iri, target_iri)
+        .map_err(|error| error.to_string())?
+        .triples
+        .into_iter()
+        .map(|triple| triple.subject)
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut valid_matches = Vec::new();
+    for candidate in matches {
+        if !crate::owl::is_instance_of(conn, &candidate, class_iri) {
+            return Err(format!(
+                "resolve_unique property match {candidate} is not an instance of {class_iri}"
+            ));
+        }
+        if require_single_value {
+            let values = crate::owl::get_all_iri_properties(conn, &candidate, property_iri)
+                .map_err(|error| error.to_string())?;
+            if values.as_slice() != [target_iri] {
+                return Err(format!(
+                    "resolve_unique match {candidate} has multiple or conflicting values for {property_iri}"
+                ));
+            }
+        }
+        valid_matches.push(candidate);
+    }
+    match valid_matches.as_slice() {
+        [candidate] => return Ok(candidate.clone()),
+        [] => {}
+        _ => {
+            return Err(format!(
+                "resolve_unique found multiple {class_iri} matches for {property_iri}"
+            ));
+        }
+    }
+
+    if get_iri_property(conn, create_iri, TYPE_PREDICATE)
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        return Err(format!(
+            "resolve_unique create_iri {create_iri} is occupied without the requested match"
+        ));
+    }
+    let entity = Individual::new(create_iri);
+    entity
+        .assert_without_icon(conn, class_iri, label, "data_sync")
+        .map_err(|error| format!("create resolve_unique entity: {error}"))?;
+    crate::core_ontology::status::validate_allowed_status(conn, class_iri, initial_status_iri)
+        .map_err(|error| format!("resolve_unique initial status: {error}"))?;
+    entity
+        .add_property(
+            conn,
+            "foundation:hasStatus",
+            vec![Object::Iri(initial_status_iri.to_string())],
+            "data_sync",
+        )
+        .map_err(|error| format!("set resolve_unique initial status: {error}"))?;
+    entity
+        .add_property(conn, property_iri, vec![value.clone()], "data_sync")
+        .map_err(|error| format!("set resolve_unique property: {error}"))?;
+    Ok(create_iri.to_string())
+}
+
 const DATA_SOURCE_CLASS: &str = "foundation:DataSource";
 const RAW_RECORD_CLASS: &str = "foundation:RawDataRecord";
 const SYNC_RUN_CLASS: &str = "foundation:SyncRun";
 const TYPE_PREDICATE: &str = "rdf:type";
 const SOURCE_PREDICATE: &str = "foundation:belongsToDataSource";
 const STATUS_PREDICATE: &str = "foundation:hasStatus";
+const CHECKPOINT_CLASS: &str = "foundation:DataSyncCheckpoint";
+const CHECKPOINT_ACTIVE_STATUS: &str = "foundation:Status_1773183515321";
+
+const DATASYNC_MANAGER_WIDGET_IRI: &str = "foundation:WidgetType_DataSyncManager";
+const DATASYNC_MANAGER_WIDGET_ID: &str = "datasync_manager";
+
+/// Ensure the shared DataSource properties used by the generic source adapter
+/// exist in installations whose base ontology predates the current contract.
+/// This is part of the normal Core ontology startup sync, so it upgrades the
+/// live ontology when an installed seed predates the DataSource contract.
+fn ensure_data_source_contract_property(
+    conn: &mut Connection,
+    iri: &str,
+    label: &str,
+    comment: &str,
+    property_type: PropertyType,
+    range: &str,
+) -> Result<(), String> {
+    let current = Property::get(conn, iri).map_err(|error| error.to_string())?;
+    let (label, comment, domains) = if let Some(current) = current {
+        if current.property_type != property_type {
+            return Err(format!(
+                "DataSource contract property {iri} has incompatible property type"
+            ));
+        }
+        if current.ranges.iter().any(|existing| {
+            existing != range && existing != "owl:Thing" && range != "owl:Thing"
+        }) {
+            return Err(format!(
+                "DataSource contract property {iri} has incompatible range"
+            ));
+        }
+        let mut domains = current.domains;
+        if !domains.iter().any(|domain| domain == DATA_SOURCE_CLASS) {
+            domains.push(DATA_SOURCE_CLASS.into());
+        }
+        (current.label.unwrap_or_else(|| label.into()), current.comment, domains)
+    } else {
+        (label.into(), Some(comment.into()), vec![DATA_SOURCE_CLASS.into()])
+    };
+    let domain_refs = domains.iter().map(String::as_str).collect::<Vec<_>>();
+
+    // `assert` is append-only for domains/ranges. Reuse the existing metadata
+    // when present and add DataSource alongside existing domains, preserving
+    // the shared property definition for other source types.
+    Property::new(iri)
+        .assert(
+            conn,
+            property_type,
+            &label,
+            comment.as_deref(),
+            &domain_refs,
+            Some(range),
+            None,
+            "data_sync_schema",
+        )
+        .map_err(|error| format!("DataSource contract property {iri}: {error}"))
+}
+
+/// Ensures the canonical Data Sync Manager WidgetType and its DataSource
+/// default mapping. The component implementation remains app-owned; this
+/// ontology contract lets fresh installations discover the widget normally.
+pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
+    crate::owl::with_transaction(conn, |conn| {
+        // `ensure_integrated_library_data_source` writes these properties at
+        // the authenticated source boundary. Keep the contract in Core schema
+        // so both existing and fresh installations can provision that source.
+        for (iri, label, comment, property_type, range) in [
+            (
+                "foundation:syncNamespace",
+                "Sync Namespace",
+                "Namespace used to derive stable synchronized entity identities.",
+                PropertyType::DatatypeProperty,
+                "xsd:string",
+            ),
+            (
+                "foundation:syncDirection",
+                "Sync Direction",
+                "Direction of data movement for this source.",
+                PropertyType::DatatypeProperty,
+                "xsd:string",
+            ),
+            (
+                "foundation:transportKind",
+                "Transport Kind",
+                "Transport mechanism used by this DataSource.",
+                PropertyType::DatatypeProperty,
+                "xsd:string",
+            ),
+            (
+                "foundation:transformTriggerMode",
+                "Transform Trigger Mode",
+                "When the DataSource starts its configured transform Automation.",
+                PropertyType::DatatypeProperty,
+                "xsd:string",
+            ),
+            (
+                "foundation:transformAutomation",
+                "Transform Automation",
+                "Data Sync Automation configured to transform this source's RawDataRecords.",
+                PropertyType::ObjectProperty,
+                "foundation:Automation",
+            ),
+            (
+                "foundation:usesConnector",
+                "Uses Connector",
+                "External service connector used by an HTTP DataSource.",
+                PropertyType::ObjectProperty,
+                "foundation:ExternalServiceConnector",
+            ),
+        ] {
+            ensure_data_source_contract_property(
+                conn,
+                iri,
+                label,
+                comment,
+                property_type,
+                range,
+            )?;
+        }
+
+        // Continuation checkpoints are generic Data Sync state. The class and
+        // its opaque source/partition/cursor contract must be present on fresh
+        // installs as well as older local databases before adapters can write.
+        if !Class::exists(conn, CHECKPOINT_CLASS) {
+            Class::new(CHECKPOINT_CLASS)
+                .assert(
+                    conn,
+                    ClassType::OwlClass,
+                    "Data Sync Checkpoint",
+                    "sync_alt",
+                    Some("foundation:AbstractContinuant"),
+                    "data_sync_schema",
+                )
+                .map_err(|error| format!("Data Sync checkpoint class: {error}"))?;
+        }
+        for (iri, label) in [
+            ("foundation:checkpointPartitionKey", "Checkpoint Partition Key"),
+            ("foundation:checkpointCursor", "Checkpoint Cursor"),
+        ] {
+            let current = Property::get(conn, iri).map_err(|error| error.to_string())?;
+            let (label, comment, domains) = if let Some(current) = current {
+                if current.property_type != PropertyType::DatatypeProperty
+                    || current.ranges.iter().any(|range| range != "xsd:string")
+                {
+                    return Err(format!("Data Sync checkpoint property {iri} is incompatible"));
+                }
+                let mut domains = current.domains;
+                if !domains.iter().any(|domain| domain == CHECKPOINT_CLASS) {
+                    domains.push(CHECKPOINT_CLASS.into());
+                }
+                (current.label.unwrap_or_else(|| label.into()), current.comment, domains)
+            } else {
+                (label.to_string(), None, vec![CHECKPOINT_CLASS.to_string()])
+            };
+            let domain_refs = domains.iter().map(String::as_str).collect::<Vec<_>>();
+            Property::new(iri)
+                .assert(
+                    conn,
+                    PropertyType::DatatypeProperty,
+                    &label,
+                    comment.as_deref(),
+                    &domain_refs,
+                    Some("xsd:string"),
+                    None,
+                    "data_sync_schema",
+                )
+                .map_err(|error| format!("Data Sync checkpoint property {iri}: {error}"))?;
+            crate::owl::cardinality::add_class_max_cardinality(
+                conn,
+                CHECKPOINT_CLASS,
+                iri,
+                1,
+                "data_sync_schema",
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        let mut allowed_statuses = crate::owl::get_all_iri_properties(
+            conn,
+            CHECKPOINT_CLASS,
+            "foundation:allowedStatus",
+        )
+        .map_err(|error| error.to_string())?;
+        if !allowed_statuses.iter().any(|status| status == CHECKPOINT_ACTIVE_STATUS) {
+            allowed_statuses.push(CHECKPOINT_ACTIVE_STATUS.to_string());
+            let allowed_status_refs = allowed_statuses
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            crate::owl::replace_all_property_iris(
+                conn,
+                CHECKPOINT_CLASS,
+                "foundation:allowedStatus",
+                &allowed_status_refs,
+                "data_sync_schema",
+            )
+            .map_err(|error| error.to_string())?;
+        }
+
+        let status = crate::core_ontology::status::resolve_active_status(conn)?;
+        if !Individual::exists(conn, DATASYNC_MANAGER_WIDGET_IRI)
+            .map_err(|error| error.to_string())?
+        {
+            Individual::new(DATASYNC_MANAGER_WIDGET_IRI)
+                .assert(
+                    conn,
+                    "foundation:WidgetType",
+                    "Data Sync Manager",
+                    "sync_alt",
+                    "data_sync_schema",
+                )
+                .map_err(|error| format!("Data Sync WidgetType: {error}"))?;
+        }
+        let widget = Individual::new(DATASYNC_MANAGER_WIDGET_IRI);
+        for (predicate, value) in [
+            ("foundation:widgetTypeId", DATASYNC_MANAGER_WIDGET_ID),
+            ("foundation:widgetSupportedClass", DATA_SOURCE_CLASS),
+            ("foundation:widgetDefaultWidthRole", "5/6"),
+            (
+                "foundation:widgetUsageNote",
+                "Use to review DataSources and their staged records. Open with widget_type datasync_manager.",
+            ),
+        ] {
+            let current = get_literal_property(conn, DATASYNC_MANAGER_WIDGET_IRI, predicate)
+                .map_err(|error| error.to_string())?;
+            if current.as_deref() != Some(value) {
+                widget
+                    .replace_property_literals(
+                        conn,
+                        predicate,
+                        vec![Object::Literal {
+                            value: value.into(),
+                            datatype: Some("xsd:string".into()),
+                            language: None,
+                        }],
+                        "data_sync_schema",
+                    )
+                    .map_err(|error| format!("Data Sync WidgetType {predicate}: {error}"))?;
+            }
+        }
+        for (predicate, value) in [
+            ("foundation:widgetDefaultWidth", "920"),
+            ("foundation:widgetDefaultHeight", "640"),
+        ] {
+            let current = get_literal_property(conn, DATASYNC_MANAGER_WIDGET_IRI, predicate)
+                .map_err(|error| error.to_string())?;
+            if current.as_deref() != Some(value) {
+                widget
+                    .replace_property_literals(
+                        conn,
+                        predicate,
+                        vec![Object::Literal {
+                            value: value.into(),
+                            datatype: Some("xsd:decimal".into()),
+                            language: None,
+                        }],
+                        "data_sync_schema",
+                    )
+                    .map_err(|error| format!("Data Sync WidgetType {predicate}: {error}"))?;
+            }
+        }
+        if get_iri_property(conn, DATASYNC_MANAGER_WIDGET_IRI, STATUS_PREDICATE)
+            .map_err(|error| error.to_string())?
+            .as_deref()
+            != Some(status.as_str())
+        {
+            widget
+                .add_property(
+                    conn,
+                    STATUS_PREDICATE,
+                    vec![Object::Iri(status)],
+                    "data_sync_schema",
+                )
+                .map_err(|error| format!("Data Sync WidgetType status: {error}"))?;
+        }
+        let current_default = get_literal_property(conn, DATA_SOURCE_CLASS, "foundation:defaultWidgetType")
+            .map_err(|error| error.to_string())?;
+        if current_default.as_deref() != Some(DATASYNC_MANAGER_WIDGET_ID) {
+            Individual::new(DATA_SOURCE_CLASS)
+                .replace_property_literals(
+                    conn,
+                    "foundation:defaultWidgetType",
+                    vec![Object::Literal {
+                        value: DATASYNC_MANAGER_WIDGET_ID.into(),
+                        datatype: Some("xsd:string".into()),
+                        language: None,
+                    }],
+                    "data_sync_schema",
+                )
+                .map_err(|error| format!("DataSource default WidgetType: {error}"))?;
+        }
+        Ok(())
+    })
+}
 
 #[derive(Debug, Serialize)]
 pub struct RawRecordSummary {
@@ -58,8 +463,6 @@ pub struct RawRecordDetail {
     pub retry_count: Option<i64>,
     pub raw_source_ref: Option<String>,
     pub raw_payload: Option<String>,
-    pub raw_file_iri: Option<String>,
-    pub raw_file_path: Option<String>,
     pub transform_error: Option<String>,
 }
 
@@ -255,13 +658,6 @@ pub fn inspect_raw_record(conn: &Connection, raw_iri: &str) -> Result<RawRecordD
         return Err(format!("{} is not a RawDataRecord", raw_iri));
     }
 
-    let raw_file_iri = optional_iri(conn, raw_iri, "foundation:rawFile")?;
-    let raw_file_path = raw_file_iri
-        .as_deref()
-        .map(|file_iri| optional_literal(conn, file_iri, "foundation:filePath"))
-        .transpose()?
-        .flatten();
-
     Ok(RawRecordDetail {
         iri: raw_iri.to_string(),
         data_source_iri: optional_iri(conn, raw_iri, SOURCE_PREDICATE)?,
@@ -271,8 +667,6 @@ pub fn inspect_raw_record(conn: &Connection, raw_iri: &str) -> Result<RawRecordD
         retry_count: optional_i64(conn, raw_iri, "foundation:retryCount")?,
         raw_source_ref: optional_literal(conn, raw_iri, "foundation:rawSourceRef")?,
         raw_payload: optional_literal(conn, raw_iri, "foundation:rawPayload")?,
-        raw_file_iri,
-        raw_file_path,
         transform_error: optional_literal(conn, raw_iri, "foundation:transformError")?,
     })
 }
@@ -286,9 +680,12 @@ pub fn validate_retryable(conn: &Connection, raw_iri: &str) -> Result<String, St
     }
 
     let status = required_iri(conn, raw_iri, STATUS_PREDICATE)?;
-    if status != STATUS_ERROR {
+    let unsupported_pending = status == STATUS_PENDING
+        && optional_literal(conn, raw_iri, "foundation:transformError")?
+            .is_some_and(|reason| reason.starts_with("unsupported"));
+    if status != STATUS_ERROR && !unsupported_pending {
         return Err(format!(
-            "record {} has status {} — only Error records can be retried",
+            "record {} has status {} — only Error records or explicitly unsupported Pending records can be retried",
             raw_iri, status
         ));
     }
@@ -558,6 +955,59 @@ fn sanitize_external_id(id: &str) -> String {
     out
 }
 
+/// Resolve an external item identity through the SyncRecord namespace of one
+/// DataSource. The deterministic IRI is only a candidate: validate the record
+/// type, exact source and exact external ID before trusting its target, because
+/// sanitization is not itself an identity proof.
+pub fn lookup_sync_record_target(
+    conn: &Connection,
+    data_source_iri: &str,
+    external_id: &str,
+) -> Result<Option<String>, String> {
+    if external_id.is_empty() {
+        return Err("external_id must not be empty".into());
+    }
+    if !crate::owl::is_instance_of(conn, data_source_iri, DATA_SOURCE_CLASS) {
+        return Err("DataSource identity is invalid".into());
+    }
+    let namespace = crate::owl::get_literal_property(conn, data_source_iri, "foundation:syncNamespace")
+        .map_err(|error| error.to_string())?
+        .unwrap_or_else(|| "foundation".to_string());
+    let candidate = format!("{}_sync_{}", namespace, sanitize_external_id(external_id));
+    let candidate_type = crate::owl::get_iri_property(conn, &candidate, TYPE_PREDICATE)
+        .map_err(|error| error.to_string())?;
+    if candidate_type.is_none() {
+        return Ok(None);
+    }
+    if !crate::owl::is_instance_of(conn, &candidate, "foundation:SyncRecord") {
+        return Err("SyncRecord identity candidate has the wrong type".into());
+    }
+    let source = crate::owl::get_iri_property(conn, &candidate, SOURCE_PREDICATE)
+        .map_err(|error| error.to_string())?;
+    let recorded_external_id = crate::owl::query_by_entity_predicate(conn, &candidate, "foundation:externalId")
+        .map_err(|error| error.to_string())?
+        .triples
+        .into_iter()
+        .filter_map(|triple| triple.object.as_literal())
+        .collect::<Vec<_>>();
+    if source.as_deref() != Some(data_source_iri)
+        || recorded_external_id.as_slice() != [external_id]
+    {
+        return Err("SyncRecord candidate identity conflicts with the requested source or external_id".into());
+    }
+    let targets = crate::owl::query_by_entity_predicate(conn, &candidate, "foundation:mapsToThing")
+        .map_err(|error| error.to_string())?
+        .triples
+        .into_iter()
+        .filter_map(|triple| triple.object.as_iri().map(str::to_string))
+        .collect::<Vec<_>>();
+    match targets.as_slice() {
+        [target] => Ok(Some(target.to_string())),
+        [] => Err("SyncRecord has no mapped entity".into()),
+        _ => Err("SyncRecord maps to multiple entities".into()),
+    }
+}
+
 /// Asserts (upsert) a SyncRecord linking `data_source_iri` + `external_id` to `thing_iri`.
 ///
 /// The SyncRecord IRI is itself deterministic: `{namespace}_sync_{sanitized_external_id}`.
@@ -583,6 +1033,23 @@ pub fn upsert_sync_record(
     let already_exists = get_iri_property(conn, &sync_iri, "rdf:type")
         .map_err(|e| e.to_string())?
         .is_some();
+
+    if already_exists {
+        if !crate::owl::is_instance_of(conn, &sync_iri, "foundation:SyncRecord") {
+            return Err("SyncRecord identity candidate has the wrong type".into());
+        }
+        let recorded_source = get_iri_property(conn, &sync_iri, SOURCE_PREDICATE)
+            .map_err(|e| e.to_string())?;
+        let recorded_external_id = get_literal_property(conn, &sync_iri, "foundation:externalId")
+            .map_err(|e| e.to_string())?;
+        if recorded_source.as_deref() != Some(data_source_iri)
+            || recorded_external_id.as_deref() != Some(external_id)
+        {
+            return Err(
+                "SyncRecord identity candidate conflicts with DataSource or external_id".into(),
+            );
+        }
+    }
 
     if !already_exists {
         ind.assert(
@@ -787,7 +1254,7 @@ pub fn mark_raw_transformed(
 }
 
 /// Marks a RawDataRecord as Error and records the error message.
-/// The rawPayload/rawFile remains intact.
+/// The rawPayload remains intact.
 pub fn mark_raw_error(
     conn: &mut crate::owl::Connection,
     raw_iri: &str,
@@ -893,6 +1360,174 @@ mod tests {
     use super::*;
     use crate::eavto::test_helpers::setup_test_db;
 
+    fn define(conn: &mut Connection, name: &str, args: serde_json::Value) {
+        let result = crate::ai::functions::execute_tool(
+            conn,
+            &crate::ai::functions::ToolCall { name: name.to_string(), arguments: args },
+            None,
+            None,
+        );
+        assert!(result.success, "{} failed: {:?}", name, result.error);
+    }
+
+    #[test]
+    fn data_sync_manager_widget_is_seeded_and_linked_to_data_source_idempotently() {
+        let mut conn = setup_test_db();
+        crate::owl::seed_icon_library(&mut conn);
+        // The generic test ontology omits lifecycle statuses, while production
+        // core ontology seeds Ativo before Data Sync's schema is initialized.
+        Class::new("foundation:Status")
+            .assert(
+                &mut conn,
+                crate::owl::ClassType::OwlClass,
+                "Status",
+                "circle",
+                Some("owl:Thing"),
+                "data_sync_test",
+            )
+            .unwrap();
+        Class::new("foundation:WidgetType")
+            .assert(
+                &mut conn,
+                crate::owl::ClassType::OwlClass,
+                "Widget Type",
+                "widgets",
+                Some("owl:Thing"),
+                "data_sync_test",
+            )
+            .unwrap();
+        Class::new(DATA_SOURCE_CLASS)
+            .assert(
+                &mut conn,
+                crate::owl::ClassType::OwlClass,
+                "Data Source",
+                "sync",
+                Some("owl:Thing"),
+                "data_sync_test",
+            )
+            .unwrap();
+        for (iri, label, domain, datatype) in [
+            ("foundation:widgetTypeId", "Widget type ID", "foundation:WidgetType", "xsd:string"),
+            ("foundation:widgetSupportedClass", "Supported class", "foundation:WidgetType", "xsd:string"),
+            ("foundation:widgetDefaultWidthRole", "Width role", "foundation:WidgetType", "xsd:string"),
+            ("foundation:widgetUsageNote", "Usage note", "foundation:WidgetType", "xsd:string"),
+            ("foundation:widgetDefaultWidth", "Default width", "foundation:WidgetType", "xsd:decimal"),
+            ("foundation:widgetDefaultHeight", "Default height", "foundation:WidgetType", "xsd:decimal"),
+            ("foundation:defaultWidgetType", "Default widget type", "owl:Class", "xsd:string"),
+        ] {
+            Property::new(iri)
+                .assert(
+                    &mut conn,
+                    PropertyType::DatatypeProperty,
+                    label,
+                    None,
+                    &[domain],
+                    Some(datatype),
+                    if datatype == "xsd:decimal" { Some("unit:Pixel") } else { None },
+                    "data_sync_test",
+                )
+                .unwrap();
+        }
+        Property::new("foundation:hasStatus")
+            .assert(
+                &mut conn,
+                PropertyType::ObjectProperty,
+                "Status",
+                None,
+                &["foundation:WidgetType"],
+                Some("foundation:Status"),
+                None,
+                "data_sync_test",
+            )
+            .unwrap();
+        Property::new("foundation:transportKind")
+            .assert(
+                &mut conn,
+                PropertyType::DatatypeProperty,
+                "Existing transport label",
+                Some("Existing shared source transport contract."),
+                &["test:LegacySource"],
+                Some("xsd:string"),
+                None,
+                "data_sync_test",
+            )
+            .unwrap();
+        Individual::new("test:Status_Ativo")
+            .assert_without_icon(&mut conn, "foundation:Status", "Ativo", "data_sync_test")
+            .unwrap();
+        sync_schema(&mut conn).unwrap();
+        sync_schema(&mut conn).unwrap();
+
+        assert!(Class::exists(&conn, CHECKPOINT_CLASS));
+        for property_iri in [
+            "foundation:checkpointPartitionKey",
+            "foundation:checkpointCursor",
+        ] {
+            let property = Property::get(&conn, property_iri)
+                .unwrap()
+                .expect("checkpoint property should be provisioned");
+            assert_eq!(property.property_type, PropertyType::DatatypeProperty);
+            assert!(property.domains.iter().any(|domain| domain == CHECKPOINT_CLASS));
+            assert!(property.ranges.iter().any(|range| range == "xsd:string"));
+        }
+        assert!(crate::owl::get_all_iri_properties(
+            &conn,
+            CHECKPOINT_CLASS,
+            "foundation:allowedStatus"
+        )
+        .unwrap()
+        .iter()
+        .any(|status| status == CHECKPOINT_ACTIVE_STATUS));
+
+        let widget = Individual::get(&conn, DATASYNC_MANAGER_WIDGET_IRI)
+            .unwrap()
+            .unwrap();
+        assert!(widget.types.iter().any(|class| class.iri == "foundation:WidgetType"));
+        assert_eq!(
+            get_literal_property(&conn, DATASYNC_MANAGER_WIDGET_IRI, "foundation:widgetTypeId")
+                .unwrap()
+                .as_deref(),
+            Some(DATASYNC_MANAGER_WIDGET_ID)
+        );
+        let trigger_mode = Property::get(&conn, "foundation:transformTriggerMode")
+            .unwrap()
+            .expect("trigger mode contract is provisioned");
+        assert_eq!(trigger_mode.property_type, PropertyType::DatatypeProperty);
+        assert!(trigger_mode.domains.iter().any(|domain| domain == DATA_SOURCE_CLASS));
+        assert!(trigger_mode.ranges.iter().any(|range| range == "xsd:string"));
+        let transport_kind = Property::get(&conn, "foundation:transportKind")
+            .unwrap()
+            .expect("transport kind contract is preserved");
+        assert_eq!(transport_kind.label.as_deref(), Some("Existing transport label"));
+        assert_eq!(
+            transport_kind.comment.as_deref(),
+            Some("Existing shared source transport contract.")
+        );
+        assert!(transport_kind.domains.iter().any(|domain| domain == "test:LegacySource"));
+        assert!(transport_kind.domains.iter().any(|domain| domain == DATA_SOURCE_CLASS));
+        assert_eq!(
+            get_literal_property(
+                &conn,
+                DATASYNC_MANAGER_WIDGET_IRI,
+                "foundation:widgetSupportedClass",
+            )
+            .unwrap()
+            .as_deref(),
+            Some(DATA_SOURCE_CLASS)
+        );
+        assert_eq!(
+            get_literal_property(&conn, DATA_SOURCE_CLASS, "foundation:defaultWidgetType")
+                .unwrap()
+                .as_deref(),
+            Some(DATASYNC_MANAGER_WIDGET_ID)
+        );
+        let listed = crate::commands::widget::try_blackboard__list_widget_types(&conn).unwrap();
+        assert!(listed.iter().any(|widget_type| {
+            widget_type.id == DATASYNC_MANAGER_WIDGET_ID
+                && widget_type.supported_class == DATA_SOURCE_CLASS
+        }));
+    }
+
     #[test]
     fn data_source_page_without_sources_has_a_snapshot() {
         let conn = setup_test_db();
@@ -942,6 +1577,98 @@ mod tests {
             "got: {}",
             iri
         );
+    }
+
+    #[test]
+    fn lookup_sync_record_is_source_scoped_and_rejects_identity_conflicts() {
+        let mut conn = setup_test_db();
+        crate::owl::seed_icon_library(&mut conn);
+        let properties = [
+            ("foundation:syncNamespace", "datatype", "xsd:string"),
+            ("foundation:belongsToDataSource", "object", "owl:Thing"),
+            ("foundation:externalId", "datatype", "xsd:string"),
+            ("foundation:mapsToThing", "object", "owl:Thing"),
+            ("foundation:lastSyncedAt", "datatype", "xsd:dateTime"),
+            ("foundation:syncStatus", "object", "owl:Thing"),
+            ("foundation:hasStatus", "object", "owl:Thing"),
+        ];
+        for (iri, property_type, range) in properties {
+            define(&mut conn, "define_property", serde_json::json!({"operations": [{
+                "iri": iri, "label": iri, "property_type": property_type, "range": range
+            }]}));
+        }
+        for class in [DATA_SOURCE_CLASS, "foundation:SyncRecord", "foundation:Status"] {
+            define(&mut conn, "define_class", serde_json::json!({"operations": [{
+                "iri": class, "label": class, "icon": "sync_alt", "super_classes": ["owl:Thing"],
+                "add_properties": properties.iter().map(|(iri, _, _)| *iri).collect::<Vec<_>>()
+            }]}));
+        }
+        Individual::new(SYNCRECORD_STATUS_SYNCED)
+            .assert_without_icon(&mut conn, "foundation:Status", "Synced", "fixture")
+            .unwrap();
+        Individual::new("test:message")
+            .assert_without_icon(&mut conn, "owl:Thing", "Message", "fixture")
+            .unwrap();
+        for (source, namespace) in [("test:source-a", "test:source_a"), ("test:source-b", "test:source_b")] {
+            Individual::new(source)
+                .assert_without_icon(&mut conn, DATA_SOURCE_CLASS, source, "fixture")
+                .unwrap();
+            Individual::new(source)
+                .add_property(
+                    &mut conn,
+                    "foundation:syncNamespace",
+                    vec![Object::Literal {
+                        value: namespace.to_string(),
+                        datatype: Some("xsd:string".into()),
+                        language: None,
+                    }],
+                    "fixture",
+                )
+                .unwrap();
+            upsert_sync_record(&mut conn, source, namespace, "message/1", "test:message")
+                .unwrap();
+        }
+
+        assert_eq!(
+            lookup_sync_record_target(&conn, "test:source-a", "message/1").unwrap().as_deref(),
+            Some("test:message")
+        );
+        assert_eq!(
+            lookup_sync_record_target(&conn, "test:source-b", "message/1").unwrap().as_deref(),
+            Some("test:message")
+        );
+        assert!(lookup_sync_record_target(&conn, "test:source-a", "other-id").unwrap().is_none());
+
+        let sync_iri = format!("{}_sync_{}", "test:source_a", sanitize_external_id("message/1"));
+        Individual::new(&sync_iri)
+            .add_property(
+                &mut conn,
+                "foundation:externalId",
+                vec![Object::Literal {
+                    value: "different-id".into(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                }],
+                "fixture",
+            )
+            .unwrap();
+        assert!(lookup_sync_record_target(&conn, "test:source-a", "message/1")
+            .unwrap_err()
+            .contains("identity conflicts"));
+
+        // A namespace collision must fail before the second source overwrites
+        // the source provenance on the existing deterministic SyncRecord.
+        upsert_sync_record(&mut conn, "test:source-a", "test:shared", "same-id", "test:message")
+            .unwrap();
+        assert!(upsert_sync_record(
+            &mut conn,
+            "test:source-b",
+            "test:shared",
+            "same-id",
+            "test:message",
+        )
+        .unwrap_err()
+        .contains("conflicts with DataSource"));
     }
 }
 

@@ -1,0 +1,364 @@
+use sha2::{Digest, Sha256};
+
+use crate::{
+    core_ontology::data_sync::DATASOURCE_STATUS_ACTIVE,
+    owl::{DbExecutor, Individual, Object, Property, PropertyType},
+};
+
+pub const TRANSPORT_REQUEST: &str = "request";
+pub const TRANSPORT_INTEGRATED_LIBRARY: &str = "integrated_library";
+pub const TRANSFORM_TRIGGER_AFTER_EVENT: &str = "after_event";
+pub const TRANSFORM_TRIGGER_AFTER_EXTRACT: &str = "after_extract";
+pub const TRANSFORM_TRIGGER_MANUAL: &str = "manual";
+
+fn str_lit(value: impl Into<String>) -> Object {
+    Object::Literal {
+        value: value.into(),
+        datatype: Some("xsd:string".to_string()),
+        language: None,
+    }
+}
+
+fn ensure_contract_property(
+    conn: &mut crate::owl::Connection,
+    iri: &str,
+    label: &str,
+    comment: &str,
+    property_type: PropertyType,
+    range: &str,
+) -> Result<(), String> {
+    let current = Property::get(conn, iri).map_err(|error| error.to_string())?;
+    let (label, comment, domains) = if let Some(current) = current {
+        if current.property_type != property_type
+            || current.ranges.iter().any(|existing| {
+                existing != range && existing != "owl:Thing" && range != "owl:Thing"
+            })
+        {
+            return Err(format!(
+                "Integrated library contract property {iri} has an incompatible definition"
+            ));
+        }
+        let mut domains = current.domains;
+        if !domains.iter().any(|domain| domain == "foundation:DataSource") {
+            domains.push("foundation:DataSource".into());
+        }
+        (current.label.unwrap_or_else(|| label.into()), current.comment, domains)
+    } else {
+        (
+            label.to_string(),
+            Some(comment.to_string()),
+            vec!["foundation:DataSource".to_string()],
+        )
+    };
+    let domain_refs = domains.iter().map(String::as_str).collect::<Vec<_>>();
+    Property::new(iri)
+        .assert(
+            conn,
+            property_type,
+            &label,
+            comment.as_deref(),
+            &domain_refs,
+            Some(range),
+            None,
+            "integrated_library_schema",
+        )
+        .map_err(|error| format!("Integrated library contract property {iri}: {error}"))
+}
+
+async fn ensure_data_source_schema(executor: &DbExecutor) -> Result<(), String> {
+    executor
+        .write(|conn| {
+            crate::owl::with_transaction(conn, |conn| {
+                for (iri, label, comment, property_type, range) in [
+                    (
+                        "foundation:syncNamespace",
+                        "Sync Namespace",
+                        "Namespace used to derive stable synchronized entity identities.",
+                        PropertyType::DatatypeProperty,
+                        "xsd:string",
+                    ),
+                    (
+                        "foundation:syncDirection",
+                        "Sync Direction",
+                        "Direction of data movement for this source.",
+                        PropertyType::DatatypeProperty,
+                        "xsd:string",
+                    ),
+                    (
+                        "foundation:transportKind",
+                        "Transport Kind",
+                        "Transport mechanism used by this DataSource.",
+                        PropertyType::DatatypeProperty,
+                        "xsd:string",
+                    ),
+                    (
+                        "foundation:transformTriggerMode",
+                        "Transform Trigger Mode",
+                        "When the DataSource starts its configured transform Automation.",
+                        PropertyType::DatatypeProperty,
+                        "xsd:string",
+                    ),
+                    (
+                        "foundation:transformAutomation",
+                        "Transform Automation",
+                        "Data Sync Automation configured for this DataSource.",
+                        PropertyType::ObjectProperty,
+                        "foundation:Automation",
+                    ),
+                    (
+                        "foundation:usesConnector",
+                        "Uses Connector",
+                        "External service connector used by an HTTP DataSource.",
+                        PropertyType::ObjectProperty,
+                        "foundation:ExternalServiceConnector",
+                    ),
+                ] {
+                    ensure_contract_property(conn, iri, label, comment, property_type, range)?;
+                }
+                Ok(String::new())
+            })
+        })
+        .await?;
+    Ok(())
+}
+
+/// Ensure an account-scoped DataSource for an in-process library. The caller
+/// supplies the account key only as input to the opaque deterministic IRI.
+/// No Automation is linked here: a configured source may opt into the generic
+/// DataSync trigger later, while an unconfigured source only captures RAWs.
+pub async fn ensure_data_source(
+    executor: &DbExecutor,
+    source_namespace: &str,
+    source_key: &str,
+) -> Result<String, String> {
+    ensure_data_source_schema(executor).await?;
+    if source_namespace.trim().is_empty() || source_key.is_empty() {
+        return Err("Integrated library DataSource identity is incomplete".into());
+    }
+    let data_source_iri = data_source_iri(source_namespace, source_key);
+    let namespace_suffix = data_source_iri
+        .strip_prefix("foundation:DataSource_")
+        .unwrap_or(&data_source_iri);
+    let sync_namespace = format!(
+        "{}_{}",
+        source_namespace,
+        namespace_suffix.chars().take(20).collect::<String>()
+    );
+    let iri_for_write = data_source_iri.clone();
+    executor
+        .write(move |conn| {
+            crate::owl::with_transaction(conn, |conn| {
+                if Individual::exists(conn, &iri_for_write).map_err(|e| e.to_string())? {
+                    let types = crate::owl::query_by_entity_predicate(
+                        conn,
+                        &iri_for_write,
+                        "rdf:type",
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if !types
+                        .triples
+                        .iter()
+                        .any(|triple| triple.object.as_iri() == Some("foundation:DataSource"))
+                        || crate::owl::get_literal_property(
+                            conn,
+                            &iri_for_write,
+                            "foundation:transportKind",
+                        )
+                        .map_err(|e| e.to_string())?
+                        .as_deref()
+                            != Some(TRANSPORT_INTEGRATED_LIBRARY)
+                    {
+                        return Err("Integrated library DataSource identity conflict".into());
+                    }
+                    for (property, value) in [
+                        ("foundation:syncNamespace", sync_namespace.clone()),
+                        (
+                            "foundation:transformTriggerMode",
+                            TRANSFORM_TRIGGER_MANUAL.to_string(),
+                        ),
+                    ] {
+                        if crate::owl::get_literal_property(conn, &iri_for_write, property)
+                            .map_err(|e| e.to_string())?
+                            .is_none()
+                        {
+                            Individual::new(&iri_for_write)
+                                .add_property(conn, property, vec![str_lit(value)], "data_sync")
+                                .map_err(|e| format!("integrated DataSource {property}: {e}"))?;
+                        }
+                    }
+                    return Ok(iri_for_write);
+                }
+
+                let source = Individual::new(&iri_for_write);
+                source
+                    .assert_without_icon(
+                        conn,
+                        "foundation:DataSource",
+                        "Integrated library source",
+                        "data_sync",
+                    )
+                    .map_err(|e| format!("assert integrated DataSource: {e}"))?;
+                for (property, value) in [
+                    (
+                        "foundation:hasStatus",
+                        Object::Iri(DATASOURCE_STATUS_ACTIVE.to_string()),
+                    ),
+                    (
+                        "foundation:syncNamespace",
+                        str_lit(sync_namespace),
+                    ),
+                    (
+                        "foundation:transformTriggerMode",
+                        str_lit(TRANSFORM_TRIGGER_MANUAL),
+                    ),
+                    (
+                        "foundation:transportKind",
+                        str_lit(TRANSPORT_INTEGRATED_LIBRARY),
+                    ),
+                    ("foundation:syncDirection", str_lit("in")),
+                ] {
+                    source
+                        .add_property(conn, property, vec![value], "data_sync")
+                        .map_err(|e| format!("integrated DataSource {property}: {e}"))?;
+                }
+                Ok(iri_for_write)
+            })
+        })
+        .await?;
+    Ok(data_source_iri)
+}
+
+pub(crate) fn data_source_iri(source_namespace: &str, source_key: &str) -> String {
+    let identity = format!("integrated-library-v1\0{source_namespace}\0{source_key}");
+    format!(
+        "foundation:DataSource_{}",
+        hex::encode(Sha256::digest(identity.as_bytes()))
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_AUTOMATION: &str = "foundation:Automation_integrated_library_fixture";
+
+    fn temp_executor() -> (tempfile::TempDir, DbExecutor) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("integrated-library-test.db");
+        let mut conn = crate::eavto::connection::initialize_db(&path).unwrap();
+        crate::owl::seed_icon_library(&mut conn);
+        crate::owl::with_transaction(&mut conn, |conn| {
+            Individual::new(TEST_AUTOMATION)
+                .assert_without_icon(
+                    conn,
+                    "foundation:Automation",
+                    "Synthetic transform",
+                    "integrated_library_fixture",
+                )
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        })
+        .unwrap();
+        (dir, DbExecutor::new(conn, path))
+    }
+
+    #[tokio::test]
+    async fn data_source_creation_is_idempotent_and_preserves_only_explicit_automation() {
+        let (_dir, executor) = temp_executor();
+        let first = ensure_data_source(&executor, "whatsapp", "synthetic-account-a")
+            .await
+            .unwrap();
+        let fresh_transform = executor
+            .read({
+                let source = first.clone();
+                move |conn| {
+                    crate::owl::get_iri_property(
+                        conn,
+                        &source,
+                        "foundation:transformAutomation",
+                    )
+                    .map_err(|error| error.to_string())
+                }
+            })
+            .await
+            .unwrap();
+        assert!(fresh_transform.is_none());
+        let fresh_trigger = executor
+            .read({
+                let source = first.clone();
+                move |conn| {
+                    crate::owl::get_literal_property(
+                        conn,
+                        &source,
+                        "foundation:transformTriggerMode",
+                    )
+                    .map_err(|error| error.to_string())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(fresh_trigger.as_deref(), Some(TRANSFORM_TRIGGER_MANUAL));
+
+        executor
+            .write({
+                let source = first.clone();
+                move |conn| {
+                    Property::new("foundation:transformAutomation")
+                        .assert(
+                            conn,
+                            PropertyType::ObjectProperty,
+                            "Transform Automation",
+                            Some("Explicit fixture configuration."),
+                            &["foundation:DataSource"],
+                            Some("foundation:Automation"),
+                            None,
+                            "integrated_library_fixture",
+                        )
+                        .map_err(|error| error.to_string())?;
+                    Individual::new(&source)
+                        .add_property(
+                            conn,
+                            "foundation:transformAutomation",
+                            vec![Object::Iri(TEST_AUTOMATION.into())],
+                            "integrated_library_fixture",
+                        )
+                        .map_err(|error| error.to_string())?;
+                    Ok(String::new())
+                }
+            })
+            .await
+            .unwrap();
+
+        let same = ensure_data_source(&executor, "whatsapp", "synthetic-account-a")
+            .await
+            .unwrap();
+        let other = ensure_data_source(&executor, "whatsapp", "synthetic-account-b")
+            .await
+            .unwrap();
+        assert_eq!(first, same);
+        assert_ne!(first, other);
+        let configured_transform = executor
+            .read({
+                let source = first.clone();
+                move |conn| {
+                    crate::owl::get_iri_property(
+                        conn,
+                        &source,
+                        "foundation:transformAutomation",
+                    )
+                    .map_err(|error| error.to_string())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(configured_transform.as_deref(), Some(TEST_AUTOMATION));
+        let other_transform = executor
+            .read(move |conn| {
+                crate::owl::get_iri_property(conn, &other, "foundation:transformAutomation")
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .unwrap();
+        assert!(other_transform.is_none());
+    }
+}

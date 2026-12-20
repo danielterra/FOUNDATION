@@ -14,6 +14,7 @@ pub mod qa_evidence;
 pub mod search;
 pub mod semantic_catalog;
 pub mod semantic_widget_data;
+pub mod shared_conversation;
 pub mod setup;
 pub mod status;
 pub mod whatsapp;

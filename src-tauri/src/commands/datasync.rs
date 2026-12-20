@@ -18,7 +18,22 @@ pub async fn datasync__list_sources(
     limit: Option<i64>,
     offset: Option<i64>,
     executor: State<'_, DbExecutor>,
+    service: State<'_, crate::commands::WhatsAppService>,
 ) -> Result<String, String> {
+    let provision_service = service.inner().clone();
+    let provision_executor = executor.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        if provision_service
+            .ensure_integrated_source_if_authenticated(&provision_executor)
+            .await
+            .is_err()
+        {
+            crate::commands::log_backend(
+                "warn",
+                "[whatsapp] integrated DataSource provisioning deferred category=provision_failed",
+            );
+        }
+    });
     let effective_limit = limit.unwrap_or(50).max(1);
     let effective_offset = offset.unwrap_or(0).max(0);
     let response = executor

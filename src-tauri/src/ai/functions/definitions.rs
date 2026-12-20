@@ -1121,7 +1121,7 @@ Example — find all active Tasks whose due date is before this Project's deadli
         ToolTemplate {
             name: "datasync_upsert_item".to_string(),
             array_mode: false,
-            description: "Upsert a domain entity from a RawDataRecord. Without target_iri, builds a deterministic IRI (namespace:ClassName_externalId). With target_iri, adopts an existing individual in-place preserving its relationships. Also calls upsert_sync_record and marks the raw as Transformed. All writes go through DbExecutor::write so the notify path fires normally.".to_string(),
+            description: "Materialize or update one or more domain entities from one Pending RawDataRecord. Use entities[] for a multi-entity result; each entry has class_iri, stable external_id, optional properties, target_iri and replace_properties. A result may alternatively use resolve_unique with an exact property/value and a cross-source-stable create_iri fallback; it cannot be combined with target_iri. Property values may be scalar, arrays of values, {\"@iri\":\"...\"}, or typed literals {\"@value\":\"...\",\"@type\":\"xsd:dateTime\"}. By default, all entities, SyncRecords and the final Transformed status commit in one transaction. `complete_raw=false` persists the domain entities/SyncRecords but deliberately leaves the RAW Pending so the caller can record a retryable dependency failure; this mode also requires Pending at entry. The legacy single-entity fields remain supported.".to_string(),
             parameters: vec![
                 Parameter {
                     name: "data_source_iri".to_string(),
@@ -1138,17 +1138,24 @@ Example — find all active Tasks whose due date is before this Project's deadli
                     schema: None,
                 },
                 Parameter {
+                    name: "complete_raw".to_string(),
+                    param_type: "boolean".to_string(),
+                    description: "Optional; defaults to true. Set false only when persisting available domain data while an external attachment dependency remains unresolved; then mark the Pending RAW Error with a deferred_dependency: reason.".to_string(),
+                    required: false,
+                    schema: None,
+                },
+                Parameter {
                     name: "class_iri".to_string(),
                     param_type: "string".to_string(),
                     description: "OWL class IRI of the entity to create/update (e.g. 'foundation:AIModel').".to_string(),
-                    required: true,
+                    required: false,
                     schema: None,
                 },
                 Parameter {
                     name: "external_id".to_string(),
                     param_type: "string".to_string(),
                     description: "Stable external identifier (e.g. model slug 'openai/gpt-4o'). Used to compute the deterministic IRI and the SyncRecord key.".to_string(),
-                    required: true,
+                    required: false,
                     schema: None,
                 },
                 Parameter {
@@ -1164,6 +1171,47 @@ Example — find all active Tasks whose due date is before this Project's deadli
                     description: "When provided, adopt this existing individual instead of creating a new deterministic IRI. Useful for migrating legacy manually-created entities.".to_string(),
                     required: false,
                     schema: None,
+                },
+                Parameter {
+                    name: "replace_properties".to_string(),
+                    param_type: "array".to_string(),
+                    description: "Optional property IRI names whose complete values should be replaced atomically, including rdfs:label when the entity's special label field is supplied. Unlisted properties retain the existing additive behavior.".to_string(),
+                    required: false,
+                    schema: Some(serde_json::json!({"type":"array","items":{"type":"string"}})),
+                },
+                Parameter {
+                    name: "only_if_newer".to_string(),
+                    param_type: "object".to_string(),
+                    description: "Optional monotonic revision guard: {property, value}, where value is RFC3339 or epoch milliseconds. Numeric epoch milliseconds are also accepted for typed xsd:dateTime property values. If the target already has an equal or newer value, incoming replacement is ignored while the RAW is marked transformed. The guarded property must also appear in replace_properties.".to_string(),
+                    required: false,
+                    schema: Some(serde_json::json!({"type":"object","required":["property","value"],"properties":{"property":{"type":"string"},"value":{"type":"string","format":"date-time"}}})),
+                },
+                Parameter {
+                    name: "entities".to_string(),
+                    param_type: "array".to_string(),
+                    description: "Optional atomic result list. Each result requires class_iri and external_id, and may specify properties, target_iri, or resolve_unique. `resolve_unique` is the generic one-match/create operation and must not accompany target_iri. Use this instead of class_iri/external_id/properties/target_iri.".to_string(),
+                    required: false,
+                    schema: Some(serde_json::json!({
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["class_iri", "external_id"],
+                            "properties": {
+                                "class_iri": {"type": "string"},
+                                "external_id": {"type": "string"},
+                                "target_iri": {"type": "string"},
+                                "properties": {"type": "object", "additionalProperties": true},
+                                "resolve_unique": {"type": "object", "required": ["property_iri", "value", "create_iri"], "properties": {
+                                    "property_iri": {"type": "string"},
+                                    "value": {"type": "object", "required": ["@iri"], "properties": {"@iri": {"type": "string"}}},
+                                    "create_iri": {"type": "string", "description": "Cross-source-stable target IRI used only when no exact match exists."},
+                                    "require_single_value": {"type": "boolean", "description": "When true, an existing match must have exactly the one requested IRI value."}
+                                }},
+                                "replace_properties": {"type": "array", "items": {"type": "string"}},
+                                "only_if_newer": {"type": "object", "required": ["property", "value"], "properties": {"property": {"type": "string"}, "value": {"oneOf": [{"type": "string", "format": "date-time"}, {"type": "integer", "description": "epoch milliseconds"}]}}}
+                            }
+                        }
+                    })),
                 },
             ],
         },
@@ -1273,7 +1321,7 @@ Example — find all active Tasks whose due date is before this Project's deadli
         ToolTemplate {
             name: "datasync_list_raw".to_string(),
             array_mode: false,
-            description: "Lists RawDataRecords for a DataSource, optionally filtered by transformStatus. Returns items, next_cursor, has_more, counts_by_status, snapshot_tx. On later pages, echo the first response's snapshot_tx and pass next_cursor as after_tx to keep membership and status counts frozen.".to_string(),
+            description: "Lists RawDataRecords for a DataSource, optionally filtered by transformStatus. Pending records with an unsupported-event reason are skipped by default so they do not block eligible records; set include_unsupported=true to inspect them in the page. Returns items, next_cursor, has_more, counts_by_status, snapshot_tx. On later pages, echo the first response's snapshot_tx and pass next_cursor as after_tx to keep membership and status counts frozen.".to_string(),
             parameters: vec![
                 Parameter {
                     name: "data_source_iri".to_string(),
@@ -1286,6 +1334,13 @@ Example — find all active Tasks whose due date is before this Project's deadli
                     name: "transform_status".to_string(),
                     param_type: "string".to_string(),
                     description: "Filter by transformStatus IRI (e.g. 'foundation:Pending'). Omit for all records.".to_string(),
+                    required: false,
+                    schema: None,
+                },
+                Parameter {
+                    name: "include_unsupported".to_string(),
+                    param_type: "boolean".to_string(),
+                    description: "Include Pending records whose transformError begins with unsupported. Default: false for fair automation scans; the full Pending state remains visible in DataSource summaries and record inspection.".to_string(),
                     required: false,
                     schema: None,
                 },
@@ -1316,7 +1371,7 @@ Example — find all active Tasks whose due date is before this Project's deadli
         ToolTemplate {
             name: "datasync_inspect_raw".to_string(),
             array_mode: false,
-            description: "Returns the full details of a single RawDataRecord including its rawPayload (or file path for large payloads), transformError, and linked domain entities.".to_string(),
+            description: "Returns the full details of a single RawDataRecord including its inline rawPayload, transformError, and linked domain entities. Existing legacy records may still reference rawFile.".to_string(),
             parameters: vec![
                 Parameter {
                     name: "raw_record_iri".to_string(),
@@ -1326,6 +1381,92 @@ Example — find all active Tasks whose due date is before this Project's deadli
                     schema: None,
                 },
             ],
+        },
+
+        ToolTemplate {
+            name: "datasync_lookup_sync_target".to_string(),
+            array_mode: false,
+            description: "Resolve a previously imported external item only within the specified DataSource. Validates the exact external ID, source, SyncRecord type, and a unique mapped entity; returns found=false when no SyncRecord exists and an error on any identity conflict.".to_string(),
+            parameters: vec![
+                Parameter {
+                    name: "data_source_iri".to_string(),
+                    param_type: "string".to_string(),
+                    description: "DataSource whose SyncRecord namespace should be searched.".to_string(),
+                    required: true,
+                    schema: None,
+                },
+                Parameter {
+                    name: "external_id".to_string(),
+                    param_type: "string".to_string(),
+                    description: "Exact external identity of the previously imported item.".to_string(),
+                    required: true,
+                    schema: None,
+                },
+            ],
+        },
+
+        ToolTemplate {
+            name: "datasync_materialize_attachment".to_string(),
+            array_mode: false,
+            description: "Materialize every media part referenced by a Pending RawDataRecord through the authenticated adapter configured for its DataSource. Returns file_iris; include all IRIs in the same datasync_upsert_item entities[] result so the RAW is marked Transformed only when its domain entity and attachment relationships commit. The adapter verifies source ownership and account identity. No remote or local attachment identifier should be guessed.".to_string(),
+            parameters: vec![
+                Parameter {
+                    name: "data_source_iri".to_string(),
+                    param_type: "string".to_string(),
+                    description: "Owning integrated-library DataSource IRI.".to_string(),
+                    required: true,
+                    schema: None,
+                },
+                Parameter {
+                    name: "raw_record_iri".to_string(),
+                    param_type: "string".to_string(),
+                    description: "Pending RawDataRecord containing the structured media event.".to_string(),
+                    required: true,
+                    schema: None,
+                },
+            ],
+        },
+
+        ToolTemplate {
+            name: "datasync_mark_raw_error".to_string(),
+            array_mode: false,
+            description: "Mark a Pending RawDataRecord as Error with a short transform reason while preserving its payload. The record must belong to the supplied DataSource. Use for deterministic unsupported or incomplete inputs and for dependencies that need an explicit retry; Error records can be retried with datasync_retry_transform.".to_string(),
+            parameters: vec![
+                Parameter {
+                    name: "data_source_iri".to_string(),
+                    param_type: "string".to_string(),
+                    description: "Owning DataSource IRI.".to_string(),
+                    required: true,
+                    schema: None,
+                },
+                Parameter {
+                    name: "raw_record_iri".to_string(),
+                    param_type: "string".to_string(),
+                    description: "Pending RawDataRecord IRI.".to_string(),
+                    required: true,
+                    schema: None,
+                },
+                Parameter {
+                    name: "reason".to_string(),
+                    param_type: "string".to_string(),
+                    description: "Short, safe reason category. Do not include message content or personal identifiers.".to_string(),
+                    required: true,
+                    schema: None,
+                },
+            ],
+        },
+
+        ToolTemplate {
+            name: "datasync_requeue_deferred".to_string(),
+            array_mode: false,
+            description: "Requeue only Error RawDataRecords from the specified DataSource whose transformError starts with deferred_dependency:. Used before a transform run so a prerequisite that arrived since the previous run can now resolve. Permanent unsupported-event errors are left unchanged.".to_string(),
+            parameters: vec![Parameter {
+                name: "data_source_iri".to_string(),
+                param_type: "string".to_string(),
+                description: "Owning DataSource IRI.".to_string(),
+                required: true,
+                schema: None,
+            }],
         },
 
         ToolTemplate {
