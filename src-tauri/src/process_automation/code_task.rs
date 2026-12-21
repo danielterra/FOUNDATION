@@ -24,6 +24,22 @@ enum McpToolRoute {
     Write,
 }
 
+fn parse_mcp_params(tool_name: &str, params_json: &str) -> Result<serde_json::Value> {
+    let value: serde_json::Value = serde_json::from_str(params_json).map_err(|_| {
+        format!("MCP tool '{tool_name}' parameters are not valid JSON")
+    })?;
+    if !value.is_object() {
+        return Err(format!(
+            "MCP tool '{tool_name}' parameters must be a JSON object"
+        ));
+    }
+    Ok(value)
+}
+
+fn mcp_error_result(error: String) -> String {
+    serde_json::json!({"success": false, "result": null, "error": error}).to_string()
+}
+
 // @story foundation:UserStory_1773785324249
 // @ac foundation:AcceptanceCriterion_1780672185746
 // @ac foundation:AcceptanceCriterion_1780672185784
@@ -514,18 +530,14 @@ pub(crate) fn run_script(
                         tool_name
                     ),
                 );
-                let params_val: serde_json::Value =
-                    serde_json::from_str(params_json.as_str()).unwrap_or(serde_json::Value::Null);
                 DRY_RUN_INTERCEPTED.with(|cell| {
                     cell.borrow_mut().push(serde_json::json!({
                         "tool": tool_name,
-                        "params": params_val,
+                        "params": args,
                     }));
                 });
                 return dry_run_mock(&tool_name);
             }
-            let args: serde_json::Value =
-                serde_json::from_str(&params_json).unwrap_or(serde_json::Value::Null);
             let call = ToolCall {
                 name: tool_name,
                 arguments: args,
@@ -576,6 +588,10 @@ pub(crate) fn run_script(
             }
         }
     });
+            let args = match parse_mcp_params(&tool_name, params_json.as_str()) {
+                Ok(args) => args,
+                Err(error) => return mcp_error_result(error),
+            };
 
     engine.register_fn("ctx_get", {
         let ctx = ctx.clone();
@@ -1013,6 +1029,29 @@ mod tests {
         let ctx = ExecutionContext::new();
         let engine = test_engine(ctx);
         let result = engine.eval::<rhai::Dynamic>(r#"throw "custom error""#);
+    #[test]
+    fn mcp_params_reject_invalid_json_and_non_objects_without_echoing_input() {
+        let invalid_payload = r#"{"data_source_iri": "personal-source", "broken"}"#;
+        let error = parse_mcp_params("datasync_upsert_item", invalid_payload).unwrap_err();
+        assert_eq!(
+            error,
+            "MCP tool 'datasync_upsert_item' parameters are not valid JSON"
+        );
+        assert!(!error.contains("personal-source"));
+
+        for params in ["null", "[]", "\"text\""] {
+            assert_eq!(
+                parse_mcp_params("datasync_upsert_item", params).unwrap_err(),
+                "MCP tool 'datasync_upsert_item' parameters must be a JSON object"
+            );
+        }
+        assert_eq!(
+            parse_mcp_params("datasync_upsert_item", r#"{"data_source_iri":"source"}"#)
+                .unwrap()["data_source_iri"],
+            "source"
+        );
+    }
+
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("custom error"));
     }
