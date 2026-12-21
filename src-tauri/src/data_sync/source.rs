@@ -935,7 +935,7 @@ mod integrated_source_tests {
         assert_eq!(first_config.transport_kind, TRANSPORT_INTEGRATED_LIBRARY);
         assert_eq!(
             first_config.transform_trigger_mode,
-            TRANSFORM_TRIGGER_AFTER_EVENT
+            TRANSFORM_TRIGGER_MANUAL
         );
         assert!(first_config.connector_iri.is_none());
         assert!(load_data_source_config(&executor, &other).await.is_ok());

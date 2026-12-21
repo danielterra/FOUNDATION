@@ -92,6 +92,13 @@ async fn ensure_data_source_schema(executor: &DbExecutor) -> Result<(), String> 
                         "xsd:string",
                     ),
                     (
+                        "foundation:sourceAccountIdentifier",
+                        "Source Account Identifier",
+                        "Account identifier supplied by the authenticated integrated-library session; not a credential.",
+                        PropertyType::DatatypeProperty,
+                        "xsd:string",
+                    ),
+                    (
                         "foundation:transformTriggerMode",
                         "Transform Trigger Mode",
                         "When the DataSource starts its configured transform Automation.",
@@ -123,7 +130,8 @@ async fn ensure_data_source_schema(executor: &DbExecutor) -> Result<(), String> 
 }
 
 /// Ensure an account-scoped DataSource for an in-process library. The caller
-/// supplies the account key only as input to the opaque deterministic IRI.
+/// supplies the authenticated account key for the deterministic IRI and the
+/// recoverable source-account association.
 /// No Automation is linked here: a configured source may opt into the generic
 /// DataSync trigger later, while an unconfigured source only captures RAWs.
 pub async fn ensure_data_source(
@@ -132,7 +140,7 @@ pub async fn ensure_data_source(
     source_key: &str,
 ) -> Result<String, String> {
     ensure_data_source_schema(executor).await?;
-    if source_namespace.trim().is_empty() || source_key.is_empty() {
+    if source_namespace.trim().is_empty() || source_key.trim().is_empty() {
         return Err("Integrated library DataSource identity is incomplete".into());
     }
     let data_source_iri = data_source_iri(source_namespace, source_key);
@@ -145,6 +153,7 @@ pub async fn ensure_data_source(
         namespace_suffix.chars().take(20).collect::<String>()
     );
     let iri_for_write = data_source_iri.clone();
+    let account_for_write = source_key.to_string();
     executor
         .write(move |conn| {
             crate::owl::with_transaction(conn, |conn| {
@@ -169,6 +178,20 @@ pub async fn ensure_data_source(
                             != Some(TRANSPORT_INTEGRATED_LIBRARY)
                     {
                         return Err("Integrated library DataSource identity conflict".into());
+                    }
+                    let identifiers = crate::owl::query_by_entity_predicate(
+                        conn, &iri_for_write, "foundation:sourceAccountIdentifier",
+                    ).map_err(|_| "Integrated library DataSource account identifier could not be read".to_string())?;
+                    match identifiers.triples.as_slice() {
+                        [] => Individual::new(&iri_for_write)
+                            .add_property(conn, "foundation:sourceAccountIdentifier", vec![str_lit(account_for_write.clone())], "data_sync")
+                            .map_err(|_| "Integrated library DataSource account identifier could not be stored".to_string())?,
+                        [existing] if matches!(
+                            &existing.object,
+                            Object::Literal { value, datatype: Some(datatype), language: None }
+                                if value == &account_for_write && datatype == "xsd:string"
+                        ) => (),
+                        _ => return Err("Integrated library DataSource account identifier conflict".into()),
                     }
                     for (property, value) in [
                         ("foundation:syncNamespace", sync_namespace.clone()),
@@ -216,10 +239,17 @@ pub async fn ensure_data_source(
                         str_lit(TRANSPORT_INTEGRATED_LIBRARY),
                     ),
                     ("foundation:syncDirection", str_lit("in")),
+                    ("foundation:sourceAccountIdentifier", str_lit(account_for_write)),
                 ] {
                     source
                         .add_property(conn, property, vec![value], "data_sync")
-                        .map_err(|e| format!("integrated DataSource {property}: {e}"))?;
+                        .map_err(|e| {
+                            if property == "foundation:sourceAccountIdentifier" {
+                                "Integrated library DataSource account identifier could not be stored".to_string()
+                            } else {
+                                format!("integrated DataSource {property}: {e}")
+                            }
+                        })?;
                 }
                 Ok(iri_for_write)
             })
@@ -260,6 +290,102 @@ mod tests {
         })
         .unwrap();
         (dir, DbExecutor::new(conn, path))
+    }
+
+    #[tokio::test]
+    async fn account_identifier_is_recoverable_per_source_and_conflicts_are_preserved() {
+        let (_dir, executor) = temp_executor();
+        let first = ensure_data_source(&executor, "whatsapp", "synthetic-account-a")
+            .await.unwrap();
+        let second = ensure_data_source(&executor, "whatsapp", "synthetic-account-b")
+            .await.unwrap();
+        for (source, expected) in [(&first, "synthetic-account-a"), (&second, "synthetic-account-b")] {
+            let source = source.clone();
+            let values = executor.read(move |conn| {
+                crate::owl::get_all_property_values(conn, &source, "foundation:sourceAccountIdentifier")
+                    .map_err(|error| error.to_string())
+            }).await.unwrap();
+            assert_eq!(values, vec![expected.to_string()]);
+        }
+        assert_eq!(first, ensure_data_source(&executor, "whatsapp", "synthetic-account-a").await.unwrap());
+        executor.write({
+            let source = first.clone();
+            move |conn| {
+                crate::owl::replace_all_property_literals(conn, &source, "foundation:sourceAccountIdentifier", &["different-account"], "test")
+                    .map_err(|error| error.to_string())?;
+                Ok(String::new())
+            }
+        }).await.unwrap();
+        let error = ensure_data_source(&executor, "whatsapp", "synthetic-account-a").await.unwrap_err();
+        assert_eq!(error, "Integrated library DataSource account identifier conflict");
+        let values = executor.read(move |conn| {
+            crate::owl::get_all_property_values(conn, &first, "foundation:sourceAccountIdentifier")
+                .map_err(|error| error.to_string())
+        }).await.unwrap();
+        assert_eq!(values, vec!["different-account".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn missing_identifier_is_backfilled_but_multivalue_conflict_rolls_back() {
+        let (_dir, executor) = temp_executor();
+        let source = ensure_data_source(&executor, "whatsapp", "synthetic-account-a").await.unwrap();
+        executor.write({
+            let source = source.clone();
+            move |conn| {
+                crate::owl::replace_all_property_literals(conn, &source, "foundation:sourceAccountIdentifier", &[], "test")
+                    .map_err(|error| error.to_string())?;
+                Ok(String::new())
+            }
+        }).await.unwrap();
+        ensure_data_source(&executor, "whatsapp", "synthetic-account-a").await.unwrap();
+        let actual = executor.read({
+            let source = source.clone();
+            move |conn| crate::owl::get_all_property_values(conn, &source, "foundation:sourceAccountIdentifier")
+                .map_err(|error| error.to_string())
+        }).await.unwrap();
+        assert_eq!(actual, vec!["synthetic-account-a".to_string()]);
+
+        executor.write({
+            let source = source.clone();
+            move |conn| {
+                crate::owl::replace_all_property_literals(conn, &source, "foundation:sourceAccountIdentifier", &["synthetic-account-a", "synthetic-account-b"], "test")
+                    .map_err(|error| error.to_string())?;
+                crate::owl::replace_all_property_literals(conn, &source, "foundation:transformTriggerMode", &[], "test")
+                    .map_err(|error| error.to_string())?;
+                Ok(String::new())
+            }
+        }).await.unwrap();
+        assert_eq!(ensure_data_source(&executor, "whatsapp", "synthetic-account-a").await.unwrap_err(), "Integrated library DataSource account identifier conflict");
+        let (actual, trigger) = executor.read(move |conn| {
+            Ok((crate::owl::get_all_property_values(conn, &source, "foundation:sourceAccountIdentifier").map_err(|e| e.to_string())?,
+                crate::owl::get_literal_property(conn, &source, "foundation:transformTriggerMode").map_err(|e| e.to_string())?))
+        }).await.unwrap();
+        assert_eq!(actual.len(), 2);
+        assert!(actual.contains(&"synthetic-account-a".to_string()));
+        assert!(actual.contains(&"synthetic-account-b".to_string()));
+        assert!(trigger.is_none());
+    }
+
+    #[tokio::test]
+    async fn account_identifier_with_wrong_datatype_is_rejected_without_replacement() {
+        let (_dir, executor) = temp_executor();
+        let source = ensure_data_source(&executor, "whatsapp", "12345").await.unwrap();
+        executor.write({
+            let source = source.clone();
+            move |conn| {
+                crate::owl::replace_all_property_literals(conn, &source, "foundation:sourceAccountIdentifier", &[], "test")
+                    .map_err(|error| error.to_string())?;
+                crate::eavto::store::assert_triples(conn, &[crate::eavto::Triple::new(
+                    &source, "foundation:sourceAccountIdentifier", Object::Literal {
+                        value: "12345".into(), datatype: Some("xsd:integer".into()), language: None,
+                    })], "test").map_err(|error| error.to_string())?;
+                Ok(String::new())
+            }
+        }).await.unwrap();
+        assert_eq!(ensure_data_source(&executor, "whatsapp", "12345").await.unwrap_err(), "Integrated library DataSource account identifier conflict");
+        let triples = executor.read(move |conn| crate::owl::query_by_entity_predicate(conn, &source, "foundation:sourceAccountIdentifier")
+            .map_err(|error| error.to_string())).await.unwrap();
+        assert!(matches!(&triples.triples[0].object, Object::Integer(12345)));
     }
 
     #[tokio::test]
