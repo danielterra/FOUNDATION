@@ -32,10 +32,17 @@ fn parse_mcp_params(tool_name: &str, params_json: &str) -> Result<serde_json::Va
             serde_json::error::Category::Eof => "eof",
             serde_json::error::Category::Io => "io",
         };
+        let error_text = error.to_string();
+        let description = error_text
+            .split(" at line ")
+            .next()
+            .filter(|description| !description.is_empty())
+            .unwrap_or("invalid JSON");
         format!(
-            "MCP tool '{tool_name}' parameters are not valid JSON ({category} error at line {}, column {})",
+            "MCP tool '{tool_name}' parameters are not valid JSON ({category} error: {description}; line {}, column {}, {} bytes)",
             error.line(),
-            error.column()
+            error.column(),
+            params_json.len()
         )
     })?;
     if !value.is_object() {
@@ -902,8 +909,10 @@ mod tests {
     fn mcp_params_reject_invalid_json_and_non_objects_without_echoing_input() {
         let invalid_payload = r#"{"data_source_iri": "personal-source", "broken"}"#;
         let error = parse_mcp_params("datasync_upsert_item", invalid_payload).unwrap_err();
-        assert!(error.starts_with("MCP tool 'datasync_upsert_item' parameters are not valid JSON (syntax error at line "));
-        assert!(error.contains(", column "));
+        assert!(error.starts_with("MCP tool 'datasync_upsert_item' parameters are not valid JSON (syntax error: "));
+        assert!(error.contains("error: "));
+        assert!(error.contains("line 1, column "));
+        assert!(error.contains(format!("{} bytes", invalid_payload.len()).as_str()));
         assert!(!error.contains("personal-source"));
 
         for params in ["null", "[]", "\"text\""] {
