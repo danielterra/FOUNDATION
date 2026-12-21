@@ -393,6 +393,23 @@ pub(crate) fn dynamic_to_json_value(v: rhai::Dynamic) -> serde_json::Value {
     serde_json::Value::Null
 }
 
+fn rhai_to_json(value: rhai::Dynamic) -> String {
+    serde_json::to_string(&dynamic_to_json_value(value)).unwrap_or_else(|_| "null".to_string())
+}
+
+fn register_rhai_json_helpers(engine: &mut rhai::Engine) {
+    // Rhai's standard map `to_json` formatter uses Debug escaping, which can
+    // emit Rust-style `\u{...}` sequences. Register concrete overloads so
+    // map/array values use serde_json instead of that built-in formatter.
+    engine.register_fn("to_json", rhai_to_json);
+    engine.register_fn("to_json", |value: rhai::Map| {
+        rhai_to_json(rhai::Dynamic::from_map(value))
+    });
+    engine.register_fn("to_json", |value: rhai::Array| {
+        rhai_to_json(rhai::Dynamic::from_array(value))
+    });
+}
+
 fn json_value_to_dynamic(v: serde_json::Value) -> rhai::Dynamic {
     match v {
         serde_json::Value::Null => rhai::Dynamic::UNIT,
@@ -777,10 +794,7 @@ pub(crate) fn run_script(
         std::fs::read_to_string(path.as_str()).unwrap_or_default()
     });
 
-    engine.register_fn("to_json", |value: rhai::Dynamic| -> String {
-        let json_val = dynamic_to_json_value(value);
-        serde_json::to_string(&json_val).unwrap_or_else(|_| "null".to_string())
-    });
+    register_rhai_json_helpers(&mut engine);
 
     engine.register_fn("log", {
         move |msg: rhai::ImmutableString| {
@@ -948,10 +962,7 @@ mod tests {
         engine.register_fn("ctx_get", move |key: rhai::ImmutableString| -> String {
             ctx.get(key.as_str()).cloned().unwrap_or_default()
         });
-        engine.register_fn("to_json", |value: rhai::Dynamic| -> String {
-            let json_val = dynamic_to_json_value(value);
-            serde_json::to_string(&json_val).unwrap_or_else(|_| "null".to_string())
-        });
+        register_rhai_json_helpers(&mut engine);
         engine.register_fn("log", |_msg: rhai::ImmutableString| {});
         engine
     }
@@ -1122,10 +1133,7 @@ mod tests {
         engine.register_fn("ctx_get", move |key: rhai::ImmutableString| -> String {
             ctx.get(key.as_str()).cloned().unwrap_or_default()
         });
-        engine.register_fn("to_json", |value: rhai::Dynamic| -> String {
-            let json_val = dynamic_to_json_value(value);
-            serde_json::to_string(&json_val).unwrap_or_else(|_| "null".to_string())
-        });
+        register_rhai_json_helpers(&mut engine);
         engine.register_fn("log", |_msg: rhai::ImmutableString| {});
         engine
     }
@@ -1244,6 +1252,32 @@ mod tests {
         assert_eq!(parsed[0].as_i64().unwrap(), 1);
         assert_eq!(parsed[1].as_str().unwrap(), "two");
         assert!(parsed[2].as_bool().unwrap());
+    }
+
+    #[test]
+    fn to_json_map_and_array_overloads_escape_unicode_and_json_controls() {
+        let default_engine = rhai::Engine::new();
+        let default_result: String = default_engine
+            .eval(r#"let m = #{"text": "❤️"}; to_json(m)"#)
+            .expect("Rhai's standard Map serializer should execute");
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&default_result).is_err(),
+            "the standard Map overload should demonstrate the invalid escape"
+        );
+
+        let engine = test_engine(ExecutionContext::new());
+        let result: String = engine
+            .eval(r#"let m = #{"text": "❤️", "escaped": "quote: \" and line\nnext"}; to_json(m)"#)
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(parsed["text"], "❤️");
+        assert_eq!(parsed["escaped"], "quote: \" and line\nnext");
+
+        let result: String = engine
+            .eval(r#"to_json([#{"text": "❤️"}])"#)
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(parsed[0]["text"], "❤️");
     }
 
     #[test]
