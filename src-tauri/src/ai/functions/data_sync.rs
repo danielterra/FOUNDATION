@@ -21,6 +21,15 @@ fn tool_result(result: Result<Value, String>) -> ToolResult {
     }
 }
 
+fn data_sync_transform_dry_run_context(
+    data_source_iri: &str,
+) -> crate::process_automation::executor::ExecutionContext {
+    let mut context = crate::process_automation::executor::ExecutionContext::new();
+    context.insert("dryRun".to_string(), "true".to_string());
+    context.insert("inputIRIs".to_string(), data_source_iri.to_string());
+    context
+}
+
 pub fn datasync_status(conn: &Connection, args: &Value) -> ToolResult {
     let result = if let Some(data_source_iri) = args["data_source_iri"].as_str() {
         crate::core_ontology::data_sync::get_data_source_status(conn, data_source_iri)
@@ -109,17 +118,10 @@ pub fn datasync_list_raw(conn: &Connection, args: &Value) -> ToolResult {
         scanned = scanned.saturating_add(page.records.len());
         cursor = page.next_cursor;
         has_more = page.has_more;
+        let unsupported_pending = page.unsupported_pending;
         for record in page.records {
-            let reason = match crate::owl::get_literal_property(
-                conn,
-                &record.iri,
-                "foundation:transformError",
-            ) {
-                Ok(reason) => reason,
-                Err(error) => return tool_result(Err(error.to_string())),
-            };
             let is_unsupported_pending = record.transform_status == "foundation:Pending"
-                && reason.is_some_and(|reason| reason.starts_with("unsupported"));
+                && unsupported_pending.contains(&record.iri);
             if include_unsupported || !is_unsupported_pending {
                 records.push(record);
             }
@@ -1579,8 +1581,7 @@ pub async fn datasync_set_transform_tool(args: &Value, app: Option<&AppHandle>) 
         let handle = tokio::runtime::Handle::current();
 
         let exec_result = tokio::task::spawn_blocking(move || {
-            let mut ctx = crate::process_automation::executor::ExecutionContext::new();
-            ctx.insert("dryRun".to_string(), "true".to_string());
+            let ctx = data_sync_transform_dry_run_context(&ds_iri);
             crate::process_automation::code_task::run_script_dry_run_collect(
                 &script_clone,
                 &ctx,
@@ -1677,6 +1678,21 @@ pub async fn datasync_set_transform_tool(args: &Value, app: Option<&AppHandle>) 
             error: Some(e),
             concept: None,
         },
+    }
+}
+
+#[cfg(test)]
+mod transform_dry_run_context_tests {
+    use super::*;
+
+    #[test]
+    fn dry_run_context_preserves_the_data_source_input() {
+        let context = data_sync_transform_dry_run_context("foundation:DataSource_fixture");
+        assert_eq!(
+            context.get("inputIRIs").map(String::as_str),
+            Some("foundation:DataSource_fixture")
+        );
+        assert_eq!(context.get("dryRun").map(String::as_str), Some("true"));
     }
 }
 
@@ -1877,6 +1893,39 @@ mod retry_tests {
     fn raw_record_page_preserves_counts_filter_and_cursor() {
         let mut conn = setup_test_db();
         setup(&mut conn);
+        for mut operation in [
+            serde_json::json!({
+                "iri": "foundation:externalId",
+                "label": "External ID",
+                "property_type": "datatype",
+                "range": "xsd:string",
+                "domains": ["foundation:RawDataRecord"]
+            }),
+            serde_json::json!({
+                "iri": "foundation:receivedAt",
+                "label": "Received At",
+                "property_type": "datatype",
+                "range": "xsd:dateTime",
+                "domains": ["foundation:RawDataRecord"]
+            }),
+            serde_json::json!({
+                "iri": "foundation:retryCount",
+                "label": "Retry Count",
+                "property_type": "datatype",
+                "range": "xsd:integer",
+                "domains": ["foundation:RawDataRecord"]
+            }),
+        ] {
+            if operation["range"] == "xsd:integer" {
+                operation["unit"] = serde_json::json!("unit:UNITLESS");
+            }
+            let call = crate::ai::functions::ToolCall {
+                name: "define_property".to_string(),
+                arguments: serde_json::json!({"operations": [operation]}),
+            };
+            let result = crate::ai::functions::execute_tool(&mut conn, &call, None, None);
+            assert!(result.success, "define raw summary property: {:?}", result.error);
+        }
         let ds = "foundation:DataSource_page";
         record(
             &mut conn,
@@ -1892,6 +1941,61 @@ mod retry_tests {
             ds,
             STATUS_TRANSFORMED,
         );
+        let second = Individual::new("foundation:RawDataRecord_2");
+        second
+            .add_property(
+                &mut conn,
+                "foundation:externalId",
+                vec![Object::Literal {
+                    value: "fixture-2".into(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                }],
+                "test",
+            )
+            .expect("external ID");
+        second
+            .add_property(
+                &mut conn,
+                "foundation:receivedAt",
+                vec![Object::DateTime("2026-12-20T00:00:00+00:00".into())],
+                "test",
+            )
+            .expect("received at");
+        second
+            .add_property(
+                &mut conn,
+                "foundation:retryCount",
+                vec![Object::Integer(3)],
+                "test",
+            )
+            .expect("retry count");
+        second
+            .add_property(
+                &mut conn,
+                "foundation:externalId",
+                vec![Object::Literal {
+                    value: "fixture-2-alternate".into(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                }],
+                "test",
+            )
+            .expect("second external ID");
+        second
+            .replace_property_literals(
+                &mut conn,
+                "foundation:receivedAt",
+                vec![Object::DateTime("2026-12-21T00:00:00+00:00".into())],
+                "test",
+            )
+            .expect("replace received at");
+        let expected_external_id =
+            crate::owl::get_literal_property(&conn, "foundation:RawDataRecord_2", "foundation:externalId")
+                .expect("read legacy external ID");
+        let expected_received_at =
+            crate::owl::get_literal_property(&conn, "foundation:RawDataRecord_2", "foundation:receivedAt")
+                .expect("read current received at");
         record(
             &mut conn,
             "foundation:RawDataRecord_3",
@@ -1908,6 +2012,14 @@ mod retry_tests {
         assert!(first.next_cursor.is_some());
         assert_eq!(first.counts_by_status.get(STATUS_ERROR), Some(&2));
         assert_eq!(first.counts_by_status.get(STATUS_TRANSFORMED), Some(&1));
+        let projected = first
+            .records
+            .iter()
+            .find(|record| record.iri == "foundation:RawDataRecord_2")
+            .expect("second record in first page");
+        assert_eq!(projected.external_id, expected_external_id);
+        assert_eq!(projected.received_at, expected_received_at);
+        assert_eq!(projected.retry_count, Some(3));
 
         let second = crate::core_ontology::data_sync::list_raw_records(
             &conn,

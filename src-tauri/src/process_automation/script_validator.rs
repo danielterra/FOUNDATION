@@ -157,6 +157,14 @@ pub(crate) fn compile_script(script: &str) -> Result<(), String> {
     engine.register_fn("c6_source_key", super::code_task::rhai_c6_source_key);
     engine.register_fn("csv_parse_record", super::code_task::rhai_parse_csv_record);
     engine.register_fn(
+        "datasync_entity_iri",
+        |namespace: rhai::ImmutableString, class: rhai::ImmutableString, external_id: rhai::ImmutableString| {
+            crate::core_ontology::data_sync::build_deterministic_iri(
+                namespace.as_str(), class.as_str(), external_id.as_str(),
+            )
+        },
+    );
+    engine.register_fn(
         "mcp",
         |_: rhai::ImmutableString, _: rhai::ImmutableString| -> String { String::new() },
     );

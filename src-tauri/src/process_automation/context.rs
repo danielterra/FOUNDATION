@@ -4,6 +4,42 @@ pub type ExecutionContext = HashMap<String, String>;
 
 pub type FlowMap = HashMap<String, Vec<(String, Option<String>)>>;
 
+const OUTPUT_PROPERTY_OVERLAY_PREFIX: &str = "__dryRunOutputProperty:";
+
+fn output_property_overlay_key(entity_iri: &str, property_iri: &str) -> String {
+    format!("{OUTPUT_PROPERTY_OVERLAY_PREFIX}{entity_iri}:{property_iri}")
+}
+
+pub(super) fn set_output_property_overlay(
+    ctx: &mut ExecutionContext,
+    entity_iri: &str,
+    property_iri: &str,
+    value: &str,
+) {
+    if value.is_empty() {
+        return;
+    }
+    ctx.insert(
+        output_property_overlay_key(entity_iri, property_iri),
+        value.to_string(),
+    );
+}
+
+pub(super) fn output_property_overlay_values(
+    ctx: &ExecutionContext,
+    entity_iri: &str,
+    property_iri: &str,
+) -> Option<Vec<String>> {
+    let value = ctx.get(&output_property_overlay_key(entity_iri, property_iri))?;
+    if value.is_empty() {
+        return Some(Vec::new());
+    }
+    Some(
+        super::executor::split_iri_lines(value)
+            .unwrap_or_else(|| vec![value.clone()]),
+    )
+}
+
 pub(super) fn evaluate_condition_ctx(expr: &str, ctx: &ExecutionContext) -> bool {
     let expr = expr.trim();
 
@@ -48,6 +84,9 @@ async fn resolve_entity_property(
         return None;
     }
     let prop_iri = format!("foundation:{}", prop_name);
+    if let Some(values) = output_property_overlay_values(ctx, &entity_iri, &prop_iri) {
+        return Some(values.into_iter().next().unwrap_or_default());
+    }
     executor
         .read(move |conn| {
             if let Ok(Some(v)) = crate::owl::get_iri_property(conn, &entity_iri, &prop_iri) {
@@ -99,6 +138,24 @@ pub(super) async fn evaluate_condition(
     evaluate_condition_ctx(expr_trimmed, ctx)
 }
 
+pub(super) async fn choose_gateway_target(
+    outgoing: &[(String, Option<String>)],
+    ctx: &ExecutionContext,
+    executor: &crate::owl::DbExecutor,
+) -> Option<String> {
+    for (target, condition) in outgoing {
+        if let Some(condition) = condition {
+            if evaluate_condition(condition, ctx, executor).await {
+                return Some(target.clone());
+            }
+        }
+    }
+    outgoing
+        .iter()
+        .find(|(_, condition)| condition.is_none())
+        .map(|(target, _)| target.clone())
+}
+
 pub(super) fn reachable_from(start: &str, adjacency: &FlowMap) -> HashSet<String> {
     let mut visited: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<String> = VecDeque::new();
@@ -121,4 +178,207 @@ pub fn interpolate(template: &str, ctx: &ExecutionContext) -> String {
         result = result.replace(&format!("{{{{{}}}}}", key), value);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eavto::{DbExecutor, Object, Triple};
+
+    #[tokio::test]
+    async fn gateway_condition_accepts_multi_iri_control_output() {
+        let control = "foundation:AutomationExecutionControl_gateway_fixture";
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db_path = temp_dir.path().join("gateway-condition.db");
+        let mut conn = crate::eavto::connection::initialize_db(&db_path).unwrap();
+        crate::eavto::store::assert_triples(
+            &mut conn,
+            &[
+                Triple::new(
+                    control,
+                    "foundation:selectedDataSyncRawRecord",
+                    Object::Iri("foundation:RawDataRecord_one".into()),
+                ),
+                Triple::new(
+                    control,
+                    "foundation:selectedDataSyncRawRecord",
+                    Object::Iri("foundation:RawDataRecord_two".into()),
+                ),
+            ],
+            "test",
+        )
+        .unwrap();
+        let executor = DbExecutor::new(conn, db_path);
+        let mut ctx = ExecutionContext::new();
+        ctx.insert("self".into(), control.into());
+
+        let outgoing = vec![
+            ("foundation:End_empty".into(), None),
+            (
+                "foundation:CodeTask_materialize".into(),
+                Some("self.selectedDataSyncRawRecord != ''".into()),
+            ),
+        ];
+        assert_eq!(
+            choose_gateway_target(&outgoing, &ctx, &executor).await.as_deref(),
+            Some("foundation:CodeTask_materialize"),
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_uses_default_end_when_control_output_is_empty() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db_path = temp_dir.path().join("gateway-condition-empty.db");
+        let conn = crate::eavto::connection::initialize_db(&db_path).unwrap();
+        let executor = DbExecutor::new(conn, db_path);
+        let mut ctx = ExecutionContext::new();
+        ctx.insert(
+            "self".into(),
+            "foundation:AutomationExecutionControl_empty_fixture".into(),
+        );
+        let outgoing = vec![
+            ("foundation:End_empty".into(), None),
+            (
+                "foundation:CodeTask_materialize".into(),
+                Some("self.selectedDataSyncRawRecord != ''".into()),
+            ),
+        ];
+
+        assert_eq!(
+            choose_gateway_target(&outgoing, &ctx, &executor).await.as_deref(),
+            Some("foundation:End_empty"),
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_reads_dry_run_output_overlay_without_persisting_it() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db_path = temp_dir.path().join("gateway-dry-run-overlay.db");
+        let mut conn = crate::eavto::connection::initialize_db(&db_path).unwrap();
+        let control = "foundation:AutomationExecutionControl_dry_run_fixture";
+        crate::eavto::store::assert_triples(
+            &mut conn,
+            &[Triple::new(
+                control,
+                "foundation:selectedDataSyncRawRecord",
+                Object::Iri("foundation:RawDataRecord_persisted".into()),
+            )],
+            "test",
+        )
+        .unwrap();
+        let executor = DbExecutor::new(conn, db_path);
+        let mut ctx = ExecutionContext::new();
+        ctx.insert("self".into(), control.into());
+        set_output_property_overlay(
+            &mut ctx,
+            control,
+            "foundation:selectedDataSyncRawRecord",
+            "foundation:RawDataRecord_fixture",
+        );
+        let outgoing = vec![
+            ("foundation:End_empty".into(), None),
+            (
+                "foundation:CodeTask_materialize".into(),
+                Some("self.selectedDataSyncRawRecord != ''".into()),
+            ),
+        ];
+
+        assert_eq!(
+            choose_gateway_target(&outgoing, &ctx, &executor).await.as_deref(),
+            Some("foundation:CodeTask_materialize"),
+        );
+        assert_eq!(
+            resolve_entity_property("self", "selectedDataSyncRawRecord", &ctx, &executor).await,
+            Some("foundation:RawDataRecord_fixture".into()),
+        );
+        assert_eq!(
+            output_property_overlay_values(
+                &ctx,
+                control,
+                "foundation:selectedDataSyncRawRecord",
+            ),
+            Some(vec!["foundation:RawDataRecord_fixture".into()]),
+        );
+        assert_eq!(
+            executor
+                .read(move |conn| {
+                    crate::owl::get_iri_property(
+                        conn,
+                        control,
+                        "foundation:selectedDataSyncRawRecord",
+                    )
+                    .map_err(|error| error.to_string())
+                })
+                .await
+                .unwrap(),
+            Some("foundation:RawDataRecord_persisted".into()),
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_dry_run_output_preserves_previous_overlay_and_persisted_value() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db_path = temp_dir.path().join("gateway-dry-run-empty-overlay.db");
+        let mut conn = crate::eavto::connection::initialize_db(&db_path).unwrap();
+        let control = "foundation:AutomationExecutionControl_dry_run_empty_fixture";
+        crate::eavto::store::assert_triples(
+            &mut conn,
+            &[Triple::new(
+                control,
+                "foundation:selectedDataSyncRawRecord",
+                Object::Iri("foundation:RawDataRecord_persisted".into()),
+            )],
+            "test",
+        )
+        .unwrap();
+        let executor = DbExecutor::new(conn, db_path);
+        let mut ctx = ExecutionContext::new();
+        ctx.insert("self".into(), control.into());
+        set_output_property_overlay(
+            &mut ctx,
+            control,
+            "foundation:selectedDataSyncRawRecord",
+            "foundation:RawDataRecord_previous_stage",
+        );
+        set_output_property_overlay(
+            &mut ctx,
+            control,
+            "foundation:selectedDataSyncRawRecord",
+            "",
+        );
+        let outgoing = vec![
+            ("foundation:End_empty".into(), None),
+            (
+                "foundation:CodeTask_materialize".into(),
+                Some("self.selectedDataSyncRawRecord != ''".into()),
+            ),
+        ];
+
+        assert_eq!(
+            choose_gateway_target(&outgoing, &ctx, &executor).await.as_deref(),
+            Some("foundation:CodeTask_materialize"),
+        );
+        assert_eq!(
+            output_property_overlay_values(
+                &ctx,
+                control,
+                "foundation:selectedDataSyncRawRecord",
+            ),
+            Some(vec!["foundation:RawDataRecord_previous_stage".into()]),
+        );
+        assert_eq!(
+            executor
+                .read(move |conn| {
+                    crate::owl::get_iri_property(
+                        conn,
+                        control,
+                        "foundation:selectedDataSyncRawRecord",
+                    )
+                    .map_err(|error| error.to_string())
+                })
+                .await
+                .unwrap(),
+            Some("foundation:RawDataRecord_persisted".into()),
+        );
+    }
 }

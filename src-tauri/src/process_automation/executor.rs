@@ -32,7 +32,7 @@ impl ActiveExecutions {
     }
 }
 
-use super::context::{evaluate_condition, reachable_from};
+use super::context::reachable_from;
 pub use super::context::{interpolate, ExecutionContext, FlowMap};
 pub use super::template_render::interpolate_with_db;
 
@@ -126,12 +126,71 @@ fn load_flow_nodes(
         }
     }
 
+    let ordered = topological_flow_node_order(ordered, &adjacency);
     let nodes = ordered
         .into_iter()
         .filter_map(|iri| node_meta.remove(&iri).map(|t| (iri, t)))
         .collect();
 
     Ok((nodes, adjacency))
+}
+
+/// Keep the start-event BFS order stable where nodes are independent, while
+/// ensuring every predecessor runs before a merge/end node. A plain BFS can
+/// put a default Gateway→End edge before a conditional Gateway→Task→End path;
+/// execute_nodes would then return at End before reaching the selected task.
+/// Cyclic graphs retain the original BFS order for the cyclic remainder.
+fn topological_flow_node_order(node_order: Vec<String>, adjacency: &FlowMap) -> Vec<String> {
+    let node_set: HashSet<String> = node_order.iter().cloned().collect();
+    let mut indegree: HashMap<String, usize> =
+        node_order.iter().map(|iri| (iri.clone(), 0)).collect();
+    for source in &node_order {
+        if let Some(outgoing) = adjacency.get(source) {
+            for (target, _) in outgoing {
+                if node_set.contains(target) {
+                    *indegree.entry(target.clone()).or_default() += 1;
+                }
+            }
+        }
+    }
+
+    let mut ready = VecDeque::new();
+    for iri in &node_order {
+        if indegree.get(iri).copied().unwrap_or_default() == 0 {
+            ready.push_back(iri.clone());
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(node_order.len());
+    let mut emitted = HashSet::new();
+    while let Some(iri) = ready.pop_front() {
+        if !emitted.insert(iri.clone()) {
+            continue;
+        }
+        ordered.push(iri.clone());
+        if let Some(outgoing) = adjacency.get(&iri) {
+            for (target, _) in outgoing {
+                if !node_set.contains(target) {
+                    continue;
+                }
+                if let Some(degree) = indegree.get_mut(target) {
+                    *degree = degree.saturating_sub(1);
+                    if *degree == 0 {
+                        ready.push_back(target.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    if ordered.len() < node_order.len() {
+        for iri in node_order {
+            if emitted.insert(iri.clone()) {
+                ordered.push(iri);
+            }
+        }
+    }
+    ordered
 }
 
 /// Returns the `segwayToNode` IRI for the Segway whose `segwayFromEndEvent` matches `end_event_iri`,
@@ -1249,37 +1308,10 @@ async fn execute_nodes(
             // @ac foundation:AcceptanceCriterion_1797091134880
             "Gateway" => {
                 let outgoing = adjacency.get(&node_iri).cloned().unwrap_or_default();
-
-                let mut taken: Option<String> = None;
-                for (target, cond) in &outgoing {
-                    let matches = match cond {
-                        Some(expr) => evaluate_condition(expr, ctx, &executor).await,
-                        None => false,
-                    };
-                    if matches {
-                        taken = Some(target.clone());
-                        break;
-                    }
-                }
-                if taken.is_none() {
-                    taken = outgoing
-                        .iter()
-                        .find(|(_, cond)| cond.is_none())
-                        .map(|(t, _)| t.clone());
-                }
+                let taken = super::context::choose_gateway_target(&outgoing, ctx, &executor).await;
 
                 if let Some(ref taken_target) = taken {
-                    let taken_reachable = reachable_from(taken_target, &adjacency);
-                    for (other_target, _) in &outgoing {
-                        if other_target == taken_target {
-                            continue;
-                        }
-                        for node in reachable_from(other_target, &adjacency) {
-                            if !taken_reachable.contains(&node) {
-                                skip_set.insert(node);
-                            }
-                        }
-                    }
+                    skip_set.extend(gateway_skip_set(taken_target, &outgoing, &adjacency));
                     log_backend(
                         "info",
                         &format!(
@@ -1538,6 +1570,26 @@ async fn execute_nodes(
     ensure_route_resolved(ctx)?;
     ensure_execution_can_advance(ctx)?;
     Ok(None)
+}
+
+fn gateway_skip_set(
+    taken_target: &str,
+    outgoing: &[(String, Option<String>)],
+    adjacency: &FlowMap,
+) -> HashSet<String> {
+    let taken_reachable = reachable_from(taken_target, adjacency);
+    let mut skipped = HashSet::new();
+    for (other_target, _) in outgoing {
+        if other_target == taken_target {
+            continue;
+        }
+        for node in reachable_from(other_target, adjacency) {
+            if !taken_reachable.contains(&node) {
+                skipped.insert(node);
+            }
+        }
+    }
+    skipped
 }
 
 fn ensure_route_resolved(ctx: &mut ExecutionContext) -> Result<()> {

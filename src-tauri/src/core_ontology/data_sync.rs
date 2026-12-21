@@ -3,9 +3,9 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::owl::{
-    find_entities_with_property_bounded, find_entities_with_property_keyset, get_iri_property,
-    get_literal_property, list_records_page, Class, ClassType, Connection, Individual, Object,
-    Property, PropertyType, RecordListQuery,
+    find_entities_with_property_bounded, find_entities_with_property_keyset,
+    get_iri_property, get_literal_property, get_predicates_for_subjects, list_records_page,
+    Class, ClassType, Connection, Individual, Object, Property, PropertyType, RecordListQuery,
 };
 
 /// Status IRIs for RawDataRecord transform outcomes.
@@ -448,6 +448,9 @@ pub struct RawRecordSummary {
 pub struct ListRawResult {
     pub records: Vec<RawRecordSummary>,
     pub counts_by_status: HashMap<String, i64>,
+    /// Pending records whose current transformError marks them unsupported.
+    /// Kept internal to the list tool so it can filter without N+1 reads.
+    pub unsupported_pending: std::collections::HashSet<String>,
     pub snapshot_tx: i64,
     pub next_cursor: Option<i64>,
     pub has_more: bool,
@@ -620,15 +623,83 @@ pub fn list_raw_records(
         })
         .collect::<Result<HashMap<_, _>, _>>()?;
 
+    let subject_iris = page.items.iter().map(|item| item.iri.clone()).collect::<Vec<_>>();
+    let projected = get_predicates_for_subjects(
+        conn,
+        &subject_iris,
+        &[
+            STATUS_PREDICATE,
+            "foundation:externalId",
+            "foundation:receivedAt",
+            "foundation:retryCount",
+            "foundation:transformError",
+        ],
+    )
+    .map_err(|error| error.to_string())?;
+    let mut properties_by_subject: HashMap<String, HashMap<String, Vec<Object>>> = HashMap::new();
+    for (subject, predicate, object) in projected {
+        properties_by_subject
+            .entry(subject)
+            .or_default()
+            .entry(predicate)
+            .or_default()
+            .push(object);
+    }
+
+    let mut unsupported_pending = std::collections::HashSet::new();
     let records = page
         .items
         .into_iter()
         .map(|item| {
+            let properties = properties_by_subject.get(&item.iri);
+            let property = |iri: &str| properties.and_then(|values| values.get(iri));
+            let property_iri = |iri: &str| -> Result<Option<String>, String> {
+                match property(iri) {
+                    Some(values) if values.len() == 1 => {
+                        Ok(values.first().and_then(Object::as_iri).map(str::to_owned))
+                    }
+                    Some(values) if values.len() > 1 => {
+                        get_iri_property(conn, &item.iri, iri).map_err(|error| error.to_string())
+                    }
+                    _ => Ok(None),
+                }
+            };
+            let property_literal = |iri: &str| -> Result<Option<String>, String> {
+                match property(iri) {
+                    Some(values) if values.len() == 1 => {
+                        Ok(values.first().and_then(Object::as_literal))
+                    }
+                    Some(values) if values.len() > 1 => {
+                        optional_literal(conn, &item.iri, iri)
+                    }
+                    _ => Ok(None),
+                }
+            };
+            let transform_status = property_iri(STATUS_PREDICATE)?
+                .ok_or_else(|| format!("{} has no {}", item.iri, STATUS_PREDICATE))?;
+            let transform_error = property_literal("foundation:transformError")?;
+            if transform_status == STATUS_PENDING
+                && transform_error
+                    .as_deref()
+                    .is_some_and(|reason| reason.starts_with("unsupported"))
+            {
+                unsupported_pending.insert(item.iri.clone());
+            }
+            let retry_count = property_literal("foundation:retryCount")?
+                .map(|value| {
+                    value.parse::<i64>().map_err(|error| {
+                        format!(
+                            "{} foundation:retryCount is not an integer: {}",
+                            item.iri, error
+                        )
+                    })
+                })
+                .transpose()?;
             Ok(RawRecordSummary {
-                transform_status: required_iri(conn, &item.iri, STATUS_PREDICATE)?,
-                external_id: optional_literal(conn, &item.iri, "foundation:externalId")?,
-                received_at: optional_literal(conn, &item.iri, "foundation:receivedAt")?,
-                retry_count: optional_i64(conn, &item.iri, "foundation:retryCount")?,
+                transform_status,
+                external_id: property_literal("foundation:externalId")?,
+                received_at: property_literal("foundation:receivedAt")?,
+                retry_count,
                 iri: item.iri,
             })
         })
@@ -637,6 +708,7 @@ pub fn list_raw_records(
     Ok(ListRawResult {
         records,
         counts_by_status,
+        unsupported_pending,
         snapshot_tx: page.snapshot_tx,
         next_cursor: page.next_after_tx,
         has_more: page.has_more,

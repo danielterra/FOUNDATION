@@ -3,6 +3,117 @@ use crate::eavto::test_helpers::setup_test_db;
 use crate::eavto::{store, Object, Triple};
 
 #[test]
+fn flow_order_places_selected_deep_gateway_branch_before_earlier_end_join() {
+    let start = "foundation:Start_fixture".to_string();
+    let selector = "foundation:CodeTask_select_fixture".to_string();
+    let gateway = "foundation:Gateway_fixture".to_string();
+    let prepare = "foundation:CodeTask_prepare_fixture".to_string();
+    let transform = "foundation:CodeTask_transform_fixture".to_string();
+    let end = "foundation:End_fixture".to_string();
+    let node_order = vec![
+        start.clone(),
+        selector.clone(),
+        gateway.clone(),
+        end.clone(),
+        prepare.clone(),
+        transform.clone(),
+    ];
+    let adjacency = HashMap::from([
+        (start.clone(), vec![(selector.clone(), None)]),
+        (selector.clone(), vec![(gateway.clone(), None)]),
+        (
+            gateway.clone(),
+            vec![
+                (end.clone(), None),
+                (
+                    prepare.clone(),
+                    Some("self.selectedDataSyncRawRecord != ''".into()),
+                ),
+            ],
+        ),
+        (prepare.clone(), vec![(transform.clone(), None)]),
+        (transform.clone(), vec![(end.clone(), None)]),
+    ]);
+
+    let ordered = topological_flow_node_order(node_order, &adjacency);
+    let index = |iri: &str| ordered.iter().position(|candidate| candidate == iri).unwrap();
+    assert!(index(&prepare) < index(&transform));
+    assert!(index(&transform) < index(&end));
+}
+
+#[test]
+fn gateway_selected_path_keeps_deep_join_before_end_and_default_skips_it() {
+    let start = "foundation:Start_fixture".to_string();
+    let selector = "foundation:CodeTask_select_fixture".to_string();
+    let gateway = "foundation:Gateway_fixture".to_string();
+    let prepare = "foundation:CodeTask_prepare_fixture".to_string();
+    let transform = "foundation:CodeTask_transform_fixture".to_string();
+    let end = "foundation:End_fixture".to_string();
+    let adjacency = HashMap::from([
+        (start.clone(), vec![(selector.clone(), None)]),
+        (selector.clone(), vec![(gateway.clone(), None)]),
+        (
+            gateway.clone(),
+            vec![
+                (end.clone(), None),
+                (
+                    prepare.clone(),
+                    Some("self.selectedDataSyncRawRecord != ''".into()),
+                ),
+            ],
+        ),
+        (prepare.clone(), vec![(transform.clone(), None)]),
+        (transform.clone(), vec![(end.clone(), None)]),
+    ]);
+    let ordered = topological_flow_node_order(
+        vec![
+            start,
+            selector,
+            gateway.clone(),
+            end.clone(),
+            prepare.clone(),
+            transform.clone(),
+        ],
+        &adjacency,
+    );
+    let selected_skip = gateway_skip_set(
+        &prepare,
+        adjacency.get(&gateway).unwrap(),
+        &adjacency,
+    );
+    let default_skip = gateway_skip_set(
+        &end,
+        adjacency.get(&gateway).unwrap(),
+        &adjacency,
+    );
+
+    let index = |iri: &str| ordered.iter().position(|candidate| candidate == iri).unwrap();
+    assert!(index(&prepare) < index(&transform));
+    assert!(index(&transform) < index(&end));
+    assert!(selected_skip.is_empty(), "selected path and shared join stay runnable");
+    assert!(default_skip.contains(&prepare));
+    assert!(default_skip.contains(&transform));
+    assert!(!default_skip.contains(&end), "default terminal remains reachable");
+}
+
+#[test]
+fn topological_flow_order_preserves_bfs_fallback_for_cycles() {
+    let first = "foundation:Cycle_first".to_string();
+    let second = "foundation:Cycle_second".to_string();
+    let end = "foundation:Cycle_end".to_string();
+    let bfs = vec![first.clone(), second.clone(), end.clone()];
+    let adjacency = HashMap::from([
+        (first.clone(), vec![(second.clone(), None)]),
+        (
+            second.clone(),
+            vec![(first.clone(), None), (end.clone(), None)],
+        ),
+    ]);
+
+    assert_eq!(topological_flow_node_order(bfs.clone(), &adjacency), bfs);
+}
+
+#[test]
 fn ingestion_automation_execution_identity_is_stable_and_scoped_to_the_action() {
     let first = deterministic_execution_iri("foundation:IngestionAction_a");
     let repeated = deterministic_execution_iri("foundation:IngestionAction_a");

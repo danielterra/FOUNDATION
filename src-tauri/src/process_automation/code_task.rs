@@ -3,7 +3,10 @@ use chrono::Utc;
 use tauri::{AppHandle, Manager};
 use tokio::runtime::Handle;
 
-use crate::ai::functions::{execute_async_tool, execute_tool, is_async_tool, ToolCall};
+use crate::ai::functions::{
+    execute_async_tool, execute_read_only_tool, execute_tool, is_async_tool, is_read_only_tool,
+    ToolCall,
+};
 use crate::commands::log_backend;
 use crate::owl::{
     get_all_property_values, get_iri_property, get_literal_property, replace_all_property_iris,
@@ -13,6 +16,29 @@ use crate::owl::{
 use super::executor::{interpolate, split_iri_lines, ExecutionContext};
 
 type Result<T> = std::result::Result<T, String>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum McpToolRoute {
+    Async,
+    Read,
+    Write,
+}
+
+// @story foundation:UserStory_1773785324249
+// @ac foundation:AcceptanceCriterion_1780672185746
+// @ac foundation:AcceptanceCriterion_1780672185784
+// @ac foundation:AcceptanceCriterion_1780672185819
+// @ac foundation:AcceptanceCriterion_1780672185852
+// @ac foundation:AcceptanceCriterion_1780672185886
+fn mcp_tool_route(tool_name: &str) -> McpToolRoute {
+    if is_async_tool(tool_name) {
+        McpToolRoute::Async
+    } else if is_read_only_tool(tool_name) {
+        McpToolRoute::Read
+    } else {
+        McpToolRoute::Write
+    }
+}
 
 pub(crate) fn rhai_sha256_hex(input: rhai::ImmutableString) -> String {
     crate::files::sha256_hex(input.as_bytes())
@@ -201,7 +227,7 @@ fn parse_csv_record(input: &str) -> Result<Vec<String>> {
 pub async fn execute_code_task(
     app: &AppHandle,
     node_iri: &str,
-    ctx: &ExecutionContext,
+    ctx: &mut ExecutionContext,
 ) -> Result<String> {
     let executor = app.state::<DbExecutor>();
 
@@ -237,7 +263,10 @@ pub async fn execute_code_task(
             .map_err(|e| e.to_string())??;
 
     if let (Some(prop), Some(control)) = (output_property_iri, ctx.get("self").cloned()) {
-        if !output.is_empty() {
+        let dry_run = ctx.get("dryRun").is_some_and(|value| value == "true");
+        if dry_run {
+            super::context::set_output_property_overlay(ctx, &control, &prop, &output);
+        } else if !output.is_empty() {
             let prop_log = prop.clone();
             let control_log = control.clone();
             let out_clone = output.clone();
@@ -290,7 +319,7 @@ pub async fn execute_code_task(
     Ok(output)
 }
 
-fn dynamic_to_json_value(v: rhai::Dynamic) -> serde_json::Value {
+pub(crate) fn dynamic_to_json_value(v: rhai::Dynamic) -> serde_json::Value {
     if v.is_unit() {
         return serde_json::Value::Null;
     }
@@ -361,6 +390,9 @@ const DRY_RUN_WRITE_TOOLS: &[&str] = &[
     "define_property",
     "run_automation",
     "datasync_upsert_item",
+    "datasync_materialize_attachment",
+    "datasync_mark_raw_error",
+    "datasync_requeue_deferred",
     "datasync_create_source",
     "datasync_run",
     "datasync_retry_transform",
@@ -395,6 +427,12 @@ fn dry_run_mock(tool_name: &str) -> String {
             "error": null
         })
         .to_string()
+    } else if tool_name == "datasync_materialize_attachment" {
+        serde_json::json!({
+            "success": true,
+            "result": {"file_iris": ["dryrun:mock_attachment"]},
+            "error": null
+        }).to_string()
     } else {
         r#"{"success":true,"result":null,"error":null}"#.to_string()
     }
@@ -441,6 +479,14 @@ pub(crate) fn run_script(
     engine.register_fn("normalize_date", rhai_normalize_date);
     engine.register_fn("c6_source_key", rhai_c6_source_key);
     engine.register_fn("csv_parse_record", rhai_parse_csv_record);
+    engine.register_fn(
+        "datasync_entity_iri",
+        |namespace: rhai::ImmutableString, class: rhai::ImmutableString, external_id: rhai::ImmutableString| {
+            crate::core_ontology::data_sync::build_deterministic_iri(
+                namespace.as_str(), class.as_str(), external_id.as_str(),
+            )
+        },
+    );
 
     let dry_run = ctx.get("dryRun").map(|v| v == "true").unwrap_or(false);
 
@@ -475,19 +521,34 @@ pub(crate) fn run_script(
             };
             let executor = app.state::<DbExecutor>();
             let app_inner = app.clone();
-            if is_async_tool(&call.name) {
-                let r = handle.block_on(execute_async_tool(&call, Some(&app_inner)));
-                serde_json::to_string(&serde_json::json!({
-                    "success": r.success,
-                    "result": r.result,
-                    "error": r.error,
-                }))
-                .unwrap_or_else(|e| {
-                    serde_json::json!({"success": false, "result": null, "error": e.to_string()})
-                        .to_string()
-                })
-            } else {
-                handle
+            match mcp_tool_route(&call.name) {
+                McpToolRoute::Async => {
+                    let r = handle.block_on(execute_async_tool(&call, Some(&app_inner)));
+                    serde_json::to_string(&serde_json::json!({
+                        "success": r.success,
+                        "result": r.result,
+                        "error": r.error,
+                    }))
+                    .unwrap_or_else(|e| {
+                        serde_json::json!({"success": false, "result": null, "error": e.to_string()})
+                            .to_string()
+                    })
+                }
+                McpToolRoute::Read => handle
+                    .block_on(executor.read(move |conn| {
+                        let r = execute_read_only_tool(conn, &call);
+                        serde_json::to_string(&serde_json::json!({
+                            "success": r.success,
+                            "result": r.result,
+                            "error": r.error,
+                        }))
+                        .map_err(|e| e.to_string())
+                    }))
+                    .unwrap_or_else(|e| {
+                        serde_json::json!({"success": false, "result": null, "error": e})
+                            .to_string()
+                    }),
+                McpToolRoute::Write => handle
                     .block_on(executor.write(move |conn| {
                         let r = execute_tool(conn, &call, Some(&app_inner), None);
                         serde_json::to_string(&serde_json::json!({
@@ -500,7 +561,7 @@ pub(crate) fn run_script(
                     .unwrap_or_else(|e| {
                         serde_json::json!({"success": false, "result": null, "error": e})
                             .to_string()
-                    })
+                    }),
             }
         }
     });
@@ -534,9 +595,17 @@ pub(crate) fn run_script(
     engine.register_fn("owl_get_property", {
         let app = app.clone();
         let handle = handle.clone();
+        let context = ctx.clone();
         move |iri: rhai::ImmutableString, prop_iri: rhai::ImmutableString| -> String {
             let iri_s = iri.to_string();
             let prop_iri_s = prop_iri.to_string();
+            if let Some(values) = super::context::output_property_overlay_values(
+                &context,
+                &iri_s,
+                &prop_iri_s,
+            ) {
+                return serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string());
+            }
             let executor = app.state::<DbExecutor>();
             let values = handle
                 .block_on(executor.read(move |conn| {
@@ -550,9 +619,17 @@ pub(crate) fn run_script(
     engine.register_fn("owl_get_one", {
         let app = app.clone();
         let handle = handle.clone();
+        let context = ctx.clone();
         move |iri: rhai::ImmutableString, prop_iri: rhai::ImmutableString| -> String {
             let iri_s = iri.to_string();
             let prop_iri_s = prop_iri.to_string();
+            if let Some(values) = super::context::output_property_overlay_values(
+                &context,
+                &iri_s,
+                &prop_iri_s,
+            ) {
+                return values.into_iter().next().unwrap_or_default();
+            }
             let executor = app.state::<DbExecutor>();
             let values = handle
                 .block_on(executor.read(move |conn| {
@@ -708,6 +785,27 @@ fn extract_rhai_message(err: rhai::EvalAltResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routes_read_only_sync_tools_away_from_serial_write_pool() {
+        assert_eq!(
+            mcp_tool_route("datasync_inspect_raw"),
+            McpToolRoute::Read
+        );
+        assert_eq!(
+            mcp_tool_route("datasync_lookup_sync_target"),
+            McpToolRoute::Read
+        );
+        assert_eq!(
+            mcp_tool_route("datasync_upsert_item"),
+            McpToolRoute::Async
+        );
+        assert_eq!(
+            mcp_tool_route("datasync_mark_raw_error"),
+            McpToolRoute::Write
+        );
+        assert_eq!(mcp_tool_route("datasync_materialize_attachment"), McpToolRoute::Async);
+    }
 
     fn test_engine(ctx: ExecutionContext) -> rhai::Engine {
         let mut engine = rhai::Engine::new();
@@ -884,8 +982,16 @@ mod tests {
         let dry_run = ctx.get("dryRun").map(|v| v == "true").unwrap_or(false);
         engine.register_fn(
             "mcp",
-            move |tool_name: rhai::ImmutableString, _params: rhai::ImmutableString| -> String {
+            move |tool_name: rhai::ImmutableString, params: rhai::ImmutableString| -> String {
                 if dry_run && DRY_RUN_WRITE_TOOLS.contains(&tool_name.as_str()) {
+                    let params_val: serde_json::Value =
+                        serde_json::from_str(params.as_str()).unwrap_or(serde_json::Value::Null);
+                    DRY_RUN_INTERCEPTED.with(|cell| {
+                        cell.borrow_mut().push(serde_json::json!({
+                            "tool": tool_name.as_str(),
+                            "params": params_val,
+                        }));
+                    });
                     dry_run_mock(tool_name.as_str())
                 } else {
                     r#"{"success":true,"result":{"live":true},"error":null}"#.to_string()
@@ -942,6 +1048,25 @@ mod tests {
         let result: String = engine.eval(r#"mcp("search", "{}")"#).unwrap();
         let v: serde_json::Value = serde_json::from_str(&result).unwrap();
         assert!(v["result"]["live"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn dry_run_intercepts_datasync_raw_state_mutators() {
+        DRY_RUN_INTERCEPTED.with(|cell| cell.borrow_mut().clear());
+        let mut ctx = ExecutionContext::new();
+        ctx.insert("dryRun".to_string(), "true".to_string());
+        let engine = test_engine_dry_run(ctx);
+        engine
+            .eval::<String>(r#"
+                mcp("datasync_mark_raw_error", "{}");
+                mcp("datasync_requeue_deferred", "{}");
+                "ok"
+            "#)
+            .expect("RAW state mutations are intercepted in dry_run");
+        let intercepted = DRY_RUN_INTERCEPTED.with(|cell| cell.borrow().clone());
+        assert_eq!(intercepted.len(), 2);
+        assert!(intercepted.iter().any(|call| call["tool"] == "datasync_mark_raw_error"));
+        assert!(intercepted.iter().any(|call| call["tool"] == "datasync_requeue_deferred"));
     }
 
     #[test]
