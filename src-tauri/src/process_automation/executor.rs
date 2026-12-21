@@ -1941,16 +1941,13 @@ async fn run_sub_process(
 
     // Loop path: iterate over the collection stored in the parent control instance.
     let parent_self_iri = ctx.get("self").cloned().unwrap_or_default();
-    let items: Vec<String> = executor
-        .read({
-            let parent_self_iri = parent_self_iri.clone();
-            let collection_predicate = collection_predicate.clone();
-            move |conn| {
-                crate::owl::get_all_property_values(conn, &parent_self_iri, &collection_predicate)
-                    .map_err(|e| e.to_string())
-            }
-        })
-        .await?;
+    let items = super::context::resolve_collection_property_values(
+        ctx,
+        &parent_self_iri,
+        &collection_predicate,
+        &executor,
+    )
+    .await?;
 
     if items.is_empty() {
         log_backend(

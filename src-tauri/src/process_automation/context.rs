@@ -40,6 +40,26 @@ pub(super) fn output_property_overlay_values(
     )
 }
 
+pub(super) async fn resolve_collection_property_values(
+    ctx: &ExecutionContext,
+    entity_iri: &str,
+    property_iri: &str,
+    executor: &crate::owl::DbExecutor,
+) -> Result<Vec<String>, String> {
+    if let Some(values) = output_property_overlay_values(ctx, entity_iri, property_iri) {
+        return Ok(values);
+    }
+
+    let entity_iri = entity_iri.to_string();
+    let property_iri = property_iri.to_string();
+    executor
+        .read(move |conn| {
+            crate::owl::get_all_property_values(conn, &entity_iri, &property_iri)
+                .map_err(|error| error.to_string())
+        })
+        .await
+}
+
 pub(super) fn evaluate_condition_ctx(expr: &str, ctx: &ExecutionContext) -> bool {
     let expr = expr.trim();
 
@@ -379,6 +399,123 @@ mod tests {
                 .await
                 .unwrap(),
             Some("foundation:RawDataRecord_persisted".into()),
+        );
+    }
+
+    #[tokio::test]
+    async fn subprocess_loop_collection_reads_dry_run_overlay_without_persisting() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db_path = temp_dir.path().join("loop-collection-dry-run-overlay.db");
+        let mut conn = crate::eavto::connection::initialize_db(&db_path).unwrap();
+        let control = "foundation:AutomationExecutionControl_loop_fixture";
+        crate::eavto::store::assert_triples(
+            &mut conn,
+            &[Triple::new(
+                control,
+                "foundation:selectedDataSyncRawRecord",
+                Object::Iri("foundation:RawDataRecord_persisted".into()),
+            )],
+            "test",
+        )
+        .unwrap();
+        let executor = DbExecutor::new(conn, db_path);
+        let mut ctx = ExecutionContext::new();
+        set_output_property_overlay(
+            &mut ctx,
+            control,
+            "foundation:selectedDataSyncRawRecord",
+            "foundation:RawDataRecord_first\nfoundation:RawDataRecord_second",
+        );
+
+        assert_eq!(
+            resolve_collection_property_values(
+                &ctx,
+                control,
+                "foundation:selectedDataSyncRawRecord",
+                &executor,
+            )
+            .await
+            .unwrap(),
+            vec![
+                "foundation:RawDataRecord_first",
+                "foundation:RawDataRecord_second",
+            ],
+        );
+        assert_eq!(
+            executor
+                .read(move |conn| {
+                    crate::owl::get_all_property_values(
+                        conn,
+                        control,
+                        "foundation:selectedDataSyncRawRecord",
+                    )
+                    .map_err(|error| error.to_string())
+                })
+                .await
+                .unwrap(),
+            vec!["foundation:RawDataRecord_persisted"],
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_loop_collection_overlay_is_authoritative_and_db_fallback_still_works() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db_path = temp_dir.path().join("loop-collection-empty-overlay.db");
+        let mut conn = crate::eavto::connection::initialize_db(&db_path).unwrap();
+        let control = "foundation:AutomationExecutionControl_loop_empty_fixture";
+        crate::eavto::store::assert_triples(
+            &mut conn,
+            &[Triple::new(
+                control,
+                "foundation:selectedDataSyncRawRecord",
+                Object::Iri("foundation:RawDataRecord_persisted".into()),
+            )],
+            "test",
+        )
+        .unwrap();
+        let executor = DbExecutor::new(conn, db_path);
+        let mut ctx = ExecutionContext::new();
+
+        assert_eq!(
+            resolve_collection_property_values(
+                &ctx,
+                control,
+                "foundation:selectedDataSyncRawRecord",
+                &executor,
+            )
+            .await
+            .unwrap(),
+            vec!["foundation:RawDataRecord_persisted"],
+        );
+
+        ctx.insert(
+            output_property_overlay_key(control, "foundation:selectedDataSyncRawRecord"),
+            String::new(),
+        );
+        assert_eq!(
+            resolve_collection_property_values(
+                &ctx,
+                control,
+                "foundation:selectedDataSyncRawRecord",
+                &executor,
+            )
+            .await
+            .unwrap(),
+            Vec::<String>::new(),
+        );
+        assert_eq!(
+            executor
+                .read(move |conn| {
+                    crate::owl::get_all_property_values(
+                        conn,
+                        control,
+                        "foundation:selectedDataSyncRawRecord",
+                    )
+                    .map_err(|error| error.to_string())
+                })
+                .await
+                .unwrap(),
+            vec!["foundation:RawDataRecord_persisted"],
         );
     }
 }
