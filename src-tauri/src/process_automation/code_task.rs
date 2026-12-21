@@ -267,47 +267,7 @@ pub async fn execute_code_task(
         if dry_run {
             super::context::set_output_property_overlay(ctx, &control, &prop, &output);
         } else if !output.is_empty() {
-            let prop_log = prop.clone();
-            let control_log = control.clone();
-            let out_clone = output.clone();
-            executor
-                .write(move |conn| {
-                    match split_iri_lines(&out_clone) {
-                        Some(iris) => {
-                            let refs: Vec<&str> = iris.iter().map(|s| s.as_str()).collect();
-                            replace_all_property_iris(
-                                conn,
-                                &control,
-                                &prop,
-                                &refs,
-                                "process_automation",
-                            )
-                            .map_err(|e| e.to_string())?;
-                        }
-                        None => {
-                            replace_all_property_literals(
-                                conn,
-                                &control,
-                                &prop,
-                                &[out_clone.as_str()],
-                                "process_automation",
-                            )
-                            .map_err(|e| e.to_string())?;
-                        }
-                    }
-                    Ok(String::new())
-                })
-                .await
-                .unwrap_or_else(|e| {
-                    log_backend(
-                        "error",
-                        &format!(
-                            "[code_task] failed to write output to outputProperty {} on {}: {}",
-                            prop_log, control_log, e
-                        ),
-                    );
-                    String::new()
-                });
+            persist_output_property(&executor, &control, &prop, &output).await?;
         } else {
             log_backend("warn", &format!(
                 "[code_task] outputProperty {} configured but script returned empty string — controlInstance {} was not written",
@@ -317,6 +277,57 @@ pub async fn execute_code_task(
     }
 
     Ok(output)
+}
+
+async fn persist_output_property(
+    executor: &DbExecutor,
+    control_iri: &str,
+    property_iri: &str,
+    output: &str,
+) -> Result<()> {
+    let control_iri = control_iri.to_string();
+    let property_iri = property_iri.to_string();
+    let output = output.to_string();
+    let error_control = control_iri.clone();
+    let error_property = property_iri.clone();
+
+    executor
+        .write(move |conn| {
+            match split_iri_lines(&output) {
+                Some(iris) => {
+                    let refs: Vec<&str> = iris.iter().map(|iri| iri.as_str()).collect();
+                    replace_all_property_iris(
+                        conn,
+                        &control_iri,
+                        &property_iri,
+                        &refs,
+                        "process_automation",
+                    )
+                    .map_err(|error| error.to_string())?;
+                }
+                None => {
+                    replace_all_property_literals(
+                        conn,
+                        &control_iri,
+                        &property_iri,
+                        &[output.as_str()],
+                        "process_automation",
+                    )
+                    .map_err(|error| error.to_string())?;
+                }
+            }
+            Ok(String::new())
+        })
+        .await
+        .map(|_| ())
+        .map_err(|error| {
+            let message = format!(
+                "[code_task] failed to write output to outputProperty {} on {}: {}",
+                error_property, error_control, error
+            );
+            log_backend("error", &message);
+            message
+        })
 }
 
 pub(crate) fn dynamic_to_json_value(v: rhai::Dynamic) -> serde_json::Value {
@@ -785,6 +796,60 @@ fn extract_rhai_message(err: rhai::EvalAltResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn output_property_write_persists_successful_result() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db_path = temp_dir.path().join("code-task-output-success.db");
+        let conn = crate::eavto::connection::initialize_db(&db_path).unwrap();
+        let executor = DbExecutor::new(conn, db_path);
+
+        persist_output_property(&executor, "test:control", "test:output", "result").await.unwrap();
+
+        assert_eq!(
+            executor
+                .read(|conn| get_literal_property(conn, "test:control", "test:output")
+                    .map_err(|error| error.to_string()))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("result"),
+        );
+    }
+
+    #[tokio::test]
+    async fn output_property_write_failure_is_propagated_and_keeps_previous_value() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db_path = temp_dir.path().join("code-task-output-failure.db");
+        let conn = crate::eavto::connection::initialize_db(&db_path).unwrap();
+        let executor = DbExecutor::new(conn, db_path);
+        persist_output_property(&executor, "test:control", "test:output", "previous")
+            .await
+            .unwrap();
+        executor
+            .write(|conn| {
+                conn.execute_batch("PRAGMA query_only = ON")
+                    .map_err(|error| error.to_string())?;
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
+
+        let error = persist_output_property(&executor, "test:control", "test:output", "next")
+            .await
+            .expect_err("a read-only SQLite connection must reject output persistence");
+        assert!(error.contains("outputProperty test:output on test:control"));
+        assert!(error.contains("readonly"), "unexpected error: {error}");
+        assert_eq!(
+            executor
+                .read(|conn| get_literal_property(conn, "test:control", "test:output")
+                    .map_err(|error| error.to_string()))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("previous"),
+        );
+    }
 
     #[test]
     fn routes_read_only_sync_tools_away_from_serial_write_pool() {
