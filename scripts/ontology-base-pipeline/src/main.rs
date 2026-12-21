@@ -263,13 +263,7 @@ fn literal_has_personal_data(text: &str) -> bool {
 
 // Exact product-approved portable workflow individuals; never include runtime instances.
 const PORTABLE_AUTOMATION_INDIVIDUALS: &[(&str, &str)] = &[
-    ("foundation:Automation_1797820371410", "foundation:Automation"),
     ("foundation:Automation_1797820381567", "foundation:Automation"),
-    ("foundation:automation_StartEvent_1797820405669", "foundation:automation_StartEvent"),
-    ("foundation:automation_CodeTask_1797820405709", "foundation:automation_CodeTask"),
-    ("foundation:automation_Gateway_1797820405781", "foundation:automation_Gateway"),
-    ("foundation:automation_SubProcess_1797820405818", "foundation:automation_SubProcess"),
-    ("foundation:automation_EndEvent_1797820405893", "foundation:automation_EndEvent"),
     ("foundation:automation_StartEvent_1797820405931", "foundation:automation_StartEvent"),
     ("foundation:automation_CodeTask_1797820405962", "foundation:automation_CodeTask"),
     ("foundation:automation_CodeTask_1797820406011", "foundation:automation_CodeTask"),
@@ -280,11 +274,6 @@ const PORTABLE_AUTOMATION_INDIVIDUALS: &[(&str, &str)] = &[
     ("foundation:automation_CodeTask_1797820406261", "foundation:automation_CodeTask"),
     ("foundation:automation_CodeTask_1797820406306", "foundation:automation_CodeTask"),
     ("foundation:automation_EndEvent_1797820406349", "foundation:automation_EndEvent"),
-    ("foundation:automation_SequenceFlow_1797820422107", "foundation:automation_SequenceFlow"),
-    ("foundation:automation_SequenceFlow_1797820422188", "foundation:automation_SequenceFlow"),
-    ("foundation:automation_SequenceFlow_1797820422227", "foundation:automation_SequenceFlow"),
-    ("foundation:automation_SequenceFlow_1797820422261", "foundation:automation_SequenceFlow"),
-    ("foundation:automation_SequenceFlow_1797820422292", "foundation:automation_SequenceFlow"),
     ("foundation:automation_SequenceFlow_1797820422329", "foundation:automation_SequenceFlow"),
     ("foundation:automation_SequenceFlow_1797820422358", "foundation:automation_SequenceFlow"),
     ("foundation:automation_SequenceFlow_1797820422387", "foundation:automation_SequenceFlow"),
@@ -309,13 +298,12 @@ fn verify_seed_safety(facts: &[Fact]) -> Result<(), Box<dyn Error>> {
     // Exact allowlist of timestamped IDs that are part of the shipped core vocabulary.
     // User-created examples, QA fixtures, automations, and generated local entities must not ship.
     let approved_core_iris = [
-        "foundation:Automation_1797820371410",
         "foundation:Automation_1797820381567",
-        "foundation:Automation_1797780812472",
         "foundation:Status_1797789231006",
         "foundation:Status_1772993026091",
         "foundation:Company_1777471062604",
         "foundation:FileType_1793272906262",
+        "foundation:WidgetType_1781314229535",
         "foundation:MCPTool_1793272238439",
         "foundation:Persona_1772476248172",
         "foundation:Persona_1773180459062",
@@ -572,6 +560,262 @@ fn verify_seed(facts: &[Fact]) -> Result<(), Box<dyn Error>> {
     verify_seed_safety(facts)
 }
 
+const CANONICAL_DATASYNC_AUTOMATION: &str = "foundation:Automation_1797820381567";
+const SUPERSEDED_DATASYNC_AUTOMATION: &str = "foundation:Automation_1797820371410";
+const SUPERSEDED_DATASYNC_AUTOMATION_NODES: &[&str] = &[
+    "foundation:automation_StartEvent_1797820405669",
+    "foundation:automation_CodeTask_1797820405709",
+    "foundation:automation_Gateway_1797820405781",
+    "foundation:automation_SubProcess_1797820405818",
+    "foundation:automation_EndEvent_1797820405893",
+    "foundation:automation_SequenceFlow_1797820422107",
+    "foundation:automation_SequenceFlow_1797820422188",
+    "foundation:automation_SequenceFlow_1797820422227",
+    "foundation:automation_SequenceFlow_1797820422261",
+    "foundation:automation_SequenceFlow_1797820422292",
+];
+const REQUIRED_DATASYNC_CONTRACT_FACTS: &[(&str, &str, &str)] = &[
+    ("foundation:sourceAccountIdentifier", "rdf:type", "owl:DatatypeProperty"),
+    ("foundation:sourceAccountIdentifier", "rdfs:domain", "foundation:DataSource"),
+    ("foundation:sourceAccountIdentifier", "rdfs:range", "xsd:string"),
+    ("foundation:belongsToDataSource", "rdf:type", "owl:ObjectProperty"),
+    ("foundation:belongsToDataSource", "rdfs:domain", "foundation:DataSyncCheckpoint"),
+    ("foundation:belongsToDataSource", "rdfs:range", "foundation:DataSource"),
+    ("foundation:syncNamespace", "rdf:type", "owl:DatatypeProperty"),
+    ("foundation:syncNamespace", "rdfs:domain", "foundation:DataSource"),
+    ("foundation:syncNamespace", "rdfs:range", "xsd:string"),
+    ("foundation:syncDirection", "rdf:type", "owl:DatatypeProperty"),
+    ("foundation:syncDirection", "rdfs:domain", "foundation:DataSource"),
+    ("foundation:syncDirection", "rdfs:range", "xsd:string"),
+    ("foundation:transportKind", "rdf:type", "owl:DatatypeProperty"),
+    ("foundation:transportKind", "rdfs:domain", "foundation:DataSource"),
+    ("foundation:transportKind", "rdfs:range", "xsd:string"),
+    ("foundation:transformTriggerMode", "rdf:type", "owl:DatatypeProperty"),
+    ("foundation:transformTriggerMode", "rdfs:domain", "foundation:DataSource"),
+    ("foundation:transformTriggerMode", "rdfs:range", "xsd:string"),
+    ("foundation:transformAutomation", "rdf:type", "owl:ObjectProperty"),
+    ("foundation:transformAutomation", "rdfs:domain", "foundation:DataSource"),
+    ("foundation:transformAutomation", "rdfs:range", "foundation:Automation"),
+    ("foundation:usesConnector", "rdf:type", "owl:ObjectProperty"),
+    ("foundation:usesConnector", "rdfs:domain", "foundation:DataSource"),
+    ("foundation:usesConnector", "rdfs:range", "foundation:ExternalServiceConnector"),
+    ("foundation:rawPayload", "rdf:type", "owl:DatatypeProperty"),
+    ("foundation:rawPayload", "rdfs:domain", "foundation:RawDataRecord"),
+    ("foundation:rawPayload", "rdfs:range", "xsd:string"),
+    ("foundation:rawNextRetryAt", "rdf:type", "owl:DatatypeProperty"),
+    ("foundation:rawNextRetryAt", "rdfs:domain", "foundation:RawDataRecord"),
+    ("foundation:rawNextRetryAt", "rdfs:range", "xsd:dateTime"),
+    ("foundation:checkpointPartitionKey", "rdf:type", "owl:DatatypeProperty"),
+    ("foundation:checkpointPartitionKey", "rdfs:domain", "foundation:DataSyncCheckpoint"),
+    ("foundation:checkpointPartitionKey", "rdfs:range", "xsd:string"),
+    ("foundation:checkpointCursor", "rdf:type", "owl:DatatypeProperty"),
+    ("foundation:checkpointCursor", "rdfs:domain", "foundation:DataSyncCheckpoint"),
+    ("foundation:checkpointCursor", "rdfs:range", "xsd:string"),
+];
+
+fn has_iri_fact(facts: &[Fact], subject: &str, predicate: &str, object: &str) -> bool {
+    facts.iter().any(|fact| {
+        fact.subject == subject
+            && fact.predicate == predicate
+            && matches!(&fact.object, RdfObject::Iri(value) if value == object)
+    })
+}
+
+fn has_literal_fact(facts: &[Fact], subject: &str, predicate: &str, value: &str) -> bool {
+    facts.iter().any(|fact| {
+        fact.subject == subject
+            && fact.predicate == predicate
+            && matches!(&fact.object, RdfObject::Literal { value: literal, .. } if literal == value)
+    })
+}
+
+fn verify_required_product_inventory(facts: &[Fact]) -> Result<(), String> {
+    let mut issues = Vec::new();
+    let required_classes = [
+        "foundation:DataSource",
+        "foundation:RawDataRecord",
+        "foundation:SyncRecord",
+        "foundation:SyncRun",
+        "foundation:DataSyncCheckpoint",
+    ];
+    for class in required_classes {
+        if !has_iri_fact(facts, class, "rdf:type", "owl:Class") {
+            issues.push(format!("missing Data Sync class {class}"));
+        }
+    }
+
+    let required_properties = [
+        "foundation:sourceAccountIdentifier",
+        "foundation:syncNamespace",
+        "foundation:syncDirection",
+        "foundation:transportKind",
+        "foundation:transformTriggerMode",
+        "foundation:transformAutomation",
+        "foundation:usesConnector",
+        "foundation:rawPayload",
+        "foundation:rawSourceRef",
+        "foundation:receivedAt",
+        "foundation:hasStatus",
+        "foundation:transformError",
+        "foundation:rawNextRetryAt",
+        "foundation:retryCount",
+        "foundation:transformedInto",
+        "foundation:belongsToDataSource",
+        "foundation:externalId",
+        "foundation:mapsToThing",
+        "foundation:hasStartTime",
+        "foundation:hasEndTime",
+        "foundation:syncSchedule",
+        "foundation:targetEndpoint",
+        "foundation:itemPath",
+        "foundation:isConnected",
+        "foundation:lastConnectionError",
+        "foundation:lastSyncedAt",
+        "foundation:checkpointPartitionKey",
+        "foundation:checkpointCursor",
+    ];
+    for property in required_properties {
+        if !facts.iter().any(|fact| {
+            fact.subject == property
+                && fact.predicate == "rdf:type"
+                && matches!(&fact.object, RdfObject::Iri(value) if value == "owl:DatatypeProperty" || value == "owl:ObjectProperty")
+        }) {
+            issues.push(format!("missing Data Sync property {property}"));
+        }
+    }
+
+    for (subject, predicate, object) in REQUIRED_DATASYNC_CONTRACT_FACTS {
+        if !has_iri_fact(facts, subject, predicate, object) {
+            issues.push(format!("Data Sync contract is missing `{subject} {predicate} {object}`"));
+        }
+    }
+
+    if !has_iri_fact(
+        facts,
+        CANONICAL_DATASYNC_AUTOMATION,
+        "rdf:type",
+        "foundation:Automation",
+    ) || !has_iri_fact(
+        facts,
+        CANONICAL_DATASYNC_AUTOMATION,
+        "foundation:inputClass",
+        "foundation:RawDataRecord",
+    ) {
+        issues.push("canonical per-item Data Sync Automation is missing or does not accept RawDataRecord".into());
+    }
+    if !has_iri_fact(
+        facts,
+        "foundation:CoreOntologyRegistry",
+        "foundation:includesIndividual",
+        CANONICAL_DATASYNC_AUTOMATION,
+    ) {
+        issues.push("canonical per-item Data Sync Automation is not registered in the base ontology".into());
+    }
+    if facts.iter().any(|fact| {
+        fact.subject == SUPERSEDED_DATASYNC_AUTOMATION
+            || matches!(&fact.object, RdfObject::Iri(value) if value == SUPERSEDED_DATASYNC_AUTOMATION)
+            || SUPERSEDED_DATASYNC_AUTOMATION_NODES.contains(&fact.subject.as_str())
+            || matches!(&fact.object, RdfObject::Iri(value) if SUPERSEDED_DATASYNC_AUTOMATION_NODES.contains(&value.as_str()))
+    }) {
+        issues.push("superseded batch Data Sync Automation is still in the base seed".into());
+    }
+    let canonical_nodes = PORTABLE_AUTOMATION_INDIVIDUALS
+        .iter()
+        .filter(|(iri, _)| {
+            iri.starts_with("foundation:automation_")
+                && has_iri_fact(
+                    facts,
+                    iri,
+                    "foundation:partOfProcess",
+                    CANONICAL_DATASYNC_AUTOMATION,
+                )
+        })
+        .collect::<Vec<_>>();
+    if canonical_nodes.len() != 22 {
+        issues.push(format!("canonical Data Sync Automation graph must include 22 nodes, found {}", canonical_nodes.len()));
+    }
+    for (iri, expected_type) in canonical_nodes {
+        if !has_iri_fact(facts, iri, "rdf:type", expected_type)
+            || !has_iri_fact(
+                facts,
+                iri,
+                "foundation:partOfProcess",
+                CANONICAL_DATASYNC_AUTOMATION,
+            )
+        {
+            issues.push(format!("canonical Data Sync Automation graph node is incomplete: {iri}"));
+        }
+        if !has_iri_fact(
+            facts,
+            "foundation:CoreOntologyRegistry",
+            "foundation:includesIndividual",
+            iri,
+        ) {
+            issues.push(format!("canonical Data Sync Automation graph node is not included in CoreOntologyRegistry: {iri}"));
+        }
+    }
+
+    for widget_id in ["datasync_manager", "datasync_raw_inspector"] {
+        let widget_iri = facts
+            .iter()
+            .find(|fact| {
+                fact.predicate == "foundation:widgetTypeId"
+                    && has_literal_fact(facts, &fact.subject, "foundation:widgetTypeId", widget_id)
+                    && has_iri_fact(
+                        facts,
+                        &fact.subject,
+                        "rdf:type",
+                        "foundation:WidgetType",
+                    )
+            })
+            .map(|fact| fact.subject.as_str());
+        let Some(widget_iri) = widget_iri else {
+            issues.push(format!("missing Data Sync custom WidgetType {widget_id}"));
+            continue;
+        };
+        if !has_iri_fact(
+            facts,
+            "foundation:CoreOntologyRegistry",
+            "foundation:includesIndividual",
+            widget_iri,
+        ) {
+            issues.push(format!("Data Sync WidgetType {widget_id} is not included in CoreOntologyRegistry"));
+        }
+    }
+    let widget_class_pairs = [
+        ("datasync_manager", "foundation:DataSource"),
+        ("datasync_raw_inspector", "foundation:DataSource"),
+    ];
+    for (widget_id, class_iri) in widget_class_pairs {
+        let supported = facts.iter().any(|fact| {
+            fact.predicate == "foundation:widgetTypeId"
+                && has_literal_fact(facts, &fact.subject, "foundation:widgetTypeId", widget_id)
+                && has_literal_fact(
+                    facts,
+                    &fact.subject,
+                    "foundation:widgetSupportedClass",
+                    class_iri,
+                )
+        });
+        if !supported {
+            issues.push(format!("Data Sync widget {widget_id} is missing its supported class {class_iri}"));
+        }
+    }
+    if !has_literal_fact(
+        facts,
+        "foundation:DataSource",
+        "foundation:defaultWidgetType",
+        "datasync_manager",
+    ) {
+        issues.push("DataSource does not default to the registered Data Sync Manager widget".into());
+    }
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("base seed product inventory is incomplete: {}", issues.join("; ")))
+    }
+}
+
 fn sql_quote(value: &str) -> String {
     if value.trim_end() != value || value.contains('\n') || value.contains('\r') {
         let hex = value
@@ -744,15 +988,17 @@ fn verify_import(sql: &str, expected: &[Fact]) -> Result<usize, Box<dyn Error>> 
     usize::try_from(count).map_err(|error| error.into())
 }
 
-fn export_sql() -> Result<(), Box<dyn Error>> {
+fn export_sql(output: &Path) -> Result<(), Box<dyn Error>> {
     let core = project_path(CORE_TTL_REL);
     let mut facts = turtle_files(&[core])?;
     verify_seed(&facts)?;
+    verify_required_product_inventory(&facts)?;
     facts.sort();
     let sql = sql_for_facts(&facts)?;
     let count = verify_import(&sql, &facts)?;
-    fs::write(project_path(SQL_REL), &sql)?;
+    fs::write(output, &sql)?;
     println!("generated_seed_triples={count}");
+    println!("output={}", output.display());
     Ok(())
 }
 
@@ -781,6 +1027,7 @@ fn verify() -> Result<(), Box<dyn Error>> {
         }
     }
     verify_seed(&facts)?;
+    verify_required_product_inventory(&facts)?;
     let expected = sql_for_facts(&facts)?;
     let actual = fs::read_to_string(project_path(SQL_REL))?;
     if expected != actual {
@@ -804,13 +1051,21 @@ fn verify() -> Result<(), Box<dyn Error>> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let command = std::env::args().nth(1).unwrap_or_else(|| "verify".into());
-    match command.as_str() {
-        "remove-app-owned-catalog-sources" => remove_app_owned_catalog_sources(),
-        "export-sql" => export_sql(),
-        "verify" => verify(),
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let command = args.first().map(String::as_str).unwrap_or("verify");
+    match command {
+        "remove-app-owned-catalog-sources" if args.len() == 1 => remove_app_owned_catalog_sources(),
+        "export-sql" => {
+            let output = match args.as_slice() {
+                [_] => project_path(SQL_REL),
+                [_, flag, path] if flag == "--output" => PathBuf::from(path),
+                _ => return Err("Usage: ontology-base-pipeline export-sql [--output FILE]".into()),
+            };
+            export_sql(&output)
+        }
+        "verify" if args.len() == 1 || args.is_empty() => verify(),
         other => Err(format!(
-            "unknown command {other}; use remove-app-owned-catalog-sources, export-sql, or verify"
+            "invalid arguments for {other}; use remove-app-owned-catalog-sources, export-sql [--output FILE], or verify"
         )
         .into()),
     }
@@ -820,6 +1075,189 @@ fn main() -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
     use std::sync::OnceLock;
+
+    fn product_inventory_fixture() -> Vec<Fact> {
+        let mut facts = Vec::new();
+        for class in [
+            "foundation:DataSource",
+            "foundation:RawDataRecord",
+            "foundation:SyncRecord",
+            "foundation:SyncRun",
+            "foundation:DataSyncCheckpoint",
+        ] {
+            facts.push(Fact {
+                subject: class.into(),
+                predicate: "rdf:type".into(),
+                object: RdfObject::Iri("owl:Class".into()),
+            });
+        }
+        let object_properties = [
+            "foundation:transformAutomation",
+            "foundation:usesConnector",
+            "foundation:transformedInto",
+            "foundation:belongsToDataSource",
+            "foundation:mapsToThing",
+        ];
+        for property in [
+            "foundation:sourceAccountIdentifier",
+            "foundation:syncNamespace",
+            "foundation:syncDirection",
+            "foundation:transportKind",
+            "foundation:transformTriggerMode",
+            "foundation:transformAutomation",
+            "foundation:usesConnector",
+            "foundation:rawPayload",
+            "foundation:rawSourceRef",
+            "foundation:receivedAt",
+            "foundation:hasStatus",
+            "foundation:transformError",
+            "foundation:rawNextRetryAt",
+            "foundation:retryCount",
+            "foundation:transformedInto",
+            "foundation:belongsToDataSource",
+            "foundation:externalId",
+            "foundation:mapsToThing",
+            "foundation:hasStartTime",
+            "foundation:hasEndTime",
+            "foundation:syncSchedule",
+            "foundation:targetEndpoint",
+            "foundation:itemPath",
+            "foundation:isConnected",
+            "foundation:lastConnectionError",
+            "foundation:lastSyncedAt",
+            "foundation:checkpointPartitionKey",
+            "foundation:checkpointCursor",
+        ] {
+            facts.push(Fact {
+                subject: property.into(),
+                predicate: "rdf:type".into(),
+                object: RdfObject::Iri(
+                    if object_properties.contains(&property) {
+                        "owl:ObjectProperty"
+                    } else {
+                        "owl:DatatypeProperty"
+                    }
+                    .into(),
+                ),
+            });
+        }
+        for (subject, predicate, object) in REQUIRED_DATASYNC_CONTRACT_FACTS {
+            facts.push(Fact {
+                subject: (*subject).into(),
+                predicate: (*predicate).into(),
+                object: RdfObject::Iri((*object).into()),
+            });
+        }
+        facts.extend([
+            Fact {
+                subject: CANONICAL_DATASYNC_AUTOMATION.into(),
+                predicate: "rdf:type".into(),
+                object: RdfObject::Iri("foundation:Automation".into()),
+            },
+            Fact {
+                subject: CANONICAL_DATASYNC_AUTOMATION.into(),
+                predicate: "foundation:inputClass".into(),
+                object: RdfObject::Iri("foundation:RawDataRecord".into()),
+            },
+            Fact {
+                subject: "foundation:CoreOntologyRegistry".into(),
+                predicate: "foundation:includesIndividual".into(),
+                object: RdfObject::Iri(CANONICAL_DATASYNC_AUTOMATION.into()),
+            },
+        Fact {
+            subject: "foundation:CoreOntologyRegistry".into(),
+            predicate: "foundation:includesIndividual".into(),
+            object: RdfObject::Iri("foundation:WidgetType_DataSyncManager".into()),
+        },
+        Fact {
+            subject: "foundation:CoreOntologyRegistry".into(),
+            predicate: "foundation:includesIndividual".into(),
+            object: RdfObject::Iri("foundation:WidgetType_DataSyncRawInspector".into()),
+        },
+        ]);
+        for (iri, expected_type) in PORTABLE_AUTOMATION_INDIVIDUALS
+            .iter()
+            .filter(|(iri, _)| {
+                iri.starts_with("foundation:automation_")
+                    && !SUPERSEDED_DATASYNC_AUTOMATION_NODES.contains(iri)
+            })
+        {
+            facts.extend([
+                Fact {
+                    subject: (*iri).into(),
+                    predicate: "rdf:type".into(),
+                    object: RdfObject::Iri((*expected_type).into()),
+                },
+                Fact {
+                    subject: (*iri).into(),
+                    predicate: "foundation:partOfProcess".into(),
+                    object: RdfObject::Iri(CANONICAL_DATASYNC_AUTOMATION.into()),
+                },
+            ]);
+        }
+        for (iri, _) in PORTABLE_AUTOMATION_INDIVIDUALS
+            .iter()
+            .filter(|(iri, _)| iri.starts_with("foundation:automation_"))
+        {
+            facts.push(Fact {
+                subject: "foundation:CoreOntologyRegistry".into(),
+                predicate: "foundation:includesIndividual".into(),
+                object: RdfObject::Iri((*iri).into()),
+            });
+        }
+        for (iri, widget_id) in [
+            ("foundation:WidgetType_DataSyncManager", "datasync_manager"),
+            (
+                "foundation:WidgetType_DataSyncRawInspector",
+                "datasync_raw_inspector",
+            ),
+        ] {
+            facts.extend([
+                Fact {
+                    subject: iri.into(),
+                    predicate: "rdf:type".into(),
+                    object: RdfObject::Iri("foundation:WidgetType".into()),
+                },
+                Fact {
+                    subject: iri.into(),
+                    predicate: "foundation:widgetTypeId".into(),
+                    object: RdfObject::Literal {
+                        value: widget_id.into(),
+                        datatype: "xsd:string".into(),
+                        language: None,
+                    },
+                },
+                Fact {
+                    subject: iri.into(),
+                    predicate: "foundation:widgetSupportedClass".into(),
+                    object: RdfObject::Literal {
+                        value: if widget_id == "datasync_manager" {
+                            "foundation:DataSource".into()
+                        } else {
+                            "foundation:DataSource".into()
+                        },
+                        datatype: "xsd:string".into(),
+                        language: None,
+                    },
+                },
+                Fact {
+                    subject: "foundation:CoreOntologyRegistry".into(),
+                    predicate: "foundation:includesIndividual".into(),
+                    object: RdfObject::Iri(iri.into()),
+                },
+            ]);
+        }
+        facts.push(Fact {
+            subject: "foundation:DataSource".into(),
+            predicate: "foundation:defaultWidgetType".into(),
+            object: RdfObject::Literal {
+                value: "datasync_manager".into(),
+                datatype: "xsd:string".into(),
+                language: None,
+            },
+        });
+        facts
+    }
 
     fn curated_facts() -> &'static Vec<Fact> {
         static FACTS: OnceLock<Vec<Fact>> = OnceLock::new();
@@ -883,6 +1321,112 @@ mod tests {
     #[test]
     fn canonical_seed_matches_explicit_subject_predicate_and_vocabulary_allowlists() {
         verify_seed(curated_facts()).unwrap();
+    }
+
+    #[test]
+    fn required_product_inventory_accepts_data_sync_seed_contract() {
+        verify_required_product_inventory(&product_inventory_fixture()).unwrap();
+    }
+
+    #[test]
+    fn required_product_inventory_rejects_missing_retry_property_and_raw_inspector() {
+        let mut facts = product_inventory_fixture();
+        facts.retain(|fact| {
+            fact.subject != "foundation:rawNextRetryAt"
+                && !(fact.subject == "foundation:WidgetType_DataSyncRawInspector"
+                    && fact.predicate == "foundation:widgetTypeId")
+        });
+        let error = verify_required_product_inventory(&facts).unwrap_err();
+        assert!(error.contains("rawNextRetryAt"));
+
+        facts = product_inventory_fixture();
+        facts.retain(|fact| fact.subject != "foundation:WidgetType_DataSyncRawInspector");
+        let error = verify_required_product_inventory(&facts).unwrap_err();
+        assert!(error.contains("datasync_raw_inspector"));
+    }
+
+    #[test]
+    fn required_product_inventory_requires_per_account_source_identity_contract() {
+        let mut facts = product_inventory_fixture();
+        facts.retain(|fact| fact.subject != "foundation:sourceAccountIdentifier");
+        let error = verify_required_product_inventory(&facts).unwrap_err();
+        assert!(error.contains("sourceAccountIdentifier"));
+
+        let mut facts = product_inventory_fixture();
+        facts.retain(|fact| {
+            !(fact.subject == "foundation:sourceAccountIdentifier" && fact.predicate == "rdfs:range")
+        });
+        facts.push(Fact {
+            subject: "foundation:sourceAccountIdentifier".into(),
+            predicate: "rdfs:range".into(),
+            object: RdfObject::Iri("xsd:integer".into()),
+        });
+        let error = verify_required_product_inventory(&facts).unwrap_err();
+        assert!(error.contains("sourceAccountIdentifier") && error.contains("xsd:string"));
+    }
+
+    #[test]
+    fn required_product_inventory_requires_widget_types_in_core_registry() {
+        let mut facts = product_inventory_fixture();
+        facts.retain(|fact| {
+            !(fact.subject == "foundation:CoreOntologyRegistry"
+                && fact.predicate == "foundation:includesIndividual"
+                && matches!(&fact.object, RdfObject::Iri(value) if value == "foundation:WidgetType_DataSyncRawInspector"))
+        });
+        let error = verify_required_product_inventory(&facts).unwrap_err();
+        assert!(error.contains("datasync_raw_inspector") && error.contains("CoreOntologyRegistry"));
+    }
+
+    #[test]
+    fn required_product_inventory_requires_automation_nodes_and_data_source_default_widget() {
+        let mut facts = product_inventory_fixture();
+        facts.retain(|fact| {
+            !(fact.subject == "foundation:CoreOntologyRegistry"
+                && fact.predicate == "foundation:includesIndividual"
+                && matches!(&fact.object, RdfObject::Iri(value) if value == "foundation:automation_CodeTask_1797820406011"))
+        });
+        let error = verify_required_product_inventory(&facts).unwrap_err();
+        assert!(error.contains("automation_CodeTask_1797820406011") && error.contains("CoreOntologyRegistry"));
+
+        let mut facts = product_inventory_fixture();
+        facts.retain(|fact| fact.subject != "foundation:DataSource" || fact.predicate != "foundation:defaultWidgetType");
+        let error = verify_required_product_inventory(&facts).unwrap_err();
+        assert!(error.contains("DataSource does not default"));
+    }
+
+    #[test]
+    fn required_product_inventory_rejects_superseded_batch_automation() {
+        let mut facts = product_inventory_fixture();
+        facts.push(Fact {
+            subject: "foundation:CoreOntologyRegistry".into(),
+            predicate: "foundation:includesIndividual".into(),
+            object: RdfObject::Iri(SUPERSEDED_DATASYNC_AUTOMATION.into()),
+        });
+        let error = verify_required_product_inventory(&facts).unwrap_err();
+        assert!(error.contains("superseded batch"));
+    }
+
+    #[test]
+    fn required_product_inventory_rejects_incompatible_raw_retry_range_and_missing_code_task() {
+        let mut facts = product_inventory_fixture();
+        facts.retain(|fact| {
+            !(fact.subject == "foundation:rawNextRetryAt" && fact.predicate == "rdfs:range")
+        });
+        facts.push(Fact {
+            subject: "foundation:rawNextRetryAt".into(),
+            predicate: "rdfs:range".into(),
+            object: RdfObject::Iri("xsd:string".into()),
+        });
+        let error = verify_required_product_inventory(&facts).unwrap_err();
+        assert!(error.contains("rawNextRetryAt") && error.contains("xsd:dateTime"));
+
+        facts = product_inventory_fixture();
+        facts.retain(|fact| {
+            !(fact.subject == "foundation:automation_CodeTask_1797820406011"
+                && fact.predicate == "foundation:partOfProcess")
+        });
+        let error = verify_required_product_inventory(&facts).unwrap_err();
+        assert!(error.contains("must include 22 nodes, found 21"));
     }
 
     #[test]
@@ -1072,8 +1616,8 @@ mod tests {
     fn portable_automation_registry_requires_exact_identity_and_type() {
         let allowed = [
             Fact { subject: "foundation:Automation".into(), predicate: "rdf:type".into(), object: RdfObject::Iri("owl:Class".into()) },
-            Fact { subject: "foundation:CoreOntologyRegistry".into(), predicate: "foundation:includesIndividual".into(), object: RdfObject::Iri("foundation:Automation_1797820371410".into()) },
-            Fact { subject: "foundation:Automation_1797820371410".into(), predicate: "rdf:type".into(), object: RdfObject::Iri("foundation:Automation".into()) },
+            Fact { subject: "foundation:CoreOntologyRegistry".into(), predicate: "foundation:includesIndividual".into(), object: RdfObject::Iri("foundation:Automation_1797820381567".into()) },
+            Fact { subject: "foundation:Automation_1797820381567".into(), predicate: "rdf:type".into(), object: RdfObject::Iri("foundation:Automation".into()) },
         ];
         verify_seed_safety(&allowed).unwrap();
         let mut wrong_type = allowed.clone();
@@ -1083,6 +1627,8 @@ mod tests {
         assert!(verify_seed_safety(&unknown).is_err());
         let old = [Fact { subject: "foundation:Automation_1797780812472".into(), predicate: "rdf:type".into(), object: RdfObject::Iri("foundation:Automation".into()) }];
         assert!(verify_seed_safety(&old).is_err());
+        let superseded_batch = [Fact { subject: "foundation:Automation_1797820371410".into(), predicate: "rdf:type".into(), object: RdfObject::Iri("foundation:Automation".into()) }];
+        assert!(verify_seed_safety(&superseded_batch).is_err());
         let private = [Fact { subject: "foundation:DataSource_abcdef".into(), predicate: "rdf:type".into(), object: RdfObject::Iri("foundation:DataSource".into()) }];
         assert!(verify_seed_safety(&private).is_err());
     }
@@ -1095,14 +1641,14 @@ mod tests {
             "let raw = 'foundation:RawDataRecord_abcdef123';",
         ] {
             let fact = Fact {
-                subject: "foundation:automation_CodeTask_1797820405709".into(),
+                subject: "foundation:automation_CodeTask_1797820406011".into(),
                 predicate: "foundation:script".into(),
                 object: RdfObject::Literal { value: value.into(), datatype: "xsd:string".into(), language: None },
             };
             assert!(verify_seed_safety(&[fact]).is_err());
         }
         let valid = Fact {
-            subject: "foundation:automation_CodeTask_1797820405709".into(),
+            subject: "foundation:automation_CodeTask_1797820406011".into(),
             predicate: "foundation:script".into(),
             object: RdfObject::Literal { value: "let prefix = 'foundation:Conversation_';".into(), datatype: "xsd:string".into(), language: None },
         };

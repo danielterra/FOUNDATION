@@ -14,6 +14,45 @@ pub const STATUS_PENDING: &str = "foundation:Pending";
 pub const STATUS_ERROR: &str = "foundation:Status_1781300928559";
 pub const STATUS_SKIPPED: &str = "foundation:Status_1781300928612";
 
+/// Delay after a failed attempt, doubling from one second up to five minutes.
+/// `attempt` is one-based; zero is treated as the first attempt.
+pub(crate) fn raw_retry_delay_seconds(attempt: u32) -> u64 {
+    1u64.checked_shl(attempt.saturating_sub(1).min(63)).unwrap_or(u64::MAX).min(300)
+}
+
+/// A missing retry deadline means immediately eligible; malformed dates are errors.
+pub(crate) fn raw_retry_is_eligible(next_retry_at: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> Result<bool, String> {
+    match next_retry_at {
+        None => Ok(true),
+        Some(value) => chrono::DateTime::parse_from_rfc3339(value)
+            .map(|deadline| deadline.with_timezone(&chrono::Utc) <= now)
+            .map_err(|error| format!("Invalid rawNextRetryAt: {error}")),
+    }
+}
+
+fn retry_wakeup(deadline: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> {
+    deadline.max(now)
+}
+
+fn retry_wakeup_for_record(iri: &str, attempted: &std::collections::HashSet<String>, deadline: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono::Utc>) -> Option<chrono::DateTime<chrono::Utc>> {
+    (!(attempted.contains(iri) && deadline <= now)).then(|| retry_wakeup(deadline, now))
+}
+
+/// Record a malformed retry deadline only if the selected record still has
+/// the same source, pending state, and value. Caller supplies a transaction.
+pub(crate) fn mark_invalid_retry_deadline_in_transaction(
+    conn: &mut Connection, source: &str, raw_iri: &str, observed: &str,
+) -> Result<bool, String> {
+    if optional_iri(conn, raw_iri, SOURCE_PREDICATE)?.as_deref() != Some(source)
+        || optional_iri(conn, raw_iri, STATUS_PREDICATE)?.as_deref() != Some(STATUS_PENDING)
+        || optional_literal(conn, raw_iri, "foundation:rawNextRetryAt")?.as_deref() != Some(observed)
+        || chrono::DateTime::parse_from_rfc3339(observed).is_ok() {
+        return Ok(false);
+    }
+    mark_raw_error(conn, raw_iri, "invalid_raw_next_retry_at: expected RFC3339 date-time")?;
+    Ok(true)
+}
+
 /// Status IRIs for DataSource.
 pub const DATASOURCE_STATUS_ACTIVE: &str = "foundation:Status_1781300928499";
 pub const DATASOURCE_STATUS_PAUSED: &str = "foundation:Status_1781300928524";
@@ -809,8 +848,64 @@ fn optional_literal(
     get_literal_property(conn, iri, predicate).map_err(|e| e.to_string())
 }
 
+/// Read a policy value without silently accepting multiple or wrongly typed facts.
+pub fn unique_policy_literal(conn: &Connection, iri: &str, predicate: &str) -> Result<Option<String>, String> {
+    let values = crate::owl::query_by_entity_predicate(conn, iri, predicate).map_err(|e| e.to_string())?;
+    match values.triples.as_slice() {
+        [] => Ok(None),
+        [triple] => triple.object.as_literal().map(|v| Some(v.to_string()))
+            .ok_or_else(|| format!("{iri}: {predicate} must be a literal")),
+        _ => Err(format!("{iri}: {predicate} is ambiguous")),
+    }
+}
+pub fn unique_policy_iri(conn: &Connection, iri: &str, predicate: &str) -> Result<Option<String>, String> {
+    let values = crate::owl::query_by_entity_predicate(conn, iri, predicate).map_err(|e| e.to_string())?;
+    match values.triples.as_slice() {
+        [] => Ok(None),
+        [triple] => triple.object.as_iri().map(|v| Some(v.to_string()))
+            .ok_or_else(|| format!("{iri}: {predicate} must be an IRI")),
+        _ => Err(format!("{iri}: {predicate} is ambiguous")),
+    }
+}
+
 fn optional_iri(conn: &Connection, iri: &str, predicate: &str) -> Result<Option<String>, String> {
     get_iri_property(conn, iri, predicate).map_err(|e| e.to_string())
+}
+
+/// Fingerprint exactly the non-secret configuration used by the request.
+pub fn request_config_digest(endpoint: &str, item_path: &str, external_id_path: Option<&str>, connector: Option<&str>, base_url: &str, credential: Option<&str>) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let config = serde_json::json!({
+        "endpoint": endpoint, "itemPath": item_path, "externalIdPath": external_id_path,
+        "connector": connector, "baseUrl": base_url, "credential": credential,
+    });
+    let bytes = serde_json::to_vec(&config).map_err(|e| e.to_string())?;
+    Ok(hex::encode(Sha256::digest(bytes)))
+}
+
+fn extraction_config_digest(conn: &Connection, source: &str) -> Result<String, String> {
+    let connector = unique_policy_iri(conn, source, "foundation:usesConnector")?;
+    let (base_url, credential) = match connector.as_deref() {
+        Some(iri) => (unique_policy_literal(conn, iri, "foundation:baseUrl")?.unwrap_or_default(),
+                      unique_policy_iri(conn, iri, "foundation:hasCredential")?),
+        None => (String::new(), None),
+    };
+    request_config_digest(
+        &unique_policy_literal(conn, source, "foundation:targetEndpoint")?.unwrap_or_default(),
+        &unique_policy_literal(conn, source, "foundation:itemPath")?.unwrap_or_default(),
+        unique_policy_literal(conn, source, "foundation:dataSourceExternalIdPath")?.as_deref(),
+        connector.as_deref(), &base_url, credential.as_deref(),
+    )
+}
+
+fn ensure_extraction_config_unchanged(conn: &Connection, source: &str, run: &str) -> Result<(), String> {
+    let saved = unique_policy_literal(conn, run, "foundation:syncRunExtractionConfigDigest")?
+        .ok_or_else(|| format!("SyncRun {run}: extraction configuration snapshot missing"))?;
+    if saved != extraction_config_digest(conn, source)?
+        || unique_policy_literal(conn, source, "foundation:dataSourceSingleResponseComplete")?.as_deref() != Some("true") {
+        return Err(format!("SyncRun {run}: extraction configuration changed"));
+    }
+    Ok(())
 }
 
 fn required_iri(conn: &Connection, iri: &str, predicate: &str) -> Result<String, String> {
@@ -845,6 +940,82 @@ fn raw_record_query<'a>(
         after_tx,
         limit,
     }
+}
+
+/// Select eligible pending RAWs, filtering before applying the returned limit.
+pub(crate) fn list_eligible_raw_iris(
+    conn: &Connection,
+    source: &str,
+    limit: usize,
+    now: chrono::DateTime<chrono::Utc>,
+    attempted: &std::collections::HashSet<String>,
+) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+    if limit == 0 { return Ok((Vec::new(), Vec::new())); }
+    let mut snapshot = None;
+    let mut cursor = None;
+    let mut selected = Vec::new();
+    let mut invalid = Vec::new();
+    loop {
+        let page = foundation_core::owl::list_records_keyset_page(
+            conn, raw_record_query(source, Some(STATUS_PENDING), snapshot, None, 100), cursor.as_ref(),
+        ).map_err(|e| e.to_string())?;
+        snapshot = Some(page.snapshot_tx);
+        for item in &page.items {
+            if attempted.contains(&item.iri) { continue; }
+            if optional_iri(conn, &item.iri, STATUS_PREDICATE)?.as_deref() != Some(STATUS_PENDING)
+                || optional_iri(conn, &item.iri, SOURCE_PREDICATE)?.as_deref() != Some(source) { continue; }
+            let reason = optional_literal(conn, &item.iri, "foundation:transformError")?;
+            if reason.as_deref().is_some_and(|value| value.starts_with("unsupported")) { continue; }
+            let deadline = optional_literal(conn, &item.iri, "foundation:rawNextRetryAt")?;
+            let eligible = match raw_retry_is_eligible(deadline.as_deref(), now) {
+                Ok(value) => value,
+                Err(_) => { invalid.push((item.iri.clone(), deadline.unwrap_or_default())); continue; }
+            };
+            if eligible {
+                selected.push(item.iri.clone());
+                if selected.len() == limit { return Ok((selected, invalid)); }
+            }
+        }
+        if !page.has_more { break; }
+        cursor = Some(page.next_cursor.ok_or("RAW page missing continuation cursor")?);
+    }
+    Ok((selected, invalid))
+}
+
+/// Earliest retry deadline for a source; overdue deadlines return `now`.
+/// Unsupported, malformed, and items without a deadline are excluded.
+pub(crate) fn next_raw_retry_at(
+    conn: &Connection, source: &str, now: chrono::DateTime<chrono::Utc>,
+    attempted: &std::collections::HashSet<String>,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
+    let mut snapshot = None;
+    let mut cursor = None;
+    let mut earliest = None;
+    loop {
+        let page = foundation_core::owl::list_records_keyset_page(
+            conn, raw_record_query(source, Some(STATUS_PENDING), snapshot, None, 100), cursor.as_ref(),
+        ).map_err(|e| e.to_string())?;
+        snapshot = Some(page.snapshot_tx);
+        for item in &page.items {
+            if optional_iri(conn, &item.iri, STATUS_PREDICATE)?.as_deref() != Some(STATUS_PENDING)
+                || optional_iri(conn, &item.iri, SOURCE_PREDICATE)?.as_deref() != Some(source) { continue; }
+            let reason = optional_literal(conn, &item.iri, "foundation:transformError")?;
+            if reason.as_deref().is_some_and(|value| value.starts_with("unsupported")) { continue; }
+            if let Some(value) = optional_literal(conn, &item.iri, "foundation:rawNextRetryAt")? {
+                match chrono::DateTime::parse_from_rfc3339(&value) {
+                    Ok(value) => {
+                        if let Some(deadline) = retry_wakeup_for_record(&item.iri, attempted, value.with_timezone(&chrono::Utc), now) {
+                            if earliest.is_none_or(|current| deadline < current) { earliest = Some(deadline); }
+                        }
+                    }
+                    Err(error) => eprintln!("DataSync RAW {}: Invalid rawNextRetryAt: {}", item.iri, error),
+                }
+            }
+        }
+        if !page.has_more { break; }
+        cursor = Some(page.next_cursor.ok_or("RAW page missing continuation cursor")?);
+    }
+    Ok(earliest)
 }
 
 // @story foundation:UserStory_1780503992254
@@ -1334,6 +1505,53 @@ pub fn lookup_sync_record_target(
     }
 }
 
+/// Read-only catalog preflight. Some(target) means only this entity is stale.
+pub fn stale_catalog_target(conn: &Connection, source: &str, namespace: &str, class: &str, external_id: &str, raw: &str) -> Result<Option<String>, String> {
+    let transport = crate::owl::get_literal_property(conn, source, "foundation:transportKind").map_err(|e| e.to_string())?;
+    if transport.as_deref().unwrap_or("request") != "request" { return Ok(None); }
+    let snapshot = crate::owl::current_snapshot_tx(conn).map_err(|e| e.to_string())?;
+    let runs = crate::owl::get_backlinks_page(conn, raw, "foundation:syncRunRawRecord", Some("foundation:SyncRun"), None, 2, snapshot)?;
+    if runs.is_empty() { return Ok(None); }
+    if runs.len()!=1 { return Err(format!("RAW {raw} has ambiguous SyncRun provenance")); }
+    let run=&runs[0].0;
+    if get_iri_property(conn, run, SOURCE_PREDICATE).map_err(|e| e.to_string())?.as_deref()!=Some(source) { return Err(format!("RAW {raw} has a SyncRun from another source")); }
+    let Some(target)=lookup_sync_record_target(conn, source, external_id)? else { return Ok(None) };
+    if !crate::owl::is_instance_of(conn, &target, class) { return Err(format!("SyncRecord target {target} has an unexpected class")); }
+    let sync=format!("{}_sync_{}",namespace,sanitize_external_id(external_id));
+    let observed=get_iri_property(conn,&sync,"foundation:syncLastObservedRawRecord").map_err(|e|e.to_string())?;
+    let applied=get_iri_property(conn,&sync,"foundation:syncLastAppliedRawRecord").map_err(|e|e.to_string())?;
+    let Some(previous_raw)=observed.or(applied) else {
+        eprintln!("[DATASYNC] SyncRecord {sync}: previous applied RAW not recorded"); return Ok(None);
+    };
+    if previous_raw==raw { return Ok(None); }
+    let previous=crate::owl::get_backlinks_page(conn,&previous_raw,"foundation:syncRunRawRecord",Some("foundation:SyncRun"),None,2,snapshot)?;
+    if previous.len()!=1 { return Err(format!("SyncRecord {sync}: previous RAW has missing or ambiguous SyncRun provenance")); }
+    let previous_run=&previous[0].0;
+    if get_iri_property(conn,previous_run,SOURCE_PREDICATE).map_err(|e|e.to_string())?.as_deref()!=Some(source) { return Err(format!("SyncRecord {sync}: previous SyncRun belongs to another source")); }
+    if previous_run==run { return Err(format!("SyncRecord {sync}: multiple RAWs in one SyncRun have ambiguous order")); }
+    let incoming_tx=crate::owl::first_type_assertion_tx(conn,run,"foundation:SyncRun")?.ok_or_else(||format!("SyncRun {run} has no creation transaction"))?;
+    let previous_tx=crate::owl::first_type_assertion_tx(conn,previous_run,"foundation:SyncRun")?.ok_or_else(||format!("SyncRun {previous_run} has no creation transaction"))?;
+    if incoming_tx==previous_tx { return Err(format!("SyncRecord {sync}: SyncRun creation order is ambiguous")); }
+    Ok((incoming_tx<previous_tx).then_some(target))
+}
+
+pub fn sync_record_identity_candidate(namespace: &str, external_id: &str) -> String {
+    format!("{}_sync_{}", namespace, sanitize_external_id(external_id))
+}
+
+pub fn set_sync_record_raw_provenance(conn: &mut Connection, source: &str, namespace: &str, external_id: &str, raw: &str, applied: bool) -> Result<(), String> {
+    let transport = crate::owl::get_literal_property(conn, source, "foundation:transportKind").map_err(|e| e.to_string())?;
+    if transport.as_deref().unwrap_or("request") != "request" { return Ok(()); }
+    let snapshot=crate::owl::current_snapshot_tx(conn).map_err(|e|e.to_string())?;
+    let runs=crate::owl::get_backlinks_page(conn,raw,"foundation:syncRunRawRecord",Some("foundation:SyncRun"),None,2,snapshot)?;
+    if runs.is_empty() { return Ok(()); }
+    if runs.len()!=1 || get_iri_property(conn,&runs[0].0,SOURCE_PREDICATE).map_err(|e|e.to_string())?.as_deref()!=Some(source) { return Err(format!("RAW {raw} has invalid SyncRun provenance")); }
+    let sync=sync_record_identity_candidate(namespace,external_id);
+    crate::owl::replace_all_property_iris(conn,&sync,"foundation:syncLastObservedRawRecord",&[raw],"data_sync").map_err(|e|e.to_string())?;
+    if applied { crate::owl::replace_all_property_iris(conn,&sync,"foundation:syncLastAppliedRawRecord",&[raw],"data_sync").map_err(|e|e.to_string())?; }
+    Ok(())
+}
+
 /// Asserts (upsert) a SyncRecord linking `data_source_iri` + `external_id` to `thing_iri`.
 ///
 /// The SyncRecord IRI is itself deterministic: `{namespace}_sync_{sanitized_external_id}`.
@@ -1452,8 +1670,17 @@ pub fn start_sync_run(
     conn: &mut crate::owl::Connection,
     data_source_iri: &str,
 ) -> Result<String, String> {
+    start_sync_run_with_request_digest(conn, data_source_iri, None)
+}
+
+pub fn start_sync_run_with_request_digest(
+    conn: &mut crate::owl::Connection,
+    data_source_iri: &str,
+    request_digest: Option<&str>,
+) -> Result<String, String> {
+    crate::owl::with_transaction(conn, |conn| {
     let started = chrono::Utc::now();
-    let run_iri = format!("foundation:SyncRun_{}", started.timestamp_millis());
+    let run_iri = format!("foundation:SyncRun_{}", uuid::Uuid::new_v4());
     let label = format!("Sincronização {}", started.format("%d/%m/%Y %H:%M"));
 
     let ind = Individual::new(&run_iri);
@@ -1481,7 +1708,28 @@ pub fn start_sync_run(
     )
     .map_err(|e| format!("start_sync_run startTime: {}", e))?;
 
+    // Sources without a finalization plan do not opt in to policy validation.
+    if let Some(plan) = unique_policy_literal(conn, data_source_iri, "foundation:dataSourceFinalizationPlan")? {
+        ind.add_property(conn, "foundation:syncRunFinalizationPlan", vec![str_lit(plan)], "data_sync")
+            .map_err(|e| format!("syncRunFinalizationPlan: {e}"))?;
+        if let Some(scope) = unique_policy_iri(conn, data_source_iri, "foundation:dataSourceCatalogScope")? {
+            ind.add_property(conn, "foundation:syncRunFinalizationScope", vec![Object::Iri(scope)], "data_sync")
+                .map_err(|e| format!("syncRunFinalizationScope: {e}"))?;
+        }
+        if let Some(digest) = request_digest {
+            ind.add_property(conn, "foundation:syncRunExtractionConfigDigest", vec![str_lit(digest)], "data_sync")
+                .map_err(|e| format!("syncRunExtractionConfigDigest: {e}"))?;
+        }
+        if unique_policy_literal(conn, data_source_iri, "foundation:dataSourceSingleResponseComplete")?.as_deref() == Some("true") {
+            ind.add_property(conn, "foundation:syncRunSingleResponseComplete", vec![Object::Boolean(true)], "data_sync")
+                .map_err(|e| format!("syncRunSingleResponseComplete: {e}"))?;
+            let path = unique_policy_literal(conn, data_source_iri, "foundation:itemPath")?.unwrap_or_default();
+            ind.add_property(conn, "foundation:syncRunItemPath", vec![str_lit(path)], "data_sync")
+                .map_err(|e| format!("syncRunItemPath: {e}"))?;
+        }
+    }
     Ok(run_iri)
+    })
 }
 
 /// Closes a SyncRun with its outcome and counts.
@@ -1492,8 +1740,11 @@ pub fn finish_sync_run(
     failed: usize,
     error: Option<&str>,
 ) -> Result<(), String> {
+    crate::owl::with_transaction(conn, |conn| {
     let ind = Individual::new(run_iri);
-    let status = if error.is_some() {
+    // Any failed extraction item makes the run incomplete even if its caller
+    // could not provide a more specific run-level error.
+    let status = if error.is_some() || failed > 0 {
         SYNCRUN_STATUS_ERROR
     } else {
         SYNCRUN_STATUS_COMPLETED
@@ -1543,6 +1794,253 @@ pub fn finish_sync_run(
     }
 
     Ok(())
+    })
+}
+
+/// Checks whether a completed non-empty extraction has transformed every
+/// recorded occurrence. Call inside the same transaction as any finalization
+/// effect; a successful extraction alone never authorizes finalization.
+pub fn sync_run_ready_for_finalization(
+    conn: &Connection,
+    run_iri: &str,
+) -> Result<bool, String> {
+    if optional_iri(conn, run_iri, STATUS_PREDICATE)?.as_deref() != Some(SYNCRUN_STATUS_COMPLETED) {
+        return Ok(false);
+    }
+    let source = match optional_iri(conn, run_iri, SOURCE_PREDICATE)? {
+        Some(source) => source,
+        None => return Ok(false),
+    };
+    // A newer extraction supersedes this run, regardless of its outcome.
+    // Never apply effects from a stale catalog over a newer observation.
+    let latest = foundation_core::owl::list_records_keyset_page(conn, RecordListQuery {
+        type_predicate: TYPE_PREDICATE,
+        class_iri: SYNC_RUN_CLASS,
+        parent_predicate: SOURCE_PREDICATE,
+        parent_iri: Some(&source),
+        state_predicate: STATUS_PREDICATE,
+        state_iri: None,
+        snapshot_tx: None,
+        after_tx: None,
+        limit: 2,
+    }, None).map_err(|error| error.to_string())?;
+    let Some(first) = latest.items.first() else { return Ok(false); };
+    if first.iri != run_iri || latest.items.get(1).is_some_and(|second| second.creation_tx == first.creation_tx) {
+        // Runs created in the same transaction have no proven causal order.
+        return Ok(false);
+    }
+    let staged = optional_i64(conn, run_iri, "foundation:runStagedCount")?.unwrap_or(0);
+    let failed = optional_i64(conn, run_iri, "foundation:runFailedCount")?.unwrap_or(0);
+    if staged <= 0 || failed != 0 { return Ok(false); }
+    // Completion of the HTTP request alone does not establish that the API's
+    // entire collection was received. No producer may infer this marker merely
+    // from SyncRun's Completed status.
+    if optional_literal(conn, run_iri, "foundation:syncRunExtractionComplete")?.as_deref() != Some("true") {
+        return Ok(false);
+    }
+    // This exact membership check also detects members without receivedAt,
+    // which the ordered collection API deliberately omits. It loads the run's
+    // relations in memory; replace with a paginated unordered relation API
+    // when one is available.
+    let membership = crate::owl::query_by_entity_predicate(conn, run_iri, "foundation:syncRunRawRecord")
+        .map_err(|e| e.to_string())?;
+    let mut remaining = std::collections::HashSet::new();
+    for triple in &membership.triples {
+        match triple.object.as_iri() {
+            Some(iri) => { remaining.insert(iri.to_string()); }
+            None => return Ok(false),
+        }
+    }
+    if remaining.len() != staged as usize { return Ok(false); }
+    let snapshot = crate::owl::current_snapshot_tx(conn).map_err(|e| e.to_string())?;
+    let mut cursors = Vec::new();
+    let mut seen = 0_i64;
+    loop {
+        let page = crate::owl::get_related_collection_pages(
+            conn, &[run_iri.to_string()], "foundation:syncRunRawRecord", "outgoing",
+            RAW_RECORD_CLASS, "foundation:receivedAt", "asc", &cursors,
+            &[crate::owl::RelatedCollectionField { key: "received_at".into(), predicate: "foundation:receivedAt".into(), kind: crate::owl::RelatedCollectionFieldKind::Literal }],
+            50, snapshot,
+        )?.into_iter().next().ok_or("SyncRun membership page missing")?;
+        for item in &page.items {
+            if !remaining.remove(&item.related_entity_iri) { return Ok(false); }
+            seen += 1;
+            if optional_iri(conn, &item.related_entity_iri, SOURCE_PREDICATE)?.as_deref() != Some(source.as_str())
+                || optional_iri(conn, &item.related_entity_iri, STATUS_PREDICATE)?.as_deref() != Some(STATUS_TRANSFORMED)
+                || crate::owl::query_by_entity_predicate(conn, &item.related_entity_iri, "foundation:transformedInto")
+                    .map_err(|e| e.to_string())?.triples.is_empty()
+            {
+                return Ok(false);
+            }
+        }
+        if !page.has_more { break; }
+        cursors = vec![page.next_cursor.ok_or("SyncRun membership continuation missing")?];
+    }
+    Ok(seen == staged && remaining.is_empty())
+}
+
+/// Result of attempting a transactional Data Sync run finalization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncRunFinalizationOutcome {
+    NotReady,
+    AlreadyFinalized,
+    Finalized,
+}
+
+/// Recheck run completeness and commit the supplied ontology effect together
+/// with its idempotency marker. The callback must perform only database writes
+/// on the provided connection, never external effects.
+pub fn finalize_sync_run<F>(
+    conn: &mut Connection,
+    run_iri: &str,
+    effect: F,
+) -> Result<SyncRunFinalizationOutcome, String>
+where
+    F: FnOnce(&mut Connection, &str) -> Result<(), String>,
+{
+    crate::owl::with_transaction(conn, |conn| {
+        if optional_literal(conn, run_iri, "foundation:syncRunFinalizedAt")?.is_some() {
+            return Ok(SyncRunFinalizationOutcome::AlreadyFinalized);
+        }
+        if !sync_run_ready_for_finalization(conn, run_iri)? {
+            return Ok(SyncRunFinalizationOutcome::NotReady);
+        }
+        let source = optional_iri(conn, run_iri, SOURCE_PREDICATE)?
+            .ok_or_else(|| format!("SyncRun {run_iri} has no DataSource"))?;
+        effect(conn, &source)?;
+        Individual::new(run_iri)
+            .add_property(conn, "foundation:syncRunFinalizedAt", vec![dt_lit(chrono::Utc::now().to_rfc3339())], "data_sync")
+            .map_err(|error| format!("syncRunFinalizedAt: {error}"))?;
+        Ok(SyncRunFinalizationOutcome::Finalized)
+    })
+}
+
+/// Apply the run's previously recorded plan; callers cannot choose policy fields.
+pub fn finalize_saved_catalog_plan(conn: &mut Connection, run_iri: &str) -> Result<SyncRunFinalizationOutcome, String> {
+    let snapshot = unique_policy_literal(conn, run_iri, "foundation:syncRunFinalizationPlan")?
+        .ok_or_else(|| format!("SyncRun {run_iri}: finalization plan missing"))?;
+    let plan: serde_json::Value = serde_json::from_str(&snapshot)
+        .map_err(|e| format!("SyncRun {run_iri}: invalid finalization plan: {e}"))?;
+    let field = |name: &str| plan.get(name).and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty()).ok_or_else(|| format!("SyncRun {run_iri}: missing {name}"));
+    // The transaction in finalize_scoped_absences rereads and validates both
+    // snapshots and source policy before making any write.
+    finalize_scoped_absences(conn, run_iri, field("targetClass")?, field("scopePredicate")?, field("flagPredicate")?)
+}
+
+/// Finalize a catalog by marking entities absent from a fully transformed run.
+/// The scope is derived exclusively from the DataSource, never from input.
+/// This function has no external side effects and is intentionally not wired
+/// to any production automation until its tenant contract is approved.
+pub fn finalize_scoped_absences(
+    conn: &mut Connection,
+    run_iri: &str,
+    target_class: &str,
+    scope_predicate: &str,
+    missing_flag_predicate: &str,
+) -> Result<SyncRunFinalizationOutcome, String> {
+    finalize_sync_run(conn, run_iri, |conn, source| {
+        let configured = crate::owl::query_by_entity_predicate(conn, source, "foundation:dataSourceCatalogScope")
+            .map_err(|e| e.to_string())?;
+        let scopes: std::collections::HashSet<String> = configured.triples.iter()
+            .filter_map(|triple| triple.object.as_iri().map(str::to_owned)).collect();
+        if scopes.len() != 1 || configured.triples.len() != 1 {
+            return Err(format!("DataSource {source}: catalog scope missing or ambiguous"));
+        }
+        let scope = scopes.into_iter().next().ok_or("catalog scope missing")?;
+        if unique_policy_iri(conn, run_iri, "foundation:syncRunFinalizationScope")?.as_deref() != Some(scope.as_str()) {
+            return Err(format!("SyncRun {run_iri}: configured catalog scope changed or was not snapshotted"));
+        }
+        ensure_extraction_config_unchanged(conn, source, run_iri)?;
+        let raw_plan = unique_policy_literal(conn, source, "foundation:dataSourceFinalizationPlan")?
+            .ok_or_else(|| format!("DataSource {source}: finalization plan missing"))?;
+        let snapshot_plan = unique_policy_literal(conn, run_iri, "foundation:syncRunFinalizationPlan")?
+            .ok_or_else(|| format!("SyncRun {run_iri}: finalization plan missing"))?;
+        let plan: serde_json::Value = serde_json::from_str(&raw_plan).map_err(|e| format!("DataSource {source}: invalid finalization plan: {e}"))?;
+        let previous: serde_json::Value = serde_json::from_str(&snapshot_plan).map_err(|e| format!("SyncRun {run_iri}: invalid finalization plan snapshot: {e}"))?;
+        let valid = plan.as_object().is_some_and(|object| object.len() == 5)
+            && plan.get("version").and_then(serde_json::Value::as_u64) == Some(1)
+            && plan.get("operation").and_then(serde_json::Value::as_str) == Some("mark_absent")
+            && plan.get("targetClass").and_then(serde_json::Value::as_str) == Some(target_class)
+            && plan.get("scopePredicate").and_then(serde_json::Value::as_str) == Some(scope_predicate)
+            && plan.get("flagPredicate").and_then(serde_json::Value::as_str) == Some(missing_flag_predicate);
+        if !valid || plan != previous {
+            return Err(format!("SyncRun {run_iri}: finalization plan mismatch or changed"));
+        }
+        if !Individual::exists(conn, &scope).map_err(|e| e.to_string())? {
+            return Err(format!("DataSource {source}: catalog scope does not exist"));
+        }
+        if !Class::exists(conn, target_class) {
+            return Err(format!("Catalog target class {target_class} does not exist"));
+        }
+        let scope_property = Property::get(conn, scope_predicate).map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Catalog scope predicate {scope_predicate} does not exist"))?;
+        let flag_property = Property::get(conn, missing_flag_predicate).map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Catalog missing flag {missing_flag_predicate} does not exist"))?;
+        if scope_property.property_type != PropertyType::ObjectProperty
+            || flag_property.property_type != PropertyType::DatatypeProperty
+            || !flag_property.ranges.iter().any(|range| range == "xsd:boolean")
+            || scope_property.domains.is_empty() || flag_property.domains.is_empty()
+        {
+            return Err("Catalog plan has invalid predicate types, ranges, or domains".into());
+        }
+        for property in [&scope_property, &flag_property] {
+            let mut allowed = false;
+            for domain in &property.domains {
+                if is_subclass_or_equal_checked(conn, target_class, domain)? { allowed = true; break; }
+            }
+            if !allowed { return Err(format!("Catalog class {target_class} is outside {} domain", property.iri)); }
+        }
+        if scope_property.ranges.is_empty() || !scope_property.ranges.iter().any(|range| range == "owl:Thing" || crate::owl::is_instance_of(conn, &scope, range)) {
+            return Err(format!("Catalog scope {scope} is outside {scope_predicate} range"));
+        }
+        let owners = crate::owl::find_entities_with_property_keyset(conn, "foundation:dataSourceCatalogScope", &scope, None, 2)
+            .map_err(|e| e.to_string())?;
+        if owners.len() != 1 || owners[0].0 != source {
+            return Err(format!("DataSource {source}: catalog scope ownership is ambiguous"));
+        }
+        let members = crate::owl::query_by_entity_predicate(conn, run_iri, "foundation:syncRunRawRecord")
+            .map_err(|e| e.to_string())?;
+        let mut seen = std::collections::HashSet::new();
+        for member in &members.triples {
+            let raw = member.object.as_iri().ok_or("SyncRun member is not an IRI")?;
+            let targets = crate::owl::query_by_entity_predicate(conn, raw, "foundation:transformedInto")
+                .map_err(|e| e.to_string())?;
+            let mut member_seen = false;
+            for target in &targets.triples {
+                let Some(iri) = target.object.as_iri() else { continue; };
+                if !crate::owl::is_instance_of(conn, iri, target_class) { continue; }
+                let relation = crate::owl::query_by_entity_predicate(conn, iri, scope_predicate)
+                    .map_err(|e| e.to_string())?;
+                if relation.triples.len() != 1 || relation.triples[0].object.as_iri() != Some(scope.as_str()) {
+                    return Err(format!("Catalog target {iri}: scope missing or ambiguous"));
+                }
+                seen.insert(iri.to_owned());
+                member_seen = true;
+            }
+            if !member_seen { return Err(format!("RAW {raw}: no transformed catalog target in scope")); }
+        }
+        if seen.is_empty() { return Err("SyncRun contains no catalog targets".into()); }
+        let mut cursor = None;
+        loop {
+            let page = crate::owl::find_entities_with_property_keyset(conn, scope_predicate, &scope, cursor.as_ref(), 100)
+                .map_err(|e| e.to_string())?;
+            for (iri, _) in &page {
+                if !crate::owl::is_instance_of(conn, iri, target_class) || seen.contains(iri) { continue; }
+                let relation = crate::owl::query_by_entity_predicate(conn, iri, scope_predicate)
+                    .map_err(|e| e.to_string())?;
+                if relation.triples.len() != 1 || relation.triples[0].object.as_iri() != Some(scope.as_str()) {
+                    return Err(format!("Catalog target {iri}: scope missing or ambiguous"));
+                }
+                Individual::new(iri).add_property(conn, missing_flag_predicate, vec![Object::Boolean(true)], "data_sync_finalize")
+                    .map_err(|e| format!("Catalog target {iri}: {e}"))?;
+            }
+            if page.len() < 100 { break; }
+            let (iri, tx) = page.last().ok_or("catalog cursor missing")?;
+            cursor = Some(crate::owl::EntityPropertyCursor { iri: iri.clone(), tx: *tx });
+        }
+        Ok(())
+    })
 }
 
 /// Marks a RawDataRecord as Transformed and links `transformed_into_iris`.
@@ -1558,6 +2056,10 @@ pub fn mark_raw_transformed(
     // inspector — the record reads as broken while its status says Transformed.
     Individual::clear_property(conn, raw_iri, "foundation:transformError", "data_sync")
         .map_err(|e| format!("mark_raw_transformed clear transformError: {}", e))?;
+    if optional_literal(conn, raw_iri, "foundation:rawNextRetryAt")?.is_some() {
+        Individual::clear_property(conn, raw_iri, "foundation:rawNextRetryAt", "data_sync")
+            .map_err(|e| format!("mark_raw_transformed clear rawNextRetryAt: {}", e))?;
+    }
 
     ind.add_property(
         conn,
@@ -1605,6 +2107,40 @@ pub fn mark_raw_error(
     .map_err(|e| format!("mark_raw_error transformError: {}", e))?;
 
     Ok(())
+}
+
+/// Persist a deferred attempt together with its next eligibility deadline.
+/// The caller must ensure the record belongs to the intended source.
+pub(crate) fn defer_raw_retry_in_transaction(
+    conn: &mut Connection,
+    source: &str,
+    raw_iri: &str,
+    reason: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), String> {
+        if optional_iri(conn, raw_iri, SOURCE_PREDICATE)?.as_deref() != Some(source) {
+            return Err(format!("{raw_iri} does not belong to the supplied DataSource"));
+        }
+        if optional_iri(conn, raw_iri, STATUS_PREDICATE)?.as_deref() != Some(STATUS_PENDING) {
+            return Err(format!("{raw_iri} is not Pending"));
+        }
+        let previous = optional_i64(conn, raw_iri, "foundation:retryCount")?.unwrap_or(0);
+        let attempt = u32::try_from(previous).map_err(|_| format!("{raw_iri} has invalid retryCount"))?
+            .checked_add(1).ok_or("retryCount overflow")?;
+        let deadline = now.checked_add_signed(chrono::Duration::seconds(raw_retry_delay_seconds(attempt) as i64))
+            .ok_or("rawNextRetryAt overflow")?.to_rfc3339();
+        for (predicate, value) in [
+            ("foundation:hasStatus", Object::Iri(STATUS_PENDING.to_string())),
+            ("foundation:transformError", str_lit(reason)),
+            ("foundation:retryCount", Object::Literal { value: attempt.to_string(), datatype: Some("xsd:integer".into()), language: None }),
+            ("foundation:rawNextRetryAt", Object::Literal { value: deadline, datatype: Some("xsd:dateTime".into()), language: None }),
+        ] {
+            Individual::clear_property(conn, raw_iri, predicate, "data_sync")
+                .map_err(|e| format!("{raw_iri} {predicate} clear: {e}"))?;
+            Individual::new(raw_iri).add_property(conn, predicate, vec![value], "data_sync")
+                .map_err(|e| format!("{raw_iri} {predicate}: {e}"))?;
+        }
+        Ok(())
 }
 
 /// Reads the current retry count for a RawDataRecord and increments it.
@@ -1686,6 +2222,72 @@ mod tests {
     use super::*;
     use crate::eavto::test_helpers::setup_test_db;
 
+    #[test]
+    fn finalization_rejects_configuration_changed_after_extraction() {
+        use crate::eavto::{store, Triple};
+        let mut conn = setup_test_db();
+        let source = "test:source";
+        let run = "test:run";
+        store::assert_triples(&mut conn, &[
+            Triple::new(source, "foundation:targetEndpoint", str_lit("https://example.invalid/a")),
+            Triple::new(source, "foundation:dataSourceSingleResponseComplete", Object::Boolean(true)),
+        ], "test").unwrap();
+        let digest = extraction_config_digest(&conn, source).unwrap();
+        store::assert_triples(&mut conn, &[
+            Triple::new(run, "foundation:syncRunExtractionConfigDigest", str_lit(digest)),
+        ], "test").unwrap();
+        assert!(ensure_extraction_config_unchanged(&conn, source, run).is_ok());
+        // Two current values are ambiguous and therefore cannot authorize a close.
+        store::assert_triples(&mut conn, &[
+            Triple::new(source, "foundation:targetEndpoint", str_lit("https://example.invalid/b")),
+        ], "test").unwrap();
+        assert!(ensure_extraction_config_unchanged(&conn, source, run).is_err());
+    }
+
+    #[test]
+    fn raw_retry_backoff_is_bounded_and_deadline_is_inclusive() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap().with_timezone(&chrono::Utc);
+        assert_eq!((raw_retry_delay_seconds(1), raw_retry_delay_seconds(2), raw_retry_delay_seconds(u32::MAX)), (1, 2, 300));
+        assert!(raw_retry_is_eligible(None, now).unwrap());
+        assert!(raw_retry_is_eligible(Some("2026-01-01T00:00:00Z"), now).unwrap());
+        assert!(!raw_retry_is_eligible(Some("2026-01-01T00:00:01Z"), now).unwrap());
+        assert!(raw_retry_is_eligible(Some("invalid"), now).is_err());
+        assert_eq!(retry_wakeup(now - chrono::Duration::seconds(1), now), now);
+        assert_eq!(retry_wakeup(now + chrono::Duration::seconds(1), now), now + chrono::Duration::seconds(1));
+        let attempted = std::collections::HashSet::from(["test:busy".to_string()]);
+        assert_eq!(retry_wakeup_for_record("test:busy", &attempted, now - chrono::Duration::seconds(1), now), None);
+        assert_eq!(retry_wakeup_for_record("test:other", &attempted, now - chrono::Duration::seconds(1), now), Some(now));
+        assert_eq!(retry_wakeup_for_record("test:busy", &attempted, now + chrono::Duration::seconds(5), now), Some(now + chrono::Duration::seconds(5)));
+    }
+
+    #[test]
+    fn transformed_raw_clears_retry_deadline_in_caller_transaction() {
+        let mut conn = setup_test_db();
+        crate::owl::seed_icon_library(&mut conn);
+        for (iri, kind, range) in [
+            ("foundation:hasStatus", "object", "owl:Thing"),
+            ("foundation:transformError", "datatype", "xsd:string"),
+            ("foundation:rawNextRetryAt", "datatype", "xsd:dateTime"),
+        ] {
+            define(&mut conn, "define_property", serde_json::json!({"operations": [{
+                "iri": iri, "label": iri, "property_type": kind, "range": range
+            }]}));
+        }
+        define(&mut conn, "define_class", serde_json::json!({"operations": [{
+            "iri": "foundation:RawDataRecord", "label": "RAW", "icon": "sync_alt", "super_classes": ["owl:Thing"],
+            "add_properties": ["foundation:hasStatus", "foundation:transformError", "foundation:rawNextRetryAt"]
+        }]}));
+        Individual::new(STATUS_TRANSFORMED).assert_without_icon(&mut conn, "owl:Thing", "Transformed", "fixture").unwrap();
+        let raw = Individual::new("test:raw-deadline");
+        raw.assert_without_icon(&mut conn, "foundation:RawDataRecord", "RAW", "fixture").unwrap();
+        raw.add_property(&mut conn, "foundation:rawNextRetryAt", vec![Object::Literal {
+            value: "2026-01-01T00:00:00Z".into(), datatype: Some("xsd:dateTime".into()), language: None,
+        }], "fixture").unwrap();
+        crate::owl::with_transaction(&mut conn, |conn| mark_raw_transformed(conn, "test:raw-deadline", &[])).unwrap();
+        assert_eq!(optional_literal(&conn, "test:raw-deadline", "foundation:rawNextRetryAt").unwrap(), None);
+        assert_eq!(optional_iri(&conn, "test:raw-deadline", STATUS_PREDICATE).unwrap().as_deref(), Some(STATUS_TRANSFORMED));
+    }
+
     fn define(conn: &mut Connection, name: &str, args: serde_json::Value) {
         let result = crate::ai::functions::execute_tool(
             conn,
@@ -1765,8 +2367,14 @@ mod tests {
 
     #[test]
     fn data_sync_manager_widget_is_seeded_and_linked_to_data_source_idempotently() {
-        let mut conn = setup_test_db();
+        let directory = tempfile::tempdir().unwrap();
+        let mut conn = foundation_core::eavto::initialize_db(
+            &directory.path().join("data-sync-startup.sqlite"),
+        )
+        .unwrap();
         crate::owl::seed_icon_library(&mut conn);
+        crate::core_ontology::semantic_catalog::sync_schema(&mut conn).unwrap();
+        crate::core_ontology::semantic_catalog::sync_schema(&mut conn).unwrap();
         // The generic test ontology omits lifecycle statuses, while production
         // core ontology seeds Ativo before Data Sync's schema is initialized.
         Class::new("foundation:Status")
@@ -1845,11 +2453,9 @@ mod tests {
                 "data_sync_test",
             )
             .unwrap();
-        Individual::new("test:Status_Ativo")
-            .assert_without_icon(&mut conn, "foundation:Status", "Ativo", "data_sync_test")
-            .unwrap();
         sync_schema(&mut conn).unwrap();
         sync_schema(&mut conn).unwrap();
+        crate::commands::widget::migrate_widget_width_roles(&mut conn).unwrap();
 
         assert!(Class::exists(&conn, CHECKPOINT_CLASS));
         for property_iri in [

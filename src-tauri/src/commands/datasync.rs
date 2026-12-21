@@ -215,12 +215,18 @@ pub async fn datasync__run(app: AppHandle, data_source_iri: String) -> Result<St
         return Err("data_source_iri is required".to_string());
     }
 
-    let staged = crate::data_sync::request_worker::run_extract_cycle(&app, &data_source_iri)
+    let outcome = crate::data_sync::request_worker::run_extract_cycle(&app, &data_source_iri)
         .await
         .map_err(|e| e.to_string())?;
 
+    if let Some(error) = outcome.partial_error {
+        return Err(error);
+    }
+
     let transform_triggered =
         crate::ai::functions::data_sync::trigger_transform(&app, &data_source_iri).await;
+
+    let staged = outcome.staged_iris;
 
     let result = serde_json::json!({
         "staged_count": staged.len(),

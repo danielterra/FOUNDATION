@@ -4,9 +4,9 @@
   import { listen } from '@tauri-apps/api/event'
   import { createEntitySubscription, type EntityEvent } from '#lib/realtime/subscriptions'
   import { openEntity } from '#lib/blackboard'
-  import { SvelteFlow, Controls, Background, BackgroundVariant } from '@xyflow/svelte'
+  import { SvelteFlow, Background, BackgroundVariant } from '@xyflow/svelte'
   import '@xyflow/svelte/dist/style.css'
-  import { applyDagreLayout, getNodeLayoutSize } from './automation/layout.js'
+  import { applyDagreLayout, flowContentBounds, measureRenderedFlow } from './automation/layout.js'
   import WidgetContainer from './WidgetContainer.svelte'
   import { Button } from '#lib/components/ui/button'
   import ExecutionHistory from './automation/ExecutionHistory.svelte'
@@ -72,10 +72,26 @@
   let isExecutable = $state(false)
   let nodes = $state.raw([])
   let edges = $state.raw([])
-  const flowHeight = $derived(Math.max(
-    600,
-    ...nodes.map(node => node.position.y + getNodeLayoutSize(node).height + 64),
-  ))
+  let renderedEdgeBounds = $state.raw([])
+  const flowBounds = $derived(flowContentBounds(nodes, renderedEdgeBounds))
+  const flowHeight = $derived(flowBounds.height)
+  const flowWidth = $derived(flowBounds.width)
+  // @story foundation:UserStory_1773785358193
+  // @ac foundation:AcceptanceCriterion_1780672186038
+  function measureFlow(element) {
+    let timer
+    const inspect = () => {
+      clearTimeout(timer)
+      timer = setTimeout(() => {
+        const bounds = measureRenderedFlow(element, flowBounds)
+        if (JSON.stringify(bounds) !== JSON.stringify(renderedEdgeBounds)) renderedEdgeBounds = bounds
+      }, 100)
+    }
+    const observer = new MutationObserver(inspect)
+    observer.observe(element, { subtree: true, childList: true, attributes: true, attributeFilter: ['d', 'transform'] })
+    inspect()
+    return { destroy() { clearTimeout(timer); observer.disconnect() } }
+  }
   let loading = $state(true)
   let error = $state(null)
   let hoveredNodeId = $state(null)
@@ -498,6 +514,7 @@
   icon="bolt"
   title={automationLabel || 'Automation'}
   minHeight={600}
+  naturalSize
   {windowState}
   {onWindowStateChange}
   onClose={closeWidget}
@@ -544,7 +561,7 @@
         <ExecutionHistory automationIri={entityId} onOpenEntity={openExecutionOutputEntity} />
       </div>
     {:else}
-      <div class="flow-panel" id="automation-flow-panel" role="tabpanel" aria-labelledby="automation-flow-tab" style="height: {flowHeight}px">
+      <div class="flow-panel" use:measureFlow id="automation-flow-panel" role="tabpanel" aria-labelledby="automation-flow-tab" style="height: {flowHeight}px; width: {flowWidth}px">
     {#if loading}
       <div class="loading">
         <span class="material-symbols-outlined spinning">progress_activity</span>
@@ -559,14 +576,16 @@
         nodes={nodesWithExecStatus}
         edges={displayEdges}
         {nodeTypes}
-        fitView
+        panOnDrag={false}
+        zoomOnDoubleClick={false}
+        nodesDraggable={false}
+        viewport={{ x: flowBounds.x, y: flowBounds.y, zoom: 1 }}
         panOnScroll={false}
         zoomOnScroll={false}
         onnodeclick={handleNodeClick}
         onnodepointerenter={({ node }) => hoveredNodeId = node.id}
         onnodepointerleave={() => hoveredNodeId = null}
       >
-        <Controls />
         <Background variant={BackgroundVariant.Dots} gap={20} size={1} />
       </SvelteFlow>
     {/if}

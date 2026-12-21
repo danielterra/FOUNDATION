@@ -3,34 +3,20 @@
   // @ac foundation:AcceptanceCriterion_1796701124983
   import { onMount } from 'svelte';
   import mermaid from 'mermaid';
-  import { Button } from '#lib/components/ui/button';
 
   let {
-    diagramId, source, height = 340, refitOnChange = false, controls = false,
+    diagramId, source,
     onError, onNodeSelect,
   }: {
     diagramId: string;
     source: string;
-    height?: number;
-    refitOnChange?: boolean;
-    controls?: boolean;
     onError?: (error: string | null) => void;
     onNodeSelect?: (label: string) => void;
   } = $props();
 
-  let viewport = $state<HTMLButtonElement | null>(null);
   let canvas = $state<HTMLSpanElement | null>(null);
-  let width = $state(0);
   let diagramWidth = $state(0);
   let diagramHeight = $state(0);
-  let scale = $state(1);
-  let x = $state(0);
-  let y = $state(0);
-  let dragging = $state(false);
-  let dragStart = { x: 0, y: 0 };
-  let dragMoved = false;
-  let pointerTarget: Element | null = null;
-  let hasView = false;
   let renderCount = 0;
   let themeRevision = $state(0);
 
@@ -89,59 +75,9 @@
     }
   }
 
-  export function fit() {
-    if (!width || !height || !diagramWidth || !diagramHeight) return;
-    scale = Math.min(1, width / diagramWidth, height / diagramHeight);
-    x = (width - diagramWidth * scale) / 2;
-    y = (height - diagramHeight * scale) / 2;
-    hasView = true;
-  }
-
-  export function zoomIn() { scale = Math.min(50, scale * 1.2); }
-  export function zoomOut() { scale = Math.max(0.05, scale / 1.2); }
-
-  function handleKeys(event: KeyboardEvent) {
-    switch (event.key) {
-      case 'ArrowLeft': x += 20; break;
-      case 'ArrowRight': x -= 20; break;
-      case 'ArrowUp': y += 20; break;
-      case 'ArrowDown': y -= 20; break;
-      case '+':
-      case '=': zoomIn(); break;
-      case '-': zoomOut(); break;
-      case '0': fit(); break;
-      default: return;
-    }
-    event.preventDefault();
-    event.stopPropagation();
-  }
-
-  function startPan(event: PointerEvent) {
-    if (event.button !== 0) return;
-    viewport?.focus({ preventScroll: true });
-    viewport?.setPointerCapture(event.pointerId);
-    event.stopPropagation();
-    dragging = true;
-    dragMoved = false;
-    pointerTarget = event.target instanceof Element ? event.target : null;
-    dragStart = { x: event.clientX - x, y: event.clientY - y };
-  }
-
-  function pan(event: PointerEvent) {
-    if (!dragging) return;
-    const nextX = event.clientX - dragStart.x;
-    const nextY = event.clientY - dragStart.y;
-    dragMoved ||= Math.abs(nextX - x) > 3 || Math.abs(nextY - y) > 3;
-    x = nextX;
-    y = nextY;
-  }
-
-  function finishPan() { dragging = false; }
-
   function selectNode(event: MouseEvent) {
-    const target = event.detail === 0 ? event.target : pointerTarget;
-    pointerTarget = null;
-    if (dragMoved || !onNodeSelect || !(target instanceof Element)) return;
+    const target = event.target;
+    if (!onNodeSelect || !(target instanceof Element)) return;
     const node = target.closest('g.node, g[data-node="true"]');
     const label = node?.querySelector('.label')?.textContent?.trim()
       || node?.querySelector('foreignObject')?.textContent?.trim()
@@ -152,16 +88,6 @@
   onMount(() => {
     const observer = new MutationObserver(() => { themeRevision += 1; });
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style'] });
-    return () => observer.disconnect();
-  });
-
-  $effect(() => {
-    if (!viewport) return;
-    const observer = new ResizeObserver(([entry]) => {
-      width = entry.contentRect.width;
-      if (!hasView || refitOnChange) fit();
-    });
-    observer.observe(viewport);
     return () => observer.disconnect();
   });
 
@@ -185,7 +111,6 @@
           const { svg } = await mermaid.render(renderId, text);
           if (!current) return;
           mountSvg(target, svg);
-          if (!hasView || refitOnChange) fit();
           onError?.(null);
 
         } catch (error) {
@@ -200,42 +125,12 @@
   });
 </script>
 
-{#if controls}
-  <div class="diagram-controls" aria-label="Controles do diagrama">
-    <Button variant="ghost" size="icon" onclick={zoomOut} title="Diminuir diagrama" aria-label="Diminuir diagrama"><span class="material-symbols-outlined">remove</span></Button>
-    <Button variant="ghost" size="icon" onclick={zoomIn} title="Ampliar diagrama" aria-label="Ampliar diagrama"><span class="material-symbols-outlined">add</span></Button>
-    <Button variant="ghost" size="icon" onclick={fit} title="Ajustar diagrama" aria-label="Ajustar diagrama"><span class="material-symbols-outlined">center_focus_strong</span></Button>
-  </div>
-{/if}
-<button
-  bind:this={viewport}
-  class="diagram-viewport"
-  class:dragging
-  class:selectable={!!onNodeSelect}
-  style:height={`${height}px`}
-  type="button"
-  aria-label="Diagrama. Use as setas para mover, mais e menos para ampliar ou reduzir e zero para ajustar."
-  onkeydown={handleKeys}
-  onpointerdown={startPan}
-  onpointermove={pan}
-  onpointerup={finishPan}
-  onpointercancel={finishPan}
-  onlostpointercapture={finishPan}
-  onclick={selectNode}
->
-  <span
-    class="diagram-content"
-    style:width={`${diagramWidth}px`}
-    style:height={`${diagramHeight}px`}
-    style:transform={`translate(${x}px, ${y}px) scale(${scale})`}
-    bind:this={canvas}
-  ></span>
+<button class="diagram-viewport" class:selectable={!!onNodeSelect} type="button" aria-label="Diagrama" onclick={selectNode} style:width={`${diagramWidth}px`} style:height={`${diagramHeight}px`}>
+  <span class="diagram-content" style:width={`${diagramWidth}px`} style:height={`${diagramHeight}px`} bind:this={canvas}></span>
 </button>
 
 <style>
-  .diagram-controls { display: flex; justify-content: flex-end; }
-  .diagram-viewport { display: block; position: relative; width: 100%; min-width: 0; overflow: hidden; touch-action: none; padding: 0; border: 0; background: transparent; text-align: start; cursor: grab; }
-  .diagram-viewport.dragging { cursor: grabbing; }
+  .diagram-viewport { display: block; position: relative; min-width: 0; overflow: visible; padding: 0; border: 0; background: transparent; text-align: start; cursor: default; }
   .diagram-viewport:focus-visible { outline: var(--size-hud-frame-line) solid var(--color-action); outline-offset: calc(-1 * var(--size-hud-frame-line)); }
   .diagram-content { position: absolute; inset: 0 auto auto 0; transform-origin: top left; }
   .diagram-content :global(svg) { width: 100%; max-width: none; height: auto; display: block; }

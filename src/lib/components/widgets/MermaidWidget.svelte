@@ -1,4 +1,6 @@
 <script>
+  // @story foundation:UserStory_1796149245089
+  // @ac foundation:AcceptanceCriterion_1796149240576
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
@@ -8,7 +10,7 @@
   import { Button } from '#lib/components/ui/button';
   import { Textarea } from '#lib/components/ui/textarea';
 
-  let { widgetId, entityId = '', viewportHeight = 500, conversationIri = null, windowState = 'normal', onWindowStateChange } = $props();
+  let { widgetId, entityId = '', conversationIri = null, windowState = 'normal', onWindowStateChange } = $props();
 
   let content = $state('');
   let entityLabel = $state('');
@@ -17,7 +19,6 @@
   let renderError = $state(null);
   let editMode = $state(false);
   let draftContent = $state('');
-  let viewport = $state(null);
   let alive = true;
   let generation = 0;
   const entitySub = createEntitySubscription((event) => {
@@ -90,14 +91,11 @@
 {/snippet}
 
 {#snippet normalActions()}
-  <Button variant="ghost" size="icon" onclick={() => viewport?.zoomOut()} title="Diminuir diagrama" aria-label="Diminuir diagrama"><span class="material-symbols-outlined">remove</span></Button>
-  <Button variant="ghost" size="icon" onclick={() => viewport?.zoomIn()} title="Ampliar diagrama" aria-label="Ampliar diagrama"><span class="material-symbols-outlined">add</span></Button>
-  <Button variant="ghost" size="icon" onclick={() => viewport?.fit()} title="Ajustar diagrama" aria-label="Ajustar diagrama"><span class="material-symbols-outlined">center_focus_strong</span></Button>
   <Button variant="ghost" size="icon" onclick={beginEditing} title="Editar diagrama" aria-label="Editar diagrama"><span class="material-symbols-outlined">edit</span></Button>
 {/snippet}
 
 <WidgetContainer
-  icon="account_tree" title={entityLabel || 'Mermaid Diagram'} {windowState} {onWindowStateChange}
+  naturalSize icon="account_tree" title={entityLabel || 'Mermaid Diagram'} {windowState} {onWindowStateChange}
   onClose={closeWidget} {entityId} {conversationIri} headerActions={editMode ? editActions : normalActions}>
   {#if loading}
     <div class="loading" role="status">
@@ -115,7 +113,7 @@
       {:else if !content.trim()}
         <div class="empty-state">Sem conteúdo de diagrama.</div>
       {/if}
-      <MermaidViewport bind:this={viewport} diagramId={widgetId} source={content} height={viewportHeight} refitOnChange
+      <MermaidViewport diagramId={widgetId} source={content}
         onError={(error) => { renderError = error; }}
         onNodeSelect={injectDiagramLabel} />
     </div>
@@ -135,7 +133,7 @@
     font-size: 14px; line-height: 1.6; box-sizing: border-box; color: var(--color-neutral-active);
     min-height: 8rem; field-sizing: content; overflow-y: hidden;
   }
-  .diagram-view { position: relative; width: 100%; min-width: 0; overflow: hidden; }
+  .diagram-view { position: relative; width: max-content; min-width: 0; overflow: visible; }
   .render-error {
     position: absolute; top: 12px; left: 12px; right: 12px; display: flex; align-items: flex-start;
     gap: 8px; padding: 12px; background: color-mix(in srgb, var(--color-error) 10%, transparent);

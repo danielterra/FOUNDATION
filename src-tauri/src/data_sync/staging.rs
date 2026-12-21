@@ -38,6 +38,8 @@ fn dt_lit(rfc3339: impl Into<String>) -> Object {
 pub struct StagingInput<'a> {
     /// IRI of the `foundation:DataSource` this payload came from.
     pub data_source_iri: &'a str,
+    /// Extraction run that received this occurrence.
+    pub sync_run_iri: Option<&'a str>,
     /// Raw bytes of the payload.
     pub payload: Vec<u8>,
     /// External identifier for the item (used for deterministic IRI building and idempotency).
@@ -46,6 +48,7 @@ pub struct StagingInput<'a> {
     pub external_id: Option<String>,
     /// Free-form reference back to the origin (e.g. HTTPResponse IRI).
     pub source_ref: String,
+    pub failure_reason: Option<String>,
 }
 
 /// A decoded source event. Unlike `StagingInput`, this contract never moves
@@ -166,28 +169,22 @@ pub async fn stage_raw_record(
 ) -> Result<String, String> {
     let StagingInput {
         data_source_iri,
+        sync_run_iri,
         payload,
         external_id,
         source_ref,
+        failure_reason,
     } = input;
 
     let data_source_iri = data_source_iri.to_string();
     let now_ms = Utc::now().timestamp_millis();
-    let record_iri = external_id
-        .as_deref()
-        .map(|external_id| deterministic_record_iri(&data_source_iri, external_id))
-        .unwrap_or_else(|| format!("foundation:RawDataRecord_{}", Uuid::new_v4()));
-
-    if external_id.is_some() {
-        let record_iri_for_read = record_iri.clone();
-        if executor
-            .read(move |conn| raw_record_exists(conn, &record_iri_for_read))
-            .await
-            .unwrap_or(false)
-        {
-            return Ok(record_iri);
-        }
-    }
+    // An extraction creates a new occurrence even when an earlier run saw
+    // the same external entity; external_id still identifies the target.
+    let record_iri = match sync_run_iri {
+        Some(run) => extraction_occurrence_iri(run, &source_ref),
+        None => format!("foundation:RawDataRecord_{}", Uuid::new_v4()),
+    };
+    let sync_run_iri = sync_run_iri.map(str::to_owned);
 
     let payload_str = String::from_utf8(payload)
         .map_err(|_| "Data Sync HTTP item payload must be UTF-8 JSON".to_string())?;
@@ -202,11 +199,39 @@ pub async fn stage_raw_record(
     let external_id_for_write = external_id.clone();
     let write_result = executor
         .write(move |conn| {
-            if external_id_for_write.is_some() && raw_record_exists(conn, &record_iri_for_write)? {
-                return serde_json::to_string(&(record_iri_for_write, false))
-                    .map_err(|e| e.to_string());
+            crate::owl::with_transaction(conn, |conn| {
+            if let Some(run_iri) = sync_run_iri.as_deref() {
+                let run_source = crate::owl::query_by_entity_predicate(conn, run_iri, "foundation:belongsToDataSource")
+                    .map_err(|e| e.to_string())?;
+                if !run_source.triples.iter().any(|t| t.object.as_iri() == Some(data_source_for_write.as_str())) {
+                    return Err(format!("SyncRun {run_iri} does not belong to the RAW DataSource"));
+                }
             }
-
+            if raw_record_exists(conn, &record_iri_for_write)? {
+                let existing = crate::owl::query_by_entity_predicate(conn, &record_iri_for_write, "foundation:rawPayload")
+                    .map_err(|e| e.to_string())?;
+                let same_payload = existing.triples.iter().any(|t| match &t.object {
+                    Object::Literal { value, .. } => value == &payload_str,
+                    _ => false,
+                });
+                let source = crate::owl::query_by_entity_predicate(conn, &record_iri_for_write, "foundation:belongsToDataSource")
+                    .map_err(|e| e.to_string())?;
+                let identity = crate::owl::query_by_entity_predicate(conn, &record_iri_for_write, "foundation:externalId")
+                    .map_err(|e| e.to_string())?;
+                let same_source = source.triples.iter().any(|t| t.object.as_iri() == Some(data_source_for_write.as_str()));
+                let same_external_id = match external_id_for_write.as_deref() {
+                    Some(expected) => identity.triples.iter().any(|t| matches!(&t.object, Object::Literal { value, .. } if value == expected)),
+                    None => identity.triples.is_empty(),
+                };
+                if !same_payload || !same_source || !same_external_id {
+                    return Err(format!("Conflicting data for extraction occurrence: {}", record_iri_for_write));
+                }
+                if let Some(run_iri) = sync_run_iri.as_deref() {
+                    Individual::new(run_iri).add_property(conn, "foundation:syncRunRawRecord", vec![Object::Iri(record_iri_for_write.clone())], "data_sync")
+                        .map_err(|e| format!("syncRunRawRecord: {}", e))?;
+                }
+                return serde_json::to_string(&(record_iri_for_write, false)).map_err(|e| e.to_string());
+            }
             write_record_header(
                 conn,
                 &record_iri_for_write,
@@ -226,17 +251,27 @@ pub async fn stage_raw_record(
                 )
                 .map_err(|e| format!("rawPayload: {}", e))?;
 
+            if let Some(reason) = failure_reason {
+                Individual::new(&record_iri_for_write).add_property(conn, "foundation:transformError", vec![str_lit(reason)], "data_sync")
+                    .map_err(|e| format!("transformError: {}", e))?;
+            }
+
             if let Some(external_id) = external_id_for_write.as_deref() {
                 crate::core_ontology::ingestion::enqueue_source_item(
-                    conn,
-                    "data_sync",
-                    &format!("{data_source_for_write}:{source_ref_for_write}"),
+                    conn, "data_sync", &format!("{data_source_for_write}:{source_ref_for_write}"),
                     &record_iri_for_write,
-                    &format!("{data_source_for_write}:{external_id}"),
+                    &if sync_run_iri.is_some() { format!("{data_source_for_write}:{record_iri_for_write}") }
+                    else { format!("{data_source_for_write}:{external_id}") },
                 )?;
             }
 
+            if let Some(run_iri) = sync_run_iri.as_deref() {
+                Individual::new(run_iri)
+                    .add_property(conn, "foundation:syncRunRawRecord", vec![Object::Iri(record_iri_for_write.clone())], "data_sync")
+                    .map_err(|e| format!("syncRunRawRecord: {}", e))?;
+            }
             serde_json::to_string(&(record_iri_for_write, true)).map_err(|e| e.to_string())
+            })
         })
         .await;
 
@@ -244,6 +279,11 @@ pub async fn stage_raw_record(
     let (record_iri, _created): (String, bool) =
         serde_json::from_str(&serialized).map_err(|e| e.to_string())?;
     Ok(record_iri)
+}
+
+fn extraction_occurrence_iri(run_iri: &str, source_ref: &str) -> String {
+    let identity = format!("{run_iri}\0{source_ref}");
+    format!("foundation:RawDataRecord_{}", hex::encode(Sha256::digest(identity.as_bytes())))
 }
 
 fn deterministic_record_iri(data_source_iri: &str, external_id: &str) -> String {

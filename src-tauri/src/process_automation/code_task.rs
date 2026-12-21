@@ -399,7 +399,7 @@ fn rhai_to_json(value: rhai::Dynamic) -> String {
 
 fn register_rhai_json_helpers(engine: &mut rhai::Engine) {
     // Rhai's standard map `to_json` formatter uses Debug escaping, which can
-    // emit Rust-style `\u{...}` sequences. Register concrete overloads so
+    // emit Rust-style `\\u{...}` sequences. Register concrete overloads so
     // map/array values use serde_json instead of that built-in formatter.
     engine.register_fn("to_json", rhai_to_json);
     engine.register_fn("to_json", |value: rhai::Map| {
@@ -456,6 +456,7 @@ const DRY_RUN_WRITE_TOOLS: &[&str] = &[
     "datasync_requeue_deferred",
     "datasync_create_source",
     "datasync_run",
+    "datasync_finalize_run",
     "datasync_retry_transform",
 ];
 
@@ -488,6 +489,8 @@ fn dry_run_mock(tool_name: &str) -> String {
             "error": null
         })
         .to_string()
+    } else if tool_name == "datasync_finalize_run" {
+        serde_json::json!({"success": true, "result": {"status": "dry_run"}, "error": null}).to_string()
     } else if tool_name == "datasync_materialize_attachment" {
         serde_json::json!({
             "success": true,
@@ -523,6 +526,75 @@ pub(crate) fn run_script_dry_run_collect(
     Ok((output, intercepted))
 }
 
+/// Parse contact-card syntax without mutating the ontology or interpreting identity.
+/// The RAW record remains the source for properties whose encodings are unsupported.
+pub(crate) fn rhai_parse_vcard(input: rhai::ImmutableString) -> String {
+    use vcard::tree::cst::VcardCst;
+
+    let mut cards = Vec::new();
+    for parsed in VcardCst::parse_many(input.as_str()) {
+        let mut card = match parsed {
+            Ok(card) => card,
+            Err(_) => return serde_json::json!({"success": false, "error": "vcard_parse_failed"}).to_string(),
+        };
+        let mut properties = Vec::new();
+        for line in &mut card.props {
+            let name = line.name.get().to_string();
+            let parameters = line.params.iter().map(ToString::to_string).collect::<Vec<_>>();
+            let mut encoding = encoding_rs::UTF_8;
+            let mut supported = true;
+            let mut quoted_printable = false;
+            let mut seen_encoding = false;
+            let mut seen_charset = false;
+            for parameter in &line.params {
+                let param_name = parameter.name.get();
+                if param_name.eq_ignore_ascii_case("ENCODING") {
+                    if seen_encoding || parameter.values.len() != 1 { supported = false; continue; }
+                    seen_encoding = true;
+                    let value = parameter.values[0].get().trim_matches('"');
+                    if value.eq_ignore_ascii_case("QUOTED-PRINTABLE") { quoted_printable = true; }
+                    else if !value.eq_ignore_ascii_case("8BIT") && !value.eq_ignore_ascii_case("7BIT") { supported = false; }
+                } else if param_name.eq_ignore_ascii_case("CHARSET") {
+                    if seen_charset || parameter.values.len() != 1 { supported = false; continue; }
+                    seen_charset = true;
+                    let label = parameter.values[0].get().trim_matches('"');
+                    if let Some(found) = encoding_rs::Encoding::for_label(label.as_bytes()) { encoding = found; }
+                    else { supported = false; }
+                }
+            }
+            if quoted_printable {
+                let bytes = line.value.decode_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    if bytes[i] == b'=' {
+                        if i + 2 >= bytes.len() || !bytes[i + 1].is_ascii_hexdigit() || !bytes[i + 2].is_ascii_hexdigit() {
+                            supported = false;
+                            break;
+                        }
+                        i += 3;
+                    } else { i += 1; }
+                }
+            }
+            let cursor = vcard::tree::value::cursor::VcardValueCursor { line };
+            let bytes = cursor.quoted_printable();
+            let (decoded, had_errors) = encoding.decode_without_bom_handling(&bytes);
+            supported &= !had_errors;
+            let value = supported.then(|| decoded.into_owned());
+            properties.push(serde_json::json!({
+                "name": name,
+                "parameters": parameters,
+                "value": value,
+                "supported": supported,
+            }));
+        }
+        cards.push(serde_json::json!({"properties": properties}));
+    }
+    if cards.is_empty() {
+        return serde_json::json!({"success": false, "error": "vcard_empty"}).to_string();
+    }
+    serde_json::json!({"success": true, "cards": cards}).to_string()
+}
+
 pub(crate) fn run_script(
     script: &str,
     ctx: &ExecutionContext,
@@ -540,6 +612,7 @@ pub(crate) fn run_script(
     engine.register_fn("normalize_date", rhai_normalize_date);
     engine.register_fn("c6_source_key", rhai_c6_source_key);
     engine.register_fn("csv_parse_record", rhai_parse_csv_record);
+    engine.register_fn("parse_vcard", rhai_parse_vcard);
     engine.register_fn(
         "datasync_entity_iri",
         |namespace: rhai::ImmutableString, class: rhai::ImmutableString, external_id: rhai::ImmutableString| {
@@ -844,6 +917,77 @@ fn extract_rhai_message(err: rhai::EvalAltResult) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn parse_vcard_helper_retains_multiple_identifiers_parameters_and_folding() {
+        let mut engine = rhai::Engine::new();
+        engine.register_fn("parse_vcard", rhai_parse_vcard);
+        super::super::script_validator::compile_script("parse_vcard(\"BEGIN:VCARD\")")
+            .expect("CodeTask validator must accept the parser helper");
+        for version in ["2.1", "3.0", "4.0"] {
+            let card = format!("BEGIN:VCARD\r\nVERSION:{version}\r\nFN:Example\\, Person\r\nNOTE:Line\\;x\\\\y\\nnext\r\nEMAIL;TYPE=work:first@example.invalid\r\nEMAIL;TYPE=home:second@example.invalid\r\nTEL;TYPE=cell:+12345\r\n 67890\r\nEND:VCARD\r\n");
+            let mut scope = rhai::Scope::new();
+            scope.push("card", card);
+            let output: String = engine.eval_with_scope(&mut scope, "parse_vcard(card)").unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(parsed["success"], true);
+            let properties = parsed["cards"][0]["properties"].as_array().unwrap();
+            let emails = properties.iter().filter(|p| p["name"] == "EMAIL").collect::<Vec<_>>();
+            assert_eq!(emails.len(), 2);
+            assert_eq!(emails[0]["value"], "first@example.invalid");
+            assert_eq!(emails[0]["parameters"][0], "TYPE=work");
+            let phone = properties.iter().find(|p| p["name"] == "TEL").unwrap();
+            assert_eq!(phone["value"], "+1234567890");
+            assert_eq!(phone["parameters"][0], "TYPE=cell");
+            let expected_name = if version == "2.1" { "Example\\, Person" } else { "Example, Person" };
+            let expected_note = if version == "2.1" { "Line;x\\\\y\\nnext" } else { "Line;x\\y\nnext" };
+            assert_eq!(properties.iter().find(|p| p["name"] == "FN").unwrap()["value"], expected_name);
+            assert_eq!(properties.iter().find(|p| p["name"] == "NOTE").unwrap()["value"], expected_note);
+        }
+    }
+
+    #[test]
+    fn parse_vcard_helper_decodes_supported_encodings_and_marks_invalid_values() {
+        let encoded = rhai_parse_vcard("BEGIN:VCARD\r\nVERSION:2.1\r\nEMAIL;ENCODING=QUOTED-PRINTABLE:user=40example.invalid\r\nEND:VCARD\r\n".into());
+        let parsed: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        let property = parsed["cards"][0]["properties"].as_array().unwrap().iter().find(|p| p["name"] == "EMAIL").unwrap();
+        assert_eq!(property["supported"], true);
+        assert_eq!(property["value"], "user@example.invalid");
+        assert_eq!(property["parameters"][0], "ENCODING=QUOTED-PRINTABLE");
+        let charset = rhai_parse_vcard("BEGIN:VCARD\r\nVERSION:2.1\r\nFN;CHARSET=ISO-8859-1;ENCODING=QUOTED-PRINTABLE:Caf=E9\r\nEND:VCARD\r\n".into());
+        let parsed: serde_json::Value = serde_json::from_str(&charset).unwrap();
+        let property = parsed["cards"][0]["properties"].as_array().unwrap().iter().find(|p| p["name"] == "FN").unwrap();
+        assert_eq!(property["value"], "Café");
+        assert_eq!(property["supported"], true);
+        let bad = rhai_parse_vcard("BEGIN:VCARD\r\nVERSION:2.1\r\nTEL:+1234567890\r\nEMAIL;ENCODING=QUOTED-PRINTABLE:user=ZZ\r\nEMAIL;CHARSET=unknown-charset:a@example.invalid\r\nEND:VCARD\r\n".into());
+        let parsed: serde_json::Value = serde_json::from_str(&bad).unwrap();
+        for property in parsed["cards"][0]["properties"].as_array().unwrap().iter().filter(|p| p["name"] == "EMAIL") {
+            assert_eq!(property["supported"], false);
+            assert!(property["value"].is_null());
+        }
+        assert!(parsed["cards"][0]["properties"].as_array().unwrap().iter().any(|p| p["name"] == "TEL" && p["supported"] == true));
+        let empty = rhai_parse_vcard("".into());
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&empty).unwrap()["error"], "vcard_empty");
+    }
+
+    #[test]
+    fn parse_vcard_helper_handles_multiple_cards_and_rejects_partial_parse() {
+        let first = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:First\r\nEMAIL:first@example.invalid\r\nEND:VCARD\r\n";
+        let second = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Second\r\nTEL:+1234567890\r\nEND:VCARD\r\n";
+        let parsed: serde_json::Value = serde_json::from_str(&rhai_parse_vcard(format!("{first}{second}").into())).unwrap();
+        assert_eq!(parsed["success"], true);
+        assert_eq!(parsed["cards"].as_array().unwrap().len(), 2);
+        let second_properties = parsed["cards"][1]["properties"].as_array().unwrap();
+        assert!(second_properties.iter().any(|p| p["name"] == "TEL" && p["value"] == "+1234567890"));
+
+        let invalid = "BEGIN:VCARD\r\nVERSION:4.0\r\nINVALID_NO_COLON\r\nEND:VCARD\r\n";
+        let result = rhai_parse_vcard(format!("{first}{invalid}").into());
+        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(parsed["success"], false);
+        assert_eq!(parsed["error"], "vcard_parse_failed");
+        assert!(parsed.get("cards").is_none());
+        assert!(!result.contains("first@example.invalid"));
+    }
+
     #[tokio::test]
     async fn output_property_write_persists_successful_result() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -917,6 +1061,14 @@ mod tests {
             McpToolRoute::Write
         );
         assert_eq!(mcp_tool_route("datasync_materialize_attachment"), McpToolRoute::Async);
+    }
+
+    #[test]
+    fn catalog_finalization_is_async_and_intercepted_for_dry_run() {
+        assert_eq!(mcp_tool_route("datasync_finalize_run"), McpToolRoute::Async);
+        assert!(DRY_RUN_WRITE_TOOLS.contains(&"datasync_finalize_run"));
+        let response: serde_json::Value = serde_json::from_str(&dry_run_mock("datasync_finalize_run")).unwrap();
+        assert_eq!(response["result"]["status"], "dry_run");
     }
 
     #[test]

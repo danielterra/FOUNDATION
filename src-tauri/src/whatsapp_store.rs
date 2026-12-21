@@ -21798,6 +21798,7 @@ fn parse_hex(value: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+#[cfg(test)]
 pub async fn persist_received_messages(
     executor: &DbExecutor,
     messages: Vec<IncomingWhatsAppMessage>,

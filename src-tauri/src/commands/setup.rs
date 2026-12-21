@@ -727,6 +727,9 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
     // automation callers can now observe either no database or a complete materialization
     // service pair, never the gap that caused the barrier failure.
     app.manage(executor.clone());
+    // The retry scheduler uses AppHandle::state::<DbExecutor>(); start it only after
+    // initialize_app has published the executor, not during the earlier Tauri setup hook.
+    crate::ai::functions::data_sync::start_datasync_retry_scheduler(app.clone());
     crate::commands::whatsapp::start_outgoing_message_worker(app.clone());
     app.manage(retention_gate.clone());
 
@@ -1096,6 +1099,7 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
             tokio::time::sleep(tokio::time::Duration::from_secs(600)).await;
             crate::process_automation::executor::recover_interrupted_executions(&app_watchdog)
                 .await;
+            crate::data_sync::request_worker::resume_pending_finalizations(&app_watchdog).await;
         }
     });
     super::log_backend(

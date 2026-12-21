@@ -8,6 +8,11 @@ pub use foundation_core::eavto::query::{
 pub use foundation_core::eavto::query::{bounded_reference_state_as_of, bounded_string_literal_state_as_of};
 pub use foundation_core::owl::*;
 
+pub fn first_type_assertion_tx(conn: &Connection, entity: &str, class: &str) -> std::result::Result<Option<i64>, String> {
+    let history = foundation_core::eavto::query::get_history(conn, entity).map_err(|error| error.to_string())?;
+    Ok(history.into_iter().flat_map(|(_, triples)| triples).filter(|triple| !triple.retracted && triple.predicate == "rdf:type" && triple.object.as_iri() == Some(class)).map(|triple| triple.tx).min())
+}
+
 pub fn with_transaction<T, F>(conn: &mut Connection, operation: F) -> std::result::Result<T, String>
 where
     F: FnOnce(&mut Connection) -> std::result::Result<T, String>,

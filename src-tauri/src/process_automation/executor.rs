@@ -8,6 +8,26 @@ use crate::commands::log_backend;
 use crate::eavto::query;
 use crate::owl::{DbExecutor, Individual, Object};
 
+static ACTIVE_DATASYNC_RAWS: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+
+pub(crate) const DATASYNC_RAW_BUSY_ERROR: &str = "datasync_raw_already_processing";
+
+pub(crate) struct DataSyncRawGuard(String);
+
+pub(crate) fn try_acquire_datasync_raw_guard(iri: &str) -> Result<Option<DataSyncRawGuard>> {
+    let mut active = ACTIVE_DATASYNC_RAWS.get_or_init(Default::default).lock()
+        .map_err(|_| "DataSync RAW gate unavailable".to_string())?;
+    if !active.insert(iri.to_string()) { return Ok(None); }
+    Ok(Some(DataSyncRawGuard(iri.to_string())))
+}
+impl Drop for DataSyncRawGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = ACTIVE_DATASYNC_RAWS.get_or_init(Default::default).lock() {
+            active.remove(&self.0);
+        }
+    }
+}
+
 pub struct ActiveExecutions(Arc<Mutex<HashSet<String>>>);
 
 impl ActiveExecutions {
@@ -855,6 +875,26 @@ pub async fn run_process_with_context(
 ) -> Result<Option<String>> {
     let process_iri = process_iri.to_string();
     let executor = app.state::<DbExecutor>();
+
+    // Direct and driver invocations share the same per-RAW guard. Dry runs
+    // are excluded because they do not modify domain records.
+    let _datasync_raw_guard = if ctx.get("dryRun").map(String::as_str) != Some("true") {
+        if let Some(input) = ctx.get("inputIRIs").cloned() {
+            let raw = input.clone();
+            let process = process_iri.clone();
+            let is_transform = executor.read(move |conn| {
+                if !crate::owl::is_instance_of(conn, &raw, "foundation:RawDataRecord") { return Ok(false); }
+                let record = crate::core_ontology::data_sync::inspect_raw_record(conn, &raw)?;
+                let Some(source) = record.data_source_iri else { return Ok(false); };
+                Ok(crate::owl::get_iri_property(conn, &source, "foundation:transformAutomation")
+                    .map_err(|error| error.to_string())?.as_deref() == Some(process.as_str()))
+            }).await?;
+            if is_transform {
+                Some(try_acquire_datasync_raw_guard(&input)?
+                    .ok_or_else(|| DATASYNC_RAW_BUSY_ERROR.to_string())?)
+            } else { None }
+        } else { None }
+    } else { None };
 
     let triggered_by = ctx.get("inputIRIs").cloned();
     let idempotency_key = ctx.get("__executionIdempotencyKey").cloned();
@@ -2491,3 +2531,13 @@ pub async fn recover_interrupted_executions(app: &AppHandle) {
 #[cfg(test)]
 #[path = "executor_tests.rs"]
 mod executor_tests;
+
+#[cfg(test)]
+#[test]
+fn datasync_raw_guard_releases_after_scope_and_excludes_concurrent_owner() {
+    let raw = "foundation:RawDataRecord_test_guard_exclusion";
+    let first = try_acquire_datasync_raw_guard(raw).unwrap().expect("first owner");
+    assert!(try_acquire_datasync_raw_guard(raw).unwrap().is_none());
+    drop(first);
+    assert!(try_acquire_datasync_raw_guard(raw).unwrap().is_some());
+}

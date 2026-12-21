@@ -99,7 +99,7 @@
   .preview-image { display: block; max-height: 12rem; overflow: hidden; pointer-events: none; }
   .preview-image :global(svg) { display: block; width: 100%; height: auto; max-height: 12rem; }
   .preview-action { color: var(--color-action); }
-  .relationship-full { display: block; width: 100%; pointer-events: none; }
-  .relationship-full :global(svg) { display: block; width: 100%; height: auto; max-width: 100%; }
+  .relationship-full { display: block; width: max-content; pointer-events: none; }
+  .relationship-full :global(svg) { display: block; max-width: none; }
   details { overflow-wrap: anywhere; }
 </style>

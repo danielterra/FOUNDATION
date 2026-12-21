@@ -156,6 +156,7 @@ pub(crate) fn compile_script(script: &str) -> Result<(), String> {
     engine.register_fn("normalize_date", super::code_task::rhai_normalize_date);
     engine.register_fn("c6_source_key", super::code_task::rhai_c6_source_key);
     engine.register_fn("csv_parse_record", super::code_task::rhai_parse_csv_record);
+    engine.register_fn("parse_vcard", super::code_task::rhai_parse_vcard);
     engine.register_fn(
         "datasync_entity_iri",
         |namespace: rhai::ImmutableString, class: rhai::ImmutableString, external_id: rhai::ImmutableString| {

@@ -5,7 +5,7 @@ description: Create a static SVG mockup for every Foundation UX planning proposa
 
 # Create UX Mockup
 
-Use this workflow whenever the primary agent creates or revises UI planning for a Foundation Feature. Maintain exactly one current, complete, self-contained static SVG mockup per UI Feature, linked from the parent `foundation:SoftwareFeature` through `foundation:hasFile`, even when planning or implementing only one story. Never create one canonical mockup per User Story. The primary agent creates and preserves the artifact, stages and verifies it in Foundation MCP, then obtains explicit user approval. This workflow authorizes only the mockup's `foundation:File` record/link before approval; it does not authorize product implementation or plan/status changes.
+Use this workflow whenever the primary agent creates or revises UI planning for a Foundation Feature. Maintain exactly one current, complete, self-contained static SVG mockup per UI Feature, linked from the parent `foundation:SoftwareFeature` through `foundation:hasFile`, even when planning or implementing only one story. Never create one canonical mockup per User Story. The primary agent creates and preserves the artifact, stages and verifies it in Foundation MCP, then obtains explicit user approval. This workflow authorizes only the mockup's `foundation:File` record/link before approval; it does not authorize product implementation or plan/status changes. Follow `.agents/skills/product-govern/SKILL.md` for User Story/AC approval gates and status ownership.
 
 ## Create the mockup
 

@@ -10,7 +10,6 @@
   import { invoke } from '@tauri-apps/api/core';
   import { createEntitySubscription } from '#lib/realtime/subscriptions';
   import { openGraphNodeInspector } from '#lib/graphWidgetInteractions';
-  import { Button } from '#lib/components/ui/button';
   import GraphVisualization from '../graph/GraphVisualization.svelte';
   import WidgetContainer from './WidgetContainer.svelte';
 
@@ -19,7 +18,6 @@
   let label = $state('');
   let graphData = $state(null);
 
-  let graphComponent = $state();
   // @story foundation:UserStory_1774129561479
   // @ac foundation:AcceptanceCriterion_1797081645896
   // Snapshot tx cursor: max(tx) at the last loadGraph call.
@@ -110,6 +108,7 @@
 </script>
 
 <WidgetContainer
+  naturalSize
   icon="account_tree"
   title={label || entityId}
   {windowState}
@@ -121,15 +120,9 @@
 
   <div class="widget-content">
     {#if graphData}
-      <div class="graph-controls">
-        <Button variant="ghost" size="icon-touch" aria-label="Enquadrar grafo" title="Enquadrar grafo" onclick={() => graphComponent?.recenter()}>
-          <span class="material-symbols-outlined" aria-hidden="true">center_focus_strong</span>
-        </Button>
-      </div>
       <GraphVisualization
-        bind:this={graphComponent}
         {graphData}
-        enableWheelZoom={true}
+        enableWheelZoom={false}
         fitContent={true}
         onNodeClick={handleNodeClick}
       />
@@ -147,12 +140,7 @@
     overflow: visible;
   }
 
-  .graph-controls {
-    position: absolute;
-    z-index: 2;
-    top: 0.5rem;
-    right: 0.5rem;
-  }
+
 
   .loading {
     display: flex;

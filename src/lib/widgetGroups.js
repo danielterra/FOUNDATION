@@ -35,8 +35,8 @@ export function widgetGroupWidth(widthRole) {
 }
 
 export function layoutWidgetGroup({ groupPosition, widthRole, memberIds, widgets, gap = 24, padding = 24, headerHeight = 52 }) {
-  const width = widgetGroupWidth(widthRole) + padding * 2;
   const members = memberIds.map((id) => widgets.find((widget) => widget.id === id)).filter(Boolean);
+  const width = Math.max(widgetGroupWidth(widthRole), ...members.map(member => Math.max(1, Number(member.width) || 1))) + padding * 2;
   const positions = {};
   let x = 0;
   let y = headerHeight + padding;
@@ -85,4 +85,12 @@ export function moveGroupPosition(widgets, groupId, delta) {
   return widgets.map((widget) => widget.id === groupId || widget.groupId === groupId
     ? { ...widget, position: { x: widget.position.x + delta.x, y: widget.position.y + delta.y } }
     : widget);
+}
+
+// Recompute after async persistence using current, not captured, group state.
+export function currentWidgetGroupLayout(groupId, widgets, getSettings) {
+  const group = widgets.find(widget => widget.id === groupId && widget.widget_type === 'widget_group');
+  if (!group) return null;
+  const settings = getSettings(group);
+  return layoutWidgetGroup({ groupPosition: group.position, widthRole: settings.widthRole, memberIds: settings.memberIds, widgets });
 }

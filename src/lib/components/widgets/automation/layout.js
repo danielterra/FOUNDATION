@@ -88,3 +88,50 @@ export function applyDagreLayout(nodes, edges, direction = 'LR') {
     return { ...node, position: { x: x - size.width / 2, y: y - totalHeight / 2 } }
   })
 }
+
+// Include rendered paths and edge labels; padding also protects stroke and markers.
+export function flowContentBounds(nodes, renderedBounds = [], padding = 64) {
+  const rects = nodes.map(node => ({ x: node.position.x, y: node.position.y, ...getNodeLayoutSize(node) })).concat(renderedBounds);
+  if (!rects.length) return { x: 0, y: 0, width: 600, height: 600 };
+  const minX = Math.min(0, ...rects.map(rect => rect.x - padding));
+  const minY = Math.min(0, ...rects.map(rect => rect.y - padding));
+  const maxX = Math.max(...rects.map(rect => rect.x + rect.width + padding));
+  const maxY = Math.max(...rects.map(rect => rect.y + rect.height + padding));
+  return { x: -minX, y: -minY, width: Math.max(600, maxX - minX), height: Math.max(600, maxY - minY) };
+}
+
+// Convert a rendered HTML label from screen pixels to unscaled flow coordinates.
+export function screenRectToFlow(rect, panelRect, scaleX, scaleY, viewport) {
+  return {
+    x: (rect.left - panelRect.left) / scaleX - viewport.x,
+    y: (rect.top - panelRect.top) / scaleY - viewport.y,
+    width: rect.width / scaleX,
+    height: rect.height / scaleY,
+  };
+}
+
+export function measureRenderedFlow(element, viewport) {
+  const bounds = []
+        for (const item of element.querySelectorAll('.svelte-flow__edge-path, .svelte-flow__edge-text')) {
+          try {
+            const rect = item.getBBox()
+            const svg = item.ownerSVGElement
+            const rootMatrix = svg?.getScreenCTM()
+            const matrix = item.getScreenCTM()
+            if (!rootMatrix || !matrix || !(rect.width || rect.height)) continue
+            const relative = rootMatrix.inverse().multiply(matrix)
+            const points = [[rect.x, rect.y], [rect.x + rect.width, rect.y], [rect.x, rect.y + rect.height], [rect.x + rect.width, rect.y + rect.height]].map(([x, y]) => new DOMPoint(x, y).matrixTransform(relative))
+            const xs = points.map(point => point.x - viewport.x), ys = points.map(point => point.y - viewport.y)
+            bounds.push({ x: Math.min(...xs), y: Math.min(...ys), width: Math.max(...xs) - Math.min(...xs), height: Math.max(...ys) - Math.min(...ys) })
+          } catch { /* SVG may not yet be measurable. */ }
+        }
+        const panelRect = element.getBoundingClientRect()
+        const scaleX = panelRect.width / element.offsetWidth, scaleY = panelRect.height / element.offsetHeight
+        if (scaleX > 0 && scaleY > 0) {
+          for (const item of element.querySelectorAll('.svelte-flow__edge-textwrapper')) {
+            const rect = item.getBoundingClientRect()
+            if (rect.width && rect.height) bounds.push(screenRectToFlow(rect, panelRect, scaleX, scaleY, viewport))
+          }
+        }
+  return bounds;
+}

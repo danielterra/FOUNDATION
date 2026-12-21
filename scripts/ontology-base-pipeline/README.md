@@ -2,6 +2,14 @@
 
 This Rust CLI generates and verifies the curated `foundation-core` ontology seed. Semantic renderer manifests, schemas, and contracts remain Foundation app-owned and are installed at app startup.
 
+## Product components required in fresh installations
+
+The Foundation bundle owns executable widget implementations, but the ontology base owns the product ontology contract that makes them discoverable: WidgetType individuals, widget IDs, supported classes, default mappings, and required ontology classes and properties. These facts must be included in the reviewed `foundation-core` base seed for every new installation. Runtime schema synchronization may upgrade an existing database; it is not evidence that a fresh-install seed is complete. Portable Data Sync Automation graphs and their CodeTasks must also be seeded, with only the canonical per-item transformation Automation. The seed must not contain tenant DataSources, accounts, credentials, or execution records.
+
+The `verify` command must check the required product inventory in addition to checking that the seed matches its explicit allowlist and imports cleanly. In particular, Data Sync's canonical Automation, schema contract, and all custom WidgetTypes needed by the bundled Data Sync widgets must be present, while superseded Automation graphs must be absent.
+
+The generated seed is derived from the active Foundation ontology through a reviewed, clean export; this CLI consumes the checked-in `foundation-core/ontology/base/core.ttl` produced by that step and does not query a running user database. In the default `dump-ontology` export, ontology classes and properties are selected by their current OWL/RDF type, while individual entities are selected through `CoreOntologyRegistry.includesIndividual`. A reviewed `--subjects-file` can provide an explicit subject set instead. The downstream exact seed allowlist remains the final gate in every case. Therefore, classes and properties do not currently have a separate product-level seed marker: their inclusion is implicit in their schema type and the reviewed export/allowlist. `CoreOntologyRegistry.includesIndividual` is the current inclusion relation for individuals such as shipped Automations and WidgetTypes; it is not a general seed-selection flag for every ontology entity. Any future ontology-level selection marker must be added to the export contract explicitly and must retain the existing personal-data and exact-inventory checks.
+
 Run from the Foundation repository root:
 
 ```sh
@@ -10,7 +18,13 @@ cargo run --manifest-path scripts/ontology-base-pipeline/Cargo.toml -- export-sq
 cargo run --manifest-path scripts/ontology-base-pipeline/Cargo.toml -- verify
 ```
 
-`remove-app-owned-catalog-sources` is a one-time migration command. It removes JsonRenderSpec, semantic component contracts, and the semantic JSON renderer widget from the core Turtle source, removes their catalog Turtle files, and prunes only their entries from the reviewed seed allowlist. It never writes the SQL seed. `export-sql` compiles the tracked core ontology Turtle source into seed SQL; it never reads the user's database. `verify` enforces exact subject, predicate, and vocabulary-IRI allowlists, scans for personal or secret material, compares the seed to a deterministic re-export, and imports it into a clean in-memory database.
+To inspect or compare a generated seed without replacing the tracked SQL artifact, pass an explicit output path:
+
+```sh
+cargo run --manifest-path scripts/ontology-base-pipeline/Cargo.toml -- export-sql --output /tmp/ontology.sql
+```
+
+`remove-app-owned-catalog-sources` is a one-time migration command. It removes JsonRenderSpec, semantic component contracts, and the semantic JSON renderer widget from the core Turtle source, removes their catalog Turtle files, and prunes only their entries from the reviewed seed allowlist. It never writes the SQL seed. `export-sql` compiles the tracked core ontology Turtle source into seed SQL; it never reads the user's database. Without `--output`, it writes `foundation-core/assets/ontology.sql`; with `--output`, it writes only to the requested path. `verify` enforces exact subject, predicate, and vocabulary-IRI allowlists, scans for personal or secret material, compares the tracked seed to a deterministic re-export, and imports it into a clean in-memory database.
 
 ## Explicit seed allowlist
 

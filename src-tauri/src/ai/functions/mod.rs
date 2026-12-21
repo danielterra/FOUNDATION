@@ -193,6 +193,7 @@ pub fn is_async_tool(name: &str) -> bool {
         "run_automation"
             | "datasync_create_source"
             | "datasync_run"
+            | "datasync_finalize_run"
             | "datasync_retry_transform"
             | "datasync_upsert_item"
             | "datasync_materialize_attachment"
@@ -232,6 +233,7 @@ pub(crate) async fn execute_async_tool_with_idempotency(
     match call.name.as_str() {
         "datasync_create_source" => data_sync::datasync_create_source_tool(args, app).await,
         "datasync_run" => data_sync::datasync_run_tool(args, app).await,
+        "datasync_finalize_run" => data_sync::datasync_finalize_run_tool(args, app).await,
         "datasync_retry_transform" => data_sync::datasync_retry_transform_tool(args, app).await,
         "datasync_upsert_item" => data_sync::datasync_upsert_item_tool(args, app).await,
         "datasync_materialize_attachment" => {

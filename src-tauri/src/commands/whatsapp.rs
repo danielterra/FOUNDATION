@@ -5119,6 +5119,7 @@ where
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn process_history_page_with_failure<P, F, FF, B, A, AF, R, RF, S, SF>(
     payload: Box<whatsapp_rust::wacore::types::events::LazyHistorySync>,
     telemetry: HistoryPageTelemetry,
@@ -9558,6 +9559,7 @@ fn normalize_live_message(
     })
 }
 
+#[cfg(test)]
 async fn persist_and_queue_whatsapp_statuses(
     executor: &DbExecutor,
     _client: &Arc<whatsapp_rust::Client>,
@@ -10089,6 +10091,7 @@ fn audio_sticker_parts(
     Some((sticker, audio.as_ref()))
 }
 
+#[cfg(test)]
 async fn persist_and_queue_whatsapp_batch(
     executor: &DbExecutor,
     client: &Arc<whatsapp_rust::Client>,
@@ -10118,6 +10121,7 @@ enum GuardedInboundContext {
     Bot(crate::whatsapp_store::BotDomainContext),
 }
 
+#[cfg(test)]
 async fn persist_and_queue_whatsapp_batch_inner(
     executor: &DbExecutor,
     client: &Arc<whatsapp_rust::Client>,

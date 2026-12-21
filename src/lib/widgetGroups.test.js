@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { changeGroupMember, groupAtPoint, layoutWidgetGroup, parseWidgetGroupContent, resolveWidgetGroupDropTarget, serializeWidgetGroupContent } from './widgetGroups.js';
+import { currentWidgetGroupLayout, changeGroupMember, groupAtPoint, layoutWidgetGroup, parseWidgetGroupContent, resolveWidgetGroupDropTarget, serializeWidgetGroupContent } from './widgetGroups.js';
 
 test('group layout aligns widgets at top-left and wraps rows to the selected width', () => {
   const widgets = [
@@ -56,4 +56,24 @@ test('entering and leaving a group is idempotent', () => {
   const entered = changeGroupMember(group, 'widget-a', true);
   assert.deepEqual(changeGroupMember(entered, 'widget-a', true).memberIds, ['widget-a']);
   assert.deepEqual(changeGroupMember(changeGroupMember(entered, 'widget-a', false), 'widget-a', false).memberIds, []);
+});
+
+test('group expands to contain a wide diagram and wraps its neighboring widget', () => {
+  const layout = layoutWidgetGroup({ groupPosition: { x: 0, y: 0 }, widthRole: '1/6', memberIds: ['diagram', 'neighbor'], widgets: [
+    { id: 'diagram', width: 900, height: 300 }, { id: 'neighbor', width: 100, height: 80 },
+  ] });
+  assert.equal(layout.width, 948);
+  assert.equal(layout.positions.diagram.x, 24);
+  assert.ok(layout.positions.neighbor.y >= layout.positions.diagram.y + 300);
+  assert.ok(layout.height >= layout.positions.neighbor.y + 80);
+});
+
+
+test('failed group save recomputes layout from concurrent group position and membership', () => {
+  const old = [{ id: 'group', widget_type: 'widget_group', position: { x: 0, y: 0 }, content: JSON.stringify({ memberIds: ['a'], widthRole: '1/6' }) }, { id: 'a', width: 100, height: 100 }];
+  const moved = [{ ...old[0], position: { x: 500, y: 300 }, content: JSON.stringify({ memberIds: ['b'], widthRole: '1/6' }) }, old[1], { id: 'b', width: 900, height: 100 }];
+  const layout = currentWidgetGroupLayout('group', moved, group => parseWidgetGroupContent(group.content));
+  assert.deepEqual(layout.positions.b, { x: 524, y: 376 });
+  assert.equal(layout.positions.a, undefined);
+  assert.equal(layout.width, 948);
 });

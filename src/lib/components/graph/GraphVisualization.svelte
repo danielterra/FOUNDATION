@@ -122,11 +122,12 @@
 		const viewWidth = Math.max(1, maxX - minX);
 		const viewHeight = Math.max(1, maxY - minY);
 		intrinsicBounds = { minX, minY, viewWidth, viewHeight };
-		const naturalHeight = Math.max(180, width * viewHeight / viewWidth);
+		const naturalHeight = Math.max(180, viewHeight);
 		 svgSelection
 			.attr('viewBox', `${minX} ${minY} ${viewWidth} ${viewHeight}`)
-			.attr('width', width)
+			.attr('width', viewWidth)
 			.attr('height', naturalHeight);
+		svg.style.width = `${viewWidth}px`;
 		height = naturalHeight;
 	}
 
@@ -244,7 +245,7 @@
 				g.attr('transform', event.transform);
 			});
 
-		svgSelection.call(zoomBehavior);
+		if (!fitContent) svgSelection.call(zoomBehavior);
 
 		// Click on background to clear focus
 		svgSelection.on('click', (event) => {
@@ -776,6 +777,7 @@
 	}
 
 	svg.fit-content {
+		max-width: none;
 		height: auto;
 		min-height: 180px;
 	}

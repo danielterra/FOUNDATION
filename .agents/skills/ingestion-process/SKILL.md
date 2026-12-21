@@ -7,16 +7,18 @@ description: "Implement and validate durable Foundation imports, message process
 
 Use for import, message/email processing, WhatsApp, media, queues, or ingestion-progress work.
 
+When ingestion work implements a Foundation Feature/User Story, follow `.agents/skills/product-govern/SKILL.md` for AC implementation statuses and primary-agent final validation/status ownership. RAW, queue, session, and execution statuses describe runtime processing only; read their allowed values from their live class schemas and do not use them as product-status evidence.
+
 ## Processing model
 
 ### Extraction and RAW preservation
 - ALWAYS keep extraction independent from interpretation and AI ingestion: durably preserve received RAW events first, then process them asynchronously; downstream backlog or failure must not block or roll back source import.
 - ALWAYS process RAW events idempotently from their own authoritative pending/processed state: a background loop selects one pending event of a supported type at a time, processes it, then repeats. Preserve unknown types pending and process them retroactively when support is added; do not introduce redundant parallel processing-control state. This rule concerns RAW interpretation, not the separate AI-ingestion batching policy.
 - ALWAYS preserve received content and provenance when interpretation is uncertain; defer unresolved processing internally instead of prompting the user or discarding the content.
-- ALWAYS keep raw WhatsApp protobuf available only for internal preservation and reprocessing; NEVER expose it as a visible chat attachment.
+- For the approved WhatsApp Data Sync path, persist each structurally decoded event as structured data in a database `RawDataRecord`; do not stage transport bytes in files or expose transport payloads as chat attachments.
 
 ### AI interpretation and ontology writes
-- ALWAYS send received content through an ontology-aware AI agent for structuring and persistence; use deterministic checks for identity, deduplication, and safe execution, not to bypass semantic memory.
+- When semantic AI ingestion is required after Data Sync transformation, use an ontology-aware AI agent for semantic structuring and persistence; deterministic Data Sync transformations do not require AI. Use deterministic checks for identity, deduplication, and safe execution.
 - ALWAYS use the Ontologist or an equivalent ontology-aware agent to record all relevant facts consistently and evolve classes/properties when needed; do not reduce ingestion to summaries that omit facts.
 - ALWAYS model ingestion around the received content as the primary payload; treat email, WhatsApp, and other origins as provenance/context metadata rather than the content being ingested.
 - ALWAYS group ingestion context by source conversation: one ingestion session per email thread or messaging conversation, so the agent can connect facts across messages before persisting them.
@@ -27,7 +29,7 @@ Use for import, message/email processing, WhatsApp, media, queues, or ingestion-
 - ALWAYS preserve and structure useful time-bound information from newsletters, alerts, forecasts, and dated reports with its period, place, units, attribution, and provenance; never classify it as irrelevant solely because it expires.
 
 ### Idempotence, batching, and throughput
-- ALWAYS design ingestion for sustained high volume with idempotent processing, durable state, recovery, minimal repeated work, and measurable throughput/latency; use batch automations for large payloads when the AI agent judges them beneficial, without arbitrary thresholds.
+- ALWAYS design ingestion for sustained high volume with idempotent processing, durable state, recovery, minimal repeated work, and measurable throughput/latency. For a later semantic AI ingestion stage, batch content when beneficial without arbitrary thresholds; Data Sync still transforms one RAW per Automation execution.
 - ALWAYS process ingestion asynchronously through a durable queue; never block the UI, email/message synchronization, or unrelated conversations while an ingestion session is waiting, batching, or being processed.
 - ALWAYS run ingestion as a non-blocking continuous background queue across all channels; select the conversation/thread with the newest unprocessed content, then batch and process every unprocessed item in that conversation together before selecting the next conversation.
 - ALWAYS debounce message bursts per conversation/thread and process them as a batch rather than invoking the agent once per message; persist a per-session processed-through cursor/watermark so the agent receives only new content while retaining conversation context.
@@ -55,7 +57,9 @@ Use for import, message/email processing, WhatsApp, media, queues, or ingestion-
 - ALWAYS provide a real content-extraction path for every WhatsApp media type; asynchronously extract document text, inspect images, transcribe audio, and interpret video before marking ingestion complete, then save the resulting facts and relationships in the ontology while preserving the original file and message/conversation context.
 - ALWAYS persist per-message WhatsApp media retry attempts and next eligibility; retryable failures remain pending across restarts, use bounded exponential backoff, and are retried by one sequential worker without a request storm or an artificial completion deadline. Count in-flight, pending, terminal, and downloaded media separately from cumulative failure events.
 
-## WhatsApp data model and identity
+## Legacy WhatsApp data model and identity
+
+The rules in this section describe existing WhatsApp-specific behavior to inventory during migration and removal; they are not the target architecture or proof of implementation. Consult the live Feature, User Stories and acceptance criteria for the approved generic conversation and message domain. Preserve verified user outcomes while replacing legacy paths; do not add new dependencies on legacy WhatsApp-specific properties.
 
 - ALWAYS persist one canonical message-to-conversation relation per WhatsApp message; derive conversation-to-messages collections with queries and NEVER materialize inverse relation triples.
 - ALWAYS represent a WhatsApp message sender as an ontology reference to a `foundation:Person`; keep WhatsApp JIDs/LIDs only as source identifiers on the person, never as the sender's displayed value.
@@ -93,6 +97,14 @@ Use for import, message/email processing, WhatsApp, media, queues, or ingestion-
 - ALWAYS validate ingestion with unit tests and representative real-content fixtures against expected ontology facts, using explicit tolerances for extracted numeric/date values; run provider-backed evaluations with the least-cost suitable model available to the configured account.
 - ALWAYS show the user concrete ontology entities and useful facts created from WhatsApp conversation ingestion after processing, with their source conversations for inspection.
 
-## V22.1 external ingestion
+## Data Sync transformation standard
 
-For new adapters, submit durable RAW after authentication, transport and decoding. Data Sync owns transformation and graph writes; semantic AI ingestion remains separate. See [parity baseline](../../../docs/v22-1-ingestion-parity.md) for legacy paths and planned migration.
+- The DataSource identifies the source and configures the transformation Automation. For WhatsApp, the integrated library is the transport mechanism and each authenticated account has its own DataSource; preserve account provenance on every structured event.
+- After durable admission, Data Sync selects each eligible RawDataRecord and invokes the configured Automation directly once for that item. Do not introduce a selector Automation or a parallel transformation queue. Internal reads may batch for efficiency without changing the per-item execution contract.
+- Let each DataSource configure the path to an external identity within the structured item when the source does not provide a top-level identifier. Scope identity and idempotence to the source; preserve the item and report a specific failure when its configured identity is missing rather than inventing one.
+- Preserve successfully admitted items when extraction is partial, and report the run as partial or failed. Never treat a partial, empty, or failed extraction as a complete catalog or use it to infer removals. Transform admitted items independently when safe.
+- For sources whose contract reconciles a catalog, run any absence-based sweep only for that source after a complete, non-empty extraction and confirmed successful transformation of every item belonging to that extraction. Track membership and completion reliably, including reused records; do not infer completeness from extraction counters alone.
+- Preserve retryable failures or missing dependencies as pending with a specific reason. Record each item's next attempt and apply bounded exponential backoff; select eligible items before applying the batch limit, so waiting items cannot block others. Resume due attempts after restart and keep processing idempotent. Unsupported or permanent failures require distinct handling; do not mark them successfully transformed.
+- This is the approved target architecture, not evidence that the active implementation or its acceptance criteria are complete. Consult the live Feature, User Stories and acceptance criteria for current scope and status. Semantic AI ingestion remains a separate later stage.
+
+For historical adapter coverage and migration context, see the [parity baseline](../../../docs/v22-1-ingestion-parity.md).

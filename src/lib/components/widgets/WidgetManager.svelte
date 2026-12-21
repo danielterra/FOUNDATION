@@ -1,4 +1,5 @@
 <script>
+  import { planDiagramReflow, createPositionWriter, groupedSourceId, persistReflow } from '#lib/diagramCollision.js';
   import { onMount, onDestroy, tick, setContext, untrack } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
@@ -31,7 +32,7 @@
   import { restoreRemovedWidget } from '#lib/widgetRemoval';
   import { resolveEntityIris, watchEntityResolutions } from '#lib/ontologyReadRequests';
   import { canvasElementId, canvasElementSizes, fitCameraToWidgets, getCanvasZoomShortcutAction, MAX_CANVAS_SCALE, MIN_CANVAS_SCALE, restoreCameraZoom } from '#lib/utils/canvasCamera.js';
-  import { changeGroupMember, layoutWidgetGroup, parseWidgetGroupContent, resolveWidgetGroupDropTarget, serializeWidgetGroupContent, widgetGroupWidth, WIDGET_GROUP_WIDTH_ROLES } from '#lib/widgetGroups.js';
+  import { changeGroupMember, layoutWidgetGroup, currentWidgetGroupLayout, parseWidgetGroupContent, resolveWidgetGroupDropTarget, serializeWidgetGroupContent, widgetGroupWidth, WIDGET_GROUP_WIDTH_ROLES } from '#lib/widgetGroups.js';
 
   let { activeBlackboardIri = null, activeConversationIri = null } = $props();
 
@@ -422,7 +423,7 @@
       const group = widgets.find((widget) => widget.id === draggedGroupId);
       if (group) {
         const settings = widgetGroupSettings(group);
-        const layout = layoutWidgetGroup({ groupPosition: group.position, widthRole: settings.widthRole, memberIds: settings.memberIds, widgets });
+        const layout = layoutWidgetGroup({ groupPosition: group.position, widthRole: settings.widthRole, memberIds: settings.memberIds, widgets: measuredGroupWidgets() });
         groupLayouts = { ...groupLayouts, [group.id]: layout };
       }
       return;
@@ -471,6 +472,11 @@
     dragOrigin = null;
   }
 
+  const writeWidgetPosition = createPositionWriter(
+    (widgetId, position) => invoke('widget_blackboard__update_widget_position', { widgetId, position }),
+    widgetId => widgets.find(widget => widget.id === widgetId)?.position,
+  );
+
   function moveWidget(widgetId, position, snapPosition = true) {
     const grid = parseFloat(getComputedStyle(canvasElement).getPropertyValue('--size-hud-grid')) || 24;
     const snap = value => Math.round(value / grid) * grid;
@@ -506,9 +512,111 @@
     widgets = widgets.map(w => moved.has(w.id) ? { ...w, position: positions.get(w.id) } : w);
     for (const id of moved) {
       if (widgets.find(widget => widget.id === id)?.is_transient) continue;
-      invoke('widget_blackboard__update_widget_position', { widgetId: id, position: positions.get(id) })
+      writeWidgetPosition(id, positions.get(id))
         .catch(error => console.error('Failed to update widget position:', error));
     }
+  }
+
+  let diagramReflowBusy = false;
+  let diagramReflowBoard = null;
+  $effect(() => {
+    const board = activeBlackboardIri;
+    if (board !== diagramReflowBoard) {
+      diagramReflowBoard = board;
+      pendingDiagramReflows.clear();
+      clearTimeout(diagramReflowTimer);
+    }
+  });
+  const pendingDiagramReflows = new Set();
+  let diagramReflowTimer;
+  function scheduleDiagramReflow(id) {
+    if (!id || managerDestroyed) return;
+    pendingDiagramReflows.add(id);
+    clearTimeout(diagramReflowTimer);
+    diagramReflowTimer = setTimeout(flushDiagramReflows, 200);
+  }
+  function flushDiagramReflows() {
+    if (diagramReflowBusy || draggedWidget || draggedGroupId) {
+      diagramReflowTimer = setTimeout(flushDiagramReflows, 200);
+      return;
+    }
+    const id = pendingDiagramReflows.values().next().value;
+    if (id) { pendingDiagramReflows.delete(id); void resolveDiagramGrowth(id); }
+  }
+  // @story foundation:UserStory_1797077399942
+  // @ac foundation:AcceptanceCriterion_1797077408308
+  // @ac foundation:AcceptanceCriterion_1797077408318
+  async function resolveDiagramGrowth(widgetId) {
+    if (diagramReflowBusy || draggedWidget || draggedGroupId || managerDestroyed) return;
+    const reflowBoard = activeBlackboardIri;
+    diagramReflowBusy = true;
+    try {
+    const source = widgets.find(w => w.id === widgetId);
+    if (!source) return;
+    const grid = parseFloat(getComputedStyle(canvasElement).getPropertyValue('--size-hud-grid')) || 24;
+    const sourceGroup = widgetGroups.find(group => widgetGroupSettings(group).memberIds.includes(widgetId));
+    if (sourceGroup) {
+      if (!await reflowWidgetGroup(sourceGroup.id)) return;
+      if (managerDestroyed || reflowBoard !== activeBlackboardIri) return;
+    }
+    const memberToGroup = new Map();
+    const groups = widgetGroups.map(group => {
+      const ids = widgetGroupSettings(group).memberIds;
+      ids.forEach(id => memberToGroup.set(id, group.id));
+      const layout = groupLayouts[group.id];
+      const members = widgets.filter(w => ids.includes(w.id));
+      let right = group.position.x + (layout?.width ?? 0), bottom = group.position.y + (layout?.height ?? 0);
+      for (const member of members) {
+        const el = canvasElement.querySelector(`[data-widget-id="${CSS.escape(member.id)}"]`);
+        if (el) { right = Math.max(right, member.position.x + el.offsetWidth); bottom = Math.max(bottom, member.position.y + el.offsetHeight); }
+      }
+      return { id: group.id, ...group.position, width: right - group.position.x, height: bottom - group.position.y };
+    });
+    const singles = widgets.filter(w => w.widget_type !== 'widget_group' && !memberToGroup.has(w.id) && w.window_state !== 'minimized').flatMap(w => {
+      const el = canvasElement.querySelector(`[data-widget-id="${CSS.escape(w.id)}"]`);
+      return el ? [{ id: w.id, ...w.position, width: el.offsetWidth, height: el.offsetHeight }] : [];
+    });
+    const rectangles = [...groups, ...singles];
+    const sourceId = groupedSourceId(widgetId, widgetGroups.map(group => ({ id: group.id, memberIds: widgetGroupSettings(group).memberIds })));
+    const changes = planDiagramReflow(rectangles, sourceId, grid);
+    if (!changes.size || managerDestroyed || reflowBoard !== activeBlackboardIri) return;
+    const before = {}, after = {};
+    for (const [id, position] of changes) {
+      const item = widgets.find(w => w.id === id);
+      if (!item) continue;
+      const dx = position.x - item.position.x, dy = position.y - item.position.y;
+      const group = widgetGroups.find(g => g.id === id);
+      const ids = group ? [id, ...widgetGroupSettings(group).memberIds] : [id];
+      for (const childId of ids) {
+        const child = widgets.find(w => w.id === childId);
+        if (!child) continue;
+        before[childId] = { ...child.position };
+        after[childId] = { x: child.position.x + dx, y: child.position.y + dy };
+      }
+    }
+    widgets = widgets.map(w => after[w.id] ? { ...w, position: after[w.id] } : w);
+    await persistWidgetGroupPositions(sourceId, after, before);
+    } finally { diagramReflowBusy = false; if (pendingDiagramReflows.size) scheduleDiagramReflow(pendingDiagramReflows.values().next().value); }
+  }
+
+  function observeDiagramSize(element) {
+    let previous = null, timer;
+    function inspect() {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (!element.classList.contains('diagram-natural')) return;
+        const ready = element.querySelector('.svelte-flow__nodes .svelte-flow__node, .diagram-content svg, svg.fit-content, .relationship-full svg');
+        if (!ready || element.querySelector('.loading')) return;
+        const size = { width: element.offsetWidth, height: element.offsetHeight };
+        if (size.width && size.height && (!previous || size.width > previous.width || size.height > previous.height)) scheduleDiagramReflow(element.dataset.widgetId);
+        previous = size;
+      }, 350);
+    }
+    const observer = new ResizeObserver(inspect);
+    const mutation = new MutationObserver(inspect);
+    observer.observe(element);
+    mutation.observe(element, { childList: true, subtree: true });
+    return { destroy() { clearTimeout(timer); observer.disconnect(); mutation.disconnect(); } };
   }
 
   function widgetGroupSettings(group) {
@@ -533,42 +641,42 @@
   }
 
   async function persistWidgetGroupPositions(groupId, positions, rollbackPositions = null) {
-    const entries = Object.entries(positions);
-    try {
-      await Promise.all(entries.map(([widgetId, position]) =>
-        invoke('widget_blackboard__update_widget_position', { widgetId, position })
-      ));
-      return true;
-    } catch (error) {
-      if (rollbackPositions) {
-        widgets = widgets.map((widget) => rollbackPositions[widget.id]
-          ? { ...widget, position: { ...rollbackPositions[widget.id] } }
-          : widget);
-        const rollbackResults = await Promise.allSettled(Object.entries(rollbackPositions).map(([widgetId, position]) =>
-          invoke('widget_blackboard__update_widget_position', { widgetId, position })
-        ));
-        const rollbackFailed = rollbackResults.some((result) => result.status === 'rejected');
-        widgetAnnouncement = rollbackFailed
-          ? 'Não foi possível salvar o layout do grupo. Algumas posições podem precisar ser conferidas ao recarregar a lousa.'
-          : 'Não foi possível salvar o layout do grupo. As posições anteriores foram restauradas.';
-      } else {
-        widgetAnnouncement = 'Não foi possível salvar o layout do grupo. Tente novamente.';
+    const reconcile = () => {
+      const restore = {};
+      for (const [id, prior] of Object.entries(rollbackPositions ?? {})) {
+        const current = widgets.find(widget => widget.id === id)?.position;
+        const attempted = positions[id];
+        if (!current || !attempted) continue;
+        restore[id] = current.x === attempted.x && current.y === attempted.y ? prior : { ...current };
       }
-      console.error('Failed to persist widget group positions:', error);
-      return false;
-    }
+      widgets = widgets.map(widget => restore[widget.id] ? { ...widget, position: { ...restore[widget.id] } } : widget);
+      return restore;
+    };
+    const result = await persistReflow(positions, rollbackPositions ?? {}, writeWidgetPosition, reconcile);
+    if (result.ok) return true;
+    widgetAnnouncement = result.rollbackFailed
+      ? 'Não foi possível salvar o layout do grupo. Algumas posições podem precisar ser conferidas ao recarregar a lousa.'
+      : 'Não foi possível salvar o layout do grupo. As posições foram reconciliadas.';
+    return false;
   }
 
   // @story foundation:UserStory_1797077399942
   // @ac foundation:AcceptanceCriterion_1797077408308
   // @ac foundation:AcceptanceCriterion_1797077408318
+  function measuredGroupWidgets() {
+    return widgets.map(widget => {
+      const element = canvasElement?.querySelector(`[data-widget-id="${CSS.escape(widget.id)}"]`);
+      return element ? { ...widget, width: element.offsetWidth || widget.width, height: element.offsetHeight || widget.height } : widget;
+    });
+  }
+
   async function reflowWidgetGroup(groupId, persist = true) {
     const group = widgets.find((widget) => widget.id === groupId && widget.widget_type === 'widget_group');
     if (!group) return;
     const previousWidgets = widgets;
-    const previousLayout = groupLayouts[groupId];
     const settings = widgetGroupSettings(group);
-    const layout = layoutWidgetGroup({ groupPosition: group.position, widthRole: settings.widthRole, memberIds: settings.memberIds, widgets });
+    const measuredWidgets = measuredGroupWidgets();
+    const layout = layoutWidgetGroup({ groupPosition: group.position, widthRole: settings.widthRole, memberIds: settings.memberIds, widgets: measuredWidgets });
     groupLayouts = { ...groupLayouts, [groupId]: layout };
     const changed = [];
     widgets = widgets.map((widget) => {
@@ -583,8 +691,9 @@
       }));
       const persisted = await persistWidgetGroupPositions(groupId, Object.fromEntries(changed), previousPositions);
       if (!persisted) {
+        const currentLayout = currentWidgetGroupLayout(groupId, measuredGroupWidgets(), widgetGroupSettings);
         groupLayouts = { ...groupLayouts };
-        if (previousLayout) groupLayouts[groupId] = previousLayout;
+        if (currentLayout) groupLayouts[groupId] = currentLayout;
         else delete groupLayouts[groupId];
       }
       return persisted;
@@ -1111,6 +1220,8 @@
 
   function cleanupWidgetManager() {
     managerDestroyed = true;
+    clearTimeout(diagramReflowTimer);
+    pendingDiagramReflows.clear();
     window.removeEventListener('foundation:show-open-widgets-sidebar', showOpenWidgetsSidebar);
     if (migrationRefreshTimer !== null) clearTimeout(migrationRefreshTimer);
     migrationRefreshTimer = null;
@@ -1219,6 +1330,8 @@
 {#each widgets.filter(w => w.window_state !== 'minimized' && w.widget_type !== 'widget_group') as widget (widget.id)}
   <div
     class="widget-container"
+    class:diagram-natural={['automation', 'mermaid', 'graph', 'relationship_diagram'].includes(widget.widget_type)}
+    use:observeDiagramSize
     data-widget-id={widget.id}
     data-width-role={widget.default_width_role}
     class:dragging={draggedWidget?.id === widget.id}
@@ -1236,13 +1349,13 @@
     out:fly={{ x: -viewportWidth, duration: reducedMotion ? 0 : WIDGET_FLY_DURATION, opacity: 1, easing: cubicIn }}
   >
     {#if widget.widget_type === 'relationship_diagram'}
-      <WidgetContainer title={widget.title} icon="account_tree" canCopyId={false} canOpenInspector={false} closePlacement="start" windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)}>
+      <WidgetContainer naturalSize title={widget.title} icon="account_tree" canCopyId={false} canOpenInspector={false} closePlacement="start" windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)}>
         <RelationshipDiagram architecture={widget.architecture} title={widget.title} />
       </WidgetContainer>
     {:else if widget.widget_type === 'inspector'}
       <InspectorWidget entityId={widget.entity_id} widgetId={widget.id} refreshKey={widget.refreshKey ?? 0} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} onOpenEntityInspector={openReferencedEntity} onOpenEntityWidget={openEntityOnCurrentBlackboard} conversationIri={activeConversationIri} />
     {:else if widget.widget_type === 'mermaid'}
-      <MermaidWidget widgetId={widget.id} entityId={widget.entity_id} viewportHeight={widget.height} conversationIri={activeConversationIri} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
+      <MermaidWidget widgetId={widget.id} entityId={widget.entity_id} conversationIri={activeConversationIri} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
     {:else if widget.widget_type === 'software_feature'}
       <SemanticJsonRenderWidget widgetId={widget.id} entityId={widget.entity_id} specTemplateIri="foundation:JsonRenderSpec_SoftwareFeature" conversationIri={activeConversationIri}
         windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
@@ -1419,6 +1532,8 @@
   .widget-container[data-width-role="4/6"] { width: min(var(--size-widget-width-4-6), var(--size-widget-max-width)); }
   .widget-container[data-width-role="5/6"] { width: min(var(--size-widget-width-5-6), var(--size-widget-max-width)); }
   .widget-container[data-width-role="6/6"] { width: min(var(--size-widget-width-6-6), var(--size-widget-max-width)); }
+
+  .widget-container.diagram-natural { width: max-content; min-width: 600px; }
 
   @media (prefers-reduced-motion: reduce) {
     .widget-container {

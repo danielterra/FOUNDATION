@@ -46,6 +46,7 @@ tauri-plugin-dialog = "2"
 tauri-plugin-dev-invoke = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+vcard-rs = { version = "=0.6.1", default-features = false, features = ["parser", "quoted-printable"] }
 unicode-normalization = "0.1"
 rusqlite = { version = "0.43", features = ["bundled"] }
 dirs = "7.0"

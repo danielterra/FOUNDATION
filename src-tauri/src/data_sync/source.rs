@@ -48,6 +48,7 @@ pub struct CreateDataSourceParams {
     pub sync_schedule: String,
     pub target_endpoint: String,
     pub item_path: String,
+    pub external_id_path: Option<String>,
     pub label: String,
     /// Optional Rhai script for the transform automation's CodeTask.
     /// When provided, a transform Automation is created and linked via
@@ -70,13 +71,22 @@ pub async fn ensure_integrated_library_data_source(
     .await
 }
 
-/// Provision the account-scoped WhatsApp DataSource. No transform Automation is
-/// linked here; transformation is configured separately on the DataSource.
+/// Provision the account-scoped WhatsApp DataSource with the canonical
+/// per-item Data Sync transform triggered after each durable event.
 pub async fn ensure_whatsapp_data_source(
     executor: &DbExecutor,
     authenticated_account_key: &str,
 ) -> Result<String, String> {
-    ensure_integrated_library_data_source(executor, "whatsapp", authenticated_account_key).await
+    crate::data_sync::integrated_library::ensure_data_source_with_transform(
+        executor,
+        "whatsapp",
+        authenticated_account_key,
+        Some(crate::data_sync::integrated_library::IntegratedTransformConfig {
+            automation_iri: "foundation:Automation_1797820381567".into(),
+            trigger_mode: TRANSFORM_TRIGGER_AFTER_EVENT.into(),
+        }),
+    )
+    .await
 }
 
 pub(crate) fn integrated_library_data_source_iri(source_namespace: &str, source_key: &str) -> String {
@@ -107,6 +117,7 @@ pub async fn create_data_source(
     let sched_clone = params.sync_schedule.clone();
     let endpoint_clone = params.target_endpoint.clone();
     let item_path_clone = params.item_path.clone();
+    let external_id_path_clone = params.external_id_path.clone();
 
     executor
         .write(move |conn| {
@@ -186,6 +197,11 @@ pub async fn create_data_source(
                     "data_sync",
                 )
                 .map_err(|e| format!("itemPath: {}", e))?;
+            }
+
+            if let Some(path) = external_id_path_clone.filter(|path| !path.trim().is_empty()) {
+                ind.add_property(conn, "foundation:dataSourceExternalIdPath", vec![str_lit(path)], "data_sync")
+                    .map_err(|e| format!("dataSourceExternalIdPath: {}", e))?;
             }
 
             ind.add_property(
@@ -782,6 +798,7 @@ pub struct DataSourceConfig {
     pub sync_schedule: String,
     pub target_endpoint: String,
     pub item_path: String,
+    pub external_id_path: Option<String>,
     pub base_url: String,
     pub cred_iri: Option<String>,
     pub transform_automation_iri: Option<String>,
@@ -851,6 +868,9 @@ pub async fn load_data_source_config(
             let item_path = crate::owl::get_literal_property(conn, &ds_iri, "foundation:itemPath")
                 .map_err(|e| e.to_string())?
                 .unwrap_or_default();
+            let external_id_path = crate::owl::get_literal_property(
+                conn, &ds_iri, "foundation:dataSourceExternalIdPath",
+            ).map_err(|e| e.to_string())?;
 
             let base_url = match connector_iri.as_deref() {
                 Some(connector_iri) => {
@@ -882,6 +902,7 @@ pub async fn load_data_source_config(
                 sync_schedule,
                 target_endpoint,
                 item_path,
+                external_id_path,
                 base_url,
                 cred_iri,
                 transform_automation_iri,

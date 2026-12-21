@@ -1109,6 +1109,13 @@ Example — find all active Tasks whose due date is before this Project's deadli
                     schema: None,
                 },
                 Parameter {
+                    name: "external_id_path".to_string(),
+                    param_type: "string".to_string(),
+                    description: "Optional dot-separated path to each item's stable external identity (e.g. 'server.name'). If configured, missing or invalid values are reported and are not replaced by a guessed identity.".to_string(),
+                    required: false,
+                    schema: None,
+                },
+                Parameter {
                     name: "transform_script".to_string(),
                     param_type: "string".to_string(),
                     description: "Optional Rhai script for the transform automation's CodeTask. When provided, a transform Automation (StartEvent → CodeTask → EndEvent) is created and linked via foundation:transformAutomation on the DataSource. The script runs inside the Rhai engine with the mcp(), parse_json(), to_json(), log() and other helpers available.".to_string(),
@@ -1214,6 +1221,19 @@ Example — find all active Tasks whose due date is before this Project's deadli
                     })),
                 },
             ],
+        },
+
+        ToolTemplate {
+            name: "datasync_finalize_run".to_string(),
+            array_mode: false,
+            description: "Finalize a complete, fully transformed DataSync run using only its saved, source-authorized catalog policy. Returns not_ready, already_finalized, or finalized. No effect if prerequisites are unmet.".to_string(),
+            parameters: vec![Parameter {
+                name: "sync_run_iri".to_string(),
+                param_type: "string".to_string(),
+                description: "IRI of the SyncRun to finalize.".to_string(),
+                required: true,
+                schema: None,
+            }],
         },
 
         ToolTemplate {

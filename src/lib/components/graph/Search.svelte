@@ -20,7 +20,6 @@
 	let inputElement = $state();
 	let debounceTimer;
 	let blurTimer = null;
-	let resultSelectionPending = false;
 	let resultOpenError = $state(null);
 
 	let activeClassFilter = $state(null);
@@ -29,8 +28,11 @@
 	let classResults = $state([]);
 	let classSelectedIndex = $state(-1);
 	let classDebounceTimer;
+	let searchRevision = 0;
+	let classRevision = 0;
 
 	export function open() {
+		resultOpenError = null;
 		isOpen = true;
 		setTimeout(focusSearchInput, 0);
 	}
@@ -40,6 +42,11 @@
 	}
 
 	export function close() {
+		searchRevision++;
+		classRevision++;
+		clearTimeout(debounceTimer);
+		clearTimeout(classDebounceTimer);
+		isSearching = false;
 		if (blurTimer !== null) {
 			clearTimeout(blurTimer);
 			blurTimer = null;
@@ -58,15 +65,18 @@
 	}
 
 	async function fetchClasses(query) {
+		const revision = ++classRevision;
 		try {
 			const json = await invoke('owl__search_entities', {
 				query: query.trim(),
 				limit: 50,
 				typeIri: 'owl:Class'
 			});
+			if (!isOpen || revision !== classRevision) return;
 			classResults = JSON.parse(json);
 			classSelectedIndex = classResults.length > 0 ? 0 : -1;
 		} catch (err) {
+			if (!isOpen || revision !== classRevision) return;
 			console.error('Class search failed:', err);
 			classResults = [];
 			classSelectedIndex = -1;
@@ -74,6 +84,7 @@
 	}
 
 	async function performSearch(query) {
+		const revision = ++searchRevision;
 		const trimmed = query.trim();
 		if (!activeClassFilter && trimmed.length < 2) {
 			searchResults = [];
@@ -92,21 +103,25 @@
 				args.typeIri = activeClassFilter.iri;
 			}
 			const resultsJson = await invoke('owl__search_entities', args);
+			if (!isOpen || revision !== searchRevision) return;
 			const results = JSON.parse(resultsJson);
 			searchResults = results;
 			showResults = results.length > 0;
 			selectedIndex = results.length > 0 ? 0 : -1;
 		} catch (err) {
+			if (!isOpen || revision !== searchRevision) return;
 			console.error('Search failed:', err);
 			searchResults = [];
 			showResults = false;
 			selectedIndex = -1;
 		} finally {
-			isSearching = false;
+			if (revision === searchRevision) isSearching = false;
 		}
 	}
 
 	function handleInput() {
+		searchRevision++;
+		classRevision++;
 		resultOpenError = null;
 		if (debounceTimer) clearTimeout(debounceTimer);
 		if (classDebounceTimer) clearTimeout(classDebounceTimer);
@@ -114,6 +129,7 @@
 		const isClassTrigger = searchQuery.startsWith('@');
 
 		if (isClassTrigger && !activeClassFilter) {
+			isSearching = false;
 			classQuery = searchQuery.slice(1);
 			showClassAutocomplete = true;
 			showResults = false;
@@ -140,6 +156,7 @@
 	}
 
 	function selectClass(cls) {
+		classRevision++;
 		activeClassFilter = { iri: cls.id, label: cls.label, icon: cls.icon ?? null };
 		searchQuery = '';
 		showClassAutocomplete = false;
@@ -159,22 +176,16 @@
 			close();
 			return;
 		}
-		resultSelectionPending = true;
-		resultOpenError = null;
+		close();
 		try {
 			const opened = await onSelectResult(result.id, result.label);
 			if (opened === false) {
 				resultOpenError = 'Não foi possível abrir esta entidade. Verifique a conexão e tente novamente.';
-				focusSearchInput();
 				return;
 			}
-			close();
 		} catch (error) {
 			console.error('Failed to open search result:', error);
 			resultOpenError = 'Não foi possível abrir esta entidade. Verifique a conexão e tente novamente.';
-			focusSearchInput();
-		} finally {
-			resultSelectionPending = false;
 		}
 	}
 
@@ -289,11 +300,10 @@
 
 	function closeSearchAfterBlur() {
 		blurTimer = null;
-		if (!resultSelectionPending) close();
+		close();
 	}
 
 	function handleBlur() {
-		if (resultSelectionPending) return;
 		if (blurTimer !== null) clearTimeout(blurTimer);
 		blurTimer = setTimeout(closeSearchAfterBlur, 200);
 	}
@@ -335,6 +345,13 @@
 
 	onDestroy(cleanupSearch);
 </script>
+
+{#if resultOpenError && !isOpen}
+	<div role="alert" style="position: fixed; bottom: 1rem; right: 1rem; z-index: 9999; padding: 1rem; background: var(--color-background, #111); color: var(--color-foreground, white);">
+		{resultOpenError}
+		<button onclick={() => resultOpenError = null} aria-label="Fechar aviso">×</button>
+	</div>
+{/if}
 
 {#if isOpen}
 	<div class="search-overlay" role="presentation" transition:fade={{ duration: 200 }}>

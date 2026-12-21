@@ -11,6 +11,27 @@ pub const TRANSFORM_TRIGGER_AFTER_EVENT: &str = "after_event";
 pub const TRANSFORM_TRIGGER_AFTER_EXTRACT: &str = "after_extract";
 pub const TRANSFORM_TRIGGER_MANUAL: &str = "manual";
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntegratedTransformConfig {
+    pub automation_iri: String,
+    pub trigger_mode: String,
+}
+
+impl IntegratedTransformConfig {
+    fn validate(&self) -> Result<(), String> {
+        if self.automation_iri.trim().is_empty() {
+            return Err("Integrated library transform Automation is missing".into());
+        }
+        if !matches!(
+            self.trigger_mode.as_str(),
+            TRANSFORM_TRIGGER_AFTER_EVENT | TRANSFORM_TRIGGER_AFTER_EXTRACT | TRANSFORM_TRIGGER_MANUAL
+        ) {
+            return Err("Integrated library transform trigger mode is unsupported".into());
+        }
+        Ok(())
+    }
+}
+
 fn str_lit(value: impl Into<String>) -> Object {
     Object::Literal {
         value: value.into(),
@@ -139,10 +160,24 @@ pub async fn ensure_data_source(
     source_namespace: &str,
     source_key: &str,
 ) -> Result<String, String> {
+    ensure_data_source_with_transform(executor, source_namespace, source_key, None).await
+}
+
+/// Ensure an account-scoped integrated-library source and atomically apply its
+/// configured transformation when one is supplied. Existing explicit source
+/// configuration is preserved; only the legacy manual/no-automation default
+/// is upgraded to the caller's configured behavior.
+pub async fn ensure_data_source_with_transform(
+    executor: &DbExecutor,
+    source_namespace: &str,
+    source_key: &str,
+    transform: Option<IntegratedTransformConfig>,
+) -> Result<String, String> {
     ensure_data_source_schema(executor).await?;
     if source_namespace.trim().is_empty() || source_key.trim().is_empty() {
         return Err("Integrated library DataSource identity is incomplete".into());
     }
+    if let Some(config) = &transform { config.validate()?; }
     let data_source_iri = data_source_iri(source_namespace, source_key);
     let namespace_suffix = data_source_iri
         .strip_prefix("foundation:DataSource_")
@@ -154,6 +189,7 @@ pub async fn ensure_data_source(
     );
     let iri_for_write = data_source_iri.clone();
     let account_for_write = source_key.to_string();
+    let transform_for_write = transform;
     executor
         .write(move |conn| {
             crate::owl::with_transaction(conn, |conn| {
@@ -193,13 +229,7 @@ pub async fn ensure_data_source(
                         ) => (),
                         _ => return Err("Integrated library DataSource account identifier conflict".into()),
                     }
-                    for (property, value) in [
-                        ("foundation:syncNamespace", sync_namespace.clone()),
-                        (
-                            "foundation:transformTriggerMode",
-                            TRANSFORM_TRIGGER_MANUAL.to_string(),
-                        ),
-                    ] {
+                    for (property, value) in [("foundation:syncNamespace", sync_namespace.clone())] {
                         if crate::owl::get_literal_property(conn, &iri_for_write, property)
                             .map_err(|e| e.to_string())?
                             .is_none()
@@ -208,6 +238,27 @@ pub async fn ensure_data_source(
                                 .add_property(conn, property, vec![str_lit(value)], "data_sync")
                                 .map_err(|e| format!("integrated DataSource {property}: {e}"))?;
                         }
+                    }
+                    if let Some(config) = &transform_for_write {
+                        let configured_automation = crate::owl::get_iri_property(
+                            conn, &iri_for_write, "foundation:transformAutomation",
+                        ).map_err(|error| error.to_string())?;
+                        if configured_automation.is_none() {
+                            Individual::new(&iri_for_write)
+                                .add_property(conn, "foundation:transformAutomation", vec![Object::Iri(config.automation_iri.clone())], "data_sync")
+                                .map_err(|error| format!("integrated DataSource transformAutomation: {error}"))?;
+                            let mode = crate::owl::get_literal_property(conn, &iri_for_write, "foundation:transformTriggerMode")
+                                .map_err(|error| error.to_string())?;
+                            if mode.as_deref().unwrap_or(TRANSFORM_TRIGGER_MANUAL) == TRANSFORM_TRIGGER_MANUAL {
+                                crate::owl::replace_all_property_literals(conn, &iri_for_write, "foundation:transformTriggerMode", &[config.trigger_mode.as_str()], "data_sync")
+                                    .map_err(|error| format!("integrated DataSource transformTriggerMode: {error}"))?;
+                            }
+                        }
+                    } else if crate::owl::get_literal_property(conn, &iri_for_write, "foundation:transformTriggerMode")
+                        .map_err(|error| error.to_string())?.is_none() {
+                        Individual::new(&iri_for_write)
+                            .add_property(conn, "foundation:transformTriggerMode", vec![str_lit(TRANSFORM_TRIGGER_MANUAL)], "data_sync")
+                            .map_err(|error| format!("integrated DataSource transformTriggerMode: {error}"))?;
                     }
                     return Ok(iri_for_write);
                 }
@@ -230,10 +281,7 @@ pub async fn ensure_data_source(
                         "foundation:syncNamespace",
                         str_lit(sync_namespace),
                     ),
-                    (
-                        "foundation:transformTriggerMode",
-                        str_lit(TRANSFORM_TRIGGER_MANUAL),
-                    ),
+                    ("foundation:transformTriggerMode", str_lit(transform_for_write.as_ref().map(|value| value.trigger_mode.as_str()).unwrap_or(TRANSFORM_TRIGGER_MANUAL))),
                     (
                         "foundation:transportKind",
                         str_lit(TRANSPORT_INTEGRATED_LIBRARY),
@@ -250,6 +298,16 @@ pub async fn ensure_data_source(
                                 format!("integrated DataSource {property}: {e}")
                             }
                         })?;
+                }
+                if let Some(config) = &transform_for_write {
+                    source
+                        .add_property(
+                            conn,
+                            "foundation:transformAutomation",
+                            vec![Object::Iri(config.automation_iri.clone())],
+                            "data_sync",
+                        )
+                        .map_err(|error| format!("integrated DataSource transformAutomation: {error}"))?;
                 }
                 Ok(iri_for_write)
             })
@@ -486,5 +544,158 @@ mod tests {
             .await
             .unwrap();
         assert!(other_transform.is_none());
+    }
+
+    #[tokio::test]
+    async fn configured_integrated_source_links_transform_per_account_idempotently() {
+        let (_dir, executor) = temp_executor();
+        let config = IntegratedTransformConfig {
+            automation_iri: TEST_AUTOMATION.into(),
+            trigger_mode: TRANSFORM_TRIGGER_AFTER_EVENT.into(),
+        };
+        let first = ensure_data_source_with_transform(
+            &executor, "whatsapp", "synthetic-account-a", Some(config.clone()),
+        ).await.unwrap();
+        let same = ensure_data_source_with_transform(
+            &executor, "whatsapp", "synthetic-account-a", Some(config.clone()),
+        ).await.unwrap();
+        let other = ensure_data_source_with_transform(
+            &executor, "whatsapp", "synthetic-account-b", Some(config),
+        ).await.unwrap();
+        assert_eq!(first, same);
+        assert_ne!(first, other);
+        let values = executor.read(move |conn| {
+            Ok((
+                crate::owl::get_iri_property(conn, &first, "foundation:transformAutomation").map_err(|e| e.to_string())?,
+                crate::owl::get_literal_property(conn, &first, "foundation:transformTriggerMode").map_err(|e| e.to_string())?,
+                crate::owl::get_iri_property(conn, &other, "foundation:transformAutomation").map_err(|e| e.to_string())?,
+                crate::owl::get_literal_property(conn, &other, "foundation:transformTriggerMode").map_err(|e| e.to_string())?,
+            ))
+        }).await.unwrap();
+        assert_eq!(values.0.as_deref(), Some(TEST_AUTOMATION));
+        assert_eq!(values.1.as_deref(), Some(TRANSFORM_TRIGGER_AFTER_EVENT));
+        assert_eq!(values.2.as_deref(), Some(TEST_AUTOMATION));
+        assert_eq!(values.3.as_deref(), Some(TRANSFORM_TRIGGER_AFTER_EVENT));
+    }
+
+    #[tokio::test]
+    async fn configured_source_upgrades_only_legacy_manual_without_automation() {
+        let (_dir, executor) = temp_executor();
+        let source = ensure_data_source(&executor, "whatsapp", "synthetic-account-a")
+            .await
+            .unwrap();
+        let config = IntegratedTransformConfig {
+            automation_iri: TEST_AUTOMATION.into(),
+            trigger_mode: TRANSFORM_TRIGGER_AFTER_EVENT.into(),
+        };
+
+        let first = ensure_data_source_with_transform(
+            &executor,
+            "whatsapp",
+            "synthetic-account-a",
+            Some(config.clone()),
+        )
+        .await
+        .unwrap();
+        let second = ensure_data_source_with_transform(
+            &executor,
+            "whatsapp",
+            "synthetic-account-a",
+            Some(config),
+        )
+        .await
+        .unwrap();
+        let actual = executor
+            .read(move |conn| {
+                Ok((
+                    crate::owl::get_iri_property(conn, &source, "foundation:transformAutomation")
+                        .map_err(|error| error.to_string())?,
+                    crate::owl::get_literal_property(conn, &source, "foundation:transformTriggerMode")
+                        .map_err(|error| error.to_string())?,
+                ))
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(first, second);
+        assert_eq!(actual.0.as_deref(), Some(TEST_AUTOMATION));
+        assert_eq!(actual.1.as_deref(), Some(TRANSFORM_TRIGGER_AFTER_EVENT));
+    }
+
+    #[tokio::test]
+    async fn configured_source_preserves_existing_automation_and_manual_mode() {
+        let (_dir, executor) = temp_executor();
+        let source = ensure_data_source(&executor, "whatsapp", "synthetic-account-a")
+            .await
+            .unwrap();
+        executor
+            .write({
+                let source = source.clone();
+                move |conn| {
+                    Individual::new("foundation:Automation_user_override")
+                        .assert_without_icon(
+                            conn,
+                            "foundation:Automation",
+                            "Explicit fixture Automation",
+                            "integrated_library_fixture",
+                        )
+                        .map_err(|error| error.to_string())?;
+                    Property::new("foundation:transformAutomation")
+                        .assert(
+                            conn,
+                            PropertyType::ObjectProperty,
+                            "Transform Automation",
+                            Some("Explicit fixture configuration."),
+                            &["foundation:DataSource"],
+                            Some("foundation:Automation"),
+                            None,
+                            "integrated_library_fixture",
+                        )
+                        .map_err(|error| error.to_string())?;
+                    Individual::new(&source)
+                        .add_property(
+                            conn,
+                            "foundation:transformAutomation",
+                            vec![Object::Iri("foundation:Automation_user_override".into())],
+                            "integrated_library_fixture",
+                        )
+                        .map_err(|error| error.to_string())?;
+                    Ok(String::new())
+                }
+            })
+            .await
+            .unwrap();
+        let configured = ensure_data_source_with_transform(
+            &executor,
+            "whatsapp",
+            "synthetic-account-a",
+            Some(IntegratedTransformConfig {
+                automation_iri: TEST_AUTOMATION.into(),
+                trigger_mode: TRANSFORM_TRIGGER_AFTER_EVENT.into(),
+            }),
+        )
+        .await
+        .unwrap();
+        let values = executor
+            .read(move |conn| {
+                Ok((
+                    crate::owl::get_iri_property(
+                        conn,
+                        &configured,
+                        "foundation:transformAutomation",
+                    )
+                    .map_err(|error| error.to_string())?,
+                    crate::owl::get_literal_property(
+                        conn,
+                        &configured,
+                        "foundation:transformTriggerMode",
+                    )
+                    .map_err(|error| error.to_string())?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(values.0.as_deref(), Some("foundation:Automation_user_override"));
+        assert_eq!(values.1.as_deref(), Some(TRANSFORM_TRIGGER_MANUAL));
     }
 }

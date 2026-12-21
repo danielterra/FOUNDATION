@@ -969,6 +969,7 @@
 
     {#snippet headerActions()}
       {#if entityData?.status || (entityData?.allowedStatuses?.length > 0 && !entityData?.isClass && !isLocked)}
+        <div class="inspector-status">
         <Popover.Root
           bind:open={statusPickerOpen}
           onOpenChange={(v) => { if (isLocked || !(entityData.allowedStatuses?.length > 0)) statusPickerOpen = false; }}
@@ -1005,6 +1006,7 @@
             </div>
           </Popover.Content>
         </Popover.Root>
+        </div>
       {/if}
       <div style="flex: 1"></div>
       {#if entityData && !entityData.isClass && !isLocked && !editingProperties}
@@ -1641,6 +1643,12 @@
     background: color-mix(in srgb, var(--color-interactive) 5%, var(--color-black));
     border: 0;
     border-radius: 0;
+    flex-wrap: wrap;
+  }
+
+  .inspector-status {
+    flex: 0 0 auto;
+    max-width: 100%;
   }
 
   :global(.inspector-wrapper .header-actions [data-slot="button"]),

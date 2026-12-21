@@ -16,7 +16,6 @@ use whatsapp_rust::waproto::{protobuf::Message as _, whatsapp as wa};
 use crate::{
     data_sync::{
         checkpoint::{advance_checkpoint_after_staged_page, load_checkpoint},
-        integrated_library::ensure_data_source,
         staging::{stage_structured_event, StructuredEventInput},
     },
     owl::DbExecutor,
@@ -171,7 +170,11 @@ impl OfficialWhatsAppCapture {
                 return Ok(data_source_iri);
             }
         }
-        let data_source_iri = ensure_data_source(&self.executor, "whatsapp", account).await?;
+        let data_source_iri = crate::data_sync::source::ensure_whatsapp_data_source(
+            &self.executor,
+            account,
+        )
+        .await?;
         *self
             .authenticated_data_source
             .write()
@@ -572,7 +575,7 @@ mod structured_event_tests {
         finish_history_replay, history_message_external_id, history_page_accounting,
         mark_authenticated_account, pending_history_notification_records, reserve_history_replay, serialize_inbound_event,
         stage_prepared_event, staged_history_notification_wire, load_checkpoint,
-        ensure_data_source, HISTORY_NOTIFICATION_SOURCE_REF,
+        HISTORY_NOTIFICATION_SOURCE_REF,
         OfficialWhatsAppCapture, HistoryReplayGate,
     };
     use crate::data_sync::staging::{stage_structured_event, StructuredEventInput};
@@ -727,10 +730,16 @@ mod structured_event_tests {
     #[tokio::test]
     async fn pending_history_replay_query_filters_source_and_account() {
         let (_dir, executor) = temp_executor();
-        let first_source = ensure_data_source(&executor, "whatsapp", "synthetic-account-a")
+        let first_source = crate::data_sync::source::ensure_whatsapp_data_source(
+            &executor,
+            "synthetic-account-a",
+        )
             .await
             .unwrap();
-        let second_source = ensure_data_source(&executor, "whatsapp", "synthetic-account-b")
+        let second_source = crate::data_sync::source::ensure_whatsapp_data_source(
+            &executor,
+            "synthetic-account-b",
+        )
             .await
             .unwrap();
         let first_notification = stage_structured_event(

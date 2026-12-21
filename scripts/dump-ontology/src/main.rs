@@ -78,9 +78,27 @@ fn collect_subjects(conn: &Connection) -> Result<Vec<String>, rusqlite::Error> {
     Ok(subjects)
 }
 
+// The caller must review every subject and its facts in the ontology-only DB.
+// This is selection, not a privacy filter or automatic reference closure.
+fn parse_subject_list(input: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut subjects = Vec::new();
+    for line in input.lines() {
+        let value = line.trim();
+        if value.is_empty() || value.starts_with('#') { continue; }
+        if value.chars().any(char::is_whitespace) || !value.contains(':') {
+            return Err(format!("Invalid subject IRI: {value}").into());
+        }
+        subjects.push(value.to_owned());
+    }
+    subjects.sort();
+    subjects.dedup();
+    if subjects.is_empty() { return Err("Subject list is empty".into()); }
+    Ok(subjects)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::collect_subjects;
+    use super::{collect_subjects, parse_subject_list};
     use rusqlite::Connection;
 
     fn fixture() -> Connection {
@@ -121,6 +139,13 @@ mod tests {
                 .iter()
                 .any(|subject| subject == "ex:LiveIndividual")
         );
+    }
+
+    #[test]
+    fn reviewed_subject_list_is_explicit_and_nonempty() {
+        assert_eq!(parse_subject_list("# reviewed\nfoundation:B\nfoundation:A\nfoundation:B\n").unwrap(), vec!["foundation:A", "foundation:B"]);
+        assert!(parse_subject_list("# none\n").is_err());
+        assert!(parse_subject_list("foundation:A other\n").is_err());
     }
 }
 
@@ -316,12 +341,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .parent()
         .expect("scripts has no parent");
     // ontology.sql now lives in the separate foundation-core repo (sibling clone at ../foundation-core)
-    let output = project_root
+    let default_output = project_root
         .parent()
         .expect("app repo has no parent dir")
         .join("foundation-core")
         .join("assets")
         .join("ontology.sql");
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (selected, output) = match args.as_slice() {
+        [] => (None, default_output),
+        [flag, list, out_flag, out] if flag == "--subjects-file" && out_flag == "--output" => {
+            let subjects = parse_subject_list(&std::fs::read_to_string(list)?)?;
+            (Some(subjects), PathBuf::from(out))
+        }
+        _ => return Err("Usage: dump-ontology [--subjects-file REVIEWED_IRIS --output FILE]".into()),
+    };
 
     let t_total = std::time::Instant::now();
     eprintln!("Using database: {}", db_path.display());
@@ -341,7 +376,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let t = std::time::Instant::now();
-    let subjects = collect_subjects(&conn)?;
+    let subjects = match selected {
+        Some(subjects) => subjects,
+        None => collect_subjects(&conn)?,
+    };
     eprintln!(
         "[timing] collect_subjects: {:?} ({} subjects)",
         t.elapsed(),
