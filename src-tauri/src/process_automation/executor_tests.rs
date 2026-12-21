@@ -3,6 +3,31 @@ use crate::eavto::test_helpers::setup_test_db;
 use crate::eavto::{store, Object, Triple};
 
 #[test]
+fn iri_classifier_rejects_compact_json_and_invalid_strings_but_keeps_valid_iris() {
+    assert!(!looks_like_iri(
+        r#"{"schema":{"type":"object"},"required":["id"]}"#
+    ));
+    assert!(!looks_like_iri("not an iri"));
+    assert!(!looks_like_iri("bad: value"));
+    assert!(!looks_like_iri("1bad:value"));
+    assert!(!looks_like_iri("scheme:"));
+
+    assert!(looks_like_iri("foundation:RawDataRecord_123"));
+    assert!(looks_like_iri("https://example.com/path?q=value"));
+    assert_eq!(
+        split_iri_lines("foundation:First\nfoundation:Second"),
+        Some(vec![
+            "foundation:First".to_string(),
+            "foundation:Second".to_string(),
+        ]),
+    );
+    assert_eq!(
+        split_iri_lines(r#"{"result":"foundation:RawDataRecord_123"}"#),
+        None,
+    );
+}
+
+#[test]
 fn flow_order_places_selected_deep_gateway_branch_before_earlier_end_join() {
     let start = "foundation:Start_fixture".to_string();
     let selector = "foundation:CodeTask_select_fixture".to_string();

@@ -395,7 +395,25 @@ fn lit_str(v: &str) -> Object {
 }
 
 pub(super) fn looks_like_iri(s: &str) -> bool {
-    s.contains(':') && !s.contains(' ')
+    let Some((scheme, rest)) = s.split_once(':') else {
+        return false;
+    };
+    let mut scheme_chars = scheme.chars();
+    let Some(first) = scheme_chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic()
+        || !scheme_chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+        || rest.is_empty()
+    {
+        return false;
+    }
+
+    !s.chars().any(|ch| {
+        ch.is_whitespace()
+            || ch.is_control()
+            || matches!(ch, '<' | '>' | '"' | '{' | '}' | '|' | '\\' | '^' | '`')
+    })
 }
 
 /// Strips leading and trailing punctuation that prose or markdown can attach to
