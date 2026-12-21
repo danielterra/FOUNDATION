@@ -24,6 +24,253 @@ pub const SYNCRECORD_STATUS_SYNCED: &str = "foundation:Status_1781300928637";
 pub const SYNCRECORD_STATUS_PENDING: &str = "foundation:Pending";
 pub const SYNCRECORD_STATUS_CONFLICT: &str = "foundation:Status_1781300928665";
 
+/// One exact criterion in a generic unique-entity lookup. A one-property path
+/// compares the value on the candidate; a two-property path follows an object
+/// property and compares the value on the referenced entity.
+#[derive(Clone, Debug)]
+pub struct UniqueEntityCriterion {
+    pub property_path: Vec<String>,
+    pub value: Object,
+}
+
+pub(crate) fn is_subclass_or_equal_checked(conn: &Connection, child: &str, ancestor: &str) -> Result<bool, String> {
+    if child == ancestor { return Ok(true); }
+    let mut pending = vec![child.to_string()];
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some(current) = pending.pop() {
+        if !visited.insert(current.clone()) { continue; }
+        let supers = crate::owl::query_by_entity_predicate(conn, &current, "rdfs:subClassOf")
+            .map_err(|error| error.to_string())?.triples;
+        for triple in supers {
+            if let Some(parent) = triple.object.as_iri() {
+                if parent == ancestor { return Ok(true); }
+                if parent != "owl:Thing" { pending.push(parent.to_string()); }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn is_instance_of_checked(conn: &Connection, entity: &str, class_iri: &str) -> Result<bool, String> {
+    let types = crate::owl::query_by_entity_predicate(conn, entity, TYPE_PREDICATE)
+        .map_err(|error| error.to_string())?.triples;
+    for triple in types {
+        if let Some(actual_class) = triple.object.as_iri() {
+            if is_subclass_or_equal_checked(conn, actual_class, class_iri)? { return Ok(true); }
+        }
+    }
+    Ok(false)
+}
+
+fn validate_unique_criterion(
+    conn: &Connection,
+    class_iri: &str,
+    criterion: &UniqueEntityCriterion,
+) -> Result<(), String> {
+    if !(criterion.property_path.len() == 1 || criterion.property_path.len() == 2) {
+        return Err("resolve_unique criterion path must contain one or two properties".into());
+    }
+    let first = Property::get(conn, &criterion.property_path[0])
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("resolve_unique property {} does not exist", criterion.property_path[0]))?;
+    if first.domains.is_empty()
+        || !first.domains.iter().try_fold(false, |matched, domain| {
+            if matched { Ok(true) } else { is_subclass_or_equal_checked(conn, class_iri, domain) }
+        })?
+    {
+        return Err(format!(
+            "resolve_unique class {class_iri} is outside property {} domain",
+            criterion.property_path[0]
+        ));
+    }
+    if criterion.property_path.len() == 1 {
+        match (&first.property_type, &criterion.value) {
+            (PropertyType::ObjectProperty, Object::Iri(target)) => {
+                if first.ranges.is_empty() || !first.ranges.iter().try_fold(false, |matched, range| {
+                    if matched { Ok(true) } else if range == "owl:Thing" { Ok(true) }
+                    else { is_instance_of_checked(conn, target, range) }
+                })? {
+                    return Err(format!(
+                        "resolve_unique value is outside property {} range",
+                        criterion.property_path[0]
+                    ));
+                }
+            }
+            (PropertyType::DatatypeProperty, value) if value.datatype().is_some() => {
+                let datatype = value.datatype();
+                if !first.ranges.is_empty()
+                    && datatype.is_some_and(|datatype| !first.ranges.iter().any(|range| range == datatype))
+                {
+                    return Err(format!(
+                        "resolve_unique literal datatype is outside property {} range",
+                        criterion.property_path[0]
+                    ));
+                }
+            }
+            _ => return Err("resolve_unique criterion value type does not match property type".into()),
+        }
+        return Ok(());
+    }
+
+    if first.property_type != PropertyType::ObjectProperty {
+        return Err("resolve_unique two-property path must start with an object property".into());
+    }
+    let leaf_iri = &criterion.property_path[1];
+    let leaf = Property::get(conn, leaf_iri)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("resolve_unique property {leaf_iri} does not exist"))?;
+    if leaf.property_type != PropertyType::DatatypeProperty {
+        return Err("resolve_unique two-property path must end with a datatype property".into());
+    }
+    if criterion.value.datatype().is_none() {
+        return Err("resolve_unique two-property path requires a typed literal value".into());
+    }
+    if let Some(datatype) = criterion.value.datatype() {
+        if !leaf.ranges.is_empty()
+            && !leaf.ranges.iter().any(|range| range == datatype)
+        {
+            return Err(format!("resolve_unique literal datatype is outside property {leaf_iri} range"));
+        }
+    }
+    if leaf.domains.is_empty()
+            || !first.ranges.iter().try_fold(false, |matched, range| {
+                if matched { Ok(true) } else {
+                    let mut compatible = range == "owl:Thing";
+                    for domain in &leaf.domains {
+                        if !compatible { compatible = is_subclass_or_equal_checked(conn, range, domain)?; }
+                    }
+                    Ok::<bool, String>(compatible)
+                }
+            })?
+    {
+        return Err(format!("resolve_unique path properties {} and {leaf_iri} have incompatible ranges/domains", criterion.property_path[0]));
+    }
+    Ok(())
+}
+
+fn exact_subjects_for_value(
+    conn: &Connection,
+    property_iri: &str,
+    value: &Object,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let triples = match value {
+        Object::Iri(iri) => crate::owl::query_by_predicate_object(conn, property_iri, iri),
+        value if value.datatype().is_some() => crate::owl::query_by_predicate_literal_value(
+            conn, property_iri, &value.as_literal().ok_or_else(|| "resolve_unique literal has no value".to_string())?,
+        ),
+        _ => return Err("resolve_unique supports only exact IRI and literal values".into()),
+    }.map_err(|error| error.to_string())?.triples;
+    Ok(triples.into_iter().filter(|triple| &triple.object == value).map(|triple| triple.subject).collect())
+}
+
+/// Resolve a candidate by the union of exact typed criteria. Candidate IRIs
+/// are deduplicated before cardinality is checked, so a candidate matching
+/// multiple identifiers remains one candidate.
+pub fn find_unique_entity_by_criteria_in_transaction(
+    conn: &Connection,
+    class_iri: &str,
+    criteria: &[UniqueEntityCriterion],
+    require_single_value: bool,
+) -> Result<Option<String>, String> {
+    if !Class::exists(conn, class_iri) {
+        return Err(format!("resolve_unique class {class_iri} does not exist"));
+    }
+    if criteria.is_empty() {
+        return Err("resolve_unique requires at least one exact criterion".into());
+    }
+    let mut candidates = std::collections::BTreeSet::new();
+    for criterion in criteria {
+        validate_unique_criterion(conn, class_iri, criterion)?;
+        let criterion_candidates = if criterion.property_path.len() == 1 {
+            exact_subjects_for_value(conn, &criterion.property_path[0], &criterion.value)?
+        } else {
+            let intermediates = exact_subjects_for_value(conn, &criterion.property_path[1], &criterion.value)?;
+            let first_property = Property::get(conn, &criterion.property_path[0])
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("resolve_unique property {} does not exist", criterion.property_path[0]))?;
+            let mut valid_intermediates = std::collections::BTreeSet::new();
+            for intermediate in intermediates {
+                let intermediate_in_range = first_property.ranges.is_empty() || first_property.ranges.iter().try_fold(false, |matched, range| {
+                    if matched { Ok(true) } else if range == "owl:Thing" { Ok(true) }
+                    else { is_instance_of_checked(conn, &intermediate, range) }
+                })?;
+                if !intermediate_in_range {
+                    continue;
+                }
+                valid_intermediates.insert(intermediate);
+            }
+            let mut found = std::collections::BTreeSet::new();
+            for intermediate in valid_intermediates {
+                found.extend(crate::owl::find_entities_with_property(
+                    conn, &criterion.property_path[0], &intermediate,
+                ).map_err(|error| error.to_string())?);
+            }
+            found
+        };
+        for candidate in criterion_candidates {
+            // The same exact value can legitimately occur on another class
+            // (for example, an Organization and a Person). Those are not
+            // candidates for this resolution.
+            if !is_instance_of_checked(conn, &candidate, class_iri)? { continue; }
+            if require_single_value {
+                let values = crate::owl::query_by_entity_predicate(conn, &candidate, &criterion.property_path[0])
+                    .map_err(|error| error.to_string())?.triples;
+                if values.len() != 1 {
+                    return Err(format!("resolve_unique match {candidate} has multiple or conflicting values for {}", criterion.property_path[0]));
+                }
+                if criterion.property_path.len() == 2 {
+                    let Some(intermediate) = values[0].object.as_iri() else {
+                        return Err("resolve_unique path contains a non-IRI object".into());
+                    };
+                    let leaf = crate::owl::query_by_entity_predicate(conn, intermediate, &criterion.property_path[1])
+                        .map_err(|error| error.to_string())?.triples;
+                    if leaf.len() != 1 || leaf[0].object != criterion.value {
+                        return Err(format!("resolve_unique match {candidate} has multiple or conflicting path values"));
+                    }
+                } else if values[0].object != criterion.value {
+                    return Err(format!("resolve_unique match {candidate} has multiple or conflicting values for {}", criterion.property_path[0]));
+                }
+            }
+            candidates.insert(candidate);
+        }
+    }
+    match candidates.len() {
+        0 => Ok(None),
+        1 => Ok(candidates.into_iter().next()),
+        _ => Err(format!("resolve_unique found multiple {class_iri} matches across exact criteria")),
+    }
+}
+
+/// Create only the identity shell for a zero-match resolution. The caller
+/// must add its complete properties before the enclosing transaction commits.
+pub fn create_unique_entity_shell_in_transaction(
+    conn: &mut Connection,
+    class_iri: &str,
+    create_iri: &str,
+    label: &str,
+    initial_status_iri: &str,
+) -> Result<String, String> {
+    if !Class::exists(conn, class_iri) {
+        return Err(format!("resolve_unique class {class_iri} does not exist"));
+    }
+    if create_iri.trim().is_empty() {
+        return Err("resolve_unique create_iri is required".into());
+    }
+    if get_iri_property(conn, create_iri, TYPE_PREDICATE)
+        .map_err(|error| error.to_string())?.is_some()
+    {
+        return Err(format!("resolve_unique create_iri {create_iri} is occupied without the requested match"));
+    }
+    let entity = Individual::new(create_iri);
+    entity.assert_without_icon(conn, class_iri, label, "data_sync")
+        .map_err(|error| format!("create resolve_unique entity: {error}"))?;
+    crate::core_ontology::status::validate_allowed_status(conn, class_iri, initial_status_iri)
+        .map_err(|error| format!("resolve_unique initial status: {error}"))?;
+    entity.add_property(conn, "foundation:hasStatus", vec![Object::Iri(initial_status_iri.to_string())], "data_sync")
+        .map_err(|error| format!("set resolve_unique initial status: {error}"))?;
+    Ok(create_iri.to_string())
+}
+
 /// Resolve one entity by an exact property/value pair, creating it at a
 /// caller-provided cross-source IRI only when no current match exists. The
 /// caller must already be inside its write transaction.
