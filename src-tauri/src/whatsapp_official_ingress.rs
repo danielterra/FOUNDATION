@@ -498,18 +498,32 @@ impl InboundDurabilityHook for OfficialWhatsAppCapture {
         client: Arc<Client>,
         batch: &[InboundMessage],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let data_source_iri = self.account_scope(&client).await?;
+        use crate::commands::whatsapp::capture_metrics::{record, Stage};
+        record(Stage::HookEntered);
+        let data_source_iri = self.account_scope(&client).await.map_err(|error| {
+            record(Stage::HookAccountFailed);
+            error
+        })?;
         // Commit each complete event independently. If a later item fails, the
         // SDK retries the batch; earlier items are idempotent by source/event/revision.
         for inbound in batch {
-            let input = Self::prepare_message(&data_source_iri, inbound)?;
+            let input = Self::prepare_message(&data_source_iri, inbound).map_err(|error| {
+                record(Stage::HookPreparationFailed);
+                error
+            })?;
             stage_prepared_event(&self.executor, input)
                 .await
-                .map_err(std::io::Error::other)?;
+                .map_err(|error| {
+                    record(Stage::HookPersistenceFailed);
+                    std::io::Error::other(error)
+                })?;
+            // Successful staging includes idempotent repeats, not distinct RAWs.
+            record(Stage::HookItemPersisted);
         }
         if !batch.is_empty() {
             self.trigger_after_staging(&data_source_iri).await;
         }
+        record(Stage::HookCompleted);
         Ok(())
     }
 }

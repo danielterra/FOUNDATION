@@ -15,9 +15,15 @@ pub(crate) enum Stage {
     PromotionDeferred,
     TransformSucceeded,
     TransformDeferred,
+    HookEntered,
+    HookAccountFailed,
+    HookPreparationFailed,
+    HookPersistenceFailed,
+    HookCompleted,
+    HookItemPersisted,
 }
 
-const STAGES: usize = 9;
+const STAGES: usize = 15;
 
 #[derive(Default)]
 struct Window {
@@ -55,7 +61,7 @@ fn flush() {
         crate::diagnostics::log_backend(
             "info",
             &format!(
-                "[whatsapp] capture window_start_utc={} persistence_attempt={} persisted={} persistence_failed={} receipt_proof_passed={} receipt_proof_failed={} promotion_succeeded={} promotion_deferred={} transform_succeeded={} transform_deferred={}",
+                "[whatsapp] capture first_event_minute_utc={} persistence_attempt={} persisted={} persistence_failed={} receipt_proof_passed={} receipt_proof_failed={} promotion_succeeded={} promotion_deferred={} transform_succeeded={} transform_deferred={} hook_calls_started={} hook_calls_account_failed={} hook_calls_preparation_failed={} hook_calls_persistence_failed={} hook_calls_completed={} hook_items_staged_ok={}",
                 minute * 60,
                 counts[0],
                 counts[1],
@@ -65,7 +71,7 @@ fn flush() {
                 counts[5],
                 counts[6],
                 counts[7],
-                counts[8]
+                counts[8], counts[9], counts[10], counts[11], counts[12], counts[13], counts[14]
             ),
         );
     }
@@ -137,5 +143,18 @@ mod tests {
         assert_eq!(counts[Stage::PromotionDeferred as usize], 1);
         assert!(window.take().is_none());
         assert!(window.record(2, Stage::TransformSucceeded));
+    }
+
+    #[test]
+    fn aggregates_hook_outcomes_separately() {
+        let mut window = Window::default();
+        for stage in [Stage::HookEntered, Stage::HookEntered, Stage::HookAccountFailed,
+            Stage::HookPreparationFailed, Stage::HookPersistenceFailed, Stage::HookCompleted,
+            Stage::HookItemPersisted, Stage::HookItemPersisted] {
+            window.record(1, stage);
+        }
+        let (_, counts) = window.take().unwrap();
+        assert_eq!(&counts[9..14], &[2, 1, 1, 1, 1]);
+        assert_eq!(counts[14], 2);
     }
 }
