@@ -296,12 +296,14 @@ pub fn resolve_or_create_unique_entity_in_transaction(
     if property.property_type == PropertyType::DatatypeProperty {
         return Err("resolve_unique currently requires an object property value".into());
     }
-    if property.domains.is_empty()
-        || !property
-            .domains
-            .iter()
-            .any(|domain| crate::owl::is_subclass_of(conn, class_iri, domain))
-    {
+    let class_in_domain = property.domains.iter().try_fold(false, |matched, domain| {
+        if matched {
+            Ok(true)
+        } else {
+            is_subclass_or_equal_checked(conn, class_iri, domain)
+        }
+    })?;
+    if property.domains.is_empty() || !class_in_domain {
         return Err(format!(
             "resolve_unique class {class_iri} is outside property {property_iri} domain"
         ));
@@ -309,11 +311,16 @@ pub fn resolve_or_create_unique_entity_in_transaction(
     let target_iri = value
         .as_iri()
         .ok_or_else(|| "resolve_unique value must be an @iri reference".to_string())?;
-    if property.ranges.is_empty()
-        || !property.ranges.iter().any(|range| {
-            range == "owl:Thing" || crate::owl::is_instance_of(conn, target_iri, range)
-        })
-    {
+    let target_in_range = property.ranges.iter().try_fold(false, |matched, range| {
+        if matched {
+            Ok(true)
+        } else if range == "owl:Thing" {
+            Ok(true)
+        } else {
+            is_instance_of_checked(conn, target_iri, range)
+        }
+    })?;
+    if property.ranges.is_empty() || !target_in_range {
         return Err(format!(
             "resolve_unique value is outside property {property_iri} range"
         ));
@@ -327,7 +334,7 @@ pub fn resolve_or_create_unique_entity_in_transaction(
         .collect::<std::collections::BTreeSet<_>>();
     let mut valid_matches = Vec::new();
     for candidate in matches {
-        if !crate::owl::is_instance_of(conn, &candidate, class_iri) {
+        if !is_instance_of_checked(conn, &candidate, class_iri)? {
             return Err(format!(
                 "resolve_unique property match {candidate} is not an instance of {class_iri}"
             ));
@@ -1687,6 +1694,73 @@ mod tests {
             None,
         );
         assert!(result.success, "{} failed: {:?}", name, result.error);
+    }
+
+    #[test]
+    fn legacy_unique_resolution_accepts_subclass_values_and_rejects_out_of_range_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut conn = foundation_core::eavto::initialize_db(
+            &directory.path().join("resolve-unique-range.sqlite"),
+        )
+        .unwrap();
+        crate::owl::seed_icon_library(&mut conn);
+        crate::core_ontology::semantic_catalog::sync_schema(&mut conn).unwrap();
+        let active_status = crate::core_ontology::status::resolve_active_status(&conn).unwrap();
+        define(&mut conn, "define_class", serde_json::json!({"operations": [
+            {"iri":"test:AgentCapacity","label":"Agent Capacity","icon":"sync_alt","super_classes":["owl:Thing"],"add_properties":[]},
+            {"iri":"test:Person","label":"Person","icon":"sync_alt","super_classes":["test:AgentCapacity"],"add_properties":[]},
+            {"iri":"test:Organization","label":"Organization","icon":"sync_alt","super_classes":["owl:Thing"],"add_properties":[]},
+            {"iri":"test:Conversation","label":"Conversation","icon":"sync_alt","super_classes":["owl:Thing"],"add_properties":[]}
+        ]}));
+        define(&mut conn, "define_property", serde_json::json!({"operations": [{
+            "iri":"test:directPeer","label":"Direct peer","property_type":"object",
+            "range":"test:AgentCapacity","domains":["test:Conversation"]
+        }]}));
+        define(&mut conn, "define_class", serde_json::json!({"operations": [{
+            "iri":"test:Conversation","label":"Conversation","icon":"sync_alt","super_classes":["owl:Thing"],
+            "add_properties":["foundation:hasStatus","test:directPeer"],"allowed_statuses":[active_status]
+        }]}));
+        Individual::new("test:Person_subclass")
+            .assert(&mut conn, "test:Person", "Synthetic Person", "sync_alt", "fixture")
+            .unwrap();
+        Individual::new("test:Organization_out_of_range")
+            .assert(&mut conn, "test:Organization", "Synthetic Organization", "sync_alt", "fixture")
+            .unwrap();
+
+        let resolved = crate::owl::with_transaction(&mut conn, |conn| {
+            resolve_or_create_unique_entity_in_transaction(
+                conn,
+                "test:Conversation",
+                "test:directPeer",
+                &Object::Iri("test:Person_subclass".into()),
+                "test:Conversation_for_person",
+                "Synthetic conversation",
+                true,
+                &active_status,
+            )
+        })
+        .expect("Person subclass must satisfy AgentCapacity range");
+        assert_eq!(resolved, "test:Conversation_for_person");
+        assert_eq!(
+            crate::owl::get_all_iri_properties(&conn, &resolved, "test:directPeer").unwrap(),
+            vec!["test:Person_subclass".to_string()]
+        );
+
+        let error = crate::owl::with_transaction(&mut conn, |conn| {
+            resolve_or_create_unique_entity_in_transaction(
+                conn,
+                "test:Conversation",
+                "test:directPeer",
+                &Object::Iri("test:Organization_out_of_range".into()),
+                "test:Conversation_for_organization",
+                "Synthetic conversation",
+                true,
+                &active_status,
+            )
+        })
+        .unwrap_err();
+        assert!(error.contains("outside property test:directPeer range"), "{error}");
+        assert!(crate::owl::get_iri_property(&conn, "test:Conversation_for_organization", "rdf:type").unwrap().is_none());
     }
 
     #[test]
