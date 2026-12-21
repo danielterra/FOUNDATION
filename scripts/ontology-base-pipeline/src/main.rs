@@ -245,21 +245,75 @@ fn literal_object(value: Literal) -> RdfObject {
 }
 
 fn literal_has_personal_data(text: &str) -> bool {
-    let email = regex::Regex::new(r"(?i)[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}")
-        .expect("email scan pattern is valid");
-    let secret = regex::Regex::new(r"(?i)(?:sk-[a-z0-9_-]{12,}|bearer\s+[a-z0-9._-]{12,})")
-        .expect("secret scan pattern is valid");
-    secret.is_match(text) || email.is_match(text)
+    static EMAIL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+        regex::Regex::new(r"(?i)[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}")
+            .expect("email scan pattern is valid"));
+    static SECRET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+        regex::Regex::new(r"(?i)(?:sk-[a-z0-9_-]{12,}|bearer\s+[a-z0-9._-]{12,})")
+            .expect("secret scan pattern is valid"));
+    // Script bodies are literals too: inspect for concrete tenant instance IRIs,
+    // not just RDF IRI objects. Bare prefixes used for deterministic generation
+    // (e.g. foundation:Conversation_) remain valid.
+    static PRIVATE_INSTANCE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(
+        r"(?i)foundation:(?:DataSource|RawDataRecord|WhatsAppAccount|WhatsAppSession|WhatsAppConversation|WhatsAppMessage|WorkflowExecution|StepExecution|Email|Person|Conversation|Message|Account|BankAccount)_[a-z0-9][a-z0-9_-]{5,}",
+    )
+    .expect("private instance scan pattern is valid"));
+    SECRET.is_match(text) || EMAIL.is_match(text) || PRIVATE_INSTANCE.is_match(text)
 }
+
+// Exact product-approved portable workflow individuals; never include runtime instances.
+const PORTABLE_AUTOMATION_INDIVIDUALS: &[(&str, &str)] = &[
+    ("foundation:Automation_1797820371410", "foundation:Automation"),
+    ("foundation:Automation_1797820381567", "foundation:Automation"),
+    ("foundation:automation_StartEvent_1797820405669", "foundation:automation_StartEvent"),
+    ("foundation:automation_CodeTask_1797820405709", "foundation:automation_CodeTask"),
+    ("foundation:automation_Gateway_1797820405781", "foundation:automation_Gateway"),
+    ("foundation:automation_SubProcess_1797820405818", "foundation:automation_SubProcess"),
+    ("foundation:automation_EndEvent_1797820405893", "foundation:automation_EndEvent"),
+    ("foundation:automation_StartEvent_1797820405931", "foundation:automation_StartEvent"),
+    ("foundation:automation_CodeTask_1797820405962", "foundation:automation_CodeTask"),
+    ("foundation:automation_CodeTask_1797820406011", "foundation:automation_CodeTask"),
+    ("foundation:automation_CodeTask_1797820406075", "foundation:automation_CodeTask"),
+    ("foundation:automation_Gateway_1797820406138", "foundation:automation_Gateway"),
+    ("foundation:automation_CodeTask_1797820406169", "foundation:automation_CodeTask"),
+    ("foundation:automation_CodeTask_1797820406219", "foundation:automation_CodeTask"),
+    ("foundation:automation_CodeTask_1797820406261", "foundation:automation_CodeTask"),
+    ("foundation:automation_CodeTask_1797820406306", "foundation:automation_CodeTask"),
+    ("foundation:automation_EndEvent_1797820406349", "foundation:automation_EndEvent"),
+    ("foundation:automation_SequenceFlow_1797820422107", "foundation:automation_SequenceFlow"),
+    ("foundation:automation_SequenceFlow_1797820422188", "foundation:automation_SequenceFlow"),
+    ("foundation:automation_SequenceFlow_1797820422227", "foundation:automation_SequenceFlow"),
+    ("foundation:automation_SequenceFlow_1797820422261", "foundation:automation_SequenceFlow"),
+    ("foundation:automation_SequenceFlow_1797820422292", "foundation:automation_SequenceFlow"),
+    ("foundation:automation_SequenceFlow_1797820422329", "foundation:automation_SequenceFlow"),
+    ("foundation:automation_SequenceFlow_1797820422358", "foundation:automation_SequenceFlow"),
+    ("foundation:automation_SequenceFlow_1797820422387", "foundation:automation_SequenceFlow"),
+    ("foundation:automation_SequenceFlow_1797820422423", "foundation:automation_SequenceFlow"),
+    ("foundation:automation_SequenceFlow_1797820422459", "foundation:automation_SequenceFlow"),
+    ("foundation:automation_SequenceFlow_1797820422518", "foundation:automation_SequenceFlow"),
+    ("foundation:automation_SequenceFlow_1797820422575", "foundation:automation_SequenceFlow"),
+    ("foundation:automation_SequenceFlow_1797820422625", "foundation:automation_SequenceFlow"),
+    ("foundation:automation_SequenceFlow_1797820422666", "foundation:automation_SequenceFlow"),
+    ("foundation:automation_SequenceFlow_1797820422695", "foundation:automation_SequenceFlow"),
+    ("foundation:automation_SequenceFlow_1797820422741", "foundation:automation_SequenceFlow"),
+    ("foundation:automation_SequenceFlow_1797820422779", "foundation:automation_SequenceFlow"),
+];
 
 fn verify_seed_safety(facts: &[Fact]) -> Result<(), Box<dyn Error>> {
     let personal_iri = regex::Regex::new(r"(?i)foundation:(?:Email|Person|ThisUser|ThisComputer|ThisFoundationInstance|AIConversation|AIConversationMessage|Conversation|Message|MonthlyBudget|BankAccount|Account|BankStatement|WorkflowExecution|StepExecution|ImportRequest)_?\d+")
         .expect("personal IRI scan pattern is valid");
     let timestamp_iri = regex::Regex::new(r"(?:^|:)[A-Za-z][A-Za-z0-9]*_[0-9]{8,}$")
         .expect("timestamp IRI scan pattern is valid");
+    let automation_iri = regex::Regex::new(r"^foundation:(?:Automation|automation_[A-Za-z]+)_[0-9]{8,}$").unwrap();
+    let private_source_iri = regex::Regex::new(r"^foundation:DataSource_[A-Za-z0-9_-]+$").unwrap();
     // Exact allowlist of timestamped IDs that are part of the shipped core vocabulary.
     // User-created examples, QA fixtures, automations, and generated local entities must not ship.
     let approved_core_iris = [
+        "foundation:Automation_1797820371410",
+        "foundation:Automation_1797820381567",
+        "foundation:Automation_1797780812472",
+        "foundation:Status_1797789231006",
+        "foundation:Status_1772993026091",
         "foundation:Company_1777471062604",
         "foundation:FileType_1793272906262",
         "foundation:MCPTool_1793272238439",
@@ -308,6 +362,14 @@ fn verify_seed_safety(facts: &[Fact]) -> Result<(), Box<dyn Error>> {
         "foundation:secretValue",
     ];
     for fact in facts {
+        for iri in [Some(fact.subject.as_str()), Some(fact.predicate.as_str()), match &fact.object { RdfObject::Iri(value) => Some(value.as_str()), _ => None }].into_iter().flatten() {
+            if private_source_iri.is_match(iri) {
+                return Err("seed contains a user-specific DataSource IRI".into());
+            }
+            if automation_iri.is_match(iri) && !PORTABLE_AUTOMATION_INDIVIDUALS.iter().any(|(approved, _)| *approved == iri) {
+                return Err("seed contains an unapproved automation IRI".into());
+            }
+        }
         if [fact.subject.as_str(), fact.predicate.as_str()]
             .into_iter()
             .any(|iri| timestamp_iri.is_match(iri) && !approved_core_iris.contains(iri))
@@ -398,7 +460,7 @@ fn verify_seed_safety(facts: &[Fact]) -> Result<(), Box<dyn Error>> {
         if !facts.iter().any(|fact| {
             fact.subject == member
                 && fact.predicate == "rdf:type"
-                && matches!(&fact.object, RdfObject::Iri(iri) if global_types.contains(&iri.as_str()))
+                && matches!(&fact.object, RdfObject::Iri(iri) if global_types.contains(&iri.as_str()) || PORTABLE_AUTOMATION_INDIVIDUALS.iter().any(|(approved, expected_type)| *approved == member && *expected_type == iri))
         }) {
             return Err("core registry references an individual outside the global type allowlist".into());
         }
@@ -1004,6 +1066,57 @@ mod tests {
                 "curated core must not reintroduce a removed local fixture"
             );
         }
+    }
+
+    #[test]
+    fn portable_automation_registry_requires_exact_identity_and_type() {
+        let allowed = [
+            Fact { subject: "foundation:Automation".into(), predicate: "rdf:type".into(), object: RdfObject::Iri("owl:Class".into()) },
+            Fact { subject: "foundation:CoreOntologyRegistry".into(), predicate: "foundation:includesIndividual".into(), object: RdfObject::Iri("foundation:Automation_1797820371410".into()) },
+            Fact { subject: "foundation:Automation_1797820371410".into(), predicate: "rdf:type".into(), object: RdfObject::Iri("foundation:Automation".into()) },
+        ];
+        verify_seed_safety(&allowed).unwrap();
+        let mut wrong_type = allowed.clone();
+        wrong_type[2].object = RdfObject::Iri("foundation:automation_CodeTask".into());
+        assert!(verify_seed_safety(&wrong_type).is_err());
+        let unknown = [Fact { subject: "foundation:automation_CodeTask_1234567890".into(), predicate: "rdf:type".into(), object: RdfObject::Iri("foundation:automation_CodeTask".into()) }];
+        assert!(verify_seed_safety(&unknown).is_err());
+        let old = [Fact { subject: "foundation:Automation_1797780812472".into(), predicate: "rdf:type".into(), object: RdfObject::Iri("foundation:Automation".into()) }];
+        assert!(verify_seed_safety(&old).is_err());
+        let private = [Fact { subject: "foundation:DataSource_abcdef".into(), predicate: "rdf:type".into(), object: RdfObject::Iri("foundation:DataSource".into()) }];
+        assert!(verify_seed_safety(&private).is_err());
+    }
+
+    #[test]
+    fn portable_script_rejects_private_instance_iris_in_literals() {
+        for value in [
+            "let source = 'foundation:DataSource_abcdef123';",
+            "let account = 'foundation:WhatsAppAccount_abcdef123';",
+            "let raw = 'foundation:RawDataRecord_abcdef123';",
+        ] {
+            let fact = Fact {
+                subject: "foundation:automation_CodeTask_1797820405709".into(),
+                predicate: "foundation:script".into(),
+                object: RdfObject::Literal { value: value.into(), datatype: "xsd:string".into(), language: None },
+            };
+            assert!(verify_seed_safety(&[fact]).is_err());
+        }
+        let valid = Fact {
+            subject: "foundation:automation_CodeTask_1797820405709".into(),
+            predicate: "foundation:script".into(),
+            object: RdfObject::Literal { value: "let prefix = 'foundation:Conversation_';".into(), datatype: "xsd:string".into(), language: None },
+        };
+        assert!(verify_seed_safety(&[valid]).is_ok());
+        assert!(!literal_has_personal_data("let prefix = 'foundation:Conversation_';"));
+    }
+
+    #[test]
+    fn failed_workflow_status_is_a_permitted_curated_iri() {
+        let facts = [
+            Fact { subject: "foundation:Status_1772993026091".into(), predicate: "rdf:type".into(), object: RdfObject::Iri("foundation:Status".into()) },
+            Fact { subject: "foundation:Status".into(), predicate: "rdf:type".into(), object: RdfObject::Iri("owl:Class".into()) },
+        ];
+        verify_seed_safety(&facts).unwrap();
     }
 
     #[test]
