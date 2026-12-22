@@ -5,6 +5,8 @@ description: "Permanently retract an explicitly identified Foundation Feature an
 
 # Remove Software Feature
 
+Before cancellation and after the decision is recorded, apply the mandatory state consistency check in `.agents/skills/product-govern/SKILL.md` to the Feature and all linked stories/ACs. A Feature cancellation does not silently cancel child records or prove code removal.
+
 Read the product workflow and ontology modeling guides. This workflow retracts graph records. Use the Feature status to cancel work while retaining its current records. Use the corresponding implementation workflow when the request removes product behavior from code.
 
 Follow `.agents/skills/product-govern/SKILL.md` for Feature status ownership and readback. A cancellation status records a product decision; it does not imply that implementation removal has been completed or validated.

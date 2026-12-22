@@ -5,6 +5,8 @@ description: Remove an explicitly identified Foundation User Story's implemented
 
 # Remove a User Story implementation
 
+Before removal and after validation, apply the mandatory Feature → User Story → complete AC state consistency check in `.agents/skills/product-govern/SKILL.md`. Distinguish removal of a user outcome from replacing its implementation: use the removal lifecycle only when the approved outcome is actually being removed; keep retained outcomes in the change lifecycle until their replacement is validated.
+
 The primary agent owns product records, assignment, and final validation. Read `.agents/skills/product-govern/SKILL.md` and applicable skills linked from `AGENTS.md`. Work in the current checkout; preserve concurrent changes.
 
 ## Scope and discovery

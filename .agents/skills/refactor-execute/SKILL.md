@@ -5,6 +5,8 @@ description: Execute an approved Foundation SoftwareRefactoring slice through on
 
 # Execute Software Refactoring
 
+Use the mandatory state consistency check in `.agents/skills/product-govern/SKILL.md` before starting and after validation. Behavior-preserving refactors change only the refactoring lifecycle; if expected user behavior changes or is removed, stop that portion and move it through the approved Feature/User Story/AC lifecycle instead.
+
 Use this skill only for approved `foundation:SoftwareRefactoring` records in a Foundation Project. Planning or an implementation request with unclear scope must first use `$refactor-plan`.
 
 ## Before dispatch
