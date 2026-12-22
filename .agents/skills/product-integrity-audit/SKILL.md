@@ -43,4 +43,6 @@ Run a read-only audit of the product graph. This procedure reports inconsistenci
 
 ## Report
 
-Return the audited product IRIs and revisions when scoped, audit timestamp, whether the traversal was complete, totals by entity type and status for each product, and each finding with entity IRI, current status, parent, evidence inspected, severity, and the next workflow (`$feature-code-sync`, `$userstory-plan`, or primary-agent validation). Do not mutate the graph. Release preparation stops while any Blocker remains; resolve Review needed findings or record the explicit scope decision before release.
+Return the audited product IRIs and revisions when scoped. Include the audit timestamp and state whether traversal was complete. Report totals by entity type and status for each product.
+For each finding, include the entity IRI, current status, parent, evidence inspected, severity, and next workflow (`$feature-code-sync`, `$userstory-plan`, or primary-agent validation). Do not mutate the graph.
+Stop release preparation while any Blocker remains. Resolve Review needed findings or record the explicit scope decision before release.

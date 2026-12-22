@@ -11,7 +11,8 @@ Use for Rust/Tauri, ontology command, storage, and platform integration work. Al
 
 ### Scope and status
 - Implement the approved Feature/User Story/AC scope and plan end to end. Investigate and fix defects or integration issues encountered within that scope, make routine implementation choices, and complete the assigned checks before handoff. Do not return to the primary agent for routine details.
-- Escalate to the primary agent only when a decision materially changes approved scope, a cross-component contract, data semantics or migration, or requires a user decision; report the evidence and continue any independent approved work.
+- Escalate only when a decision changes approved scope, a cross-component contract, data semantics, or migration. Also escalate when the user must decide.
+  Report the evidence. Continue independent approved work.
 - For each assigned AC, set `foundation:Status_1796152263544` (Em Desenvolvimento) when work starts and `foundation:Status_1796152263613` (Implementado) only after code and required developer checks pass. Add concise evidence and read the status back immediately.
 - Never change parent Feature/UserStory status or set final outcome statuses.
 
@@ -32,7 +33,8 @@ Use for Rust/Tauri, ontology command, storage, and platform integration work. Al
 ### Core vs app
 - `foundation-core` is a separate public, infrastructure-agnostic repository for EAVTO, OWL, the base ontology, and generic `foundation:*` vocabulary. Its `assets/ontology.sql` is embedded through `include_str!()` in its EAVTO connection module.
 - Foundation owns renderer UI, semantic manifests, `JsonRenderSpec`, visual component contracts, and local schema/catalog synchronization. Core must not package renderer/UI/catalog schemas or contracts.
-- Treat sibling `../foundation-core` as part of Foundation work: review and update it when necessary, preserve its dirty work, test and commit Core changes separately, then update and verify the app's pinned git revision.
+- Treat sibling `../foundation-core` as part of Foundation work. Review and update it when needed. Preserve its dirty work.
+  Test and commit Core changes separately. Then update and verify the app's pinned Git revision.
 - Upgrade and validate Core before aligning its dependency in Foundation. Keep native-link crates (for example `rusqlite` and `libsqlite3-sys`) on compatible versions.
 
 ### Query performance
@@ -45,10 +47,15 @@ Use for Rust/Tauri, ontology command, storage, and platform integration work. Al
 
 ### Cargo integration
 - Consume Core as a git dependency in `src-tauri/Cargo.toml`. Keep committed `Cargo.toml` and `Cargo.lock` clean: git dependency plus revision pin, no committed `[patch]`.
-- **Never vendor third-party source.** Use Cargo directly: prefer the upstream registry release; use an upstream Git dependency pinned to an immutable revision when the needed release is not published. If the upstream API is insufficient, first adapt Foundation at its own integration boundary. Fork the external project only as a last resort when required behavior cannot be implemented without changing its internals; consume that fork through a pinned Cargo Git dependency and never copy it into the Foundation repository. Record the concrete reason for a fork, its upstream base, and the pinned revision, and re-evaluate it when upstream releases change.
+- **Never vendor third-party source.** Prefer an upstream Cargo registry release. If the release is not available, use an upstream Git dependency pinned to an immutable revision.
+  First, adapt Foundation at its integration boundary when the upstream API is insufficient. Fork only when required behavior needs changes inside the dependency. Use a pinned Cargo Git dependency for that fork. Do not copy the fork into Foundation.
+  Record the reason, upstream base, and pinned revision. Review the choice when upstream releases change.
 - For local sibling development, use a platform-appropriate Cargo `paths` override outside the repositories. Verify the effective manifest with `cargo metadata --locked`; do not assume a Windows or macOS path.
 - Before diagnosing a build, verify Core's effective `manifest_path` and revision. If the local override selects an incompatible checkout, validate from `/tmp` with a temporary CLI `--config 'paths=["<pinned-checkout>"]'` override. Never reset or replace a dirty sibling checkout to make a build pass.
-- When canonical Core ontology changes, use the active Foundation ontology as the source for the shared base. Register approved portable components in `foundation:CoreOntologyRegistry`, then derive the Core seed through `scripts/dump-ontology` with `FOUNDATION_DB` explicitly set to the intended Foundation database. Before delivery, inspect the resulting export and verify that it contains the approved generic contracts without tenant names, accounts, credentials, personal facts, or unrelated records. Check the output location before running `dump-ontology`, which writes to the sibling Core seed path; preserve the source ontology and unrelated registry entries.
+- When canonical Core ontology changes, use the active Foundation ontology as the source for the shared base. Register approved portable components in `foundation:CoreOntologyRegistry`.
+  Set `FOUNDATION_DB` to the intended Foundation database. Then run `scripts/dump-ontology` to create the Core seed.
+  Check the output path first. The command writes to the sibling Core seed path. Preserve the source ontology and unrelated registry entries.
+  Inspect the export before delivery. Confirm that it contains the approved generic contracts. Confirm that it excludes tenant names, accounts, credentials, personal facts, and unrelated records.
 - For an explicitly approved `foundation:implementationScope` = `TENANT` Feature/User Story, include only its generic, product-approved contracts in the shared base through the active-ontology registry and `dump-ontology` flow; review the export for personal-data exclusion before delivery. Validate the relevant Foundation `dry_run` with a fixture or scope that matches the approved tenant contract. Before running any Data Sync or automation dry run, inspect the actual effects: script-bridge writes may be mocked while execution-control records, AI, HTTP, MCP calls, or other effects may still occur. Choose appropriate controls for the authorized test. Classification alone does not authorize export or execution. Never copy tenant names, accounts, credentials, or personal data into the seed.
 
 ### Layering

@@ -18,4 +18,5 @@ developer_instructions = '''
 ## Handoff
 - Report changed files, implemented behavior, checks and results, limitations, and any decision required from the primary agent.
 - Do not make user-facing commitments or claim completion on behalf of the primary agent.
+- Write prompts, instructions, and handoffs in ASD-STE100 style. Use short, active sentences and one term per concept. Define abbreviations at first use. Keep code and ontology terms exact.
 '''

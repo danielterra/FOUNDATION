@@ -22,7 +22,9 @@ For product changes, follow `.agents/skills/product-govern/SKILL.md` for Feature
 - ALWAYS check process health when Foundation MCP is unavailable; if down, use `server-start`, and if running, wait 60–180 seconds before retrying a transient drop. For connectivity diagnosis only, the approved `foundation-mcp-reconnect` workflow may POST `initialize`, `tools/list`, and at most one bounded harmless read-only `tools/call` to the discovered loopback HTTP endpoint. NEVER use HTTP `tools/call`, SQLite, or another route to complete ontology operations as a fallback; return missing ontology operations to a MCP-capable agent.
 - ALWAYS use the managed cache-clean restart for a Vite SSR zombie or stalled startup evidenced by `vite:invoke fetchModule` timeouts or missing `[STARTUP]`/`[FRONTEND]` logs.
 - ALWAYS rely on automatic rebuild after Rust source changes; restart only when required by the observed failure.
-- ALWAYS expect the Tauri backend rebuild after Rust changes to interrupt Foundation MCP temporarily; inspect logs, wait 1–3 minutes from rebuild start before retrying MCP, avoid frequent polling, and never restart an otherwise healthy app for that transient interruption.
+- Rust changes can restart the Tauri backend and interrupt Foundation MCP.
+- Inspect the logs. Wait 1–3 minutes from rebuild start before retrying MCP.
+- Avoid frequent polling. Do not restart a healthy app for this expected interruption.
 - ALWAYS start the desktop app maximized to the available display bounds.
 
 ## Release and delivery

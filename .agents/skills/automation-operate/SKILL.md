@@ -12,7 +12,8 @@ For a Foundation product delivery, use `.agents/skills/product-govern/SKILL.md` 
 ## Before execution
 
 1. Confirm the intended automation IRI, input requirement, control class, graph wiring, node types, and current status from the live ontology.
-2. Identify effects across the whole graph. CodeTask scripts can call MCP tools; RequestTask can make HTTP requests; AgentTask can invoke AI; NOVAMessageTask sends a message. `dry_run` intercepts writes made through the Rhai/script bridge, but the engine may still persist control instances or iterations, and AI, HTTP, MCP tool, or other external effects may still occur. Do not assume ontology writes from every path are intercepted. Treat dry-run as potentially side-effecting and do not run it without authorization when any node can cause such effects.
+2. Identify effects across the whole graph. A CodeTask can call MCP tools. A RequestTask can make HTTP requests. An AgentTask can call AI. A NOVAMessageTask can send a message.
+   `dry_run` intercepts writes through the Rhai/script bridge. The engine can still save control instances or iterations. AI, HTTP, MCP, and other external effects can still occur. Do not assume `dry_run` intercepts every ontology write. Treat it as a possible side effect. Get authorization before you run it when any node can cause an external effect.
 3. Check timer configuration and pause status separately from manual execution. Do not trigger a manual run merely to test a timer; inspect scheduler/run evidence instead.
 4. Run only with explicit authorization for the actual execution and its likely external effects. Pass `input_iri` only when the automation requires the intended input. Do not use personal entities as test inputs unless the user explicitly directs that use.
 
