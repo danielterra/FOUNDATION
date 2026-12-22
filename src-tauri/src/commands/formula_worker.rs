@@ -988,7 +988,7 @@ async fn supervise_worker<R: Runtime>(
     fail_all_waiters(&app, MaterializationTerminal::Failed(failure.clone()));
 }
 
-const COUNT_REPLAY_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+const COUNT_REPLAY_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 const COUNT_REPLAY_MAX_TRANSACTIONS: usize = 500;
 const COUNT_REPLAY_MAX_GROUPS_PER_TX: usize = 20_000;
 
@@ -2845,6 +2845,47 @@ pub async fn create_instance_recalc_jobs_for_change(
     .await
 }
 
+/// Schedule calculated-property work for every predicate changed in a committed
+/// database write. This is the generic dependency hook: callers do not need to
+/// know which formulas or COUNT filters depend on the changed predicate.
+// @story foundation:UserStory_1776116459755
+// @ac foundation:AcceptanceCriterion_1796435303978
+pub(crate) async fn enqueue_recalcs_for_committed_write<R: Runtime + 'static>(
+    app: &tauri::AppHandle<R>,
+    executor: &crate::owl::DbExecutor,
+    changed_subjects: std::collections::HashMap<String, Vec<String>>,
+    before_tx: i64,
+    after_tx: i64,
+) -> Result<(), String> {
+    if after_tx <= before_tx {
+        return Ok(());
+    }
+    let worker = app
+        .try_state::<FormulaWorker>()
+        .ok_or_else(|| "FormulaWorker is not available".to_string())?;
+    let mut changed = HashSet::new();
+    for (instance_iri, predicates) in changed_subjects {
+        for predicate_iri in predicates {
+            changed.insert((instance_iri.clone(), predicate_iri));
+        }
+    }
+
+    for (instance_iri, predicate_iri) in changed {
+        let jobs = create_instance_recalc_jobs_for_change(
+            executor,
+            &instance_iri,
+            &predicate_iri,
+            before_tx,
+            after_tx,
+        )
+        .await?;
+        for job in jobs {
+            worker.enqueue(job, vec![], vec![])?;
+        }
+    }
+    Ok(())
+}
+
 async fn create_instance_recalc_jobs_with_snapshots(
     executor: &crate::owl::DbExecutor,
     instance_iri: &str,
@@ -4667,6 +4708,41 @@ mod tests {
             .filter_map(|intent| intent.instance_iri.as_deref())
             .collect::<Vec<_>>();
         assert!(repeated_owners.is_empty());
+    }
+
+    #[test]
+    fn conditional_count_filter_status_change_schedules_related_owner() {
+        let conn = setup_test_db();
+        insert_test_fact(&conn, 1, "test:source", "rdf:type", "test:DataSource", false);
+        insert_test_fact(&conn, 1, "test:raw", "rdf:type", "test:RawDataRecord", false);
+        insert_test_fact(&conn, 1, "test:belongsToDataSource", "rdfs:domain", "test:RawDataRecord", false);
+        insert_test_fact(&conn, 1, "test:belongsToDataSource", "rdfs:range", "test:DataSource", false);
+        insert_test_fact(&conn, 1, "test:pendingCount", "rdfs:domain", "test:DataSource", false);
+        insert_test_fact(&conn, 1, "test:raw", "test:belongsToDataSource", "test:source", false);
+        insert_test_fact(&conn, 1, "test:raw", "test:hasStatus", "test:Pending", false);
+        conn.execute(
+            "INSERT INTO triples (subject, predicate, object_value, object_type, tx) VALUES ('test:pendingCount', 'foundation:aggregation', ?1, 'literal', 1)",
+            [r#"CONTAR({{test:belongsToDataSource}}) FILTER {"filters":[{"propertyIri":"test:hasStatus","operator":"eq","value":"test:Pending"}]}"#],
+        ).unwrap();
+
+        let jobs = collect_instance_recalc_job_intents(
+            &conn,
+            "test:raw",
+            "test:hasStatus",
+            Some((1, 2)),
+        );
+        assert!(jobs.iter().any(|job| {
+            job.property_iri == "test:pendingCount"
+                && job.instance_iri.as_deref() == Some("test:source")
+        }), "a changed filter predicate must schedule the owning DataSource count: {jobs:?}");
+
+        let noop = collect_instance_recalc_job_intents(
+            &conn,
+            "test:raw",
+            "test:hasStatus",
+            Some((2, 2)),
+        );
+        assert!(noop.is_empty(), "a no-op transaction range must not enqueue work: {noop:?}");
     }
 
     fn triple(

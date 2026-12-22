@@ -927,6 +927,7 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
         {
             // Derive the max tx from this batch for the ring and event payloads.
             let batch_tx = written_triples.iter().map(|t| t.tx).max().unwrap_or(0);
+            let first_tx = written_triples.iter().map(|t| t.tx).filter(|tx| *tx > 0).min();
 
             let mut seen_subjects: Vec<String> = Vec::new();
             for (iri, predicates) in &subject_predicates {
@@ -952,6 +953,34 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
                 );
                 predicate_invalidation.enqueue(predicates, entity_tx);
                 seen_subjects.push(iri.clone());
+            }
+
+            // @story foundation:UserStory_1776116459755
+            // @ac foundation:AcceptanceCriterion_1796435303978
+            // Every committed DB write emits the predicates it actually changed.
+            // Use that central notification to discover calculated-property
+            // dependencies, including filters, regardless of which subsystem wrote.
+            if let Some(first_tx) = first_tx.filter(|first_tx| batch_tx >= *first_tx) {
+                let app_for_formula = app_for_notify.clone();
+                let executor_for_formula = executor_for_type_resolve.clone();
+                let changed_subjects = subject_predicates.clone();
+                let before_tx = first_tx.saturating_sub(1);
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) = crate::commands::formula_worker::enqueue_recalcs_for_committed_write(
+                        &app_for_formula,
+                        &executor_for_formula,
+                        changed_subjects,
+                        before_tx,
+                        batch_tx,
+                    )
+                    .await
+                    {
+                        crate::commands::log_backend(
+                            "error",
+                            &format!("Committed-write formula scheduling failed: {error}"),
+                        );
+                    }
+                });
             }
 
             let mut seen_objects = std::collections::HashSet::new();
