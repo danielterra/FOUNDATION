@@ -1349,7 +1349,7 @@
     out:fly={{ x: -viewportWidth, duration: reducedMotion ? 0 : WIDGET_FLY_DURATION, opacity: 1, easing: cubicIn }}
   >
     {#if widget.widget_type === 'relationship_diagram'}
-      <WidgetContainer naturalSize title={widget.title} icon="account_tree" canCopyId={false} canOpenInspector={false} closePlacement="start" windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)}>
+      <WidgetContainer naturalSize title={widget.title} icon="account_tree" entityId={widget.entity_id} canCopyId={false} closePlacement="start" windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)}>
         <RelationshipDiagram architecture={widget.architecture} title={widget.title} />
       </WidgetContainer>
     {:else if widget.widget_type === 'inspector'}
@@ -1366,7 +1366,7 @@
     {:else if widget.widget_type === 'connector_manager'}
       <ConnectorManagerWidget widgetId={widget.id} entityId={widget.entity_id} conversationIri={activeConversationIri} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
     {:else if widget.widget_type === 'datasync_manager'}
-      <DataSyncManagerWidget widgetId={widget.id} conversationIri={activeConversationIri} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
+      <DataSyncManagerWidget widgetId={widget.id} entityId={widget.entity_id} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
     {:else if widget.widget_type === 'datasync_raw_inspector'}
       <DataSyncRawInspectorWidget widgetId={widget.id} entityId={widget.entity_id} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
     {:else if widget.widget_type === 'automation'}
@@ -1378,15 +1378,15 @@
     {:else if widget.widget_type === 'ai_conversation'}
       <AIConversationWidget widgetId={widget.id} entityId={widget.entity_id} conversationIri={activeConversationIri} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
     {:else if widget.widget_type === 'notification_center'}
-      <NotificationCenterWidget widgetId={widget.id} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} conversationIri={activeConversationIri} />
+      <NotificationCenterWidget widgetId={widget.id} entityId={widget.entity_id} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} conversationIri={activeConversationIri} />
     {:else if widget.widget_type === 'ai_call_history'}
-      <AICallHistoryWidget widgetId={widget.id} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
+      <AICallHistoryWidget widgetId={widget.id} entityId={widget.entity_id} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
     {:else if widget.widget_type === 'email_viewer'}
       <EmailViewerWidget widgetId={widget.id} entityId={widget.entity_id} conversationIri={activeConversationIri} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
     {:else if widget.widget_type === 'semantic_json_render' || widget.widget_type === 'whatsapp_conversation'}
       <SemanticJsonRenderWidget widgetId={widget.id} entityId={widget.entity_id} specTemplateIri={widget.spec_template_iri ?? null} isWhatsAppConversationWidget={widget.widget_type === 'whatsapp_conversation'} conversationIri={activeConversationIri} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
     {:else if widget.widget_type === 'whatsapp_hub'}
-      <WhatsAppHubWidget widgetId={widget.id} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} onOpenEntity={openReferencedEntity} />
+      <WhatsAppHubWidget widgetId={widget.id} entityId={widget.entity_id} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} onOpenEntity={openReferencedEntity} />
     {/if}
   </div>
 {/each}

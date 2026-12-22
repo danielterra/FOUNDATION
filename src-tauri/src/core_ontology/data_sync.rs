@@ -653,7 +653,7 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
             ("foundation:widgetDefaultWidthRole", "5/6"),
             (
                 "foundation:widgetUsageNote",
-                "Use to review DataSources and their staged records. Open with widget_type datasync_manager.",
+                "Present one DataSource instance and its calculated record counts. Open with widget_type datasync_manager bound to a DataSource entity.",
             ),
         ] {
             let current = get_literal_property(conn, DATASYNC_MANAGER_WIDGET_IRI, predicate)
@@ -786,10 +786,11 @@ pub struct DataSourceStatusPage {
 
 #[derive(Debug, Serialize)]
 pub struct DataSourceCounts {
-    pub pending: i64,
-    pub error: i64,
-    pub transformed: i64,
-    pub skipped: i64,
+    pub total: Option<i64>,
+    pub pending: Option<i64>,
+    pub error: Option<i64>,
+    pub transformed: Option<i64>,
+    pub skipped: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1323,7 +1324,10 @@ pub fn list_data_sources(
     let sources = data_source_iris
         .into_iter()
         .map(|iri| {
-            let counts = count_raw_by_status(conn, &iri)?;
+            let calculated_count = |predicate: &str| -> Result<Option<i64>, String> {
+                Ok(optional_literal(conn, &iri, predicate)?
+                    .and_then(|value| value.parse::<i64>().ok()))
+            };
             Ok(DataSourceSummary {
                 label: optional_literal(conn, &iri, "rdfs:label")?
                     .ok_or_else(|| format!("{} has no rdfs:label", iri))?,
@@ -1339,10 +1343,11 @@ pub fn list_data_sources(
                 transport_kind: optional_literal(conn, &iri, "foundation:transportKind")?,
                 sync_schedule: optional_literal(conn, &iri, "foundation:syncSchedule")?,
                 counts: DataSourceCounts {
-                    pending: counts.get(STATUS_PENDING).copied().unwrap_or(0),
-                    error: counts.get(STATUS_ERROR).copied().unwrap_or(0),
-                    transformed: counts.get(STATUS_TRANSFORMED).copied().unwrap_or(0),
-                    skipped: counts.get(STATUS_SKIPPED).copied().unwrap_or(0),
+                    total: calculated_count("foundation:dataSourceRawRecordCount")?,
+                    pending: calculated_count("foundation:dataSourcePendingRawRecordCount")?,
+                    error: calculated_count("foundation:dataSourceErrorRawRecordCount")?,
+                    transformed: calculated_count("foundation:dataSourceTransformedRawRecordCount")?,
+                    skipped: calculated_count("foundation:dataSourceSkippedRawRecordCount")?,
                 },
                 iri,
             })

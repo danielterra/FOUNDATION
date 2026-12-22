@@ -4,51 +4,6 @@ use crate::owl::{DbExecutor, Individual, Object};
 
 const STATUS_PENDING: &str = "foundation:Pending";
 
-/// Aggregate listing of DataSources for the Data Sync Manager panel.
-///
-/// Bound-only by label (low-cardinality list, PO decision 2026-06-18): ordered
-/// by rdfs:label ASC via find_entities_with_property_bounded. No keyset cursor —
-/// offset is stable for a label-ordered bounded list. `snapshot_tx` is the realtime
-/// replay cursor for the frontend subscription window, NOT a pagination cursor.
-#[tauri::command]
-#[allow(non_snake_case)]
-// @story foundation:UserStory_1780503992101
-// @ac foundation:AcceptanceCriterion_1780782437511
-pub async fn datasync__list_sources(
-    limit: Option<i64>,
-    offset: Option<i64>,
-    executor: State<'_, DbExecutor>,
-    service: State<'_, crate::commands::WhatsAppService>,
-) -> Result<String, String> {
-    let provision_service = service.inner().clone();
-    let provision_executor = executor.inner().clone();
-    tauri::async_runtime::spawn(async move {
-        if provision_service
-            .ensure_integrated_source_if_authenticated(&provision_executor)
-            .await
-            .is_err()
-        {
-            crate::commands::log_backend(
-                "warn",
-                "[whatsapp] integrated DataSource provisioning deferred category=provision_failed",
-            );
-        }
-    });
-    let effective_limit = limit.unwrap_or(50).max(1);
-    let effective_offset = offset.unwrap_or(0).max(0);
-    let response = executor
-        .read(move |conn| {
-            crate::core_ontology::data_sync::list_data_sources(
-                conn,
-                effective_limit,
-                effective_offset,
-            )
-        })
-        .await?;
-
-    serde_json::to_string(&response).map_err(|e| e.to_string())
-}
-
 /// List RawDataRecords for a DataSource with optional status filter.
 ///
 /// Delegates to the canonical `list_raw_records` implementation so both this command

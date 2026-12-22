@@ -5,7 +5,7 @@
   import WidgetContainer from './WidgetContainer.svelte';
   import { Input } from '#lib/components/ui/input';
 
-  let { widgetId, windowState = 'normal', onWindowStateChange } = $props();
+  let { widgetId, entityId = '', windowState = 'normal', onWindowStateChange } = $props();
 
   let calls = $state([]);
   let loading = $state(true);
@@ -121,6 +121,7 @@
 <WidgetContainer
   icon="payments"
   title="Consumo de IA"
+  {entityId}
   {windowState}
   {onWindowStateChange}
   onClose={closeWidget}

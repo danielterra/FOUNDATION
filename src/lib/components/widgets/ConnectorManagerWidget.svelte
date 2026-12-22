@@ -102,6 +102,7 @@
 <WidgetContainer
   icon="package_2"
   title={connectorLabel || 'Connector Manager'}
+  {entityId}
   {windowState}
   {onWindowStateChange}
   onClose={closeWidget}

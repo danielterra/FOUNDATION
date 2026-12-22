@@ -75,11 +75,13 @@
 
   let {
     widgetId,
+    entityId = '',
     windowState = 'normal',
     onWindowStateChange,
     onOpenEntity,
   }: {
     widgetId: string;
+    entityId?: string;
     windowState?: string;
     onWindowStateChange?: (state: string) => void;
     onOpenEntity: (entityIri: string) => Promise<void> | void;
@@ -792,11 +794,10 @@
 <WidgetContainer
   iconSrc={`data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#${siWhatsapp.hex}" d="${siWhatsapp.path}"/></svg>`)}`}
   title={headerAccountLabel}
+  entityId={entityId}
   {windowState}
   {onWindowStateChange}
-  canOpenInspector={false}
   canCopyId={false}
-  canClose={false}
 >
   <div class="hub-content" aria-busy={loading || connectionSnapshotLoading}>
     {#if !connectionSnapshotLoaded}

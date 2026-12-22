@@ -9,7 +9,7 @@
   import { Checkbox } from '#lib/components/ui/checkbox';
   import { formatLocalizedDateTime, formatRelativeTime } from '#lib/utils/dateFormatters';
 
-  let { widgetId, windowState = 'normal', onWindowStateChange, conversationIri = null } = $props();
+  let { widgetId, entityId = '', windowState = 'normal', onWindowStateChange, conversationIri = null } = $props();
 
   let notifications = $state([]);
   let loading = $state(true);
@@ -397,6 +397,7 @@
 <WidgetContainer
   icon="notifications"
   title="Notification Center"
+  {entityId}
   {windowState}
   {onWindowStateChange}
   onClose={closeWidget}

@@ -8,9 +8,9 @@
   import WidgetContainer from './WidgetContainer.svelte';
   import { createEntitySubscription } from '#lib/realtime/subscriptions';
 
-  let { widgetId, conversationIri = null, windowState = 'normal', onWindowStateChange }: {
+  let { widgetId, entityId, windowState = 'normal', onWindowStateChange }: {
     widgetId: string;
-    conversationIri?: string | null;
+    entityId: string | null | undefined;
     windowState?: string;
     onWindowStateChange?: (state: string) => void;
   } = $props();
@@ -18,10 +18,11 @@
   // ── Tipos ─────────────────────────────────────────────────────────────────
 
   interface SourceCounts {
-    pending: number;
-    error: number;
-    transformed: number;
-    skipped: number;
+    total: number | null;
+    pending: number | null;
+    error: number | null;
+    transformed: number | null;
+    skipped: number | null;
   }
 
   interface DataSource {
@@ -36,11 +37,35 @@
     counts: SourceCounts;
   }
 
-  interface ListResponse {
-    snapshot_tx: number;
-    sources: DataSource[];
-    has_more: boolean;
+  interface SnapshotValue {
+    value: string;
+    label?: string | null;
   }
+
+  interface SnapshotProperty {
+    propertyIri: string;
+    items: SnapshotValue[];
+  }
+
+  interface EntityPropertySnapshot {
+    snapshotTx: number;
+    properties: SnapshotProperty[];
+  }
+
+  const DATA_SOURCE_PROPERTIES = [
+    'rdfs:label',
+    'foundation:hasStatus',
+    'foundation:isConnected',
+    'foundation:lastConnectionError',
+    'foundation:syncDirection',
+    'foundation:transportKind',
+    'foundation:syncSchedule',
+    'foundation:dataSourceRawRecordCount',
+    'foundation:dataSourcePendingRawRecordCount',
+    'foundation:dataSourceTransformedRawRecordCount',
+    'foundation:dataSourceErrorRawRecordCount',
+    'foundation:dataSourceSkippedRawRecordCount',
+  ];
 
   // ── Tradução de status (sem jargão técnico) ────────────────────────────
 
@@ -71,15 +96,17 @@
     return 'Sincronização';
   }
 
+  const countFormatter = new Intl.NumberFormat();
+  function formatCount(value: number | null): string {
+    return value === null ? 'Calculando…' : countFormatter.format(value);
+  }
+
   // ── Estado ────────────────────────────────────────────────────────────────
 
-  let sources   = $state<DataSource[]>([]);
+  let source    = $state<DataSource | null>(null);
   let loading   = $state(true);
   let loadError = $state<string | null>(null);
-
-  // Estado por fonte: chave = IRI
-  let syncingMap  = $state<Record<string, boolean>>({});
-  let syncResult  = $state<Record<string, { ok: boolean; text: string } | null>>({});
+  let loadGeneration = 0;
 
   // ── Realtime ──────────────────────────────────────────────────────────────
 
@@ -87,53 +114,71 @@
 
   const entitySub = createEntitySubscription((_event) => {
     clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(loadSources, 350);
+    debounceTimer = setTimeout(loadSource, 350);
   });
 
   $effect(() => {
-    entitySub.setIris(sources.map(s => s.iri));
-    entitySub.setCreationQueries([
-      { classIri: 'foundation:DataSource',    predicate: 'rdf:type', objectValue: 'foundation:DataSource' },
-      { classIri: 'foundation:RawDataRecord', predicate: 'rdf:type', objectValue: 'foundation:RawDataRecord' },
-      { classIri: 'foundation:SyncRecord',    predicate: 'rdf:type', objectValue: 'foundation:SyncRecord' },
-    ]);
+    entitySub.setIris(entityId ? [entityId] : []);
   });
 
   // ── Carregamento ──────────────────────────────────────────────────────────
 
-  async function loadSources() {
+  async function loadSource() {
+    const generation = ++loadGeneration;
+    const iri = entityId;
+    loading = true;
+    if (!iri) {
+      source = null;
+      loadError = 'Este widget precisa estar vinculado a um Data Source.';
+      loading = false;
+      return;
+    }
     try {
-      const raw = await invoke<string>('datasync__list_sources');
-      const data: ListResponse = JSON.parse(raw);
-      sources   = data.sources;
+      const raw = await invoke<string>('widget_inspector__get_entity_property_snapshot', {
+        entityIri: iri,
+        propertyIris: DATA_SOURCE_PROPERTIES,
+        pageSize: 1,
+      });
+      if (generation !== loadGeneration) return;
+      const snapshot = JSON.parse(raw) as EntityPropertySnapshot;
+      const read = (propertyIri: string) => snapshot.properties
+        .find((property) => property.propertyIri === propertyIri)?.items[0];
+      const literal = (propertyIri: string) => read(propertyIri)?.value ?? null;
+      source = {
+        iri,
+        label: literal('rdfs:label') ?? iri,
+        status: literal('foundation:hasStatus') ?? '',
+        is_connected: literal('foundation:isConnected') === 'true',
+        last_connection_error: literal('foundation:lastConnectionError'),
+        sync_direction: literal('foundation:syncDirection'),
+        transport_kind: literal('foundation:transportKind'),
+        sync_schedule: literal('foundation:syncSchedule'),
+        counts: {
+          total: parseCount(literal('foundation:dataSourceRawRecordCount')),
+          pending: parseCount(literal('foundation:dataSourcePendingRawRecordCount')),
+          transformed: parseCount(literal('foundation:dataSourceTransformedRawRecordCount')),
+          error: parseCount(literal('foundation:dataSourceErrorRawRecordCount')),
+          skipped: parseCount(literal('foundation:dataSourceSkippedRawRecordCount')),
+        },
+      };
       loadError = null;
       loading   = false;
-
-      entitySub.setSinceTx(data.snapshot_tx);
+      entitySub.setSinceTx(snapshot.snapshotTx);
       entitySub.replayMissed();
     } catch (err) {
-      loadError = 'Não foi possível carregar as fontes de dados. Tente novamente em instantes.';
+      if (generation !== loadGeneration) return;
+      loadError = String(err) || 'Não foi possível carregar este Data Source.';
       loading   = false;
     }
   }
 
-  loadSources();
-
-  // ── Ação de sincronização ─────────────────────────────────────────────────
-
-  async function triggerSync(iri: string) {
-    if (syncingMap[iri]) return;
-    syncingMap  = { ...syncingMap,  [iri]: true };
-    syncResult  = { ...syncResult,  [iri]: null };
-    try {
-      await invoke('datasync__run', { dataSourceIri: iri });
-      syncResult = { ...syncResult, [iri]: { ok: true, text: 'Sincronização iniciada.' } };
-    } catch (err) {
-      syncResult = { ...syncResult, [iri]: { ok: false, text: String(err) } };
-    } finally {
-      syncingMap = { ...syncingMap, [iri]: false };
-    }
+  function parseCount(value: string | null): number | null {
+    if (value === null) return null;
+    const count = Number(value);
+    return Number.isFinite(count) ? count : null;
   }
+
+  $effect(() => { void entityId; loadSource(); });
 
   // ── Fechar widget ─────────────────────────────────────────────────────────
 
@@ -150,6 +195,7 @@
 <WidgetContainer
   icon="sync"
   title="Sincronização de Dados"
+  {entityId}
   {windowState}
   {onWindowStateChange}
   onClose={closeWidget}
@@ -158,23 +204,21 @@
     {#if loading}
       <div class="state-center">
         <span class="material-symbols-outlined spinning">progress_activity</span>
-        <span class="state-label">Carregando fontes…</span>
+        <span class="state-label">Carregando Data Source…</span>
       </div>
     {:else if loadError}
       <div class="state-center state-error">
         <span class="material-symbols-outlined">error</span>
         <span class="state-label">{loadError}</span>
       </div>
-    {:else if sources.length === 0}
+    {:else if !source}
       <div class="state-center">
         <span class="material-symbols-outlined">cloud_off</span>
-        <span class="state-label">Nenhuma fonte de dados conectada ainda.</span>
+        <span class="state-label">Este Data Source não está disponível.</span>
       </div>
     {:else}
-      <ul class="source-list" role="list">
-        {#each sources as source (source.iri)}
-          {@const display = resolveStatus(source)}
-          <li class="source-row">
+      {@const display = resolveStatus(source)}
+      <div class="source-card">
             <div class="source-header">
               <div class="source-meta">
                 <span class="source-name">{source.label}</span>
@@ -188,64 +232,28 @@
                   </span>
                 </div>
               </div>
-              <button
-                class="sync-btn"
-                class:syncing={syncingMap[source.iri]}
-                disabled={syncingMap[source.iri]}
-                onclick={() => triggerSync(source.iri)}
-                aria-label="Sincronizar {source.label} agora"
-                title="Sincronizar agora"
-              >
-                <span class="material-symbols-outlined" class:spinning={syncingMap[source.iri]}>
-                  {syncingMap[source.iri] ? 'progress_activity' : 'sync'}
-                </span>
-                <span>{syncingMap[source.iri] ? 'Sincronizando…' : 'Sincronizar agora'}</span>
-              </button>
             </div>
 
-            <!-- Contadores de pendentes e erros (protagonistas) -->
-            {#if source.counts.pending > 0 || source.counts.error > 0}
-              <div class="counters">
-                {#if source.counts.error > 0}
-                  <span class="counter counter-error">
-                    <span class="material-symbols-outlined counter-icon">error</span>
-                    {source.counts.error} com erro
-                  </span>
-                {/if}
-                {#if source.counts.pending > 0}
-                  <span class="counter counter-pending">
-                    <span class="material-symbols-outlined counter-icon">pending</span>
-                    {source.counts.pending} pendente{source.counts.pending !== 1 ? 's' : ''}
-                  </span>
-                {/if}
+            <div class="count-summary" aria-label="Contagens calculadas de Raw Data Records">
+              <div class="pending-summary" class:has-pending={source.counts.pending !== 0}>
+                <strong>{formatCount(source.counts.pending)}</strong>
+                <span>Pendentes</span>
               </div>
-            {:else}
               <div class="counters">
-                <span class="counter counter-quiet">
-                  <span class="material-symbols-outlined counter-icon">check_circle</span>
-                  {source.counts.transformed} item{source.counts.transformed !== 1 ? 's' : ''} sincronizado{source.counts.transformed !== 1 ? 's' : ''}
-                </span>
+                <span class="counter counter-error"><span class="counter-label">Erros</span><strong>{formatCount(source.counts.error)}</strong></span>
+                <span class="counter counter-transformed"><span class="counter-label">Transformados</span><strong>{formatCount(source.counts.transformed)}</strong></span>
+                <span class="counter counter-total"><span class="counter-label">Total</span><strong>{formatCount(source.counts.total)}</strong></span>
+                <span class="counter counter-skipped"><span class="counter-label">Ignorados</span><strong>{formatCount(source.counts.skipped)}</strong></span>
               </div>
-            {/if}
+              <span class="counts-source">Valores dos campos calculados do Data Source</span>
+            </div>
 
             <!-- Erro de conexão quando presente -->
             {#if source.last_connection_error}
               <p class="connection-error">{source.last_connection_error}</p>
             {/if}
 
-            <!-- Feedback da ação de sync -->
-            {#if syncResult[source.iri]}
-              {@const res = syncResult[source.iri]!}
-              <div class="sync-feedback" class:feedback-ok={res.ok} class:feedback-err={!res.ok}>
-                <span class="material-symbols-outlined feedback-icon">
-                  {res.ok ? 'check_circle' : 'error'}
-                </span>
-                <span>{res.text}</span>
-              </div>
-            {/if}
-          </li>
-        {/each}
-      </ul>
+      </div>
     {/if}
   </div>
 </WidgetContainer>
@@ -290,18 +298,9 @@
     line-height: 1.5;
   }
 
-  /* ── Lista de fontes ── */
+  /* ── Data Source ── */
 
-  .source-list {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .source-row {
+  .source-card {
     background: var(--color-surface-2);
     border-radius: var(--radius);
     padding: 12px 14px;
@@ -310,7 +309,7 @@
     gap: 8px;
   }
 
-  /* ── Cabeçalho da linha (nome + pills + botão) ── */
+  /* ── Cabeçalho ── */
 
   .source-header {
     display: flex;
@@ -377,52 +376,70 @@
     color: var(--color-neutral);
   }
 
-  /* ── Botão de sincronizar ── */
-
-  .sync-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 5px 10px;
-    border-radius: var(--radius);
-    background: color-mix(in srgb, var(--color-interactive) 15%, transparent);
-    color: var(--color-interactive);
-    font-size: 11px;
-    font-weight: 600;
-    cursor: pointer;
-    flex-shrink: 0;
-    transition: background 120ms ease;
-    border: none;
-    font-family: inherit;
-  }
-
-  .sync-btn:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--color-interactive) 25%, transparent);
-  }
-
-  .sync-btn:disabled,
-  .sync-btn.syncing {
-    opacity: 0.6;
-    cursor: not-allowed;
-  }
-
-  .sync-btn .material-symbols-outlined {
-    font-size: 15px;
-  }
-
   /* ── Contadores ── */
+
+  .count-summary {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 4px;
+  }
+
+  .pending-summary {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    color: var(--color-neutral);
+  }
+
+  .pending-summary strong {
+    color: var(--color-neutral-active);
+    font-size: 24px;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+  }
+
+  .pending-summary.has-pending strong { color: var(--color-warning); }
+  .pending-summary span { font-size: 12px; font-weight: 600; }
+
+  .count-total {
+    color: var(--color-neutral-active);
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .counts-source {
+    color: var(--color-neutral);
+    font-size: 10px;
+  }
 
   .counters {
     display: flex;
     flex-wrap: wrap;
-    gap: 8px;
+    gap: 6px;
   }
 
   .counter {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    justify-content: space-between;
+    gap: 8px;
     font-size: 12px;
+    border-radius: var(--radius);
+    background: color-mix(in srgb, var(--color-neutral) 10%, transparent);
+    padding: 4px 8px;
+  }
+
+  .counter-label {
+    color: var(--color-neutral);
+  }
+
+  .counter-transformed strong { color: var(--color-success); }
+  .counter-error strong { color: var(--color-error); }
+  .counter-skipped strong { color: var(--color-neutral); }
+
+  .counter strong {
+    font-variant-numeric: tabular-nums;
   }
 
   .counter-icon {
@@ -433,6 +450,8 @@
     color: var(--color-error);
     font-weight: 600;
   }
+
+  .counter-total { background: transparent; }
 
   .counter-pending {
     color: var(--color-warning);
@@ -453,32 +472,6 @@
     border-radius: var(--radius);
     padding: 6px 10px;
     line-height: 1.5;
-  }
-
-  /* ── Feedback inline de ação ── */
-
-  .sync-feedback {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 11px;
-    border-radius: var(--radius);
-    padding: 6px 10px;
-  }
-
-  .feedback-icon {
-    font-size: 14px;
-    flex-shrink: 0;
-  }
-
-  .feedback-ok {
-    background: color-mix(in srgb, var(--color-success) 12%, transparent);
-    color: var(--color-success);
-  }
-
-  .feedback-err {
-    background: color-mix(in srgb, var(--color-error) 12%, transparent);
-    color: var(--color-error);
   }
 
   /* ── Animação de rotação (progress_activity) ── */

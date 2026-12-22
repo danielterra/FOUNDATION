@@ -321,7 +321,6 @@ pub fn run() {
             commands::settings__get_chat_panel_visibility,
             commands::settings__set_chat_panel_visibility,
             commands::recover_database,
-            commands::datasync__list_sources,
             commands::datasync__run,
             commands::datasync__list_raw,
             commands::datasync__inspect_raw,
