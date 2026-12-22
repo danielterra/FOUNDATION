@@ -484,3 +484,34 @@ fn test_describe_property_query_only_skips_iri_validation() {
         "search should find the property by label"
     );
 }
+
+#[test]
+fn temporal_aggregation_define_property_preserves_valid_spec_after_invalid_edit() {
+    let mut conn = setup_test_db();
+    setup_classes(&mut conn);
+    let configure = |conn: &mut Connection, operation: serde_json::Value| {
+        execute_tool(conn, &ToolCall {
+            name: "define_property".into(),
+            arguments: serde_json::json!({"operations":[operation]}),
+        }, None, None)
+    };
+    for property in [
+        serde_json::json!({"iri":"test:items","property_type":"object","label":"Items","domains":["foundation:Task"],"range":"foundation:Event"}),
+        serde_json::json!({"iri":"test:at","property_type":"datatype","label":"At","domains":["foundation:Event"],"range":"xsd:dateTime"}),
+    ] {
+        let result = configure(&mut conn,property);
+        assert!(result.success,"{:?}",result.error);
+    }
+    let spec=serde_json::json!({"expression":"COUNT({{test:items}})","timestampProperty":"test:at","granularity":"minute","window":{"type":"relative","amount":1,"unit":"hour"}});
+    let result=configure(&mut conn,serde_json::json!({"iri":"test:series","property_type":"datatype","label":"Series","domains":["foundation:Task"],"range":"rdf:JSON","aggregation":spec.to_string()}));
+    assert!(result.success,"{:?}",result.error);
+    let mut invalid=spec.clone();
+    invalid["window"]["amount"]=serde_json::json!(0);
+    let result=configure(&mut conn,serde_json::json!({"iri":"test:series","label":"Bad","aggregation":invalid.to_string()}));
+    assert!(!result.success);
+    let property=crate::owl::Property::get(&conn,"test:series").unwrap().unwrap();
+    assert_eq!(property.label.as_deref(),Some("Series"));
+    assert_eq!(property.ranges,["rdf:JSON"]);
+    let stored=crate::owl::query_by_entity_predicate(&conn,"test:series","foundation:aggregation").unwrap();
+    assert_eq!(stored.triples[0].object.as_literal(),Some(spec.to_string()));
+}

@@ -45,7 +45,17 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
             "Processed Through Transaction",
             "xsd:integer",
         )?;
+        // @story foundation:UserStory_1797955838984
+        // @ac foundation:AcceptanceCriterion_1797955881541
+        ensure_property(
+            conn,
+            "foundation:temporalCheckpoint",
+            PropertyType::DatatypeProperty,
+            "Temporal evaluation time and next wake",
+            "rdf:JSON",
+        )?;
         for property in [
+            "foundation:temporalCheckpoint",
             "foundation:checkpointForInstance",
             "foundation:checkpointForProperty",
             "foundation:processedThroughTx",
@@ -57,7 +67,7 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
     })
 }
 
-/// Lowest replay watermark per source predicate among live COUNT checkpoints.
+/// Lowest replay watermark per source predicate among COUNT and temporal checkpoints.
 /// Purge keeps each predicate's snapshot anchor and every later event, while
 /// unrelated predicates remain eligible for normal retention.
 pub fn replay_history_floors(conn: &Connection) -> Result<Vec<(String, i64)>, String> {
@@ -109,12 +119,10 @@ pub fn replay_history_floors(conn: &Connection) -> Result<Vec<(String, i64)>, St
         else {
             continue;
         };
-        if call.func != foundation_core::owl::aggregation::AggregationFunc::Count {
+        if call.temporal.is_none() && call.func != foundation_core::owl::aggregation::AggregationFunc::Count {
             continue;
         }
-        let predicates = std::iter::once(call.source_prop)
-            .chain(call.filters.into_iter().map(|filter| filter.property_iri));
-        for predicate in predicates {
+        for predicate in call.temporal_predicates() {
             floors
                 .entry(predicate)
                 .and_modify(|floor| *floor = (*floor).min(watermark))

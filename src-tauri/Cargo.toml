@@ -37,7 +37,7 @@ tauri-build = { version = "2", features = [] }
 sha2 = "0.11"
 
 [dependencies]
-foundation-core = { git = "https://github.com/danielterra/foundation-core.git", rev = "997b641f66d251ccbf929d7e8b8f0f894d94c0f9" }
+foundation-core = { git = "https://github.com/danielterra/foundation-core.git", rev = "c2864babd9b3f2d78fe6cd86d1fdd36d32b65e36" }
 tauri = { version = "2", features = ["protocol-asset", "test", "devtools"] }
 tauri-plugin-opener = "2"
 tauri-plugin-fs = "2"
@@ -101,7 +101,7 @@ llama-cpp-2 = { version = "0.1.143", features = ["sampler"] }
 
 [dev-dependencies]
 rusqlite = { version = "0.43", features = ["trace"] }
-foundation-core = { git = "https://github.com/danielterra/foundation-core.git", rev = "997b641f66d251ccbf929d7e8b8f0f894d94c0f9", features = ["test-helpers"] }
+foundation-core = { git = "https://github.com/danielterra/foundation-core.git", rev = "c2864babd9b3f2d78fe6cd86d1fdd36d32b65e36", features = ["test-helpers"] }
 whatsapp-rust = { version = "=0.8.0", default-features = false, features = ["test-support"] }
 tempfile = "3.8"  # Temporary files for tests
 

@@ -112,6 +112,30 @@ fn define_property_one(conn: &mut Connection, args: &Value) -> ToolResult {
     let label_str = label.unwrap_or("");
 
     match (|| {
+        // @story foundation:UserStory_1797955838984
+        // @ac foundation:AcceptanceCriterion_1797955881481
+        // Validate the complete definition before replacing any existing schema.
+        if let Some(expression) = args.get("aggregation").and_then(Value::as_str) {
+            let call = crate::owl::aggregation::parse_aggregation_call(expression)
+                .map_err(crate::owl::OwlError::ValidationError)?;
+            if call.temporal.is_some() {
+                if range != Some("rdf:JSON") || domains.is_empty()
+                    || property_type != PropertyType::DatatypeProperty
+                    || args.get("formula").and_then(Value::as_str).is_some()
+                    || args.get("query_config").and_then(Value::as_str).is_some()
+                {
+                    return Err(crate::owl::OwlError::ValidationError(
+                        "Temporal aggregation requires an owner domain and range rdf:JSON".into(),
+                    ));
+                }
+                if call.temporal_predicates().iter().any(|p| p == iri) {
+                    return Err(crate::owl::OwlError::ValidationError(
+                        "A temporal aggregation cannot reference itself".into(),
+                    ));
+                }
+                crate::owl::aggregation::validate_aggregation_references(conn, expression)?;
+            }
+        }
         Property::new(iri).assert(
             conn,
             property_type,

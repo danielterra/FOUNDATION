@@ -55,6 +55,8 @@ pub enum WorkerCommand {
     },
 }
 
+mod temporal;
+
 type FormulaJobKey = (String, Option<String>, u64);
 const FORMULA_WORKER_CHANNEL_CAPACITY: usize = 1024;
 const FORMULA_WORKER_PENDING_CAPACITY: usize = 1024;
@@ -76,6 +78,7 @@ fn transient_database_error(error: &str) -> bool {
         "sqlite_cantopen",
         "database or disk is full",
         "resource temporarily unavailable",
+        "temporal snapshot conflict:",
     ]
     .iter()
     .any(|needle| error.contains(needle))
@@ -137,6 +140,7 @@ pub struct FormulaWorker {
     property_generations: Mutex<HashMap<String, u64>>,
     formula_errors: Mutex<HashMap<(String, String), String>>,
     scheduled_jobs: Mutex<HashMap<FormulaJobKey, JobSubscribers>>,
+    temporal_wakes: Mutex<HashMap<(String, String), tokio::task::AbortHandle>>,
 }
 
 #[derive(Serialize, Clone)]
@@ -450,6 +454,7 @@ impl FormulaWorker {
             property_generations: Mutex::new(HashMap::new()),
             formula_errors: Mutex::new(HashMap::new()),
             scheduled_jobs: Mutex::new(HashMap::new()),
+            temporal_wakes: Mutex::new(HashMap::new()),
         }
     }
 
@@ -653,6 +658,15 @@ impl FormulaWorker {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *generations.entry(property_iri.to_string()).or_insert(0) += 1;
+        drop(generations);
+        self.temporal_wakes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(prop, _), task| {
+                if prop == property_iri {
+                    task.abort();
+                    return false;
+                }
+                true
+            });
     }
 
     fn is_generation_current(&self, property_iri: &str, generation: u64) -> bool {
@@ -1005,7 +1019,7 @@ fn count_aggregation_source(
             .object
             .as_literal()?;
     let call = foundation_core::owl::aggregation::parse_aggregation_call(&aggregation).ok()?;
-    (call.func == foundation_core::owl::aggregation::AggregationFunc::Count).then_some((
+    (call.temporal.is_none() && call.func == foundation_core::owl::aggregation::AggregationFunc::Count).then_some((
         call.source_prop,
         call.filters
             .into_iter()
@@ -1792,13 +1806,16 @@ async fn process_job<R: Runtime>(
     };
     let total = instances.len();
     let property_for_aggregation = job.property_iri.clone();
-    let count_source = if total > 0 {
+    let (count_source, temporal_source) = if total > 0 {
         executor
-            .read(move |conn| Ok(count_aggregation_source(conn, &property_for_aggregation)))
+            .read(move |conn| Ok((
+                count_aggregation_source(conn, &property_for_aggregation),
+                temporal::definition(conn, &property_for_aggregation)?,
+            )))
             .await
             .map_err(|e| MaterializationTerminal::Failed(e.to_string()))?
     } else {
-        None
+        (None, None)
     };
     emit_formula_progress(
         app,
@@ -1863,7 +1880,15 @@ async fn process_job<R: Runtime>(
         } else {
             None
         };
-        let mut value = if let Some(count) = incremental_count {
+        // @story foundation:UserStory_1797955838984
+        // @ac foundation:AcceptanceCriterion_1797955881524
+        // @ac foundation:AcceptanceCriterion_1797955881541
+        let mut value = if let Some(definition) = &temporal_source {
+            let result = temporal::update(executor, instance_iri, &property, definition, chrono::Utc::now())
+                .await.map_err(MaterializationTerminal::Failed)?;
+            temporal::schedule(app, job, generation, instance_iri, result.next_wake);
+            result.json
+        } else if let Some(count) = incremental_count {
             count.to_string()
         } else {
             let evaluated = executor
@@ -1900,7 +1925,7 @@ async fn process_job<R: Runtime>(
             })
             .await
             .map_err(|e| MaterializationTerminal::Failed(e.to_string()))?;
-        if incremental_count.is_none() {
+        if incremental_count.is_none() && temporal_source.is_none() {
             if computed.1 == ComputedPropertyKind::Formula {
                 const MAX_SNAPSHOT_RETRIES: usize = 8;
                 let mut committed = false;
@@ -2262,6 +2287,7 @@ fn resolve_calculated_datatype(conn: &Connection, property_iri: &str) -> String 
         // A calculated property is no longer always a number: a formula can build
         // text or answer a yes/no. Storing "Overdue" as xsd:decimal would make every
         // reader downstream try to parse it as one.
+        Some("rdf:JSON") => "rdf:JSON".to_string(),
         Some("xsd:string") => "xsd:string".to_string(),
         Some("xsd:boolean") => "xsd:boolean".to_string(),
         Some("xsd:date") => "xsd:date".to_string(),
@@ -2393,6 +2419,7 @@ fn find_aggregation_props_by_subprop(
                         .filter(|call| {
                             call.source_prop == subprop_iri
                                 || call.sub_prop.as_deref() == Some(subprop_iri)
+                                || call.temporal.as_ref().is_some_and(|spec| spec.timestamp_property == subprop_iri)
                                 || call
                                     .filters
                                     .iter()
@@ -2940,6 +2967,7 @@ async fn create_clock_dependent_recalc_jobs(
 
 #[derive(Debug, Clone)]
 struct StartupCalculatedProperty {
+    temporal: bool,
     property_iri: String,
     domains: Vec<String>,
     property_label: String,
@@ -2955,14 +2983,17 @@ fn startup_calculated_properties(
     conn: &Connection,
 ) -> Result<Vec<StartupCalculatedProperty>, String> {
     let mut calculated = HashSet::new();
+    let mut temporal = HashSet::new();
     for predicate in ["foundation:formula", "foundation:aggregation"] {
-        calculated.extend(
-            crate::owl::query_by_predicate(conn, predicate)
-                .map_err(|error| error.to_string())?
-                .triples
-                .into_iter()
-                .map(|triple| triple.subject),
-        );
+        for triple in crate::owl::query_by_predicate(conn, predicate)
+            .map_err(|error| error.to_string())?.triples
+        {
+            if predicate == "foundation:aggregation" && triple.object.as_literal()
+                .is_some_and(|value| value.trim_start().starts_with('{')) {
+                temporal.insert(triple.subject.clone());
+            }
+            calculated.insert(triple.subject);
+        }
     }
     let mut domains: HashMap<String, Vec<String>> = HashMap::new();
     for triple in crate::owl::query_by_predicate(conn, "rdfs:domain")
@@ -2985,6 +3016,7 @@ fn startup_calculated_properties(
             property_domains.sort();
             property_domains.dedup();
             (!property_domains.is_empty()).then(|| StartupCalculatedProperty {
+                temporal: temporal.contains(&property_iri),
                 property_label: fetch_label(conn, &property_iri),
                 property_iri,
                 domains: property_domains,
@@ -3111,6 +3143,9 @@ fn startup_stale_jobs_page(
         PredicateReplayCursor, PropertyFilter, SortDirection, SortSpec,
     };
 
+    if property.temporal {
+        return temporal::recovery_page(conn, property, offset);
+    }
     let property_filter = PropertyFilter::Compare(
         "foundation:materializationProperty",
         &property.property_iri,
@@ -3412,7 +3447,8 @@ async fn run_startup_recovery_scan<R: Runtime>(
             let count = jobs.len();
             enqueue_startup_page(app, jobs, &recovery_ids.batch_id).await?;
             completed_work.fetch_add(count as u64, Ordering::AcqRel);
-            offset = 0;
+            // Temporal checkpoints remain in the scan after their timer is restored.
+            offset = if property.temporal { offset + scanned } else { 0 };
         }
     }
 
@@ -3666,6 +3702,7 @@ mod tests {
             property_generations: Mutex::new(HashMap::new()),
             formula_errors: Mutex::new(HashMap::new()),
             scheduled_jobs: Mutex::new(HashMap::new()),
+            temporal_wakes: Mutex::new(HashMap::new()),
         };
         app.manage(worker);
 
@@ -3698,6 +3735,7 @@ mod tests {
             property_generations: Mutex::new(HashMap::new()),
             formula_errors: Mutex::new(HashMap::new()),
             scheduled_jobs: Mutex::new(HashMap::new()),
+            temporal_wakes: Mutex::new(HashMap::new()),
         };
         app.manage(worker);
         let worker_task = tauri::async_runtime::spawn(async {
@@ -3741,6 +3779,7 @@ mod tests {
             property_generations: Mutex::new(HashMap::new()),
             formula_errors: Mutex::new(HashMap::new()),
             scheduled_jobs: Mutex::new(HashMap::new()),
+            temporal_wakes: Mutex::new(HashMap::new()),
         };
         let make_job = || NewFormulaRecalcJob {
             id: "formula-1".into(),
@@ -3787,6 +3826,7 @@ mod tests {
             property_generations: Mutex::new(HashMap::new()),
             formula_errors: Mutex::new(HashMap::new()),
             scheduled_jobs: Mutex::new(HashMap::new()),
+            temporal_wakes: Mutex::new(HashMap::new()),
         };
         let make_job = |index: usize| NewFormulaRecalcJob {
             id: format!("job-{index}"),
@@ -3840,6 +3880,7 @@ mod tests {
             property_generations: Mutex::new(HashMap::new()),
             formula_errors: Mutex::new(HashMap::new()),
             scheduled_jobs: Mutex::new(HashMap::new()),
+            temporal_wakes: Mutex::new(HashMap::new()),
         };
         let make_job = |index: usize| NewFormulaRecalcJob {
             id: format!("overflow-{index}"),
@@ -3882,6 +3923,7 @@ mod tests {
             property_generations: Mutex::new(HashMap::new()),
             formula_errors: Mutex::new(HashMap::new()),
             scheduled_jobs: Mutex::new(HashMap::new()),
+            temporal_wakes: Mutex::new(HashMap::new()),
         };
         let make_job = |id: &str| NewFormulaRecalcJob {
             id: id.into(),
@@ -3974,6 +4016,7 @@ mod tests {
             property_generations: Mutex::new(HashMap::new()),
             formula_errors: Mutex::new(HashMap::new()),
             scheduled_jobs: Mutex::new(HashMap::new()),
+            temporal_wakes: Mutex::new(HashMap::new()),
         };
         let make_job = || NewFormulaRecalcJob {
             id: "formula-1".into(),
@@ -4155,6 +4198,7 @@ mod tests {
             .unwrap();
         let instance = "test:instance";
         let property = StartupCalculatedProperty {
+            temporal: false,
             property_iri: "test:computed".into(),
             domains: vec!["test:Class".into()],
             property_label: "Computed".into(),
@@ -4341,6 +4385,7 @@ mod tests {
     fn startup_missing_discovery_requeries_first_page_without_skipping() {
         let conn = setup_test_db();
         let property = StartupCalculatedProperty {
+            temporal: false,
             property_iri: "test:computed".into(),
             domains: vec!["test:Class".into()],
             property_label: "Computed".into(),
@@ -4467,6 +4512,7 @@ mod tests {
             property_generations: Mutex::new(HashMap::new()),
             formula_errors: Mutex::new(HashMap::new()),
             scheduled_jobs: Mutex::new(HashMap::new()),
+            temporal_wakes: Mutex::new(HashMap::new()),
         };
         worker.cancel_property("test:total");
         app.manage(worker);
@@ -4499,6 +4545,7 @@ mod tests {
             property_generations: Mutex::new(HashMap::new()),
             formula_errors: Mutex::new(HashMap::new()),
             scheduled_jobs: Mutex::new(HashMap::new()),
+            temporal_wakes: Mutex::new(HashMap::new()),
         };
         app.manage(worker);
 
@@ -4986,6 +5033,7 @@ pub(crate) async fn exercise_barrier_during_cancel(
         property_generations: Mutex::new(HashMap::new()),
         formula_errors: Mutex::new(HashMap::new()),
         scheduled_jobs: Mutex::new(HashMap::new()),
+        temporal_wakes: Mutex::new(HashMap::new()),
     };
     tauri::Manager::manage(app, worker);
     let (result, ()) = tokio::join!(barrier, async {

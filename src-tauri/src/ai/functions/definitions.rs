@@ -202,10 +202,12 @@ pub fn get_available_tools() -> Vec<ToolTemplate> {
                     required: false,
                     schema: None,
                 },
+                // @story foundation:UserStory_1797955838984
+                // @ac foundation:AcceptanceCriterion_1797955881481
                 Parameter {
                     name: "aggregation".to_string(),
                     param_type: "string".to_string(),
-                    description: "Aggregation over related individuals. DatatypeProperty only. Cannot be used together with 'formula'. Syntax: FUNC({{source_prop_iri}}.sub_prop_iri), CONTAR({{source_prop_iri}}), or CONTAR({{source_prop_iri}}) FILTER {\"filters\":[{\"propertyIri\":\"ex:status\",\"operator\":\"eq\",\"value\":\"active\"}]}. COUNT filters are ANDed; operators: eq, neq, exists, not_exists. eq/neq compare literal or reference values; exists/not_exists test current relation/value presence. COUNT is distinct by related IRI. All IRIs require namespace prefixes. SUM/AVG/MIN/MAX require a numeric sub-property; FILTER is only supported by COUNT. Examples: 'SOMA({{foundation:hasTasks}}.foundation:estimatedHours)', 'CONTAR({{foundation:hasMembers}})'.".to_string(),
+                    description: r#"Aggregation over related individuals. DatatypeProperty only. Cannot be used together with 'formula'. Syntax: FUNC({{source_prop_iri}}.sub_prop_iri), CONTAR({{source_prop_iri}}), or CONTAR({{source_prop_iri}}) FILTER {"filters":[{"propertyIri":"ex:status","operator":"eq","value":"active"}]}. COUNT filters are ANDed; operators: eq, neq, exists, not_exists. eq/neq compare literal or reference values; exists/not_exists test current relation/value presence. COUNT is distinct by related IRI. All IRIs require namespace prefixes. SUM/AVG/MIN/MAX require a numeric sub-property; FILTER is only supported by COUNT. Examples: 'SOMA({{foundation:hasTasks}}.foundation:estimatedHours)', 'CONTAR({{foundation:hasMembers}})'. For a materialized UTC time series, set range rdf:JSON and pass a JSON string such as {"expression":"COUNT({{ex:items}})","timestampProperty":"ex:at","granularity":"minute","window":{"type":"relative","amount":1,"unit":"hour"}}. timestampProperty is an xsd:dateTime on each related item. Granularity: minute/hour/day/week/month/year. Relative units: minute/hour/day/week/year. Fixed example: {"type":"fixed","start":"2026-01-01T00:00:00Z","end":"2026-01-02T00:00:00Z"}. Windows include start and exclude end. The result is an ordered array of {start,end,value}."#.to_string(),
                     required: false,
                     schema: None,
                 },
