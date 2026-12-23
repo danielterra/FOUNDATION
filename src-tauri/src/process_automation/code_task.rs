@@ -622,10 +622,7 @@ pub(crate) fn run_script(
         },
     );
     let dry_run = ctx.get("dryRun").map(|v| v == "true").unwrap_or(false);
-    // @story foundation:UserStory_1797330106330
-    // @ac foundation:AcceptanceCriterion_1797330175132
-    // @ac foundation:AcceptanceCriterion_1797330175150
-    engine.register_fn("imap_transform_raw", {
+    engine.register_fn("datasync_acknowledge_item", {
         let app = app.clone();
         let handle = handle.clone();
         move |raw_record_iri: rhai::ImmutableString| -> bool {
@@ -633,33 +630,13 @@ pub(crate) fn run_script(
                 return false;
             }
             let executor = app.state::<DbExecutor>();
-            match handle.block_on(crate::imap::sync_worker::transform_raw_record(
+            match handle.block_on(crate::data_sync::integrated_library::acknowledge_item(
                 executor.inner(),
                 raw_record_iri.as_str(),
             )) {
                 Ok(()) => true,
                 Err(error) => {
-                    log_backend("warn", &format!("[code_task] IMAP transform failed: {error}"));
-                    false
-                }
-            }
-        }
-    });
-    engine.register_fn("imap_mark_seen", {
-        let app = app.clone();
-        let handle = handle.clone();
-        move |raw_record_iri: rhai::ImmutableString| -> bool {
-            if dry_run {
-                return false;
-            }
-            let executor = app.state::<DbExecutor>();
-            match handle.block_on(crate::imap::sync_worker::confirm_seen_for_raw_record(
-                executor.inner(),
-                raw_record_iri.as_str(),
-            )) {
-                Ok(()) => true,
-                Err(error) => {
-                    log_backend("warn", &format!("[code_task] IMAP acknowledgement failed: {error}"));
+                    log_backend("warn", &format!("[code_task] Data Sync source acknowledgement failed: {error}"));
                     false
                 }
             }
@@ -676,6 +653,14 @@ pub(crate) fn run_script(
                 Err(error) => return mcp_error_result(error),
             };
             if dry_run && DRY_RUN_WRITE_TOOLS.contains(&tool_name.as_str()) {
+                if tool_name == "datasync_upsert_item" {
+                    if let Err(error) = crate::ai::functions::data_sync::validate_datasync_upsert_shape(&args) {
+                        return mcp_error_result(format!(
+                            "MCP tool '{}' parameters are invalid: {}",
+                            tool_name, error
+                        ));
+                    }
+                }
                 log_backend(
                     "info",
                     &format!(

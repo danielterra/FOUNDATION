@@ -15,6 +15,7 @@ Use for schema design, entity identity, ontology tools, or Foundation product-do
 - ALWAYS store AI-created widget component schemas and examples as ontology individuals; keep `foundation:WidgetType.widgetUsageNote` as a short pointer and retrieve the catalog on demand.
 
 ## Foundation vocabulary
+- Write all `foundation:SoftwareFeature`, `foundation:UserStory`, and `foundation:AcceptanceCriterion` labels and active scope fields in en-US. Keep historical changelog entries unchanged. Write user-facing chat in the user's language.
 - ALWAYS use `foundation:Persona` for product users. Foundation CORE serves software developers such as Daniel using its APIs. Foundation Desktop serves João by default, Daniel as a power user, and the AI Agent when acting on an end user's behalf. The primary agent and coder are execution tooling, not product personas.
 - When a capability has both reusable developer contracts and a Desktop visual workflow, represent both outcomes: keep Core-owned Features/User Stories for developer/API behavior and separate Desktop-owned Features/User Stories for visualization and end-user interaction. Link the related contracts or dependencies without moving stories between products; Core criteria alone do not validate the Desktop interface.
 - ALWAYS use `foundation:Blackboard`, `foundation:Conversation`, `foundation:AIConversationMessage`, and `foundation:AINotification` for chat and canvas concepts.

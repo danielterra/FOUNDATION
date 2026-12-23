@@ -22,11 +22,11 @@ fn tool_result(result: Result<Value, String>) -> ToolResult {
 }
 
 fn data_sync_transform_dry_run_context(
-    data_source_iri: &str,
+    raw_record_iri: &str,
 ) -> crate::process_automation::executor::ExecutionContext {
     let mut context = crate::process_automation::executor::ExecutionContext::new();
     context.insert("dryRun".to_string(), "true".to_string());
-    context.insert("inputIRIs".to_string(), data_source_iri.to_string());
+    context.insert("inputIRIs".to_string(), raw_record_iri.to_string());
     context
 }
 
@@ -1058,13 +1058,40 @@ fn trigger_transform_automation<'a>(
 
 use crate::owl::{Individual, Object};
 
+fn select_transform_code_task(
+    mut code_task_iris: Vec<String>,
+    requested: Option<&str>,
+    automation_iri: &str,
+) -> Result<String, String> {
+    code_task_iris.sort();
+    code_task_iris.dedup();
+    if let Some(requested) = requested {
+        return code_task_iris
+            .into_iter()
+            .find(|candidate| candidate == requested)
+            .ok_or_else(|| format!(
+                "CodeTask {requested} is not part of transformAutomation {automation_iri}"
+            ));
+    }
+    match code_task_iris.as_slice() {
+        [only] => Ok(only.clone()),
+        [] => Err(format!("transformAutomation {automation_iri} has no CodeTask node")),
+        _ => Err(format!(
+            "transformAutomation {automation_iri} has multiple CodeTask nodes; pass code_task_iri to select one: {}",
+            code_task_iris.join(", ")
+        )),
+    }
+}
+
 #[derive(Clone)]
 struct DataSyncUniqueResolution {
     criteria: Vec<DataSyncUniqueCriterion>,
     legacy_property_iri: Option<String>,
     legacy_value: Option<Object>,
     create_iri: String,
+    create_class_iri: Option<String>,
     require_single_value: bool,
+    create_on_ambiguous: bool,
     preserve_existing_on_reuse: bool,
 }
 
@@ -1098,6 +1125,18 @@ struct DataSyncEntityWrite {
 }
 
 fn parse_datasync_entity_write(value: &Value) -> Result<DataSyncEntityWrite, String> {
+    let parsed_value;
+    let value = match value {
+        Value::String(encoded) => {
+            parsed_value = serde_json::from_str::<Value>(encoded)
+                .map_err(|_| "each entity string must contain a JSON object".to_string())?;
+            &parsed_value
+        }
+        other => other,
+    };
+    if !value.is_object() {
+        return Err("each entity must be a JSON object".to_string());
+    }
     let class_iri = value["class_iri"]
         .as_str()
         .filter(|value| !value.is_empty())
@@ -1136,7 +1175,14 @@ fn parse_datasync_entity_write(value: &Value) -> Result<DataSyncEntityWrite, Str
                 .as_str()
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| "resolve_unique requires a cross-source create_iri fallback".to_string())?;
+            let create_class_iri = descriptor["create_class_iri"]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
             let legacy_property_iri = descriptor["property_iri"].as_str().filter(|value| !value.is_empty()).map(str::to_string);
+            if create_class_iri.is_some() && legacy_property_iri.is_some() {
+                return Err("create_class_iri requires criteria-based resolve_unique".into());
+            }
             let legacy_value = if legacy_property_iri.is_some() {
                 let value_json = descriptor.get("value").ok_or_else(|| "resolve_unique requires a value".to_string())?;
                 let objects = json_property_objects(value_json, &std::collections::HashMap::new())?;
@@ -1217,12 +1263,15 @@ fn parse_datasync_entity_write(value: &Value) -> Result<DataSyncEntityWrite, Str
                 }]
             };
             let require_single_value = descriptor["require_single_value"].as_bool().unwrap_or(false);
+            let create_on_ambiguous = descriptor["create_on_ambiguous"].as_bool().unwrap_or(false);
             Some(DataSyncUniqueResolution {
                 criteria,
                 legacy_property_iri,
                 legacy_value,
                 create_iri: create_iri.to_string(),
+                create_class_iri,
                 require_single_value,
+                create_on_ambiguous,
                 preserve_existing_on_reuse: descriptor.get("criteria").is_some(),
             })
         }
@@ -1258,6 +1307,38 @@ fn parse_datasync_entity_write(value: &Value) -> Result<DataSyncEntityWrite, Str
         replace_properties,
         revision_guard,
     })
+}
+
+fn parse_datasync_upsert_entities(args: &Value) -> Result<Vec<DataSyncEntityWrite>, String> {
+    if let Some(items) = args["entities"].as_array() {
+        if args.get("class_iri").is_some() || args.get("external_id").is_some() {
+            return Err("use either entities or the legacy single-entity fields".into());
+        }
+        if items.is_empty() {
+            return Err("at least one entity is required".into());
+        }
+        items.iter().map(parse_datasync_entity_write).collect()
+    } else {
+        let legacy = serde_json::json!({
+            "class_iri": args["class_iri"],
+            "external_id": args["external_id"],
+            "properties": args.get("properties").cloned().unwrap_or_else(|| serde_json::json!({})),
+            "target_iri": args["target_iri"],
+        });
+        Ok(vec![parse_datasync_entity_write(&legacy)?])
+    }
+}
+
+/// Validate the source-neutral shape of a Data Sync upsert before dry-run mocks it.
+pub(crate) fn validate_datasync_upsert_shape(args: &Value) -> Result<(), String> {
+    if args["data_source_iri"].as_str().filter(|value| !value.is_empty()).is_none() {
+        return Err("data_source_iri is required".into());
+    }
+    if args["raw_record_iri"].as_str().filter(|value| !value.is_empty()).is_none() {
+        return Err("raw_record_iri is required".into());
+    }
+    let _ = parse_datasync_upsert_entities(args)?;
+    Ok(())
 }
 
 fn data_sync_entity_key(entity: &DataSyncEntityWrite) -> (String, String) {
@@ -1623,12 +1704,26 @@ fn write_datasync_entities(
             };
             let entity = entities.iter().find(|entity| data_sync_entity_key(entity) == key).expect("ready unique entity");
             let resolution = entity.resolve_unique.as_ref().expect("ready entity has unique resolution");
+            let create_class_iri = resolution.create_class_iri.as_deref().unwrap_or(&entity.class_iri);
+            if !crate::owl::Class::exists(conn, create_class_iri) {
+                return Err(format!("resolve_unique create class {create_class_iri} does not exist"));
+            }
+            if !crate::core_ontology::data_sync::is_subclass_or_equal_checked(
+                conn,
+                create_class_iri,
+                &entity.class_iri,
+            )? {
+                return Err(format!(
+                    "resolve_unique create class {create_class_iri} is not a subclass of {}",
+                    entity.class_iri
+                ));
+            }
             ensure_unique_reference_shells(conn, entity, &entity_refs, entities, &mut seeded_reference_shells)?;
             let criteria = resolve_datasync_unique_criteria(&resolution.criteria, &entity_refs)?;
             let (iri, reused) = if let Some(target) = stale_targets.get(&key).or_else(|| known_targets.get(&key)) {
                 (target.clone(), entity.resolve_unique.is_some() && known_targets.contains_key(&key))
             } else if let Some(existing) = crate::core_ontology::data_sync::find_unique_entity_by_criteria_in_transaction(
-                conn, &entity.class_iri, &criteria, resolution.require_single_value,
+                conn, &entity.class_iri, &criteria, resolution.require_single_value, resolution.create_on_ambiguous,
             )? {
                 (existing, true)
             } else {
@@ -1692,7 +1787,7 @@ fn write_datasync_entities(
                         validate_requested_unique_criterion(conn, entity, criterion, resolution.require_single_value, &planned_refs, &planned_iris)?;
                     }
                     if known_targets.contains_key(&identity) {
-                    let actual = crate::core_ontology::data_sync::find_unique_entity_by_criteria_in_transaction(conn, &entity.class_iri, &criteria, resolution.require_single_value)?;
+                    let actual = crate::core_ontology::data_sync::find_unique_entity_by_criteria_in_transaction(conn, &entity.class_iri, &criteria, resolution.require_single_value, resolution.create_on_ambiguous)?;
                     let expected = known_targets.get(&identity).expect("known target checked");
                     if actual.as_ref().is_some_and(|target| target != expected) { return Err(format!("resolve_unique conflicts with SyncRecord target {expected}")); }
                     }
@@ -1739,7 +1834,8 @@ fn write_datasync_entities(
                 } else {
                     let label = entity.properties.get("label").and_then(Value::as_str)
                         .filter(|value| !value.trim().is_empty()).unwrap_or(&entity.external_id);
-                    let initial_status = data_sync_initial_status_iri(conn, &entity.class_iri,
+                    let create_class_iri = resolution.create_class_iri.as_deref().unwrap_or(&entity.class_iri);
+                    let initial_status = data_sync_initial_status_iri(conn, create_class_iri,
                         entity.properties.get("foundation:hasStatus"), &entity_refs)?;
                     if let (Some(property_iri), Some(value)) = (&resolution.legacy_property_iri, &resolution.legacy_value) {
                         (crate::core_ontology::data_sync::resolve_or_create_unique_entity_in_transaction(
@@ -1748,7 +1844,7 @@ fn write_datasync_entities(
                         )?, false)
                     } else {
                         (crate::core_ontology::data_sync::create_unique_entity_shell_in_transaction(
-                            conn, &entity.class_iri, &target, label, &initial_status,
+                            conn, create_class_iri, &target, label, &initial_status,
                         )?, false)
                     }
                 }
@@ -2111,25 +2207,9 @@ pub async fn datasync_upsert_item_tool(args: &Value, app: Option<&AppHandle>) ->
         }
     };
     let complete_raw = args.get("complete_raw").and_then(Value::as_bool).unwrap_or(true);
-    let entities = if let Some(items) = args["entities"].as_array() {
-        if args.get("class_iri").is_some() || args.get("external_id").is_some() {
-            return tool_result(Err("use either entities or the legacy single-entity fields".into()));
-        }
-        match items.iter().map(parse_datasync_entity_write).collect::<Result<Vec<_>, _>>() {
-            Ok(entities) => entities,
-            Err(error) => return tool_result(Err(error)),
-        }
-    } else {
-        let legacy = serde_json::json!({
-            "class_iri": args["class_iri"],
-            "external_id": args["external_id"],
-            "properties": args.get("properties").cloned().unwrap_or_else(|| serde_json::json!({})),
-            "target_iri": args["target_iri"],
-        });
-        match parse_datasync_entity_write(&legacy) {
-            Ok(entity) => vec![entity],
-            Err(error) => return tool_result(Err(error)),
-        }
+    let entities = match parse_datasync_upsert_entities(args) {
+        Ok(entities) => entities,
+        Err(error) => return tool_result(Err(error)),
     };
 
     let executor = app.state::<crate::owl::DbExecutor>();
@@ -2306,9 +2386,15 @@ pub async fn datasync_set_transform_tool(args: &Value, app: Option<&AppHandle>) 
 
     let dry_run = args["dry_run"].as_bool().unwrap_or(false);
 
-    // Resolve DataSource → transformAutomation → CodeTask
+    let requested_code_task_iri = args["code_task_iri"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+
+    // Resolve DataSource → transformAutomation → the explicitly selected CodeTask.
     let executor = app.state::<crate::owl::DbExecutor>();
     let ds_iri_clone = ds_iri.clone();
+    let requested_code_task_iri_for_lookup = requested_code_task_iri.clone();
 
     let resolve_result = executor
         .read(move |conn| {
@@ -2326,16 +2412,19 @@ pub async fn datasync_set_transform_tool(args: &Value, app: Option<&AppHandle>) 
             )
             .map_err(|e| e.to_string())?;
 
-            let code_task_iri = node_iris.into_iter().find(|node_iri| {
+            let code_task_iris = node_iris.into_iter().filter(|node_iri| {
                 crate::owl::get_iri_property(conn, node_iri, "rdf:type")
                     .ok()
                     .flatten()
                     .as_deref()
                     == Some("foundation:automation_CodeTask")
-            });
+            }).collect();
 
-            code_task_iri
-                .ok_or_else(|| format!("transformAutomation {} has no CodeTask node", auto_iri))
+            select_transform_code_task(
+                code_task_iris,
+                requested_code_task_iri_for_lookup.as_deref(),
+                &auto_iri,
+            )
         })
         .await;
 
@@ -2364,12 +2453,49 @@ pub async fn datasync_set_transform_tool(args: &Value, app: Option<&AppHandle>) 
     if dry_run {
         // Execute the candidate script against real data with writes mocked.
         // We do NOT use run_automation (which persists control instances).
+        let source_for_sample = ds_iri.clone();
+        let sample_result = executor
+            .read(move |conn| {
+                let (eligible, _) = crate::core_ontology::data_sync::list_eligible_raw_iris(
+                    conn,
+                    &source_for_sample,
+                    1,
+                    chrono::Utc::now(),
+                    &std::collections::HashSet::new(),
+                )?;
+                Ok(eligible.into_iter().next())
+            })
+            .await;
+        let raw_record_iri = match sample_result {
+            Ok(Some(iri)) => iri,
+            Ok(None) => {
+                return ToolResult {
+                    success: true,
+                    result: Some(serde_json::json!({
+                        "dry_run": true,
+                        "script_output": null,
+                        "intercepted_writes": [],
+                        "note": "No eligible pending RawDataRecord is available for this DataSource",
+                    })),
+                    error: None,
+                    concept: None,
+                };
+            }
+            Err(error) => {
+                return ToolResult {
+                    success: false,
+                    result: None,
+                    error: Some(format!("Could not select a pending RawDataRecord: {error}")),
+                    concept: None,
+                };
+            }
+        };
         let script_clone = script.clone();
         let app_clone = app.clone();
         let handle = tokio::runtime::Handle::current();
 
         let exec_result = tokio::task::spawn_blocking(move || {
-            let ctx = data_sync_transform_dry_run_context(&ds_iri);
+            let ctx = data_sync_transform_dry_run_context(&raw_record_iri);
             crate::process_automation::code_task::run_script_dry_run_collect(
                 &script_clone,
                 &ctx,
@@ -2474,11 +2600,23 @@ mod transform_dry_run_context_tests {
     use super::*;
 
     #[test]
-    fn dry_run_context_preserves_the_data_source_input() {
-        let context = data_sync_transform_dry_run_context("foundation:DataSource_fixture");
+    fn transform_script_selection_requires_explicit_choice_for_multiple_code_tasks() {
+        let tasks = vec!["foundation:CodeTask_transform".to_string(), "foundation:CodeTask_ack".to_string()];
+        let error = select_transform_code_task(tasks.clone(), None, "foundation:Automation_fixture").unwrap_err();
+        assert!(error.contains("multiple CodeTask nodes"), "{error}");
+        assert_eq!(
+            select_transform_code_task(tasks.clone(), Some("foundation:CodeTask_ack"), "foundation:Automation_fixture").unwrap(),
+            "foundation:CodeTask_ack"
+        );
+        assert!(select_transform_code_task(tasks, Some("foundation:CodeTask_outside"), "foundation:Automation_fixture").unwrap_err().contains("is not part of transformAutomation"));
+    }
+
+    #[test]
+    fn dry_run_context_preserves_the_raw_record_input() {
+        let context = data_sync_transform_dry_run_context("foundation:RawDataRecord_fixture");
         assert_eq!(
             context.get("inputIRIs").map(String::as_str),
-            Some("foundation:DataSource_fixture")
+            Some("foundation:RawDataRecord_fixture")
         );
         assert_eq!(context.get("dryRun").map(String::as_str), Some("true"));
     }
@@ -3305,6 +3443,133 @@ mod multi_entity_transform_tests {
         }
     }
 
+    fn configure_agent_email_resolution(conn: &mut Connection) {
+        for (iri, parent, allowed_statuses) in [
+            ("test:AgentCapacity", "owl:Thing", vec!["foundation:Pending"]),
+            ("test:Person", "test:AgentCapacity", vec!["foundation:Pending"]),
+            ("test:EmailAddress", "owl:Thing", vec!["foundation:Pending"]),
+        ] {
+            define(conn, "define_class", serde_json::json!({"operations": [{
+                "iri": iri,
+                "label": iri,
+                "icon": "sync_alt",
+                "super_classes": [parent],
+                "add_properties": ["foundation:hasStatus"],
+                "allowed_statuses": allowed_statuses
+            }]}));
+        }
+        define(conn, "define_property", serde_json::json!({"operations": [{
+            "iri": "test:hasEmailAddress",
+            "label": "Email address",
+            "property_type": "object",
+            "range": "test:EmailAddress",
+            "domains": ["test:AgentCapacity"]
+        }]}));
+        define(conn, "define_property", serde_json::json!({"operations": [{
+            "iri": "test:emailAddress",
+            "label": "Email address value",
+            "property_type": "datatype",
+            "range": "xsd:string",
+            "domains": ["test:EmailAddress"]
+        }]}));
+    }
+
+    fn agent_email_resolution_entity(address: &str, address_iri: &str, fallback: &str) -> DataSyncEntityWrite {
+        parse_datasync_entity_write(&serde_json::json!({
+            "class_iri": "test:AgentCapacity",
+            "external_id": format!("email:{address}"),
+            "properties": {
+                "label": address,
+                "foundation:hasStatus": "foundation:Pending",
+                "test:hasEmailAddress": {"@iri": address_iri}
+            },
+            "resolve_unique": {
+                "criteria": [{
+                    "path": ["test:hasEmailAddress", "test:emailAddress"],
+                    "value": {"@value": address, "@type": "xsd:string"}
+                }],
+                "create_iri": fallback,
+                "create_class_iri": "test:Person",
+                "require_single_value": true
+            }
+        })).unwrap()
+    }
+
+    fn add_email_address(conn: &mut Connection, iri: &str, value: &str) {
+        Individual::new(iri).assert(conn, "test:EmailAddress", value, "sync_alt", "fixture").unwrap();
+        Individual::new(iri).add_property(
+            conn,
+            "foundation:hasStatus",
+            vec![Object::Iri("foundation:Pending".into())],
+            "fixture",
+        ).unwrap();
+        Individual::new(iri).add_property(
+            conn,
+            "test:emailAddress",
+            vec![Object::Literal { value: value.into(), datatype: Some("xsd:string".into()), language: None }],
+            "fixture",
+        ).unwrap();
+    }
+
+    #[test]
+    fn resolve_unique_can_create_declared_subclass_and_reject_ambiguous_matches() {
+        let (mut conn, source, _) = setup();
+        configure_agent_email_resolution(&mut conn);
+
+        let unique_address = "known@example.invalid";
+        let unique_address_iri = "test:EmailAddress_unique";
+        let existing_person = "test:Person_existing";
+        add_email_address(&mut conn, unique_address_iri, unique_address);
+        Individual::new(existing_person).assert(&mut conn, "test:Person", existing_person, "sync_alt", "fixture").unwrap();
+        Individual::new(existing_person).add_property(
+            &mut conn, "foundation:hasStatus", vec![Object::Iri("foundation:Pending".into())], "fixture",
+        ).unwrap();
+        Individual::new(existing_person).add_property(
+            &mut conn, "test:hasEmailAddress", vec![Object::Iri(unique_address_iri.into())], "fixture",
+        ).unwrap();
+        add_source_raw(&mut conn, source, "foundation:RawDataRecord_unique_agent");
+        let existing = agent_email_resolution_entity(unique_address, unique_address_iri, "test:Person_unused_unique_fallback");
+        let result = write_datasync_entities(
+            &mut conn, source, "foundation:RawDataRecord_unique_agent", &[existing], false,
+        ).unwrap();
+        assert_eq!(serde_json::from_str::<Vec<String>>(&result).unwrap(), vec![existing_person]);
+        assert!(crate::owl::get_iri_property(&conn, "test:Person_unused_unique_fallback", "rdf:type").unwrap().is_none());
+
+        let new_address = "new@example.invalid";
+        let new_address_iri = "test:EmailAddress_new";
+        add_email_address(&mut conn, new_address_iri, new_address);
+        add_source_raw(&mut conn, source, "foundation:RawDataRecord_new_agent");
+        let fallback = "test:Person_new_fallback";
+        let created = agent_email_resolution_entity(new_address, new_address_iri, fallback);
+        let result = write_datasync_entities(
+            &mut conn, source, "foundation:RawDataRecord_new_agent", &[created], false,
+        ).unwrap();
+        assert_eq!(serde_json::from_str::<Vec<String>>(&result).unwrap(), vec![fallback]);
+        assert!(crate::owl::is_instance_of(&conn, fallback, "test:Person"));
+        assert_eq!(crate::owl::get_all_iri_properties(&conn, fallback, "test:hasEmailAddress").unwrap(), vec![new_address_iri]);
+
+        let ambiguous_address = "ambiguous@example.invalid";
+        let ambiguous_address_iri = "test:EmailAddress_ambiguous";
+        add_email_address(&mut conn, ambiguous_address_iri, ambiguous_address);
+        for person in ["test:Person_ambiguous_a", "test:Person_ambiguous_b"] {
+            Individual::new(person).assert(&mut conn, "test:Person", person, "sync_alt", "fixture").unwrap();
+            Individual::new(person).add_property(
+                &mut conn, "foundation:hasStatus", vec![Object::Iri("foundation:Pending".into())], "fixture",
+            ).unwrap();
+            Individual::new(person).add_property(
+                &mut conn, "test:hasEmailAddress", vec![Object::Iri(ambiguous_address_iri.into())], "fixture",
+            ).unwrap();
+        }
+        add_source_raw(&mut conn, source, "foundation:RawDataRecord_ambiguous_agent");
+        let ambiguous = agent_email_resolution_entity(ambiguous_address, ambiguous_address_iri, "test:Person_ambiguous_fallback");
+        let error = write_datasync_entities(
+            &mut conn, source, "foundation:RawDataRecord_ambiguous_agent", &[ambiguous], false,
+        ).unwrap_err();
+        assert!(error.contains("resolve_unique found multiple test:AgentCapacity matches"), "{error}");
+        assert!(crate::owl::get_iri_property(&conn, "test:Person_ambiguous_fallback", "rdf:type").unwrap().is_none());
+        assert_eq!(crate::core_ontology::data_sync::inspect_raw_record(&conn, "foundation:RawDataRecord_ambiguous_agent").unwrap().transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_PENDING));
+    }
+
     fn add_contact(conn: &mut Connection, contact: &str, email: Option<&str>, method: Option<&str>, value: Option<&str>) {
         Individual::new(contact).assert(conn, "test:Contact", contact, "sync_alt", "fixture").unwrap();
         Individual::new(contact).add_property(conn, "foundation:hasStatus", vec![Object::Iri("foundation:Pending".into())], "fixture").unwrap();
@@ -3408,6 +3673,24 @@ mod multi_entity_transform_tests {
         assert!(error.contains("multiple"), "{error}");
         assert_eq!(crate::core_ontology::data_sync::inspect_raw_record(&conn, raw).unwrap().transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_PENDING));
         assert!(crate::owl::get_iri_property(&conn, "test:Contact_fallback_ambiguous", "rdf:type").unwrap().is_none());
+
+        add_source_raw(&mut conn, source, "foundation:RawDataRecord_ambiguous_create");
+        let create_on_ambiguous = serde_json::json!({
+            "class_iri": "test:Contact", "external_id": "provider-contact-ambiguous",
+            "properties": {
+                "label": "Deterministic fallback contact",
+                "test:contactEmail": {"@value": "shared", "@type": "xsd:string"},
+                "test:contactMethod": {"@iri": "test:Method_path"}
+            },
+            "resolve_unique": {"create_iri": "test:Contact_fallback_on_ambiguous", "create_on_ambiguous": true, "criteria": [
+                {"path": ["test:contactEmail"], "value": {"@value": "shared", "@type": "xsd:string"}},
+                {"path": ["test:contactMethod", "test:contactValue"], "value": {"@value": "shared", "@type": "xsd:string"}}
+            ]}
+        });
+        let create_entity = parse_datasync_entity_write(&create_on_ambiguous).expect("explicit ambiguity fallback parses");
+        let create_result = write_datasync_entities(&mut conn, source, "foundation:RawDataRecord_ambiguous_create", &[create_entity], true).unwrap();
+        assert_eq!(serde_json::from_str::<Vec<String>>(&create_result).unwrap(), vec!["test:Contact_fallback_on_ambiguous"]);
+        assert_eq!(crate::owl::get_iri_property(&conn, "test:Contact_fallback_on_ambiguous", "rdf:type").unwrap().as_deref(), Some("test:Contact"));
 
         add_source_raw(&mut conn, source, "foundation:RawDataRecord_dedup_union");
         add_contact(&mut conn, "test:Contact_both", Some("both"), Some("test:Method_both"), Some("both"));
@@ -4534,15 +4817,15 @@ mod multi_entity_transform_tests {
         Individual::new("test:run-latest").add_property(&mut conn,"foundation:syncRunRawRecord",vec![Object::Iri("test:raw-latest".into())],"test").unwrap();
         // A new unique value may not exist yet: update the known target.
         let mut novel=mk("old",None,serde_json::json!({"label":"new-value", "test:linksTo":[{"@iri":"foundation:Status_1781300928559"}]}));
-        novel.resolve_unique=Some(DataSyncUniqueResolution { criteria:vec![DataSyncUniqueCriterion { property_path:vec!["test:linksTo".into()], value:DataSyncUniqueValue::Object(Object::Iri("foundation:Status_1781300928559".into())) }], legacy_property_iri:None, legacy_value:None, create_iri:"test:novel-shell".into(), require_single_value:true, preserve_existing_on_reuse:false });
+        novel.resolve_unique=Some(DataSyncUniqueResolution { criteria:vec![DataSyncUniqueCriterion { property_path:vec!["test:linksTo".into()], value:DataSyncUniqueValue::Object(Object::Iri("foundation:Status_1781300928559".into())) }], legacy_property_iri:None, legacy_value:None, create_iri:"test:novel-shell".into(), create_class_iri:None, require_single_value:true, create_on_ambiguous:false, preserve_existing_on_reuse:false });
         let novel_criteria = resolve_datasync_unique_criteria(&novel.resolve_unique.as_ref().unwrap().criteria, &std::collections::HashMap::new()).unwrap();
-        assert_eq!(crate::core_ontology::data_sync::find_unique_entity_by_criteria_in_transaction(&conn,"test:Thing",&novel_criteria,true).unwrap(),None);
+        assert_eq!(crate::core_ontology::data_sync::find_unique_entity_by_criteria_in_transaction(&conn,"test:Thing",&novel_criteria,true,false).unwrap(),None);
         let novel_result=write_datasync_entities(&mut conn,source,"test:raw-latest",&[novel],true).unwrap();
         let novel_iris:Vec<String>=serde_json::from_str(&novel_result).unwrap();
         assert_eq!(novel_iris,vec![actual.to_string()]);
         assert!(crate::owl::get_iri_property(&conn,"test:novel-shell","rdf:type").unwrap().is_none());
         let known_criteria = vec![crate::core_ontology::data_sync::UniqueEntityCriterion { property_path:vec!["test:linksTo".into()], value:Object::Iri("foundation:Status_1781300928559".into()) }];
-        assert_eq!(crate::core_ontology::data_sync::find_unique_entity_by_criteria_in_transaction(&conn,"test:Thing",&known_criteria,true).unwrap().as_deref(),Some(actual));
+        assert_eq!(crate::core_ontology::data_sync::find_unique_entity_by_criteria_in_transaction(&conn,"test:Thing",&known_criteria,true,false).unwrap().as_deref(),Some(actual));
 
         // Matching the known target must retain preserve_existing_on_reuse.
         Individual::new("test:run-match").assert(&mut conn,"foundation:SyncRun","match","sync_alt","test").unwrap();
@@ -4552,7 +4835,7 @@ mod multi_entity_transform_tests {
         Individual::new("test:raw-match").add_property(&mut conn,"foundation:hasStatus",vec![Object::Iri("foundation:Pending".into())],"test").unwrap();
         Individual::new("test:run-match").add_property(&mut conn,"foundation:syncRunRawRecord",vec![Object::Iri("test:raw-match".into())],"test").unwrap();
         let mut matched=mk("old",None,serde_json::json!({"label":"must-preserve", "test:linksTo":[{"@iri":"foundation:Status_1781300928559"}]}));
-        matched.resolve_unique=Some(DataSyncUniqueResolution { criteria:known_criteria.into_iter().map(DataSyncUniqueCriterion::from).collect(), legacy_property_iri:None, legacy_value:None, create_iri:"test:match-shell".into(), require_single_value:true, preserve_existing_on_reuse:true });
+        matched.resolve_unique=Some(DataSyncUniqueResolution { criteria:known_criteria.into_iter().map(DataSyncUniqueCriterion::from).collect(), legacy_property_iri:None, legacy_value:None, create_iri:"test:match-shell".into(), create_class_iri:None, require_single_value:true, create_on_ambiguous:false, preserve_existing_on_reuse:true });
         let matched_result=write_datasync_entities(&mut conn,source,"test:raw-match",&[matched],true).unwrap();
         let matched_iris:Vec<String>=serde_json::from_str(&matched_result).unwrap();
         assert_eq!(matched_iris,vec![actual.to_string()]);
@@ -4569,9 +4852,9 @@ mod multi_entity_transform_tests {
         Individual::new("test:other").add_property(&mut conn,"foundation:hasStatus",vec![Object::Iri("foundation:Pending".into())],"test").unwrap();
         Individual::new("test:other").add_property(&mut conn,"test:linksTo",vec![Object::Iri("foundation:Status_1781300928637".into())],"test").unwrap();
         let mut conflict=mk("old",None,serde_json::json!({"label":"unsafe-other", "test:linksTo":[{"@iri":"foundation:Status_1781300928637"}]}));
-        conflict.resolve_unique=Some(DataSyncUniqueResolution { criteria:vec![DataSyncUniqueCriterion { property_path:vec!["test:linksTo".into()], value:DataSyncUniqueValue::Object(Object::Iri("foundation:Status_1781300928637".into())) }], legacy_property_iri:None, legacy_value:None, create_iri:"test:other-shell".into(), require_single_value:true, preserve_existing_on_reuse:false });
+        conflict.resolve_unique=Some(DataSyncUniqueResolution { criteria:vec![DataSyncUniqueCriterion { property_path:vec!["test:linksTo".into()], value:DataSyncUniqueValue::Object(Object::Iri("foundation:Status_1781300928637".into())) }], legacy_property_iri:None, legacy_value:None, create_iri:"test:other-shell".into(), create_class_iri:None, require_single_value:true, create_on_ambiguous:false, preserve_existing_on_reuse:false });
         let conflict_criteria = resolve_datasync_unique_criteria(&conflict.resolve_unique.as_ref().unwrap().criteria, &std::collections::HashMap::new()).unwrap();
-        assert_eq!(crate::core_ontology::data_sync::find_unique_entity_by_criteria_in_transaction(&conn,"test:Thing",&conflict_criteria,true).unwrap().as_deref(),Some("test:other"));
+        assert_eq!(crate::core_ontology::data_sync::find_unique_entity_by_criteria_in_transaction(&conn,"test:Thing",&conflict_criteria,true,false).unwrap().as_deref(),Some("test:other"));
         let conflict_error=write_datasync_entities(&mut conn,source,"test:raw-final",&[conflict],true).unwrap_err();
         assert!(conflict_error.contains("resolve_unique conflicts with SyncRecord target"),"{conflict_error}");
         assert!(crate::owl::get_iri_property(&conn,"test:other-shell","rdf:type").unwrap().is_none());
@@ -4579,14 +4862,20 @@ mod multi_entity_transform_tests {
         Individual::new("test:duplicate").assert(&mut conn,"test:Thing","duplicate","sync_alt","test").unwrap();
         Individual::new("test:duplicate").add_property(&mut conn,"foundation:hasStatus",vec![Object::Iri("foundation:Pending".into())],"test").unwrap();
         Individual::new("test:duplicate").add_property(&mut conn,"test:linksTo",vec![Object::Iri("foundation:Pending".into())],"test").unwrap();
-        let mut ambiguous=mk("old",None,serde_json::json!({"label":"unsafe", "test:linksTo":[{"@iri":"foundation:Pending"}]}));
-        ambiguous.resolve_unique=Some(DataSyncUniqueResolution { criteria:vec![DataSyncUniqueCriterion { property_path:vec!["test:linksTo".into()], value:DataSyncUniqueValue::Object(Object::Iri("foundation:Pending".into())) }], legacy_property_iri:None, legacy_value:None, create_iri:"test:unused-shell".into(), require_single_value:true, preserve_existing_on_reuse:true });
+        let mut ambiguous=mk("ambiguous-identity",None,serde_json::json!({"label":"unsafe", "test:linksTo":[{"@iri":"foundation:Pending"}]}));
+        ambiguous.resolve_unique=Some(DataSyncUniqueResolution { criteria:vec![DataSyncUniqueCriterion { property_path:vec!["test:linksTo".into()], value:DataSyncUniqueValue::Object(Object::Iri("foundation:Pending".into())) }], legacy_property_iri:None, legacy_value:None, create_iri:"test:unused-shell".into(), create_class_iri:None, require_single_value:true, create_on_ambiguous:false, preserve_existing_on_reuse:true });
         let ambiguous_criteria = resolve_datasync_unique_criteria(&ambiguous.resolve_unique.as_ref().unwrap().criteria, &std::collections::HashMap::new()).unwrap();
-        let duplicate_error=crate::core_ontology::data_sync::find_unique_entity_by_criteria_in_transaction(&conn,"test:Thing",&ambiguous_criteria,true).unwrap_err();
+        let duplicate_error=crate::core_ontology::data_sync::find_unique_entity_by_criteria_in_transaction(&conn,"test:Thing",&ambiguous_criteria,true,false).unwrap_err();
         assert!(duplicate_error.contains("found multiple"),"{duplicate_error}");
-        let ambiguous_error=write_datasync_entities(&mut conn,source,"test:raw-final",&[ambiguous],true).unwrap_err();
+        let ambiguous_error=write_datasync_entities(&mut conn,source,"test:raw-final",&[ambiguous.clone()],true).unwrap_err();
         assert!(ambiguous_error.contains("found multiple"),"{ambiguous_error}");
         assert!(crate::owl::get_iri_property(&conn,"test:unused-shell","rdf:type").unwrap().is_none());
+        assert_eq!(crate::core_ontology::data_sync::find_unique_entity_by_criteria_in_transaction(&conn,"test:Thing",&ambiguous_criteria,true,true).unwrap(),None);
+        let mut create_on_ambiguous=ambiguous;
+        create_on_ambiguous.resolve_unique.as_mut().unwrap().create_on_ambiguous=true;
+        let created=write_datasync_entities(&mut conn,source,"test:raw-final",&[create_on_ambiguous],true).unwrap();
+        assert_eq!(serde_json::from_str::<Vec<String>>(&created).unwrap(),vec!["test:unused-shell"]);
+        assert_eq!(crate::owl::get_iri_property(&conn,"test:unused-shell","rdf:type").unwrap().as_deref(),Some("test:Thing"));
         assert_eq!(crate::owl::get_literal_property(&conn,actual,"rdfs:label").unwrap().as_deref(),Some("new-value"));
     }
 
@@ -4708,3 +4997,7 @@ mod multi_entity_transform_tests {
         assert_eq!(detail.transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_PENDING));
     }
 }
+
+#[cfg(test)]
+#[path = "data_sync_imap_pipeline_tests.rs"]
+mod imap_pipeline_tests;

@@ -13,6 +13,62 @@ pub const STATUS_TRANSFORMED: &str = "foundation:Status_1781300928585";
 pub const STATUS_PENDING: &str = "foundation:Pending";
 pub const STATUS_ERROR: &str = "foundation:Status_1781300928559";
 pub const STATUS_SKIPPED: &str = "foundation:Status_1781300928612";
+pub const DATA_SOURCE_APPLICATION_INSTANCE: &str = "foundation:belongsToApplicationInstance";
+pub const APPLICATION_INSTANCE_IRI: &str = "foundation:ThisFoundationInstance";
+
+/// Link one DataSource to the canonical Foundation Application instance.
+/// The operation is idempotent and rejects a conflicting owner.
+pub(crate) fn link_data_source_to_application_instance(
+    conn: &mut Connection,
+    data_source_iri: &str,
+) -> Result<(), String> {
+    let data_source_types = crate::owl::get_all_iri_properties(conn, data_source_iri, "rdf:type")
+        .map_err(|error| error.to_string())?;
+    if !data_source_types.iter().any(|iri| iri == "foundation:DataSource") {
+        return Err(format!("DataSource is missing or has the wrong type: {data_source_iri}"));
+    }
+
+    let application_types = crate::owl::get_all_iri_properties(
+        conn,
+        APPLICATION_INSTANCE_IRI,
+        "rdf:type",
+    )
+    .map_err(|error| error.to_string())?;
+    if !application_types.iter().any(|iri| iri == "foundation:Application") {
+        return Err("Foundation Application instance is missing or has the wrong type".into());
+    }
+
+    let links = crate::owl::get_all_iri_properties(
+        conn,
+        data_source_iri,
+        DATA_SOURCE_APPLICATION_INSTANCE,
+    )
+    .map_err(|error| error.to_string())?;
+    match links.as_slice() {
+        [] => Individual::new(data_source_iri)
+            .add_property(
+                conn,
+                DATA_SOURCE_APPLICATION_INSTANCE,
+                vec![Object::Iri(APPLICATION_INSTANCE_IRI.to_string())],
+                "data_sync",
+            )
+            .map_err(|error| format!("DataSource application instance link: {error}")),
+        [owner] if owner == APPLICATION_INSTANCE_IRI => Ok(()),
+        _ => Err(format!("DataSource application instance conflict: {data_source_iri}")),
+    }
+}
+
+/// Link a DataSource when setup has already created the installation root.
+/// First-run provisioning can run before that root exists.
+pub(crate) fn link_data_source_if_application_instance_exists(
+    conn: &mut Connection,
+    data_source_iri: &str,
+) -> Result<(), String> {
+    if !Individual::exists(conn, APPLICATION_INSTANCE_IRI).map_err(|error| error.to_string())? {
+        return Ok(());
+    }
+    link_data_source_to_application_instance(conn, data_source_iri)
+}
 
 /// Delay after a failed attempt, doubling from one second up to five minutes.
 /// `attempt` is one-based; zero is treated as the first attempt.
@@ -210,6 +266,7 @@ pub fn find_unique_entity_by_criteria_in_transaction(
     class_iri: &str,
     criteria: &[UniqueEntityCriterion],
     require_single_value: bool,
+    create_on_ambiguous: bool,
 ) -> Result<Option<String>, String> {
     if !Class::exists(conn, class_iri) {
         return Err(format!("resolve_unique class {class_iri} does not exist"));
@@ -276,6 +333,7 @@ pub fn find_unique_entity_by_criteria_in_transaction(
     match candidates.len() {
         0 => Ok(None),
         1 => Ok(candidates.into_iter().next()),
+        _ if create_on_ambiguous => Ok(None),
         _ => Err(format!("resolve_unique found multiple {class_iri} matches across exact criteria")),
     }
 }
@@ -543,6 +601,13 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
                 PropertyType::ObjectProperty,
                 "foundation:ExternalServiceConnector",
             ),
+            (
+                "foundation:belongsToApplicationInstance",
+                "Belongs to Application Instance",
+                "Foundation Application instance that owns this DataSource configuration.",
+                PropertyType::ObjectProperty,
+                "foundation:Application",
+            ),
         ] {
             ensure_data_source_contract_property(
                 conn,
@@ -723,6 +788,27 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
                     "data_sync_schema",
                 )
                 .map_err(|error| format!("DataSource default WidgetType: {error}"))?;
+        }
+
+        // `sync_schema` runs during normal deferred startup. Backfill the
+        // small set of existing sources after setup has created the root.
+        // First-run setup also links its pre-created IMAP source directly.
+        if Individual::exists(conn, APPLICATION_INSTANCE_IRI)
+            .map_err(|error| error.to_string())?
+        {
+            let application_types = crate::owl::get_all_iri_properties(
+                conn,
+                APPLICATION_INSTANCE_IRI,
+                "rdf:type",
+            )
+            .map_err(|error| error.to_string())?;
+            if application_types.iter().any(|iri| iri == "foundation:Application") {
+                let data_sources = Class::get_instances(conn, DATA_SOURCE_CLASS)
+                    .map_err(|error| format!("DataSource backfill query failed: {error}"))?;
+                for data_source_iri in data_sources {
+                    link_data_source_to_application_instance(conn, &data_source_iri)?;
+                }
+            }
         }
         Ok(())
     })

@@ -1130,7 +1130,7 @@ Example — find all active Tasks whose due date is before this Project's deadli
         ToolTemplate {
             name: "datasync_upsert_item".to_string(),
             array_mode: false,
-            description: "Materialize or update one or more domain entities from one Pending RawDataRecord. Use entities[] for a multi-entity result; each entry has class_iri, stable external_id, optional properties, target_iri and replace_properties. A result may alternatively use resolve_unique with an exact property/value and a cross-source-stable create_iri fallback; it cannot be combined with target_iri. Property values may be scalar, arrays of values, {\"@iri\":\"...\"}, or typed literals {\"@value\":\"...\",\"@type\":\"xsd:dateTime\"}. By default, all entities, SyncRecords and the final Transformed status commit in one transaction. `complete_raw=false` persists the domain entities/SyncRecords and links the durable result, but leaves the RAW Pending until a source-acknowledgement Code Task succeeds; it also supports unresolved media dependencies. This mode requires Pending at entry. The legacy single-entity fields remain supported.".to_string(),
+            description: "Materialize or update one or more domain entities from one Pending RawDataRecord. Use entities[] for a multi-entity result; each entry has class_iri, stable external_id, optional properties, target_iri and replace_properties. A result may alternatively use resolve_unique with exact criteria and a cross-source-stable create_iri fallback; it cannot be combined with target_iri. Criteria-based resolve_unique may set create_class_iri to a declared subclass for fallback creation; lookup still checks class_iri. Set create_on_ambiguous=true only when the source contract requires a deterministic source-scoped entity instead of reusing ambiguous matches. Property values may be scalar, arrays of values, {\"@iri\":\"...\"}, or typed literals {\"@value\":\"...\",\"@type\":\"xsd:dateTime\"}. By default, all entities, SyncRecords and the final Transformed status commit in one transaction. `complete_raw=false` persists the domain entities/SyncRecords and links the durable result, but leaves the RAW Pending until a source-acknowledgement Code Task succeeds; it also supports unresolved media dependencies. This mode requires Pending at entry. The legacy single-entity fields remain supported.".to_string(),
             parameters: vec![
                 Parameter {
                     name: "data_source_iri".to_string(),
@@ -1198,7 +1198,7 @@ Example — find all active Tasks whose due date is before this Project's deadli
                 Parameter {
                     name: "entities".to_string(),
                     param_type: "array".to_string(),
-                    description: "Optional atomic result list. Each result requires class_iri and external_id, and may specify properties, target_iri, or resolve_unique. `resolve_unique` is the generic one-match/create operation and must not accompany target_iri. Use this instead of class_iri/external_id/properties/target_iri.".to_string(),
+                    description: "Optional atomic result list. Each result requires class_iri and external_id, and may specify properties, target_iri, or resolve_unique. `resolve_unique` is the generic one-match/create operation and must not accompany target_iri. Its optional create_class_iri must be a declared subclass of class_iri. Its optional create_on_ambiguous=true treats multiple exact candidates as no reusable match and creates the stable fallback entity for this source identity. Use this only when the source contract defines that behavior. Use this instead of the legacy single-entity fields.".to_string(),
                     required: false,
                     schema: Some(serde_json::json!({
                         "type": "array",
@@ -1210,11 +1210,14 @@ Example — find all active Tasks whose due date is before this Project's deadli
                                 "external_id": {"type": "string"},
                                 "target_iri": {"type": "string"},
                                 "properties": {"type": "object", "additionalProperties": true},
-                                "resolve_unique": {"type": "object", "required": ["property_iri", "value", "create_iri"], "properties": {
+                                "resolve_unique": {"type": "object", "required": ["create_iri"], "properties": {
                                     "property_iri": {"type": "string"},
                                     "value": {"type": "object", "required": ["@iri"], "properties": {"@iri": {"type": "string"}}},
-                                    "create_iri": {"type": "string", "description": "Cross-source-stable target IRI used only when no exact match exists."},
-                                    "require_single_value": {"type": "boolean", "description": "When true, an existing match must have exactly the one requested IRI value."}
+                                    "create_iri": {"type": "string", "description": "Stable fallback target IRI used when there is no unique exact match."},
+                                    "create_class_iri": {"type": "string", "description": "Optional declared subclass used when create_iri is created. Lookup still uses the entity class_iri."},
+                                    "criteria": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"type": "object", "required": ["path", "value"], "properties": {"path": {"type": "array", "minItems": 1, "maxItems": 2, "items": {"type": "string"}}, "value": {}}}},
+                                    "require_single_value": {"type": "boolean", "description": "When true, an existing match must have exactly the one requested IRI value."},
+                                    "create_on_ambiguous": {"type": "boolean", "description": "When true, multiple exact matches use the deterministic create_iri fallback instead of failing. Default false preserves fail-closed behavior."}
                                 }},
                                 "replace_properties": {"type": "array", "items": {"type": "string"}},
                                 "only_if_newer": {"type": "object", "required": ["property", "value"], "properties": {"property": {"type": "string"}, "value": {"oneOf": [{"type": "string", "format": "date-time"}, {"type": "integer", "description": "epoch milliseconds"}]}}}
@@ -1494,13 +1497,20 @@ Example — find all active Tasks whose due date is before this Project's deadli
         ToolTemplate {
             name: "datasync_set_transform".to_string(),
             array_mode: false,
-            description: "Set the Rhai transform script for a DataSource. Always validates the script first — invalid scripts are rejected and the existing script is preserved. With dry_run=true, executes the candidate script against real pending records with all writes mocked, returning what would have been created/updated without persisting anything. Without dry_run, persists foundation:script on the DataSource's transform CodeTask and triggers revalidation via the script_validator.".to_string(),
+            description: "Set the Rhai transform script on a CodeTask in a DataSource's transform Automation. Always validates the script first — invalid scripts are rejected and the existing script is preserved. Pass code_task_iri when the Automation has multiple CodeTask nodes. With dry_run=true, executes the candidate script against real pending records with all writes mocked, returning what would have been created/updated without persisting anything. Without dry_run, persists foundation:script on the selected CodeTask and triggers revalidation via the script_validator.".to_string(),
             parameters: vec![
                 Parameter {
                     name: "data_source_iri".to_string(),
                     param_type: "string".to_string(),
                     description: "IRI of the DataSource whose transform script to set (e.g. 'foundation:DataSource_123').".to_string(),
                     required: true,
+                    schema: None,
+                },
+                Parameter {
+                    name: "code_task_iri".to_string(),
+                    param_type: "string".to_string(),
+                    description: "Optional CodeTask IRI. Required when the DataSource transform Automation has more than one CodeTask. The IRI must belong to that Automation.".to_string(),
+                    required: false,
                     schema: None,
                 },
                 Parameter {

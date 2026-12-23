@@ -15,6 +15,20 @@ Use this workflow whenever the primary agent creates or revises UI planning for 
 4. Save an immutable version outside Git in a persistent private visualization area. Use a descriptive Feature-based directory and revision or content-hash filename. Restrict directory/file permissions to the current user where supported. Never overwrite an earlier candidate.
 5. Record the absolute path, SHA-256, byte size, Feature/Story/AC coverage and gaps, token/component mapping references, and a short statement of what the SVG depicts. Then continue to the preview and approval steps below.
 
+## Storyboard frames
+
+- Build the mockup as a sequence of clearly numbered frames. Each frame tells one user-facing part of the story.
+- Match each full-screen frame to the user's current logical display size in CSS points. Do not use the Retina pixel count as the CSS viewport size. Keep controls, text, spacing, and panels at the scale used by the product.
+- Do not shrink several full-screen frames into one overview sheet. Stack full-screen frames in the SVG so each frame can be viewed at 100 percent scale.
+- Show the Foundation application around the feature in every frame. Include the vertical menu, the blackboard, and the relevant widget or Inspector. Include the chat area when the flow uses chat. Keep the blackboard as the main context for board and widget work.
+- Do not show a widget or form as an isolated floating component. Show where it appears and what remains visible around it.
+- Give each frame a short heading and one concise sentence that states what the user does or sees. Use arrows or clear step numbers to show the order.
+- Show the user action and its result in separate frames when the interface changes. For example, show account setup, connection test, saved source, and the resulting Data Sync state as a sequence.
+- Keep shared application chrome consistent across frames. Change only the screen state that the story advances.
+- Cover relevant success, loading, empty, and failure states in the sequence. Do not compress unrelated states into one crowded frame.
+- Keep text readable at the displayed scale. If the Feature needs many scenarios, use a multi-row storyboard with consistent frame sizes instead of shrinking the whole SVG.
+- Before approval, check that a reader can follow each frame in order without extra chat explanation. Revise the SVG if the action, context, or outcome is unclear.
+
 ## Primary agent preview and approval
 
 1. Resolve the parent SoftwareFeature and verify its live schema accepts `foundation:hasFile`. The canonical mockup is always linked to this Feature, including isolated-story work; do not attach duplicate copies to stories.

@@ -1140,7 +1140,7 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn(crate::process_automation::task_scheduler::start(
         app.clone(),
     ));
-    tauri::async_runtime::spawn(crate::imap::sync_worker::start_imap_sync(app.clone()));
+    tauri::async_runtime::spawn(crate::imap::sync_worker::start_data_source_workers(app.clone()));
     crate::ingestion::start(app.clone());
     crate::data_sync::request_worker::start_request_worker(app.clone());
     super::log_backend(
@@ -1850,6 +1850,21 @@ pub async fn setup__init(
                     "setup",
                 )
                 .map_err(|e| format!("Failed to link to SoftwareRelease: {}", e))?;
+
+            let imap_data_source_iri = crate::data_sync::integrated_library::data_source_iri(
+                "imap",
+                &email_account_iri,
+            );
+            crate::core_ontology::data_sync::link_data_source_to_application_instance(
+                conn,
+                &imap_data_source_iri,
+            )
+            .map_err(|error| {
+                format!(
+                    "Failed to link IMAP DataSource to Foundation instance: {}",
+                    error
+                )
+            })?;
 
             let ai_assistant = Individual::new("foundation:LocalAIAssistant");
             ai_assistant

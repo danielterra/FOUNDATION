@@ -113,6 +113,13 @@ async fn ensure_data_source_schema(executor: &DbExecutor) -> Result<(), String> 
                         "xsd:string",
                     ),
                     (
+                        "foundation:integratedLibraryProvider",
+                        "Integrated Library Provider",
+                        "Exact provider key used to select an in-process source adapter.",
+                        PropertyType::DatatypeProperty,
+                        "xsd:string",
+                    ),
+                    (
                         "foundation:sourceAccountIdentifier",
                         "Source Account Identifier",
                         "Account identifier supplied by the authenticated integrated-library session; not a credential.",
@@ -189,6 +196,7 @@ pub async fn ensure_data_source_with_transform(
     );
     let iri_for_write = data_source_iri.clone();
     let account_for_write = source_key.to_string();
+    let provider_for_write = source_namespace.to_string();
     let transform_for_write = transform;
     executor
         .write(move |conn| {
@@ -214,6 +222,26 @@ pub async fn ensure_data_source_with_transform(
                             != Some(TRANSPORT_INTEGRATED_LIBRARY)
                     {
                         return Err("Integrated library DataSource identity conflict".into());
+                    }
+                    match crate::owl::get_literal_property(
+                        conn,
+                        &iri_for_write,
+                        "foundation:integratedLibraryProvider",
+                    )
+                    .map_err(|error| error.to_string())?
+                    {
+                        Some(existing) if existing != provider_for_write => {
+                            return Err("Integrated library DataSource provider conflict".into());
+                        }
+                        Some(_) => {}
+                        None => Individual::new(&iri_for_write)
+                            .add_property(
+                                conn,
+                                "foundation:integratedLibraryProvider",
+                                vec![str_lit(provider_for_write.clone())],
+                                "data_sync",
+                            )
+                            .map_err(|error| format!("integrated DataSource provider: {error}"))?,
                     }
                     let identifiers = crate::owl::query_by_entity_predicate(
                         conn, &iri_for_write, "foundation:sourceAccountIdentifier",
@@ -260,6 +288,10 @@ pub async fn ensure_data_source_with_transform(
                             .add_property(conn, "foundation:transformTriggerMode", vec![str_lit(TRANSFORM_TRIGGER_MANUAL)], "data_sync")
                             .map_err(|error| format!("integrated DataSource transformTriggerMode: {error}"))?;
                     }
+                    crate::core_ontology::data_sync::link_data_source_if_application_instance_exists(
+                        conn,
+                        &iri_for_write,
+                    )?;
                     return Ok(iri_for_write);
                 }
 
@@ -286,6 +318,10 @@ pub async fn ensure_data_source_with_transform(
                         "foundation:transportKind",
                         str_lit(TRANSPORT_INTEGRATED_LIBRARY),
                     ),
+                    (
+                        "foundation:integratedLibraryProvider",
+                        str_lit(provider_for_write),
+                    ),
                     ("foundation:syncDirection", str_lit("in")),
                     ("foundation:sourceAccountIdentifier", str_lit(account_for_write)),
                 ] {
@@ -309,6 +345,10 @@ pub async fn ensure_data_source_with_transform(
                         )
                         .map_err(|error| format!("integrated DataSource transformAutomation: {error}"))?;
                 }
+                crate::core_ontology::data_sync::link_data_source_if_application_instance_exists(
+                    conn,
+                    &iri_for_write,
+                )?;
                 Ok(iri_for_write)
             })
         })
@@ -324,6 +364,68 @@ pub(crate) fn data_source_iri(source_namespace: &str, source_key: &str) -> Strin
     )
 }
 
+/// Acknowledge the exact staged item through its integrated-library adapter.
+/// The adapter owns all transport-specific identity checks.
+pub async fn acknowledge_item(
+    executor: &DbExecutor,
+    raw_record_iri: &str,
+) -> Result<(), String> {
+    let raw_iri = raw_record_iri.to_string();
+    let (source_iri, transport, provider) = executor
+        .read(move |conn| {
+            let raw = crate::core_ontology::data_sync::inspect_raw_record(conn, &raw_iri)?;
+            let source_iri = raw
+                .data_source_iri
+                .ok_or_else(|| "RawDataRecord has no DataSource".to_string())?;
+            let transport = crate::owl::get_literal_property(
+                conn,
+                &source_iri,
+                "foundation:transportKind",
+            )
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+            let provider = crate::owl::get_literal_property(
+                conn,
+                &source_iri,
+                "foundation:integratedLibraryProvider",
+            )
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+            Ok((source_iri, transport, provider))
+        })
+        .await?;
+
+    if transport != TRANSPORT_INTEGRATED_LIBRARY {
+        return Err("source acknowledgement requires an integrated-library DataSource".into());
+    }
+
+    let result = if provider == "imap" {
+        crate::imap::sync_worker::acknowledge_imap_raw_record(executor, raw_record_iri).await
+    } else {
+        Err("integrated-library source acknowledgement adapter is unavailable".into())
+    };
+
+    if let Err(error) = result {
+        let raw_for_retry = raw_record_iri.to_string();
+        let source_for_retry = source_iri;
+        let retry_state = executor
+            .write(move |conn| {
+                crate::ai::functions::data_sync::defer_raw_after_source_ack_failure(
+                    conn,
+                    &source_for_retry,
+                    &raw_for_retry,
+                )?;
+                Ok(String::new())
+            })
+            .await;
+        if let Err(retry_error) = retry_state {
+            return Err(format!("{error}; retry state could not be stored: {retry_error}"));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,6 +437,7 @@ mod tests {
         let path = dir.path().join("integrated-library-test.db");
         let mut conn = crate::eavto::connection::initialize_db(&path).unwrap();
         crate::owl::seed_icon_library(&mut conn);
+        crate::core_ontology::data_sync::sync_schema(&mut conn).unwrap();
         crate::owl::with_transaction(&mut conn, |conn| {
             Individual::new(TEST_AUTOMATION)
                 .assert_without_icon(
@@ -360,10 +463,15 @@ mod tests {
         for (source, expected) in [(&first, "synthetic-account-a"), (&second, "synthetic-account-b")] {
             let source = source.clone();
             let values = executor.read(move |conn| {
-                crate::owl::get_all_property_values(conn, &source, "foundation:sourceAccountIdentifier")
-                    .map_err(|error| error.to_string())
+                Ok((
+                    crate::owl::get_all_property_values(conn, &source, "foundation:sourceAccountIdentifier")
+                        .map_err(|error| error.to_string())?,
+                    crate::owl::get_all_property_values(conn, &source, "foundation:integratedLibraryProvider")
+                        .map_err(|error| error.to_string())?,
+                ))
             }).await.unwrap();
-            assert_eq!(values, vec![expected.to_string()]);
+            assert_eq!(values.0, vec![expected.to_string()]);
+            assert_eq!(values.1, vec!["whatsapp".to_string()]);
         }
         assert_eq!(first, ensure_data_source(&executor, "whatsapp", "synthetic-account-a").await.unwrap());
         executor.write({
@@ -381,6 +489,160 @@ mod tests {
                 .map_err(|error| error.to_string())
         }).await.unwrap();
         assert_eq!(values, vec!["different-account".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn integrated_provider_is_explicit_idempotent_and_conflicts_are_rejected() {
+        let (_dir, executor) = temp_executor();
+        let source = ensure_data_source(&executor, "imap", "synthetic-account").await.unwrap();
+        assert_eq!(ensure_data_source(&executor, "imap", "synthetic-account").await.unwrap(), source);
+        let provider = executor.read({
+            let source = source.clone();
+            move |conn| crate::owl::get_literal_property(conn, &source, "foundation:integratedLibraryProvider")
+                .map_err(|error| error.to_string())
+        }).await.unwrap();
+        assert_eq!(provider.as_deref(), Some("imap"));
+
+        executor.write({
+            let source = source.clone();
+            move |conn| {
+                crate::owl::replace_all_property_literals(
+                    conn,
+                    &source,
+                    "foundation:integratedLibraryProvider",
+                    &["other"],
+                    "test",
+                ).map_err(|error| error.to_string())?;
+                Ok(String::new())
+            }
+        }).await.unwrap();
+        assert_eq!(
+            ensure_data_source(&executor, "imap", "synthetic-account").await.unwrap_err(),
+            "Integrated library DataSource provider conflict",
+        );
+    }
+
+    #[tokio::test]
+    async fn first_run_links_sources_created_before_application_instance() {
+        let (_dir, executor) = temp_executor();
+        let first = ensure_data_source(&executor, "imap", "synthetic-account-a")
+            .await
+            .unwrap();
+        let second = ensure_data_source(&executor, "imap", "synthetic-account-b")
+            .await
+            .unwrap();
+        assert_ne!(first, second);
+
+        let unlinked = executor
+            .read({
+                let source = first.clone();
+                move |conn| {
+                    crate::owl::get_all_iri_properties(
+                        conn,
+                        &source,
+                        crate::core_ontology::data_sync::DATA_SOURCE_APPLICATION_INSTANCE,
+                    )
+                    .map_err(|error| error.to_string())
+                }
+            })
+            .await
+            .unwrap();
+        assert!(unlinked.is_empty());
+
+        executor
+            .write(|conn| {
+                Individual::new(crate::core_ontology::data_sync::APPLICATION_INSTANCE_IRI)
+                    .assert_without_icon(
+                        conn,
+                        "foundation:Application",
+                        "Synthetic Foundation installation",
+                        "test",
+                    )
+                    .map_err(|error| error.to_string())?;
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
+
+        // Normal schema sync backfills source instances that existed before
+        // the installation root.
+        executor
+            .write(|conn| {
+                crate::core_ontology::data_sync::sync_schema(conn)?;
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
+
+        for source in [&first, &second] {
+            let source_for_check = source.clone();
+            let links = executor
+                .read(move |conn| {
+                    crate::owl::get_all_iri_properties(
+                        conn,
+                        &source_for_check,
+                        crate::core_ontology::data_sync::DATA_SOURCE_APPLICATION_INSTANCE,
+                    )
+                    .map_err(|error| error.to_string())
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                links,
+                vec![crate::core_ontology::data_sync::APPLICATION_INSTANCE_IRI.to_string()]
+            );
+        }
+
+        executor
+            .write(|conn| {
+                crate::core_ontology::data_sync::sync_schema(conn)?;
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
+        for source in [&first, &second] {
+            let source_for_check = source.clone();
+            let links = executor
+                .read(move |conn| {
+                    crate::owl::get_all_iri_properties(
+                        conn,
+                        &source_for_check,
+                        crate::core_ontology::data_sync::DATA_SOURCE_APPLICATION_INSTANCE,
+                    )
+                    .map_err(|error| error.to_string())
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                links,
+                vec![crate::core_ontology::data_sync::APPLICATION_INSTANCE_IRI.to_string()]
+            );
+        }
+
+        assert_eq!(
+            ensure_data_source(&executor, "imap", "synthetic-account-a")
+                .await
+                .unwrap(),
+            first
+        );
+        let first_links = executor
+            .read({
+                let source = first.clone();
+                move |conn| {
+                    crate::owl::get_all_iri_properties(
+                        conn,
+                        &source,
+                        crate::core_ontology::data_sync::DATA_SOURCE_APPLICATION_INSTANCE,
+                    )
+                    .map_err(|error| error.to_string())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            first_links,
+            vec![crate::core_ontology::data_sync::APPLICATION_INSTANCE_IRI.to_string()]
+        );
     }
 
     #[tokio::test]

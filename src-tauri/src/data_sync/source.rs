@@ -233,6 +233,11 @@ pub async fn create_data_source(
             )
             .map_err(|e| format!("isConnected: {}", e))?;
 
+            crate::core_ontology::data_sync::link_data_source_if_application_instance_exists(
+                conn,
+                &data_source_iri_clone,
+            )?;
+
             Ok(data_source_iri_clone)
         })
         .await?;
@@ -941,6 +946,7 @@ mod integrated_source_tests {
         let path = dir.path().join("integrated-source-test.db");
         let mut conn = crate::eavto::connection::initialize_db(&path).unwrap();
         crate::owl::seed_icon_library(&mut conn);
+        crate::core_ontology::data_sync::sync_schema(&mut conn).unwrap();
         (dir, DbExecutor::new(conn, path))
     }
 
@@ -1097,5 +1103,119 @@ mod integrated_source_tests {
             );
             assert_eq!(values.3.as_deref(), Some(TRANSFORM_TRIGGER_AFTER_EVENT));
         }
+    }
+
+    #[tokio::test]
+    async fn http_data_source_links_to_application_instance_idempotently() {
+        let (_dir, executor) = temp_executor();
+        executor
+            .write(|conn| {
+                Individual::new("foundation:ThisFoundationInstance")
+                    .assert_without_icon(
+                        conn,
+                        "foundation:Application",
+                        "Synthetic Foundation installation",
+                        "test",
+                    )
+                    .map_err(|error| error.to_string())?;
+                Individual::new("foundation:Connector_no_credential_fixture")
+                    .assert_without_icon(
+                        conn,
+                        "foundation:ExternalServiceConnector",
+                        "Synthetic connector without credentials",
+                        "test",
+                    )
+                    .map_err(|error| error.to_string())?;
+                Individual::new("foundation:Connector_no_credential_fixture")
+                    .add_property(
+                        conn,
+                        "foundation:baseUrl",
+                        vec![str_lit("http://127.0.0.1:1")],
+                        "test",
+                    )
+                    .map_err(|error| error.to_string())?;
+                Individual::new("foundation:Connector_no_credential_fixture")
+                    .add_property(
+                        conn,
+                        "foundation:authType",
+                        vec![str_lit("api_key")],
+                        "test",
+                    )
+                    .map_err(|error| error.to_string())?;
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
+
+        let source = create_data_source(
+            &executor,
+            CreateDataSourceParams {
+                connector_iri: "foundation:Connector_no_credential_fixture".into(),
+                sync_namespace: "synthetic-http-source".into(),
+                sync_schedule: "R/PT1H".into(),
+                target_endpoint: "https://example.invalid/items".into(),
+                item_path: "items".into(),
+                external_id_path: None,
+                label: "Synthetic HTTP source".into(),
+                transform_script: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let created_links = executor
+            .read({
+                let source = source.clone();
+                move |conn| {
+                    crate::owl::get_all_iri_properties(
+                        conn,
+                        &source,
+                        crate::core_ontology::data_sync::DATA_SOURCE_APPLICATION_INSTANCE,
+                    )
+                    .map_err(|error| error.to_string())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            created_links,
+            vec!["foundation:ThisFoundationInstance".to_string()]
+        );
+
+        for _ in 0..2 {
+            executor
+                .write({
+                    let source = source.clone();
+                    move |conn| {
+                        crate::owl::with_transaction(conn, |conn| {
+                            crate::core_ontology::data_sync::link_data_source_to_application_instance(
+                                conn,
+                                &source,
+                            )?;
+                            Ok(String::new())
+                        })
+                    }
+                })
+                .await
+                .unwrap();
+        }
+        let owner_links = executor
+            .read({
+                let source = source.clone();
+                move |conn| {
+                    crate::owl::get_all_iri_properties(
+                        conn,
+                        &source,
+                        crate::core_ontology::data_sync::DATA_SOURCE_APPLICATION_INSTANCE,
+                    )
+                    .map_err(|error| error.to_string())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            owner_links,
+            vec!["foundation:ThisFoundationInstance".to_string()]
+        );
     }
 }
