@@ -1130,7 +1130,7 @@ Example — find all active Tasks whose due date is before this Project's deadli
         ToolTemplate {
             name: "datasync_upsert_item".to_string(),
             array_mode: false,
-            description: "Materialize or update one or more domain entities from one Pending RawDataRecord. Use entities[] for a multi-entity result; each entry has class_iri, stable external_id, optional properties, target_iri and replace_properties. A result may alternatively use resolve_unique with an exact property/value and a cross-source-stable create_iri fallback; it cannot be combined with target_iri. Property values may be scalar, arrays of values, {\"@iri\":\"...\"}, or typed literals {\"@value\":\"...\",\"@type\":\"xsd:dateTime\"}. By default, all entities, SyncRecords and the final Transformed status commit in one transaction. `complete_raw=false` persists the domain entities/SyncRecords but deliberately leaves the RAW Pending so the caller can record a retryable dependency failure; this mode also requires Pending at entry. The legacy single-entity fields remain supported.".to_string(),
+            description: "Materialize or update one or more domain entities from one Pending RawDataRecord. Use entities[] for a multi-entity result; each entry has class_iri, stable external_id, optional properties, target_iri and replace_properties. A result may alternatively use resolve_unique with an exact property/value and a cross-source-stable create_iri fallback; it cannot be combined with target_iri. Property values may be scalar, arrays of values, {\"@iri\":\"...\"}, or typed literals {\"@value\":\"...\",\"@type\":\"xsd:dateTime\"}. By default, all entities, SyncRecords and the final Transformed status commit in one transaction. `complete_raw=false` persists the domain entities/SyncRecords and links the durable result, but leaves the RAW Pending until a source-acknowledgement Code Task succeeds; it also supports unresolved media dependencies. This mode requires Pending at entry. The legacy single-entity fields remain supported.".to_string(),
             parameters: vec![
                 Parameter {
                     name: "data_source_iri".to_string(),
@@ -1149,7 +1149,7 @@ Example — find all active Tasks whose due date is before this Project's deadli
                 Parameter {
                     name: "complete_raw".to_string(),
                     param_type: "boolean".to_string(),
-                    description: "Optional; defaults to true. Set false only when persisting available domain data while an external attachment dependency remains unresolved; then mark the Pending RAW Error with a deferred_dependency: reason.".to_string(),
+                    description: "Optional; defaults to true. Set false when the source requires a later acknowledgement Code Task or when an external media dependency remains unresolved. The domain result is durable and linked, but the RAW stays Pending. A failed source acknowledgement must remain retryable; an unresolved media dependency may use deferred_dependency: reason.".to_string(),
                     required: false,
                     schema: None,
                 },

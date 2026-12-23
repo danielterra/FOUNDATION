@@ -606,27 +606,7 @@ pub async fn datasync_retry_transform_tool(args: &Value, app: Option<&AppHandle>
     for raw_iri in retryable {
         let raw_iri_clone = raw_iri.clone();
         let result = executor
-            .write(move |conn| {
-                crate::core_ontology::data_sync::increment_retry_count(conn, &raw_iri_clone)?;
-                // A record heading back to Pending carries no verdict yet — leaving the
-                // old error behind makes a queued record read as still-failed.
-                Individual::clear_property(
-                    conn,
-                    &raw_iri_clone,
-                    "foundation:transformError",
-                    "data_sync",
-                )
-                .map_err(|e| e.to_string())?;
-                Individual::new(&raw_iri_clone)
-                    .add_property(
-                        conn,
-                        "foundation:hasStatus",
-                        vec![crate::owl::Object::Iri("foundation:Pending".to_string())],
-                        "data_sync",
-                    )
-                    .map_err(|e| e.to_string())?;
-                Ok(String::new())
-            })
+            .write(move |conn| requeue_raw_for_retry(conn, &raw_iri_clone))
             .await;
         if result.is_ok() {
             count += 1;
@@ -654,6 +634,23 @@ pub async fn datasync_retry_transform_tool(args: &Value, app: Option<&AppHandle>
         error: (write_failures > 0).then(|| "One or more retry writes failed".to_string()),
         concept: None,
     }
+}
+
+fn requeue_raw_for_retry(conn: &mut Connection, raw_iri: &str) -> Result<String, String> {
+    crate::core_ontology::data_sync::increment_retry_count(conn, raw_iri)?;
+    // A record heading back to Pending carries no verdict yet — leaving the
+    // old error behind makes a queued record read as still-failed.
+    Individual::clear_property(conn, raw_iri, "foundation:transformError", "data_sync")
+        .map_err(|error| error.to_string())?;
+    Individual::new(raw_iri)
+        .add_property(
+            conn,
+            "foundation:hasStatus",
+            vec![crate::owl::Object::Iri("foundation:Pending".to_string())],
+            "data_sync",
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(String::new())
 }
 
 pub async fn trigger_transform(app: &AppHandle, ds_iri: &str) -> bool {
@@ -1063,12 +1060,30 @@ use crate::owl::{Individual, Object};
 
 #[derive(Clone)]
 struct DataSyncUniqueResolution {
-    criteria: Vec<crate::core_ontology::data_sync::UniqueEntityCriterion>,
+    criteria: Vec<DataSyncUniqueCriterion>,
     legacy_property_iri: Option<String>,
     legacy_value: Option<Object>,
     create_iri: String,
     require_single_value: bool,
     preserve_existing_on_reuse: bool,
+}
+
+#[derive(Clone)]
+struct DataSyncUniqueCriterion {
+    property_path: Vec<String>,
+    value: DataSyncUniqueValue,
+}
+
+impl From<crate::core_ontology::data_sync::UniqueEntityCriterion> for DataSyncUniqueCriterion {
+    fn from(criterion: crate::core_ontology::data_sync::UniqueEntityCriterion) -> Self {
+        Self { property_path: criterion.property_path, value: DataSyncUniqueValue::Object(criterion.value) }
+    }
+}
+
+#[derive(Clone)]
+enum DataSyncUniqueValue {
+    Object(Object),
+    EntityReference { class_iri: String, external_id: String },
 }
 
 #[derive(Clone)]
@@ -1162,21 +1177,43 @@ fn parse_datasync_entity_write(value: &Value) -> Result<DataSyncEntityWrite, Str
                         return Err("resolve_unique criterion path must contain one or two properties".to_string());
                     }
                     let value_json = criterion.get("value").ok_or_else(|| "resolve_unique criterion requires value".to_string())?;
-                    let objects = json_property_objects(value_json, &std::collections::HashMap::new())?;
-                    if objects.len() != 1 {
-                        return Err("resolve_unique criterion value must be one exact typed value".to_string());
-                    }
-                    let value = objects.into_iter().next().expect("one criterion object");
-                    if path.len() == 2 && value.datatype().is_none() {
-                        return Err("two-property resolve_unique criteria require a typed literal value".to_string());
-                    }
-                    Ok(crate::core_ontology::data_sync::UniqueEntityCriterion { property_path: path, value })
+                    let entity_reference = value_json.as_object()
+                        .filter(|fields| fields.len() == 1)
+                        .and_then(|fields| fields.get("@entity"));
+                    let value = if let Some(reference_value) = entity_reference {
+                        let reference = reference_value.as_object()
+                            .ok_or_else(|| "@entity must contain class_iri and external_id".to_string())?;
+                        if reference.len() != 2 {
+                            return Err("@entity accepts only class_iri and external_id".into());
+                        }
+                        let class_iri = reference.get("class_iri").and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                            .ok_or_else(|| "@entity requires a nonempty class_iri".to_string())?;
+                        let external_id = reference.get("external_id").and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                            .ok_or_else(|| "@entity requires a nonempty external_id".to_string())?;
+                        DataSyncUniqueValue::EntityReference {
+                            class_iri: class_iri.to_string(),
+                            external_id: external_id.to_string(),
+                        }
+                    } else {
+                        let objects = json_property_objects(value_json, &std::collections::HashMap::new())?;
+                        if objects.len() != 1 {
+                            return Err("resolve_unique criterion value must be one exact typed value".to_string());
+                        }
+                        let value = objects.into_iter().next().expect("one criterion object");
+                        if path.len() == 2 && value.datatype().is_none() {
+                            return Err("two-property resolve_unique criteria require a typed literal value".to_string());
+                        }
+                        DataSyncUniqueValue::Object(value)
+                    };
+                    Ok(DataSyncUniqueCriterion { property_path: path, value })
                 }).collect::<Result<Vec<_>, String>>()?
             } else {
                 let property_iri = legacy_property_iri.as_ref().ok_or_else(|| "resolve_unique requires property_iri or criteria".to_string())?;
-                vec![crate::core_ontology::data_sync::UniqueEntityCriterion {
+                vec![DataSyncUniqueCriterion {
                     property_path: vec![property_iri.clone()],
-                    value: legacy_value.clone().expect("legacy value was parsed"),
+                    value: DataSyncUniqueValue::Object(legacy_value.clone().expect("legacy value was parsed")),
                 }]
             };
             let require_single_value = descriptor["require_single_value"].as_bool().unwrap_or(false);
@@ -1221,6 +1258,81 @@ fn parse_datasync_entity_write(value: &Value) -> Result<DataSyncEntityWrite, Str
         replace_properties,
         revision_guard,
     })
+}
+
+fn data_sync_entity_key(entity: &DataSyncEntityWrite) -> (String, String) {
+    (entity.class_iri.clone(), entity.external_id.clone())
+}
+
+fn resolve_datasync_unique_criteria(
+    criteria: &[DataSyncUniqueCriterion],
+    entity_refs: &std::collections::HashMap<(String, String), String>,
+) -> Result<Vec<crate::core_ontology::data_sync::UniqueEntityCriterion>, String> {
+    criteria.iter().map(|criterion| {
+        let value = match &criterion.value {
+            DataSyncUniqueValue::Object(value) => value.clone(),
+            DataSyncUniqueValue::EntityReference { class_iri, external_id } => {
+                let key = (class_iri.clone(), external_id.clone());
+                let iri = entity_refs.get(&key).ok_or_else(|| {
+                    format!(
+                        "resolve_unique @entity reference is unresolved: {class_iri} / {external_id}"
+                    )
+                })?;
+                Object::Iri(iri.clone())
+            }
+        };
+        Ok(crate::core_ontology::data_sync::UniqueEntityCriterion {
+            property_path: criterion.property_path.clone(),
+            value,
+        })
+    }).collect()
+}
+
+fn unique_reference_dependencies(
+    entity: &DataSyncEntityWrite,
+) -> Vec<(String, String)> {
+    entity.resolve_unique.as_ref().into_iter()
+        .flat_map(|resolution| resolution.criteria.iter())
+        .filter_map(|criterion| match &criterion.value {
+            DataSyncUniqueValue::EntityReference { class_iri, external_id } => {
+                Some((class_iri.clone(), external_id.clone()))
+            }
+            DataSyncUniqueValue::Object(_) => None,
+        })
+        .collect()
+}
+
+fn ensure_unique_reference_shells(
+    conn: &mut Connection,
+    entity: &DataSyncEntityWrite,
+    entity_refs: &std::collections::HashMap<(String, String), String>,
+    entities: &[DataSyncEntityWrite],
+    seeded_shells: &mut std::collections::HashSet<String>,
+) -> Result<(), String> {
+    let mut referenced_iris = std::collections::BTreeSet::new();
+    if let Some(properties) = entity.properties.as_object() {
+        for value in properties.values() { collect_planned_iri_references(value, entity_refs, &mut referenced_iris); }
+    }
+    let referenced = entity_refs.iter().filter(|(_, iri)| referenced_iris.contains(*iri))
+        .map(|(key, iri)| (key.clone(), iri.clone())).collect::<Vec<_>>();
+    for (dependency, iri) in referenced {
+        let planned = entities.iter().find(|candidate| data_sync_entity_key(candidate) == dependency)
+            .ok_or_else(|| format!("DataSync reference target is not declared in entities: {} / {}", dependency.0, dependency.1))?;
+        if crate::owl::get_iri_property(conn, &iri, "rdf:type").map_err(|error| error.to_string())?.is_none() {
+            let label = planned.properties.get("label").and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty()).unwrap_or(&planned.external_id);
+            Individual::new(&iri).assert(conn, &planned.class_iri, label, "sync_alt", "data_sync")
+                .map_err(|error| format!("assert planned reference entity: {error}"))?;
+            let status = data_sync_initial_status_iri(conn, &planned.class_iri,
+                planned.properties.get("foundation:hasStatus"), entity_refs)?;
+            Individual::new(&iri).add_property(conn, "foundation:hasStatus", vec![Object::Iri(status)], "data_sync")
+                .map_err(|error| format!("status planned reference entity: {error}"))?;
+            seeded_shells.insert(iri.clone());
+        } else if !crate::owl::is_instance_of(conn, &iri, &planned.class_iri) {
+            return Err(format!("planned DataSync reference IRI {iri} is occupied by the wrong class"));
+        }
+    }
+    Ok(())
 }
 
 fn json_scalar_object(value: &Value) -> Option<Object> {
@@ -1469,39 +1581,121 @@ fn write_datasync_entities(
             }
         }
 
+        // Resolve entity identities before unique criteria. A unique criterion
+        // can point to another entity in this same atomic item. The referenced
+        // identity must use the target found by the same transaction, not its
+        // create_iri fallback.
+        let declared = entities.iter().map(data_sync_entity_key).collect::<std::collections::HashSet<_>>();
+        if declared.len() != entities.len() {
+            return Err("atomic result identities must be unique by class_iri and external_id".into());
+        }
+        let mut entity_refs = std::collections::HashMap::with_capacity(entities.len());
+        let mut seeded_reference_shells = std::collections::HashSet::new();
+        for entity in entities.iter().filter(|entity| entity.resolve_unique.is_none()) {
+            let key = data_sync_entity_key(entity);
+            let class_local = entity.class_iri.rsplit(':').next().unwrap_or(&entity.class_iri);
+            let iri = stale_targets.get(&key).or_else(|| known_targets.get(&key)).cloned().or_else(|| entity.target_iri.clone()).unwrap_or_else(|| {
+                crate::core_ontology::data_sync::build_deterministic_iri(&sync_namespace, class_local, &entity.external_id)
+            });
+            entity_refs.insert(key, iri);
+        }
+        for (key, iri) in &known_targets { entity_refs.insert(key.clone(), iri.clone()); }
+        for (key, iri) in &stale_targets { entity_refs.insert(key.clone(), iri.clone()); }
+        let mut resolved_unique_targets = std::collections::HashMap::<(String, String), (String, bool)>::new();
+        let mut unresolved = entities.iter()
+            .filter(|entity| entity.resolve_unique.is_some() && !stale_targets.contains_key(&data_sync_entity_key(entity)))
+            .map(data_sync_entity_key)
+            .collect::<std::collections::BTreeSet<_>>();
+        while !unresolved.is_empty() {
+            let ready = unresolved.iter().find(|key| {
+                let entity = entities.iter().find(|entity| data_sync_entity_key(entity) == **key).expect("declared unique entity");
+                unique_reference_dependencies(entity).iter().all(|dependency| entity_refs.contains_key(dependency))
+            }).cloned();
+            let Some(key) = ready else {
+                for entity in entities.iter().filter(|entity| unresolved.contains(&data_sync_entity_key(entity))) {
+                    for dependency in unique_reference_dependencies(entity) {
+                        if !declared.contains(&dependency) {
+                            return Err(format!("resolve_unique @entity reference is not declared in entities: {} / {}", dependency.0, dependency.1));
+                        }
+                    }
+                }
+                return Err("resolve_unique @entity references contain a cycle or unresolved dependency".into());
+            };
+            let entity = entities.iter().find(|entity| data_sync_entity_key(entity) == key).expect("ready unique entity");
+            let resolution = entity.resolve_unique.as_ref().expect("ready entity has unique resolution");
+            ensure_unique_reference_shells(conn, entity, &entity_refs, entities, &mut seeded_reference_shells)?;
+            let criteria = resolve_datasync_unique_criteria(&resolution.criteria, &entity_refs)?;
+            let (iri, reused) = if let Some(target) = stale_targets.get(&key).or_else(|| known_targets.get(&key)) {
+                (target.clone(), entity.resolve_unique.is_some() && known_targets.contains_key(&key))
+            } else if let Some(existing) = crate::core_ontology::data_sync::find_unique_entity_by_criteria_in_transaction(
+                conn, &entity.class_iri, &criteria, resolution.require_single_value,
+            )? {
+                (existing, true)
+            } else {
+                (resolution.create_iri.clone(), false)
+            };
+            entity_refs.insert(key.clone(), iri.clone());
+            resolved_unique_targets.insert(key.clone(), (iri, reused));
+            unresolved.remove(&key);
+        }
+
         // A unique resolver may point at a new entity in the same atomic
         // result (for example, Conversation.conversationDirectPeer → Person).
         // Seed only those referenced entities' class/status first, still in
         // this transaction, so range validation is real and the final upsert
         // can add all remaining properties and links atomically.
-        let mut planned_iris = std::collections::HashMap::new();
-        for entity in entities.iter().filter(|entity| entity.resolve_unique.is_none() || known_targets.contains_key(&(entity.class_iri.clone(), entity.external_id.clone()))) {
-            let class_local = entity.class_iri.rsplit(':').next().unwrap_or(&entity.class_iri);
-            let iri = known_targets.get(&(entity.class_iri.clone(), entity.external_id.clone())).cloned().unwrap_or_else(|| entity.target_iri.clone().unwrap_or_else(|| {
-                crate::core_ontology::data_sync::build_deterministic_iri(
-                    &sync_namespace, class_local, &entity.external_id,
-                )
-            }));
-            planned_iris.insert(iri, entity);
-        }
-        let planned_refs = entities.iter().filter(|entity| entity.resolve_unique.is_none() || known_targets.contains_key(&(entity.class_iri.clone(), entity.external_id.clone()))).map(|entity| {
-            let class_local = entity.class_iri.rsplit(':').next().unwrap_or(&entity.class_iri);
-            let iri = known_targets.get(&(entity.class_iri.clone(), entity.external_id.clone())).cloned().unwrap_or_else(|| entity.target_iri.clone().unwrap_or_else(|| {
-                crate::core_ontology::data_sync::build_deterministic_iri(&sync_namespace, class_local, &entity.external_id)
-            }));
-            ((entity.class_iri.clone(), entity.external_id.clone()), iri)
+        let planned_iris = entities.iter().filter_map(|entity| {
+            entity_refs.get(&data_sync_entity_key(entity)).map(|iri| (iri.clone(), entity))
         }).collect::<std::collections::HashMap<_, _>>();
+        let planned_refs = entity_refs.clone();
+        let mut referenced_planned_iris = std::collections::BTreeSet::new();
+        for entity in entities.iter() {
+            let Some(properties) = entity.properties.as_object() else { continue };
+            for value in properties.values() {
+                let mut references = std::collections::BTreeSet::new();
+                collect_planned_iri_references(value, &planned_refs, &mut references);
+                for target_iri in references {
+                    if planned_iris.contains_key(&target_iri) { referenced_planned_iris.insert(target_iri); }
+                }
+            }
+        }
+        for planned_iri in referenced_planned_iris {
+            let entity = planned_iris.get(&planned_iri).ok_or_else(|| "planned DataSync reference was lost".to_string())?;
+            let identity = data_sync_entity_key(entity);
+            if entity.resolve_unique.is_some()
+                && !known_targets.contains_key(&identity)
+                && !stale_targets.contains_key(&identity)
+            {
+                continue;
+            }
+            if crate::owl::get_iri_property(conn, &planned_iri, "rdf:type").map_err(|error| error.to_string())?.is_none() {
+                let label = entity.properties.get("label").and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty()).unwrap_or(&entity.external_id);
+                Individual::new(&planned_iri).assert(conn, &entity.class_iri, label, "sync_alt", "data_sync")
+                    .map_err(|error| format!("assert planned reference entity: {error}"))?;
+                let status = data_sync_initial_status_iri(conn, &entity.class_iri,
+                    entity.properties.get("foundation:hasStatus"), &std::collections::HashMap::new())?;
+                Individual::new(&planned_iri).add_property(conn, "foundation:hasStatus", vec![Object::Iri(status)], "data_sync")
+                    .map_err(|error| format!("status planned reference entity: {error}"))?;
+                seeded_reference_shells.insert(planned_iri.clone());
+            } else if !crate::owl::is_instance_of(conn, &planned_iri, &entity.class_iri) {
+                return Err(format!("planned DataSync reference IRI {planned_iri} is occupied by the wrong class"));
+            }
+        }
         // Validate requested unique criteria without creating shells first.
         for entity in entities {
             let identity = (entity.class_iri.clone(), entity.external_id.clone());
-            if known_targets.contains_key(&identity) && !stale_targets.contains_key(&identity) {
+            if !stale_targets.contains_key(&identity) {
                 if let Some(resolution) = &entity.resolve_unique {
-                    for criterion in &resolution.criteria {
+                    let criteria = resolve_datasync_unique_criteria(&resolution.criteria, &planned_refs)?;
+                    for criterion in &criteria {
                         validate_requested_unique_criterion(conn, entity, criterion, resolution.require_single_value, &planned_refs, &planned_iris)?;
                     }
-                    let actual = crate::core_ontology::data_sync::find_unique_entity_by_criteria_in_transaction(conn, &entity.class_iri, &resolution.criteria, resolution.require_single_value)?;
+                    if known_targets.contains_key(&identity) {
+                    let actual = crate::core_ontology::data_sync::find_unique_entity_by_criteria_in_transaction(conn, &entity.class_iri, &criteria, resolution.require_single_value)?;
                     let expected = known_targets.get(&identity).expect("known target checked");
                     if actual.as_ref().is_some_and(|target| target != expected) { return Err(format!("resolve_unique conflicts with SyncRecord target {expected}")); }
+                    }
                 }
             }
         }
@@ -1513,12 +1707,14 @@ fn write_datasync_entities(
                 let Some(right_resolution) = &entities[right_index].resolve_unique else { continue };
                 let left_class = &entities[left_index].class_iri;
                 let right_class = &entities[right_index].class_iri;
+                let left_criteria = resolve_datasync_unique_criteria(&left_resolution.criteria, &planned_refs)?;
+                let right_criteria = resolve_datasync_unique_criteria(&right_resolution.criteria, &planned_refs)?;
                 let left_can_match_right = crate::core_ontology::data_sync::is_subclass_or_equal_checked(conn, right_class, left_class)?;
                 let right_can_match_left = crate::core_ontology::data_sync::is_subclass_or_equal_checked(conn, left_class, right_class)?;
-                let shared_candidate = (left_can_match_right && left_resolution.criteria.iter().map(|criterion| {
+                let shared_candidate = (left_can_match_right && left_criteria.iter().map(|criterion| {
                     requested_unique_criterion_matches(conn, &entities[right_index], criterion, &planned_refs, &planned_iris)
                 }).collect::<Result<Vec<_>, _>>()?.into_iter().any(|matches| matches))
-                    || (right_can_match_left && right_resolution.criteria.iter().map(|criterion| {
+                    || (right_can_match_left && right_criteria.iter().map(|criterion| {
                         requested_unique_criterion_matches(conn, &entities[left_index], criterion, &planned_refs, &planned_iris)
                     }).collect::<Result<Vec<_>, _>>()?.into_iter().any(|matches| matches));
                 if shared_candidate {
@@ -1526,50 +1722,8 @@ fn write_datasync_entities(
                 }
             }
         }
-        let mut referenced_planned_iris = std::collections::BTreeSet::new();
-        for entity in entities.iter() {
-            let Some(properties) = entity.properties.as_object() else { continue };
-            for value in properties.values() {
-                let mut references = std::collections::BTreeSet::new();
-                collect_planned_iri_references(value, &planned_refs, &mut references);
-                for target_iri in references {
-                    if planned_iris.contains_key(&target_iri) {
-                        referenced_planned_iris.insert(target_iri);
-                    }
-                }
-            }
-        }
-        for planned_iri in referenced_planned_iris {
-            let entity = planned_iris.get(&planned_iri)
-                .ok_or_else(|| "planned DataSync reference was lost".to_string())?;
-            if crate::owl::get_iri_property(conn, &planned_iri, "rdf:type")
-                .map_err(|error| error.to_string())?
-                .is_none()
-            {
-                let label = entity.properties.get("label").and_then(Value::as_str)
-                    .filter(|value| !value.trim().is_empty())
-                    .unwrap_or(&entity.external_id);
-                Individual::new(&planned_iri).assert(
-                    conn, &entity.class_iri, label, "sync_alt", "data_sync",
-                ).map_err(|error| format!("assert planned reference entity: {error}"))?;
-                let status = data_sync_initial_status_iri(
-                    conn,
-                    &entity.class_iri,
-                    entity.properties.get("foundation:hasStatus"),
-                    &std::collections::HashMap::new(),
-                )?;
-                Individual::new(&planned_iri).add_property(
-                    conn, "foundation:hasStatus", vec![Object::Iri(status)], "data_sync",
-                ).map_err(|error| format!("status planned reference entity: {error}"))?;
-            } else if !crate::owl::is_instance_of(conn, &planned_iri, &entity.class_iri) {
-                return Err(format!(
-                    "planned DataSync reference IRI {planned_iri} is occupied by the wrong class"
-                ));
-            }
-        }
-
         let mut entity_iris = Vec::with_capacity(entities.len());
-        let mut entity_refs = std::collections::HashMap::with_capacity(entities.len());
+        let mut entity_refs = entity_refs.clone();
         let mut preserve_existing_entities = std::collections::HashSet::new();
         for entity in entities {
             let class_local = entity.class_iri.rsplit(':').next().unwrap_or(&entity.class_iri);
@@ -1578,33 +1732,25 @@ fn write_datasync_entities(
             } else if let Some(target) = known_targets.get(&(entity.class_iri.clone(), entity.external_id.clone())) {
                 (target.clone(), entity.resolve_unique.is_some())
             } else if let Some(resolution) = &entity.resolve_unique {
-                for criterion in &resolution.criteria {
-                    validate_requested_unique_criterion(
-                        conn, entity, criterion, resolution.require_single_value, &planned_refs, &planned_iris,
-                    )?;
-                }
-                let label = entity.properties.get("label").and_then(Value::as_str)
-                    .filter(|value| !value.trim().is_empty())
-                    .unwrap_or(&entity.external_id);
-                let initial_status = data_sync_initial_status_iri(
-                    conn,
-                    &entity.class_iri,
-                    entity.properties.get("foundation:hasStatus"),
-                    &std::collections::HashMap::new(),
-                )?;
-                if let (Some(property_iri), Some(value)) = (&resolution.legacy_property_iri, &resolution.legacy_value) {
-                    (crate::core_ontology::data_sync::resolve_or_create_unique_entity_in_transaction(
-                        conn, &entity.class_iri, property_iri, value, &resolution.create_iri, label,
-                        resolution.require_single_value, &initial_status,
-                    )?, false)
-                } else if let Some(existing) = crate::core_ontology::data_sync::find_unique_entity_by_criteria_in_transaction(
-                    conn, &entity.class_iri, &resolution.criteria, resolution.require_single_value,
-                )? {
-                    (existing, true)
+                let (target, reused) = resolved_unique_targets.get(&(entity.class_iri.clone(), entity.external_id.clone()))
+                    .cloned().ok_or_else(|| "resolved unique identity is missing".to_string())?;
+                if reused || seeded_reference_shells.contains(&target) {
+                    (target, reused)
                 } else {
-                    (crate::core_ontology::data_sync::create_unique_entity_shell_in_transaction(
-                        conn, &entity.class_iri, &resolution.create_iri, label, &initial_status,
-                    )?, false)
+                    let label = entity.properties.get("label").and_then(Value::as_str)
+                        .filter(|value| !value.trim().is_empty()).unwrap_or(&entity.external_id);
+                    let initial_status = data_sync_initial_status_iri(conn, &entity.class_iri,
+                        entity.properties.get("foundation:hasStatus"), &entity_refs)?;
+                    if let (Some(property_iri), Some(value)) = (&resolution.legacy_property_iri, &resolution.legacy_value) {
+                        (crate::core_ontology::data_sync::resolve_or_create_unique_entity_in_transaction(
+                            conn, &entity.class_iri, property_iri, value, &resolution.create_iri, label,
+                            resolution.require_single_value, &initial_status,
+                        )?, false)
+                    } else {
+                        (crate::core_ontology::data_sync::create_unique_entity_shell_in_transaction(
+                            conn, &entity.class_iri, &target, label, &initial_status,
+                        )?, false)
+                    }
                 }
             } else {
                 (entity.target_iri.clone().unwrap_or_else(|| {
@@ -1622,8 +1768,12 @@ fn write_datasync_entities(
                 }
                 preserve_existing_entities.insert(identity.clone());
             }
-            if entity_refs.insert(identity, entity_iri).is_some() {
-                return Err("atomic result identities must be unique by class_iri and external_id".to_string());
+            if let Some(existing) = entity_refs.get(&identity) {
+                if existing != &entity_iri {
+                    return Err("resolved entity identity changed during atomic upsert".to_string());
+                }
+            } else {
+                entity_refs.insert(identity, entity_iri);
             }
         }
         for entity in entities {
@@ -1781,8 +1931,100 @@ fn write_datasync_entities(
             let entity_refs: Vec<&str> = entity_iris.iter().map(String::as_str).collect();
             crate::core_ontology::data_sync::mark_raw_transformed(conn, raw_record_iri, &entity_refs)
                 .map_err(|error| format!("mark_raw_transformed: {}", error))?;
+        } else {
+            // Keep the exact durable result linked while the source still needs
+            // acknowledgement. The RAW stays Pending and can be retried.
+            let mut linked = crate::owl::query_by_entity_predicate(
+                conn,
+                raw_record_iri,
+                "foundation:transformedInto",
+            )
+            .map_err(|error| error.to_string())?
+            .triples
+            .into_iter()
+            .filter_map(|triple| triple.object.as_iri().map(str::to_string))
+            .collect::<std::collections::BTreeSet<_>>();
+            linked.extend(entity_iris.iter().cloned());
+            let linked = linked.iter().map(String::as_str).collect::<Vec<_>>();
+            crate::owl::replace_all_property_iris(
+                conn,
+                raw_record_iri,
+                "foundation:transformedInto",
+                &linked,
+                "data_sync",
+            )
+            .map_err(|error| format!("link pending RawDataRecord result: {error}"))?;
         }
         serde_json::to_string(&entity_iris).map_err(|error| error.to_string())
+    })
+}
+
+/// Complete a staged item after its source confirms acknowledgement.
+pub(crate) fn complete_raw_after_source_ack(
+    conn: &mut Connection,
+    data_source_iri: &str,
+    raw_record_iri: &str,
+) -> Result<(), String> {
+    crate::owl::with_transaction(conn, |conn| {
+        let raw = crate::core_ontology::data_sync::inspect_raw_record(conn, raw_record_iri)?;
+        if raw.data_source_iri.as_deref() != Some(data_source_iri) {
+            return Err("RawDataRecord does not belong to the acknowledgement DataSource".into());
+        }
+        if raw.transform_status.as_deref()
+            == Some(crate::core_ontology::data_sync::STATUS_TRANSFORMED)
+        {
+            return Ok(());
+        }
+        if raw.transform_status.as_deref()
+            != Some(crate::core_ontology::data_sync::STATUS_PENDING)
+        {
+            return Err("RawDataRecord is not Pending after source acknowledgement".into());
+        }
+        let results = crate::owl::query_by_entity_predicate(
+            conn,
+            raw_record_iri,
+            "foundation:transformedInto",
+        )
+        .map_err(|error| error.to_string())?
+        .triples
+        .into_iter()
+        .filter_map(|triple| triple.object.as_iri().map(str::to_string))
+        .collect::<std::collections::BTreeSet<_>>();
+        if results.is_empty() {
+            return Err("RawDataRecord has no durable domain result after source acknowledgement".into());
+        }
+        let result_refs = results.iter().map(String::as_str).collect::<Vec<_>>();
+        crate::core_ontology::data_sync::mark_raw_transformed(
+            conn,
+            raw_record_iri,
+            &result_refs,
+        )
+    })
+}
+
+/// Store a retry deadline after source acknowledgement fails.
+pub(crate) fn defer_raw_after_source_ack_failure(
+    conn: &mut Connection,
+    data_source_iri: &str,
+    raw_record_iri: &str,
+) -> Result<(), String> {
+    crate::owl::with_transaction(conn, |conn| {
+        let raw = crate::core_ontology::data_sync::inspect_raw_record(conn, raw_record_iri)?;
+        if raw.data_source_iri.as_deref() != Some(data_source_iri) {
+            return Err("RawDataRecord does not belong to the acknowledgement DataSource".into());
+        }
+        if raw.transform_status.as_deref()
+            != Some(crate::core_ontology::data_sync::STATUS_PENDING)
+        {
+            return Ok(());
+        }
+        crate::core_ontology::data_sync::defer_raw_retry_in_transaction(
+            conn,
+            data_source_iri,
+            raw_record_iri,
+            "source_acknowledgement_failed",
+            chrono::Utc::now(),
+        )
     })
 }
 
@@ -1941,18 +2183,72 @@ pub async fn datasync_materialize_attachment_tool(
         Some(value) => value,
         None => return tool_result(Err("raw_record_iri is required".into())),
     };
-    let Some(service) = app.try_state::<crate::commands::whatsapp::WhatsAppService>() else {
-        return tool_result(Err("integrated_library_adapter_unavailable".into()));
-    };
     let Some(executor) = app.try_state::<crate::owl::DbExecutor>() else {
         return tool_result(Err("data_sync_storage_unavailable".into()));
     };
-    match service
-        .data_sync_materialize_staged_media(executor.inner(), source, raw)
-        .await
-    {
+
+    let source_iri = source.to_string();
+    let provider = match executor.read(move |conn| {
+        crate::owl::get_literal_property(
+            conn,
+            &source_iri,
+            "foundation:integratedLibraryProvider",
+        )
+        .map_err(|error| error.to_string())
+    }).await {
+        Ok(Some(provider)) => provider,
+        Ok(None) => return tool_result(Err("integrated_library_provider_missing".into())),
+        Err(error) => return tool_result(Err(error)),
+    };
+
+    let result = match IntegratedLibraryAttachmentProvider::parse(&provider) {
+        Ok(IntegratedLibraryAttachmentProvider::WhatsApp) => {
+            let Some(service) = app.try_state::<crate::commands::whatsapp::WhatsAppService>() else {
+                return tool_result(Err("integrated_library_adapter_unavailable".into()));
+            };
+            service
+                .data_sync_materialize_staged_media(executor.inner(), source, raw)
+                .await
+        }
+        Ok(IntegratedLibraryAttachmentProvider::Imap) => crate::imap::sync_worker::materialize_staged_attachments(
+            executor.inner(),
+            source,
+            raw,
+        )
+        .await,
+        Err(error) => return tool_result(Err(error.into())),
+    };
+    match result {
         Ok(file_iris) => tool_result(Ok(serde_json::json!({"file_iris": file_iris}))),
         Err(error) => tool_result(Err(error)),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum IntegratedLibraryAttachmentProvider {
+    WhatsApp,
+    Imap,
+}
+
+impl IntegratedLibraryAttachmentProvider {
+    fn parse(value: &str) -> Result<Self, &'static str> {
+        match value {
+            "whatsapp" => Ok(Self::WhatsApp),
+            "imap" => Ok(Self::Imap),
+            _ => Err("integrated_library_provider_unsupported"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod integrated_library_attachment_provider_tests {
+    #[test]
+    fn provider_dispatch_is_explicit_and_rejects_unknown_values() {
+        use super::IntegratedLibraryAttachmentProvider as Provider;
+        assert_eq!(Provider::parse("whatsapp"), Ok(Provider::WhatsApp));
+        assert_eq!(Provider::parse("imap"), Ok(Provider::Imap));
+        assert_eq!(Provider::parse("email"), Err("integrated_library_provider_unsupported"));
+        assert_eq!(Provider::parse(""), Err("integrated_library_provider_unsupported"));
     }
 }
 
@@ -2797,6 +3093,7 @@ mod multi_entity_transform_tests {
             ("foundation:transformError", "datatype", "xsd:string"),
             ("foundation:transformedInto", "object", "owl:Thing"),
             ("foundation:externalId", "datatype", "xsd:string"),
+            ("foundation:rawNextRetryAt", "datatype", "xsd:dateTime"),
             ("foundation:mapsToThing", "object", "owl:Thing"),
             ("foundation:lastSyncedAt", "datatype", "xsd:dateTime"),
             ("foundation:syncStatus", "object", "owl:Thing"),
@@ -3390,6 +3687,254 @@ mod multi_entity_transform_tests {
     }
 
     #[test]
+    fn batch_entity_reference_uses_reused_person_iri_and_retry_is_idempotent() {
+        let (mut conn, source, raw) = setup();
+        configure_direct_conversation_resolution(&mut conn);
+        let existing_person = "test:Person_existing_by_name";
+        Individual::new(existing_person).assert(&mut conn, "foundation:Person", "Existing participant", "sync_alt", "fixture").unwrap();
+        Individual::new(existing_person).add_property(&mut conn, "foundation:hasStatus", vec![Object::Iri("foundation:Status_1797789231006".into())], "fixture").unwrap();
+        Individual::new(existing_person).add_property(&mut conn, "foundation:name", vec![Object::Literal { value: "same-name".into(), datatype: Some("xsd:string".into()), language: None }], "fixture").unwrap();
+        let values = vec![
+            serde_json::json!({
+                "class_iri":"foundation:Conversation", "external_id":"direct:ref:one",
+                "properties":{"label":"Direct","foundation:hasStatus":"foundation:Status_1773183515321",
+                    "foundation:conversationDirectPeer":{"@entity":{"class_iri":"foundation:Person","external_id":"person:one"}}},
+                "resolve_unique":{"create_iri":"test:Conversation_fallback_one","require_single_value":true,
+                    "criteria":[{"path":["foundation:conversationDirectPeer"],"value":{"@entity":{"class_iri":"foundation:Person","external_id":"person:one"}}}]}
+            }),
+            serde_json::json!({
+                "class_iri":"foundation:Person", "external_id":"person:one",
+                "properties":{"label":"Incoming name","foundation:name":"same-name","foundation:hasStatus":"foundation:Status_1797789231006"},
+                "resolve_unique":{"create_iri":"test:Person_fallback_one","require_single_value":true,
+                    "criteria":[{"path":["foundation:name"],"value":"same-name"}]}
+            }),
+        ];
+        let entities = values.iter().map(parse_datasync_entity_write).collect::<Result<Vec<_>, _>>().unwrap();
+        let first: Vec<String> = serde_json::from_str(&write_datasync_entities(&mut conn, source, raw, &entities, true).unwrap()).unwrap();
+        assert_eq!(first[0], "test:Conversation_fallback_one");
+        assert_eq!(first[1], existing_person, "unique Person must reuse its actual IRI");
+        assert_eq!(crate::owl::get_iri_property(&conn, &first[0], "foundation:conversationDirectPeer").unwrap().as_deref(), Some(existing_person));
+        assert!(crate::owl::get_iri_property(&conn, "test:Person_fallback_one", "rdf:type").unwrap().is_none());
+
+        add_source_raw(&mut conn, source, "test:raw-ref-retry");
+        let retry: Vec<String> = serde_json::from_str(&write_datasync_entities(&mut conn, source, "test:raw-ref-retry", &entities, true).unwrap()).unwrap();
+        assert_eq!(retry, first);
+        assert_eq!(crate::owl::get_iri_property(&conn, first[0].as_str(), "foundation:conversationDirectPeer").unwrap().as_deref(), Some(existing_person));
+        assert!(crate::owl::get_iri_property(&conn, "test:Conversation_fallback_one", "rdf:type").unwrap().is_some());
+    }
+
+    #[test]
+    fn batch_entity_reference_creates_fallback_and_rejects_bad_graphs_atomically() {
+        let (mut conn, source, raw) = setup();
+        configure_direct_conversation_resolution(&mut conn);
+        let values = vec![
+            serde_json::json!({
+                "class_iri":"foundation:Conversation", "external_id":"direct:ref:new",
+                "properties":{"label":"Direct","foundation:hasStatus":"foundation:Status_1773183515321",
+                    "foundation:conversationDirectPeer":{"@entity":{"class_iri":"foundation:Person","external_id":"person:new"}}},
+                "resolve_unique":{"create_iri":"test:Conversation_fallback_new","require_single_value":true,
+                    "criteria":[{"path":["foundation:conversationDirectPeer"],"value":{"@entity":{"class_iri":"foundation:Person","external_id":"person:new"}}}]}
+            }),
+            serde_json::json!({
+                "class_iri":"foundation:Person", "external_id":"person:new",
+                "properties":{"label":"New participant","foundation:name":"new-name","foundation:hasStatus":"foundation:Status_1797789231006"},
+                "resolve_unique":{"create_iri":"test:Person_fallback_new","require_single_value":true,
+                    "criteria":[{"path":["foundation:name"],"value":"new-name"}]}
+            }),
+        ];
+        let entities = values.iter().map(parse_datasync_entity_write).collect::<Result<Vec<_>, _>>().unwrap();
+        let first: Vec<String> = serde_json::from_str(&write_datasync_entities(&mut conn, source, raw, &entities, true).unwrap()).unwrap();
+        assert_eq!(first, vec!["test:Conversation_fallback_new", "test:Person_fallback_new"]);
+        assert_eq!(crate::owl::get_iri_property(&conn, &first[0], "foundation:conversationDirectPeer").unwrap().as_deref(), Some("test:Person_fallback_new"));
+        add_source_raw(&mut conn, source, "test:raw-ref-retry-new");
+        let retry: Vec<String> = serde_json::from_str(&write_datasync_entities(&mut conn, source, "test:raw-ref-retry-new", &entities, true).unwrap()).unwrap();
+        assert_eq!(retry, first, "retry must reuse both deterministic fallback targets");
+
+        let missing = serde_json::json!({
+            "class_iri":"foundation:Conversation", "external_id":"missing-ref",
+            "properties":{"foundation:conversationDirectPeer":{"@entity":{"class_iri":"foundation:Person","external_id":"absent"}}},
+            "resolve_unique":{"create_iri":"test:missing-ref","criteria":[{"path":["foundation:conversationDirectPeer"],"value":{"@entity":{"class_iri":"foundation:Person","external_id":"absent"}}}]}
+        });
+        let error = write_datasync_entities(&mut conn, source, "test:raw-ref-retry-new", &[parse_datasync_entity_write(&missing).unwrap()], true).unwrap_err();
+        assert!(error.contains("not declared in entities"), "{error}");
+        assert!(crate::owl::get_iri_property(&conn, "test:missing-ref", "rdf:type").unwrap().is_none());
+
+        let cycle_a = serde_json::json!({
+            "class_iri":"foundation:Conversation", "external_id":"cycle:a",
+            "properties":{"foundation:conversationDirectPeer":{"@entity":{"class_iri":"foundation:Person","external_id":"cycle:b"}}},
+            "resolve_unique":{"create_iri":"test:cycle:a","criteria":[{"path":["foundation:conversationDirectPeer"],"value":{"@entity":{"class_iri":"foundation:Person","external_id":"cycle:b"}}}]}
+        });
+        let cycle_b = serde_json::json!({
+            "class_iri":"foundation:Person", "external_id":"cycle:b",
+            "properties":{"foundation:name":"cycle","foundation:hasStatus":"foundation:Status_1797789231006"},
+            "resolve_unique":{"create_iri":"test:cycle:b","criteria":[{"path":["foundation:name"],"value":{"@entity":{"class_iri":"foundation:Conversation","external_id":"cycle:a"}}}]}
+        });
+        let cyclic = [parse_datasync_entity_write(&cycle_a).unwrap(), parse_datasync_entity_write(&cycle_b).unwrap()];
+        let error = write_datasync_entities(&mut conn, source, "test:raw-ref-retry-new", &cyclic, true).unwrap_err();
+        assert!(error.contains("cycle or unresolved dependency"), "{error}");
+        assert!(crate::owl::get_iri_property(&conn, "test:cycle:a", "rdf:type").unwrap().is_none());
+        assert!(crate::owl::get_iri_property(&conn, "test:cycle:b", "rdf:type").unwrap().is_none());
+        assert_eq!(crate::core_ontology::data_sync::inspect_raw_record(&conn, "test:raw-ref-retry-new").unwrap().transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_TRANSFORMED));
+
+        let malformed = serde_json::json!({
+            "class_iri":"foundation:Conversation", "external_id":"malformed-ref",
+            "properties":{"foundation:conversationDirectPeer":{"@entity":{"class_iri":"foundation:Person","external_id":"x","extra":true}}},
+            "resolve_unique":{"create_iri":"test:malformed-ref","criteria":[{"path":["foundation:conversationDirectPeer"],"value":{"@entity":{"class_iri":"foundation:Person","external_id":"x","extra":true}}}]}
+        });
+        let error = match parse_datasync_entity_write(&malformed) { Ok(_) => panic!("malformed @entity must fail"), Err(error) => error };
+        assert!(error.contains("@entity accepts only class_iri and external_id"), "{error}");
+    }
+
+    #[test]
+    fn atomic_batch_typed_list_retraction_survives_reopen_and_replay() {
+        let (mut conn, source, first_raw) = setup();
+        let initial = [
+            parse_datasync_entity_write(&serde_json::json!({
+                "class_iri":"test:Thing", "external_id":"persistent-owner",
+                "properties":{"label":"Owner", "test:linksTo":{"@entity":{"class_iri":"test:Thing","external_id":"persistent-child"}},
+                    "test:when":[{"@value":"2026-04-01T00:00:00Z","@type":"xsd:dateTime"},{"@value":"2026-04-02T00:00:00Z","@type":"xsd:dateTime"}]}
+            })).unwrap(),
+            parse_datasync_entity_write(&serde_json::json!({
+                "class_iri":"test:Thing", "external_id":"persistent-child",
+                "properties":{"label":"Child"}
+            })).unwrap(),
+        ];
+        let first: Vec<String> = serde_json::from_str(&write_datasync_entities(&mut conn, source, first_raw, &initial, true).unwrap()).unwrap();
+        let owner = first[0].clone();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("datasync-reopen.db");
+        let path_sql = path.to_string_lossy();
+        conn.execute_batch(&format!("VACUUM INTO '{}'", path_sql.replace('\'', "''"))).unwrap();
+        drop(conn);
+
+        // Reopen the isolated fixture after the first atomic commit.
+        let mut conn = Connection::open(&path).unwrap();
+        let second_raw = "test:raw-persistent-second";
+        add_source_raw(&mut conn, source, second_raw);
+        let updated = [
+            parse_datasync_entity_write(&serde_json::json!({
+                "class_iri":"test:Thing", "external_id":"persistent-owner",
+                "properties":{"label":"Owner", "test:linksTo":[],
+                    "test:when":[{"@value":"2026-04-02T00:00:00Z","@type":"xsd:dateTime"}]},
+                "replace_properties":["test:linksTo", "test:when"]
+            })).unwrap(),
+            parse_datasync_entity_write(&serde_json::json!({
+                "class_iri":"test:Thing", "external_id":"persistent-child",
+                "properties":{"label":"Child"}
+            })).unwrap(),
+        ];
+        let second: Vec<String> = serde_json::from_str(&write_datasync_entities(&mut conn, source, second_raw, &updated, true).unwrap()).unwrap();
+        assert_eq!(second, first, "reopen and retry must reuse both entity identities");
+        assert_eq!(crate::owl::get_all_iri_properties(&conn, &owner, "test:linksTo").unwrap(), Vec::<String>::new(), "empty replacement must retract the previous relation");
+        let current_dates = crate::owl::query_by_entity_predicate(&conn, &owner, "test:when").unwrap().triples
+            .into_iter().filter_map(|triple| triple.object.as_literal().map(|value| value.to_string())).collect::<Vec<_>>();
+        assert_eq!(current_dates, vec!["2026-04-02T00:00:00+00:00"], "typed-list replacement must keep only the selected value");
+
+        // Replay the same completed item twice after reopening.
+        for _ in 0..2 {
+            let replay: Vec<String> = serde_json::from_str(&write_datasync_entities(&mut conn, source, second_raw, &updated, true).unwrap()).unwrap();
+            assert_eq!(replay, second);
+        }
+        assert_eq!(crate::owl::get_iri_property(&conn, &owner, "test:linksTo").unwrap(), None);
+        assert_eq!(crate::core_ontology::data_sync::inspect_raw_record(&conn, second_raw).unwrap().transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_TRANSFORMED));
+    }
+
+    #[test]
+    fn deferred_revision_and_unsupported_records_survive_reopen_then_retry() {
+        let (mut conn, source, _) = setup();
+        let dependency_raw = "test:raw-dependency-before-target";
+        let target_raw = "test:raw-dependency-target";
+        let unknown_raw = "test:raw-unknown-format";
+        let newer_raw = "test:raw-newer-revision";
+        let older_raw = "test:raw-older-revision";
+        for raw in [dependency_raw, target_raw, unknown_raw, newer_raw, older_raw] {
+            add_source_raw(&mut conn, source, raw);
+        }
+
+        let target_iri = crate::core_ontology::data_sync::build_deterministic_iri("foundation", "Thing", "arriving-target");
+        let dependency = DataSyncEntityWrite {
+            class_iri: "test:Thing".into(), external_id: "dependent-event".into(),
+            properties: serde_json::json!({"label":"Dependent", "test:linksTo":{"@iri":target_iri.clone()}}),
+            target_iri: None, resolve_unique: None, replace_properties: Vec::new(), revision_guard: None,
+        };
+        let first_attempt = write_datasync_entities(&mut conn, source, dependency_raw, &[dependency.clone()], true).unwrap_err();
+        assert!(first_attempt.contains("does not exist in the graph"), "{first_attempt}");
+        assert!(datasync_mark_raw_error(&mut conn, &serde_json::json!({
+            "data_source_iri":source,"raw_record_iri":dependency_raw,"reason":"deferred_dependency:target_missing"
+        })).success);
+        assert_eq!(crate::core_ontology::data_sync::inspect_raw_record(&conn, dependency_raw).unwrap().transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_PENDING));
+
+        let target = DataSyncEntityWrite {
+            class_iri: "test:Thing".into(), external_id: "arriving-target".into(),
+            properties: serde_json::json!({"label":"Target"}), target_iri: None, resolve_unique: None,
+            replace_properties: Vec::new(), revision_guard: None,
+        };
+        let target_result: Vec<String> = serde_json::from_str(&write_datasync_entities(&mut conn, source, target_raw, &[target], true).unwrap()).unwrap();
+        assert_eq!(target_result, vec![target_iri.clone()]);
+
+        let mut revision = |raw: &str, label: &str, timestamp: &str| {
+            let entity = DataSyncEntityWrite {
+                class_iri: "test:Thing".into(), external_id: "revisioned-item".into(),
+                properties: serde_json::json!({"label":label,"test:when":{"@value":timestamp,"@type":"xsd:dateTime"}}),
+                target_iri: None, resolve_unique: None, replace_properties: vec!["label".into(),"test:when".into()],
+                revision_guard: Some(("test:when".into(),timestamp.into())),
+            };
+            serde_json::from_str::<Vec<String>>(&write_datasync_entities(&mut conn, source, raw, &[entity], true).unwrap()).unwrap()
+        };
+        let newer = revision(newer_raw, "newer", "2026-05-02T00:00:00Z");
+        let older = revision(older_raw, "older", "2026-05-01T00:00:00Z");
+        assert_eq!(newer, older);
+        assert_eq!(crate::owl::get_literal_property(&conn, &newer[0], "rdfs:label").unwrap().as_deref(), Some("newer"));
+
+        assert!(datasync_mark_raw_error(&mut conn, &serde_json::json!({
+            "data_source_iri":source,"raw_record_iri":unknown_raw,"reason":"unsupported_event_type"
+        })).success);
+        let unknown = crate::core_ontology::data_sync::inspect_raw_record(&conn, unknown_raw).unwrap();
+        assert_eq!(unknown.transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_PENDING));
+        assert_eq!(unknown.transform_error.as_deref(), Some("unsupported_event_type"));
+        assert!(crate::owl::get_iri_property(&conn, unknown_raw, "foundation:transformedInto").unwrap().is_none());
+
+        // Reopen the durable fixture to model worker restart before support is enabled.
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("datasync-retry.db");
+        let path_sql = path.to_string_lossy();
+        conn.execute_batch(&format!("VACUUM INTO '{}'", path_sql.replace('\'', "''"))).unwrap();
+        drop(conn);
+        let mut conn = Connection::open(&path).unwrap();
+        assert_eq!(crate::core_ontology::data_sync::inspect_raw_record(&conn, dependency_raw).unwrap().transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_PENDING));
+        assert_eq!(crate::core_ontology::data_sync::inspect_raw_record(&conn, unknown_raw).unwrap().transform_error.as_deref(), Some("unsupported_event_type"));
+
+        // After support is enabled, the explicit retry path clears the unsupported
+        // marker. The same production list filter used by the selector can then see it.
+        requeue_raw_for_retry(&mut conn, unknown_raw).unwrap();
+        let eligible = datasync_list_raw(&conn, &serde_json::json!({
+            "data_source_iri": source,
+            "transform_status": "foundation:Pending",
+            "include_unsupported": false,
+            "limit": 100
+        }));
+        assert!(eligible.success, "{:?}", eligible.error);
+        assert!(eligible.result.unwrap()["items"].as_array().unwrap().iter().any(|item| item["iri"] == unknown_raw));
+
+        let resumed: Vec<String> = serde_json::from_str(&write_datasync_entities(&mut conn, source, dependency_raw, &[dependency], true).unwrap()).unwrap();
+        assert_eq!(crate::owl::get_iri_property(&conn, &resumed[0], "test:linksTo").unwrap().as_deref(), Some(target_iri.as_str()));
+        assert_eq!(crate::core_ontology::data_sync::inspect_raw_record(&conn, dependency_raw).unwrap().transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_TRANSFORMED));
+
+        // This call represents a transform after the mapper adds support for the format.
+        let newly_supported = DataSyncEntityWrite {
+            class_iri: "test:Thing".into(), external_id: "newly-supported-event".into(),
+            properties: serde_json::json!({"label":"Supported after restart"}), target_iri: None,
+            resolve_unique: None, replace_properties: Vec::new(), revision_guard: None,
+        };
+        let result: Vec<String> = serde_json::from_str(&write_datasync_entities(&mut conn, source, unknown_raw, &[newly_supported.clone()], true).unwrap()).unwrap();
+        let replay: Vec<String> = serde_json::from_str(&write_datasync_entities(&mut conn, source, unknown_raw, &[newly_supported], true).unwrap()).unwrap();
+        assert_eq!(replay, result);
+        let completed = crate::core_ontology::data_sync::inspect_raw_record(&conn, unknown_raw).unwrap();
+        assert_eq!(completed.transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_TRANSFORMED));
+        assert!(completed.transform_error.is_none());
+    }
+
+    #[test]
     fn deferred_dependency_stays_pending_with_reason() {
         let (mut conn, source, raw) = setup();
         let marked = datasync_mark_raw_error(&mut conn, &serde_json::json!({
@@ -3844,6 +4389,61 @@ mod multi_entity_transform_tests {
     }
 
     #[test]
+    fn source_ack_failure_keeps_pending_result_and_retry_is_idempotent() {
+        let (mut conn, source, raw) = setup();
+        let entity = DataSyncEntityWrite {
+            class_iri: "test:Thing".into(),
+            external_id: "ack-retry-item".into(),
+            properties: serde_json::json!({"label":"durable before source acknowledgement"}),
+            target_iri: None,
+            resolve_unique: None,
+            replace_properties: Vec::new(),
+            revision_guard: None,
+        };
+
+        let first: Vec<String> = serde_json::from_str(
+            &write_datasync_entities(&mut conn, source, raw, &[entity.clone()], false)
+                .expect("persist domain result before source acknowledgement"),
+        ).unwrap();
+        let detail = crate::core_ontology::data_sync::inspect_raw_record(&conn, raw).unwrap();
+        assert_eq!(detail.transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_PENDING));
+        let links = crate::owl::get_all_iri_properties(&conn, raw, "foundation:transformedInto").unwrap();
+        assert_eq!(links, first, "the pending RAW retains its exact durable result link");
+
+        defer_raw_after_source_ack_failure(&mut conn, source, raw).unwrap();
+        let failed = crate::core_ontology::data_sync::inspect_raw_record(&conn, raw).unwrap();
+        assert_eq!(failed.transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_PENDING));
+        assert_eq!(failed.transform_error.as_deref(), Some("source_acknowledgement_failed"));
+        assert_eq!(
+            crate::owl::get_all_iri_properties(&conn, raw, "foundation:transformedInto").unwrap(),
+            first,
+            "failed acknowledgement keeps the durable result linked",
+        );
+
+        let replay: Vec<String> = serde_json::from_str(
+            &write_datasync_entities(&mut conn, source, raw, &[entity], false)
+                .expect("retry the same idempotent upsert"),
+        ).unwrap();
+        assert_eq!(replay, first, "retry reuses the same deterministic entity");
+        let sync_target = crate::core_ontology::data_sync::lookup_sync_record_target(
+            &conn,
+            source,
+            "ack-retry-item",
+        ).unwrap();
+        assert_eq!(sync_target.as_deref(), first.first().map(String::as_str));
+        assert_eq!(
+            crate::owl::get_all_iri_properties(&conn, raw, "foundation:transformedInto").unwrap(),
+            first,
+            "retry does not add duplicate result links",
+        );
+
+        complete_raw_after_source_ack(&mut conn, source, raw).expect("complete only after ACK succeeds");
+        let completed = crate::core_ontology::data_sync::inspect_raw_record(&conn, raw).unwrap();
+        assert_eq!(completed.transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_TRANSFORMED));
+        assert!(completed.transform_error.is_none());
+    }
+
+    #[test]
     fn catalog_preflight_preserves_stale_target_and_processes_other_entity() {
         let (mut conn, source, old_raw) = setup();
         for (iri, property_type, range) in [
@@ -3934,9 +4534,9 @@ mod multi_entity_transform_tests {
         Individual::new("test:run-latest").add_property(&mut conn,"foundation:syncRunRawRecord",vec![Object::Iri("test:raw-latest".into())],"test").unwrap();
         // A new unique value may not exist yet: update the known target.
         let mut novel=mk("old",None,serde_json::json!({"label":"new-value", "test:linksTo":[{"@iri":"foundation:Status_1781300928559"}]}));
-        novel.resolve_unique=Some(DataSyncUniqueResolution { criteria:vec![crate::core_ontology::data_sync::UniqueEntityCriterion { property_path:vec!["test:linksTo".into()], value:Object::Iri("foundation:Status_1781300928559".into()) }], legacy_property_iri:None, legacy_value:None, create_iri:"test:novel-shell".into(), require_single_value:true, preserve_existing_on_reuse:false });
-        let novel_criteria = &novel.resolve_unique.as_ref().unwrap().criteria;
-        assert_eq!(crate::core_ontology::data_sync::find_unique_entity_by_criteria_in_transaction(&conn,"test:Thing",novel_criteria,true).unwrap(),None);
+        novel.resolve_unique=Some(DataSyncUniqueResolution { criteria:vec![DataSyncUniqueCriterion { property_path:vec!["test:linksTo".into()], value:DataSyncUniqueValue::Object(Object::Iri("foundation:Status_1781300928559".into())) }], legacy_property_iri:None, legacy_value:None, create_iri:"test:novel-shell".into(), require_single_value:true, preserve_existing_on_reuse:false });
+        let novel_criteria = resolve_datasync_unique_criteria(&novel.resolve_unique.as_ref().unwrap().criteria, &std::collections::HashMap::new()).unwrap();
+        assert_eq!(crate::core_ontology::data_sync::find_unique_entity_by_criteria_in_transaction(&conn,"test:Thing",&novel_criteria,true).unwrap(),None);
         let novel_result=write_datasync_entities(&mut conn,source,"test:raw-latest",&[novel],true).unwrap();
         let novel_iris:Vec<String>=serde_json::from_str(&novel_result).unwrap();
         assert_eq!(novel_iris,vec![actual.to_string()]);
@@ -3952,7 +4552,7 @@ mod multi_entity_transform_tests {
         Individual::new("test:raw-match").add_property(&mut conn,"foundation:hasStatus",vec![Object::Iri("foundation:Pending".into())],"test").unwrap();
         Individual::new("test:run-match").add_property(&mut conn,"foundation:syncRunRawRecord",vec![Object::Iri("test:raw-match".into())],"test").unwrap();
         let mut matched=mk("old",None,serde_json::json!({"label":"must-preserve", "test:linksTo":[{"@iri":"foundation:Status_1781300928559"}]}));
-        matched.resolve_unique=Some(DataSyncUniqueResolution { criteria:known_criteria, legacy_property_iri:None, legacy_value:None, create_iri:"test:match-shell".into(), require_single_value:true, preserve_existing_on_reuse:true });
+        matched.resolve_unique=Some(DataSyncUniqueResolution { criteria:known_criteria.into_iter().map(DataSyncUniqueCriterion::from).collect(), legacy_property_iri:None, legacy_value:None, create_iri:"test:match-shell".into(), require_single_value:true, preserve_existing_on_reuse:true });
         let matched_result=write_datasync_entities(&mut conn,source,"test:raw-match",&[matched],true).unwrap();
         let matched_iris:Vec<String>=serde_json::from_str(&matched_result).unwrap();
         assert_eq!(matched_iris,vec![actual.to_string()]);
@@ -3969,8 +4569,9 @@ mod multi_entity_transform_tests {
         Individual::new("test:other").add_property(&mut conn,"foundation:hasStatus",vec![Object::Iri("foundation:Pending".into())],"test").unwrap();
         Individual::new("test:other").add_property(&mut conn,"test:linksTo",vec![Object::Iri("foundation:Status_1781300928637".into())],"test").unwrap();
         let mut conflict=mk("old",None,serde_json::json!({"label":"unsafe-other", "test:linksTo":[{"@iri":"foundation:Status_1781300928637"}]}));
-        conflict.resolve_unique=Some(DataSyncUniqueResolution { criteria:vec![crate::core_ontology::data_sync::UniqueEntityCriterion { property_path:vec!["test:linksTo".into()], value:Object::Iri("foundation:Status_1781300928637".into()) }], legacy_property_iri:None, legacy_value:None, create_iri:"test:other-shell".into(), require_single_value:true, preserve_existing_on_reuse:false });
-        assert_eq!(crate::core_ontology::data_sync::find_unique_entity_by_criteria_in_transaction(&conn,"test:Thing",&conflict.resolve_unique.as_ref().unwrap().criteria,true).unwrap().as_deref(),Some("test:other"));
+        conflict.resolve_unique=Some(DataSyncUniqueResolution { criteria:vec![DataSyncUniqueCriterion { property_path:vec!["test:linksTo".into()], value:DataSyncUniqueValue::Object(Object::Iri("foundation:Status_1781300928637".into())) }], legacy_property_iri:None, legacy_value:None, create_iri:"test:other-shell".into(), require_single_value:true, preserve_existing_on_reuse:false });
+        let conflict_criteria = resolve_datasync_unique_criteria(&conflict.resolve_unique.as_ref().unwrap().criteria, &std::collections::HashMap::new()).unwrap();
+        assert_eq!(crate::core_ontology::data_sync::find_unique_entity_by_criteria_in_transaction(&conn,"test:Thing",&conflict_criteria,true).unwrap().as_deref(),Some("test:other"));
         let conflict_error=write_datasync_entities(&mut conn,source,"test:raw-final",&[conflict],true).unwrap_err();
         assert!(conflict_error.contains("resolve_unique conflicts with SyncRecord target"),"{conflict_error}");
         assert!(crate::owl::get_iri_property(&conn,"test:other-shell","rdf:type").unwrap().is_none());
@@ -3979,8 +4580,9 @@ mod multi_entity_transform_tests {
         Individual::new("test:duplicate").add_property(&mut conn,"foundation:hasStatus",vec![Object::Iri("foundation:Pending".into())],"test").unwrap();
         Individual::new("test:duplicate").add_property(&mut conn,"test:linksTo",vec![Object::Iri("foundation:Pending".into())],"test").unwrap();
         let mut ambiguous=mk("old",None,serde_json::json!({"label":"unsafe", "test:linksTo":[{"@iri":"foundation:Pending"}]}));
-        ambiguous.resolve_unique=Some(DataSyncUniqueResolution { criteria:vec![crate::core_ontology::data_sync::UniqueEntityCriterion { property_path:vec!["test:linksTo".into()], value:Object::Iri("foundation:Pending".into()) }], legacy_property_iri:None, legacy_value:None, create_iri:"test:unused-shell".into(), require_single_value:true, preserve_existing_on_reuse:true });
-        let duplicate_error=crate::core_ontology::data_sync::find_unique_entity_by_criteria_in_transaction(&conn,"test:Thing",&ambiguous.resolve_unique.as_ref().unwrap().criteria,true).unwrap_err();
+        ambiguous.resolve_unique=Some(DataSyncUniqueResolution { criteria:vec![DataSyncUniqueCriterion { property_path:vec!["test:linksTo".into()], value:DataSyncUniqueValue::Object(Object::Iri("foundation:Pending".into())) }], legacy_property_iri:None, legacy_value:None, create_iri:"test:unused-shell".into(), require_single_value:true, preserve_existing_on_reuse:true });
+        let ambiguous_criteria = resolve_datasync_unique_criteria(&ambiguous.resolve_unique.as_ref().unwrap().criteria, &std::collections::HashMap::new()).unwrap();
+        let duplicate_error=crate::core_ontology::data_sync::find_unique_entity_by_criteria_in_transaction(&conn,"test:Thing",&ambiguous_criteria,true).unwrap_err();
         assert!(duplicate_error.contains("found multiple"),"{duplicate_error}");
         let ambiguous_error=write_datasync_entities(&mut conn,source,"test:raw-final",&[ambiguous],true).unwrap_err();
         assert!(ambiguous_error.contains("found multiple"),"{ambiguous_error}");
