@@ -199,50 +199,40 @@ mod data_sync_ack_context_tests {
         account_iri: &str,
         port: u16,
     ) {
-        let account_iri = account_iri.to_string();
-        let credential_iri = format!("{account_iri}_credential");
-        executor.write(move |conn| {
-            let account = Individual::new(&account_iri);
-            if Individual::exists(conn, &account_iri).map_err(|error| error.to_string())? {
-                let port_value = port.to_string();
-                crate::owl::replace_all_property_literals(
-                    conn,
-                    &account_iri,
-                    "foundation:imapPort",
-                    &[port_value.as_str()],
-                    "test",
-                ).map_err(|error| error.to_string())?;
-            } else {
-                account
-                    .assert_without_icon(conn, "foundation:IMAPAccount", "Synthetic IMAP account", "test")
-                    .map_err(|error| error.to_string())?;
-                let credential = Individual::new(&credential_iri);
-                credential
-                    .assert_without_icon(conn, "foundation:Credential", "Synthetic credential", "test")
-                    .map_err(|error| error.to_string())?;
-                for (predicate, value) in [
-                    ("foundation:imapHost", Object::Literal { value: "127.0.0.1".into(), datatype: Some("xsd:string".into()), language: None }),
-                    ("foundation:imapPort", Object::Literal { value: port.to_string(), datatype: Some("xsd:integer".into()), language: None }),
-                    ("foundation:imapUseTLS", Object::Literal { value: "false".into(), datatype: Some("xsd:boolean".into()), language: None }),
-                    ("foundation:imapUsername", Object::Literal { value: "synthetic-user".into(), datatype: Some("xsd:string".into()), language: None }),
-                    ("foundation:imapMonitoredFolders", Object::Literal { value: "INBOX".into(), datatype: Some("xsd:string".into()), language: None }),
-                    ("foundation:hasCredential", Object::Iri(credential_iri.clone())),
-                ] {
-                    account
-                        .add_property(conn, predicate, vec![value], "test")
-                        .map_err(|error| error.to_string())?;
-                }
-                credential
-                    .add_property(
-                        conn,
-                        "foundation:credentialValue",
-                        vec![Object::Literal { value: "synthetic-password".into(), datatype: Some("xsd:string".into()), language: None }],
-                        "test",
-                    )
+        executor.write(|conn| {
+            let automation = "foundation:Automation_1797789106594";
+            if !Individual::exists(conn, automation).map_err(|error| error.to_string())? {
+                Individual::new(automation)
+                    .assert_without_icon(conn, "foundation:Automation", "Synthetic IMAP transform", "test")
                     .map_err(|error| error.to_string())?;
             }
             Ok(String::new())
         }).await.unwrap();
+        let source_iri = crate::data_sync::source::ensure_imap_data_source(executor, account_iri)
+            .await.unwrap();
+        let credential_iri = format!("{account_iri}_credential");
+        let credential_for_write = credential_iri.clone();
+        executor.write(move |conn| {
+            Individual::new(&credential_for_write)
+                .assert_without_icon(conn, "foundation:Credential", "Synthetic credential", "test")
+                .map_err(|error| error.to_string())?;
+            Individual::new(&credential_for_write)
+                .add_property(conn, "foundation:credentialValue", vec![str_lit("synthetic-password")], "test")
+                .map_err(|error| error.to_string())?;
+            Ok(String::new())
+        }).await.unwrap();
+        let settings = crate::data_sync::source::ImapDataSourceSettings {
+            host: "127.0.0.1".into(), port, use_tls: false,
+            username: "synthetic-user".into(), sync_interval_minutes: 1,
+            monitored_folders: vec!["INBOX".into()],
+        };
+        crate::data_sync::integrated_library::set_data_source_settings(
+            executor,
+            &source_iri,
+            "imap",
+            serde_json::to_string(&settings).unwrap(),
+            credential_iri,
+        ).await.unwrap();
     }
 
     fn fake_imap_server(uid_validity: u32, reject_store: bool) -> (u16, std::thread::JoinHandle<Vec<String>>) {
@@ -312,7 +302,7 @@ mod data_sync_ack_context_tests {
     #[test]
     fn parses_exact_source_ack_context() {
         let context = DataSyncImapAckContext {
-            account_iri: "foundation:IMAPAccount_fixture".into(),
+            account_iri: "synthetic-imap-account-fixture".into(),
             folder: "INBOX".into(),
             uid: 17,
             uid_validity: 42,
@@ -325,7 +315,7 @@ mod data_sync_ack_context_tests {
     fn rejects_incomplete_or_malformed_ack_context() {
         assert!(parse_imap_ack_context("not-json").is_err());
         assert!(parse_imap_ack_context(
-            r#"{"account_iri":"foundation:IMAPAccount_fixture","folder":"INBOX","uid":0,"uid_validity":42}"#
+            r#"{"account_iri":"synthetic-imap-account-fixture","folder":"INBOX","uid":0,"uid_validity":42}"#
         ).is_err());
     }
 
@@ -347,26 +337,26 @@ mod data_sync_ack_context_tests {
     fn rejects_non_imap_or_mismatched_account_context() {
         assert!(validate_imap_source_context(
             "imap_example_account",
-            Some("foundation:IMAPAccount_fixture"),
-            "foundation:IMAPAccount_fixture",
+            Some("synthetic-imap-account-fixture"),
+            "synthetic-imap-account-fixture",
         )
         .is_ok());
         assert!(validate_imap_source_context(
             "whatsapp_example_account",
-            Some("foundation:IMAPAccount_fixture"),
-            "foundation:IMAPAccount_fixture",
+            Some("synthetic-imap-account-fixture"),
+            "synthetic-imap-account-fixture",
         )
         .is_err());
         assert!(validate_imap_source_context(
             "imap_example_account",
-            Some("foundation:IMAPAccount_other"),
-            "foundation:IMAPAccount_fixture",
+            Some("synthetic-imap-account-other"),
+            "synthetic-imap-account-fixture",
         )
         .is_err());
         assert!(validate_imap_source_context(
             "imap_example_account",
             None,
-            "foundation:IMAPAccount_fixture",
+            "synthetic-imap-account-fixture",
         )
         .is_err());
     }
@@ -405,7 +395,8 @@ mod data_sync_ack_context_tests {
     async fn local_imap_ack_marks_exact_uid_only_when_uidvalidity_matches() {
         let (failed_port, failed_server) = fake_imap_server(42, true);
         let failed_account = AccountConfig {
-            iri: "foundation:IMAPAccount_synthetic".into(),
+            iri: "synthetic-imap-account-synthetic".into(),
+            source_account_identifier: "synthetic-imap-account-synthetic".into(),
             host: "127.0.0.1".into(),
             port: failed_port,
             use_tls: false,
@@ -415,7 +406,7 @@ mod data_sync_ack_context_tests {
             monitored_folders: vec!["INBOX".into()],
         };
         let failed_ack = DataSyncImapAckContext {
-            account_iri: failed_account.iri.clone(),
+            account_iri: failed_account.source_account_identifier.clone(),
             folder: "INBOX".into(),
             uid: 77,
             uid_validity: 42,
@@ -429,7 +420,8 @@ mod data_sync_ack_context_tests {
         // A later retry uses the same captured folder, UID, and UIDVALIDITY.
         let (port, server) = fake_imap_server(42, false);
         let account = AccountConfig {
-            iri: "foundation:IMAPAccount_synthetic".into(),
+            iri: "synthetic-imap-account-synthetic".into(),
+            source_account_identifier: "synthetic-imap-account-synthetic".into(),
             host: "127.0.0.1".into(),
             port,
             use_tls: false,
@@ -439,7 +431,7 @@ mod data_sync_ack_context_tests {
             monitored_folders: vec!["INBOX".into()],
         };
         let ack = DataSyncImapAckContext {
-            account_iri: account.iri.clone(),
+            account_iri: account.source_account_identifier.clone(),
             folder: "INBOX".into(),
             uid: 77,
             uid_validity: 42,
@@ -451,7 +443,8 @@ mod data_sync_ack_context_tests {
 
         let (stale_port, stale_server) = fake_imap_server(43, false);
         let stale_account = AccountConfig {
-            iri: "foundation:IMAPAccount_synthetic".into(),
+            iri: "synthetic-imap-account-synthetic".into(),
+            source_account_identifier: "synthetic-imap-account-synthetic".into(),
             host: "127.0.0.1".into(),
             port: stale_port,
             use_tls: false,
@@ -461,7 +454,7 @@ mod data_sync_ack_context_tests {
             monitored_folders: vec!["INBOX".into()],
         };
         let stale_ack = DataSyncImapAckContext {
-            account_iri: stale_account.iri.clone(),
+            account_iri: stale_account.source_account_identifier.clone(),
             folder: "INBOX".into(),
             uid: 77,
             uid_validity: 42,
@@ -476,7 +469,7 @@ mod data_sync_ack_context_tests {
     #[tokio::test]
     async fn integrated_ack_retry_keeps_committed_result_and_completes_same_raw() {
         let (_dir, db_path, mut executor) = temp_executor().await;
-        let account_iri = "foundation:IMAPAccount_ack_retry_fixture";
+        let account_iri = "synthetic-imap-account-ack-retry-fixture";
         let data_source_iri = crate::data_sync::integrated_library::ensure_data_source(
             &executor,
             "imap",
@@ -615,10 +608,29 @@ mod data_sync_ack_context_tests {
     }
 
     #[tokio::test]
+    async fn worker_loads_settings_from_the_data_source() {
+        let (_dir, _db_path, executor) = temp_executor().await;
+        let account_iri = "synthetic-imap-account-datasource-authority-fixture";
+        configure_fixture_account(&executor, account_iri, 19991).await;
+        let source_iri = crate::data_sync::source::integrated_library_data_source_iri("imap", account_iri);
+
+        let source_for_read = source_iri.clone();
+        let loaded = executor.read(move |conn| load_imap_data_source_config(conn, &source_for_read))
+            .await.unwrap().expect("provisioned IMAP source");
+        assert_eq!(loaded.account.iri, source_iri);
+        assert_eq!(loaded.account.source_account_identifier, account_iri);
+        assert_eq!(loaded.account.host, "127.0.0.1");
+        assert_eq!(loaded.account.port, 19991);
+        assert_eq!(loaded.account.username, "synthetic-user");
+        assert_eq!(loaded.account.password, "synthetic-password");
+        assert_eq!(loaded.account.monitored_folders, vec!["INBOX"]);
+    }
+
+    #[tokio::test]
     async fn startup_selects_idempotent_imap_datasources_per_account() {
         let (_dir, _db_path, executor) = temp_executor().await;
-        let first_account = "foundation:IMAPAccount_source_startup_a";
-        let second_account = "foundation:IMAPAccount_source_startup_b";
+        let first_account = "synthetic-imap-account-source-startup-a";
+        let second_account = "synthetic-imap-account-source-startup-b";
         configure_fixture_account(&executor, first_account, 19991).await;
         configure_fixture_account(&executor, second_account, 19992).await;
         executor
@@ -656,10 +668,10 @@ mod data_sync_ack_context_tests {
         let selected = ensure_and_load_imap_data_sources(&executor).await.unwrap();
         assert_eq!(selected.len(), 2);
         assert!(selected.iter().any(|source| {
-            source.account.iri == first_account && source.data_source_iri == first_source
+            source.account.source_account_identifier == first_account && source.data_source_iri == first_source
         }));
         assert!(selected.iter().any(|source| {
-            source.account.iri == second_account
+            source.account.source_account_identifier == second_account
                 && source.data_source_iri
                     == crate::data_sync::integrated_library::data_source_iri("imap", second_account)
         }));
@@ -678,6 +690,53 @@ mod data_sync_ack_context_tests {
                 .map(|source| source.data_source_iri.as_str())
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[tokio::test]
+    async fn imap_sync_history_uses_generic_sync_run_records() {
+        let (_dir, _db_path, executor) = temp_executor().await;
+        let data_source_iri = crate::data_sync::integrated_library::ensure_data_source(
+            &executor,
+            "imap",
+            "synthetic-imap-history-account",
+        )
+        .await
+        .unwrap();
+        let source_for_run = data_source_iri.clone();
+        let run_iri = executor
+            .write(move |conn| {
+                crate::core_ontology::data_sync::start_sync_run(conn, &source_for_run)
+            })
+            .await
+            .unwrap();
+
+        finish_data_source_sync_run(&executor, run_iri.clone(), 3, 1, Some("one staged item failed"))
+            .await
+            .unwrap();
+
+        let run_for_read = run_iri.clone();
+        let values = executor
+            .read(move |conn| {
+                Ok((
+                    crate::owl::get_all_iri_properties(conn, &run_for_read, "rdf:type")
+                        .map_err(|error| error.to_string())?,
+                    crate::owl::get_iri_property(conn, &run_for_read, "foundation:belongsToDataSource")
+                        .map_err(|error| error.to_string())?,
+                    crate::owl::get_literal_property(conn, &run_for_read, "foundation:runStagedCount")
+                        .map_err(|error| error.to_string())?,
+                    crate::owl::get_literal_property(conn, &run_for_read, "foundation:runFailedCount")
+                        .map_err(|error| error.to_string())?,
+                    crate::owl::get_literal_property(conn, &run_for_read, "foundation:runError")
+                        .map_err(|error| error.to_string())?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert!(values.0.iter().any(|class| class == "foundation:SyncRun"));
+        assert_eq!(values.1.as_deref(), Some(data_source_iri.as_str()));
+        assert_eq!(values.2.as_deref(), Some("3"));
+        assert_eq!(values.3.as_deref(), Some("1"));
+        assert_eq!(values.4.as_deref(), Some("one staged item failed"));
     }
 }
 
@@ -706,7 +765,10 @@ const IDLE_TCP_READ_TIMEOUT_SECS: u64 = 29 * 60 + 30;
 
 #[derive(Clone)]
 struct AccountConfig {
+    /// DataSource IRI. Runtime status and history attach to this entity.
     iri: String,
+    /// Stable provider account key stored on the DataSource.
+    source_account_identifier: String,
     host: String,
     port: u16,
     use_tls: bool,
@@ -738,22 +800,8 @@ pub async fn start_data_source_workers(app: AppHandle) {
     }
 }
 
-pub async fn start_account_sync(app: AppHandle, account_iri: String) {
+pub async fn start_data_source_sync(app: AppHandle, data_source_iri: String) {
     let executor = app.state::<DbExecutor>().inner().clone();
-    let data_source_iri = match crate::data_sync::source::ensure_imap_data_source(
-        &executor,
-        &account_iri,
-    )
-    .await
-    {
-        Ok(iri) => iri,
-        Err(error) => {
-            crate::imap::log_error(&format!(
-                "IMAP DataSource for account could not be provisioned: {error}"
-            ));
-            return;
-        }
-    };
     let data_source_for_read = data_source_iri.clone();
     let source = match executor
         .read(move |conn| load_imap_data_source_config(conn, &data_source_for_read))
@@ -838,12 +886,24 @@ async fn run_data_source_loop(
             _ => return,
         };
         let account = source.account.clone();
+        let run_source_iri = source.data_source_iri.clone();
+        let run_iri = match executor
+            .write(move |conn| {
+                crate::core_ontology::data_sync::start_sync_run(conn, &run_source_iri)
+            })
+            .await
+        {
+            Ok(run_iri) => Some(run_iri),
+            Err(error) => {
+                crate::imap::log_error(&format!("IMAP Data Sync run could not start: {error}"));
+                None
+            }
+        };
         let _ = app.emit(
             "imap-sync-started",
             serde_json::json!({
-                "accountIri": account.iri,
-                "accountLabel": account.username,
                 "dataSourceIri": source.data_source_iri,
+                "accountLabel": account.username,
             }),
         );
         let account_clone = account.clone();
@@ -851,6 +911,16 @@ async fn run_data_source_loop(
             tokio::task::spawn_blocking(move || sync_account_blocking(&account_clone)).await;
         // A superseded fetch must not persist results from the previous folder selection.
         if *cancel.borrow() {
+            if let Some(run_iri) = run_iri {
+                let _ = finish_data_source_sync_run(
+                    &executor,
+                    run_iri,
+                    0,
+                    0,
+                    Some("IMAP sync was cancelled before staging completed"),
+                )
+                .await;
+            }
             return;
         }
 
@@ -893,6 +963,7 @@ async fn run_data_source_loop(
                 // @ac foundation:AcceptanceCriterion_1797330175132
                 // @ac foundation:AcceptanceCriterion_1797330175150
                 let mut stored_count: i64 = 0;
+                let mut failed_count: usize = 0;
                 let data_source_iri = source.data_source_iri.clone();
                 for fetched in emails {
                     let FetchedEmail { folder, uid, uid_validity, parsed } = fetched;
@@ -900,11 +971,12 @@ async fn run_data_source_loop(
                         Ok(value) => value,
                         Err(error) => {
                             crate::imap::log_error(&format!("IMAP event serialization failed: {error}"));
+                            failed_count += 1;
                             continue;
                         }
                     };
                     let ack_context = DataSyncImapAckContext {
-                        account_iri: account.iri.clone(),
+                        account_iri: account.source_account_identifier.clone(),
                         folder: folder.clone(),
                         uid,
                         uid_validity,
@@ -913,10 +985,11 @@ async fn run_data_source_loop(
                         Ok(value) => value,
                         Err(error) => {
                             crate::imap::log_error(&format!("IMAP ACK context serialization failed: {error}"));
+                            failed_count += 1;
                             continue;
                         }
                     };
-                    let external_id = format!("imap:{}:{}:{}:{}", account.iri, folder, uid_validity, uid);
+                    let external_id = format!("imap:{}:{}:{}:{}", account.source_account_identifier, folder, uid_validity, uid);
                     let staged = crate::data_sync::staging::stage_structured_event(
                         &executor,
                         crate::data_sync::staging::StructuredEventInput {
@@ -932,25 +1005,32 @@ async fn run_data_source_loop(
                             stored_count += 1;
                             let _ = crate::ai::functions::data_sync::trigger_transform_after_event(&app, &data_source_iri).await;
                         }
-                        Err(error) => crate::imap::log_error(&format!("IMAP Data Sync staging failed for UID {uid}: {error}")),
+                        Err(error) => {
+                            failed_count += 1;
+                            crate::imap::log_error(&format!("IMAP Data Sync staging failed for UID {uid}: {error}"));
+                        }
                     }
                 }
 
                 let _ = app.emit(
                     "imap-sync-finished",
                     serde_json::json!({
-                        "accountIri": account.iri,
-                        "accountLabel": account.username,
                         "dataSourceIri": data_source_iri,
+                        "accountLabel": account.username,
                         "storedCount": stored_count,
                     }),
                 );
 
-                let account_iri = account.iri.clone();
-                executor
-                    .write(move |conn| write_sync_log(conn, &account_iri, stored_count, None))
-                    .await
-                    .ok();
+                if let Some(run_iri) = run_iri {
+                    let _ = finish_data_source_sync_run(
+                        &executor,
+                        run_iri,
+                        stored_count.max(0) as usize,
+                        failed_count,
+                        None,
+                    )
+                    .await;
+                }
 
                 // After delivering emails, wait for server push notification before fetching again.
                 let account_for_idle = account.clone();
@@ -968,23 +1048,33 @@ async fn run_data_source_loop(
                     Ok(Ok(_)) => unreachable!(),
                 };
 
+                if let Some(run_iri) = run_iri {
+                    let _ = finish_data_source_sync_run(
+                        &executor,
+                        run_iri,
+                        0,
+                        1,
+                        Some(&msg),
+                    )
+                    .await;
+                }
+
                 failure_count += 1;
 
                 if should_alert_after_failure(failure_count) {
                     let _ = app.emit(
                         "imap-sync-finished",
                         serde_json::json!({
-                            "accountIri": account.iri,
+                            "dataSourceIri": source.data_source_iri,
                             "accountLabel": account.username,
                             "error": msg,
                         }),
                     );
                     failure_count = 0;
-                    let account_iri = account.iri.clone();
                     let err_msg = msg.clone();
+                    let account_iri = account.iri.clone();
                     executor
                         .write(move |conn| {
-                            write_sync_log(conn, &account_iri, 0, Some(&err_msg)).ok();
                             record_connection_error(conn, &account_iri, &err_msg)
                         })
                         .await
@@ -1004,64 +1094,27 @@ async fn run_data_source_loop(
     }
 }
 
-fn write_sync_log(
-    conn: &mut crate::eavto::Connection,
-    account_iri: &str,
-    emails_imported: i64,
+async fn finish_data_source_sync_run(
+    executor: &DbExecutor,
+    run_iri: String,
+    staged_count: usize,
+    failed_count: usize,
     error: Option<&str>,
-) -> Result<String, String> {
-    let ts = chrono::Utc::now();
-    let ts_ms = ts.timestamp_millis();
-    let ts_iso = ts.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let log_iri = format!("foundation:IMAPSyncLog_{}", ts_ms);
-
-    Individual::new(&log_iri)
-        .assert(conn, "foundation:IMAPSyncLog", &ts_iso, "history", "imap")
-        .map_err(|e| format!("synclog: {}", e))?;
-    Individual::new(&log_iri)
-        .add_property(
-            conn,
-            "foundation:syncStartedAt",
-            vec![datetime_lit(&ts_iso)],
-            "imap",
-        )
-        .map_err(|e| e.to_string())?;
-    Individual::new(&log_iri)
-        .add_property(
-            conn,
-            "foundation:syncEmailsImported",
-            vec![Object::Integer(emails_imported)],
-            "imap",
-        )
-        .map_err(|e| e.to_string())?;
-    Individual::new(&log_iri)
-        .add_property(
-            conn,
-            "foundation:syncForAccount",
-            vec![Object::Iri(account_iri.to_string())],
-            "imap",
-        )
-        .map_err(|e| e.to_string())?;
-    if let Some(err) = error {
-        Individual::new(&log_iri)
-            .add_property(
+) -> Result<(), String> {
+    let error = error.map(str::to_string);
+    executor
+        .write(move |conn| {
+            crate::core_ontology::data_sync::finish_sync_run(
                 conn,
-                "foundation:syncErrorMessage",
-                vec![str_lit(err)],
-                "imap",
-            )
-            .map_err(|e| e.to_string())?;
-    }
-
-    Ok(String::new())
-}
-
-fn datetime_lit(v: &str) -> Object {
-    Object::Literal {
-        value: v.to_string(),
-        datatype: Some("xsd:dateTime".to_string()),
-        language: None,
-    }
+                &run_iri,
+                staged_count,
+                failed_count,
+                error.as_deref(),
+            )?;
+            Ok(String::new())
+        })
+        .await
+        .map(|_| ())
 }
 
 // @story foundation:UserStory_1776972953912
@@ -1230,16 +1283,12 @@ pub(crate) async fn acknowledge_imap_raw_record(
     }
     let ack = parse_imap_ack_context(&source_ref)?;
     validate_imap_source_context(&namespace, source_account.as_deref(), &ack.account_iri)?;
-    let account_iri = ack.account_iri.clone();
+    let source_for_load = source_iri.clone();
     let account = executor
-        .read(move |conn| {
-            load_account_configs(conn)
-                .map_err(|error| error.to_string())?
-                .into_iter()
-                .find(|account| account.iri == account_iri)
-                .ok_or_else(|| "IMAP account configuration is unavailable".to_string())
-        })
-        .await?;
+        .read(move |conn| load_imap_data_source_config(conn, &source_for_load))
+        .await?
+        .ok_or_else(|| "IMAP DataSource configuration is unavailable".to_string())?
+        .account;
     tokio::task::spawn_blocking(move || mark_seen_checked_blocking(&account, &ack))
         .await
         .map_err(|error| format!("IMAP acknowledgement task failed: {error}"))??;
@@ -1263,7 +1312,7 @@ fn mark_seen_checked_blocking(
     account: &AccountConfig,
     ack: &DataSyncImapAckContext,
 ) -> Result<(), String> {
-    if account.iri != ack.account_iri {
+    if account.source_account_identifier != ack.account_iri {
         return Err("IMAP acknowledgement account mismatch".into());
     }
     let tcp = tcp_connect(&account.host, account.port)?;
@@ -1339,7 +1388,7 @@ fn fetch_tls(account: &AccountConfig) -> Result<Vec<FetchedEmail>, String> {
     let mut session = imap::Client::new(tls_stream)
         .login(&account.username, &account.password)
         .map_err(|(e, _)| format!("login: {}", e))?;
-    let emails = sync_folders(&mut session, &account.iri, &account.monitored_folders)?;
+    let emails = sync_folders(&mut session, &account.source_account_identifier, &account.monitored_folders)?;
     session.logout().ok();
     Ok(emails)
 }
@@ -1353,7 +1402,7 @@ fn fetch_plain(account: &AccountConfig) -> Result<Vec<FetchedEmail>, String> {
     let mut session = imap::Client::new(tcp)
         .login(&account.username, &account.password)
         .map_err(|(e, _)| format!("login: {}", e))?;
-    let emails = sync_folders(&mut session, &account.iri, &account.monitored_folders)?;
+    let emails = sync_folders(&mut session, &account.source_account_identifier, &account.monitored_folders)?;
     session.logout().ok();
     Ok(emails)
 }
@@ -1808,62 +1857,6 @@ fn extract_attachment_filename(part: &mailparse::ParsedMail) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn load_account_configs(conn: &crate::eavto::Connection) -> Result<Vec<AccountConfig>, String> {
-    let iris = crate::owl::find_entities_with_property(conn, "rdf:type", "foundation:IMAPAccount")
-        .map_err(|e| e.to_string())?;
-
-    let mut configs = vec![];
-    for iri in iris {
-        let host = match crate::owl::get_literal_property(conn, &iri, "foundation:imapHost") {
-            Ok(Some(h)) => h,
-            _ => continue,
-        };
-        let port = crate::owl::get_literal_property(conn, &iri, "foundation:imapPort")
-            .unwrap_or_default()
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(DEFAULT_IMAP_PORT);
-        let use_tls = crate::owl::get_literal_property(conn, &iri, "foundation:imapUseTLS")
-            .unwrap_or_default()
-            .map(|v| v == "true")
-            .unwrap_or(true);
-        let username = crate::owl::get_literal_property(conn, &iri, "foundation:imapUsername")
-            .unwrap_or_default()
-            .unwrap_or_default();
-        let sync_interval_minutes =
-            crate::owl::get_literal_property(conn, &iri, "foundation:syncInterval")
-                .unwrap_or_default()
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(DEFAULT_SYNC_INTERVAL_MINUTES);
-
-        let cred_iri = match crate::owl::get_iri_property(conn, &iri, "foundation:hasCredential") {
-            Ok(Some(c)) => c,
-            _ => continue,
-        };
-        let password =
-            match crate::owl::get_literal_property(conn, &cred_iri, "foundation:credentialValue") {
-                Ok(Some(p)) => p,
-                _ => continue,
-            };
-
-        let monitored_folders =
-            crate::owl::get_all_literal_properties(conn, &iri, "foundation:imapMonitoredFolders")
-                .unwrap_or_default();
-
-        configs.push(AccountConfig {
-            iri,
-            host,
-            port,
-            use_tls,
-            username,
-            password,
-            sync_interval_minutes,
-            monitored_folders,
-        });
-    }
-
-    Ok(configs)
-}
-
 fn load_imap_data_source_config(
     conn: &crate::eavto::Connection,
     data_source_iri: &str,
@@ -1910,7 +1903,7 @@ fn load_imap_data_source_config(
         "foundation:transformTriggerMode",
     )
     .map_err(|error| error.to_string())?;
-    if automation.is_none()
+    if automation.as_deref() != Some("foundation:Automation_1797789106594")
         || trigger_mode.as_deref()
             != Some(crate::data_sync::integrated_library::TRANSFORM_TRIGGER_AFTER_EVENT)
     {
@@ -1926,11 +1919,40 @@ fn load_imap_data_source_config(
     let Some(account_iri) = account_iri.filter(|iri| !iri.trim().is_empty()) else {
         return Ok(None);
     };
-    let Some(account) = load_account_configs(conn)?
-        .into_iter()
-        .find(|account| account.iri == account_iri)
-    else {
-        return Ok(None);
+    let config_json = crate::owl::get_literal_property(
+        conn,
+        data_source_iri,
+        "foundation:integratedLibraryConfig",
+    )
+    .map_err(|error| error.to_string())?;
+    let Some(config_json) = config_json else { return Ok(None) };
+    let settings: crate::data_sync::source::ImapDataSourceSettings =
+        serde_json::from_str(&config_json)
+            .map_err(|error| format!("IMAP DataSource config is invalid: {error}"))?;
+    if settings.host.trim().is_empty() || settings.username.trim().is_empty() || settings.port == 0 {
+        return Err(format!("IMAP DataSource {data_source_iri} has incomplete connection settings"));
+    }
+    let credential_iri = crate::owl::get_iri_property(
+        conn,
+        data_source_iri,
+        "foundation:integratedLibraryCredential",
+    )
+    .map_err(|error| error.to_string())?
+    .ok_or_else(|| format!("IMAP DataSource {data_source_iri} has no credential reference"))?;
+    let password = crate::owl::get_literal_property(conn, &credential_iri, "foundation:credentialValue")
+        .map_err(|error| error.to_string())?
+        .filter(|password| !password.is_empty())
+        .ok_or_else(|| format!("IMAP DataSource {data_source_iri} credential has no password"))?;
+    let account = AccountConfig {
+        iri: data_source_iri.to_string(),
+        source_account_identifier: account_iri,
+        host: settings.host,
+        port: settings.port,
+        use_tls: settings.use_tls,
+        username: settings.username,
+        password,
+        sync_interval_minutes: settings.sync_interval_minutes,
+        monitored_folders: settings.monitored_folders,
     };
 
     Ok(Some(DataSourceAccountConfig {
@@ -1952,7 +1974,7 @@ fn load_imap_data_source_configs(
     for data_source_iri in data_source_iris {
         if let Some(source) = load_imap_data_source_config(conn, &data_source_iri)? {
             by_account
-                .entry(source.account.iri.clone())
+                .entry(source.account.source_account_identifier.clone())
                 .or_default()
                 .push(source);
         }
@@ -1980,28 +2002,6 @@ fn load_imap_data_source_configs(
 async fn ensure_and_load_imap_data_sources(
     executor: &DbExecutor,
 ) -> Result<Vec<DataSourceAccountConfig>, String> {
-    // Existing accounts may predate DataSource provisioning. Create only the
-    // missing account-scoped source, then make the DataSource registry the
-    // authority for which workers start.
-    let account_iris = executor
-        .read(|conn| {
-            load_account_configs(conn).map(|accounts| {
-                accounts
-                    .into_iter()
-                    .map(|account| account.iri)
-                    .collect::<Vec<_>>()
-            })
-        })
-        .await?;
-    for account_iri in account_iris {
-        if let Err(error) =
-            crate::data_sync::source::ensure_imap_data_source(executor, &account_iri).await
-        {
-            crate::imap::log_error(&format!(
-                "IMAP DataSource provisioning failed for saved account {account_iri}: {error}"
-            ));
-        }
-    }
     executor.read(load_imap_data_source_configs).await
 }
 
@@ -2336,6 +2336,7 @@ mod simulated_idle_tests {
         let (old_cancel, gate) = workers.replace("test");
         let account = AccountConfig {
             iri: "test".into(),
+            source_account_identifier: "test".into(),
             host: "127.0.0.1".into(),
             port,
             use_tls: false,

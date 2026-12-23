@@ -63,6 +63,8 @@ Use when planning or changing Foundation Features, User Stories, Acceptance Crit
 
 ## Product integrity
 
+- Do not add credential encryption, an encrypted vault, or an operating-system credential-store migration as an assumed security requirement. Require explicit user approval for that scope. `foundation:AcceptanceCriterion_1780781149543` was rejected by the product owner on 2026-12-23; keep it rejected. Do not reactivate it or report current credential storage as an AC failure unless the user explicitly changes this decision. Describe the actual storage behavior accurately.
+
 - Codex's planning, ontology-review, approval, and blackboard procedures are development workflow, not Foundation product capabilities. Keep that guidance in `AGENTS.md` and the applicable Codex skills; do not create product Features/User Stories/ACs for the agent's internal review process.
 - Internal tooling/build maintenance that does not express user behavior does not need a Feature, User Story, or AC.
 - Treat the Foundation ontology as the source of truth for intended product behavior. Before explaining, investigating, or changing a feature, read its Feature, relevant User Stories, and Acceptance Criteria through Foundation MCP. Compare the implementation with that contract. If they differ, cite the records, describe the observed behavior and suggest a correction. Do not silently rewrite the contract to fit the code. Ask for a product decision when the intended behavior is ambiguous.

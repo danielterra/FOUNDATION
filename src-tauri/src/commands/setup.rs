@@ -1,6 +1,4 @@
 use serde::Serialize;
-use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -404,113 +402,13 @@ pub struct StartupRetentionGate {
     sender: watch::Sender<bool>,
 }
 
-#[derive(Clone, Default)]
-pub struct SetupEmailVerificationState {
-    verifications: Arc<Mutex<HashMap<String, SetupEmailVerification>>>,
-    sequence: Arc<AtomicU64>,
-}
-
-#[derive(Clone)]
-struct SetupEmailVerification {
-    email: String,
-    account_fingerprint: String,
-}
-
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetupEmailTestResult {
     pub message: String,
     pub verification_token: String,
-}
-
-pub fn setup_email_account_fingerprint(
-    host: &str,
-    port: u16,
-    use_tls: bool,
-    username: &str,
-    password: &str,
-) -> String {
-    let mut digest = Sha256::new();
-    let port_bytes = port.to_be_bytes();
-    let tls_byte = [u8::from(use_tls)];
-    for part in [
-        host.as_bytes(),
-        port_bytes.as_slice(),
-        tls_byte.as_slice(),
-        username.as_bytes(),
-        password.as_bytes(),
-    ] {
-        digest.update((part.len() as u64).to_be_bytes());
-        digest.update(part);
-    }
-    hex::encode(digest.finalize())
-}
-
-impl SetupEmailVerificationState {
-    pub fn record_success(&self, email: &str, account_fingerprint: &str) -> Result<String, String> {
-        let email = email.trim().to_ascii_lowercase();
-        if email.is_empty() {
-            return Err("Email is required to verify the account".to_string());
-        }
-
-        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
-        let token_material = format!(
-            "{}:{}:{}:{}",
-            email,
-            account_fingerprint,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|error| error.to_string())?
-                .as_nanos(),
-            sequence
-        );
-        let token = hex::encode(Sha256::digest(token_material.as_bytes()));
-        let mut verifications = self
-            .verifications
-            .lock()
-            .map_err(|_| "Email verification state is unavailable".to_string())?;
-        verifications.retain(|_, verification| verification.email != email);
-        verifications.insert(
-            token.clone(),
-            SetupEmailVerification {
-                email,
-                account_fingerprint: account_fingerprint.to_string(),
-            },
-        );
-        Ok(token)
-    }
-
-    pub fn validate(
-        &self,
-        token: &str,
-        email: &str,
-        account_fingerprint: &str,
-    ) -> Result<(), String> {
-        let verifications = self
-            .verifications
-            .lock()
-            .map_err(|_| "Email verification state is unavailable".to_string())?;
-        match verifications.get(token) {
-            Some(verification)
-                if verification.email == email.trim().to_ascii_lowercase()
-                    && verification.account_fingerprint == account_fingerprint =>
-            {
-                Ok(())
-            }
-            _ => Err(
-                "A successful email account test matching the saved account is required"
-                    .to_string(),
-            ),
-        }
-    }
-
-    pub fn consume(&self, token: &str) -> Result<(), String> {
-        self.verifications
-            .lock()
-            .map_err(|_| "Email verification state is unavailable".to_string())?
-            .remove(token);
-        Ok(())
-    }
+    pub source_key: String,
+    pub verification_digest: String,
 }
 
 impl Default for StartupRetentionGate {
@@ -1553,13 +1451,11 @@ pub async fn setup__reset(
 pub async fn setup__init(
     user_name: String,
     email: Option<String>,
-    email_account_iri: String,
-    email_test_token: String,
+    email_data_source_iri: String,
     ai_integration_mode: String,
     ai_service_iri: Option<String>,
     ai_model_iri: Option<String>,
     app: tauri::AppHandle,
-    verification_state: State<'_, SetupEmailVerificationState>,
     executor: State<'_, DbExecutor>,
 ) -> Result<SetupResult, String> {
     let email = email
@@ -1570,9 +1466,6 @@ pub async fn setup__init(
         return Err("Name is required to complete setup".to_string());
     }
     let ai_mode = crate::commands::SetupAIIntegrationMode::parse(&ai_integration_mode)?;
-    let verification_state = verification_state.inner().clone();
-    let verification_state_for_write = verification_state.clone();
-    let token_to_consume = email_test_token.clone();
     let app_for_ai_validation = app.clone();
 
     // Setup involves writes, so we use the write executor
@@ -1587,70 +1480,24 @@ pub async fn setup__init(
                 ai_model_iri.as_deref(),
                 &app_for_ai_validation,
             )?;
-            let email_account = Individual::get(conn, &email_account_iri)
-                .map_err(|error| format!("Failed to load tested email account: {}", error))?
-                .ok_or_else(|| format!("Tested email account '{}' not found", email_account_iri))?;
-            let account_class_iris =
-                owl::find_entities_with_property(conn, "rdf:type", "foundation:IMAPAccount")
-                    .map_err(|error| {
-                        format!("Failed to validate tested email account: {}", error)
-                    })?;
-            if !account_class_iris
-                .iter()
-                .any(|iri| iri == &email_account_iri)
-            {
-                return Err(format!(
-                    "Entity '{}' is not an IMAP account",
-                    email_account_iri
-                ));
+            let types = owl::get_all_iri_properties(conn, &email_data_source_iri, "rdf:type")
+                .map_err(|error| format!("Failed to read setup DataSource: {error}"))?;
+            if !types.iter().any(|iri| iri == "foundation:DataSource") {
+                return Err("The email source is not a DataSource".into());
             }
-            let account_string = |property: &str| {
-                email_account
-                    .properties
-                    .iter()
-                    .find(|(key, _)| key == property)
-                    .and_then(|(_, value)| value.as_literal())
-            };
-            let account_host = account_string("foundation:imapHost")
-                .ok_or_else(|| "Tested email account has no IMAP host".to_string())?;
-            let account_port = account_string("foundation:imapPort")
-                .and_then(|value| value.parse::<u16>().ok())
-                .ok_or_else(|| "Tested email account has no valid IMAP port".to_string())?;
-            let account_tls = account_string("foundation:imapUseTLS")
-                .and_then(|value| value.parse::<bool>().ok())
-                .ok_or_else(|| "Tested email account has no valid TLS setting".to_string())?;
-            let account_username = account_string("foundation:imapUsername")
-                .ok_or_else(|| "Tested email account has no IMAP username".to_string())?;
-            let account_credential_iri = email_account
-                .properties
-                .iter()
-                .find(|(key, _)| key == "foundation:hasCredential")
-                .and_then(|(_, value)| value.as_iri())
-                .ok_or_else(|| "Tested email account has no password credential".to_string())?;
-            let account_password = owl::get_literal_property(
-                conn,
-                account_credential_iri,
-                "foundation:credentialValue",
-            )
-            .map_err(|error| format!("Failed to read email account credential: {}", error))?
-            .ok_or_else(|| "Tested email account password is missing".to_string())?;
-            if account_username.trim().to_ascii_lowercase() != email.to_ascii_lowercase() {
-                return Err(
-                    "The tested email login must match the person's canonical email".to_string(),
-                );
+            let provider = owl::get_literal_property(conn, &email_data_source_iri, "foundation:integratedLibraryProvider")
+                .map_err(|error| error.to_string())?;
+            if provider.as_deref() != Some("imap") {
+                return Err("The email DataSource must use the IMAP provider".into());
             }
-            let account_fingerprint = setup_email_account_fingerprint(
-                &account_host,
-                account_port,
-                account_tls,
-                &account_username,
-                &account_password,
-            );
-            verification_state_for_write.validate(
-                &email_test_token,
-                &email,
-                &account_fingerprint,
-            )?;
+            let config_json = owl::get_literal_property(conn, &email_data_source_iri, "foundation:integratedLibraryConfig")
+                .map_err(|error| error.to_string())?
+                .ok_or("The email DataSource has no connection configuration")?;
+            let config: crate::data_sync::source::ImapDataSourceSettings = serde_json::from_str(&config_json)
+                .map_err(|error| format!("The email DataSource configuration is invalid: {error}"))?;
+            if !config.username.trim().eq_ignore_ascii_case(&email) {
+                return Err("The email DataSource login must match the person's email".into());
+            }
 
             let hostname = hostname::get()
                 .map_err(|e| format!("Failed to get hostname: {}", e))?
@@ -1851,13 +1698,9 @@ pub async fn setup__init(
                 )
                 .map_err(|e| format!("Failed to link to SoftwareRelease: {}", e))?;
 
-            let imap_data_source_iri = crate::data_sync::integrated_library::data_source_iri(
-                "imap",
-                &email_account_iri,
-            );
             crate::core_ontology::data_sync::link_data_source_to_application_instance(
                 conn,
-                &imap_data_source_iri,
+                &email_data_source_iri,
             )
             .map_err(|error| {
                 format!(
@@ -2074,79 +1917,5 @@ pub async fn setup__init(
         })
         .await?;
 
-    verification_state.consume(&token_to_consume)?;
-
     serde_json::from_str(&result_json).map_err(|e| e.to_string())
-}
-
-#[cfg(test)]
-mod setup_email_verification_tests {
-    use super::{setup_email_account_fingerprint, SetupEmailVerificationState};
-
-    #[test]
-    fn setup_email_test_is_bound_to_email_and_saved_credentials() {
-        let state = SetupEmailVerificationState::default();
-        let fingerprint = setup_email_account_fingerprint(
-            "imap.example.test",
-            993,
-            true,
-            "person@example.test",
-            "password-one",
-        );
-        let token = state
-            .record_success("person@example.test", &fingerprint)
-            .unwrap();
-
-        assert!(state
-            .validate(&token, "PERSON@example.test", &fingerprint)
-            .is_ok());
-        assert!(state
-            .validate(&token, "other@example.test", &fingerprint)
-            .is_err());
-        assert!(state
-            .validate(
-                &token,
-                "person@example.test",
-                &setup_email_account_fingerprint(
-                    "imap.example.test",
-                    993,
-                    true,
-                    "person@example.test",
-                    "password-two",
-                ),
-            )
-            .is_err());
-    }
-
-    #[test]
-    fn newer_email_test_replaces_previous_token_for_same_identity() {
-        let state = SetupEmailVerificationState::default();
-        let first_fingerprint = setup_email_account_fingerprint(
-            "imap.example.test",
-            993,
-            true,
-            "person@example.test",
-            "password-one",
-        );
-        let second_fingerprint = setup_email_account_fingerprint(
-            "imap.example.test",
-            993,
-            true,
-            "person@example.test",
-            "password-two",
-        );
-        let first_token = state
-            .record_success("person@example.test", &first_fingerprint)
-            .unwrap();
-        let second_token = state
-            .record_success("person@example.test", &second_fingerprint)
-            .unwrap();
-
-        assert!(state
-            .validate(&first_token, "person@example.test", &first_fingerprint)
-            .is_err());
-        assert!(state
-            .validate(&second_token, "person@example.test", &second_fingerprint)
-            .is_ok());
-    }
 }

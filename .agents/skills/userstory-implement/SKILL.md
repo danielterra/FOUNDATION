@@ -21,6 +21,8 @@ Planned → In Progress → coder implements → primary agent validates → Com
 
 Before dispatch and after handoff, apply the mandatory Feature → User Story → complete AC state consistency check in `.agents/skills/product-govern/SKILL.md`. Do not dispatch from stale status snapshots or claim completion before reading back every affected record.
 
+Foundation is in Alpha (`v0.*.*`) and has no users. Do not require backward compatibility for obsolete API or storage contracts. For Data Sync, require the DataSource as the only source configuration authority. Remove legacy account-based contracts and fallbacks within approved scope. Preserve current persisted data unless an approved migration changes it.
+
 The primary agent moves each assigned User Story to `InProgress` at execution start and reads it back. The coder updates assigned ACs to `Em Desenvolvimento` at start and `Implementado` when implementation and required checks are done, recording concise evidence and reading back each transition. The primary agent reviews the handoff, performs a quick risk-based check of the main user outcome, records independent validation evidence, and alone sets final AC and User Story statuses. Follow `.agents/skills/product-govern/SKILL.md` for lifecycle ownership and allowed statuses.
 
 ## Before dispatch

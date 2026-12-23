@@ -546,14 +546,14 @@
   }
 
   type ImapSyncEvent = {
-    accountIri: string;
+    dataSourceIri: string;
     accountLabel: string;
     storedCount?: number;
     error?: string;
   };
 
   type ImapSyncToast = {
-    accountIri: string;
+    dataSourceIri: string;
     accountLabel: string;
     status: 'running' | 'done' | 'error';
     message: string;
@@ -632,32 +632,32 @@
     });
 
     unlistenImapSyncStarted = await listen<ImapSyncEvent>('imap-sync-started', (event) => {
-      const { accountIri, accountLabel } = event.payload;
+      const { dataSourceIri, accountLabel } = event.payload;
       const entry: ImapSyncToast = {
-        accountIri, accountLabel,
+        dataSourceIri, accountLabel,
         status: 'running',
         message: `Verificando emails de ${accountLabel}`,
       };
-      const existing = imapSyncs.findIndex(s => s.accountIri === accountIri);
+      const existing = imapSyncs.findIndex(s => s.dataSourceIri === dataSourceIri);
       if (existing >= 0) imapSyncs[existing] = entry;
       else imapSyncs = [...imapSyncs, entry];
     });
 
     unlistenImapSyncFinished = await listen<ImapSyncEvent>('imap-sync-finished', (event) => {
-      const { accountIri, accountLabel, storedCount, error } = event.payload;
+      const { dataSourceIri, accountLabel, storedCount, error } = event.payload;
       const toast: ImapSyncToast = error
-        ? { accountIri, accountLabel, status: 'error', message: `Falha em ${accountLabel}: ${error}` }
+        ? { dataSourceIri, accountLabel, status: 'error', message: `Falha em ${accountLabel}: ${error}` }
         : (storedCount && storedCount > 0)
-          ? { accountIri, accountLabel, status: 'done', message: `${storedCount} ${storedCount === 1 ? 'email novo' : 'emails novos'} em ${accountLabel}` }
-          : { accountIri, accountLabel, status: 'done', message: `Sem novos emails em ${accountLabel}` };
+          ? { dataSourceIri, accountLabel, status: 'done', message: `${storedCount} ${storedCount === 1 ? 'email novo' : 'emails novos'} em ${accountLabel}` }
+          : { dataSourceIri, accountLabel, status: 'done', message: `Sem novos emails em ${accountLabel}` };
 
-      const existing = imapSyncs.findIndex(s => s.accountIri === accountIri);
+      const existing = imapSyncs.findIndex(s => s.dataSourceIri === dataSourceIri);
       if (existing >= 0) imapSyncs[existing] = toast;
       else imapSyncs = [...imapSyncs, toast];
 
       const dismissAfter = error ? 6000 : (storedCount && storedCount > 0 ? 4000 : 2000);
       setTimeout(() => {
-        imapSyncs = imapSyncs.filter(s => !(s.accountIri === accountIri && s.status !== 'running'));
+        imapSyncs = imapSyncs.filter(s => !(s.dataSourceIri === dataSourceIri && s.status !== 'running'));
       }, dismissAfter);
     });
 
@@ -916,7 +916,7 @@
       </section>
     {/each}
 
-    {#each imapSyncs as sync (sync.accountIri)}
+    {#each imapSyncs as sync (sync.dataSourceIri)}
       <div class="automation-toast" class:failed={sync.status === 'error'} class:done={sync.status === 'done'} class:running={sync.status === 'running'}>
         {#if sync.status === 'running'}
           <div class="toast-thinking"><ThinkingDots /></div>
@@ -929,7 +929,7 @@
           <span class="toast-label">{sync.message}</span>
         </div>
         {#if sync.status !== 'running'}
-          <Button variant="ghost" size="icon-sm" class="toast-close" onclick={() => { imapSyncs = imapSyncs.filter(s => s.accountIri !== sync.accountIri); }}>
+          <Button variant="ghost" size="icon-sm" class="toast-close" onclick={() => { imapSyncs = imapSyncs.filter(s => s.dataSourceIri !== sync.dataSourceIri); }}>
             <span class="material-symbols-outlined">close</span>
           </Button>
         {/if}

@@ -345,9 +345,9 @@
 	let imapSelectedFolders = $state([]);
 	let imapLoadingFolders = $state(false);
 	let imapSyncHistory = $state([]);
-	let imapHistoryAccountIri = $state(null);
+	let imapHistoryDataSourceIri = $state(null);
 	let imapHasExistingPassword = $state(false);
-	/** @type {{ token: string, credentials: string } | null} */
+	/** @type {{ token: string, sourceKey: string, verificationDigest: string, credentials: string } | null} */
 	let imapVerification = $state(null);
 	let imapTestRequest = 0;
 	function imapCredentials() {
@@ -1049,7 +1049,23 @@
 		imapAccountsLoading = true;
 		imapAccountsLoadError = false;
 		try {
-			imapAccounts = await invoke('imap__get_accounts');
+			const sources = await invoke('datasync__list_sources', { limit: 500, offset: 0 });
+			imapAccounts = sources
+				.filter((source) => source.provider === 'imap')
+				.map((source) => {
+					const config = source.provider_config ?? {};
+					return {
+						iri: source.iri,
+						label: source.label ?? config.username ?? 'IMAP',
+						host: config.host ?? '',
+						port: config.port ?? 993,
+						use_tls: config.use_tls ?? true,
+						username: config.username ?? '',
+						sync_interval_minutes: config.sync_interval_minutes ?? 15,
+						last_error: source.last_connection_error,
+						is_connected: source.is_connected,
+					};
+				});
 		} catch {
 			imapAccountsLoadError = true;
 		} finally {
@@ -1127,12 +1143,20 @@
 				host: imapForm.host,
 				port: imapForm.port,
 				useTls: imapForm.use_tls,
-				username: imapForm.username,
+				username: imapForm.username.trim(),
 				password: imapForm.password,
-				accountIri: imapEditing === 'new' ? null : imapEditing,
+				dataSourceIri: imapEditing === 'new' ? null : imapEditing,
+				providerConfig: {
+					host: imapForm.host,
+					port: imapForm.port,
+					use_tls: imapForm.use_tls,
+					username: imapForm.username.trim(),
+					sync_interval_minutes: imapForm.sync_interval_minutes,
+					monitored_folders: imapSelectedFolders,
+				},
 			});
 			if (request !== imapTestRequest || credentials !== imapCredentials()) return;
-			imapVerification = { token: result.verificationToken, credentials };
+		imapVerification = { token: result.verificationToken, sourceKey: result.sourceKey, verificationDigest: result.verificationDigest, credentials };
 			imapMessage = result.message;
 			// Saved credentials are never returned to the UI for folder listing.
 			if (!imapForm.password) return;
@@ -1142,7 +1166,7 @@
 					host: imapForm.host,
 					port: imapForm.port,
 					useTls: imapForm.use_tls,
-					username: imapForm.username,
+					username: imapForm.username.trim(),
 					password: imapForm.password,
 				});
 				if (request !== imapTestRequest || credentials !== imapCredentials()) return;
@@ -1174,31 +1198,54 @@
 		imapMessage = '';
 		imapError = false;
 		try {
-			const savedIri = await invoke('imap__save_account', {
-				accountIri: imapEditing === 'new' ? null : imapEditing,
-				verificationToken: imapVerification.token,
-				input: {
-					label: imapForm.label,
+			const finalTest = await invoke('imap__test_connection', {
+				host: imapForm.host,
+				port: imapForm.port,
+				useTls: imapForm.use_tls,
+				username: imapForm.username.trim(),
+				password: imapForm.password,
+				dataSourceIri: imapEditing === 'new' ? null : imapEditing,
+				providerConfig: {
 					host: imapForm.host,
 					port: imapForm.port,
 					use_tls: imapForm.use_tls,
-					username: imapForm.username,
-					password: imapForm.password,
+					username: imapForm.username.trim(),
 					sync_interval_minutes: imapForm.sync_interval_minutes,
+					monitored_folders: imapSelectedFolders,
 				},
 			});
-			if (imapSelectedFolders.length > 0) {
-				await invoke('imap__save_monitored_folders', {
-					accountIri: savedIri,
-					folders: imapSelectedFolders,
-				});
-			}
+			const savedIri = await invoke('datasource__save', {
+				input: {
+					dataSourceIri: imapEditing === 'new' ? null : imapEditing,
+					sourceKey: imapVerification.sourceKey,
+					label: imapForm.label,
+					provider: 'imap',
+					providerConfig: {
+						host: imapForm.host,
+						port: imapForm.port,
+						use_tls: imapForm.use_tls,
+						username: imapForm.username.trim(),
+						sync_interval_minutes: imapForm.sync_interval_minutes,
+						monitored_folders: imapSelectedFolders,
+					},
+					credential: imapForm.password ? {
+						classIri: 'foundation:UsernamePasswordCredential',
+						properties: {
+							'foundation:credentialUsername': imapForm.username.trim(),
+							'foundation:credentialValue': imapForm.password,
+						},
+					} : null,
+					transformAutomationIri: 'foundation:Automation_1797789106594',
+					verificationToken: finalTest.verificationToken,
+					verificationDigest: finalTest.verificationDigest,
+				},
+			});
 			imapMessage = 'Conta salva.';
 			imapEditing = null;
 			imapAvailableFolders = [];
 			imapSelectedFolders = [];
 			await loadImapAccounts();
-			invoke('imap__start_account_sync', { accountIri: savedIri });
+			invoke('datasource__start_sync', { dataSourceIri: savedIri });
 		} catch (e) {
 			imapMessage = String(e);
 			imapError = true;
@@ -1207,15 +1254,15 @@
 		}
 	}
 
-	async function toggleImapHistory(accountIri) {
-		if (imapHistoryAccountIri === accountIri) {
-			imapHistoryAccountIri = null;
+	async function toggleImapHistory(dataSourceIri) {
+		if (imapHistoryDataSourceIri === dataSourceIri) {
+			imapHistoryDataSourceIri = null;
 			imapSyncHistory = [];
 			return;
 		}
-		imapHistoryAccountIri = accountIri;
+		imapHistoryDataSourceIri = dataSourceIri;
 		try {
-			const syncResult = await invoke('imap__get_sync_history', { accountIri, limit: 20 });
+			const syncResult = await invoke('datasource__sync_history', { dataSourceIri, limit: 20 });
 			imapSyncHistory = syncResult.items;
 		} catch {
 			imapSyncHistory = [];
@@ -1227,7 +1274,7 @@
 		imapMessage = '';
 		imapError = false;
 		try {
-			await invoke('imap__delete_account', { accountIri: iri });
+			await invoke('datasource__delete', { dataSourceIri: iri });
 			if (imapEditing === iri) imapEditing = null;
 			await loadImapAccounts();
 		} catch (e) {
@@ -1719,7 +1766,7 @@
 						<Button variant="ghost" size="icon-sm" title="Editar" onclick={() => startEditImapAccount(account)}><span class="material-symbols-outlined">edit</span></Button>
 						<Button variant="destructive" size="icon-sm" title="Remover" disabled={imapDeleting} onclick={() => deleteImapAccount(account.iri)}><span class="material-symbols-outlined">delete</span></Button>
 					</div>
-					{#if imapHistoryAccountIri === account.iri}
+					{#if imapHistoryDataSourceIri === account.iri}
 						<div class="sync-history">
 							{#if imapSyncHistory.length === 0}
 								<p class="hint">Nenhuma sincronização registrada.</p>

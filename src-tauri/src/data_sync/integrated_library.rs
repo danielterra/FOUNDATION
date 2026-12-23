@@ -1,4 +1,7 @@
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
     core_ontology::data_sync::DATASOURCE_STATUS_ACTIVE,
@@ -10,6 +13,70 @@ pub const TRANSPORT_INTEGRATED_LIBRARY: &str = "integrated_library";
 pub const TRANSFORM_TRIGGER_AFTER_EVENT: &str = "after_event";
 pub const TRANSFORM_TRIGGER_AFTER_EXTRACT: &str = "after_extract";
 pub const TRANSFORM_TRIGGER_MANUAL: &str = "manual";
+
+/// Short-lived proof that an integrated-library connection test passed for
+/// the exact provider, source identity, and configuration that will be saved.
+#[derive(Clone, Default)]
+pub struct IntegratedLibraryVerificationState {
+    verifications: Arc<Mutex<HashMap<String, (String, String, String)>>>,
+    sequence: Arc<AtomicU64>,
+}
+
+pub fn verification_config_digest(
+    provider: &str,
+    source_identity: &str,
+    config: &serde_json::Value,
+    credential_class: &str,
+    credentials: &std::collections::BTreeMap<String, String>,
+) -> String {
+    let bytes = serde_json::to_vec(&(
+        provider.trim(),
+        source_identity.trim(),
+        config,
+        credential_class.trim(),
+        credentials,
+    ))
+    .expect("verification data serializes");
+    hex::encode(Sha256::digest(bytes))
+}
+
+impl IntegratedLibraryVerificationState {
+    pub fn record_success(
+        &self,
+        provider: &str,
+        source_identity: &str,
+        config_digest: &str,
+    ) -> Result<String, String> {
+        if provider.trim().is_empty() || source_identity.trim().is_empty() || config_digest.trim().is_empty() {
+            return Err("Integrated library verification identity is incomplete".into());
+        }
+        let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
+        let token_input = format!("{provider}\0{source_identity}\0{config_digest}\0{seq}\0{}", uuid::Uuid::new_v4());
+        let token = hex::encode(Sha256::digest(token_input.as_bytes()));
+        self.verifications.lock().map_err(|_| "Integrated library verification state is unavailable".to_string())?
+            .insert(token.clone(), (provider.to_string(), source_identity.to_string(), config_digest.to_string()));
+        Ok(token)
+    }
+
+    /// Consume a successful test token once. A token cannot authorize a
+    /// different provider, source, or configuration.
+    pub fn consume(
+        &self,
+        token: &str,
+        provider: &str,
+        source_identity: &str,
+        config_digest: &str,
+    ) -> Result<(), String> {
+        let mut values = self.verifications.lock().map_err(|_| "Integrated library verification state is unavailable".to_string())?;
+        let Some((saved_provider, saved_identity, saved_digest)) = values.remove(token) else {
+            return Err("Test the current integrated-library configuration before saving it".into());
+        };
+        if saved_provider != provider || saved_identity != source_identity || saved_digest != config_digest {
+            return Err("The tested integrated-library configuration does not match the configuration being saved".into());
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IntegratedTransformConfig {
@@ -125,6 +192,20 @@ async fn ensure_data_source_schema(executor: &DbExecutor) -> Result<(), String> 
                         "Account identifier supplied by the authenticated integrated-library session; not a credential.",
                         PropertyType::DatatypeProperty,
                         "xsd:string",
+                    ),
+                    (
+                        "foundation:integratedLibraryConfig",
+                        "Integrated Library Config",
+                        "Structured connection settings owned by an integrated-library DataSource.",
+                        PropertyType::DatatypeProperty,
+                        "xsd:string",
+                    ),
+                    (
+                        "foundation:integratedLibraryCredential",
+                        "Integrated Library Credential",
+                        "Credential reference owned by an integrated-library DataSource.",
+                        PropertyType::ObjectProperty,
+                        "foundation:Credential",
                     ),
                     (
                         "foundation:transformTriggerMode",
@@ -356,6 +437,129 @@ pub async fn ensure_data_source_with_transform(
     Ok(data_source_iri)
 }
 
+/// Replace the provider-specific settings of one integrated-library source.
+/// The configuration contains no secret. The credential stays in its existing
+/// Credential entity and the DataSource stores only its reference.
+pub async fn set_data_source_settings(
+    executor: &DbExecutor,
+    source_iri: &str,
+    provider: &str,
+    config_json: String,
+    credential_iri: String,
+) -> Result<(), String> {
+    let config: serde_json::Value = serde_json::from_str(&config_json)
+        .map_err(|error| format!("Integrated library config is invalid JSON: {error}"))?;
+    if !config.is_object() || credential_iri.trim().is_empty() {
+        return Err("Integrated library settings are incomplete".into());
+    }
+    let source_iri = source_iri.to_string();
+    let provider = provider.to_string();
+    executor.write(move |conn| {
+        crate::owl::with_transaction(conn, |conn| {
+            let source_type = crate::owl::get_all_iri_properties(conn, &source_iri, "rdf:type")
+                .map_err(|error| error.to_string())?;
+            if !source_type.iter().any(|iri| iri == "foundation:DataSource")
+                || crate::owl::get_literal_property(conn, &source_iri, "foundation:integratedLibraryProvider")
+                    .map_err(|error| error.to_string())?.as_deref() != Some(provider.as_str())
+            {
+                return Err("Integrated library DataSource identity conflict".into());
+            }
+            Individual::clear_property(conn, &source_iri, "foundation:integratedLibraryConfig", "data_sync")
+                .map_err(|error| error.to_string())?;
+            Individual::new(&source_iri)
+                .add_property(conn, "foundation:integratedLibraryConfig", vec![str_lit(config_json)], "data_sync")
+                .map_err(|error| error.to_string())?;
+            Individual::clear_property(conn, &source_iri, "foundation:integratedLibraryCredential", "data_sync")
+                .map_err(|error| error.to_string())?;
+            Individual::new(&source_iri)
+                .add_property(conn, "foundation:integratedLibraryCredential", vec![Object::Iri(credential_iri)], "data_sync")
+                .map_err(|error| error.to_string())?;
+            Ok(String::new())
+        })
+    })
+    .await
+    .map(|_| ())
+}
+
+/// Create or update one integrated-library DataSource and its credential in a
+/// single fact transaction. The DataSource remains the only config authority.
+pub async fn save_data_source(
+    executor: &DbExecutor,
+    source_iri: Option<String>,
+    source_namespace: String,
+    source_key: String,
+    label: String,
+    config_json: String,
+    credential_iri: String,
+    credential_class: String,
+    credential_properties: std::collections::BTreeMap<String, String>,
+    transform_automation_iri: Option<String>,
+) -> Result<String, String> {
+    let config: serde_json::Value = serde_json::from_str(&config_json)
+        .map_err(|error| format!("Integrated library config is invalid JSON: {error}"))?;
+    if !config.is_object() || source_namespace.trim().is_empty() || source_key.trim().is_empty()
+        || credential_iri.trim().is_empty() || credential_class.trim().is_empty() || label.trim().is_empty()
+    {
+        return Err("Integrated library DataSource settings are incomplete".into());
+    }
+    let expected_iri = data_source_iri(&source_namespace, &source_key);
+    if source_iri.as_deref().is_some_and(|iri| iri != expected_iri) {
+        return Err("DataSource IRI does not match its provider and source key".into());
+    }
+    let source_iri = source_iri.unwrap_or(expected_iri);
+    let source = source_iri.clone();
+    executor.write(move |conn| {
+        crate::owl::with_transaction(conn, |conn| {
+            let is_new = !Individual::exists(conn, &source).map_err(|e| e.to_string())?;
+            if is_new {
+                Individual::new(&source).assert(conn, "foundation:DataSource", &label, "sync", "data_sync")
+                    .map_err(|e| format!("DataSource: {e}"))?;
+                Individual::new(&source).add_property(conn, "foundation:transportKind", vec![str_lit(TRANSPORT_INTEGRATED_LIBRARY)], "data_sync")
+                    .map_err(|e| e.to_string())?;
+                Individual::new(&source).add_property(conn, "foundation:integratedLibraryProvider", vec![str_lit(source_namespace.clone())], "data_sync")
+                    .map_err(|e| e.to_string())?;
+                Individual::new(&source).add_property(conn, "foundation:sourceAccountIdentifier", vec![str_lit(source_key.clone())], "data_sync")
+                    .map_err(|e| e.to_string())?;
+                Individual::new(&source).add_property(conn, "foundation:syncNamespace", vec![str_lit(format!("{}_{}", source_namespace, source_key))], "data_sync")
+                    .map_err(|e| e.to_string())?;
+                Individual::new(&source).add_property(conn, "foundation:hasStatus", vec![Object::Iri(DATASOURCE_STATUS_ACTIVE.into())], "data_sync")
+                    .map_err(|e| e.to_string())?;
+            } else {
+                let types = crate::owl::get_all_iri_properties(conn, &source, "rdf:type").map_err(|e| e.to_string())?;
+                let provider = crate::owl::get_literal_property(conn, &source, "foundation:integratedLibraryProvider").map_err(|e| e.to_string())?;
+                if !types.iter().any(|kind| kind == "foundation:DataSource") || provider.as_deref() != Some(source_namespace.as_str()) {
+                    return Err("Integrated library DataSource identity conflict".into());
+                }
+            }
+            if !Individual::exists(conn, &credential_iri).map_err(|e| e.to_string())? {
+                Individual::new(&credential_iri).assert(conn, &credential_class, &credential_iri, "vpn_key", "data_sync")
+                    .map_err(|e| format!("Credential: {e}"))?;
+            }
+            for (property, value) in credential_properties {
+                Individual::clear_property(conn, &credential_iri, &property, "data_sync").map_err(|e| e.to_string())?;
+                Individual::new(&credential_iri).add_property(conn, &property, vec![str_lit(value)], "data_sync")
+                    .map_err(|e| format!("Credential property {property}: {e}"))?;
+            }
+            for (property, value) in [
+                ("rdfs:label", label),
+                ("foundation:integratedLibraryConfig", config_json),
+            ] {
+                Individual::clear_property(conn, &source, property, "data_sync").map_err(|e| e.to_string())?;
+                Individual::new(&source).add_property(conn, property, vec![str_lit(value)], "data_sync").map_err(|e| e.to_string())?;
+            }
+            Individual::clear_property(conn, &source, "foundation:integratedLibraryCredential", "data_sync").map_err(|e| e.to_string())?;
+            Individual::new(&source).add_property(conn, "foundation:integratedLibraryCredential", vec![Object::Iri(credential_iri)], "data_sync")
+                .map_err(|e| e.to_string())?;
+            if let Some(automation) = transform_automation_iri {
+                Individual::clear_property(conn, &source, "foundation:transformAutomation", "data_sync").map_err(|e| e.to_string())?;
+                Individual::new(&source).add_property(conn, "foundation:transformAutomation", vec![Object::Iri(automation)], "data_sync")
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(source)
+        })
+    }).await
+}
+
 pub(crate) fn data_source_iri(source_namespace: &str, source_key: &str) -> String {
     let identity = format!("integrated-library-v1\0{source_namespace}\0{source_key}");
     format!(
@@ -451,6 +655,126 @@ mod tests {
         })
         .unwrap();
         (dir, DbExecutor::new(conn, path))
+    }
+
+    #[test]
+    fn verification_token_rejects_changed_provider_configuration() {
+        let state = IntegratedLibraryVerificationState::default();
+        let config = serde_json::json!({ "host": "mail.example.test", "folders": ["INBOX"] });
+        let changed_config = serde_json::json!({ "host": "mail.example.test", "folders": ["Archive"] });
+        let credentials = [("username".to_string(), "user@example.test".to_string()),
+            ("password".to_string(), "fixture-password".to_string())].into_iter().collect();
+        let digest = verification_config_digest(
+            "imap",
+            "opaque-source-key",
+            &config,
+            "foundation:UsernamePasswordCredential",
+            &credentials,
+        );
+        let changed_digest = verification_config_digest(
+            "imap",
+            "opaque-source-key",
+            &changed_config,
+            "foundation:UsernamePasswordCredential",
+            &credentials,
+        );
+        assert_ne!(digest, changed_digest);
+        let token = state.record_success("imap", "opaque-source-key", &digest).unwrap();
+        assert!(state.consume(&token, "imap", "opaque-source-key", &changed_digest).is_err());
+    }
+
+    #[tokio::test]
+    async fn saved_imap_datasources_own_separate_credentials_and_transform_links() {
+        let (_dir, executor) = temp_executor();
+        ensure_data_source_schema(&executor).await.unwrap();
+
+        let save = |source_key: &str, label: &str, credential_iri: &str, username: &str| {
+            save_data_source(
+                &executor,
+                None,
+                "imap".to_string(),
+                source_key.to_string(),
+                label.to_string(),
+                serde_json::json!({"host":"mail.example.test","port":993,"use_tls":true,"username":username})
+                    .to_string(),
+                credential_iri.to_string(),
+                "foundation:UsernamePasswordCredential".to_string(),
+                [
+                    ("foundation:credentialUsername".to_string(), username.to_string()),
+                    ("foundation:credentialValue".to_string(), format!("fixture-secret-{source_key}")),
+                ]
+                .into_iter()
+                .collect(),
+                Some(TEST_AUTOMATION.to_string()),
+            )
+        };
+
+        let first = save("fixture-account-a", "A", "foundation:Credential_fixture_a", "a@example.test")
+            .await
+            .unwrap();
+        let second = save("fixture-account-b", "B", "foundation:Credential_fixture_b", "b@example.test")
+            .await
+            .unwrap();
+
+        assert_ne!(first, second);
+        let values = executor
+            .read(move |conn| {
+                let first_credential = crate::owl::get_iri_property(
+                    conn,
+                    &first,
+                    "foundation:integratedLibraryCredential",
+                )
+                .map_err(|error| error.to_string())?;
+                let second_credential = crate::owl::get_iri_property(
+                    conn,
+                    &second,
+                    "foundation:integratedLibraryCredential",
+                )
+                .map_err(|error| error.to_string())?;
+                let first_provider_config = crate::owl::get_literal_property(
+                    conn,
+                    &first,
+                    "foundation:integratedLibraryConfig",
+                )
+                .map_err(|error| error.to_string())?;
+                let first_has_secret = crate::owl::get_literal_property(
+                    conn,
+                    &first,
+                    "foundation:credentialValue",
+                )
+                .map_err(|error| error.to_string())?
+                .is_some();
+                let first_transform = crate::owl::get_iri_property(
+                    conn,
+                    &first,
+                    "foundation:transformAutomation",
+                )
+                .map_err(|error| error.to_string())?;
+                let first_credential_value = first_credential
+                    .as_ref()
+                    .map(|iri| crate::owl::get_literal_property(conn, iri, "foundation:credentialValue"))
+                    .transpose()
+                    .map_err(|error| error.to_string())?
+                    .flatten();
+                Ok((
+                    first_credential,
+                    second_credential,
+                    first_provider_config,
+                    first_has_secret,
+                    first_transform,
+                    first_credential_value,
+                ))
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(values.0.as_deref(), Some("foundation:Credential_fixture_a"));
+        assert_eq!(values.1.as_deref(), Some("foundation:Credential_fixture_b"));
+        assert!(values.0 != values.1, "each account must own a separate credential");
+        assert!(values.2.as_deref().is_some_and(|json| json.contains("mail.example.test")));
+        assert!(!values.3, "the DataSource must not duplicate credential values");
+        assert_eq!(values.4.as_deref(), Some(TEST_AUTOMATION));
+        assert_eq!(values.5.as_deref(), Some("fixture-secret-fixture-account-a"));
     }
 
     #[tokio::test]

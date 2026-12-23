@@ -99,6 +99,8 @@ The rules in this section describe existing WhatsApp-specific behavior to invent
 
 ## Data Sync transformation standard
 
+- Foundation is in Alpha (`v0.*.*`) and has no users. Use the best current contract. Do not preserve legacy account records, APIs, fallback reads, mirrored writes, or compatibility bridges for hypothetical users. Remove obsolete source-specific configuration paths within approved scope. Keep a migration only when current persisted data requires it or an approved requirement names it.
+- The DataSource is the only authority for source configuration, account-scoped credential references, and the transformation Automation link. Setup, configuration commands, adapters, and workers must use this contract.
 - The DataSource identifies the source and configures the transformation Automation. For WhatsApp, the integrated library is the transport mechanism and each authenticated account has its own DataSource; preserve account provenance on every structured event.
 - After durable admission, Data Sync selects each eligible RawDataRecord and invokes the configured Automation directly once for that item. Do not introduce a selector Automation or a parallel transformation queue. Internal reads may batch for efficiency without changing the per-item execution contract.
 - Let each DataSource configure the path to an external identity within the structured item when the source does not provide a top-level identifier. Scope identity and idempotence to the source; preserve the item and report a specific failure when its configured identity is missing rather than inventing one.

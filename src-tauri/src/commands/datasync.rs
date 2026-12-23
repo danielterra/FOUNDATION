@@ -1,8 +1,112 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use tauri::{AppHandle, State};
 
 use crate::owl::{DbExecutor, Individual, Object};
 
 const STATUS_PENDING: &str = "foundation:Pending";
+
+#[derive(serde::Serialize)]
+pub struct DataSourceSummary {
+    pub iri: String,
+    pub label: Option<String>,
+    pub provider: Option<String>,
+    pub transport_kind: Option<String>,
+    pub provider_config: Option<serde_json::Value>,
+    pub credential_iri: Option<String>,
+    pub transform_automation_iri: Option<String>,
+    pub transform_trigger_mode: Option<String>,
+    pub last_connection_error: Option<String>,
+    pub is_connected: bool,
+}
+
+/// List configured DataSources through the canonical generic Data Sync contract.
+#[tauri::command]
+#[allow(non_snake_case)]
+pub async fn datasync__list_sources(
+    limit: Option<i64>,
+    offset: Option<i64>,
+    executor: State<'_, DbExecutor>,
+) -> Result<Vec<DataSourceSummary>, String> {
+    executor.read(move |conn| {
+        let mut iris = crate::owl::find_entities_with_property(
+            conn,
+            "rdf:type",
+            "foundation:DataSource",
+        )
+        .map_err(|error| error.to_string())?;
+        iris.sort();
+        let offset = offset.unwrap_or(0).max(0) as usize;
+        let limit = limit.unwrap_or(100).clamp(1, 500) as usize;
+        Ok(iris.into_iter().skip(offset).take(limit).map(|iri| {
+            let provider_config = crate::owl::get_literal_property(
+                conn,
+                &iri,
+                "foundation:integratedLibraryConfig",
+            )
+            .ok()
+            .flatten()
+            .and_then(|value| serde_json::from_str(&value).ok());
+            DataSourceSummary {
+                label: crate::owl::get_literal_property(conn, &iri, "rdfs:label")
+                    .ok()
+                    .flatten(),
+                provider: crate::owl::get_literal_property(
+                    conn,
+                    &iri,
+                    "foundation:integratedLibraryProvider",
+                )
+                .ok()
+                .flatten(),
+                transport_kind: crate::owl::get_literal_property(
+                    conn,
+                    &iri,
+                    "foundation:transportKind",
+                )
+                .ok()
+                .flatten(),
+                credential_iri: crate::owl::get_iri_property(
+                    conn,
+                    &iri,
+                    "foundation:integratedLibraryCredential",
+                )
+                .ok()
+                .flatten(),
+                transform_automation_iri: crate::owl::get_iri_property(
+                    conn,
+                    &iri,
+                    "foundation:transformAutomation",
+                )
+                .ok()
+                .flatten(),
+                transform_trigger_mode: crate::owl::get_literal_property(
+                    conn,
+                    &iri,
+                    "foundation:transformTriggerMode",
+                )
+                .ok()
+                .flatten(),
+                last_connection_error: crate::owl::get_literal_property(
+                    conn,
+                    &iri,
+                    "foundation:lastConnectionError",
+                )
+                .ok()
+                .flatten(),
+                is_connected: crate::owl::get_literal_property(
+                    conn,
+                    &iri,
+                    "foundation:isConnected",
+                )
+                .ok()
+                .flatten()
+                .is_some_and(|value| value == "true"),
+                iri,
+                provider_config,
+            }
+        }).collect())
+    }).await
+}
 
 /// List RawDataRecords for a DataSource with optional status filter.
 ///
@@ -190,4 +294,198 @@ pub async fn datasync__run(app: AppHandle, data_source_iri: String) -> Result<St
     });
 
     serde_json::to_string(&result).map_err(|e| e.to_string())
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataSourceCredentialInput {
+    pub iri: Option<String>,
+    pub class_iri: String,
+    pub properties: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataSourceSaveInput {
+    pub data_source_iri: Option<String>,
+    pub source_key: Option<String>,
+    pub label: String,
+    pub provider: String,
+    pub provider_config: serde_json::Value,
+    pub credential: Option<DataSourceCredentialInput>,
+    pub transform_automation_iri: Option<String>,
+    pub verification_token: Option<String>,
+    pub verification_digest: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataSourceSyncRun {
+    pub iri: String,
+    pub status: Option<String>,
+    pub started_at: Option<String>,
+    pub ended_at: Option<String>,
+    pub staged_count: Option<i64>,
+    pub failed_count: Option<i64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataSourceSyncHistoryPage {
+    pub items: Vec<DataSourceSyncRun>,
+    pub next_cursor: Option<crate::core_ontology::data_sync::EntityPageCursor>,
+    pub has_more: bool,
+    pub snapshot_tx: i64,
+}
+
+/// Save an integrated-library DataSource through the generic Data Sync contract.
+#[tauri::command]
+#[allow(non_snake_case)]
+pub async fn datasource__save(
+    input: DataSourceSaveInput,
+    verification: State<'_, crate::data_sync::integrated_library::IntegratedLibraryVerificationState>,
+    executor: State<'_, DbExecutor>,
+) -> Result<String, String> {
+    if input.label.trim().is_empty() || input.provider.trim().is_empty() || !input.provider_config.is_object() {
+        return Err("DataSource label, provider, and object configuration are required".into());
+    }
+    let source_key = input.source_key.clone().filter(|key| !key.trim().is_empty())
+        .ok_or("The integrated-library test result is missing its source key")?;
+    let source_iri = input.data_source_iri.clone();
+    let (credential_iri, credential_class, credential_properties) = match input.credential {
+        Some(credential) => {
+            if credential.class_iri.trim().is_empty() || credential.properties.is_empty() {
+                return Err("Credential class and properties are required".into());
+            }
+            (
+                credential.iri.unwrap_or_else(|| format!("foundation:Credential_{}", uuid::Uuid::new_v4())),
+                credential.class_iri,
+                credential.properties,
+            )
+        }
+        None => {
+            let source = source_iri.clone().ok_or("Credential is required for a new DataSource")?;
+            let (credential_iri, credential_class, credential_properties) = executor.read(move |conn| {
+                let credential_iri = crate::owl::get_iri_property(conn, &source, "foundation:integratedLibraryCredential")
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| "Credential is required for this DataSource".to_string())
+                    ?;
+                let credential_class = crate::owl::get_all_iri_properties(conn, &credential_iri, "rdf:type")
+                    .map_err(|error| error.to_string())?
+                    .into_iter()
+                    .find(|class| class.ends_with("Credential"))
+                    .ok_or_else(|| "DataSource credential class is missing".to_string())?;
+                let mut properties = BTreeMap::new();
+                for property in ["foundation:credentialUsername", "foundation:credentialValue"] {
+                    if let Some(value) = crate::owl::get_literal_property(conn, &credential_iri, property)
+                        .map_err(|error| error.to_string())?
+                    {
+                        properties.insert(property.to_string(), value);
+                    }
+                }
+                Ok((credential_iri, credential_class, properties))
+            }).await?;
+            (credential_iri, credential_class, credential_properties)
+        }
+    };
+
+    let computed_digest = crate::data_sync::integrated_library::verification_config_digest(
+        &input.provider,
+        &source_key,
+        &input.provider_config,
+        &credential_class,
+        &credential_properties,
+    );
+    if input.verification_digest.as_deref() != Some(computed_digest.as_str()) {
+        return Err("The tested integrated-library configuration does not match the configuration being saved".into());
+    }
+    let token = input.verification_token.as_deref()
+        .ok_or("Test the current integrated-library configuration before saving it")?;
+    verification.consume(token, &input.provider, &source_key, &computed_digest)?;
+
+    crate::data_sync::integrated_library::save_data_source(
+        executor.inner(),
+        source_iri,
+        input.provider,
+        source_key,
+        input.label,
+        serde_json::to_string(&input.provider_config).map_err(|error| error.to_string())?,
+        credential_iri,
+        credential_class,
+        credential_properties,
+        input.transform_automation_iri,
+    ).await
+}
+
+#[tauri::command]
+#[allow(non_snake_case)]
+pub async fn datasource__delete(data_source_iri: String, executor: State<'_, DbExecutor>) -> Result<(), String> {
+    executor.write(move |conn| {
+        let types = crate::owl::get_all_iri_properties(conn, &data_source_iri, "rdf:type").map_err(|e| e.to_string())?;
+        if !types.iter().any(|t| t == "foundation:DataSource") { return Err("DataSource was not found".into()); }
+        let credential = crate::owl::get_iri_property(conn, &data_source_iri, "foundation:integratedLibraryCredential").map_err(|e| e.to_string())?;
+        if let Some(credential_iri) = credential {
+            let users = crate::owl::find_entities_with_property(conn, "foundation:integratedLibraryCredential", &credential_iri).map_err(|e| e.to_string())?;
+            let referenced_elsewhere = users.into_iter().any(|iri| iri != data_source_iri);
+            if !referenced_elsewhere { Individual::retract(conn, &credential_iri, "data_sync").map_err(|e| e.to_string())?; }
+        }
+        Individual::retract(conn, &data_source_iri, "data_sync").map_err(|e| e.to_string())?;
+        Ok(String::new())
+    }).await.map(|_| ())
+}
+
+#[tauri::command]
+#[allow(non_snake_case)]
+pub async fn datasource__start_sync(app: AppHandle, data_source_iri: String, executor: State<'_, DbExecutor>) -> Result<(), String> {
+    let provider = executor.read({
+        let source = data_source_iri.clone();
+        move |conn| {
+            let types = crate::owl::get_all_iri_properties(conn, &source, "rdf:type").map_err(|e| e.to_string())?;
+            if !types.iter().any(|t| t == "foundation:DataSource") { return Err("DataSource was not found".into()); }
+            crate::owl::get_literal_property(conn, &source, "foundation:integratedLibraryProvider").map_err(|e| e.to_string())?
+                .ok_or("DataSource has no integrated-library provider".into())
+        }
+    }).await?;
+    match provider.as_str() {
+        "imap" => crate::imap::sync_worker::start_data_source_sync(app, data_source_iri).await,
+        _ => return Err(format!("No integrated-library adapter is registered for provider '{provider}'")),
+    }
+    Ok(())
+}
+
+#[tauri::command]
+#[allow(non_snake_case)]
+pub async fn datasource__sync_history(
+    data_source_iri: String,
+    cursor: Option<crate::core_ontology::data_sync::EntityPageCursor>,
+    limit: Option<i64>,
+    snapshot_tx: Option<i64>,
+    executor: State<'_, DbExecutor>,
+) -> Result<DataSourceSyncHistoryPage, String> {
+    executor.read(move |conn| {
+        let page_size = limit.unwrap_or(50).max(1).min(500);
+        let pinned_tx = match snapshot_tx {
+            Some(tx) => tx,
+            None => crate::owl::current_snapshot_tx(conn).map_err(|error| error.to_string())?,
+        };
+        let rows = crate::owl::find_entities_with_property_keyset(
+            conn, "foundation:belongsToDataSource", &data_source_iri,
+            cursor.as_ref().map(|c| crate::owl::EntityPropertyCursor { tx: c.tx, iri: c.iri.clone() }).as_ref(),
+            page_size + 1,
+        ).map_err(|e| e.to_string())?;
+        let has_more = rows.len() as i64 > page_size;
+        let rows: Vec<_> = rows.into_iter().take(page_size as usize).collect();
+        let next_cursor = if has_more { rows.last().map(|(iri, tx)| crate::core_ontology::data_sync::EntityPageCursor { tx: *tx, iri: iri.clone() }) } else { None };
+        let items = rows.into_iter().map(|(iri, _)| {
+            let status = crate::owl::get_iri_property(conn, &iri, "foundation:hasStatus").ok().flatten();
+            let started_at = crate::owl::get_literal_property(conn, &iri, "foundation:hasStartTime").ok().flatten();
+            let ended_at = crate::owl::get_literal_property(conn, &iri, "foundation:hasEndTime").ok().flatten();
+            let staged_count = crate::owl::get_literal_property(conn, &iri, "foundation:runStagedCount").ok().flatten().and_then(|v| v.parse().ok());
+            let failed_count = crate::owl::get_literal_property(conn, &iri, "foundation:runFailedCount").ok().flatten().and_then(|v| v.parse().ok());
+            let error = crate::owl::get_literal_property(conn, &iri, "foundation:runErrorMessage").ok().flatten();
+            DataSourceSyncRun { iri, status, started_at, ended_at, staged_count, failed_count, error }
+        }).collect();
+        Ok(DataSourceSyncHistoryPage { items, next_cursor, has_more, snapshot_tx: pinned_tx })
+    }).await
 }

@@ -32,6 +32,8 @@
 	type EmailTestResult = {
 		message: string;
 		verificationToken: string;
+		sourceKey: string;
+		verificationDigest: string;
 	};
 
 	type AIService = {
@@ -177,9 +179,11 @@
 	let emailTestResult = $state<'ok' | 'error' | null>(null);
 	let emailTestMessage = $state('');
 	let emailVerificationToken = $state<string | null>(null);
+	let emailVerificationSourceKey = $state<string | null>(null);
+	let emailVerificationDigest = $state<string | null>(null);
 	let emailTestRequestId = 0;
 	let showInstructions = $state(false);
-	let savedEmailAccountIri = $state<string | null>(null);
+	let savedEmailDataSourceIri = $state<string | null>(null);
 
 	function getSelectedEmailProvider(): EmailProvider | null {
 		for (const provider of EMAIL_PROVIDERS) {
@@ -269,11 +273,24 @@
 		emailTestResult = null;
 		emailTestMessage = '';
 		try {
-			const result = await invoke<EmailTestResult>('imap__test_connection', testedCredentials);
+			const result = await invoke<EmailTestResult>('imap__test_connection', {
+				...testedCredentials,
+				username: emailUsername.trim(),
+				providerConfig: {
+					host: emailHost,
+					port: emailPort,
+					use_tls: emailUseTls,
+					username: emailUsername.trim(),
+					sync_interval_minutes: 15,
+					monitored_folders: ['INBOX'],
+				},
+			});
 			if (requestId !== emailTestRequestId || !emailCredentialsMatch(testedCredentials)) return;
 			emailTestResult = 'ok';
 			emailTestMessage = result.message;
 			emailVerificationToken = result.verificationToken;
+			emailVerificationSourceKey = result.sourceKey;
+			emailVerificationDigest = result.verificationDigest;
 		} catch (e) {
 			if (requestId !== emailTestRequestId || !emailCredentialsMatch(testedCredentials)) return;
 			emailTestResult = 'error';
@@ -564,24 +581,37 @@
 	}
 
 	async function finish() {
-		if (!emailValid || !emailVerificationToken || !aiChoiceValid) return;
+		if (!emailValid || !emailVerificationToken || !emailVerificationSourceKey || !emailVerificationDigest || !aiChoiceValid) return;
 		isSubmitting = true;
 		submitError = '';
 		try {
-			const emailAccountIri = await invoke<string>('imap__save_account', {
-				accountIri: savedEmailAccountIri,
-				verificationToken: emailVerificationToken,
+			const emailDataSourceIri = await invoke<string>('datasource__save', {
 				input: {
+					dataSourceIri: savedEmailDataSourceIri,
+					sourceKey: emailVerificationSourceKey,
 					label: selectedEmailProvider?.label ?? 'E-mail',
-					host: emailHost,
-					port: emailPort,
-					use_tls: emailUseTls,
-					username: emailUsername.trim(),
-					password: emailPassword,
-					sync_interval_minutes: 15,
+					provider: 'imap',
+					providerConfig: {
+						host: emailHost,
+						port: emailPort,
+						use_tls: emailUseTls,
+						username: emailUsername.trim(),
+						sync_interval_minutes: 15,
+						monitored_folders: ['INBOX'],
+					},
+					credential: {
+						classIri: 'foundation:UsernamePasswordCredential',
+						properties: {
+							'foundation:credentialUsername': emailUsername.trim(),
+							'foundation:credentialValue': emailPassword,
+						},
+					},
+					transformAutomationIri: 'foundation:Automation_1797789106594',
+					verificationToken: emailVerificationToken,
+					verificationDigest: emailVerificationDigest,
 				},
 			});
-			savedEmailAccountIri = emailAccountIri;
+			savedEmailDataSourceIri = emailDataSourceIri;
 
 			let aiModelIri: string | null = null;
 			let aiServiceIri: string | null = null;
@@ -622,8 +652,7 @@
 			await invoke('setup__init', {
 				userName: personName.trim(),
 				email: emailUsername.trim(),
-				emailAccountIri,
-				emailTestToken: emailVerificationToken,
+				emailDataSourceIri,
 				aiIntegrationMode: aiChoice,
 				aiServiceIri,
 				aiModelIri,

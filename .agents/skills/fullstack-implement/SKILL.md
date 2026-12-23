@@ -10,6 +10,13 @@ Execute approved Foundation User Stories, Bugs, and `SoftwareRefactoring` slices
 - A refactor/performance objective with an unknown cause or scope is not an implementation brief. Before production changes, support `$refactor-plan` with evidence-only investigation using code/contracts, focused checks or benchmarks, and isolated non-shipping probes. Return reproducible findings, baseline where measurable, affected paths, and options. Wait for an approved `SoftwareRefactoring` plan before changing production code.
 - For an approved behavior-preserving refactor, keep linked Feature/User Story/AC wording and statuses unchanged. Treat their accepted behavior as regression invariants. Revalidate the linked ACs and report evidence, but track execution through the `SoftwareRefactoring` record. If an expected behavior is absent or a technical slice lacks a clear story link, stop that portion and report evidence to the primary agent before expanding scope.
 
+## Alpha contracts
+
+- Foundation is in Alpha (`v0.*.*`) and has no users. Choose the clearest current contract. Do not preserve an obsolete API, storage path, or compatibility bridge for a hypothetical user.
+- For Data Sync sources, the `DataSource` is the only authority for source configuration, credential references, and transformation linkage. Replace old callers and remove obsolete account records, commands, API shapes, fallback reads, and mirrored writes in the approved scope. Do not add backward compatibility.
+- Preserve or migrate existing persisted data only when the approved scope requires it. Alpha status does not authorize unapproved data loss.
+- A contract change must update every in-repository caller and its focused checks in the same delivery. Report any remaining old path as unfinished work.
+
 ## Ownership and autonomy
 
 - Foundation remains the source of truth for Bugs, Features, User Stories, Acceptance Criteria, approvals, and delivery status. Repository development stays in Codex. The primary agent selects eligible approved work and assigns its complete implementation to one coder subagent. Preserve all user approval gates and never broaden approved scope. Do not represent repository developers as Foundation `SoftwareAgent` personas or run repository edits through Foundation automation code steps.

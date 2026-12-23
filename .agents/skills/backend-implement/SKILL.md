@@ -9,6 +9,11 @@ Use for Rust/Tauri, ontology command, storage, and platform integration work. Al
 
 ## Product scope and delivery
 
+### Alpha contracts
+- Foundation is in Alpha (`v0.*.*`) and has no users. Do not keep obsolete APIs, storage paths, or compatibility bridges for hypothetical users. Implement the best current contract and remove superseded paths within approved scope.
+- Treat the DataSource as the only authority for source configuration, credential references, and transformation linkage. Configuration commands, setup flows, and workers must read and write the DataSource contract. Do not retain legacy account records, commands, API shapes, fallback reads, mirrored writes, or compatibility bridges for backward compatibility.
+- Keep current persisted data safe. Add migration or compatibility code only when current data or an approved requirement needs it.
+
 ### Scope and status
 - Implement the approved Feature/User Story/AC scope and plan end to end. Investigate and fix defects or integration issues encountered within that scope, make routine implementation choices, and complete the assigned checks before handoff. Do not return to the primary agent for routine details.
 - Escalate only when a decision changes approved scope, a cross-component contract, data semantics, or migration. Also escalate when the user must decide.
@@ -85,7 +90,7 @@ Use for Rust/Tauri, ontology command, storage, and platform integration work. Al
 - Use Foundation MCP tools for all live database reads/writes; never inspect or mutate the live DB through raw SQLite or SQL commands.
 - Never delete the database. Never run live `INSERT/UPDATE/DELETE/DROP/TRUNCATE` without explicit user confirmation.
 - For user-authorized diagnostic mutations with accepted test-data risk, create a consistent backup, uniquely mark fixtures, and remove only those test-created individuals through MCP after evidence is recorded.
-- Store secrets locally using the existing secret-storage pattern. Never add application-managed encryption for local Foundation data unless a separate approved Feature authorizes it.
+- Store secrets using the existing storage path. Do not add credential encryption, a vault, or an operating-system credential-store migration unless the user explicitly approves that scope. Do not infer an encryption requirement from secret masking or from general security practice. For V22, `foundation:AcceptanceCriterion_1780781149543` is rejected; do not implement or reactivate it without a new explicit user decision. Report the actual storage behavior without calling it encrypted.
 - Route read-only lookups through the read pool, not the serialized writer. Defer lazy creation to an asynchronous write.
 - The local DB is `~/Documents/Foundation/FOUNDATION.db`.
 

@@ -102,7 +102,7 @@ pub fn run() {
         .manage(commands::AiCancellationState::new())
         .manage(commands::ConversationProcessingState::new())
         .manage(commands::LocalModelDownloadState::default())
-        .manage(commands::SetupEmailVerificationState::default())
+        .manage(crate::data_sync::integrated_library::IntegratedLibraryVerificationState::default())
         .manage(commands::StartupMaintenanceState::default())
         .manage(commands::StartupTasksState::default())
         .manage(commands::WhatsAppService::restoring())
@@ -303,14 +303,12 @@ pub fn run() {
             commands::local_model::setup__get_local_model_status,
             commands::local_model::setup__download_local_model,
             commands::local_model::setup__cancel_local_model_download,
-            commands::imap::imap__save_account,
-            commands::imap::imap__get_accounts,
             commands::imap::imap__test_connection,
             commands::imap::imap__list_folders,
-            commands::imap::imap__save_monitored_folders,
-            commands::imap::imap__get_sync_history,
-            commands::imap::imap__start_account_sync,
-            commands::imap::imap__delete_account,
+            commands::datasource__save,
+            commands::datasource__delete,
+            commands::datasource__start_sync,
+            commands::datasource__sync_history,
             commands::settings__is_folder_configured,
             commands::settings__get_foundation_dir,
             commands::settings__save_foundation_dir,
@@ -322,6 +320,7 @@ pub fn run() {
             commands::settings__set_chat_panel_visibility,
             commands::recover_database,
             commands::datasync__run,
+            commands::datasync__list_sources,
             commands::datasync__list_raw,
             commands::datasync__inspect_raw,
             commands::datasync__retry_raw,

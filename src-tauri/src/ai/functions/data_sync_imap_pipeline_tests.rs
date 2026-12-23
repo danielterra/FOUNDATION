@@ -3,7 +3,7 @@
 
 use super::{parse_datasync_upsert_entities, write_datasync_entities, DataSyncEntityWrite};
 use crate::data_sync::staging::StructuredEventInput;
-use crate::owl::{DbExecutor, Individual, Object};
+use crate::owl::{DbExecutor, Individual};
 use std::io::{BufRead, Write};
 
 fn define(conn: &mut crate::eavto::Connection, name: &str, args: serde_json::Value) {
@@ -70,105 +70,70 @@ fn fake_imap_server(
     (port, server)
 }
 
-async fn configure_account(executor: &DbExecutor, account_iri: &str, port: u16) {
-    let account_iri = account_iri.to_string();
-    let credential_iri = format!("{account_iri}_credential");
+async fn configure_data_source(
+    executor: &DbExecutor,
+    source_account_identifier: &str,
+    port: u16,
+) -> String {
+    let data_source_iri = crate::data_sync::integrated_library::ensure_data_source_with_transform(
+        executor,
+        "imap",
+        source_account_identifier,
+        Some(crate::data_sync::integrated_library::IntegratedTransformConfig {
+            automation_iri: "foundation:Automation_1797789106594".into(),
+            trigger_mode: crate::data_sync::integrated_library::TRANSFORM_TRIGGER_AFTER_EVENT
+                .into(),
+        }),
+    )
+    .await
+    .expect("create account-scoped IMAP DataSource");
+    let credential_iri = format!("{data_source_iri}_credential");
+    let credential_for_write = credential_iri.clone();
     executor
         .write(move |conn| {
-            if Individual::exists(conn, &account_iri).map_err(|error| error.to_string())? {
-                crate::owl::replace_all_property_literals(
-                    conn,
-                    &account_iri,
-                    "foundation:imapPort",
-                    &[port.to_string().as_str()],
-                    "test",
-                )
-                .map_err(|error| error.to_string())?;
-                return Ok(String::new());
-            }
-            Individual::new(&account_iri)
-                .assert_without_icon(
-                    conn,
-                    "foundation:IMAPAccount",
-                    "Synthetic IMAP account",
-                    "test",
-                )
-                .map_err(|error| error.to_string())?;
-            let credential = Individual::new(&credential_iri);
-            credential
-                .assert_without_icon(
-                    conn,
-                    "foundation:Credential",
-                    "Synthetic credential",
-                    "test",
-                )
-                .map_err(|error| error.to_string())?;
-            for (predicate, value) in [
-                (
-                    "foundation:imapHost",
-                    Object::Literal {
-                        value: "127.0.0.1".into(),
-                        datatype: Some("xsd:string".into()),
-                        language: None,
-                    },
-                ),
-                (
-                    "foundation:imapPort",
-                    Object::Literal {
-                        value: port.to_string(),
-                        datatype: Some("xsd:integer".into()),
-                        language: None,
-                    },
-                ),
-                (
-                    "foundation:imapUseTLS",
-                    Object::Literal {
-                        value: "false".into(),
-                        datatype: Some("xsd:boolean".into()),
-                        language: None,
-                    },
-                ),
-                (
-                    "foundation:imapUsername",
-                    Object::Literal {
-                        value: "synthetic-user".into(),
-                        datatype: Some("xsd:string".into()),
-                        language: None,
-                    },
-                ),
-                (
-                    "foundation:imapMonitoredFolders",
-                    Object::Literal {
-                        value: "INBOX".into(),
-                        datatype: Some("xsd:string".into()),
-                        language: None,
-                    },
-                ),
-                (
-                    "foundation:hasCredential",
-                    Object::Iri(credential_iri.clone()),
-                ),
-            ] {
-                Individual::new(&account_iri)
-                    .add_property(conn, predicate, vec![value], "test")
+            let credential = Individual::new(&credential_for_write);
+            if !Individual::exists(conn, &credential_for_write)
+                .map_err(|error| error.to_string())?
+            {
+                credential
+                    .assert_without_icon(
+                        conn,
+                        "foundation:UsernamePasswordCredential",
+                        "Synthetic credential",
+                        "test",
+                    )
                     .map_err(|error| error.to_string())?;
             }
-            credential
-                .add_property(
-                    conn,
-                    "foundation:credentialValue",
-                    vec![Object::Literal {
-                        value: "synthetic-password".into(),
-                        datatype: Some("xsd:string".into()),
-                        language: None,
-                    }],
-                    "test",
-                )
-                .map_err(|error| error.to_string())?;
+            crate::owl::replace_all_property_literals(
+                conn,
+                &credential_for_write,
+                "foundation:credentialValue",
+                &["synthetic-password"],
+                "test",
+            )
+            .map_err(|error| error.to_string())?;
             Ok(String::new())
         })
         .await
-        .expect("write synthetic account");
+        .expect("write synthetic DataSource");
+    let settings = crate::data_sync::source::ImapDataSourceSettings {
+        host: "127.0.0.1".into(),
+        port,
+        use_tls: false,
+        username: "synthetic-user".into(),
+        sync_interval_minutes: 1,
+        monitored_folders: vec!["INBOX".into()],
+    };
+    crate::data_sync::integrated_library::set_data_source_settings(
+        executor,
+        &data_source_iri,
+        "imap",
+        serde_json::to_string(&settings).expect("serialize IMAP DataSource settings"),
+        credential_iri,
+    )
+    .await
+    .expect("write the DataSource-owned IMAP settings and credential reference");
+    data_source_iri
 }
 
 fn define_message_contract(conn: &mut crate::eavto::Connection) {
@@ -257,16 +222,13 @@ async fn production_upsert_and_generic_ack_retry_keep_one_durable_result() {
         .await
         .expect("define generic Message contracts");
 
-    let account_iri = "foundation:IMAPAccount_datasync_pipeline_fixture";
-    let data_source_iri =
-        crate::data_sync::integrated_library::ensure_data_source(&executor, "imap", account_iri)
-            .await
-            .expect("create account-scoped integrated-library DataSource");
+    let source_account_identifier = "synthetic-imap-account-datasync-pipeline";
 
     let (failed_port, failed_server) = fake_imap_server(91, true);
-    configure_account(&executor, account_iri, failed_port).await;
+    let data_source_iri =
+        configure_data_source(&executor, source_account_identifier, failed_port).await;
     let ack = crate::imap::sync_worker::DataSyncImapAckContext {
-        account_iri: account_iri.into(),
+        account_iri: source_account_identifier.into(),
         folder: "INBOX".into(),
         uid: 41,
         uid_validity: 91,
@@ -328,7 +290,9 @@ async fn production_upsert_and_generic_ack_retry_keep_one_durable_result() {
     executor = DbExecutor::new(reopened, db_path.clone());
 
     let (retry_port, retry_server) = fake_imap_server(91, false);
-    configure_account(&executor, account_iri, retry_port).await;
+    let retry_data_source_iri =
+        configure_data_source(&executor, source_account_identifier, retry_port).await;
+    assert_eq!(retry_data_source_iri, data_source_iri);
     let retry_entities = transform_entities();
     let source = data_source_iri.clone();
     let raw = raw_iri.clone();

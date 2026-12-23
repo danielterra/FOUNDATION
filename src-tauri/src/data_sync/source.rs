@@ -110,6 +110,16 @@ pub(crate) async fn ensure_imap_data_source(
     .await
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ImapDataSourceSettings {
+    pub host: String,
+    pub port: u16,
+    pub use_tls: bool,
+    pub username: String,
+    pub sync_interval_minutes: i64,
+    pub monitored_folders: Vec<String>,
+}
+
 pub(crate) fn integrated_library_data_source_iri(source_namespace: &str, source_key: &str) -> String {
     crate::data_sync::integrated_library::data_source_iri(source_namespace, source_key)
 }
