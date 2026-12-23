@@ -18,3 +18,6 @@ pub mod setup;
 pub mod status;
 pub mod whatsapp;
 pub(crate) mod whatsapp_mentions;
+
+#[cfg(test)]
+mod data_sync_installation_tests;

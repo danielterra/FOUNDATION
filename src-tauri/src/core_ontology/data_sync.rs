@@ -496,6 +496,162 @@ const CHECKPOINT_ACTIVE_STATUS: &str = "foundation:Status_1773183515321";
 
 const DATASYNC_MANAGER_WIDGET_IRI: &str = "foundation:WidgetType_DataSyncManager";
 const DATASYNC_MANAGER_WIDGET_ID: &str = "datasync_manager";
+const DATASYNC_RAW_INSPECTOR_WIDGET_IRI: &str = "foundation:WidgetType_1781314229535";
+const DATASYNC_RAW_INSPECTOR_WIDGET_ID: &str = "datasync_raw_inspector";
+const APPLICATION_DATA_SOURCES_QUERY_PROPERTY: &str = "foundation:applicationDataSources";
+
+fn ensure_application_data_sources_query_property(conn: &mut Connection) -> Result<(), String> {
+    let iri = APPLICATION_DATA_SOURCES_QUERY_PROPERTY;
+    let current = Property::get(conn, iri).map_err(|error| error.to_string())?;
+    let (label, comment, domains) = if let Some(current) = current {
+        if current.property_type != PropertyType::ObjectProperty {
+            return Err(format!("Application DataSources query {iri} has incompatible property type"));
+        }
+        if current.ranges.iter().any(|range| range != "foundation:DataSource" && range != "owl:Thing") {
+            return Err(format!("Application DataSources query {iri} has incompatible range"));
+        }
+        let mut domains = current.domains;
+        if !domains.iter().any(|domain| domain == "foundation:Application") {
+            domains.push("foundation:Application".into());
+        }
+        (current.label.unwrap_or_else(|| "Application Data Sources".into()), current.comment, domains)
+    } else {
+        (
+            "Application Data Sources".to_string(),
+            Some("DataSources linked to this Foundation Application instance.".to_string()),
+            vec!["foundation:Application".to_string()],
+        )
+    };
+    let domain_refs = domains.iter().map(String::as_str).collect::<Vec<_>>();
+    Property::new(iri)
+        .assert(
+            conn,
+            PropertyType::ObjectProperty,
+            &label,
+            comment.as_deref(),
+            &domain_refs,
+            Some("foundation:DataSource"),
+            None,
+            "data_sync_schema",
+        )
+        .map_err(|error| format!("Application DataSources query {iri}: {error}"))?;
+
+    let query_config = serde_json::json!({
+        "targetClass": "foundation:DataSource",
+        "filters": [{
+            "propertyIri": DATA_SOURCE_APPLICATION_INSTANCE,
+            "operator": "eq",
+            "value": "{{self.iri}}"
+        }]
+    })
+    .to_string();
+    let config = crate::owl::query_property::parse_query_config(&query_config)
+        .map_err(|error| format!("Application DataSources query config: {error}"))?;
+    crate::owl::query_property::validate_query_config(conn, &config)
+        .map_err(|error| format!("Application DataSources query config: {error}"))?;
+    match get_literal_property(conn, iri, "foundation:queryConfig")
+        .map_err(|error| error.to_string())?
+    {
+        Some(existing) if existing != query_config => {
+            return Err(format!("Application DataSources query {iri} has a conflicting queryConfig"));
+        }
+        Some(_) => {}
+        None => Individual::new(iri)
+            .add_property(
+                conn,
+                "foundation:queryConfig",
+                vec![Object::Literal {
+                    value: query_config,
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                }],
+                "data_sync_schema",
+            )
+            .map_err(|error| format!("Application DataSources query config: {error}"))?,
+    }
+    Ok(())
+}
+
+fn ensure_raw_data_inspector_widget_type(conn: &mut Connection) -> Result<(), String> {
+    let iri = DATASYNC_RAW_INSPECTOR_WIDGET_IRI;
+    let current = Individual::get(conn, iri).map_err(|error| error.to_string())?;
+    if current.is_none() {
+        Individual::new(iri)
+            .assert(
+                conn,
+                "foundation:WidgetType",
+                "Raw Data Inspector",
+                "manage_search",
+                "data_sync_schema",
+            )
+            .map_err(|error| format!("Raw Data Inspector WidgetType: {error}"))?;
+    }
+    let widget = Individual::new(iri);
+    for (predicate, value) in [
+        ("foundation:widgetTypeId", DATASYNC_RAW_INSPECTOR_WIDGET_ID),
+        ("foundation:widgetSupportedClass", DATA_SOURCE_CLASS),
+        ("foundation:widgetDefaultWidthRole", "5/6"),
+        (
+            "foundation:widgetUsageNote",
+            "Inspect RAW records for a DataSource with widget_type datasync_raw_inspector.",
+        ),
+    ] {
+        let existing = get_literal_property(conn, iri, predicate).map_err(|error| error.to_string())?;
+        match existing {
+            Some(existing) if existing != value => {
+                return Err(format!("Raw Data Inspector WidgetType {predicate} conflicts with its versioned contract"));
+            }
+            Some(_) => {}
+            None => widget
+                .add_property(
+                    conn,
+                    predicate,
+                    vec![Object::Literal {
+                        value: value.into(),
+                        datatype: Some("xsd:string".into()),
+                        language: None,
+                    }],
+                    "data_sync_schema",
+                )
+                .map_err(|error| format!("Raw Data Inspector WidgetType {predicate}: {error}"))?,
+        }
+    }
+    for (predicate, value) in [
+        ("foundation:widgetDefaultWidth", "900"),
+        ("foundation:widgetDefaultHeight", "560"),
+    ] {
+        let existing = get_literal_property(conn, iri, predicate).map_err(|error| error.to_string())?;
+        match existing {
+            Some(existing) if existing != value => {
+                return Err(format!("Raw Data Inspector WidgetType {predicate} conflicts with its versioned contract"));
+            }
+            Some(_) => {}
+            None => widget
+                .add_property(
+                    conn,
+                    predicate,
+                    vec![Object::Literal {
+                        value: value.into(),
+                        datatype: Some("xsd:decimal".into()),
+                        language: None,
+                    }],
+                    "data_sync_schema",
+                )
+                .map_err(|error| format!("Raw Data Inspector WidgetType {predicate}: {error}"))?,
+        }
+    }
+    let active_status = crate::core_ontology::status::resolve_active_status(conn)?;
+    match get_iri_property(conn, iri, STATUS_PREDICATE).map_err(|error| error.to_string())? {
+        Some(existing) if existing != active_status => {
+            return Err("Raw Data Inspector WidgetType has a conflicting status".into());
+        }
+        Some(_) => {}
+        None => widget
+            .add_property(conn, STATUS_PREDICATE, vec![Object::Iri(active_status)], "data_sync_schema")
+            .map_err(|error| format!("Raw Data Inspector WidgetType status: {error}"))?,
+    }
+    Ok(())
+}
 
 /// Ensure the shared DataSource properties used by the generic source adapter
 /// exist in installations whose base ontology predates the current contract.
@@ -550,9 +706,10 @@ fn ensure_data_source_contract_property(
         .map_err(|error| format!("DataSource contract property {iri}: {error}"))
 }
 
-/// Ensures the canonical Data Sync Manager WidgetType and its DataSource
-/// default mapping. The component implementation remains app-owned; this
-/// ontology contract lets fresh installations discover the widget normally.
+/// Ensures the canonical Data Sync Manager and Raw Data Inspector WidgetTypes,
+/// the application-to-source query contract, and the current DataSource mapping.
+// @story foundation:UserStory_1797330106316
+// @ac foundation:AcceptanceCriterion_1797330175085
 pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
     crate::owl::with_transaction(conn, |conn| {
         // `ensure_integrated_library_data_source` writes these properties at
@@ -618,6 +775,8 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
                 range,
             )?;
         }
+
+        ensure_application_data_sources_query_property(conn)?;
 
         // Continuation checkpoints are generic Data Sync state. The class and
         // its opaque source/partition/cursor contract must be present on fresh
@@ -738,6 +897,8 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
                     .map_err(|error| format!("Data Sync WidgetType {predicate}: {error}"))?;
             }
         }
+
+        ensure_raw_data_inspector_widget_type(conn)?;
         for (predicate, value) in [
             ("foundation:widgetDefaultWidth", "920"),
             ("foundation:widgetDefaultHeight", "640"),
@@ -2312,6 +2473,144 @@ pub fn update_datasource_connection(
 mod tests {
     use super::*;
     use crate::eavto::test_helpers::setup_test_db;
+
+    #[test]
+    fn versioned_application_source_query_and_raw_inspector_provision_idempotently() {
+        let mut conn = setup_test_db();
+        crate::owl::seed_icon_library(&mut conn);
+        for (iri, label) in [
+            ("foundation:Status", "Status"),
+            ("foundation:WidgetType", "Widget Type"),
+            (DATA_SOURCE_CLASS, "Data Source"),
+            ("foundation:Application", "Application"),
+        ] {
+            if !Class::exists(&conn, iri) {
+                Class::new(iri)
+                    .assert(
+                        &mut conn,
+                        ClassType::OwlClass,
+                        label,
+                        "sync_alt",
+                        Some("owl:Thing"),
+                        "test",
+                    )
+                    .unwrap();
+            }
+        }
+        Individual::new("test:ActiveStatus")
+            .assert_without_icon(&mut conn, "foundation:Status", "Active", "test")
+            .unwrap();
+        for (iri, label, range, domain) in [
+            ("foundation:widgetTypeId", "Widget type ID", "xsd:string", "foundation:WidgetType"),
+            ("foundation:widgetSupportedClass", "Widget supported class", "xsd:string", "foundation:WidgetType"),
+            ("foundation:widgetDefaultWidthRole", "Widget width role", "xsd:string", "foundation:WidgetType"),
+            ("foundation:widgetUsageNote", "Widget usage note", "xsd:string", "foundation:WidgetType"),
+            ("foundation:widgetDefaultWidth", "Widget width", "xsd:decimal", "foundation:WidgetType"),
+            ("foundation:widgetDefaultHeight", "Widget height", "xsd:decimal", "foundation:WidgetType"),
+            ("foundation:defaultWidgetType", "Default widget type", "xsd:string", "owl:Class"),
+        ] {
+            Property::new(iri)
+                .assert(
+                    &mut conn,
+                    PropertyType::DatatypeProperty,
+                    label,
+                    None,
+                    &[domain],
+                    Some(range),
+                    if range == "xsd:decimal" { Some("unit:Pixel") } else { None },
+                    "test",
+                )
+                .unwrap();
+        }
+        Property::new(STATUS_PREDICATE)
+            .assert(
+                &mut conn,
+                PropertyType::ObjectProperty,
+                "Status",
+                None,
+                &["foundation:WidgetType"],
+                Some("foundation:Status"),
+                None,
+                "test",
+            )
+            .unwrap();
+        Individual::new(DATASYNC_RAW_INSPECTOR_WIDGET_IRI)
+            .assert_without_icon(&mut conn, "foundation:WidgetType", "Raw Data Inspector", "base_seed")
+            .unwrap();
+        Individual::new(DATASYNC_RAW_INSPECTOR_WIDGET_IRI)
+            .add_property(
+                &mut conn,
+                "foundation:widgetUsageNote",
+                vec![Object::Literal {
+                    value: "Inspect RAW records for a DataSource with widget_type datasync_raw_inspector.".into(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                }],
+                "base_seed",
+            )
+            .unwrap();
+        sync_schema(&mut conn).unwrap();
+
+        let config_json = get_literal_property(
+            &conn,
+            APPLICATION_DATA_SOURCES_QUERY_PROPERTY,
+            "foundation:queryConfig",
+        )
+        .unwrap()
+        .expect("application DataSources query config");
+        let config = crate::owl::query_property::parse_query_config(&config_json).unwrap();
+        assert_eq!(config.target_class, DATA_SOURCE_CLASS);
+        assert_eq!(
+            crate::owl::query_property::evaluate_query(&conn, "test:application-a", &config)
+                .unwrap(),
+            Vec::<String>::new(),
+        );
+
+        Individual::new("test:application-a")
+            .assert_without_icon(&mut conn, "foundation:Application", "Application A", "test")
+            .unwrap();
+        Individual::new("test:application-b")
+            .assert_without_icon(&mut conn, "foundation:Application", "Application B", "test")
+            .unwrap();
+        for (source_iri, owner_iri) in [
+            ("test:source-a", "test:application-a"),
+            ("test:source-b", "test:application-b"),
+        ] {
+            let source = Individual::new(source_iri);
+            source
+                .assert_without_icon(&mut conn, DATA_SOURCE_CLASS, source_iri, "test")
+                .unwrap();
+            source
+                .add_property(
+                    &mut conn,
+                    DATA_SOURCE_APPLICATION_INSTANCE,
+                    vec![Object::Iri(owner_iri.to_string())],
+                    "test",
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            crate::owl::query_property::evaluate_query(&conn, "test:application-a", &config)
+                .unwrap(),
+            vec!["test:source-a".to_string()],
+        );
+
+        sync_schema(&mut conn).unwrap();
+        assert_eq!(
+            get_literal_property(&conn, DATASYNC_RAW_INSPECTOR_WIDGET_IRI, "foundation:widgetTypeId")
+                .unwrap()
+                .as_deref(),
+            Some(DATASYNC_RAW_INSPECTOR_WIDGET_ID),
+        );
+        assert_eq!(
+            crate::owl::get_all_iri_properties(&conn, DATASYNC_RAW_INSPECTOR_WIDGET_IRI, "rdf:type")
+                .unwrap()
+                .iter()
+                .filter(|class_iri| class_iri.as_str() == "foundation:WidgetType")
+                .count(),
+            1,
+        );
+    }
 
     #[test]
     fn finalization_rejects_configuration_changed_after_extraction() {

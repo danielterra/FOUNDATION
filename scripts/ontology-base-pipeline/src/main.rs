@@ -264,6 +264,14 @@ fn literal_has_personal_data(text: &str) -> bool {
 // Exact product-approved portable workflow individuals; never include runtime instances.
 const PORTABLE_AUTOMATION_INDIVIDUALS: &[(&str, &str)] = &[
     ("foundation:Automation_1797820381567", "foundation:Automation"),
+    ("foundation:Automation_1797789106594", "foundation:Automation"),
+    ("foundation:automation_StartEvent_1797970154026", "foundation:automation_StartEvent"),
+    ("foundation:automation_CodeTask_1797970164301", "foundation:automation_CodeTask"),
+    ("foundation:automation_CodeTask_1797970164433", "foundation:automation_CodeTask"),
+    ("foundation:automation_EndEvent_1797970164538", "foundation:automation_EndEvent"),
+    ("foundation:automation_SequenceFlow_1797970177433", "foundation:automation_SequenceFlow"),
+    ("foundation:automation_SequenceFlow_1797970177618", "foundation:automation_SequenceFlow"),
+    ("foundation:automation_SequenceFlow_1797970177712", "foundation:automation_SequenceFlow"),
     ("foundation:automation_StartEvent_1797820405931", "foundation:automation_StartEvent"),
     ("foundation:automation_CodeTask_1797820405962", "foundation:automation_CodeTask"),
     ("foundation:automation_CodeTask_1797820406011", "foundation:automation_CodeTask"),
@@ -299,6 +307,7 @@ fn verify_seed_safety(facts: &[Fact]) -> Result<(), Box<dyn Error>> {
     // User-created examples, QA fixtures, automations, and generated local entities must not ship.
     let approved_core_iris = [
         "foundation:Automation_1797820381567",
+        "foundation:Automation_1797789106594",
         "foundation:Status_1797789231006",
         "foundation:Status_1772993026091",
         "foundation:Company_1777471062604",
@@ -561,6 +570,12 @@ fn verify_seed(facts: &[Fact]) -> Result<(), Box<dyn Error>> {
 }
 
 const CANONICAL_DATASYNC_AUTOMATION: &str = "foundation:Automation_1797820381567";
+const CANONICAL_IMAP_DATASYNC_AUTOMATION: &str = "foundation:Automation_1797789106594";
+const REQUIRED_IMAP_FLOW_EDGES: &[(&str, &str, &str)] = &[
+    ("foundation:automation_SequenceFlow_1797970177433", "foundation:automation_StartEvent_1797970154026", "foundation:automation_CodeTask_1797970164301"),
+    ("foundation:automation_SequenceFlow_1797970177618", "foundation:automation_CodeTask_1797970164301", "foundation:automation_CodeTask_1797970164433"),
+    ("foundation:automation_SequenceFlow_1797970177712", "foundation:automation_CodeTask_1797970164433", "foundation:automation_EndEvent_1797970164538"),
+];
 const SUPERSEDED_DATASYNC_AUTOMATION: &str = "foundation:Automation_1797820371410";
 const SUPERSEDED_DATASYNC_AUTOMATION_NODES: &[&str] = &[
     "foundation:automation_StartEvent_1797820405669",
@@ -752,6 +767,40 @@ fn verify_required_product_inventory(facts: &[Fact]) -> Result<(), String> {
             iri,
         ) {
             issues.push(format!("canonical Data Sync Automation graph node is not included in CoreOntologyRegistry: {iri}"));
+        }
+    }
+
+    if !has_iri_fact(facts, CANONICAL_IMAP_DATASYNC_AUTOMATION, "rdf:type", "foundation:Automation")
+        || !has_iri_fact(facts, CANONICAL_IMAP_DATASYNC_AUTOMATION, "foundation:inputClass", "foundation:RawDataRecord")
+        || !has_iri_fact(facts, "foundation:CoreOntologyRegistry", "foundation:includesIndividual", CANONICAL_IMAP_DATASYNC_AUTOMATION)
+    {
+        issues.push("canonical IMAP Data Sync Automation is missing, unregistered, or does not accept RawDataRecord".into());
+    }
+    let imap_nodes = PORTABLE_AUTOMATION_INDIVIDUALS
+        .iter()
+        .filter(|(iri, _)| {
+            iri.starts_with("foundation:automation_")
+                && has_iri_fact(facts, iri, "foundation:partOfProcess", CANONICAL_IMAP_DATASYNC_AUTOMATION)
+        })
+        .collect::<Vec<_>>();
+    if imap_nodes.len() != 7 {
+        issues.push(format!("canonical IMAP Data Sync Automation graph must include 7 nodes, found {}", imap_nodes.len()));
+    }
+    for (iri, expected_type) in imap_nodes {
+        if !has_iri_fact(facts, iri, "rdf:type", expected_type)
+            || !has_iri_fact(facts, iri, "foundation:partOfProcess", CANONICAL_IMAP_DATASYNC_AUTOMATION)
+        {
+            issues.push(format!("canonical IMAP Data Sync Automation graph node is incomplete: {iri}"));
+        }
+        if !has_iri_fact(facts, "foundation:CoreOntologyRegistry", "foundation:includesIndividual", iri) {
+            issues.push(format!("canonical IMAP Data Sync Automation graph node is not included in CoreOntologyRegistry: {iri}"));
+        }
+    }
+    for (flow, source, target) in REQUIRED_IMAP_FLOW_EDGES {
+        if !has_iri_fact(facts, flow, "foundation:sourceRef", source)
+            || !has_iri_fact(facts, flow, "foundation:targetRef", target)
+        {
+            issues.push(format!("canonical IMAP Data Sync Automation sequence flow is incomplete: {flow}"));
         }
     }
 
@@ -1164,6 +1213,21 @@ mod tests {
                 predicate: "foundation:includesIndividual".into(),
                 object: RdfObject::Iri(CANONICAL_DATASYNC_AUTOMATION.into()),
             },
+            Fact {
+                subject: CANONICAL_IMAP_DATASYNC_AUTOMATION.into(),
+                predicate: "rdf:type".into(),
+                object: RdfObject::Iri("foundation:Automation".into()),
+            },
+            Fact {
+                subject: CANONICAL_IMAP_DATASYNC_AUTOMATION.into(),
+                predicate: "foundation:inputClass".into(),
+                object: RdfObject::Iri("foundation:RawDataRecord".into()),
+            },
+            Fact {
+                subject: "foundation:CoreOntologyRegistry".into(),
+                predicate: "foundation:includesIndividual".into(),
+                object: RdfObject::Iri(CANONICAL_IMAP_DATASYNC_AUTOMATION.into()),
+            },
         Fact {
             subject: "foundation:CoreOntologyRegistry".into(),
             predicate: "foundation:includesIndividual".into(),
@@ -1191,8 +1255,30 @@ mod tests {
                 Fact {
                     subject: (*iri).into(),
                     predicate: "foundation:partOfProcess".into(),
-                    object: RdfObject::Iri(CANONICAL_DATASYNC_AUTOMATION.into()),
+                    object: RdfObject::Iri(
+                        if [
+                            "foundation:automation_StartEvent_1797970154026",
+                            "foundation:automation_CodeTask_1797970164301",
+                            "foundation:automation_CodeTask_1797970164433",
+                            "foundation:automation_EndEvent_1797970164538",
+                            "foundation:automation_SequenceFlow_1797970177433",
+                            "foundation:automation_SequenceFlow_1797970177618",
+                            "foundation:automation_SequenceFlow_1797970177712",
+                        ].contains(iri)
+                        {
+                            CANONICAL_IMAP_DATASYNC_AUTOMATION
+                        } else {
+                            CANONICAL_DATASYNC_AUTOMATION
+                        }
+                        .into(),
+                    ),
                 },
+            ]);
+        }
+        for (flow, source, target) in REQUIRED_IMAP_FLOW_EDGES {
+            facts.extend([
+                Fact { subject: (*flow).into(), predicate: "foundation:sourceRef".into(), object: RdfObject::Iri((*source).into()) },
+                Fact { subject: (*flow).into(), predicate: "foundation:targetRef".into(), object: RdfObject::Iri((*target).into()) },
             ]);
         }
         for (iri, _) in PORTABLE_AUTOMATION_INDIVIDUALS
