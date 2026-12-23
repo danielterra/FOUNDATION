@@ -1,10 +1,11 @@
 use crate::eavto::Connection;
 use crate::owl::{Individual, Object};
-use rusqlite;
+use std::path::Path;
 use sha2::{Digest, Sha256};
 
 const STATUS_UNREAD: &str = "foundation:Status_1776975614793";
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ParsedEmail {
     pub message_id: String,
     pub conversation_key: String,
@@ -17,39 +18,64 @@ pub struct ParsedEmail {
     pub attachments: Vec<ParsedAttachment>,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ParsedAttachment {
     pub file_name: String,
     pub mime_type: String,
     pub content: Vec<u8>,
 }
 
-// @story foundation:UserStory_1776972972811
-// @ac foundation:AcceptanceCriterion_1780781150401
-// @ac foundation:AcceptanceCriterion_1780781150442
-// @ac foundation:AcceptanceCriterion_1780781150481
-// @ac foundation:AcceptanceCriterion_1780781150517
-// @ac foundation:AcceptanceCriterion_1780797033143
-pub fn store_email(
+// @story foundation:UserStory_1797330106330
+// @ac foundation:AcceptanceCriterion_1797330175132
+/// Store or resolve one email without opening a transaction.
+/// The caller must include this write in the transaction that completes its
+/// RawDataRecord, so a retry cannot leave an email without its RAW link.
+pub(crate) fn store_email_in_transaction(
     conn: &mut Connection,
     account_iri: &str,
     email: &ParsedEmail,
-) -> Result<Option<String>, String> {
-    if email_exists(conn, &email.message_id) {
-        return Ok(None);
+) -> Result<String, String> {
+    store_email_in_transaction_with_attachments_dir(
+        conn,
+        account_iri,
+        email,
+        &crate::paths::attachments_dir(),
+    )
+}
+
+fn store_email_in_transaction_with_attachments_dir(
+    conn: &mut Connection,
+    account_iri: &str,
+    email: &ParsedEmail,
+    attachments_dir: &Path,
+) -> Result<String, String> {
+    // Message-ID is only unique within an account. Two accounts can receive
+    // distinct messages with the same header, so never reuse the other
+    // account's entity or block this RawDataRecord from transforming.
+    for existing_iri in find_by_literal(
+        conn,
+        "foundation:emailMessageId",
+        &email.message_id,
+    )? {
+        let existing_account = crate::owl::get_iri_property(
+            conn,
+            &existing_iri,
+            "foundation:importedFromAccount",
+        )
+        .map_err(|error| error.to_string())?;
+        if existing_account.as_deref() == Some(account_iri) {
+            return Ok(existing_iri);
+        }
     }
 
-    // Wrap the whole insert in one TX so a failure mid-way (e.g. an ontology
-    // property mismatch) rolls back all triples — otherwise a partial email
-    // with only emailMessageId set would shadow itself on the next sync via
-    // email_exists() and never be retried.
-    crate::eavto::with_transaction(conn, |conn| store_email_inner(conn, account_iri, email))
-        .map(Some)
+    store_email_inner(conn, account_iri, email, attachments_dir)
 }
 
 fn store_email_inner(
     conn: &mut Connection,
     account_iri: &str,
     email: &ParsedEmail,
+    attachments_dir: &Path,
 ) -> Result<String, String> {
     let from_iri = ensure_email_address(conn, &email.from)?;
 
@@ -60,8 +86,11 @@ fn store_email_inner(
         .map(|iri| Object::Iri(iri))
         .collect();
 
-    let ts = chrono::Utc::now().timestamp_millis();
-    let email_iri = format!("foundation:Email_{}", ts);
+    let identity = format!("imap-email-v1\0{account_iri}\0{}", email.message_id);
+    let email_iri = format!(
+        "foundation:Email_{}",
+        hex::encode(Sha256::digest(identity.as_bytes()))
+    );
     let label = if email.subject.is_empty() {
         "(no subject)".to_string()
     } else {
@@ -156,13 +185,13 @@ fn store_email_inner(
     // attachment would leave only the last one as the current value.
     let mut attachment_iris: Vec<Object> = Vec::new();
     for (i, att) in email.attachments.iter().enumerate() {
-        match persist_attachment(conn, att, i, normalized_date.as_deref()) {
-            Ok(att_iri) => attachment_iris.push(Object::Iri(att_iri)),
-            Err(e) => crate::imap::log_error(&format!(
+        let att_iri = persist_attachment(conn, att, i, normalized_date.as_deref(), attachments_dir).map_err(|e| {
+            format!(
                 "IMAP: failed to persist attachment '{}': {}",
                 att.file_name, e,
-            )),
-        }
+            )
+        })?;
+        attachment_iris.push(Object::Iri(att_iri));
     }
     if !attachment_iris.is_empty() {
         ind.add_property(
@@ -190,9 +219,9 @@ fn persist_attachment(
     att: &ParsedAttachment,
     index: usize,
     email_date: Option<&str>,
+    attachments_dir: &Path,
 ) -> Result<String, String> {
-    let attachments_dir = crate::paths::attachments_dir();
-    std::fs::create_dir_all(&attachments_dir).map_err(|e| format!("create dir: {}", e))?;
+    std::fs::create_dir_all(attachments_dir).map_err(|e| format!("create dir: {}", e))?;
 
     let ts = chrono::Utc::now().timestamp_millis() + index as i64;
     let safe_name = sanitize_filename(&att.file_name);
@@ -301,12 +330,6 @@ fn mime_to_file_type_iri(mime_type: &str) -> Option<&'static str> {
     }
 }
 
-pub fn email_exists(conn: &Connection, message_id: &str) -> bool {
-    find_by_literal(conn, "foundation:emailMessageId", message_id)
-        .map(|v| !v.is_empty())
-        .unwrap_or(false)
-}
-
 fn ensure_email_address(conn: &mut Connection, address: &str) -> Result<String, String> {
     let address = address.trim().to_lowercase();
     if address.is_empty() {
@@ -321,7 +344,13 @@ fn ensure_email_address(conn: &mut Connection, address: &str) -> Result<String, 
     let ts = chrono::Utc::now().timestamp_millis();
     let iri = format!("foundation:EmailAddress_{}", ts);
     let ind = Individual::new(&iri);
-    ind.assert(conn, "foundation:EmailAddress", &address, "mail", "imap")
+    ind.assert(
+        conn,
+        "foundation:EmailAddress",
+        &address,
+        "mail",
+        "imap",
+    )
         .map_err(|e| format!("email address: {}", e))?;
     ind.add_property(
         conn,
@@ -334,20 +363,15 @@ fn ensure_email_address(conn: &mut Connection, address: &str) -> Result<String, 
 }
 
 fn find_by_literal(conn: &Connection, predicate: &str, value: &str) -> Result<Vec<String>, String> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT subject FROM triples t \
-             WHERE t.predicate = ?1 AND t.object_value = ?2 AND t.retracted = 0 \
-               AND t.is_current = 1 \
-             LIMIT 1",
-        )
-        .map_err(|e| e.to_string())?;
-    let rows: Result<Vec<String>, _> = stmt
-        .query_map(rusqlite::params![predicate, value], |row| row.get(0))
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string());
-    rows
+    crate::owl::query_by_predicate_literal_value(conn, predicate, value)
+        .map(|result| {
+            result
+                .triples
+                .into_iter()
+                .map(|triple| triple.subject)
+                .collect()
+        })
+        .map_err(|error| error.to_string())
 }
 
 fn str_lit(v: &str) -> Object {
@@ -371,6 +395,209 @@ fn html_lit(v: &str) -> Object {
         value: v.to_string(),
         datatype: Some("rdf:HTML".to_string()),
         language: None,
+    }
+}
+
+#[cfg(test)]
+mod data_sync_email_transform_tests {
+    use super::*;
+    use crate::owl::{Class, ClassType, Property, PropertyType};
+
+    fn configure_test_schema(conn: &mut Connection) {
+        crate::owl::seed_icon_library(conn);
+        crate::core_ontology::ingestion::sync_schema(conn).unwrap();
+        for (iri, label) in [
+            ("foundation:IMAPAccount", "IMAP Account"),
+            ("foundation:Email", "Email"),
+            ("foundation:EmailAddress", "Email Address"),
+            ("foundation:EmailAttachment", "Email Attachment"),
+            ("foundation:File", "File"),
+            ("foundation:CSVFile", "CSV File"),
+            ("foundation:Status", "Status"),
+            ("foundation:FileType", "File Type"),
+        ] {
+            Class::new(iri)
+                .assert(conn, ClassType::OwlClass, label, "circle", Some("owl:Thing"), "test")
+                .unwrap();
+        }
+        Individual::new(STATUS_UNREAD)
+            .assert_without_icon(conn, "foundation:Status", "Unread", "test")
+            .unwrap();
+        Individual::new("foundation:Pending")
+            .assert_without_icon(conn, "foundation:Status", "Pending", "test")
+            .unwrap();
+        Individual::new("foundation:FileType_TXT")
+            .assert_without_icon(conn, "foundation:FileType", "Text", "test")
+            .unwrap();
+        for (iri, label, property_type, range) in [
+            ("foundation:hasStatus", "Status", PropertyType::ObjectProperty, "foundation:Status"),
+            ("foundation:emailMessageId", "Message ID", PropertyType::DatatypeProperty, "xsd:string"),
+            ("foundation:emailSubject", "Subject", PropertyType::DatatypeProperty, "xsd:string"),
+            ("foundation:emailBody", "Body", PropertyType::DatatypeProperty, "xsd:string"),
+            ("foundation:emailBodyHtml", "HTML Body", PropertyType::DatatypeProperty, "rdf:HTML"),
+            ("foundation:emailFrom", "From", PropertyType::ObjectProperty, "foundation:EmailAddress"),
+            ("foundation:emailTo", "To", PropertyType::ObjectProperty, "foundation:EmailAddress"),
+            ("foundation:existsFrom", "Date", PropertyType::DatatypeProperty, "xsd:dateTime"),
+            ("foundation:importedFromAccount", "Account", PropertyType::ObjectProperty, "foundation:IMAPAccount"),
+            ("foundation:emailHasAttachment", "Attachment", PropertyType::ObjectProperty, "owl:Thing"),
+            ("foundation:emailAddress", "Address", PropertyType::DatatypeProperty, "xsd:string"),
+            ("foundation:fileName", "File Name", PropertyType::DatatypeProperty, "xsd:string"),
+            ("foundation:filePath", "File Path", PropertyType::DatatypeProperty, "xsd:string"),
+            ("foundation:fileHash", "File Hash", PropertyType::DatatypeProperty, "xsd:string"),
+            ("foundation:uploadDate", "Upload Date", PropertyType::DatatypeProperty, "xsd:dateTime"),
+            ("foundation:hasFileType", "File Type", PropertyType::ObjectProperty, "foundation:FileType"),
+        ] {
+            Property::new(iri)
+                .assert(conn, property_type, label, None, &["owl:Thing"], Some(range), None, "test")
+                .unwrap();
+        }
+        Property::new("foundation:fileSize")
+            .assert(
+                conn,
+                PropertyType::DatatypeProperty,
+                "File Size",
+                None,
+                &["owl:Thing"],
+                Some("xsd:integer"),
+                Some("unit:BYTE"),
+                "test",
+            )
+            .unwrap();
+    }
+
+    fn email(message_id: &str) -> ParsedEmail {
+        ParsedEmail {
+            message_id: message_id.to_string(),
+            conversation_key: "synthetic-thread".into(),
+            from: "sender@example.invalid".into(),
+            to: vec!["receiver@example.invalid".into()],
+            subject: "Synthetic message".into(),
+            date: None,
+            body: "Synthetic body".into(),
+            body_html: Some("<p>Synthetic body</p>".into()),
+            attachments: vec![],
+        }
+    }
+
+    fn account(conn: &mut Connection, iri: &str) {
+        Individual::new(iri)
+            .assert_without_icon(conn, "foundation:IMAPAccount", "Synthetic account", "test")
+            .unwrap();
+    }
+
+    #[test]
+    fn same_message_id_is_idempotent_within_each_account_and_isolated_between_accounts() {
+        let mut conn = crate::eavto::test_helpers::setup_test_db();
+        configure_test_schema(&mut conn);
+        let first_account = "foundation:IMAPAccount_synthetic_a";
+        let second_account = "foundation:IMAPAccount_synthetic_b";
+        account(&mut conn, first_account);
+        account(&mut conn, second_account);
+        let parsed = email("<same-id@example.invalid>");
+        let attachments_dir = tempfile::tempdir().unwrap();
+
+        let first = crate::owl::with_transaction(&mut conn, |conn| {
+            store_email_in_transaction_with_attachments_dir(
+                conn,
+                first_account,
+                &parsed,
+                attachments_dir.path(),
+            )
+        })
+        .unwrap();
+        let second = crate::owl::with_transaction(&mut conn, |conn| {
+            store_email_in_transaction_with_attachments_dir(
+                conn,
+                second_account,
+                &parsed,
+                attachments_dir.path(),
+            )
+        })
+        .unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            crate::owl::get_iri_property(&conn, &first, "foundation:importedFromAccount")
+                .unwrap()
+                .as_deref(),
+            Some(first_account)
+        );
+        assert_eq!(
+            crate::owl::get_iri_property(&conn, &second, "foundation:importedFromAccount")
+                .unwrap()
+                .as_deref(),
+            Some(second_account)
+        );
+
+        let replay_first = crate::owl::with_transaction(&mut conn, |conn| {
+            store_email_in_transaction_with_attachments_dir(
+                conn,
+                first_account,
+                &parsed,
+                attachments_dir.path(),
+            )
+        })
+        .unwrap();
+        let replay_second = crate::owl::with_transaction(&mut conn, |conn| {
+            store_email_in_transaction_with_attachments_dir(
+                conn,
+                second_account,
+                &parsed,
+                attachments_dir.path(),
+            )
+        })
+        .unwrap();
+        assert_eq!(replay_first, first);
+        assert_eq!(replay_second, second);
+    }
+
+    #[test]
+    fn attachment_persistence_failure_rolls_back_email_so_retry_can_complete() {
+        let mut conn = crate::eavto::test_helpers::setup_test_db();
+        configure_test_schema(&mut conn);
+        let account_iri = "foundation:IMAPAccount_synthetic_attachment";
+        account(&mut conn, account_iri);
+        let mut parsed = email("<attachment-id@example.invalid>");
+        parsed.attachments.push(ParsedAttachment {
+            file_name: "note.txt".into(),
+            mime_type: "text/plain".into(),
+            content: b"synthetic attachment".to_vec(),
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let invalid_parent = dir.path().join("not-a-directory");
+        std::fs::write(&invalid_parent, b"fixture").unwrap();
+        let failed = crate::owl::with_transaction(&mut conn, |conn| {
+            store_email_in_transaction_with_attachments_dir(
+                conn,
+                account_iri,
+                &parsed,
+                &invalid_parent,
+            )
+        });
+        assert!(failed.is_err());
+        assert!(
+            find_by_literal(&conn, "foundation:emailMessageId", &parsed.message_id)
+                .unwrap()
+                .is_empty(),
+            "failed attachment persistence must not leave an email that shadows retry"
+        );
+
+        let valid_attachments = dir.path().join("attachments");
+        let stored = crate::owl::with_transaction(&mut conn, |conn| {
+            store_email_in_transaction_with_attachments_dir(
+                conn,
+                account_iri,
+                &parsed,
+                &valid_attachments,
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            crate::owl::get_all_property_values(&conn, &stored, "foundation:emailHasAttachment")
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
 

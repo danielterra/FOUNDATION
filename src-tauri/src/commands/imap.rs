@@ -132,7 +132,27 @@ pub async fn imap__save_account(
     executor: State<'_, DbExecutor>,
 ) -> Result<String, String> {
     let verification = verification.inner().clone();
-    executor
+    save_verified_account_and_provision_source(
+        executor.inner(),
+        account_iri,
+        input,
+        verification_token,
+        verification,
+    )
+    .await
+}
+
+// @story foundation:UserStory_1797330106330
+// @ac foundation:AcceptanceCriterion_1797330175132
+// @ac foundation:AcceptanceCriterion_1797330175150
+async fn save_verified_account_and_provision_source(
+    executor: &DbExecutor,
+    account_iri: Option<String>,
+    input: ImapAccountInput,
+    verification_token: String,
+    verification: crate::commands::SetupEmailVerificationState,
+) -> Result<String, String> {
+    let account_iri = executor
         .write(move |conn| {
             save_account_with_verification(
                 conn,
@@ -142,7 +162,18 @@ pub async fn imap__save_account(
                 &verification,
             )
         })
+        .await?;
+    ensure_imap_data_source_for_account(executor, &account_iri).await?;
+    Ok(account_iri)
+}
+
+async fn ensure_imap_data_source_for_account(
+    executor: &DbExecutor,
+    account_iri: &str,
+) -> Result<String, String> {
+    crate::data_sync::source::ensure_imap_data_source(executor, account_iri)
         .await
+        .map_err(|error| format!("IMAP account saved, but its Data Sync source could not be provisioned: {error}"))
 }
 
 fn save_account_with_verification(
@@ -493,6 +524,81 @@ mod verification_tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn onboarding_save_provisions_account_scoped_transform_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("imap-onboarding.sqlite");
+        let mut conn = foundation_core::eavto::initialize_db(&path).unwrap();
+        crate::owl::seed_icon_library(&mut conn);
+        crate::owl::Individual::new("foundation:Automation_1797789106594")
+            .assert_without_icon(
+                &mut conn,
+                "foundation:Automation",
+                "Synthetic IMAP transform",
+                "test",
+            )
+            .unwrap();
+        let executor = DbExecutor::new(conn, path);
+        let input = input();
+        let state = crate::commands::SetupEmailVerificationState::default();
+        let fingerprint = crate::commands::setup_email_account_fingerprint(
+            &input.host,
+            input.port,
+            input.use_tls,
+            &input.username,
+            &input.password,
+        );
+        let token = state.record_success(&input.username, &fingerprint).unwrap();
+
+        let account_iri = save_verified_account_and_provision_source(
+            &executor,
+            None,
+            input,
+            token,
+            state,
+        )
+        .await
+        .unwrap();
+        let data_source_iri = crate::data_sync::source::integrated_library_data_source_iri(
+            "imap",
+            &account_iri,
+        );
+        let values = executor
+            .read(move |conn| {
+                Ok((
+                    crate::owl::get_iri_property(
+                        conn,
+                        &data_source_iri,
+                        "foundation:transformAutomation",
+                    )
+                    .map_err(|error| error.to_string())?,
+                    crate::owl::get_literal_property(
+                        conn,
+                        &data_source_iri,
+                        "foundation:transformTriggerMode",
+                    )
+                    .map_err(|error| error.to_string())?,
+                    crate::owl::get_literal_property(
+                        conn,
+                        &data_source_iri,
+                        "foundation:sourceAccountIdentifier",
+                    )
+                    .map_err(|error| error.to_string())?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            values.0.as_deref(),
+            Some("foundation:Automation_1797789106594")
+        );
+        assert_eq!(
+            values.1.as_deref(),
+            Some(crate::data_sync::integrated_library::TRANSFORM_TRIGGER_AFTER_EVENT)
+        );
+        assert_eq!(values.2.as_deref(), Some(account_iri.as_str()));
     }
 }
 

@@ -621,8 +621,50 @@ pub(crate) fn run_script(
             )
         },
     );
-
     let dry_run = ctx.get("dryRun").map(|v| v == "true").unwrap_or(false);
+    // @story foundation:UserStory_1797330106330
+    // @ac foundation:AcceptanceCriterion_1797330175132
+    // @ac foundation:AcceptanceCriterion_1797330175150
+    engine.register_fn("imap_transform_raw", {
+        let app = app.clone();
+        let handle = handle.clone();
+        move |raw_record_iri: rhai::ImmutableString| -> bool {
+            if dry_run {
+                return false;
+            }
+            let executor = app.state::<DbExecutor>();
+            match handle.block_on(crate::imap::sync_worker::transform_raw_record(
+                executor.inner(),
+                raw_record_iri.as_str(),
+            )) {
+                Ok(()) => true,
+                Err(error) => {
+                    log_backend("warn", &format!("[code_task] IMAP transform failed: {error}"));
+                    false
+                }
+            }
+        }
+    });
+    engine.register_fn("imap_mark_seen", {
+        let app = app.clone();
+        let handle = handle.clone();
+        move |raw_record_iri: rhai::ImmutableString| -> bool {
+            if dry_run {
+                return false;
+            }
+            let executor = app.state::<DbExecutor>();
+            match handle.block_on(crate::imap::sync_worker::confirm_seen_for_raw_record(
+                executor.inner(),
+                raw_record_iri.as_str(),
+            )) {
+                Ok(()) => true,
+                Err(error) => {
+                    log_backend("warn", &format!("[code_task] IMAP acknowledgement failed: {error}"));
+                    false
+                }
+            }
+        }
+    });
 
     engine.register_fn("mcp", {
         let app = app.clone();

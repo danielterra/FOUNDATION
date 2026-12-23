@@ -7,13 +7,154 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{watch, Mutex as AsyncMutex};
 
-use crate::imap::extractor::{store_email, ParsedAttachment, ParsedEmail};
+use crate::imap::extractor::{ParsedAttachment, ParsedEmail};
 use crate::owl::{DbExecutor, Individual, Object};
 
 struct FetchedEmail {
     folder: String,
     uid: u32,
+    uid_validity: u32,
     parsed: ParsedEmail,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DataSyncImapAckContext {
+    pub account_iri: String,
+    pub folder: String,
+    pub uid: u32,
+    pub uid_validity: u32,
+}
+
+fn parse_imap_ack_context(source_ref: &str) -> Result<DataSyncImapAckContext, String> {
+    let ack: DataSyncImapAckContext = serde_json::from_str(source_ref)
+        .map_err(|_| "RawDataRecord IMAP acknowledgement context is invalid".to_string())?;
+    if ack.account_iri.trim().is_empty()
+        || ack.folder.trim().is_empty()
+        || ack.uid == 0
+        || ack.uid_validity == 0
+    {
+        return Err("RawDataRecord IMAP acknowledgement context is incomplete".into());
+    }
+    Ok(ack)
+}
+
+fn validate_ack_uid_validity(expected: u32, current: Option<u32>) -> Result<(), String> {
+    if expected == 0 || current != Some(expected) {
+        return Err("IMAP UIDVALIDITY changed before acknowledgement".into());
+    }
+    Ok(())
+}
+
+fn validate_imap_source_context(
+    namespace: &str,
+    source_account: Option<&str>,
+    expected_account: &str,
+) -> Result<(), String> {
+    if !namespace.starts_with("imap_") {
+        return Err("RawDataRecord does not belong to an IMAP DataSource".into());
+    }
+    if source_account != Some(expected_account) {
+        return Err("IMAP DataSource account does not match the source context".into());
+    }
+    Ok(())
+}
+
+fn validate_raw_ready_for_ack(status: Option<&str>, transformed_email_count: usize) -> Result<bool, String> {
+    if status == Some(crate::core_ontology::data_sync::STATUS_TRANSFORMED) {
+        return Ok(false);
+    }
+    if status != Some(crate::core_ontology::data_sync::STATUS_PENDING)
+        || transformed_email_count != 1
+    {
+        return Err("IMAP message has no single durable email result; Seen was not confirmed".into());
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod data_sync_ack_context_tests {
+    use super::*;
+
+    #[test]
+    fn parses_exact_source_ack_context() {
+        let context = DataSyncImapAckContext {
+            account_iri: "foundation:IMAPAccount_fixture".into(),
+            folder: "INBOX".into(),
+            uid: 17,
+            uid_validity: 42,
+        };
+        let json = serde_json::to_string(&context).unwrap();
+        assert_eq!(parse_imap_ack_context(&json).unwrap().uid, 17);
+    }
+
+    #[test]
+    fn rejects_incomplete_or_malformed_ack_context() {
+        assert!(parse_imap_ack_context("not-json").is_err());
+        assert!(parse_imap_ack_context(
+            r#"{"account_iri":"foundation:IMAPAccount_fixture","folder":"INBOX","uid":0,"uid_validity":42}"#
+        ).is_err());
+    }
+
+    #[test]
+    fn uidvalidity_must_match_before_ack() {
+        assert!(validate_ack_uid_validity(42, Some(42)).is_ok());
+        assert!(validate_ack_uid_validity(42, Some(43)).is_err());
+        assert!(validate_ack_uid_validity(42, None).is_err());
+    }
+
+    #[test]
+    fn rejects_non_imap_or_mismatched_account_context() {
+        assert!(validate_imap_source_context(
+            "imap_example_account",
+            Some("foundation:IMAPAccount_fixture"),
+            "foundation:IMAPAccount_fixture",
+        )
+        .is_ok());
+        assert!(validate_imap_source_context(
+            "whatsapp_example_account",
+            Some("foundation:IMAPAccount_fixture"),
+            "foundation:IMAPAccount_fixture",
+        )
+        .is_err());
+        assert!(validate_imap_source_context(
+            "imap_example_account",
+            Some("foundation:IMAPAccount_other"),
+            "foundation:IMAPAccount_fixture",
+        )
+        .is_err());
+        assert!(validate_imap_source_context(
+            "imap_example_account",
+            None,
+            "foundation:IMAPAccount_fixture",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn seen_confirmation_requires_one_durable_email_result() {
+        assert_eq!(
+            validate_raw_ready_for_ack(
+                Some(crate::core_ontology::data_sync::STATUS_PENDING),
+                1,
+            )
+            .unwrap(),
+            true
+        );
+        assert!(validate_raw_ready_for_ack(
+            Some(crate::core_ontology::data_sync::STATUS_PENDING),
+            0,
+        )
+        .is_err());
+        assert_eq!(
+            validate_raw_ready_for_ack(
+                Some(crate::core_ontology::data_sync::STATUS_TRANSFORMED),
+                1,
+            )
+            .unwrap(),
+            false
+        );
+        assert!(validate_raw_ready_for_ack(None, 1).is_err());
+    }
 }
 
 const DEFAULT_IMAP_PORT: u16 = 993;
@@ -153,9 +294,13 @@ async fn run_account_loop(
 
         // Reload configuration for every sync, including after IDLE and retries.
         let account_iri = account.iri.clone();
-        let account = match executor.read(move |conn| {
-            load_account_configs(conn).map(|accounts| accounts.into_iter().find(|a| a.iri == account_iri))
-        }).await {
+        let account = match executor
+            .read(move |conn| {
+                load_account_configs(conn)
+                    .map(|accounts| accounts.into_iter().find(|a| a.iri == account_iri))
+            })
+            .await
+        {
             Ok(Some(current)) => current,
             _ => return,
         };
@@ -202,54 +347,62 @@ async fn run_account_loop(
                         .ok();
                 }
 
+                // @story foundation:UserStory_1797330106330
+                // @ac foundation:AcceptanceCriterion_1797330175132
+                // @ac foundation:AcceptanceCriterion_1797330175150
                 let mut stored_count: i64 = 0;
-                let mut seen_uids: HashMap<String, Vec<u32>> = HashMap::new();
+                let data_source_iri = match crate::data_sync::source::ensure_imap_data_source(
+                    &executor,
+                    &account.iri,
+                )
+                .await
+                {
+                    Ok(iri) => iri,
+                    Err(error) => {
+                        crate::imap::log_error(&format!("IMAP Data Sync source unavailable: {error}"));
+                        continue;
+                    }
+                };
                 for fetched in emails {
-                    let account_iri = account.iri.clone();
-                    let subject_log = fetched.parsed.subject.chars().take(40).collect::<String>();
-                    let FetchedEmail {
-                        folder,
-                        uid,
-                        parsed,
-                    } = fetched;
-                    let persisted = match executor
-                        .write(move |conn| {
-                            store_email(conn, &account_iri, &parsed)
-                                .map(|opt| opt.unwrap_or_default())
-                        })
-                        .await
-                    {
-                        Ok(s) if !s.is_empty() => {
-                            stored_count += 1;
-                            true
-                        }
-                        Ok(_) => {
-                            crate::imap::log_error(&format!(
-                                "IMAP: duplicate skipped: {}",
-                                subject_log
-                            ));
-                            true
-                        }
-                        Err(e) => {
-                            crate::imap::log_error(&format!(
-                                "IMAP store_email error: {} — {}",
-                                subject_log, e
-                            ));
-                            false
+                    let FetchedEmail { folder, uid, uid_validity, parsed } = fetched;
+                    let payload = match serde_json::to_string(&parsed) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            crate::imap::log_error(&format!("IMAP event serialization failed: {error}"));
+                            continue;
                         }
                     };
-                    if persisted {
-                        seen_uids.entry(folder).or_default().push(uid);
+                    let ack_context = DataSyncImapAckContext {
+                        account_iri: account.iri.clone(),
+                        folder: folder.clone(),
+                        uid,
+                        uid_validity,
+                    };
+                    let source_ref = match serde_json::to_string(&ack_context) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            crate::imap::log_error(&format!("IMAP ACK context serialization failed: {error}"));
+                            continue;
+                        }
+                    };
+                    let external_id = format!("imap:{}:{}:{}:{}", account.iri, folder, uid_validity, uid);
+                    let staged = crate::data_sync::staging::stage_structured_event(
+                        &executor,
+                        crate::data_sync::staging::StructuredEventInput {
+                            data_source_iri: &data_source_iri,
+                            structured_payload: payload,
+                            external_id: Some(external_id),
+                            revision: None,
+                            source_ref,
+                        },
+                    ).await;
+                    match staged {
+                        Ok(_) => {
+                            stored_count += 1;
+                            let _ = crate::ai::functions::data_sync::trigger_transform_after_event(&app, &data_source_iri).await;
+                        }
+                        Err(error) => crate::imap::log_error(&format!("IMAP Data Sync staging failed for UID {uid}: {error}")),
                     }
-                }
-
-                if !seen_uids.is_empty() {
-                    let account_for_seen = account.clone();
-                    tokio::task::spawn_blocking(move || {
-                        mark_seen_blocking(&account_for_seen, seen_uids)
-                    })
-                    .await
-                    .ok();
                 }
 
                 let _ = app.emit(
@@ -469,18 +622,270 @@ fn sync_account_blocking(account: &AccountConfig) -> Result<Vec<FetchedEmail>, S
     }
 }
 
-fn mark_seen_blocking(account: &AccountConfig, seen_uids: HashMap<String, Vec<u32>>) {
-    let result = if account.use_tls {
-        mark_seen_tls(account, &seen_uids)
-    } else {
-        mark_seen_plain(account, &seen_uids)
-    };
-    if let Err(e) = result {
-        crate::imap::log_error(&format!(
-            "IMAP mark \\Seen error for {}: {}",
-            account.iri, e
-        ));
+/// Confirm one staged IMAP item from the final Data Sync CodeTask.
+/// The RawDataRecord source reference carries the exact account, folder, UID,
+/// and UIDVALIDITY captured before the item was staged.
+// @story foundation:UserStory_1797330106330
+// @ac foundation:AcceptanceCriterion_1797330175132
+pub(crate) async fn confirm_seen_for_raw_record(
+    executor: &DbExecutor,
+    raw_record_iri: &str,
+) -> Result<(), String> {
+    let raw_iri = raw_record_iri.to_string();
+    let (source_iri, source_ref, source_account, namespace, raw_status, transformed_email) = executor
+        .read(move |conn| {
+            let types = crate::owl::query_by_entity_predicate(conn, &raw_iri, "rdf:type")
+                .map_err(|error| error.to_string())?;
+            if !types.triples.iter().any(|triple| {
+                triple.object.as_iri() == Some("foundation:RawDataRecord")
+            }) {
+                return Err("IMAP acknowledgement input is not a RawDataRecord".into());
+            }
+            let raw_status = crate::owl::get_iri_property(
+                conn,
+                &raw_iri,
+                "foundation:hasStatus",
+            )
+            .map_err(|error| error.to_string())?;
+            let transformed = crate::owl::query_by_entity_predicate(
+                conn,
+                &raw_iri,
+                "foundation:transformedInto",
+            )
+            .map_err(|error| error.to_string())?;
+            let transformed_iris = transformed
+                .triples
+                .iter()
+                .filter_map(|triple| triple.object.as_iri())
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            let transformed_email = if transformed_iris.len() == 1
+                && crate::owl::is_instance_of(conn, &transformed_iris[0], "foundation:Email")
+            {
+                Some(transformed_iris[0].clone())
+            } else {
+                None
+            };
+            let source_iri = crate::owl::get_iri_property(
+                conn,
+                &raw_iri,
+                "foundation:belongsToDataSource",
+            )
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "IMAP RawDataRecord has no DataSource".to_string())?;
+            let namespace = crate::owl::get_literal_property(
+                conn,
+                &source_iri,
+                "foundation:syncNamespace",
+            )
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+            let source_account = crate::owl::get_literal_property(
+                conn,
+                &source_iri,
+                "foundation:sourceAccountIdentifier",
+            )
+            .map_err(|error| error.to_string())?;
+            let source_ref = crate::owl::get_literal_property(
+                conn,
+                &raw_iri,
+                "foundation:rawSourceRef",
+            )
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "RawDataRecord has no IMAP acknowledgement context".to_string())?;
+            Ok((source_iri, source_ref, source_account, namespace, raw_status, transformed_email))
+        })
+        .await?;
+    let needs_ack = validate_raw_ready_for_ack(
+        raw_status.as_deref(),
+        usize::from(transformed_email.is_some()),
+    )?;
+    if !needs_ack {
+        return Ok(());
     }
+    let ack = parse_imap_ack_context(&source_ref)?;
+    validate_imap_source_context(&namespace, source_account.as_deref(), &ack.account_iri)?;
+    let account_iri = ack.account_iri.clone();
+    let account = executor
+        .read(move |conn| {
+            load_account_configs(conn)
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .find(|account| account.iri == account_iri)
+                .ok_or_else(|| "IMAP account configuration is unavailable".to_string())
+        })
+        .await?;
+    tokio::task::spawn_blocking(move || mark_seen_checked_blocking(&account, &ack))
+        .await
+        .map_err(|error| format!("IMAP acknowledgement task failed: {error}"))??;
+
+    let raw_for_write = raw_record_iri.to_string();
+    let email_iri = transformed_email
+        .ok_or_else(|| "IMAP transformed email link disappeared before acknowledgement".to_string())?;
+    executor
+        .write(move |conn| {
+            crate::owl::with_transaction(conn, |conn| {
+                let current = crate::core_ontology::data_sync::inspect_raw_record(conn, &raw_for_write)?;
+                if current.transform_status.as_deref() == Some(crate::core_ontology::data_sync::STATUS_TRANSFORMED) {
+                    return Ok(String::new());
+                }
+                if current.transform_status.as_deref() != Some(crate::core_ontology::data_sync::STATUS_PENDING)
+                    || current.data_source_iri.as_deref() != Some(source_iri.as_str())
+                {
+                    return Err("IMAP RawDataRecord changed before completion".into());
+                }
+                crate::core_ontology::data_sync::mark_raw_transformed(
+                    conn,
+                    &raw_for_write,
+                    &[email_iri.as_str()],
+                )?;
+                Ok(String::new())
+            })
+        })
+        .await
+        .map(|_| ())
+}
+
+/// Transform one IMAP RawDataRecord from the Data Sync Automation.
+/// The connector only stages the structured event. This function writes its
+/// domain result through the existing idempotent email extractor.
+// @story foundation:UserStory_1797330106330
+// @ac foundation:AcceptanceCriterion_1797330175132
+// @ac foundation:AcceptanceCriterion_1797330175150
+pub(crate) async fn transform_raw_record(
+    executor: &DbExecutor,
+    raw_record_iri: &str,
+) -> Result<(), String> {
+    let raw_iri = raw_record_iri.to_string();
+    let raw_for_read = raw_iri.clone();
+    let (source_iri, payload, source_ref, namespace) = executor
+        .read(move |conn| {
+            let types = crate::owl::query_by_entity_predicate(conn, &raw_for_read, "rdf:type")
+                .map_err(|error| error.to_string())?;
+            if !types.triples.iter().any(|triple| {
+                triple.object.as_iri() == Some("foundation:RawDataRecord")
+            }) {
+                return Err("IMAP transform input is not a RawDataRecord".into());
+            }
+            let source_iri = crate::owl::get_iri_property(
+                conn,
+                &raw_for_read,
+                "foundation:belongsToDataSource",
+            )
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "IMAP RawDataRecord has no DataSource".to_string())?;
+            let namespace = crate::owl::get_literal_property(
+                conn,
+                &source_iri,
+                "foundation:syncNamespace",
+            )
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+            let payload = crate::owl::get_literal_property(
+                conn,
+                &raw_for_read,
+                "foundation:rawPayload",
+            )
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "IMAP RawDataRecord has no structured payload".to_string())?;
+            let source_ref = crate::owl::get_literal_property(
+                conn,
+                &raw_for_read,
+                "foundation:rawSourceRef",
+            )
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "IMAP RawDataRecord has no source context".to_string())?;
+            Ok((source_iri, payload, source_ref, namespace))
+        })
+        .await?;
+    let ack = parse_imap_ack_context(&source_ref)?;
+    let account_iri = ack.account_iri.clone();
+    let account = executor
+        .read(move |conn| {
+            let account = load_account_configs(conn)?
+                .into_iter()
+                .find(|account| account.iri == account_iri)
+                .ok_or_else(|| "IMAP account configuration is unavailable".to_string())?;
+            let source_account = crate::owl::get_literal_property(
+                conn,
+                &source_iri,
+                "foundation:sourceAccountIdentifier",
+            )
+            .map_err(|error| error.to_string())?;
+            validate_imap_source_context(&namespace, source_account.as_deref(), &account.iri)?;
+            Ok(account)
+        })
+        .await?;
+    let email: ParsedEmail = serde_json::from_str(&payload)
+        .map_err(|_| "IMAP RawDataRecord payload is invalid".to_string())?;
+    let raw_for_write = raw_iri;
+    executor
+        .write(move |conn| {
+            crate::owl::with_transaction(conn, |conn| {
+                let email_iri = crate::imap::extractor::store_email_in_transaction(
+                    conn,
+                    &account.iri,
+                    &email,
+                )?;
+                crate::owl::Individual::new(&raw_for_write)
+                    .add_property(
+                        conn,
+                        "foundation:transformedInto",
+                        vec![crate::owl::Object::Iri(email_iri)],
+                        "data_sync",
+                    )
+                    .map_err(|error| error.to_string())?;
+                Ok(String::new())
+            })
+        })
+        .await
+        .map(|_| ())
+}
+
+fn mark_seen_checked_blocking(
+    account: &AccountConfig,
+    ack: &DataSyncImapAckContext,
+) -> Result<(), String> {
+    if account.iri != ack.account_iri {
+        return Err("IMAP acknowledgement account mismatch".into());
+    }
+    let tcp = tcp_connect(&account.host, account.port)?;
+    tcp.set_read_timeout(Some(Duration::from_secs(TCP_SESSION_READ_TIMEOUT_SECS)))
+        .ok();
+    tcp.set_write_timeout(Some(Duration::from_secs(TCP_SESSION_READ_TIMEOUT_SECS)))
+        .ok();
+    if account.use_tls {
+        let tls = native_tls::TlsConnector::new().map_err(|error| error.to_string())?;
+        let stream = tls
+            .connect(&account.host, tcp)
+            .map_err(|error| format!("TLS: {error}"))?;
+        let mut session = imap::Client::new(stream)
+            .login(&account.username, &account.password)
+            .map_err(|(error, _)| format!("login: {error}"))?;
+        mark_one_seen_in_session(&mut session, ack)?;
+        session.logout().ok();
+    } else {
+        let mut session = imap::Client::new(tcp)
+            .login(&account.username, &account.password)
+            .map_err(|(error, _)| format!("login: {error}"))?;
+        mark_one_seen_in_session(&mut session, ack)?;
+        session.logout().ok();
+    }
+    Ok(())
+}
+
+fn mark_one_seen_in_session<T: Read + Write>(
+    session: &mut imap::Session<T>,
+    ack: &DataSyncImapAckContext,
+) -> Result<(), String> {
+    let mailbox = session
+        .select(&ack.folder)
+        .map_err(|error| format!("select folder: {error}"))?;
+    validate_ack_uid_validity(ack.uid_validity, mailbox.uid_validity)?;
+    session
+        .uid_store(&ack.uid.to_string(), "+FLAGS (\\Seen)")
+        .map_err(|error| format!("mark Seen: {error}"))?;
+    Ok(())
 }
 
 fn idle_wait_blocking(account: &AccountConfig, cancel: &watch::Receiver<bool>) {
@@ -533,74 +938,6 @@ fn fetch_plain(account: &AccountConfig) -> Result<Vec<FetchedEmail>, String> {
     let emails = sync_folders(&mut session, &account.iri, &account.monitored_folders)?;
     session.logout().ok();
     Ok(emails)
-}
-
-fn mark_seen_tls(
-    account: &AccountConfig,
-    seen_uids: &HashMap<String, Vec<u32>>,
-) -> Result<(), String> {
-    let tcp = tcp_connect(&account.host, account.port)?;
-    tcp.set_read_timeout(Some(Duration::from_secs(TCP_SESSION_READ_TIMEOUT_SECS)))
-        .ok();
-    tcp.set_write_timeout(Some(Duration::from_secs(TCP_SESSION_READ_TIMEOUT_SECS)))
-        .ok();
-    let tls = native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
-    let tls_stream = tls
-        .connect(&account.host, tcp)
-        .map_err(|e| format!("TLS: {}", e))?;
-    let mut session = imap::Client::new(tls_stream)
-        .login(&account.username, &account.password)
-        .map_err(|(e, _)| format!("login: {}", e))?;
-    mark_seen_in_session(&mut session, seen_uids)?;
-    session.logout().ok();
-    Ok(())
-}
-
-fn mark_seen_plain(
-    account: &AccountConfig,
-    seen_uids: &HashMap<String, Vec<u32>>,
-) -> Result<(), String> {
-    let tcp = tcp_connect(&account.host, account.port)?;
-    tcp.set_read_timeout(Some(Duration::from_secs(TCP_SESSION_READ_TIMEOUT_SECS)))
-        .ok();
-    tcp.set_write_timeout(Some(Duration::from_secs(TCP_SESSION_READ_TIMEOUT_SECS)))
-        .ok();
-    let mut session = imap::Client::new(tcp)
-        .login(&account.username, &account.password)
-        .map_err(|(e, _)| format!("login: {}", e))?;
-    mark_seen_in_session(&mut session, seen_uids)?;
-    session.logout().ok();
-    Ok(())
-}
-
-fn mark_seen_in_session<T: Read + Write>(
-    session: &mut imap::Session<T>,
-    seen_uids: &HashMap<String, Vec<u32>>,
-) -> Result<(), String> {
-    for (folder, uids) in seen_uids {
-        if uids.is_empty() {
-            continue;
-        }
-        if let Err(e) = session.select(folder) {
-            crate::imap::log_error(&format!(
-                "IMAP mark \\Seen select '{}' failed: {}",
-                folder, e
-            ));
-            continue;
-        }
-        let uid_set = uids
-            .iter()
-            .map(|u| u.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        if let Err(e) = session.uid_store(&uid_set, "+FLAGS (\\Seen)") {
-            crate::imap::log_error(&format!(
-                "IMAP uid_store +Seen failed for folder '{}' uids={}: {}",
-                folder, uid_set, e,
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn idle_tls(account: &AccountConfig, cancel: &watch::Receiver<bool>) -> Result<(), String> {
@@ -743,6 +1080,7 @@ fn fetch_unseen<T: Read + Write>(
                 Ok(parsed) => result.push(FetchedEmail {
                     folder: folder.to_string(),
                     uid,
+                    uid_validity,
                     parsed,
                 }),
                 Err(e) => crate::imap::log_error(&format!("IMAP parse error uid={}: {}", uid, e)),
@@ -760,6 +1098,7 @@ fn fetch_unseen<T: Read + Write>(
                 Ok(parsed) => result.push(FetchedEmail {
                     folder: folder.to_string(),
                     uid,
+                    uid_validity,
                     parsed,
                 }),
                 Err(e) => crate::imap::log_error(&format!(

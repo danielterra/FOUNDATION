@@ -89,6 +89,27 @@ pub async fn ensure_whatsapp_data_source(
     .await
 }
 
+/// Provision an account-scoped IMAP DataSource that runs the configured
+/// per-item Data Sync transform after each durable event.
+// @story foundation:UserStory_1797330106330
+// @ac foundation:AcceptanceCriterion_1797330175132
+// @ac foundation:AcceptanceCriterion_1797330175150
+pub(crate) async fn ensure_imap_data_source(
+    executor: &DbExecutor,
+    account_key: &str,
+) -> Result<String, String> {
+    crate::data_sync::integrated_library::ensure_data_source_with_transform(
+        executor,
+        "imap",
+        account_key,
+        Some(crate::data_sync::integrated_library::IntegratedTransformConfig {
+            automation_iri: "foundation:Automation_1797789106594".into(),
+            trigger_mode: TRANSFORM_TRIGGER_AFTER_EVENT.into(),
+        }),
+    )
+    .await
+}
+
 pub(crate) fn integrated_library_data_source_iri(source_namespace: &str, source_key: &str) -> String {
     crate::data_sync::integrated_library::data_source_iri(source_namespace, source_key)
 }
@@ -998,5 +1019,83 @@ mod integrated_source_tests {
             error.contains("has no usesConnector"),
             "unexpected error: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn imap_source_is_provisioned_per_account_with_the_transform_automation() {
+        let (_dir, executor) = temp_executor();
+        let automation_iri = "foundation:Automation_1797789106594";
+        executor
+            .write(move |conn| {
+                Individual::new(automation_iri)
+                    .assert_without_icon(
+                        conn,
+                        "foundation:Automation",
+                        "Synthetic IMAP transform",
+                        "test",
+                    )
+                    .map_err(|error| error.to_string())?;
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
+        let first = ensure_imap_data_source(&executor, "synthetic-imap-account-a")
+            .await
+            .unwrap();
+        let repeated = ensure_imap_data_source(&executor, "synthetic-imap-account-a")
+            .await
+            .unwrap();
+        let second = ensure_imap_data_source(&executor, "synthetic-imap-account-b")
+            .await
+            .unwrap();
+
+        assert_eq!(first, repeated);
+        assert_ne!(first, second);
+        for (source, account) in [
+            (first, "synthetic-imap-account-a"),
+            (second, "synthetic-imap-account-b"),
+        ] {
+            let values = executor
+                .read({
+                    let source = source.clone();
+                    move |conn| {
+                        Ok((
+                            crate::owl::get_literal_property(
+                                conn,
+                                &source,
+                                "foundation:transportKind",
+                            )
+                            .map_err(|error| error.to_string())?,
+                            crate::owl::get_literal_property(
+                                conn,
+                                &source,
+                                "foundation:sourceAccountIdentifier",
+                            )
+                            .map_err(|error| error.to_string())?,
+                            crate::owl::get_iri_property(
+                                conn,
+                                &source,
+                                "foundation:transformAutomation",
+                            )
+                            .map_err(|error| error.to_string())?,
+                            crate::owl::get_literal_property(
+                                conn,
+                                &source,
+                                "foundation:transformTriggerMode",
+                            )
+                            .map_err(|error| error.to_string())?,
+                        ))
+                    }
+                })
+                .await
+                .unwrap();
+            assert_eq!(values.0.as_deref(), Some(TRANSPORT_INTEGRATED_LIBRARY));
+            assert_eq!(values.1.as_deref(), Some(account));
+            assert_eq!(
+                values.2.as_deref(),
+                Some("foundation:Automation_1797789106594")
+            );
+            assert_eq!(values.3.as_deref(), Some(TRANSFORM_TRIGGER_AFTER_EVENT));
+        }
     }
 }
