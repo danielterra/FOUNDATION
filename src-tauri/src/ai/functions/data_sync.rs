@@ -1135,6 +1135,7 @@ struct DataSyncEntityWrite {
     target_iri: Option<String>,
     resolve_unique: Option<DataSyncUniqueResolution>,
     replace_properties: Vec<String>,
+    require_compatible_existing_properties: Vec<String>,
     revision_guard: Option<(String, String)>,
 }
 
@@ -1174,6 +1175,21 @@ fn parse_datasync_entity_write(value: &Value) -> Result<DataSyncEntityWrite, Str
             })
             .collect::<Result<Vec<_>, _>>()?,
         Some(_) => return Err("replace_properties must be an array of property IRIs".into()),
+        None => Vec::new(),
+    };
+    let require_compatible_existing_properties = match value.get("require_compatible_existing_properties") {
+        Some(Value::Array(items)) => items.iter().map(|item| {
+            let predicate = item.as_str().filter(|predicate| !predicate.trim().is_empty())
+                .ok_or_else(|| "require_compatible_existing_properties entries must be nonempty property IRIs".to_string())?;
+            if ["label", "rdfs:label", "rdf:type"].contains(&predicate) {
+                return Err(format!("guarded property {predicate} is managed by entity creation and is not supported"));
+            }
+            if !properties.as_object().is_some_and(|properties| properties.contains_key(predicate)) {
+                return Err(format!("guarded property {predicate} is missing from entity properties"));
+            }
+            Ok(predicate.to_string())
+        }).collect::<Result<Vec<_>, String>>()?,
+        Some(_) => return Err("require_compatible_existing_properties must be an array of property IRIs".into()),
         None => Vec::new(),
     };
     let target_iri = value["target_iri"]
@@ -1319,6 +1335,7 @@ fn parse_datasync_entity_write(value: &Value) -> Result<DataSyncEntityWrite, Str
         target_iri,
         resolve_unique,
         replace_properties,
+        require_compatible_existing_properties,
         revision_guard,
     })
 }
@@ -1519,6 +1536,50 @@ fn json_property_objects(
     }
 }
 
+fn guarded_object_equal(left: &Object, right: &Object) -> bool {
+    let language = |value: &Object| match value {
+        Object::Literal { language, .. } => language.clone(),
+        _ => None,
+    };
+    left.object_type() == right.object_type()
+        && left.as_iri() == right.as_iri()
+        && left.as_literal() == right.as_literal()
+        && left.datatype() == right.datatype()
+        && language(left) == language(right)
+}
+
+/// Check the current complete value set inside the write transaction.
+/// An absent property may be initialized; an existing one must match exactly.
+fn validate_compatible_existing_properties(
+    conn: &Connection,
+    entity: &DataSyncEntityWrite,
+    entity_iri: &str,
+    entity_refs: &std::collections::HashMap<(String, String), String>,
+) -> Result<(), String> {
+    if entity.require_compatible_existing_properties.is_empty() { return Ok(()); }
+    if crate::owl::get_iri_property(conn, entity_iri, "rdf:type")
+        .map_err(|error| error.to_string())?.is_some()
+        && !crate::owl::is_instance_of(conn, entity_iri, &entity.class_iri)
+    {
+        return Err(format!("datasync_identity_conflict: target {entity_iri} has an unexpected class"));
+    }
+    for predicate in &entity.require_compatible_existing_properties {
+        let value = entity.properties.get(predicate)
+            .ok_or_else(|| format!("guarded property {predicate} is missing from entity properties"))?;
+        let requested = json_property_objects(value, entity_refs)?;
+        let existing = crate::owl::query_by_entity_predicate(conn, entity_iri, predicate)
+            .map_err(|error| error.to_string())?.triples.into_iter()
+            .map(|triple| triple.object).collect::<Vec<_>>();
+        if !existing.is_empty()
+            && (existing.iter().any(|object| !requested.iter().any(|value| guarded_object_equal(object, value)))
+                || requested.iter().any(|object| !existing.iter().any(|value| guarded_object_equal(object, value))))
+        {
+            return Err(format!("datasync_identity_conflict: incompatible property {predicate} on {entity_iri}"));
+        }
+    }
+    Ok(())
+}
+
 fn collect_planned_iri_references(
     value: &Value,
     planned_refs: &std::collections::HashMap<(String, String), String>,
@@ -1656,18 +1717,25 @@ fn write_datasync_entities(
         let mut stale_targets = std::collections::HashMap::<(String, String), String>::new();
         let mut known_targets = std::collections::HashMap::<(String, String), String>::new();
         let mut sync_identities = std::collections::HashMap::<String, (String, String)>::new();
+        let guarded_batch = entities.iter().any(|entity| !entity.require_compatible_existing_properties.is_empty());
         for entity in entities {
             let identity = (entity.class_iri.clone(), entity.external_id.clone());
             let candidate = crate::core_ontology::data_sync::sync_record_identity_candidate(&sync_namespace, &entity.external_id);
-            if catalog_run {
+            if catalog_run || guarded_batch {
                 if let Some(existing) = sync_identities.insert(candidate, identity.clone()) {
-                    if existing != identity { return Err("atomic result identities conflict in SyncRecord namespace".into()); }
+                    if existing != identity {
+                        let conflict = if guarded_batch { "datasync_identity_conflict: " } else { "" };
+                        return Err(format!("{conflict}atomic result identities conflict in SyncRecord namespace"));
+                    }
                 }
             }
-            if catalog_run {
-                if let Some(target) = crate::core_ontology::data_sync::lookup_sync_record_target(conn, data_source_iri, &entity.external_id)? {
-                    if !crate::owl::is_instance_of(conn, &target, &entity.class_iri) { return Err(format!("SyncRecord target {target} has an unexpected class")); }
-                    if entity.target_iri.as_ref().is_some_and(|requested| requested != &target) { return Err(format!("requested target conflicts with SyncRecord target {target}")); }
+            if catalog_run || guarded_batch {
+                let target = crate::core_ontology::data_sync::lookup_sync_record_target(conn, data_source_iri, &entity.external_id)
+                    .map_err(|error| if guarded_batch { format!("datasync_identity_conflict: {error}") } else { error })?;
+                if let Some(target) = target {
+                    let conflict = if guarded_batch { "datasync_identity_conflict: " } else { "" };
+                    if !crate::owl::is_instance_of(conn, &target, &entity.class_iri) { return Err(format!("{conflict}SyncRecord target {target} has an unexpected class")); }
+                    if entity.target_iri.as_ref().is_some_and(|requested| requested != &target) { return Err(format!("{conflict}requested target conflicts with SyncRecord target {target}")); }
                     known_targets.insert(identity.clone(), target);
                 }
             }
@@ -1788,7 +1856,8 @@ fn write_datasync_entities(
                     .map_err(|error| format!("status planned reference entity: {error}"))?;
                 seeded_reference_shells.insert(planned_iri.clone());
             } else if !crate::owl::is_instance_of(conn, &planned_iri, &entity.class_iri) {
-                return Err(format!("planned DataSync reference IRI {planned_iri} is occupied by the wrong class"));
+                let conflict = if guarded_batch { "datasync_identity_conflict: " } else { "" };
+                return Err(format!("{conflict}planned DataSync reference IRI {planned_iri} is occupied by the wrong class"));
             }
         }
         // Validate requested unique criteria without creating shells first.
@@ -1803,7 +1872,10 @@ fn write_datasync_entities(
                     if known_targets.contains_key(&identity) {
                     let actual = crate::core_ontology::data_sync::find_unique_entity_by_criteria_in_transaction(conn, &entity.class_iri, &criteria, resolution.require_single_value, resolution.create_on_ambiguous)?;
                     let expected = known_targets.get(&identity).expect("known target checked");
-                    if actual.as_ref().is_some_and(|target| target != expected) { return Err(format!("resolve_unique conflicts with SyncRecord target {expected}")); }
+                    if actual.as_ref().is_some_and(|target| target != expected) {
+                        let conflict = if entity.require_compatible_existing_properties.is_empty() { "" } else { "datasync_identity_conflict: " };
+                        return Err(format!("{conflict}resolve_unique conflicts with SyncRecord target {expected}"));
+                    }
                     }
                 }
             }
@@ -1891,6 +1963,7 @@ fn write_datasync_entities(
                 .get(&(entity.class_iri.clone(), entity.external_id.clone()))
                 .cloned()
                 .ok_or_else(|| "atomic result identity resolution was lost".to_string())?;
+            validate_compatible_existing_properties(conn, entity, &entity_iri, &entity_refs)?;
             if stale_targets.contains_key(&(entity.class_iri.clone(), entity.external_id.clone())) {
                 eprintln!("[DATASYNC] RAW {raw_record_iri}: skipped stale catalog update for {entity_iri}");
                 entity_iris.push(entity_iri);
@@ -2036,6 +2109,13 @@ fn write_datasync_entities(
             ).map_err(|error| format!("upsert_sync_record: {}", error))?;
             crate::core_ontology::data_sync::set_sync_record_raw_provenance(conn, data_source_iri, &sync_namespace, &entity.external_id, raw_record_iri, true)?;
             entity_iris.push(entity_iri);
+        }
+        // Another result in the same batch may resolve to the same target.
+        // Recheck after all entity writes before committing the RAW state.
+        for entity in entities.iter().filter(|entity| !entity.require_compatible_existing_properties.is_empty()) {
+            let entity_iri = entity_refs.get(&data_sync_entity_key(entity))
+                .ok_or_else(|| "atomic result identity resolution was lost".to_string())?;
+            validate_compatible_existing_properties(conn, entity, entity_iri, &entity_refs)?;
         }
         if complete_raw {
             let entity_refs: Vec<&str> = entity_iris.iter().map(String::as_str).collect();
@@ -3386,6 +3466,183 @@ mod multi_entity_transform_tests {
             .unwrap();
     }
 
+    fn add_guard_raw(conn: &mut Connection, source: &str, raw: &str) {
+        Individual::new(raw).assert(conn, "foundation:RawDataRecord", raw, "sync_alt", "fixture").unwrap();
+        Individual::new(raw).add_property(conn, "foundation:belongsToDataSource", vec![Object::Iri(source.into())], "fixture").unwrap();
+        Individual::new(raw).add_property(conn, "foundation:hasStatus", vec![Object::Iri("foundation:Pending".into())], "fixture").unwrap();
+    }
+
+    fn guarded_message(conversation: &str, thread: &str, target: Option<&str>) -> Vec<DataSyncEntityWrite> {
+        [
+            serde_json::json!({"class_iri":"test:Thing", "external_id":conversation,
+                "properties":{"label":conversation}}),
+            serde_json::json!({"class_iri":"test:Thing", "external_id":thread,
+                "properties":{"label":thread}}),
+            serde_json::json!({"class_iri":"test:Thing", "external_id":"message",
+                "target_iri":target,
+                "properties":{"label":"message",
+                    "test:linksTo":{"@entity":{"class_iri":"test:Thing","external_id":conversation}},
+                    "test:thread":{"@entity":{"class_iri":"test:Thing","external_id":thread}}},
+                "require_compatible_existing_properties":["test:linksTo", "test:thread"]}),
+        ].iter().map(|value| parse_datasync_entity_write(value).unwrap()).collect()
+    }
+
+    fn configure_guard_fixture(conn: &mut Connection) {
+        define(conn, "define_property", serde_json::json!({"operations":[{"iri":"test:thread",
+            "label":"Thread", "property_type":"object", "range":"owl:Thing", "domains":["test:Thing"]}]}));
+    }
+
+    #[test]
+    fn guarded_upsert_preserves_sync_target_and_rejects_conflicting_links_atomically() {
+        let (mut conn, source, raw) = setup();
+        configure_guard_fixture(&mut conn);
+        let first = guarded_message("conversation-a", "thread-a", Some("test:existing-message"));
+        let result: Vec<String> = serde_json::from_str(&write_datasync_entities(&mut conn, source, raw, &first, false).unwrap()).unwrap();
+        assert_eq!(result[2], "test:existing-message");
+        let retry = guarded_message("conversation-a", "thread-a", None);
+        let repeated: Vec<String> = serde_json::from_str(&write_datasync_entities(&mut conn, source, raw, &retry, false).unwrap()).unwrap();
+        assert_eq!(repeated, result, "source-scoped SyncRecord must select the existing target");
+        assert_eq!(crate::core_ontology::data_sync::inspect_raw_record(&conn, raw).unwrap().transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_PENDING));
+
+        for (raw_id, conversation, thread, predicate) in [
+            ("test:raw-guard-conversation", "conversation-b", "thread-a", "test:linksTo"),
+            ("test:raw-guard-thread", "conversation-a", "thread-b", "test:thread"),
+        ] {
+            add_guard_raw(&mut conn, source, raw_id);
+            let error = write_datasync_entities(&mut conn, source, raw_id, &guarded_message(conversation, thread, None), true).unwrap_err();
+            assert!(error.starts_with("datasync_identity_conflict:"), "{error}");
+            assert!(error.contains(predicate), "{error}");
+            assert_eq!(crate::core_ontology::data_sync::inspect_raw_record(&conn, raw_id).unwrap().transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_PENDING));
+            assert!(crate::owl::query_by_entity_predicate(&conn, raw_id, "foundation:transformedInto").unwrap().triples.is_empty());
+        }
+        assert_eq!(crate::owl::get_iri_property(&conn, "test:existing-message", "test:linksTo").unwrap().as_deref(), Some(result[0].as_str()));
+        assert_eq!(crate::owl::get_iri_property(&conn, "test:existing-message", "test:thread").unwrap().as_deref(), Some(result[1].as_str()));
+        let conflict_conversation = crate::core_ontology::data_sync::build_deterministic_iri("foundation", "Thing", "conversation-b");
+        assert!(crate::owl::get_iri_property(&conn, &conflict_conversation, "rdf:type").unwrap().is_none(), "the prior shell must roll back");
+    }
+
+    #[test]
+    fn guarded_upsert_keeps_source_identities_separate() {
+        let (mut conn, source, raw) = setup();
+        configure_guard_fixture(&mut conn);
+        define(&mut conn, "define_property", serde_json::json!({"operations":[{
+            "iri":"foundation:syncNamespace", "label":"Namespace", "property_type":"datatype",
+            "range":"xsd:string", "domains":["foundation:DataSource"]}]}));
+        let first: Vec<String> = serde_json::from_str(&write_datasync_entities(
+            &mut conn, source, raw, &guarded_message("conversation-a", "thread-a", None), true,
+        ).unwrap()).unwrap();
+        let other_source = "test:guard-source-b";
+        let other_raw = "test:guard-raw-b";
+        add_source_raw(&mut conn, other_source, other_raw);
+        Individual::new(other_source).add_property(&mut conn, "foundation:syncNamespace", vec![Object::Literal {
+            value:"other".into(), datatype:Some("xsd:string".into()), language:None,
+        }], "fixture").unwrap();
+        let second: Vec<String> = serde_json::from_str(&write_datasync_entities(
+            &mut conn, other_source, other_raw, &guarded_message("conversation-b", "thread-b", None), true,
+        ).unwrap()).unwrap();
+        assert_ne!(first[2], second[2]);
+        assert_eq!(crate::core_ontology::data_sync::lookup_sync_record_target(&conn, source, "message").unwrap().as_deref(), Some(first[2].as_str()));
+        assert_eq!(crate::core_ontology::data_sync::lookup_sync_record_target(&conn, other_source, "message").unwrap().as_deref(), Some(second[2].as_str()));
+    }
+
+    #[test]
+    fn guarded_upsert_rejects_invalid_shape_and_wrong_existing_target() {
+        let (mut conn, source, raw) = setup();
+        configure_guard_fixture(&mut conn);
+        let invalid = serde_json::json!({"class_iri":"test:Thing", "external_id":"bad", "properties":{},
+            "require_compatible_existing_properties":["test:linksTo"]});
+        assert!(parse_datasync_entity_write(&invalid).err().unwrap().contains("missing"));
+        let label_guard = serde_json::json!({"class_iri":"test:Thing", "external_id":"bad", "properties":{"label":"name"},
+            "require_compatible_existing_properties":["label"]});
+        assert!(parse_datasync_entity_write(&label_guard).err().unwrap().contains("not supported"));
+        let wrong = "test:guard-wrong-type";
+        Individual::new(wrong).assert(&mut conn, "foundation:Status", wrong, "sync_alt", "fixture").unwrap();
+        let error = write_datasync_entities(&mut conn, source, raw, &guarded_message("conversation-a", "thread-a", Some(wrong)), true).unwrap_err();
+        assert!(error.starts_with("datasync_identity_conflict:"), "{error}");
+        assert_eq!(crate::core_ontology::data_sync::inspect_raw_record(&conn, raw).unwrap().transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_PENDING));
+    }
+
+    #[test]
+    fn guarded_upsert_rolls_back_when_another_result_mutates_the_same_target() {
+        let (mut conn, source, raw) = setup();
+        configure_guard_fixture(&mut conn);
+        let mut entities = guarded_message("conversation-a", "thread-a", Some("test:shared-message"));
+        entities.push(parse_datasync_entity_write(&serde_json::json!({
+            "class_iri":"test:Thing", "external_id":"later-write", "target_iri":"test:shared-message",
+            "properties":{"label":"later", "test:linksTo":{"@iri":"foundation:Pending"}}
+        })).unwrap());
+        let error = write_datasync_entities(&mut conn, source, raw, &entities, true).unwrap_err();
+        assert!(error.starts_with("datasync_identity_conflict:"), "{error}");
+        assert!(crate::owl::get_iri_property(&conn, "test:shared-message", "rdf:type").unwrap().is_none());
+        assert_eq!(crate::core_ontology::data_sync::inspect_raw_record(&conn, raw).unwrap().transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_PENDING));
+    }
+
+    #[test]
+    fn guarded_upsert_checks_deterministic_target_without_sync_record() {
+        let (mut conn, source, raw) = setup();
+        configure_guard_fixture(&mut conn);
+        let target = crate::core_ontology::data_sync::build_deterministic_iri("foundation", "Thing", "message");
+        Individual::new(&target).assert(&mut conn, "test:Thing", "original", "sync_alt", "fixture").unwrap();
+        Individual::new(&target).add_property(&mut conn, "test:linksTo", vec![Object::Iri("foundation:Pending".into())], "fixture").unwrap();
+        assert!(crate::core_ontology::data_sync::lookup_sync_record_target(&conn, source, "message").unwrap().is_none());
+        let error = write_datasync_entities(&mut conn, source, raw, &guarded_message("conversation-a", "thread-a", None), true).unwrap_err();
+        assert!(error.starts_with("datasync_identity_conflict:"), "{error}");
+        assert_eq!(crate::owl::get_iri_property(&conn, &target, "test:linksTo").unwrap().as_deref(), Some("foundation:Pending"));
+        assert!(crate::core_ontology::data_sync::lookup_sync_record_target(&conn, source, "message").unwrap().is_none());
+        assert_eq!(crate::core_ontology::data_sync::inspect_raw_record(&conn, raw).unwrap().transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_PENDING));
+    }
+
+    #[test]
+    fn guarded_upsert_compares_literal_sets_without_order() {
+        let (mut conn, source, raw) = setup();
+        define(&mut conn, "define_property", serde_json::json!({"operations":[{
+            "iri":"test:values", "label":"Values", "property_type":"datatype",
+            "range":"xsd:string", "domains":["test:Thing"]}]}));
+        let entity = |values: Vec<&str>| parse_datasync_entity_write(&serde_json::json!({
+            "class_iri":"test:Thing", "external_id":"literal-guard",
+            "properties":{"label":"literal", "test:values":values},
+            "require_compatible_existing_properties":["test:values"]
+        })).unwrap();
+        write_datasync_entities(&mut conn, source, raw, &[entity(vec!["a", "b"])], false).unwrap();
+        write_datasync_entities(&mut conn, source, raw, &[entity(vec!["b", "a"])], false).unwrap();
+        let error = write_datasync_entities(&mut conn, source, raw, &[entity(vec!["a", "c"])], false).unwrap_err();
+        assert!(error.starts_with("datasync_identity_conflict:"), "{error}");
+        assert_eq!(crate::core_ontology::data_sync::inspect_raw_record(&conn, raw).unwrap().transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_PENDING));
+    }
+
+    #[test]
+    fn guarded_upsert_serializes_competing_writers() {
+        use std::sync::{Arc, Barrier};
+        let (mut conn, source, _) = setup();
+        configure_guard_fixture(&mut conn);
+        let raws = ["test:guard-concurrent-a", "test:guard-concurrent-b"];
+        for raw in raws { add_guard_raw(&mut conn, source, raw); }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("guard.sqlite");
+        conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
+        drop(conn);
+        let barrier = Arc::new(Barrier::new(2));
+        let threads = raws.into_iter().enumerate().map(|(index, raw)| {
+            let path = path.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                let mut conn = Connection::open(path).unwrap();
+                conn.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+                let entities = if index == 0 { guarded_message("conversation-a", "thread-a", None) }
+                    else { guarded_message("conversation-b", "thread-b", None) };
+                barrier.wait();
+                write_datasync_entities(&mut conn, source, raw, &entities, true)
+            })
+        }).collect::<Vec<_>>();
+        let results = threads.into_iter().map(|thread| thread.join().unwrap()).collect::<Vec<_>>();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1, "{results:?}");
+        assert!(results.iter().filter_map(|result| result.as_ref().err()).all(|error| error.starts_with("datasync_identity_conflict:")), "{results:?}");
+        let conn = Connection::open(path).unwrap();
+        let states = raws.into_iter().map(|raw| crate::core_ontology::data_sync::inspect_raw_record(&conn, raw).unwrap().transform_status).collect::<Vec<_>>();
+        assert_eq!(states.iter().filter(|status| status.as_deref() == Some(crate::core_ontology::data_sync::STATUS_PENDING)).count(), 1);
+        assert_eq!(states.iter().filter(|status| status.as_deref() == Some(crate::core_ontology::data_sync::STATUS_TRANSFORMED)).count(), 1);
+    }
+
     fn conversation_and_message_entities(
         source: &str,
         person: &str,
@@ -4152,7 +4409,7 @@ mod multi_entity_transform_tests {
         let dependency = DataSyncEntityWrite {
             class_iri: "test:Thing".into(), external_id: "dependent-event".into(),
             properties: serde_json::json!({"label":"Dependent", "test:linksTo":{"@iri":target_iri.clone()}}),
-            target_iri: None, resolve_unique: None, replace_properties: Vec::new(), revision_guard: None,
+            target_iri: None, resolve_unique: None, replace_properties: Vec::new(), require_compatible_existing_properties: Vec::new(), revision_guard: None,
         };
         let first_attempt = write_datasync_entities(&mut conn, source, dependency_raw, &[dependency.clone()], true).unwrap_err();
         assert!(first_attempt.contains("does not exist in the graph"), "{first_attempt}");
@@ -4164,7 +4421,7 @@ mod multi_entity_transform_tests {
         let target = DataSyncEntityWrite {
             class_iri: "test:Thing".into(), external_id: "arriving-target".into(),
             properties: serde_json::json!({"label":"Target"}), target_iri: None, resolve_unique: None,
-            replace_properties: Vec::new(), revision_guard: None,
+            replace_properties: Vec::new(), require_compatible_existing_properties: Vec::new(), revision_guard: None,
         };
         let target_result: Vec<String> = serde_json::from_str(&write_datasync_entities(&mut conn, source, target_raw, &[target], true).unwrap()).unwrap();
         assert_eq!(target_result, vec![target_iri.clone()]);
@@ -4174,7 +4431,7 @@ mod multi_entity_transform_tests {
                 class_iri: "test:Thing".into(), external_id: "revisioned-item".into(),
                 properties: serde_json::json!({"label":label,"test:when":{"@value":timestamp,"@type":"xsd:dateTime"}}),
                 target_iri: None, resolve_unique: None, replace_properties: vec!["label".into(),"test:when".into()],
-                revision_guard: Some(("test:when".into(),timestamp.into())),
+                require_compatible_existing_properties: Vec::new(), revision_guard: Some(("test:when".into(),timestamp.into())),
             };
             serde_json::from_str::<Vec<String>>(&write_datasync_entities(&mut conn, source, raw, &[entity], true).unwrap()).unwrap()
         };
@@ -4221,7 +4478,7 @@ mod multi_entity_transform_tests {
         let newly_supported = DataSyncEntityWrite {
             class_iri: "test:Thing".into(), external_id: "newly-supported-event".into(),
             properties: serde_json::json!({"label":"Supported after restart"}), target_iri: None,
-            resolve_unique: None, replace_properties: Vec::new(), revision_guard: None,
+            resolve_unique: None, replace_properties: Vec::new(), require_compatible_existing_properties: Vec::new(), revision_guard: None,
         };
         let result: Vec<String> = serde_json::from_str(&write_datasync_entities(&mut conn, source, unknown_raw, &[newly_supported.clone()], true).unwrap()).unwrap();
         let replay: Vec<String> = serde_json::from_str(&write_datasync_entities(&mut conn, source, unknown_raw, &[newly_supported], true).unwrap()).unwrap();
@@ -4653,7 +4910,7 @@ mod multi_entity_transform_tests {
             target_iri: None,
             resolve_unique: None,
             replace_properties: Vec::new(),
-            revision_guard: None,
+            require_compatible_existing_properties: Vec::new(), revision_guard: None,
         };
         let entity_iris: Vec<String> = serde_json::from_str(
             &write_datasync_entities(&mut conn, source, raw, &[entity.clone()], false)
@@ -4695,7 +4952,7 @@ mod multi_entity_transform_tests {
             target_iri: None,
             resolve_unique: None,
             replace_properties: Vec::new(),
-            revision_guard: None,
+            require_compatible_existing_properties: Vec::new(), revision_guard: None,
         };
 
         let first: Vec<String> = serde_json::from_str(
@@ -4770,7 +5027,7 @@ mod multi_entity_transform_tests {
         for (run, raw) in [("test:run-old",old_raw),("test:run-new",new_raw)] {
             Individual::new(run).add_property(&mut conn, "foundation:syncRunRawRecord", vec![Object::Iri(raw.into())], "test").unwrap();
         }
-        let mk = |id: &str, target: Option<&str>, properties: Value| DataSyncEntityWrite { class_iri:"test:Thing".into(), external_id:id.into(), properties, target_iri:target.map(str::to_string), resolve_unique:None, replace_properties:vec![], revision_guard:None };
+        let mk = |id: &str, target: Option<&str>, properties: Value| DataSyncEntityWrite { class_iri:"test:Thing".into(), external_id:id.into(), properties, target_iri:target.map(str::to_string), resolve_unique:None, replace_properties:vec![], require_compatible_existing_properties:Vec::new(), revision_guard:None };
         let actual = "test:actual-target";
         write_datasync_entities(&mut conn, source, new_raw, &[mk("old", Some(actual), serde_json::json!({"label":"newest"}))], true).unwrap();
         let result = write_datasync_entities(&mut conn, source, old_raw, &[
@@ -4899,12 +5156,12 @@ mod multi_entity_transform_tests {
         let results = vec![
             DataSyncEntityWrite {
                 class_iri: "test:Thing".into(), external_id: "event-1:conversation".into(),
-                properties: serde_json::json!({"label":"Conversation", "test:when":{"@value":"2026-01-02T03:04:05Z","@type":"xsd:dateTime"}}), target_iri: None, replace_properties: Vec::new(), revision_guard: None,
+                properties: serde_json::json!({"label":"Conversation", "test:when":{"@value":"2026-01-02T03:04:05Z","@type":"xsd:dateTime"}}), target_iri: None, replace_properties: Vec::new(), require_compatible_existing_properties: Vec::new(), revision_guard: None,
                 resolve_unique: None,
             },
             DataSyncEntityWrite {
                 class_iri: "test:Thing".into(), external_id: "event-1:message".into(),
-                properties: serde_json::json!({"label":"Message", "test:linksTo":[{"@entity":{"class_iri":"test:Thing","external_id":"event-1:conversation"}},{"@iri":"foundation:Pending"}]}), target_iri: None, replace_properties: Vec::new(), revision_guard: None,
+                properties: serde_json::json!({"label":"Message", "test:linksTo":[{"@entity":{"class_iri":"test:Thing","external_id":"event-1:conversation"}},{"@iri":"foundation:Pending"}]}), target_iri: None, replace_properties: Vec::new(), require_compatible_existing_properties: Vec::new(), revision_guard: None,
                 resolve_unique: None,
             },
         ];
@@ -4939,7 +5196,7 @@ mod multi_entity_transform_tests {
             )),
             resolve_unique: None,
             replace_properties: vec!["label".into(), "test:when".into()],
-            revision_guard: Some(("test:when".into(), "2026-02-03T04:05:06Z".into())),
+            require_compatible_existing_properties: Vec::new(), revision_guard: Some(("test:when".into(), "2026-02-03T04:05:06Z".into())),
         }];
         let updated_iris: Vec<String> = serde_json::from_str(
             &write_datasync_entities(&mut conn, source, raw, &revised, true).expect("revise result"),
@@ -4969,7 +5226,7 @@ mod multi_entity_transform_tests {
             target_iri: Some(updated_iris[0].clone()),
             resolve_unique: None,
             replace_properties: vec!["label".into(), "test:when".into()],
-            revision_guard: Some(("test:when".into(), "2026-01-03T04:05:06Z".into())),
+            require_compatible_existing_properties: Vec::new(), revision_guard: Some(("test:when".into(), "2026-01-03T04:05:06Z".into())),
         }];
         write_datasync_entities(&mut conn, source, raw, &stale, true).expect("ignore stale revision");
         assert_eq!(
@@ -5001,8 +5258,8 @@ mod multi_entity_transform_tests {
     fn a_later_entity_failure_rolls_back_everything_and_keeps_raw_pending() {
         let (mut conn, source, raw) = setup();
         let results = vec![
-            DataSyncEntityWrite { class_iri: "test:Thing".into(), external_id: "event-2:first".into(), properties: serde_json::json!({"label":"first"}), target_iri: None, resolve_unique: None, replace_properties: Vec::new(), revision_guard: None },
-            DataSyncEntityWrite { class_iri: "test:Thing".into(), external_id: "event-2:second".into(), properties: serde_json::json!({"test:linksTo":[{"@iri":"test:missing-target"}]}), target_iri: None, resolve_unique: None, replace_properties: Vec::new(), revision_guard: None },
+            DataSyncEntityWrite { class_iri: "test:Thing".into(), external_id: "event-2:first".into(), properties: serde_json::json!({"label":"first"}), target_iri: None, resolve_unique: None, replace_properties: Vec::new(), require_compatible_existing_properties: Vec::new(), revision_guard: None },
+            DataSyncEntityWrite { class_iri: "test:Thing".into(), external_id: "event-2:second".into(), properties: serde_json::json!({"test:linksTo":[{"@iri":"test:missing-target"}]}), target_iri: None, resolve_unique: None, replace_properties: Vec::new(), require_compatible_existing_properties: Vec::new(), revision_guard: None },
         ];
         assert!(write_datasync_entities(&mut conn, source, raw, &results, true).is_err());
         let first_iri = crate::core_ontology::data_sync::build_deterministic_iri("foundation", "Thing", "event-2:first");
