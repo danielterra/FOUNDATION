@@ -72,7 +72,7 @@
   $effect(() => {
     if (!entityId || !widgetRoot) return;
     widgetType = widgetRoot.closest<HTMLElement>('[data-widget-type]')?.dataset.widgetType ?? '';
-    if (widgetType && widgetType !== 'widget_group' && widgetType !== 'inspector') {
+    if (widgetType && !['widget_group', 'inspector', 'notification_center'].includes(widgetType)) {
       void loadWidgetShortcuts().catch(() => {});
     }
   });
@@ -186,7 +186,7 @@
         </div>
       {/if}
       <div class="header-controls">
-        {#if entityId && widgetType && widgetType !== 'widget_group' && widgetType !== 'inspector'}
+        {#if entityId && widgetType && !['widget_group', 'inspector', 'notification_center'].includes(widgetType)}
           <Button variant="ghost" size="icon-touch"
             aria-label={isPinned ? 'Desafixar widget' : 'Fixar widget'}
             title={isPinned ? 'Desafixar widget' : 'Fixar widget'}
