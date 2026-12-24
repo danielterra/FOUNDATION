@@ -276,5 +276,3 @@ let result = parse_json(mcp("datasync_upsert_item", to_json(#{
 })));
 require_success(result, "IMAP Data Sync upsert");
 "Durable Conversation and Message records written; source acknowledgement is next";
-
-

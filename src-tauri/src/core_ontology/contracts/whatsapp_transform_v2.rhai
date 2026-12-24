@@ -122,4 +122,3 @@ let content = message_text(msg);
     if !result["success"] { throw result["error"]; }
     if media_error != "" { report_raw_error(ds, raw_iri, "deferred_dependency:" + media_error); }
 return raw_iri;
-
