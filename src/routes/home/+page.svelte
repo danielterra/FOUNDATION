@@ -8,8 +8,6 @@
   import Search from '#lib/components/graph/Search.svelte';
   import SettingsPanel from '#lib/components/SettingsPanel.svelte';
   import { Button } from '#lib/components/ui/button';
-  import NotificationBell from '#lib/components/NotificationBell.svelte';
-  import HeaderActions from '#lib/components/HeaderActions.svelte';
   import HomeNavigationMenu from '#lib/components/HomeNavigationMenu.svelte';
   import { createEntitySubscription } from '#lib/realtime/subscriptions';
   import { appState } from '#lib/appState.svelte';
@@ -18,6 +16,7 @@
   import { fly } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
 
+  let navigationExpanded = $state(false);
   let isChatOpen = $state(false);
   let homeInitialized = $state(false);
   let providerState = $state('loading');
@@ -463,32 +462,19 @@
 
 <svelte:window onkeydown={handleKeydown} />
 
-<HeaderActions>
-  <HomeNavigationMenu
-    bind:conversations
-    {activeBoardConversationIri}
-    chatConfigured={providerState === 'configured'}
-    onSelectConversation={selectConversation}
-    onSelectDefault={selectDefaultBoard}
-    onCreateConversation={createConversation}
-    onDeleteConversation={handleConversationDeleted}
-    onRefreshConversations={loadConversations}
-    {conversationsLoading}
-    onSearch={openSearch}
-  />
-  <span class="header-spacer"></span>
-  {#if providerState === 'configured'}
-    {#if boardSelectionLoading}<span class="semantic-metadata" role="status">Abrindo lousa…</span>{/if}
-    {#if chatVisibilityReady}
-      <Button variant="ghost" size="icon" title={isChatOpen ? 'Ocultar chat (Ctrl+S)' : 'Mostrar chat (Ctrl+S)'} aria-label={isChatOpen ? 'Ocultar chat' : 'Mostrar chat'} aria-expanded={isChatOpen} aria-controls="home-chat-panel" onclick={toggleChat}><span class="material-symbols-outlined">forum</span></Button>
-    {/if}
-  {/if}
-  <Button variant="ghost" size="icon" title="Consumo de IA" onclick={openAiCallHistory}><span class="material-symbols-outlined">payments</span></Button>
-  {#if homeInitialized}<NotificationBell />{/if}
-  <Button variant="ghost" size="icon" title="Configurações" onclick={() => showSettings = true}><span class="material-symbols-outlined">settings</span></Button>
-</HeaderActions>
+
 
 <div class="main-layout">
+  <HomeNavigationMenu
+    bind:expanded={navigationExpanded}
+    chatConfigured={providerState === 'configured' && chatVisibilityReady}
+    chatOpen={isChatOpen}
+    initialized={homeInitialized}
+    onChat={toggleChat}
+    onSearch={openSearch}
+    onAiHistory={openAiCallHistory}
+    onSettings={() => showSettings = true}
+  />
   <Search bind:this={searchComponent} onSelectResult={handleSearchResult} />
 
   <div class="content-area">
@@ -534,11 +520,7 @@
     min-height: 0;
     overflow: hidden;
     display: flex;
-    flex-direction: column;
-  }
-
-  .header-spacer {
-    flex: 1;
+    flex-direction: row;
   }
 
   .content-area {

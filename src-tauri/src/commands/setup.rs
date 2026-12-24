@@ -725,6 +725,7 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
             crate::core_ontology::data_sync::sync_schema(conn)?;
             crate::core_ontology::file_protection::sync_schema(conn)?;
             crate::core_ontology::whatsapp::sync_schema(conn)?;
+            crate::core_ontology::widget_shortcuts::sync_schema(conn)?;
             let width_roles_migrated = crate::commands::widget::migrate_widget_width_roles(conn)?;
             if width_roles_migrated > 0 {
                 super::log_backend(

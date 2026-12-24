@@ -17,6 +17,7 @@ pub mod semantic_widget_data;
 pub mod setup;
 pub mod status;
 pub mod whatsapp;
+pub mod widget_shortcuts;
 pub(crate) mod whatsapp_mentions;
 
 #[cfg(test)]

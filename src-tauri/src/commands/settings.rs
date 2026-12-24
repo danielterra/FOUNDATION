@@ -195,3 +195,35 @@ pub async fn settings__set_history_retention_days(
         .await?;
     Ok(())
 }
+
+// @story foundation:UserStory_1797331355354
+// @ac foundation:AcceptanceCriterion_1797331343599
+#[tauri::command]
+#[allow(non_snake_case)]
+pub async fn settings__list_widget_shortcuts(
+    executor: State<'_, DbExecutor>,
+) -> Result<Vec<crate::core_ontology::widget_shortcuts::WidgetShortcut>, String> {
+    use crate::core_ontology::widget_shortcuts::{list, PROFILE};
+    executor.read(|conn| list(conn, PROFILE)).await
+}
+
+// @story foundation:UserStory_1797331355354
+// @ac foundation:AcceptanceCriterion_1797331343504
+// @ac foundation:AcceptanceCriterion_1797331343633
+#[tauri::command]
+#[allow(non_snake_case)]
+pub async fn settings__set_widget_shortcut(
+    entity_id: String,
+    widget_type: String,
+    pinned: bool,
+    executor: State<'_, DbExecutor>,
+) -> Result<Option<crate::core_ontology::widget_shortcuts::WidgetShortcut>, String> {
+    use crate::core_ontology::widget_shortcuts::{set_pinned, PROFILE};
+    executor
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
+            let result = set_pinned(conn, PROFILE, &entity_id, &widget_type, pinned)?;
+            serde_json::to_string(&result).map_err(|e| e.to_string())
+        })
+        .await
+        .and_then(|value| serde_json::from_str(&value).map_err(|e| e.to_string()))
+}

@@ -2,6 +2,7 @@
   import { getContext, type Snippet } from 'svelte'
   import { convertFileSrc, invoke } from '@tauri-apps/api/core';
   import { Button } from '#lib/components/ui/button';
+  import { loadWidgetShortcuts, setWidgetShortcut, widgetShortcuts } from '#lib/widgetShortcuts';
 
   type CopyState = 'nominal' | 'copied' | 'error';
 
@@ -59,6 +60,36 @@
     children?: Snippet
   } = $props();
 
+  // @story foundation:UserStory_1797331355354
+  // @ac foundation:AcceptanceCriterion_1797331343504
+  // @ac foundation:AcceptanceCriterion_1797331343633
+  let widgetType = $state('');
+  let pinBusy = $state(false);
+  let pinError = $state('');
+  let widgetRoot = $state<HTMLDivElement>();
+  let isPinned = $derived($widgetShortcuts.some(item => item.entityId === entityId && item.widgetType === widgetType));
+
+  $effect(() => {
+    if (!entityId || !widgetRoot) return;
+    widgetType = widgetRoot.closest<HTMLElement>('[data-widget-type]')?.dataset.widgetType ?? '';
+    if (widgetType && widgetType !== 'widget_group' && widgetType !== 'inspector') {
+      void loadWidgetShortcuts().catch(() => {});
+    }
+  });
+
+  async function togglePin() {
+    if (!entityId || !widgetType || pinBusy) return;
+    pinBusy = true;
+    pinError = '';
+    try {
+      await setWidgetShortcut(entityId, widgetType, !isPinned);
+    } catch (error) {
+      pinError = String(error);
+    } finally {
+      pinBusy = false;
+    }
+  }
+
   let copyState = $state<CopyState>('nominal');
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   const requestWidgetClose = getContext<((widgetId: string) => void) | undefined>('foundation:widget-close-request');
@@ -114,7 +145,7 @@
   }
 </script>
 
-<div class="widget" class:natural-size={naturalSize} class:minimized={windowState === 'minimized'} class:fill-content={minHeight !== undefined} class:fixed-max-height={heightMode === 'fixed-max'} class:transcript-layout={!scrollBody} style:min-height={minHeight ? `min(${minHeight}px, var(--size-widget-max-height))` : null}>
+<div bind:this={widgetRoot} class="widget" class:natural-size={naturalSize} class:minimized={windowState === 'minimized'} class:fill-content={minHeight !== undefined} class:fixed-max-height={heightMode === 'fixed-max'} class:transcript-layout={!scrollBody} style:min-height={minHeight ? `min(${minHeight}px, var(--size-widget-max-height))` : null}>
   <div class="widget-header">
     <div class="header-top">
       {#if headerLeading || (canClose && closePlacement === 'start')}
@@ -155,6 +186,13 @@
         </div>
       {/if}
       <div class="header-controls">
+        {#if entityId && widgetType && widgetType !== 'widget_group' && widgetType !== 'inspector'}
+          <Button variant="ghost" size="icon-touch"
+            aria-label={isPinned ? 'Desafixar widget' : 'Fixar widget'}
+            title={isPinned ? 'Desafixar widget' : 'Fixar widget'}
+            aria-pressed={isPinned} disabled={pinBusy} onclick={togglePin}
+          ><span class="material-symbols-outlined">{isPinned ? 'keep' : 'push_pin'}</span></Button>
+        {/if}
         {#if entityId && canCopyId}
           <Button variant="ghost" size="icon-touch"
             aria-label={copyState === 'copied' ? 'ID copiado!' : copyState === 'error' ? 'Não foi possível copiar o ID' : 'Copiar ID'}
@@ -180,6 +218,7 @@
         {/if}
       </div>
     </div>
+    {#if pinError}<p role="alert">{pinError}</p>{/if}
     {#if headerActions}
       <div class="header-actions">
         {@render headerActions()}

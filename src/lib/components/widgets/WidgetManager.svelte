@@ -353,6 +353,19 @@
     const blackboardIri = activeBlackboardIri;
     if (!blackboardIri) throw new Error('A lousa ativa ainda está carregando.');
 
+    // The system-managed hub already belongs to this board.
+    if (widgetType === 'whatsapp_hub') {
+      const hub = widgets.find(widget => widget.blackboard_iri === blackboardIri
+        && widget.entity_id === entityIri && widget.widget_type === widgetType);
+      if (!hub) throw new Error('O painel do WhatsApp ainda não está disponível.');
+      if (hub.window_state === 'minimized') {
+        await updateWidgetWindowState(hub.id, 'normal');
+      }
+      bringToFront(hub.id);
+      await focusWidget(hub.id);
+      return;
+    }
+
     // An implicit request must be resolved by the backend before choosing a
     // widget: an Inspector for this entity may coexist with its default view.
     const existing = widgetType && widgets.find(widget => widget.blackboard_iri === blackboardIri
@@ -1332,6 +1345,7 @@
     class:diagram-natural={['automation', 'mermaid', 'graph', 'relationship_diagram'].includes(widget.widget_type)}
     use:observeDiagramSize
     data-widget-id={widget.id}
+    data-widget-type={widget.widget_type}
     data-width-role={widget.default_width_role}
     class:dragging={draggedWidget?.id === widget.id}
     class:is-front={widget.zIndex === topZIndex}

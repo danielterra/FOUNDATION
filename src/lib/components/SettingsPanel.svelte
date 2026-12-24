@@ -19,7 +19,6 @@
 	let { onClose } = $props();
 	const settingsTabs = [
 		{ id: 'ai', panelId: 'settings-panel-ai', label: 'IA e modelos', icon: 'psychology' },
-		{ id: 'email', panelId: 'settings-panel-email', label: 'E-mail', icon: 'mail' },
 		{ id: 'data', panelId: 'settings-panel-data', label: 'Dados', icon: 'database' },
 		{ id: 'integrations', panelId: 'settings-panel-integrations', label: 'Integrações', icon: 'extension' },
 		{ id: 'privacy', panelId: 'settings-panel-privacy', label: 'Privacidade', icon: 'shield' },
@@ -330,37 +329,6 @@
 	);
 	let historyRetentionCanSave = $derived(historyRetentionValid && historyRetentionDirty);
 
-	// --- IMAP ---
-	let imapAccounts = $state([]);
-	let imapAccountsLoading = $state(true);
-	let imapAccountsLoadError = $state(false);
-	let imapEditing = $state(null); // null = hidden, 'new' = new form, iri = editing existing
-	let imapForm = $state({ label: '', host: '', port: 993, use_tls: true, username: '', password: '', sync_interval_minutes: 15 });
-	let imapTesting = $state(false);
-	let imapSaving = $state(false);
-	let imapDeleting = $state(false);
-	let imapMessage = $state('');
-	let imapError = $state(false);
-	let imapAvailableFolders = $state([]);
-	let imapSelectedFolders = $state([]);
-	let imapLoadingFolders = $state(false);
-	let imapSyncHistory = $state([]);
-	let imapHistoryDataSourceIri = $state(null);
-	let imapHasExistingPassword = $state(false);
-	/** @type {{ token: string, sourceKey: string, verificationDigest: string, credentials: string } | null} */
-	let imapVerification = $state(null);
-	let imapTestRequest = 0;
-	function imapCredentials() {
-		return JSON.stringify([imapEditing, imapForm.host, imapForm.port, imapForm.use_tls, imapForm.username, imapForm.password]);
-	}
-	let imapVerified = $derived(imapVerification !== null && imapVerification.credentials === imapCredentials());
-	$effect(() => {
-		if (imapVerification && !imapVerified) {
-			imapVerification = null;
-			imapMessage = '';
-			imapError = false;
-		}
-	});
 
 	$effect(() => {
 		loadAll();
@@ -369,7 +337,7 @@
 	});
 
 	async function loadAll() {
-		await Promise.all([loadModelData(), loadLogPath(), loadImapAccounts(), loadFoundationDir(), loadHistoryRetention()]);
+		await Promise.all([loadModelData(), loadLogPath(), loadFoundationDir(), loadHistoryRetention()]);
 		await loadApiKeyForService(selectedServiceIri);
 		if (selectedServiceIsOpenRouter && apiKey.trim()) {
 			await loadOpenRouterModels();
@@ -1045,246 +1013,6 @@
 		}
 	}
 
-	async function loadImapAccounts() {
-		imapAccountsLoading = true;
-		imapAccountsLoadError = false;
-		try {
-			const sources = await invoke('datasync__list_sources', { limit: 500, offset: 0 });
-			imapAccounts = sources
-				.filter((source) => source.provider === 'imap')
-				.map((source) => {
-					const config = source.provider_config ?? {};
-					return {
-						iri: source.iri,
-						label: source.label ?? config.username ?? 'IMAP',
-						host: config.host ?? '',
-						port: config.port ?? 993,
-						use_tls: config.use_tls ?? true,
-						username: config.username ?? '',
-						sync_interval_minutes: config.sync_interval_minutes ?? 15,
-						last_error: source.last_connection_error,
-						is_connected: source.is_connected,
-					};
-				});
-		} catch {
-			imapAccountsLoadError = true;
-		} finally {
-			imapAccountsLoading = false;
-		}
-	}
-
-	function startAddImapAccount() {
-		imapVerification = null;
-		imapTestRequest++;
-		imapTesting = false;
-		imapLoadingFolders = false;
-		imapEditing = 'new';
-		imapHasExistingPassword = false;
-		imapForm = { label: '', host: '', port: 993, use_tls: true, username: '', password: '', sync_interval_minutes: 15 };
-		imapAvailableFolders = [];
-		imapSelectedFolders = [];
-		imapMessage = '';
-		imapError = false;
-	}
-
-	function startEditImapAccount(account) {
-		imapVerification = null;
-		imapTestRequest++;
-		imapTesting = false;
-		imapLoadingFolders = false;
-		imapEditing = account.iri;
-		imapHasExistingPassword = true;
-		imapForm = {
-			label: account.label,
-			host: account.host,
-			port: account.port,
-			use_tls: account.use_tls,
-			username: account.username,
-			password: '',
-			sync_interval_minutes: account.sync_interval_minutes,
-		};
-		imapAvailableFolders = account.monitored_folders ?? [];
-		imapSelectedFolders = account.monitored_folders ?? [];
-		imapMessage = '';
-		imapError = false;
-	}
-
-	function cancelImapEdit() {
-		imapVerification = null;
-		imapTestRequest++;
-		imapTesting = false;
-		imapLoadingFolders = false;
-		imapEditing = null;
-		imapHasExistingPassword = false;
-		imapAvailableFolders = [];
-		imapSelectedFolders = [];
-		imapMessage = '';
-		imapError = false;
-	}
-
-	function toggleImapFolder(folder) {
-		if (imapSelectedFolders.includes(folder)) {
-			imapSelectedFolders = imapSelectedFolders.filter(f => f !== folder);
-		} else {
-			imapSelectedFolders = [...imapSelectedFolders, folder];
-		}
-	}
-
-	async function testImapConnection() {
-		const request = ++imapTestRequest;
-		const credentials = imapCredentials();
-		imapVerification = null;
-		imapTesting = true;
-		imapLoadingFolders = false;
-		imapMessage = '';
-		imapError = false;
-		try {
-			const result = await invoke('imap__test_connection', {
-				host: imapForm.host,
-				port: imapForm.port,
-				useTls: imapForm.use_tls,
-				username: imapForm.username.trim(),
-				password: imapForm.password,
-				dataSourceIri: imapEditing === 'new' ? null : imapEditing,
-				providerConfig: {
-					host: imapForm.host,
-					port: imapForm.port,
-					use_tls: imapForm.use_tls,
-					username: imapForm.username.trim(),
-					sync_interval_minutes: imapForm.sync_interval_minutes,
-					monitored_folders: imapSelectedFolders,
-				},
-			});
-			if (request !== imapTestRequest || credentials !== imapCredentials()) return;
-		imapVerification = { token: result.verificationToken, sourceKey: result.sourceKey, verificationDigest: result.verificationDigest, credentials };
-			imapMessage = result.message;
-			// Saved credentials are never returned to the UI for folder listing.
-			if (!imapForm.password) return;
-			imapLoadingFolders = true;
-			try {
-				const folders = await invoke('imap__list_folders', {
-					host: imapForm.host,
-					port: imapForm.port,
-					useTls: imapForm.use_tls,
-					username: imapForm.username.trim(),
-					password: imapForm.password,
-				});
-				if (request !== imapTestRequest || credentials !== imapCredentials()) return;
-				imapAvailableFolders = folders;
-				if (imapSelectedFolders.length === 0) {
-					imapSelectedFolders = imapAvailableFolders.filter(f => f === 'INBOX');
-				}
-			} catch {
-				// ignore folder listing error
-			} finally {
-				if (request === imapTestRequest) imapLoadingFolders = false;
-			}
-		} catch (e) {
-			if (request !== imapTestRequest || credentials !== imapCredentials()) return;
-			imapMessage = String(e);
-			imapError = true;
-		} finally {
-			if (request === imapTestRequest) imapTesting = false;
-		}
-	}
-
-	async function saveImapAccount() {
-		if (!imapVerified || !imapVerification) {
-			imapMessage = 'Teste a conexão com a configuração atual antes de salvar.';
-			imapError = true;
-			return;
-		}
-		imapSaving = true;
-		imapMessage = '';
-		imapError = false;
-		try {
-			const finalTest = await invoke('imap__test_connection', {
-				host: imapForm.host,
-				port: imapForm.port,
-				useTls: imapForm.use_tls,
-				username: imapForm.username.trim(),
-				password: imapForm.password,
-				dataSourceIri: imapEditing === 'new' ? null : imapEditing,
-				providerConfig: {
-					host: imapForm.host,
-					port: imapForm.port,
-					use_tls: imapForm.use_tls,
-					username: imapForm.username.trim(),
-					sync_interval_minutes: imapForm.sync_interval_minutes,
-					monitored_folders: imapSelectedFolders,
-				},
-			});
-			const savedIri = await invoke('datasource__save', {
-				input: {
-					dataSourceIri: imapEditing === 'new' ? null : imapEditing,
-					sourceKey: imapVerification.sourceKey,
-					label: imapForm.label,
-					provider: 'imap',
-					providerConfig: {
-						host: imapForm.host,
-						port: imapForm.port,
-						use_tls: imapForm.use_tls,
-						username: imapForm.username.trim(),
-						sync_interval_minutes: imapForm.sync_interval_minutes,
-						monitored_folders: imapSelectedFolders,
-					},
-					credential: imapForm.password ? {
-						classIri: 'foundation:UsernamePasswordCredential',
-						properties: {
-							'foundation:credentialUsername': imapForm.username.trim(),
-							'foundation:credentialValue': imapForm.password,
-						},
-					} : null,
-					transformAutomationIri: 'foundation:Automation_1797789106594',
-					transformTriggerMode: imapEditing === 'new' ? 'after_event' : null,
-					verificationToken: finalTest.verificationToken,
-					verificationDigest: finalTest.verificationDigest,
-				},
-			});
-			imapMessage = 'Conta salva.';
-			imapEditing = null;
-			imapAvailableFolders = [];
-			imapSelectedFolders = [];
-			await loadImapAccounts();
-			await invoke('datasource__start_sync', { dataSourceIri: savedIri });
-		} catch (e) {
-			imapMessage = String(e);
-			imapError = true;
-		} finally {
-			imapSaving = false;
-		}
-	}
-
-	async function toggleImapHistory(dataSourceIri) {
-		if (imapHistoryDataSourceIri === dataSourceIri) {
-			imapHistoryDataSourceIri = null;
-			imapSyncHistory = [];
-			return;
-		}
-		imapHistoryDataSourceIri = dataSourceIri;
-		try {
-			const syncResult = await invoke('datasource__sync_history', { dataSourceIri, limit: 20 });
-			imapSyncHistory = syncResult.items;
-		} catch {
-			imapSyncHistory = [];
-		}
-	}
-
-	async function deleteImapAccount(iri) {
-		imapDeleting = true;
-		imapMessage = '';
-		imapError = false;
-		try {
-			await invoke('datasource__delete', { dataSourceIri: iri });
-			if (imapEditing === iri) imapEditing = null;
-			await loadImapAccounts();
-		} catch (e) {
-			imapMessage = String(e);
-			imapError = true;
-		} finally {
-			imapDeleting = false;
-		}
-	}
 
 	let claudeFilePath = $state('');
 
@@ -1304,7 +1032,7 @@
 	}
 
 	function handleKeydown(e) {
-		if (e.key === 'Escape' && !e.defaultPrevented && imapEditing === null && !modelPickerOpen) onClose?.();
+		if (e.key === 'Escape' && !e.defaultPrevented && !modelPickerOpen) onClose?.();
 	}
 
 	function handleSettingsSectionClick(event) {
@@ -1740,162 +1468,6 @@
 
 			</div>
 
-			<div class="settings-tabpanel settings-panel-grid" id="settings-panel-email" role="region" aria-labelledby="settings-nav-email" hidden={activeSettingsTab !== 'email'}>
-			<section class="settings-section">
-				<h3 class="section-title">
-					<span class="material-symbols-outlined">mail</span>
-					Contas de e-mail (IMAP)
-				</h3>
-				{#if imapAccountsLoading}
-					<p class="hint" role="status" aria-live="polite">Carregando contas de e-mail…</p>
-				{:else if imapAccountsLoadError}
-					<p class="feedback error" role="alert">Não foi possível carregar as contas de e-mail.</p>
-				{:else if imapAccounts.length === 0}
-					<p class="hint">Nenhuma conta de e-mail configurada.</p>
-				{/if}
-
-				{#each imapAccounts as account}
-					<div class="imap-account-row">
-						<span class="material-symbols-outlined imap-status-icon" class:connected={account.is_connected}>
-							{account.is_connected ? 'check_circle' : 'radio_button_unchecked'}
-						</span>
-						<div class="imap-account-info">
-							<span class="imap-account-label">{account.label}</span>
-							<span class="imap-account-host">{account.username}@{account.host}</span>
-						</div>
-						<Button variant="ghost" size="icon-sm" title="Histórico de sincronização" onclick={() => toggleImapHistory(account.iri)}><span class="material-symbols-outlined">history</span></Button>
-						<Button variant="ghost" size="icon-sm" title="Editar" onclick={() => startEditImapAccount(account)}><span class="material-symbols-outlined">edit</span></Button>
-						<Button variant="destructive" size="icon-sm" title="Remover" disabled={imapDeleting} onclick={() => deleteImapAccount(account.iri)}><span class="material-symbols-outlined">delete</span></Button>
-					</div>
-					{#if imapHistoryDataSourceIri === account.iri}
-						<div class="sync-history">
-							{#if imapSyncHistory.length === 0}
-								<p class="hint">Nenhuma sincronização registrada.</p>
-							{:else}
-								<table class="sync-table">
-									<thead>
-										<tr>
-											<th>Data</th>
-											<th>Importados</th>
-											<th>Status</th>
-										</tr>
-									</thead>
-									<tbody>
-										{#each imapSyncHistory as entry}
-											<tr>
-												<td>{entry.started_at.replace('T', ' ').replace('Z', '')}</td>
-												<td>{entry.emails_imported}</td>
-												<td class:sync-error={!!entry.error}>{entry.error ?? 'OK'}</td>
-											</tr>
-										{/each}
-									</tbody>
-								</table>
-							{/if}
-						</div>
-					{/if}
-				{/each}
-
-				{#if imapMessage && imapEditing === null}
-					<p class="feedback" class:error={imapError}>{imapMessage}</p>
-				{/if}
-
-				<div class="field-row">
-					<Button variant="default" onclick={startAddImapAccount}><span class="material-symbols-outlined">add</span>Adicionar conta</Button>
-				</div>
-			</section>
-			</div>
-
-			<Dialog.Root open={imapEditing !== null} onOpenChange={(o) => { if (!o) cancelImapEdit(); }}>
-				<Dialog.Content class="sm:max-w-[480px]">
-					<Dialog.Header>
-						<Dialog.Title>
-							<span class="material-symbols-outlined" style="vertical-align: middle; font-size: 18px; margin-right: 6px;">mail</span>
-							{imapEditing === 'new' ? 'Nova conta de email' : 'Editar conta de email'}
-						</Dialog.Title>
-					</Dialog.Header>
-
-					<div class="imap-form-body">
-						<div class="form-field">
-							<label class="field-label" for="imap-label">Rótulo</label>
-							<Input id="imap-label" type="text" placeholder="Gmail Pessoal" bind:value={imapForm.label} />
-						</div>
-
-						<div class="form-grid">
-							<div class="form-field" style="flex:3; min-width:0">
-								<label class="field-label" for="imap-host">Servidor IMAP</label>
-								<Input id="imap-host" type="text" placeholder="imap.gmail.com" bind:value={imapForm.host} />
-							</div>
-							<div class="form-field" style="flex:1; min-width:80px">
-								<label class="field-label" for="imap-port">Porta</label>
-								<Input id="imap-port" type="number" placeholder="993" bind:value={imapForm.port} min="1" max="65535" />
-							</div>
-						</div>
-
-						<div class="form-field">
-							<label class="field-label" for="imap-username">Usuário</label>
-							<Input id="imap-username" type="text" placeholder="seu@email.com" bind:value={imapForm.username} autocomplete="off" />
-						</div>
-
-						<div class="form-field">
-							<label class="field-label" for="imap-password">Senha</label>
-							<Input
-								id="imap-password"
-								type="password"
-								placeholder={imapHasExistingPassword ? '••••••••' : 'Senha de aplicativo'}
-								bind:value={imapForm.password}
-								autocomplete="new-password"
-							/>
-							{#if imapHasExistingPassword}
-								<p class="hint">Deixe em branco para manter a senha salva.</p>
-							{/if}
-						</div>
-
-						<div class="field-row imap-options-row">
-							<label class="checkbox-label">
-								<Checkbox bind:checked={imapForm.use_tls} />
-								Usar TLS
-							</label>
-							<label class="checkbox-label" style="margin-left:auto">
-								Sincronizar a cada
-								<Input class="interval-input" type="number" bind:value={imapForm.sync_interval_minutes} min="1" max="1440" />
-								min
-							</label>
-						</div>
-
-						{#if imapAvailableFolders.length > 0}
-							<div class="form-field">
-								<span class="field-label">Pastas monitoradas</span>
-								<div class="imap-folders">
-									{#each imapAvailableFolders as folder}
-										<label class="checkbox-label folder-label">
-											<Checkbox checked={imapSelectedFolders.includes(folder)} onCheckedChange={() => toggleImapFolder(folder)} />
-											{folder}
-										</label>
-									{/each}
-								</div>
-							</div>
-						{:else if imapLoadingFolders}
-							<p class="hint">Carregando pastas…</p>
-						{/if}
-
-						{#if imapMessage}
-							<p class="feedback" class:error={imapError}>{imapMessage}</p>
-						{:else if !imapVerified}
-							<p class="hint">Teste a conexão para salvar a configuração atual.</p>
-						{/if}
-					</div>
-
-					<Dialog.Footer>
-						<Button variant="ghost" onclick={cancelImapEdit}>Cancelar</Button>
-						<Button variant="default" onclick={testImapConnection} disabled={imapTesting || !imapForm.host || !imapForm.username || (!imapHasExistingPassword && !imapForm.password)}>
-							{imapTesting ? 'Testando…' : 'Testar conexão'}
-						</Button>
-						<Button variant="default" onclick={saveImapAccount} disabled={imapSaving || !imapVerified || !imapForm.label || !imapForm.host || !imapForm.username}>
-							{imapSaving ? 'Salvando…' : 'Salvar'}
-						</Button>
-					</Dialog.Footer>
-				</Dialog.Content>
-			</Dialog.Root>
 
 			<div class="settings-tabpanel settings-panel-grid" id="settings-panel-data" role="region" aria-labelledby="settings-nav-data" hidden={activeSettingsTab !== 'data'}>
 			<section class="settings-section">
@@ -2742,104 +2314,6 @@
 		margin: 0;
 	}
 
-	.imap-account-row {
-		display: flex;
-		align-items: center;
-		gap: 8px;
-		padding: 8px 12px;
-		background: var(--color-surface-2);
-		border-radius: var(--radius);
-		margin-bottom: 6px;
-	}
-
-	.imap-status-icon {
-		font-size: 16px;
-		color: var(--color-neutral);
-		flex-shrink: 0;
-	}
-
-	.imap-status-icon.connected {
-		color: var(--color-success);
-	}
-
-	.sync-history {
-		padding: 8px 0 4px 28px;
-	}
-
-	.sync-table {
-		width: 100%;
-		border-collapse: collapse;
-		font-size: 12px;
-	}
-
-	.sync-table th, .sync-table td {
-		text-align: left;
-		padding: 3px 8px;
-		color: var(--color-neutral);
-	}
-
-	.sync-table th {
-		font-weight: 600;
-		color: var(--color-neutral);
-	}
-
-	.sync-table .sync-error {
-		color: var(--color-error);
-		max-width: 300px;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-	}
-
-	.imap-account-info {
-		flex: 1;
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
-		min-width: 0;
-	}
-
-	.imap-account-label {
-		font-size: 13px;
-		color: var(--color-neutral-active);
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
-	}
-
-	.imap-account-host {
-		font-size: 11px;
-		color: var(--color-neutral);
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
-	}
-
-	.form-field {
-		display: flex;
-		flex-direction: column;
-		gap: 4px;
-	}
-
-	.form-grid {
-		display: flex;
-		gap: 10px;
-	}
-
-	.imap-options-row {
-		flex-wrap: wrap;
-		gap: 12px;
-	}
-
-	.checkbox-label {
-		display: flex;
-		align-items: center;
-		gap: 6px;
-		font-size: 13px;
-		color: var(--color-neutral);
-		cursor: pointer;
-	}
-
 	:global([data-slot="input"].interval-input) {
 		flex: none;
 		width: 52px;
@@ -2864,19 +2338,6 @@
 
 	.retention-helper {
 		min-height: 1.4em;
-	}
-
-	.imap-folders {
-		display: flex;
-		flex-direction: column;
-		gap: 4px;
-		max-height: 160px;
-		overflow-y: auto;
-		padding: 6px 0;
-	}
-
-	.folder-label {
-		font-size: 12px;
 	}
 
 	.claude-instructions {
@@ -2939,14 +2400,6 @@
 		font-size: 12px;
 		color: var(--color-neutral);
 		line-height: 1.5;
-	}
-
-	.imap-form-body {
-		display: flex;
-		flex-direction: column;
-		gap: 12px;
-		overflow-y: auto;
-		max-height: 60vh;
 	}
 
 	.openai-catalog-status {

@@ -15,6 +15,7 @@
   import BackgroundActivityToast from '#lib/components/BackgroundActivityToast.svelte';
   import AppHeader from '#lib/components/AppHeader.svelte';
   import { appState } from '#lib/appState.svelte';
+  import { activityPanelOpen, activityCount } from '#lib/stores/activityPanel';
   import { openEntity } from '#lib/blackboard';
   import { getCurrentWindow } from '@tauri-apps/api/window';
 
@@ -405,6 +406,17 @@
   }
 
   let automationUpdates = $derived.by(groupAutomationUpdates);
+  $effect(() => {
+    activityCount.set(
+      Number(!!whatsappActivity)
+      + Number(recalcToast?.status === 'running')
+      + automationUpdates.filter(update => automationUpdateStatus(update) === 'running').length
+      + Number(retentionRunning)
+      + Number(startupMaintenanceStatus?.phase === 'running')
+      + imapSyncs.filter(item => item.status === 'running').length
+      + imapExtractions.filter(item => item.status === 'running').length
+    );
+  });
 
   function automationUpdateStatus(update: AutomationUpdate): AutomationRun['status'] {
     if (update.runs.some(run => run.status === 'failed')) return 'failed';
@@ -728,7 +740,7 @@
   let unlistenWhatsAppActivityHolder: (() => void) | undefined;
 </script>
 
-<div class="app-shell">
+<div class="app-shell" class:activity-open={$activityPanelOpen}>
   <AppHeader />
   <main class="app-main">
     {@render children()}
@@ -737,8 +749,17 @@
 
 <GlobalModal />
 
-{#if whatsappActivity || recalcToast || automationUpdates.length > 0 || retentionRunning || startupToast || taskNotifications.length > 0 || widgetOperationErrors.length > 0 || imapSyncs.length > 0 || imapExtractions.length > 0}
-  <div class="toast-stack">
+{#if whatsappActivity || recalcToast || automationUpdates.length > 0 || retentionRunning || startupToast || taskNotifications.length > 0 || widgetOperationErrors.length > 0 || imapSyncs.length > 0 || imapExtractions.length > 0 || $activityPanelOpen}
+  <aside class="toast-stack" class:activity-hidden={!$activityPanelOpen} aria-label="Atividades" inert={!$activityPanelOpen}>
+    <div class="activity-panel-heading">
+      <strong>Atividades</strong>
+      <Button variant="ghost" size="icon" aria-label="Fechar atividades" onclick={() => activityPanelOpen.set(false)}>
+        <span class="material-symbols-outlined">close</span>
+      </Button>
+    </div>
+    {#if $activityCount === 0}
+      <span class="activity-empty">Nenhuma atividade em execução.</span>
+    {/if}
     {#if whatsappActivity}
       <BackgroundActivityToast title={whatsappActivity.conversation} activity={whatsappActivity.activity} />
     {/if}
@@ -955,7 +976,7 @@
         {/if}
       </div>
     {/each}
-  </div>
+  </aside>
 {/if}
 
 <style>
@@ -986,17 +1007,25 @@
   .toast-stack {
     position: fixed;
     bottom: auto;
-    left: var(--space-4);
-    top: calc(var(--app-header-height) + var(--space-3));
+    right: 0;
+    top: var(--app-header-height);
+    bottom: 0;
     display: flex;
     flex-direction: column;
     gap: var(--space-2);
-    width: min(var(--size-toast-max-width), calc(100vw - var(--space-6)));
+    width: min(var(--size-toast-max-width), 45vw);
     max-height: min(var(--size-toast-stack-max-height), calc(100dvh - var(--app-header-height) - var(--space-8)));
     overflow-y: auto;
     padding: var(--space-1);
     z-index: var(--z-toast);
+    background: var(--color-surface-1);
+    border: 1px solid var(--color-hud-line-subtle);
   }
+
+  .app-shell.activity-open { padding-right: min(var(--size-toast-max-width), 45vw); box-sizing: border-box; }
+  .toast-stack.activity-hidden { display: none; }
+  .activity-panel-heading { display: flex; align-items: center; justify-content: space-between; padding: var(--space-2); }
+  .activity-empty { padding: var(--space-3); color: var(--text-secondary); }
 
   .automation-toast {
     position: relative;

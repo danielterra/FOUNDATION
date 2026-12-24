@@ -318,6 +318,8 @@ pub fn run() {
             commands::settings__set_history_retention_days,
             commands::settings__get_chat_panel_visibility,
             commands::settings__set_chat_panel_visibility,
+            commands::settings__list_widget_shortcuts,
+            commands::settings__set_widget_shortcut,
             commands::recover_database,
             commands::datasync__run,
             commands::datasync__list_sources,

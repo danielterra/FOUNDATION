@@ -7,6 +7,7 @@
   import { Button } from '#lib/components/ui/button';
   import { appState } from '#lib/appState.svelte';
 
+  let { expanded = false }: { expanded?: boolean } = $props();
   let pendingCount = $state(0);
   const entitySub = createEntitySubscription((event) => {
     if (event.type !== 'updated') return;
@@ -44,10 +45,10 @@
 </script>
 
 <div class="bell-wrapper">
-  <Button variant="ghost" size="icon"
+  <Button variant="ghost" class="rail-action" aria-label="Notificações"
     title={pendingCount > 0 ? `${pendingCount} notificação(ões) pendente(s)` : 'Histórico de notificações'}
     onclick={openNotificationCenter}
-  ><span class="material-symbols-outlined">notifications</span></Button>
+  ><span class="material-symbols-outlined">notifications</span>{#if expanded}<span>Notificações</span>{/if}</Button>
   {#if pendingCount > 0}
     <span class="bell-badge">{pendingCount > 99 ? '99+' : pendingCount}</span>
   {/if}
@@ -57,12 +58,13 @@
   .bell-wrapper {
     position: relative;
     display: inline-flex;
+    width: 100%;
   }
 
   .bell-badge {
     position: absolute;
     top: -2px;
-    right: -2px;
+    left: 27px;
     min-width: 16px;
     height: 16px;
     padding: 0 4px;

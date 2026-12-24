@@ -1,84 +1,128 @@
-<script>
+<script lang="ts">
+  import { onMount } from 'svelte';
   import { Button } from '#lib/components/ui/button';
-  import ConversationBar from '#lib/components/ConversationBar.svelte';
+  import NotificationBell from './NotificationBell.svelte';
+  import { openWidgetOnActiveBlackboard } from '#lib/blackboard';
+  import { loadWidgetShortcuts, widgetShortcuts } from '#lib/widgetShortcuts';
+  import { activityCount, activityPanelOpen } from '#lib/stores/activityPanel';
 
-  // @story foundation:UserStory_1793817924820
-  // @ac foundation:AcceptanceCriterion_1793817855321
-  // @ac foundation:AcceptanceCriterion_1793817916349
   let {
-    conversations = $bindable([]),
-    activeBoardConversationIri = null,
+    expanded = $bindable(false),
     chatConfigured = false,
-    onSelectConversation,
-    onSelectDefault,
-    onCreateConversation,
-    onDeleteConversation,
-    onRefreshConversations,
-    conversationsLoading = false,
+    chatOpen = false,
+    initialized = false,
+    onChat,
     onSearch,
+    onAiHistory,
+    onSettings
+  }: {
+    expanded?: boolean;
+    chatConfigured?: boolean;
+    chatOpen?: boolean;
+    initialized?: boolean;
+    onChat: () => void;
+    onSearch: () => void;
+    onAiHistory: () => void;
+    onSettings: () => void;
   } = $props();
 
-  let open = $state(false);
+  let shortcutError = $state('');
 
-  function close() {
-    open = false;
-  }
+  onMount(() => {
+    void loadWidgetShortcuts().catch(error => { shortcutError = String(error); });
+  });
 
-  function invokeAndClose(action, ...args) {
-    close();
-    action?.(...args);
-  }
-
-  function handleKeydown(event) {
-    if (event.key === 'Escape') close();
+  async function openShortcut(item: { entityId: string; widgetType: string }) {
+    shortcutError = '';
+    try {
+      await openWidgetOnActiveBlackboard(item.entityId, item.widgetType);
+    } catch (error) {
+      shortcutError = String(error);
+    }
   }
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
-
-<div class="navigation-menu">
-  <Button variant="ghost" size="icon" title="Abrir navegação" aria-label="Abrir navegação" aria-expanded={open} aria-controls="home-navigation-panel" onclick={() => open = !open}>
-    <span class="material-symbols-outlined">menu</span>
+<!-- @story foundation:UserStory_1797331355354 -->
+<!-- @ac foundation:AcceptanceCriterion_1797331343599 -->
+<!-- @ac foundation:AcceptanceCriterion_1797331343633 -->
+<!-- @bug foundation:Bug_1797526386584 -->
+<!-- @ac foundation:AcceptanceCriterion_1797526326302 -->
+<!-- @ac foundation:AcceptanceCriterion_1797526326354 -->
+<!-- @ac foundation:AcceptanceCriterion_1797526326374 -->
+<nav class="navigation-rail" class:expanded aria-label="Navegação principal">
+  <Button variant="ghost" class="rail-action" title={expanded ? 'Recolher menu' : 'Expandir menu'} aria-label={expanded ? 'Recolher menu' : 'Expandir menu'} aria-expanded={expanded} onclick={() => expanded = !expanded}>
+    <span class="material-symbols-outlined">{expanded ? 'left_panel_close' : 'left_panel_open'}</span>
+    {#if expanded}<span>Foundation</span>{/if}
   </Button>
-  {#if open}
-    <button class="navigation-backdrop" aria-label="Fechar navegação" onclick={close}></button>
-    <nav id="home-navigation-panel" class="navigation-panel" aria-label="Navegação principal">
-      <div class="navigation-heading">
-        <span>Navegação</span>
-        <Button variant="ghost" size="icon" title="Fechar menu" aria-label="Fechar menu" onclick={close}><span class="material-symbols-outlined">close</span></Button>
-      </div>
-      <div class="navigation-actions">
-        <Button variant="ghost" class="navigation-action" onclick={() => invokeAndClose(onSearch)}><span class="material-symbols-outlined">search</span>Buscar</Button>
-        <Button variant="ghost" class="navigation-action" onclick={() => { close(); window.dispatchEvent(new CustomEvent('foundation:show-open-widgets-sidebar')); }}><span class="material-symbols-outlined">widgets</span>Widgets abertos</Button>
-      </div>
-      {#if chatConfigured}
-        <section class="navigation-conversations" aria-label="Conversas">
-          <div class="navigation-heading conversation-heading"><span>Conversas</span></div>
-          <ConversationBar
-            bind:conversations
-            {activeBoardConversationIri}
-            onSwitch={(iri) => invokeAndClose(onSelectConversation, iri)}
-            onSelectDefault={() => invokeAndClose(onSelectDefault)}
-            onDelete={onDeleteConversation}
-            onCreate={(subject) => invokeAndClose(onCreateConversation, subject)}
-            onRefresh={onRefreshConversations}
-            {conversationsLoading}
-          />
-        </section>
-      {/if}
-    </nav>
+  <Button variant="ghost" class="rail-action" title="Buscar" aria-label="Buscar" onclick={onSearch}>
+    <span class="material-symbols-outlined">search</span>{#if expanded}<span>Buscar</span>{/if}
+  </Button>
+  <Button variant="ghost" class="rail-action" title="Widgets abertos" aria-label="Widgets abertos" onclick={() => window.dispatchEvent(new CustomEvent('foundation:show-open-widgets-sidebar'))}>
+    <span class="material-symbols-outlined">widgets</span>{#if expanded}<span>Widgets abertos</span>{/if}
+  </Button>
+  {#if chatConfigured}
+    <Button variant="ghost" class="rail-action" title={chatOpen ? 'Ocultar chat' : 'Mostrar chat'} aria-label={chatOpen ? 'Ocultar chat' : 'Mostrar chat'} aria-expanded={chatOpen} onclick={onChat}>
+      <span class="material-symbols-outlined">forum</span>{#if expanded}<span>NOVA</span>{/if}
+    </Button>
   {/if}
-</div>
+  <Button variant="ghost" class="rail-action" title="Consumo de IA" aria-label="Consumo de IA" onclick={onAiHistory}>
+    <span class="material-symbols-outlined">payments</span>{#if expanded}<span>Consumo de IA</span>{/if}
+  </Button>
+  {#if initialized}<NotificationBell {expanded} />{/if}
+  <Button variant="ghost" class="rail-action activity-action" title="Atividades" aria-label={`Atividades, ${$activityCount} em execução`} aria-expanded={$activityPanelOpen} onclick={() => activityPanelOpen.update(open => !open)}>
+    <span class="material-symbols-outlined">pending_actions</span>
+    <span class="activity-count">{$activityCount}</span>
+    {#if expanded}<span>Atividades</span>{/if}
+  </Button>
+  <Button variant="ghost" class="rail-action" title="Configurações" aria-label="Configurações" onclick={onSettings}>
+    <span class="material-symbols-outlined">settings</span>{#if expanded}<span>Configurações</span>{/if}
+  </Button>
+  {#if $widgetShortcuts.length}
+    <div class="rail-divider" aria-label="Fixados">{#if expanded}<span>Fixados</span>{/if}</div>
+    {#each $widgetShortcuts as shortcut (shortcut.iri)}
+      <Button variant="ghost" class="rail-action" title={shortcut.label} aria-label={shortcut.label} onclick={() => openShortcut(shortcut)}>
+        <span class="material-symbols-outlined">keep</span>{#if expanded}<span>{shortcut.label}</span>{/if}
+      </Button>
+    {/each}
+  {/if}
+  {#if shortcutError && expanded}<p role="alert">{shortcutError}</p>{/if}
+</nav>
 
 <style>
-  .navigation-menu { display: contents; }
-  .navigation-backdrop { position: fixed; inset: var(--app-header-height, 36px) 0 0; z-index: calc(var(--z-widget-max) + 2); border: 0; background: color-mix(in srgb, var(--color-black) 24%, transparent); }
-  .navigation-panel { position: fixed; z-index: calc(var(--z-widget-max) + 3); inset: var(--app-header-height, 36px) auto 0 0; display: flex; flex-direction: column; width: min(22rem, calc(100vw - var(--spacing-widget-inset))); padding: var(--spacing-widget-inset); gap: var(--spacing-inline-related); overflow: visible; background: var(--color-surface-1); border-right: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); box-shadow: 0 16px 40px color-mix(in srgb, var(--color-black) 70%, transparent); }
-  .navigation-heading { display: flex; justify-content: space-between; align-items: center; min-height: var(--size-touch-target); color: var(--text-primary); font-size: var(--type-label); }
-  .conversation-heading { margin-block-start: var(--spacing-section); border-top: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); padding-top: var(--spacing-inline-related); }
-  .navigation-actions { display: grid; gap: var(--spacing-inline-tight); }
-  :global([data-slot="button"].navigation-action) { justify-content: flex-start; min-width: 0; width: 100%; gap: var(--spacing-control-internal); text-align: left; }
-  :global(.navigation-action .material-symbols-outlined) { flex: 0 0 auto; color: var(--color-action); }
-  .navigation-conversations :global(.conversation-bar) { width: 100%; max-width: none; padding: 0; }
-  .navigation-conversations :global(.conversation-dropdown) { right: 0; }
+  .navigation-rail {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    flex: 0 0 var(--navigation-rail-width, 48px);
+    width: var(--navigation-rail-width, 48px);
+    overflow-x: hidden;
+    overflow-y: auto;
+    background: var(--color-surface-1);
+    border-right: 1px solid var(--color-hud-line-subtle);
+    z-index: 201;
+  }
+  .navigation-rail.expanded { flex-basis: 15rem; width: 15rem; }
+  :global([data-slot="button"].rail-action) {
+    min-height: 42px;
+    width: 100%;
+    flex-shrink: 0;
+    justify-content: flex-start;
+    gap: var(--spacing-control-internal);
+    padding: 0 12px;
+    border-radius: 0;
+    text-align: left;
+  }
+  :global(.rail-action .material-symbols-outlined) { flex-shrink: 0; color: var(--color-action); }
+  :global(.activity-action) { position: relative; }
+  .activity-count {
+    position: absolute;
+    top: 2px;
+    left: 27px;
+    padding: 0 3px;
+    border-radius: var(--radius);
+    background: var(--destructive);
+    color: var(--destructive-foreground);
+    font-size: 10px;
+  }
+  .rail-divider { margin: var(--space-2) 0; border-top: 1px solid var(--color-hud-line-subtle); }
 </style>

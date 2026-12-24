@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 
-type ActiveBlackboardEntityOpener = (entityIri: string) => Promise<void>;
+type ActiveBlackboardEntityOpener = (entityIri: string, widgetType?: string) => Promise<void>;
 
 let activeBlackboardEntityOpener: ActiveBlackboardEntityOpener | null = null;
 
@@ -29,4 +29,11 @@ export async function openEntity(entityIri: string, conversationId?: string | nu
     position: null,
     conversationId: conversationId ?? null,
   });
+}
+
+export async function openWidgetOnActiveBlackboard(entityIri: string, widgetType: string): Promise<void> {
+  if (!activeBlackboardEntityOpener) {
+    throw new Error('A lousa ainda não está pronta.');
+  }
+  await activeBlackboardEntityOpener(entityIri, widgetType);
 }
