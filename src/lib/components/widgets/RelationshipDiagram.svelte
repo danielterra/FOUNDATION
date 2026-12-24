@@ -45,16 +45,16 @@
     if (!source) { svg = ''; return; }
     void (async () => {
       try {
-        mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'base', themeVariables: {
+        mermaid.initialize({ startOnLoad: false, securityLevel: 'strict' });
+        const id = `relationship-${Math.random().toString(36).slice(2)}-${revision}-${++sequence}`;
+        const rendered = await mermaid.render(id, source, { config: { theme: 'base', themeVariables: {
           background: color('--color-surface-1'),
           primaryColor: color('--color-surface-2'),
           primaryTextColor: color('--color-white'),
           primaryBorderColor: color('--color-interactive'),
           lineColor: color('--color-neutral-secondary'),
           fontFamily: getComputedStyle(document.documentElement).getPropertyValue('--font-family-app').trim(),
-        } });
-        const id = `relationship-${Math.random().toString(36).slice(2)}-${revision}-${++sequence}`;
-        const rendered = await mermaid.render(id, source);
+        } } });
         if (!current) return;
         const svgDocument = new DOMParser().parseFromString(rendered.svg, 'image/svg+xml');
         const element = svgDocument.documentElement;

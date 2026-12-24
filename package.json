@@ -58,7 +58,7 @@
     "dompurify": "^3.5.0",
     "marked": "^18.3.0",
     "material-symbols": "^0.49.0",
-    "mermaid": "^12.3.0",
+    "mermaid": "^13.0.0",
     "moment": "^2.30.1",
     "posthog-js": "^1.454.2",
     "qrcode": "^1.5.4",
@@ -71,7 +71,8 @@
   "devDependencies": {
     "@rdfjs/parser-n3": "^2.1.0",
     "@sveltejs/adapter-static": "^4.0.1",
-    "@sveltejs/kit": "^3.4.0",
+    "@sveltejs/kit": "^3.7.0",
+    "@sveltejs/ts-content-mapper": "^0.2.2",
     "@sveltejs/vite-plugin-svelte": "^7.3.2",
     "@tauri-apps/cli": "^2",
     "@types/node": "^26.6.7",
@@ -80,7 +81,7 @@
     "svelte": "^5.57.2",
     "svelte-check": "^4.0.0",
     "tauri-plugin-dev-invoke-api": "0.3.1",
-    "typescript": "^6.0.3",
+    "typescript": "^7.1.2",
     "vite": "^8.3.4"
   }
 }

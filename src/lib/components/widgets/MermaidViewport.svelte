@@ -106,9 +106,9 @@
     } else {
       void (async () => {
         try {
-          mermaid.initialize({ startOnLoad: false, theme: 'base', securityLevel: 'strict', themeVariables: themeVariables() });
+          mermaid.initialize({ startOnLoad: false, securityLevel: 'strict' });
           const renderId = `mermaid-${id.replace(/[^a-zA-Z0-9_-]/g, '_')}_${revision}_${++renderCount}`;
-          const { svg } = await mermaid.render(renderId, text);
+          const { svg } = await mermaid.render(renderId, text, { config: { theme: 'base', themeVariables: themeVariables() } });
           if (!current) return;
           mountSvg(target, svg);
           onError?.(null);
