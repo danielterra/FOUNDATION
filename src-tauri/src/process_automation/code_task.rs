@@ -397,7 +397,7 @@ fn rhai_to_json(value: rhai::Dynamic) -> String {
     serde_json::to_string(&dynamic_to_json_value(value)).unwrap_or_else(|_| "null".to_string())
 }
 
-fn register_rhai_json_helpers(engine: &mut rhai::Engine) {
+pub(crate) fn register_rhai_json_helpers(engine: &mut rhai::Engine) {
     // Rhai's standard map `to_json` formatter uses Debug escaping, which can
     // emit Rust-style `\\u{...}` sequences. Register concrete overloads so
     // map/array values use serde_json instead of that built-in formatter.
@@ -410,7 +410,7 @@ fn register_rhai_json_helpers(engine: &mut rhai::Engine) {
     });
 }
 
-fn json_value_to_dynamic(v: serde_json::Value) -> rhai::Dynamic {
+pub(crate) fn json_value_to_dynamic(v: serde_json::Value) -> rhai::Dynamic {
     match v {
         serde_json::Value::Null => rhai::Dynamic::UNIT,
         serde_json::Value::Bool(b) => rhai::Dynamic::from(b),

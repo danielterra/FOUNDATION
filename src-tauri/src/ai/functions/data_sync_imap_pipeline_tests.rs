@@ -353,3 +353,94 @@ async fn stored_entities(
         .await
         .expect("read raw transformation state")
 }
+
+#[tokio::test]
+async fn packaged_imap_code_task_creates_shared_conversation_and_message() {
+    use crate::process_automation::code_task::{json_value_to_dynamic, register_rhai_json_helpers};
+    let (_dir, _path, executor) = temp_executor().await;
+    executor.write(|conn| {
+        crate::owl::assert_raw_triples_with_tx(conn, &[
+            crate::owl::Triple::new("foundation:ThisUser", "rdf:type", crate::owl::Object::Iri("foundation:Person".into())),
+        ], "test").map_err(|e| e.to_string())?;
+        crate::core_ontology::semantic_catalog::sync_schema(conn)?;
+        crate::core_ontology::semantic_catalog::sync(conn).map_err(|e| e.to_string())?;
+        crate::core_ontology::shared_conversation::sync_schema(conn)?;
+        Ok(String::new())
+    }).await.expect("install shared conversation schema");
+    let source = configure_data_source(&executor, "synthetic-script-account", 1).await;
+    let payload = serde_json::json!({
+        "message_id": "<fixture@example.test>", "conversation_key": "fixture",
+        "from": "sender@example.test", "to": ["synthetic-user"],
+        "subject": "Fixture", "body": "Hello", "body_html": "<p>Hello</p>",
+        "date": "2026-12-24T12:00:00Z", "attachments": [], "in_reply_to": []
+    }).to_string();
+    let raw = crate::data_sync::staging::stage_structured_event(&executor, StructuredEventInput {
+        data_source_iri: &source, structured_payload: payload,
+        external_id: Some("fixture".into()), revision: None, source_ref: "fixture".into(),
+    }).await.expect("stage fixture");
+    let runtime = tokio::runtime::Handle::current();
+    let executor_for_script = executor.clone();
+    let raw_for_script = raw.clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = runtime.block_on(executor_for_script.read({
+            let raw = raw_for_script.clone();
+            move |conn| crate::owl::get_literal_property(conn, "foundation:automation_CodeTask_1797970164301", "foundation:script")
+                .map_err(|e| e.to_string())?.ok_or_else(|| format!("Missing script for {raw}"))
+        })).expect("read packaged CodeTask");
+        let mut engine = rhai::Engine::new();
+        register_rhai_json_helpers(&mut engine);
+        engine.register_fn("parse_json", |value: rhai::ImmutableString| {
+            json_value_to_dynamic(serde_json::from_str(value.as_str()).unwrap_or_default())
+        });
+        let raw_ctx = raw_for_script.clone();
+        engine.register_fn("ctx_get", move |key: rhai::ImmutableString| {
+            if key == "inputIRIs" { raw_ctx.clone() } else { "foundation:fixture-control".into() }
+        });
+        let db = executor_for_script.clone();
+        let rt = runtime.clone();
+        engine.register_fn("owl_get_one", move |iri: rhai::ImmutableString, prop: rhai::ImmutableString| {
+            let (iri, prop) = (iri.to_string(), prop.to_string());
+            rt.block_on(db.read(move |conn| {
+                let value = crate::owl::get_literal_property(conn, &iri, &prop).map_err(|e| e.to_string())?;
+                if value.is_some() { Ok(value.unwrap()) }
+                else { Ok(crate::owl::get_iri_property(conn, &iri, &prop).map_err(|e| e.to_string())?.unwrap_or_default()) }
+            })).unwrap_or_default()
+        });
+        let db = executor_for_script.clone();
+        let rt = runtime.clone();
+        engine.register_fn("owl_set_property", move |iri: rhai::ImmutableString, prop: rhai::ImmutableString, value: rhai::ImmutableString| {
+            let (iri, prop, value) = (iri.to_string(), prop.to_string(), value.to_string());
+            let result = rt.block_on(db.write(move |conn| {
+                crate::owl::replace_all_property_literals(conn, &iri, &prop, &[&value], "test").map_err(|e| e.to_string())?;
+                Ok(String::new())
+            }));
+            serde_json::json!({"success": result.is_ok()}).to_string()
+        });
+        engine.register_fn("datasync_entity_iri", |ns: rhai::ImmutableString, class: rhai::ImmutableString, id: rhai::ImmutableString| {
+            crate::core_ontology::data_sync::build_deterministic_iri(ns.as_str(), class.as_str(), id.as_str())
+        });
+        let db = executor_for_script.clone();
+        engine.register_fn("mcp", move |tool: rhai::ImmutableString, args: rhai::ImmutableString| {
+            let args: serde_json::Value = serde_json::from_str(args.as_str()).unwrap();
+            let tool = tool.to_string();
+            let result = runtime.block_on(db.write(move |conn| {
+                let result = match tool.as_str() {
+                    "datasync_lookup_sync_target" => super::datasync_lookup_sync_target(conn, &args),
+                    "datasync_upsert_item" => {
+                        let entities = parse_datasync_upsert_entities(&args)?;
+                        let written = write_datasync_entities(conn, args["data_source_iri"].as_str().unwrap(), args["raw_record_iri"].as_str().unwrap(), &entities, false);
+                        super::tool_result(written.map(|_| serde_json::json!({"written": true})))
+                    }
+                    _ => return Err(format!("Unexpected tool {tool}")),
+                };
+                Ok(serde_json::json!({"success": result.success, "result": result.result, "error": result.error}).to_string())
+            }));
+            result.expect("execute Data Sync tool")
+        });
+        engine.eval::<String>(&conn).expect("execute packaged IMAP CodeTask");
+    }).await.expect("join CodeTask");
+    let (links, status, _) = stored_entities(&executor, &raw).await;
+    assert!(links.iter().any(|iri| iri.contains("Message")));
+    assert!(links.iter().any(|iri| iri.contains("Conversation")));
+    assert_eq!(status.as_deref(), Some("foundation:Pending"));
+}

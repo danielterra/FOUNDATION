@@ -7,6 +7,7 @@ pub mod data_sync;
 pub mod entity_kind;
 pub mod file_protection;
 pub mod ingestion;
+pub mod imap_transform_contract;
 pub mod inspector_property_order;
 pub mod materialization;
 pub mod property_configuration;

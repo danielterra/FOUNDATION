@@ -1789,22 +1789,6 @@ pub async fn widget_blackboard__get_widgets(
     offset: Option<i64>,
     executor: State<'_, DbExecutor>,
 ) -> Result<Vec<Widget>, String> {
-    let hub_exists = {
-        let board = blackboard_id.clone();
-        executor
-            .read(move |conn| existing_whatsapp_hub(conn, &board))
-            .await?
-    };
-    if !hub_exists {
-        let board_for_ensure = blackboard_id.clone();
-        executor
-            .write(move |conn| {
-                ensure_whatsapp_hub_widget(conn, &board_for_ensure)?;
-                Ok("ensured".to_string())
-            })
-            .await?;
-    }
-
     executor
         .read(move |conn| {
             // bounded-por-natureza; keyset-tx não agrega (não é append-no-topo)

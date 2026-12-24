@@ -589,7 +589,7 @@
 				input: {
 					dataSourceIri: savedEmailDataSourceIri,
 					sourceKey: emailVerificationSourceKey,
-					label: selectedEmailProvider?.label ?? 'E-mail',
+					label: `E-mail — ${emailUsername.trim()} (IMAP)`,
 					provider: 'imap',
 					providerConfig: {
 						host: emailHost,

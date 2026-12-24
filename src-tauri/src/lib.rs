@@ -184,6 +184,8 @@ pub fn run() {
             commands::whatsapp__regenerate_qr,
             commands::whatsapp__disconnect,
             commands::whatsapp__send_text,
+            commands::whatsapp__send_shared_text,
+            commands::whatsapp__has_shared_route,
             commands::whatsapp__cancel_connect_attempt,
             commands::setup__check,
             commands::setup__get_startup_maintenance_status,

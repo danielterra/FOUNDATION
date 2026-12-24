@@ -22,6 +22,10 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
 
     crate::owl::with_transaction(conn, |conn| {
         for (iri, label, comment, domain, range, kind) in [
+            ("foundation:outgoingRequestId", "Outgoing Request ID", "Identifies a local outgoing message request.", "foundation:Message", "xsd:string", PropertyType::DatatypeProperty),
+            ("foundation:outgoingTransportId", "Outgoing Transport ID", "The message identifier assigned by the transport.", "foundation:Message", "xsd:string", PropertyType::DatatypeProperty),
+            ("foundation:outgoingTransportState", "Outgoing Transport State", "The state of the outgoing transport attempt.", "foundation:Message", "xsd:string", PropertyType::DatatypeProperty),
+            ("foundation:widgetTypeId", "Widget Type ID", "Identifies the widget type.", "foundation:JsonRenderSpec", "xsd:string", PropertyType::DatatypeProperty),
             (DIRECT_PEER, "Direct Conversation Peer", "The confirmed other participant of a direct conversation.", CONVERSATION_CLASS, "foundation:AgentCapacity", PropertyType::ObjectProperty),
             ("foundation:messageDataSource", "Message Data Source", "The account-specific DataSource that supplied this message.", "foundation:Message", "foundation:DataSource", PropertyType::ObjectProperty),
             ("foundation:messageHtmlContent", "Message HTML Content", "The original formatted HTML body of a message, when provided by its source.", "foundation:Message", "xsd:string", PropertyType::DatatypeProperty),
@@ -43,8 +47,59 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
                 .assert(conn, kind, &label, comment.as_deref(), &domain_refs, Some(range), None, "shared_conversation_schema")
                 .map_err(|error| format!("Shared conversation property {iri}: {error}"))?;
         }
-        ensure_conversation_widgets(conn)
+        ensure_conversation_widgets(conn)?;
+        // Data Sync requires an explicit allowed status for each created class.
+        // Keep any other statuses configured for the shared classes.
+        for (class, status) in [
+            ("foundation:EmailAddress", "foundation:Status_1773183515321"),
+            ("foundation:Person", "foundation:Status_1797789231006"),
+            (CONVERSATION_CLASS, "foundation:Status_1773183515321"),
+            ("foundation:ConversationThread", "foundation:Status_1773183515321"),
+        ] {
+            let mut allowed = crate::owl::get_all_iri_properties(conn, class, "foundation:allowedStatus")
+                .map_err(|error| error.to_string())?;
+            if !allowed.iter().any(|value| value == status) {
+                allowed.push(status.into());
+                let refs = allowed.iter().map(String::as_str).collect::<Vec<_>>();
+                crate::owl::replace_all_property_iris(conn, class, "foundation:allowedStatus", &refs, "shared_conversation_schema")
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(())
     })
+}
+
+/// Resolve the exact WhatsApp route recorded by Data Sync for a conversation.
+/// Reject ambiguous routes instead of choosing an account implicitly.
+pub(crate) fn whatsapp_route(conn: &Connection, conversation: &str) -> Result<Option<(String, String)>, String> {
+    if !is_instance_of(conn, conversation, CONVERSATION_CLASS) {
+        return Ok(None);
+    }
+    let snapshot = crate::owl::current_snapshot_tx(conn)?;
+    let mut routes = Vec::new();
+    let mut cursor = None;
+    loop {
+      let records = crate::owl::get_backlinks_page(conn, conversation, "foundation:mapsToThing",
+          Some("foundation:SyncRecord"), cursor, 100, snapshot)?;
+      if records.is_empty() { break; }
+      cursor = records.last().map(|(iri, tx)| (*tx, iri.clone()));
+      for (record, _) in records {
+        let Some(source) = get_iri_property(conn, &record, "foundation:belongsToDataSource").map_err(|e| e.to_string())? else { continue };
+        if crate::owl::get_literal_property(conn, &source, "foundation:integratedLibraryProvider").map_err(|e| e.to_string())?.as_deref() != Some("whatsapp") { continue; }
+        let Some(external) = crate::owl::get_literal_property(conn, &record, "foundation:externalId").map_err(|e| e.to_string())? else { continue };
+        let prefix = format!("conversation|{}|", hex::encode(Sha256::digest(source.as_bytes())));
+        if let Some(chat) = external.strip_prefix(&prefix).filter(|chat| !chat.is_empty() && !chat.ends_with("@broadcast")) {
+            routes.push((source, chat.to_string()));
+        }
+      }
+    }
+    routes.sort();
+    routes.dedup();
+    match routes.as_slice() {
+        [] => Ok(None),
+        [route] => Ok(Some(route.clone())),
+        _ => Err("The conversation has multiple WhatsApp routes".into()),
+    }
 }
 
 fn ensure_conversation_widgets(conn: &mut Connection) -> Result<(), String> {
@@ -310,7 +365,7 @@ mod tests {
     use crate::owl::{Class, ClassType, Property, PropertyType};
     use std::sync::{Arc, Barrier};
 
-    const ACTIVE_STATUS: &str = "test:ActiveStatus";
+    const ACTIVE_STATUS: &str = "foundation:Status_1773183515321";
 
     #[test]
     fn shared_widgets_install_without_replacing_existing_specs() {
@@ -354,7 +409,24 @@ mod tests {
 
     #[test]
     fn shared_schema_installs_and_reuses_message_properties() {
-        let mut conn = setup_test_db();
+        let mut conn = configured_test_db();
+        Class::new("foundation:JsonRenderSpec").assert(&mut conn, ClassType::OwlClass,
+            "Json Render Spec", "circle", Some("owl:Thing"), "test").unwrap();
+        Property::new("foundation:sentAt").assert(&mut conn, PropertyType::DatatypeProperty,
+            "Sent at", None, &["foundation:Message"], Some("xsd:dateTime"), None, "test").unwrap();
+        for (iri, kind, range) in [
+            ("foundation:rendersEntity", PropertyType::ObjectProperty, "owl:Thing"),
+            ("foundation:usesComponentContract", PropertyType::ObjectProperty, "owl:Thing"),
+            ("foundation:specSource", PropertyType::DatatypeProperty, "xsd:string"),
+            ("foundation:defaultWidgetType", PropertyType::DatatypeProperty, "xsd:string"),
+            ("foundation:defaultWidgetSpec", PropertyType::ObjectProperty, "owl:Thing"),
+        ] {
+            Property::new(iri).assert(&mut conn, kind, iri, None, &["owl:Thing"], Some(range), None, "test").unwrap();
+        }
+        for pin in ["Information_v1", "Records_v3", "Transcription_v8"] {
+            Individual::new(&format!("foundation:SemanticComponentDefinition_{pin}"))
+                .assert_without_icon(&mut conn, "owl:Thing", pin, "test").unwrap();
+        }
         sync_schema(&mut conn).unwrap();
         sync_schema(&mut conn).unwrap();
         for (iri, kind, domain, range) in [
@@ -373,6 +445,8 @@ mod tests {
         for (iri, label, parent) in [
             ("foundation:AgentCapacity", "Agent capacity", "owl:Thing"),
             (PERSON_CLASS, "Person", "foundation:AgentCapacity"),
+            ("foundation:EmailAddress", "Email address", "owl:Thing"),
+            ("foundation:Message", "Shared message", "owl:Thing"),
             (CONVERSATION_CLASS, "Conversation", "owl:Thing"),
             ("foundation:Status", "Status", "owl:Thing"),
             ("test:Message", "Message", "owl:Thing"),
@@ -389,6 +463,7 @@ mod tests {
                 .unwrap();
         }
         for (iri, label, domains, range) in [
+            ("rdf:type", "type", vec!["rdfs:Resource"], "rdfs:Class"),
             (
                 "foundation:allowedStatus",
                 "Allowed status",

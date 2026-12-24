@@ -12,6 +12,10 @@ fn startup_schema_pass(conn: &mut Connection) -> Result<(), String> {
     crate::core_ontology::semantic_catalog::sync_legacy_specs(conn)?;
     crate::core_ontology::ingestion::sync_schema(conn)?;
     crate::core_ontology::data_sync::sync_schema(conn)?;
+    crate::core_ontology::imap_transform_contract::sync(conn)?;
+    crate::core_ontology::shared_conversation::sync_schema(conn)?;
+    crate::core_ontology::widget_shortcuts::sync_schema(conn)?;
+    crate::core_ontology::widget_shortcuts::initialize_conversation_shortcut(conn)?;
     crate::core_ontology::file_protection::sync_schema(conn)?;
     crate::core_ontology::whatsapp::sync_schema(conn)?;
     crate::commands::widget::migrate_widget_width_roles(conn)?;

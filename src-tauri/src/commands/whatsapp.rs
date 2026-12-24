@@ -30,6 +30,7 @@ use crate::whatsapp_store::{
 };
 use futures_util::StreamExt;
 use serde::Serialize;
+use sha2::Digest;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -5825,7 +5826,7 @@ pub(crate) fn start_outgoing_message_worker<R: tauri::Runtime + 'static>(app: Ap
             .is_some_and(|values| {
                 values
                     .iter()
-                    .any(|value| value.as_str() == Some("foundation:hasStatus"))
+                    .any(|value| matches!(value.as_str(), Some("foundation:hasStatus" | "foundation:outgoingTransportState")))
             })
         {
             return;
@@ -5864,12 +5865,55 @@ pub(crate) fn start_outgoing_message_worker<R: tauri::Runtime + 'static>(app: Ap
     });
 }
 
+async fn process_shared_outgoing_whatsapp_message(
+    service: &WhatsAppService,
+    executor: &DbExecutor,
+    message_iri: &str,
+) -> bool {
+    let iri = message_iri.to_string();
+    let snapshot = executor.read(move |conn| {
+        let state = crate::owl::get_literal_property(conn, &iri, "foundation:outgoingTransportState").map_err(|e| e.to_string())?;
+        let id = crate::owl::get_literal_property(conn, &iri, "foundation:outgoingTransportId").map_err(|e| e.to_string())?;
+        let content = crate::owl::get_literal_property(conn, &iri, "foundation:content").map_err(|e| e.to_string())?;
+        let conversation = crate::owl::get_iri_property(conn, &iri, "foundation:partOfConversation").map_err(|e| e.to_string())?;
+        let route = conversation.as_deref().map(|c| crate::core_ontology::shared_conversation::whatsapp_route(conn, c)).transpose()?.flatten();
+        Ok((state, id, content, route))
+    }).await;
+    let Ok((Some(state), id, content, route)) = snapshot else { return false };
+    if state != "sending" { return true; }
+    let result = async {
+        let (Some(id), Some(content), Some((source, chat))) = (id, content, route) else {
+            return Err("failed");
+        };
+        let client = service.send_client().map_err(|_| "unconfirmed")?;
+        let account = client.pn().and_then(normalized_phone_from_pn_jid).ok_or("unconfirmed")?;
+        if crate::data_sync::source::integrated_library_data_source_iri("whatsapp", &account) != source { return Err("unconfirmed"); }
+        let destination = whatsapp_rust::Jid::from_str(&chat).map_err(|_| "failed")?;
+        let id = whatsapp_rust::MessageId::new(&id).map_err(|_| "failed")?;
+        client.send(whatsapp_rust::SendRequest::new(
+            &destination, whatsapp_rust::waproto::whatsapp::Message::text(content),
+        ).with_options(whatsapp_rust::SendOptions::default().with_message_id(id)))
+            .await.map_err(|_| "unconfirmed")?;
+        Ok::<_, &str>("sent")
+    }.await;
+    let state = result.unwrap_or_else(|state| state).to_string();
+    let iri = message_iri.to_string();
+    let _ = executor.write(move |conn| {
+        crate::owl::replace_all_property_literals(conn, &iri, "foundation:outgoingTransportState", &[&state], "whatsapp_outgoing").map_err(|e| e.to_string())?;
+        Ok(String::new())
+    }).await;
+    true
+}
+
 async fn process_outgoing_whatsapp_message<R: tauri::Runtime>(
     app: &AppHandle<R>,
     service: &WhatsAppService,
     executor: &DbExecutor,
     message_iri: &str,
 ) {
+    if process_shared_outgoing_whatsapp_message(service, executor, message_iri).await {
+        return;
+    }
     let lookup = message_iri.to_string();
     let snapshot = executor
         .read(move |conn| {
@@ -9145,6 +9189,71 @@ pub async fn whatsapp__disconnect(
     let snapshot = service.disconnect(app, executor.inner().clone()).await?;
     serde_json::to_string(&service.reconcile_connection_snapshot(snapshot))
         .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn whatsapp__has_shared_route(conversation_iri: String, executor: State<'_, DbExecutor>) -> Result<bool, String> {
+    executor.read(move |conn| Ok(crate::core_ontology::shared_conversation::whatsapp_route(conn, &conversation_iri)?.is_some())).await
+}
+
+#[tauri::command]
+pub async fn whatsapp__send_shared_text(
+    conversation_iri: String,
+    client_request_id: String,
+    text: String,
+    service: State<'_, WhatsAppService>,
+    executor: State<'_, DbExecutor>,
+) -> Result<String, String> {
+    let text = text.trim().to_string();
+    if text.is_empty() || client_request_id.trim().is_empty() {
+        return Err("Informe a mensagem e o identificador do envio.".into());
+    }
+    let client = service.send_client().map_err(|_| "O WhatsApp não está conectado.")?;
+    let account = client.pn().and_then(normalized_phone_from_pn_jid)
+        .ok_or("Não foi possível identificar a conta conectada.")?;
+    let expected_source = crate::data_sync::source::integrated_library_data_source_iri("whatsapp", &account);
+    let transport_id = client.generate_message_id().to_string();
+    executor.write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
+        crate::owl::with_transaction(conn, |conn| {
+            let route = crate::core_ontology::shared_conversation::whatsapp_route(conn, &conversation_iri)?
+                .ok_or("Esta conversa não tem um destino WhatsApp confirmado.")?;
+            if route.0 != expected_source { return Err("A conversa pertence a outra conta.".into()); }
+            let digest = hex::encode(sha2::Sha256::digest(client_request_id.as_bytes()));
+            let iri = format!("foundation:OutgoingMessage_{digest}");
+            if crate::owl::Individual::exists(conn, &iri).map_err(|e| e.to_string())? {
+                let same = crate::owl::get_iri_property(conn, &iri, "foundation:partOfConversation").map_err(|e| e.to_string())?.as_deref() == Some(conversation_iri.as_str())
+                    && crate::owl::get_literal_property(conn, &iri, "foundation:content").map_err(|e| e.to_string())?.as_deref() == Some(text.as_str());
+                return if same { Ok(iri) } else { Err("Identificador de envio já utilizado.".into()) };
+            }
+            let message = crate::owl::Individual::new(&iri);
+            let label: String = text.chars().take(60).collect();
+            message.assert_without_icon(conn, "foundation:Message", &label, "whatsapp_outgoing").map_err(|e| e.to_string())?;
+            for (property, object) in [
+                ("foundation:hasStatus", crate::owl::Object::Iri("foundation:Pending".into())),
+                ("foundation:sender", crate::owl::Object::Iri("foundation:ThisUser".into())),
+                ("foundation:partOfConversation", crate::owl::Object::Iri(conversation_iri.clone())),
+                ("foundation:messageDataSource", crate::owl::Object::Iri(expected_source)),
+                ("foundation:sentAt", crate::owl::Object::DateTime(chrono::Utc::now().to_rfc3339())),
+                ("foundation:content", crate::owl::Object::Literal { value: text, datatype: Some("xsd:string".into()), language: None }),
+                ("foundation:messageType", crate::owl::Object::Literal { value: "text".into(), datatype: Some("xsd:string".into()), language: None }),
+                ("foundation:outgoingRequestId", crate::owl::Object::Literal { value: client_request_id, datatype: Some("xsd:string".into()), language: None }),
+                ("foundation:outgoingTransportId", crate::owl::Object::Literal { value: transport_id, datatype: Some("xsd:string".into()), language: None }),
+                ("foundation:outgoingTransportState", crate::owl::Object::Literal { value: "sending".into(), datatype: Some("xsd:string".into()), language: None }),
+            ] {
+                message.add_property(conn, property, vec![object], "whatsapp_outgoing").map_err(|e| e.to_string())?;
+            }
+            // The incoming echo uses the same Data Sync identity as the send.
+            // Record that mapping before the transport can receive the message.
+            let namespace = crate::owl::get_literal_property(conn, &route.0, "foundation:syncNamespace")
+                .map_err(|e| e.to_string())?.ok_or("O namespace da fonte está ausente.")?;
+            let transport_id = crate::owl::get_literal_property(conn, &iri, "foundation:outgoingTransportId")
+                .map_err(|e| e.to_string())?.ok_or("O identificador de envio está ausente.")?;
+            let external_id = format!("message|{}|{}|{}|whatsapp-account|true",
+                hex::encode(sha2::Sha256::digest(route.0.as_bytes())), route.1, transport_id);
+            crate::core_ontology::data_sync::upsert_sync_record(conn, &route.0, &namespace, &external_id, &iri)?;
+            Ok(iri)
+        })
+    }).await
 }
 
 #[tauri::command]

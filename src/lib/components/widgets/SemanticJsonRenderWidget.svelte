@@ -135,7 +135,8 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalesce
   }
   let identityTargetIri = '';
   let discoveredWhatsAppConversation = $state(false);
-  let isWhatsAppConversation = $derived(isWhatsAppConversationWidget || discoveredWhatsAppConversation);
+  let sharedWhatsAppConversation = $state(false);
+  let isWhatsAppConversation = $derived(isWhatsAppConversationWidget || discoveredWhatsAppConversation || sharedWhatsAppConversation);
   function startOptimisticOutgoingMessage(message: OptimisticOutgoingMessage) {
     optimisticOutgoingMessages = [...optimisticOutgoingMessages.filter((item) => item.requestId !== message.requestId), message];
   }
@@ -154,7 +155,7 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalesce
     const conversationIri = sourceEntityIri || entityId;
     startOptimisticOutgoingMessage({ requestId: clientRequestId, conversationIri, text, state: 'saving' });
     try {
-      const messageIri = await invoke<string>('whatsapp__send_text', { conversationIri, clientRequestId, text });
+      const messageIri = await invoke<string>(sharedWhatsAppConversation ? 'whatsapp__send_shared_text' : 'whatsapp__send_text', { conversationIri, clientRequestId, text });
       if (!messageIri?.trim()) throw new Error('A mensagem não retornou uma identidade persistida.');
       await tick();
       persistOptimisticOutgoingMessage(clientRequestId, messageIri);
@@ -807,6 +808,12 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalesce
       }
       label = (specTemplateIri ? targetEntity.label : templateEntity.label) || 'Interface semântica';
       discoveredWhatsAppConversation = jsonProperties(targetEntity).some((property) => property.property === 'foundation:whatsappConversationKey');
+      sharedWhatsAppConversation = false;
+      if (!discoveredWhatsAppConversation && targetEntityIri && jsonProperties(targetEntity).some((property) => property.property === 'foundation:hasParticipant')) {
+        const sharedRoute = await readLoadData<boolean>(generation, 'whatsapp__has_shared_route', { conversationIri: targetEntityIri }, 'shared-whatsapp-route');
+        if (!specLoadController.isCurrent(generation)) return;
+        sharedWhatsAppConversation = sharedRoute;
+      }
       const conversationKey = jsonProperties(targetEntity).find((property) => property.property === 'foundation:whatsappConversationKey')?.value ?? '';
       const nextGroupContext = isWhatsAppConversation && conversationKey.endsWith('@g.us') ? targetEntityIri : '';
       if (nextGroupContext !== groupContextIri) {
@@ -816,7 +823,7 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalesce
         groupMemberNames = {};
         refreshObservedMembers();
       }
-      const nextIdentityTarget = isWhatsAppConversation ? targetEntityIri : '';
+      const nextIdentityTarget = discoveredWhatsAppConversation || isWhatsAppConversationWidget ? targetEntityIri : '';
       if (nextIdentityTarget !== identityTargetIri) {
         identityTargetIri = nextIdentityTarget;
         conversationIdentity = undefined;
@@ -838,7 +845,7 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalesce
         errorMessage = 'A especificação salva não contém JSON válido.';
         return;
       }
-      const compatibleSpec = isWhatsAppConversation ? addWhatsAppDeliveryProjection(parsed) : parsed;
+      const compatibleSpec = discoveredWhatsAppConversation || isWhatsAppConversationWidget ? addWhatsAppDeliveryProjection(parsed) : parsed;
       const validation = validateSemanticSpec(compatibleSpec);
       if (validation.success === false) {
         console.error('[SemanticJsonRenderWidget] Invalid semantic specification:', {
@@ -952,6 +959,7 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalesce
     spec = null;
     sourceEntityIri = '';
     discoveredWhatsAppConversation = false;
+    sharedWhatsAppConversation = false;
     templateEntityIri = '';
     sourceSnapshotTx = 0;
     templateSnapshotTx = 0;

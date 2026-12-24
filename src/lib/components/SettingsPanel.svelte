@@ -1,6 +1,9 @@
 <script>
 	import { onDestroy, untrack } from 'svelte';
 	import { invoke } from '@tauri-apps/api/core';
+	import { listen } from '@tauri-apps/api/event';
+	import { onMount } from 'svelte';
+	import QRCode from 'qrcode';
 	import { Button } from '#lib/components/ui/button';
 	import * as Dialog from '#lib/components/ui/dialog';
 	import { Input } from '#lib/components/ui/input';
@@ -25,6 +28,45 @@
 		{ id: 'advanced', panelId: 'settings-panel-advanced', label: 'Avançado', icon: 'tune' },
 	];
 	let activeSettingsTab = $state('ai');
+	let whatsappConnection = $state({});
+	let whatsappQr = $state('');
+	let whatsappError = $state('');
+	let whatsappBusy = $state(false);
+	let whatsappRevision = 0;
+	async function applyWhatsAppConnection(raw) {
+		const value = typeof raw === 'string' ? JSON.parse(raw) : raw;
+		const revision = ++whatsappRevision;
+		whatsappConnection = value;
+		whatsappQr = '';
+		if (value.qrCode) {
+			const image = await QRCode.toDataURL(value.qrCode, { margin: 2, width: 280 });
+			if (revision === whatsappRevision) whatsappQr = image;
+		}
+	}
+	async function whatsappAction(command) {
+		whatsappBusy = true;
+		whatsappError = '';
+		try { await applyWhatsAppConnection(await invoke(command)); }
+		catch (error) { whatsappError = String(error); }
+		finally { whatsappBusy = false; }
+	}
+	onMount(() => {
+		let active = true;
+		let unlisten;
+		void (async () => {
+			try {
+				const stop = await listen<unknown>('whatsapp:status', event => {
+					if (active) void applyWhatsAppConnection(event.payload).catch(error => { whatsappError = String(error); });
+				});
+				if (!active) { stop(); return; }
+				unlisten = stop;
+				const revision = whatsappRevision;
+				const snapshot = await invoke('whatsapp__get_connection_snapshot');
+				if (active && revision === whatsappRevision) await applyWhatsAppConnection(snapshot);
+			} catch (error) { if (active) whatsappError = String(error); }
+		})();
+		return () => { active = false; unlisten?.(); };
+	});
 
 	// --- AI Configuration (Provedor + Chave de API + Modelo) ---
 	let services = $state([]);
@@ -1551,13 +1593,23 @@
 					<span class="material-symbols-outlined" aria-hidden="true">forum</span>
 					WhatsApp
 				</h3>
-			<p class="hint">Conecte sua conta e acompanhe a importação pelo widget WhatsApp da lousa.</p>
+			<p class="hint">Conecte sua conta. As conversas ficam no widget Conversas.</p>
 			<div class="field-row">
-				<Button variant="default" onclick={onClose}>
-					<span class="material-symbols-outlined" aria-hidden="true">dashboard</span>
-					Voltar à lousa
-				</Button>
+				{#if whatsappConnection.state === 'connected'}
+					<span>Conectado{whatsappConnection.phoneNumber ? ' · ' + whatsappConnection.phoneNumber : ''}</span>
+					<Button variant="outline" disabled={whatsappBusy} onclick={() => whatsappAction('whatsapp__disconnect')}>Desconectar</Button>
+				{:else if ['connecting', 'reconnecting', 'awaiting_qr'].includes(whatsappConnection.state ?? '')}
+					<Button variant="outline" disabled={whatsappBusy} onclick={() => whatsappAction('whatsapp__cancel_connect_attempt')}>Cancelar conexão</Button>
+				{:else}
+					<Button variant="default" disabled={whatsappBusy} onclick={() => whatsappAction('whatsapp__connect')}>Conectar WhatsApp</Button>
+				{/if}
 			</div>
+			{#if whatsappQr}
+				<p class="hint">No celular, abra Aparelhos conectados e leia o código.</p>
+				<img src={whatsappQr} alt="Código para conectar WhatsApp" width="280" height="280" />
+				<Button variant="outline" disabled={whatsappBusy} onclick={() => whatsappAction('whatsapp__regenerate_qr')}>Gerar outro código</Button>
+			{/if}
+			{#if whatsappError}<p class="feedback error" role="alert">{whatsappError}</p>{/if}
 			</section>
 			<section class="settings-section">
 				<h3 class="section-title">

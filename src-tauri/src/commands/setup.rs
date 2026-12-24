@@ -723,6 +723,7 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
         .write(|conn| {
             crate::core_ontology::ingestion::sync_schema(conn)?;
             crate::core_ontology::data_sync::sync_schema(conn)?;
+            crate::core_ontology::imap_transform_contract::sync(conn)?;
             crate::core_ontology::shared_conversation::sync_schema(conn)?;
             crate::core_ontology::file_protection::sync_schema(conn)?;
             crate::core_ontology::whatsapp::sync_schema(conn)?;
