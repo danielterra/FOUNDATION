@@ -146,7 +146,11 @@ pub fn set_pinned(
                 .ok_or("Widget shortcut type is not available")?;
             // Semantic widgets render an entity through its default specification.
             // Their registry type describes the specification, not the rendered entity.
-            let supports_entity = if widget_type == "semantic_json_render" {
+            let supports_entity = if definition.supported_class == "owl:Thing"
+                || owl::is_instance_of(conn, entity, &definition.supported_class)
+            {
+                true
+            } else if widget_type == "semantic_json_render" {
                 crate::commands::widget::resolve_widget_spec_template(conn, entity, widget_type)
                     .is_some_and(|spec| {
                         owl::is_instance_of(conn, &spec, "foundation:JsonRenderSpec")
@@ -155,10 +159,7 @@ pub fn set_pinned(
                                     target == entity || owl::is_instance_of(conn, entity, &target)
                                 })
                     })
-            } else {
-                definition.supported_class == "owl:Thing"
-                    || owl::is_instance_of(conn, entity, &definition.supported_class)
-            };
+            } else { false };
             if !supports_entity {
                 return Err("Widget shortcut type does not support this entity".into());
             }
@@ -234,6 +235,8 @@ mod tests {
         assert_eq!(shortcut.entity_id, "test:inbox");
         assert_eq!(list(&conn, "test:owner").unwrap().len(), 1);
         assert!(set_pinned(&mut conn, "test:owner", "test:other", "semantic_json_render", true).is_err());
+        assert!(set_pinned(&mut conn, "test:owner", "test:spec", "semantic_json_render", true).unwrap().is_some());
+        set_pinned(&mut conn, "test:owner", "test:spec", "semantic_json_render", false).unwrap();
         set_pinned(&mut conn, "test:owner", "test:inbox", "semantic_json_render", false).unwrap();
         assert!(list(&conn, "test:owner").unwrap().is_empty());
     }
