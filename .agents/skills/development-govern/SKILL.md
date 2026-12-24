@@ -1,0 +1,43 @@
+---
+name: development-govern
+description: "Verify Foundation execution scope, implementation status, evidence, and delivery."
+---
+
+# Development governance
+
+NOVA owns product discovery, product scope, and UX planning. Codex owns software architecture, implementation, and independent technical validation.
+
+## Before execution
+
+- Read the Feature, every in-scope User Story, all linked Acceptance Criteria (ACs), dependencies, and the approved Feature plan through Foundation MCP. Follow pagination.
+- Check each record's status and approved scope. Do not infer a Feature status from a child.
+- Return missing or conflicting product scope and UX decisions to NOVA or the user. Do not silently change the product contract.
+- For UI work, fetch and inspect the exact approved Feature SVG. Compare it with the assigned ACs. Report mismatches before implementation.
+- Use the existing approved UX while a new revision is under review. Backend-only work does not wait on unrelated UX review.
+- For changed user outcomes, use the live pending-change lifecycle. For removal without replacement, use the live pending-removal lifecycle. Preserve unaffected criteria and history.
+- Do not add credential encryption, an encrypted vault, or a credential-store migration without explicit approval. Keep `foundation:AcceptanceCriterion_1780781149543` rejected unless the user changes that decision.
+
+## Execution and evidence
+
+- Set only the active story or bug and assigned criteria to their applicable implementation states. Read back every status write.
+- The coder sets assigned ACs to `foundation:Status_1796152263544` at start and `foundation:Status_1796152263613` after implementation and required checks. Record evidence and read back each change.
+- Keep the User Story `foundation:InProgress` during implementation and validation. The primary agent records independent AC validation through `foundation:hasValidationEvidence`.
+- Set an AC to Completed only after observed validation. Use Rejected for a confirmed failure and Blocked for an external blocker. Set a User Story to Completed only when all in-scope ACs pass.
+- Read back the Feature, affected stories, all linked ACs, and evidence before handoff. Report partial or inconsistent writes.
+- Validate the main user-visible outcome with a focused smoke check or targeted test. Add depth for data integrity, security, migration, persistence, and observed failures.
+- For UI work, the coder inspects the built app before handoff. The primary agent checks the main visual AC in the integrated browser, never Safari.
+- After validation, use `code-deliver` for an approved Bug or User Story package. Merges into `main`, pull-request merges, and deployment require an explicit user command.
+
+## Refactors and defects
+
+- For an implementation-only refactor, preserve Feature, User Story, and AC scope and statuses. Track the approved work in `foundation:SoftwareRefactoring`. Validate the preserved behavior and record evidence.
+- For uncertain refactor scope, perform evidence-only discovery before production edits. Escalate a behavior change to NOVA or the user.
+- Register a broken accepted behavior as a Bug. Link it to the affected story and violated criteria. Use the approved scope for a quick fix when it covers the correction.
+- For the V22 campaign, check each report against its contract. Link Bugs to `foundation:Project_1797081541083` through `foundation:bugQueueProject`. Link new or revised stories and criteria through `foundation:relatedTo`. Read back links.
+- Distinguish implementation checks, delivery, and runtime validation. Do not call a Bug complete based only on a patch, build, or unit test.
+
+## Scope and ownership
+
+- Product-flow Features and User Stories use `foundation:implementationScope=CORE`. Treat product ownership as a separate field. Route tenant configuration to ontology, automation, or widget workflows.
+- Foundation CORE serves developers through reusable contracts. Foundation Desktop serves its users and their agents. Preserve cross-product dependencies and source links.
+- Use the live ontology as the source of intended product behavior. Report any mismatch between the contract and observed code. Do not rewrite requirements to make code pass.

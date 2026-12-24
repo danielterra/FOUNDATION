@@ -126,13 +126,16 @@ function ensureStarted() {
 
 const listenerLifecycle = createListenerLifecycle(() => {
   const listenerPromises: Promise<UnlistenFn>[] = [];
-  listenerPromises.push(listen<{ entityId?: string; changedPredicates?: string[]; tx?: number }>(
-    'entity-updated',
-    (e) =>
-      dispatch('updated', e.payload?.entityId, {
-        changedPredicates: e.payload?.changedPredicates,
-        tx: e.payload?.tx,
-      }),
+  listenerPromises.push(listen<{ events?: Array<{ entityId?: string; changedPredicates?: string[]; tx?: number }> }>(
+    'entity-updated-batch',
+    (e) => {
+      for (const update of e.payload?.events ?? []) {
+        dispatch('updated', update.entityId, {
+          changedPredicates: update.changedPredicates,
+          tx: update.tx,
+        });
+      }
+    },
   ));
   listenerPromises.push(listen<{ entityId?: string; tx?: number }>('entity-referenced', (e) =>
     dispatch('referenced', e.payload?.entityId, { tx: e.payload?.tx }),

@@ -5,15 +5,15 @@ description: Remove an explicitly identified Foundation User Story's implemented
 
 # Remove a User Story implementation
 
-Before removal and after validation, apply the mandatory Feature → User Story → complete AC state consistency check in `.agents/skills/product-govern/SKILL.md`. Distinguish removal of a user outcome from replacing its implementation: use the removal lifecycle only when the approved outcome is actually being removed; keep retained outcomes in the change lifecycle until their replacement is validated.
+Before removal and after validation, apply the mandatory Feature → User Story → complete AC state consistency check in `.agents/skills/development-govern/SKILL.md`. Distinguish removal of a user outcome from replacing its implementation: use the removal lifecycle only when the approved outcome is actually being removed; keep retained outcomes in the change lifecycle until their replacement is validated.
 
-The primary agent owns product records, assignment, and final validation. Read `.agents/skills/product-govern/SKILL.md` and applicable skills linked from `AGENTS.md`. Work in the current checkout; preserve concurrent changes.
+The primary agent owns product records, assignment, and final validation. Read `.agents/skills/development-govern/SKILL.md` and applicable skills linked from `AGENTS.md`. Work in the current checkout; preserve concurrent changes.
 
 ## Scope and discovery
 
 1. Resolve the User Story and parent Feature in Foundation MCP. Read all linked ACs, dependencies, dependents, plans, and existing source links, including paginated relations. Confirm the behavior the user asked to remove and record the removal request in the story changelog. Preserve the User Story, ACs, and history; this skill does not retract ontology records or delete user data.
 2. Use `.agents/skills/architecture-plan/SKILL.md` and `.agents/skills/frontend-design/SKILL.md` to trace implementation callers, shared behavior, affected interactions, and data or migration effects. Identify what must be removed, what must stay, and how to verify absence and preserved behavior. Escalate a material product, data, security, or migration decision to the primary agent; do not broaden the requested removal.
-3. The primary agent resolves the approved Feature plan records by IRI and records the proposed removals and covered story/AC scope. Continue to use the existing IRIs for affected contracts. Resolve the applicable removal status in the ontology and read back every transition. If a required removal status is unavailable, report the missing ontology setup to the primary agent rather than inventing an IRI. Apply the project approval gates in `.agents/skills/product-govern/SKILL.md`.
+3. The primary agent resolves the approved Feature plan records by IRI and records the proposed removals and covered story/AC scope. Continue to use the existing IRIs for affected contracts. Resolve the applicable removal status in the ontology and read back every transition. If a required removal status is unavailable, report the missing ontology setup to the primary agent rather than inventing an IRI. Apply the project approval gates in `.agents/skills/development-govern/SKILL.md`.
 
 ## Implementation and validation
 

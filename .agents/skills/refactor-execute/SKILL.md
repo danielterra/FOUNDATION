@@ -5,7 +5,7 @@ description: Execute an approved Foundation SoftwareRefactoring slice through on
 
 # Execute Software Refactoring
 
-Use the mandatory state consistency check in `.agents/skills/product-govern/SKILL.md` before starting and after validation. Behavior-preserving refactors change only the refactoring lifecycle; if expected user behavior changes or is removed, stop that portion and move it through the approved Feature/User Story/AC lifecycle instead.
+Use the mandatory state consistency check in `.agents/skills/development-govern/SKILL.md` before starting and after validation. Behavior-preserving refactors change only the refactoring lifecycle; if expected user behavior changes or is removed, stop that portion and move it through the approved Feature/User Story/AC lifecycle instead.
 
 Use this skill only for approved `foundation:SoftwareRefactoring` records in a Foundation Project. Planning or an implementation request with unclear scope must first use `$refactor-plan`.
 
@@ -14,7 +14,7 @@ Use this skill only for approved `foundation:SoftwareRefactoring` records in a F
 1. Resolve the Project and approved refactoring records through Foundation MCP. Read each `refactoringPlan`, linked User Story and complete AC set, source files, dependencies, ADRs, status, and approval history. Follow pagination.
 2. Confirm every assigned record is `Aprovado`, its story links and source scope are clear, and its plan preserves existing product behavior. Do not alter Feature, User Story, or AC scope or statuses to track refactoring work. If implementation reveals a behavior gap or unclear unlinked infrastructure slice, stop that portion and report evidence to the primary agent before expanding the plan.
 3. Select one explicitly approved delivery set. Assign the complete set once to one coder subagent.
-   Include `.agents/skills/fullstack-implement/SKILL.md`, `.agents/skills/product-govern/SKILL.md`, and `.agents/skills/ontology-model/SKILL.md`.
+   Include `.agents/skills/fullstack-implement/SKILL.md`, `.agents/skills/development-govern/SKILL.md`, and `.agents/skills/ontology-model/SKILL.md`.
    Include applicable frontend and backend skills, linked stories and ACs, source ownership, ADRs, and approved plan IRIs.
    Do not split a cross-layer slice.
 
@@ -25,7 +25,7 @@ Use this skill only for approved `foundation:SoftwareRefactoring` records in a F
    The coder reports evidence and concrete blockers. The primary agent owns terminal outcomes and reads back each transition.
    Set `Concluído` only after independent validation. Set `Bloqueado` only for a concrete external blocker.
    Set `Cancelado` only after an explicit decision to stop the approved scope.
-   Follow `.agents/skills/product-govern.md`.
+   Follow `.agents/skills/development-govern/SKILL.md`.
 2. Require focused checks for changed contracts and risk. Revalidate the existing linked ACs most directly affected by the refactor; add depth for data, persistence, security, migration, or recovery risks. For UI changes, require the coder to inspect the built app in the integrated browser and report observed behavior. Do not change ACs to make implementation pass.
 3. The coder hands the complete slice directly to the primary agent with changed paths, source inventory and links, implementation details, checks, AC-level evidence, visual observations where applicable, limitations, and reproducible validation steps. After implementation checks, append evidence to the refactoring record's changelog and read back the result; leave final refactor closure to primary review.
 4. The primary agent reviews the handoff, performs focused independent validation against linked ACs, reconciles affected `SoftwareSourceFile` records, and updates validation evidence and refactoring status. Mark a record `Concluído` only after validation passes; use `Bloqueado` only for a concrete external blocker. If a product requirement proves incomplete or must change, obtain the user's decision instead of editing approved scope inside execution.
@@ -34,7 +34,7 @@ Use this skill only for approved `foundation:SoftwareRefactoring` records in a F
 ## References
 
 - Follow `.agents/skills/fullstack-implement/SKILL.md` and its applicable frontend/backend technical skills for implementation and checks.
-- Follow `.agents/skills/product-govern/SKILL.md` and `.agents/skills/ontology-model/SKILL.md` for validation evidence, source reconciliation, and ontology status ownership.
+- Follow `.agents/skills/development-govern/SKILL.md` and `.agents/skills/ontology-model/SKILL.md` for validation evidence, source reconciliation, and ontology status ownership.
 - Follow `.agents/skills/architecture-plan/SKILL.md` for material contract, compatibility, or migration decisions.
 
 Respond to the user in Portuguese. Keep technical handoffs and ontology records in English.

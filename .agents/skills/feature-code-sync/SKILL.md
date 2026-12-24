@@ -5,9 +5,9 @@ description: "Reconcile implemented Foundation behavior and production source ch
 
 # Sync Software Feature with Code
 
-Use `.agents/skills/product-scope/SKILL.md`, `.agents/skills/product-govern/SKILL.md`, and `.agents/skills/ontology-model/SKILL.md`. The primary agent owns ontology writes and final product decisions. Use the current repository and revision for each input. For a recent-commit audit, use the last verified revision and the requested commit endpoint in each repository.
+Use `.agents/skills/development-govern/SKILL.md` and `.agents/skills/ontology-model/SKILL.md`. NOVA owns product scope. Codex reconciles technical evidence and reports product gaps. Use the current repository and revision for each input. For a recent-commit audit, use the last verified revision and the requested commit endpoint in each repository.
 
-For every product record changed during reconciliation, apply the mandatory state consistency check in `.agents/skills/product-govern/SKILL.md`. Read back the full affected Feature → User Story → AC slice after writes; report partial or unverified updates instead of declaring the graph synchronized.
+For every product record changed during reconciliation, apply the mandatory state consistency check in `.agents/skills/development-govern/SKILL.md`. Read back the full affected Feature → User Story → AC slice after writes; report partial or unverified updates instead of declaring the graph synchronized.
 
 1. Resolve affected Features and their current `foundation:partOfProduct` links from the request and changed behavior via Foundation MCP. Read the Feature, complete current story/AC scope, approvals, source records, and typed UX/architecture records. Follow pagination. Preserve concurrent graph edits.
 2. Inspect each Foundation-authored production file changed by the selected commits, plus runtime/build inputs. Distinguish dependency source from Foundation product code:

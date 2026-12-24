@@ -7,7 +7,7 @@ description: "Configure ontology-backed runtime prompts, model-base prompts, and
 
 Use before changing runtime prompts, tool contracts, or configuration. Also use `.agents/skills/ontology-model/SKILL.md` when ontology concepts or schemas are involved.
 
-When runtime configuration implements or changes a Foundation Feature/User Story, follow `.agents/skills/product-govern/SKILL.md` for linked AC implementation states, approval gates, and primary-agent final status/evidence. Configuration or runtime state is not a substitute for product-record status.
+When runtime configuration implements or changes a Foundation Feature/User Story, follow `.agents/skills/development-govern/SKILL.md` for linked AC implementation states, approval gates, and primary-agent final status/evidence. Configuration or runtime state is not a substitute for product-record status.
 
 ## Prompt and tool configuration
 - ALWAYS update ontology-backed agent properties through `replace_property_values`; changes take effect immediately.

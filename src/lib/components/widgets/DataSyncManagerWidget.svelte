@@ -3,7 +3,7 @@
   // @ac foundation:AcceptanceCriterion_1780782437511
   // @ac foundation:AcceptanceCriterion_1780782437548
   // @ac foundation:AcceptanceCriterion_1780782437582
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import WidgetContainer from './WidgetContainer.svelte';
   import { createEntitySubscription } from '#lib/realtime/subscriptions';
@@ -29,10 +29,11 @@
     iri: string;
     label: string;
     status: string;
-    is_connected: boolean;
+    is_connected: boolean | null;
     last_connection_error: string | null;
     sync_direction: string | null;
     transport_kind: string | null;
+    sync_namespace: string | null;
     sync_schedule: string | null;
     counts: SourceCounts;
   }
@@ -59,6 +60,7 @@
     'foundation:lastConnectionError',
     'foundation:syncDirection',
     'foundation:transportKind',
+    'foundation:syncNamespace',
     'foundation:syncSchedule',
     'foundation:dataSourceRawRecordCount',
     'foundation:dataSourcePendingRawRecordCount',
@@ -80,7 +82,7 @@
   }
 
   function resolveStatus(source: DataSource): StatusDisplay {
-    if (!source.is_connected) {
+    if (source.is_connected === false) {
       return { label: 'Com problema', colorClass: 'status-error', icon: 'warning' };
     }
     if (source.status === STATUS_ACTIVE)  return { label: 'Conectado',  colorClass: 'status-ok',      icon: 'check_circle' };
@@ -96,6 +98,16 @@
     return 'Sincronização';
   }
 
+  function resolveSourceType(source: DataSource): string {
+    if (source.transport_kind === 'http') return 'HTTP';
+    if (source.transport_kind === 'integrated_library') {
+      if (source.sync_namespace?.startsWith('imap_')) return 'IMAP';
+      if (source.sync_namespace?.startsWith('whatsapp_')) return 'WhatsApp';
+      return 'Biblioteca integrada';
+    }
+    return source.transport_kind ?? 'Tipo desconhecido';
+  }
+
   const countFormatter = new Intl.NumberFormat();
   function formatCount(value: number | null): string {
     return value === null ? 'Calculando…' : countFormatter.format(value);
@@ -106,7 +118,9 @@
   let source    = $state<DataSource | null>(null);
   let loading   = $state(true);
   let loadError = $state<string | null>(null);
+  let refreshError = $state<string | null>(null);
   let loadGeneration = 0;
+  let needsInitialReplay = true;
 
   // ── Realtime ──────────────────────────────────────────────────────────────
 
@@ -126,7 +140,15 @@
   async function loadSource() {
     const generation = ++loadGeneration;
     const iri = entityId;
-    loading = true;
+    const refreshingVisibleSource = !!iri && source?.iri === iri;
+    if (!refreshingVisibleSource) {
+      source = null;
+      loading = true;
+      loadError = null;
+      refreshError = null;
+    } else {
+      refreshError = null;
+    }
     if (!iri) {
       source = null;
       loadError = 'Este widget precisa estar vinculado a um Data Source.';
@@ -144,14 +166,16 @@
       const read = (propertyIri: string) => snapshot.properties
         .find((property) => property.propertyIri === propertyIri)?.items[0];
       const literal = (propertyIri: string) => read(propertyIri)?.value ?? null;
+      const connectedValue = literal('foundation:isConnected');
       source = {
         iri,
         label: literal('rdfs:label') ?? iri,
         status: literal('foundation:hasStatus') ?? '',
-        is_connected: literal('foundation:isConnected') === 'true',
+        is_connected: connectedValue === null ? null : connectedValue === 'true',
         last_connection_error: literal('foundation:lastConnectionError'),
         sync_direction: literal('foundation:syncDirection'),
         transport_kind: literal('foundation:transportKind'),
+        sync_namespace: literal('foundation:syncNamespace'),
         sync_schedule: literal('foundation:syncSchedule'),
         counts: {
           total: parseCount(literal('foundation:dataSourceRawRecordCount')),
@@ -162,12 +186,21 @@
         },
       };
       loadError = null;
+      refreshError = null;
       loading   = false;
       entitySub.setSinceTx(snapshot.snapshotTx);
-      entitySub.replayMissed();
+      if (needsInitialReplay) {
+        needsInitialReplay = false;
+        entitySub.replayMissed();
+      }
     } catch (err) {
       if (generation !== loadGeneration) return;
-      loadError = String(err) || 'Não foi possível carregar este Data Source.';
+      const message = String(err) || 'Não foi possível carregar este Data Source.';
+      if (source?.iri === iri) {
+        refreshError = `Não foi possível atualizar agora: ${message}`;
+      } else {
+        loadError = message;
+      }
       loading   = false;
     }
   }
@@ -178,7 +211,11 @@
     return Number.isFinite(count) ? count : null;
   }
 
-  $effect(() => { void entityId; loadSource(); });
+  $effect(() => {
+    void entityId;
+    needsInitialReplay = true;
+    untrack(() => loadSource());
+  });
 
   // ── Fechar widget ─────────────────────────────────────────────────────────
 
@@ -201,12 +238,12 @@
   onClose={closeWidget}
 >
   <div class="sync-content">
-    {#if loading}
+    {#if loading && !source}
       <div class="state-center">
         <span class="material-symbols-outlined spinning">progress_activity</span>
         <span class="state-label">Carregando Data Source…</span>
       </div>
-    {:else if loadError}
+    {:else if loadError && !source}
       <div class="state-center state-error">
         <span class="material-symbols-outlined">error</span>
         <span class="state-label">{loadError}</span>
@@ -223,6 +260,7 @@
               <div class="source-meta">
                 <span class="source-name">{source.label}</span>
                 <div class="pills">
+                  <span class="pill pill-neutral">{resolveSourceType(source)}</span>
                   <span class="pill pill-{display.colorClass}">
                     <span class="material-symbols-outlined pill-icon">{display.icon}</span>
                     {display.label}
@@ -251,6 +289,9 @@
             <!-- Erro de conexão quando presente -->
             {#if source.last_connection_error}
               <p class="connection-error">{source.last_connection_error}</p>
+            {/if}
+            {#if refreshError}
+              <p class="refresh-error" role="status">{refreshError}</p>
             {/if}
 
       </div>
@@ -296,6 +337,12 @@
     font-size: 13px;
     text-align: center;
     line-height: 1.5;
+  }
+
+  .refresh-error {
+    color: var(--color-warning);
+    font-size: 12px;
+    margin: 0;
   }
 
   /* ── Data Source ── */

@@ -7,7 +7,7 @@ description: Inspect, validate, and execute existing Foundation automations, inc
 
 Use `get_automation` to inspect the complete graph before changing or running it. Use `describe_class` for the current schemas and `describe_individual` for the automation, its timer, control instances, and execution records as needed. Check the live status options and required properties; do not infer that a configured, active, or paused automation has actually run.
 
-For a Foundation product delivery, use `.agents/skills/product-govern/SKILL.md` for linked Feature/User Story/AC status ownership and readback. Automation and execution-record statuses follow their own live schemas and do not establish product completion.
+For a Foundation product delivery, use `.agents/skills/development-govern/SKILL.md` for linked Feature/User Story/AC status ownership and readback. Automation and execution-record statuses follow their own live schemas and do not establish product completion.
 
 ## Before execution
 

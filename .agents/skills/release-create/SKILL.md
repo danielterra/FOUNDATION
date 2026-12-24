@@ -21,7 +21,7 @@ When Desktop has no linked release records, use the verified published or tagged
 
 ### Step 0 — Product status integrity gate
 
-Before changing release files, run `$product-integrity-audit` for Foundation Desktop (`foundation:SoftwareProduct_1780673643997`). If the release changes the Core pin or ships affected Core capability or seed changes, audit that applicable Foundation CORE slice (`foundation:FoundationProduct`) at the Core revision that Desktop will use. Compare to the previous release's pin where applicable. Stop release preparation while an applicable audit reports a Blocker. Route code or criteria drift through `$feature-code-sync`, planning through `$feature-plan`, and incomplete validation through the primary agent. Resolve scope questions explicitly and retain the audit reports with the release work notes.
+Before changing release files, run `$product-integrity-audit` for Foundation Desktop (`foundation:SoftwareProduct_1780673643997`). If the release changes the Core pin or ships affected Core capability or seed changes, audit that applicable Foundation CORE slice (`foundation:FoundationProduct`) at the Core revision that Desktop will use. Compare to the previous release's pin where applicable. Stop release preparation while an applicable audit reports a Blocker. Route code or criteria drift through `$feature-code-sync`, product planning through NOVA, and incomplete validation through the primary agent. Resolve scope questions explicitly and retain the audit reports with the release work notes.
 
 ### Step 1 — Determine the next version
 

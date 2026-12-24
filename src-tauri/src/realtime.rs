@@ -65,6 +65,8 @@ struct Subscriptions {
     predicate_capacity_exhausted: bool,
     predicate_broad_mode: bool,
     ring: VecDeque<ReplayEvent>,
+    pending_ui_updates: HashMap<String, ReplayEvent>,
+    ui_update_batch_scheduled: bool,
     internal_creation_signals: HashSet<(String, i64)>,
     internal_creation_order: VecDeque<(String, i64)>,
 }
@@ -77,6 +79,44 @@ struct PredicateSubscriber {
 }
 
 impl SubscriptionRegistry {
+    fn queue_ui_update(&self, event: ReplayEvent) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        guard
+            .pending_ui_updates
+            .entry(event.entity_id.clone())
+            .and_modify(|pending| {
+                pending.tx = pending.tx.max(event.tx);
+                for predicate in &event.changed_predicates {
+                    if !pending.changed_predicates.contains(predicate) {
+                        pending.changed_predicates.push(predicate.clone());
+                    }
+                }
+            })
+            .or_insert(event);
+        if guard.ui_update_batch_scheduled {
+            false
+        } else {
+            guard.ui_update_batch_scheduled = true;
+            true
+        }
+    }
+
+    fn take_ui_updates(&self) -> Vec<ReplayEvent> {
+        self.inner
+            .lock()
+            .map(|mut guard| {
+                guard.ui_update_batch_scheduled = false;
+                let mut updates = std::mem::take(&mut guard.pending_ui_updates)
+                    .into_values()
+                    .collect::<Vec<_>>();
+                updates.sort_by(|a, b| a.entity_id.cmp(&b.entity_id));
+                updates
+            })
+            .unwrap_or_default()
+    }
+
     fn open_predicates(&self, webview: &str, window: &str) -> Result<Option<String>, String> {
         if webview.trim().is_empty() || window.trim().is_empty() {
             return Err("Invalid predicate subscriber".into());
@@ -350,7 +390,7 @@ pub fn emit_entity_updated<R: Runtime>(app: &AppHandle<R>, entity_id: &str) {
     if subscribed(app, entity_id) {
         let payload = serde_json::json!({ "entityId": entity_id });
         if let Some(registry) = app.try_state::<SubscriptionRegistry>() {
-            registry.push_ring(ReplayEvent {
+            let event = ReplayEvent {
                 tx: 0,
                 event_name: "entity-updated".into(),
                 entity_id: entity_id.to_owned(),
@@ -358,18 +398,21 @@ pub fn emit_entity_updated<R: Runtime>(app: &AppHandle<R>, entity_id: &str) {
                 class_iri: None,
                 predicate: None,
                 object_value: None,
-            });
+            };
+            registry.push_ring(event.clone());
+            schedule_ui_update_batch(app, &registry, event);
         }
+        // Keep this event for Rust listeners. The frontend consumes the batch event.
         app.emit("entity-updated", payload).ok();
     }
 }
 
-pub fn emit_entity_updated_with(app: &AppHandle, entity_id: &str, changed_predicates: &[String]) {
+pub fn emit_entity_updated_with<R: Runtime>(app: &AppHandle<R>, entity_id: &str, changed_predicates: &[String]) {
     emit_entity_updated_with_tx(app, entity_id, changed_predicates, 0);
 }
 
-pub fn emit_entity_updated_with_tx(
-    app: &AppHandle,
+pub fn emit_entity_updated_with_tx<R: Runtime>(
+    app: &AppHandle<R>,
     entity_id: &str,
     changed_predicates: &[String],
     tx: i64,
@@ -381,7 +424,7 @@ pub fn emit_entity_updated_with_tx(
             "tx": tx,
         });
         if let Some(registry) = app.try_state::<SubscriptionRegistry>() {
-            registry.push_ring(ReplayEvent {
+            let event = ReplayEvent {
                 tx,
                 event_name: "entity-updated".into(),
                 entity_id: entity_id.to_owned(),
@@ -389,10 +432,50 @@ pub fn emit_entity_updated_with_tx(
                 class_iri: None,
                 predicate: None,
                 object_value: None,
-            });
+            };
+            registry.push_ring(event.clone());
+            schedule_ui_update_batch(app, &registry, event);
         }
+        // Keep this event for Rust listeners. The frontend consumes the batch event.
         app.emit("entity-updated", payload).ok();
     }
+}
+
+const UI_UPDATE_BATCH_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn schedule_ui_update_batch<R: Runtime>(
+    app: &AppHandle<R>,
+    registry: &SubscriptionRegistry,
+    event: ReplayEvent,
+) {
+    if !registry.queue_ui_update(event) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(UI_UPDATE_BATCH_WINDOW).await;
+        let Some(registry) = app.try_state::<SubscriptionRegistry>() else {
+            return;
+        };
+        let events = registry.take_ui_updates();
+        if events.is_empty() {
+            return;
+        }
+        let events = events
+            .into_iter()
+            .filter(|event| subscribed(&app, &event.entity_id))
+            .map(|event| {
+                serde_json::json!({
+                    "entityId": event.entity_id,
+                    "changedPredicates": event.changed_predicates,
+                    "tx": event.tx,
+                })
+            })
+            .collect::<Vec<_>>();
+        if !events.is_empty() {
+            let _ = app.emit("entity-updated-batch", serde_json::json!({ "events": events }));
+        }
+    });
 }
 
 const PREDICATE_INVALIDATION_CAPACITY: usize = 256;
@@ -677,6 +760,18 @@ pub fn emit_internal_write_update<R: Runtime>(
 /// Emit a pre-built event queued during a batch, honoring the registry for entity-*
 /// events while passing every other event through untouched.
 pub fn emit_queued<R: Runtime>(app: &AppHandle<R>, name: &str, payload: serde_json::Value) {
+    if name == "entity-updated" {
+        if let Some(entity_id) = payload.get("entityId").and_then(|value| value.as_str()) {
+            let predicates = payload
+                .get("changedPredicates")
+                .and_then(serde_json::Value::as_array)
+                .map(|values| values.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect::<Vec<_>>())
+                .unwrap_or_default();
+            let tx = payload.get("tx").and_then(serde_json::Value::as_i64).unwrap_or(0);
+            emit_entity_updated_with_tx(app, entity_id, &predicates, tx);
+            return;
+        }
+    }
     let gated = matches!(
         name,
         "entity-updated" | "entity-referenced" | "entity-deleted"
@@ -1883,5 +1978,42 @@ mod internal_event_tests {
         assert_eq!(events[0]["eventKey"], "entity-created");
         assert_eq!(events[1]["eventKey"], "entity-updated");
         assert_eq!(events[1]["tx"], 51);
+    }
+}
+
+#[cfg(test)]
+mod ui_update_batch_tests {
+    use super::{ReplayEvent, SubscriptionRegistry};
+
+    fn update(entity_id: &str, tx: i64, predicate: &str) -> ReplayEvent {
+        ReplayEvent {
+            tx,
+            event_name: "entity-updated".into(),
+            entity_id: entity_id.into(),
+            changed_predicates: vec![predicate.into()],
+            class_iri: None,
+            predicate: None,
+            object_value: None,
+        }
+    }
+
+    #[test]
+    fn coalesces_updates_by_entity_and_keeps_latest_tx_and_all_predicates() {
+        let registry = SubscriptionRegistry::default();
+
+        assert!(registry.queue_ui_update(update("foundation:DataSource_A", 10, "rdfs:label")));
+        assert!(!registry.queue_ui_update(update("foundation:DataSource_A", 12, "foundation:hasStatus")));
+        assert!(!registry.queue_ui_update(update("foundation:DataSource_A", 11, "foundation:isConnected")));
+        assert!(!registry.queue_ui_update(update("foundation:DataSource_B", 13, "rdfs:label")));
+
+        let batch = registry.take_ui_updates();
+        assert_eq!(batch.len(), 2);
+        let source_a = batch.iter().find(|event| event.entity_id == "foundation:DataSource_A").unwrap();
+        assert_eq!(source_a.tx, 12);
+        assert_eq!(source_a.changed_predicates.len(), 3);
+        assert!(source_a.changed_predicates.contains(&"rdfs:label".to_string()));
+        assert!(source_a.changed_predicates.contains(&"foundation:hasStatus".to_string()));
+        assert!(source_a.changed_predicates.contains(&"foundation:isConnected".to_string()));
+        assert!(registry.queue_ui_update(update("foundation:DataSource_A", 14, "rdfs:label")));
     }
 }

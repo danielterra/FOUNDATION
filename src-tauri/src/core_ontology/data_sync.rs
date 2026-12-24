@@ -6,6 +6,7 @@ use crate::owl::{
     find_entities_with_property_bounded, find_entities_with_property_keyset,
     get_iri_property, get_literal_property, get_predicates_for_subjects, list_records_page,
     Class, ClassType, Connection, Individual, Object, Property, PropertyType, RecordListQuery,
+    Triple,
 };
 
 /// Status IRIs for RawDataRecord transform outcomes.
@@ -706,6 +707,62 @@ fn ensure_data_source_contract_property(
         .map_err(|error| format!("DataSource contract property {iri}: {error}"))
 }
 
+fn ensure_data_source_calculated_count(
+    conn: &mut Connection,
+    iri: &str,
+    label: &str,
+    comment: &str,
+    aggregation: &str,
+) -> Result<(), String> {
+    if let Some(current) = Property::get(conn, iri).map_err(|error| error.to_string())? {
+        if current.property_type != PropertyType::DatatypeProperty
+            || !current.domains.iter().any(|domain| domain == DATA_SOURCE_CLASS)
+            || current.ranges != ["xsd:integer"]
+            || current.unit.as_deref() != Some("unit:Count")
+        {
+            return Err(format!("DataSource calculated count property {iri} is incompatible"));
+        }
+    } else {
+        Property::new(iri)
+            .assert(
+                conn,
+                PropertyType::DatatypeProperty,
+                label,
+                Some(comment),
+                &[DATA_SOURCE_CLASS],
+                Some("xsd:integer"),
+                Some("unit:Count"),
+                "data_sync_schema",
+            )
+            .map_err(|error| format!("DataSource calculated count property {iri}: {error}"))?;
+    }
+
+    crate::owl::aggregation::validate_aggregation(aggregation)
+        .map_err(|error| format!("DataSource calculated count property {iri}: {error}"))?;
+    crate::owl::aggregation::validate_aggregation_references(conn, aggregation)
+        .map_err(|error| format!("DataSource calculated count property {iri}: {error}"))?;
+    let existing_aggregation = Property::get(conn, iri)
+        .map_err(|error| error.to_string())?
+        .and_then(|property| property.aggregation);
+    if existing_aggregation.as_deref() != Some(aggregation) {
+        crate::owl::assert_raw_triples_with_tx(
+            conn,
+            &[Triple::new(
+                iri,
+                "foundation:aggregation",
+                Object::Literal {
+                    value: aggregation.to_string(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                },
+            )],
+            "data_sync_schema",
+        )
+        .map_err(|error| format!("DataSource calculated count property {iri}: {error}"))?;
+    }
+    Ok(())
+}
+
 /// Ensures the canonical Data Sync Manager and Raw Data Inspector WidgetTypes,
 /// the application-to-source query contract, and the current DataSource mapping.
 // @story foundation:UserStory_1797330106316
@@ -773,6 +830,63 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
                 comment,
                 property_type,
                 range,
+            )?;
+        }
+
+        for (iri, label, comment, status) in [
+            (
+                "foundation:dataSourceRawRecordCount",
+                "Raw Record Count",
+                "Total number of Raw Data Records associated with this Data Source.",
+                None,
+            ),
+            (
+                "foundation:dataSourcePendingRawRecordCount",
+                "Pending Raw Record Count",
+                "Incrementally materialized count of Pending RawDataRecords linked to this DataSource.",
+                Some(STATUS_PENDING),
+            ),
+            (
+                "foundation:dataSourceErrorRawRecordCount",
+                "Error Raw Record Count",
+                "Number of Raw Data Records in the Error state.",
+                Some(STATUS_ERROR),
+            ),
+            (
+                "foundation:dataSourceTransformedRawRecordCount",
+                "Transformed Raw Record Count",
+                "Number of Raw Data Records in the Transformed state.",
+                Some(STATUS_TRANSFORMED),
+            ),
+            (
+                "foundation:dataSourceSkippedRawRecordCount",
+                "Skipped Raw Record Count",
+                "Number of Raw Data Records in the Skipped state.",
+                Some(STATUS_SKIPPED),
+            ),
+        ] {
+            let mut filters = vec![serde_json::json!({
+                "propertyIri": "rdf:type",
+                "operator": "eq",
+                "value": RAW_RECORD_CLASS,
+            })];
+            if let Some(status) = status {
+                filters.push(serde_json::json!({
+                    "propertyIri": STATUS_PREDICATE,
+                    "operator": "eq",
+                    "value": status,
+                }));
+            }
+            let aggregation = format!(
+                "CONTAR({{{{foundation:belongsToDataSource}}}}) FILTER {}",
+                serde_json::json!({"filters": filters})
+            );
+            ensure_data_source_calculated_count(
+                conn,
+                iri,
+                label,
+                comment,
+                &aggregation,
             )?;
         }
 
@@ -1392,7 +1506,23 @@ pub fn count_raw_by_status(
     conn: &Connection,
     data_source_iri: &str,
 ) -> Result<HashMap<String, i64>, String> {
-    Ok(list_raw_records(conn, data_source_iri, None, 1, None, None)?.counts_by_status)
+    let calculated_count = |property: &str| -> Result<i64, String> {
+        let value = optional_literal(conn, data_source_iri, property)?
+            .ok_or_else(|| format!("DataSource {data_source_iri} has no calculated count {property}"))?;
+        value.parse::<i64>().map_err(|error| {
+            format!("DataSource {data_source_iri} calculated count {property} is invalid: {error}")
+        })
+    };
+
+    [
+        (STATUS_PENDING, "foundation:dataSourcePendingRawRecordCount"),
+        (STATUS_TRANSFORMED, "foundation:dataSourceTransformedRawRecordCount"),
+        (STATUS_ERROR, "foundation:dataSourceErrorRawRecordCount"),
+        (STATUS_SKIPPED, "foundation:dataSourceSkippedRawRecordCount"),
+    ]
+    .into_iter()
+    .map(|(status, property)| Ok((status.to_string(), calculated_count(property)?)))
+    .collect()
 }
 
 // @story foundation:UserStory_1780503992254

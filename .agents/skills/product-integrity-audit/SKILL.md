@@ -7,7 +7,7 @@ description: "Run a read-only integrity audit of Foundation Features, User Stori
 
 ## Applicable skills
 
-Use `.agents/skills/architecture-plan/SKILL.md`, `.agents/skills/product-scope/SKILL.md`, and `.agents/skills/product-govern/SKILL.md` for Feature scope, statuses, criteria, and evidence. Use `.agents/skills/ontology-model/SKILL.md` for class and property semantics. The primary agent owns product-scope decisions.
+Use `.agents/skills/architecture-plan/SKILL.md` and `.agents/skills/development-govern/SKILL.md` for technical scope, statuses, criteria, and evidence. Use `.agents/skills/ontology-model/SKILL.md` for class and property semantics. NOVA owns product scope decisions.
 
 Run a read-only audit of the product graph. This procedure reports inconsistencies; it never changes status, criteria, scope, or changelog values.
 
@@ -44,5 +44,5 @@ Run a read-only audit of the product graph. This procedure reports inconsistenci
 ## Report
 
 Return the audited product IRIs and revisions when scoped. Include the audit timestamp and state whether traversal was complete. Report totals by entity type and status for each product.
-For each finding, include the entity IRI, current status, parent, evidence inspected, severity, and next workflow (`$feature-code-sync`, `$userstory-plan`, or primary-agent validation). Do not mutate the graph.
+For each finding, include the entity IRI, current status, parent, evidence inspected, severity, and next workflow (`$feature-code-sync`, NOVA product planning, or primary-agent validation). Do not mutate the graph.
 Stop release preparation while any Blocker remains. Resolve Review needed findings or record the explicit scope decision before release.

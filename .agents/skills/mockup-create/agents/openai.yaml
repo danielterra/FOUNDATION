@@ -1,7 +1,0 @@
-interface:
-  display_name: "Mockup Create"
-  short_description: "Create and preserve approved-scope UX SVG mockups"
-  default_prompt: "Use $mockup-create to prepare a static SVG for this UX proposal."
-
-policy:
-  allow_implicit_invocation: true

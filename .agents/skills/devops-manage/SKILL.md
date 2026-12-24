@@ -7,7 +7,7 @@ description: "Manage Foundation local server lifecycle, logs, authorized Git del
 
 Use before managing the local app, logs, branch/release delivery, or CI configuration.
 
-For product changes, follow `.agents/skills/product-govern/SKILL.md` for Feature/User Story/AC status ownership and validation readback. Build, server, Git, and release state do not establish product completion.
+For product changes, follow `.agents/skills/development-govern/SKILL.md` for Feature/User Story/AC status ownership and validation readback. Build, server, Git, and release state do not establish product completion.
 
 ## Managed development server
 - ALWAYS choose the shortest practical path that preserves required checks for this local, single-user app. Reuse existing builds and test binaries when they still apply. Present the fastest viable option first when offering choices.

@@ -7,7 +7,7 @@ description: "Implement an approved Foundation User Story or execute the common 
 
 ## Applicable skills
 
-- `.agents/skills/architecture-plan/SKILL.md` and `.agents/skills/product-govern/SKILL.md` for approved plans and lifecycle.
+- `.agents/skills/architecture-plan/SKILL.md` and `.agents/skills/development-govern/SKILL.md` for approved plans and lifecycle.
 - `.agents/skills/fullstack-implement/SKILL.md` and its backend/frontend references for implementation.
 - `.agents/skills/ontology-model/SKILL.md` for ontology semantics; `.agents/skills/ingestion-process/SKILL.md` or `.agents/skills/runtime-configure/SKILL.md` when relevant.
 
@@ -19,11 +19,11 @@ The primary agent owns product scope, dispatch, final review, and validation. Th
 Planned → In Progress → coder implements → primary agent validates → Completed / Pending Change / Blocked
 ```
 
-Before dispatch and after handoff, apply the mandatory Feature → User Story → complete AC state consistency check in `.agents/skills/product-govern/SKILL.md`. Do not dispatch from stale status snapshots or claim completion before reading back every affected record.
+Before dispatch and after handoff, apply the mandatory Feature → User Story → complete AC state consistency check in `.agents/skills/development-govern/SKILL.md`. Do not dispatch from stale status snapshots or claim completion before reading back every affected record.
 
 Foundation is in Alpha (`v0.*.*`) and has no users. Do not require backward compatibility for obsolete API or storage contracts. For Data Sync, require the DataSource as the only source configuration authority. Remove legacy account-based contracts and fallbacks within approved scope. Preserve current persisted data unless an approved migration changes it.
 
-The primary agent moves each assigned User Story to `InProgress` at execution start and reads it back. The coder updates assigned ACs to `Em Desenvolvimento` at start and `Implementado` when implementation and required checks are done, recording concise evidence and reading back each transition. The primary agent reviews the handoff, performs a quick risk-based check of the main user outcome, records independent validation evidence, and alone sets final AC and User Story statuses. Follow `.agents/skills/product-govern/SKILL.md` for lifecycle ownership and allowed statuses.
+The primary agent moves each assigned User Story to `InProgress` at execution start and reads it back. The coder updates assigned ACs to `Em Desenvolvimento` at start and `Implementado` when implementation and required checks are done, recording concise evidence and reading back each transition. The primary agent reviews the handoff, performs a quick risk-based check of the main user outcome, records independent validation evidence, and alone sets final AC and User Story statuses. Follow `.agents/skills/development-govern/SKILL.md` for lifecycle ownership and allowed statuses.
 
 ## Before dispatch
 
@@ -31,12 +31,12 @@ Resolve the story set and parent Feature in Foundation MCP. Verify linked ACs, s
 Read the Feature's approved canonical SVG and its scenario coverage. For UI changes, inspect that exact SVG against applicable ACs.
 Report discrepancies to the primary agent before coding. Do not reinterpret the SVG or implement from an unapproved draft.
 Backend-only work need not wait on unrelated mockup review. Use the Feature plan as the only planning source.
-If approval or scope is missing, return to `$feature-plan` or `$userstory-plan` before dispatch.
+If product or UX approval or scope is missing, return the gap to NOVA before dispatch.
 Use a descriptive work branch based on the version branch. Preserve concurrent work.
 
 A quick fix may reuse existing approvals when the approved Feature contracts and AC already cover it. Return material contract changes to the primary agent for the applicable approval gates.
 
-Do not use this skill to investigate a refactor/performance request whose cause or implementation scope is unknown. Complete the evidence-only discovery gate in `.agents/skills/product-govern/SKILL.md` first, then assign only against the clarified and approved Feature/User Story/AC scope and plan.
+Do not use this skill to investigate a refactor/performance request whose cause or implementation scope is unknown. Complete the evidence-only discovery gate in `.agents/skills/development-govern/SKILL.md` first, then assign only against the clarified and approved Feature/User Story/AC scope and plan.
 
 For a behavior-preserving implementation refactor tracked by `foundation:SoftwareRefactoring`, use `$refactor-execute` even when that record links existing User Stories. Keep this skill for deliveries that implement approved User Story or Feature requirements.
 

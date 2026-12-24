@@ -7,7 +7,7 @@ description: "Implement and validate durable Foundation imports, message process
 
 Use for import, message/email processing, WhatsApp, media, queues, or ingestion-progress work.
 
-When ingestion work implements a Foundation Feature/User Story, follow `.agents/skills/product-govern/SKILL.md` for AC implementation statuses and primary-agent final validation/status ownership. RAW, queue, session, and execution statuses describe runtime processing only; read their allowed values from their live class schemas and do not use them as product-status evidence.
+When ingestion work implements a Foundation Feature/User Story, follow `.agents/skills/development-govern/SKILL.md` for AC implementation statuses and primary-agent final validation/status ownership. RAW, queue, session, and execution statuses describe runtime processing only; read their allowed values from their live class schemas and do not use them as product-status evidence.
 
 ## Processing model
 

@@ -1,18 +1,18 @@
 # FOUNDATION Agent Instructions
 
 ## Operating model
-- The primary agent owns request interpretation, product scope, planning, approvals, final validation, and communication with the user.
-- The primary agent selects and follows the relevant skills, and may delegate bounded implementation or execution to low-cost `coder` subagents. Prefer Luna when available.
-- A `coder` executes only the explicit approved assignment, uses the same relevant skills, and does not plan, change scope, or make product decisions. It reports blockers and results to the primary agent.
-- Keep this file limited to rules that apply across skills. Put task-specific procedures and Foundation domain knowledge in the relevant skill.
-- Skills are the executable workflows and the source of task-specific knowledge; they must be self-contained.
+- NOVA owns product discovery, product scope, and UX planning in Foundation.
+- Codex reads the approved product and UX records from Foundation.
+- Codex owns software architecture, repository inspection, implementation, and independent technical validation.
+- Codex must report missing or conflicting product scope to NOVA or the user. Codex must not silently redefine product scope.
+- The primary Codex agent owns its execution plan, technical review, and communication about development work.
+- The primary agent selects the relevant skills. It may assign bounded implementation to a `coder` subagent. Prefer Luna when available.
+- A `coder` must work within the assigned scope. It must report blockers and results to the primary agent.
+- Keep task-specific procedures in self-contained skills.
 - Write technical documentation in English.
-- Use ASD-STE100 for all prompts, skills, and user-facing instructions. Use short sentences and common words. State one action or rule per sentence. Use active voice and name the actor. Use one term for one concept. Define abbreviations at first use. Use `must` for requirements, `should` for advice, and `may` for options. Put exceptions in separate sentences. Keep commands, code, and ontology terms exact.
+- Use ASD-STE100 for prompts, skills, and user instructions. Use short, active sentences and common words. Define abbreviations. Use `must` for requirements, `should` for advice, and `may` for options. Keep commands, code, and ontology terms exact.
 - Ask only necessary clarifying questions, one decision at a time.
-- When the user needs to inspect or decide on complex information, save a draft in the ontology first. Set the correct review status.
-  Show the actual records and links on the default Foundation blackboard. Reuse widgets when possible. Check each displayed entity before asking for approval.
-  Keep chat short. Use chat to point to the board and ask for a decision. Do not replace the ontology view with a long summary.
-  Apply edits to the same records. Remove a draft only when the user rejects it and asks for removal.
+- For complex decisions, save the draft in the ontology and set its review status. Show and verify the actual records on the default Foundation blackboard. Reuse widgets. Keep chat short. Apply edits to the same records. Remove a rejected draft only on request.
 - Name skills with the `entity-action` pattern.
 - Do not use project memory files (`memory/`, `MEMORY.md`); durable knowledge belongs in this file only when it is generic, otherwise in the relevant skill.
 

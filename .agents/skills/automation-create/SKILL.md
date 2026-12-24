@@ -9,7 +9,7 @@ Use the live ontology as the source of truth. Inspect each relevant class with `
 Inspect existing individuals and automations with `describe_individual`, `search`, and `get_automation`.
 Use these reads to avoid duplicate nodes and to learn the current graph. The base ontology comes from the active ontology. Do not treat a base seed or this skill as newer than the live schema.
 
-For a Foundation product delivery, follow `.agents/skills/product-govern/SKILL.md` for linked Feature/User Story/AC lifecycle and readback. Automation definition, control-instance, and run statuses are separate; use the live status options for each relevant class and never treat them as a substitute for product-record status.
+For a Foundation product delivery, follow `.agents/skills/development-govern/SKILL.md` for linked Feature/User Story/AC lifecycle and readback. Automation definition, control-instance, and run statuses are separate; use the live status options for each relevant class and never treat them as a substitute for product-record status.
 
 ## Model the run state
 

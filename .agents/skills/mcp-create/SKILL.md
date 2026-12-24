@@ -7,7 +7,7 @@ description: "Creates a new Foundation MCP tool — implements the Rust handler,
 
 ## Entry point and approval
 
-For a reusable Foundation MCP tool, the primary agent resolves the Feature and delivery set in MCP. Use `$feature-plan` (or `$userstory-plan` for an isolated story) for missing scope and AC, applicable UX, or architecture approvals. Model the approved tool contract on the shared Feature plan. Start the steps below only inside the approved execution assigned once to one coder subagent through `$feature-implement` or `$userstory-implement`. The primary agent owns plan records, final validation, and reconciliation with code. Read `.agents/skills/product-govern/SKILL.md` and `.agents/skills/ontology-model/SKILL.md`.
+For a reusable Foundation MCP tool, the primary agent resolves the Feature and delivery set in MCP. Return missing product scope, acceptance criteria, or UX approvals to NOVA. Prepare software architecture in Codex. Model the approved tool contract on the shared Feature plan. Start the steps below only inside the approved execution assigned once to one coder subagent through `$feature-implement` or `$userstory-implement`. The primary agent owns plan records, final validation, and reconciliation with code. Read `.agents/skills/development-govern/SKILL.md` and `.agents/skills/ontology-model/SKILL.md`.
 
 If the requested capability belongs to one configured application, route it to that application's ontology, automation, or widget configuration.
 
