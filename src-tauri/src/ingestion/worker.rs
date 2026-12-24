@@ -2912,24 +2912,24 @@ fn render_entity_facts(entity: &Individual) -> String {
         entity.iri,
         entity.label.as_deref().unwrap_or(&entity.iri)
     )];
-    let plain_email_body = entity
+    let plain_body = entity
         .properties
         .iter()
-        .find(|(predicate, _)| predicate == "foundation:emailBody")
+        .find(|(predicate, _)| predicate == "foundation:content")
         .and_then(|(_, value)| object_text(value));
-    let mut html_email_body = None;
+    let mut html_body = None;
     for (predicate, value) in &entity.properties {
         if predicate == "foundation:hasStatus" {
             continue;
         }
-        if predicate == "foundation:emailBodyHtml" {
-            if email_text_body_is_missing(plain_email_body.as_deref()) {
-                html_email_body = object_text(value).map(|html| html_to_readable_markdown(&html));
+        if predicate == "foundation:messageHtmlContent" {
+            if text_body_is_missing(plain_body.as_deref()) {
+                html_body = object_text(value).map(|html| html_to_readable_markdown(&html));
             }
             continue;
         }
-        if predicate == "foundation:emailBody"
-            && email_text_body_is_missing(plain_email_body.as_deref())
+        if predicate == "foundation:content"
+            && text_body_is_missing(plain_body.as_deref())
         {
             continue;
         }
@@ -2958,8 +2958,8 @@ fn render_entity_facts(entity: &Individual) -> String {
         };
         lines.push(format!("{predicate}: {rendered}"));
     }
-    if let Some(body) = html_email_body.filter(|body| !body.trim().is_empty()) {
-        lines.push(format!("foundation:emailBodyMarkdown (derived from HTML because text/plain is absent):\n{body}"));
+    if let Some(body) = html_body.filter(|body| !body.trim().is_empty()) {
+        lines.push(format!("foundation:contentMarkdown (derived from HTML because text/plain is absent):\n{body}"));
     }
     lines.join("\n")
 }
@@ -2971,7 +2971,7 @@ fn object_text(value: &Object) -> Option<String> {
     }
 }
 
-fn email_text_body_is_missing(body: Option<&str>) -> bool {
+fn text_body_is_missing(body: Option<&str>) -> bool {
     body.is_none_or(|body| body.trim().is_empty())
 }
 
@@ -4767,7 +4767,7 @@ mod tests {
     }
 
     #[test]
-    fn email_ingestion_uses_text_body_and_excludes_rendering_html() {
+    fn message_ingestion_uses_text_body_and_excludes_rendering_html() {
         // Sanitized excerpt from a real LinkedIn job-alert email in the local
         // mailbox. Links, tracking tokens, recipient identity, and footer are
         // intentionally omitted from this repository fixture.
@@ -4796,11 +4796,11 @@ mod tests {
             .map(|(title, company, location)| format!("{title}\n{company}\n{location}"))
             .collect::<Vec<_>>()
             .join("\n\n");
-        let mut email = Individual::new("foundation:Email_fixture");
+        let mut email = Individual::new("foundation:Message_fixture");
         email.label = Some("Job alert".into());
         email.properties.extend([
             (
-                "foundation:emailBody".into(),
+                "foundation:content".into(),
                 Object::Literal {
                     value: body,
                     datatype: Some("xsd:string".into()),
@@ -4808,7 +4808,7 @@ mod tests {
                 },
             ),
             (
-                "foundation:emailBodyHtml".into(),
+                "foundation:messageHtmlContent".into(),
                 Object::Literal {
                     value: "<html><script>tracking noise</script></html>".into(),
                     datatype: Some("rdf:HTML".into()),
@@ -4828,12 +4828,12 @@ mod tests {
     }
 
     #[test]
-    fn email_ingestion_derives_readable_content_from_html_when_plain_text_is_missing() {
-        let mut email = Individual::new("foundation:Email_html_fixture");
+    fn message_ingestion_derives_readable_content_from_html_when_plain_text_is_missing() {
+        let mut email = Individual::new("foundation:Message_html_fixture");
         email.label = Some("Opportunity alert".into());
         email.properties.extend([
             (
-                "foundation:emailBody".into(),
+                "foundation:content".into(),
                 Object::Literal {
                     value: " \n ".into(),
                     datatype: Some("xsd:string".into()),
@@ -4841,7 +4841,7 @@ mod tests {
                 },
             ),
             (
-                "foundation:emailBodyHtml".into(),
+                "foundation:messageHtmlContent".into(),
                 Object::Literal {
                     value: "<html><head><title>Alert</title><script>tracking()</script></head><body><h1>Senior Researcher</h1><p>Acme · Remote</p><p>Salary: R$ 12,000 per month</p><p>Apply by 30 November 2026</p></body></html>".into(),
                     datatype: Some("rdf:HTML".into()),
@@ -4851,13 +4851,13 @@ mod tests {
         ]);
 
         let facts = render_entity_facts(&email);
-        assert!(facts.contains("foundation:emailBodyMarkdown (derived from HTML"));
+        assert!(facts.contains("foundation:contentMarkdown (derived from HTML"));
         assert!(facts.contains("Senior Researcher"));
         assert!(facts.contains("Salary: R$ 12,000 per month"));
         assert!(facts.contains("Apply by 30 November 2026"));
         assert!(!facts.contains("tracking()"));
         assert!(!facts.contains("<html>"));
-        assert!(!facts.contains("foundation:emailBodyHtml"));
+        assert!(!facts.contains("foundation:messageHtmlContent"));
     }
 
     #[tokio::test]

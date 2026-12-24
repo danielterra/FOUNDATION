@@ -86,7 +86,6 @@
 
   const SOURCE_PROPERTIES = [
     'foundation:notificationSource',
-    'foundation:derivedFromEmail',
   ];
 
   function collectSources(props) {
@@ -109,7 +108,6 @@
 
   function getIconFromIri(iri) {
     if (iri.includes('foundation:WorkflowExecution')) return 'play_arrow';
-    if (iri.includes('foundation:Email')) return 'mail';
     if (iri.includes('foundation:Task')) return 'task';
     return 'link';
   }
