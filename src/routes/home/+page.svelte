@@ -517,7 +517,7 @@
 
       {#if providerState === 'configured' && chatVisibilityReady && isChatOpen}
         <div id="home-chat-panel" class="chat-slot" class:hud-corners={isChatOpen} role="region" aria-label="Conversa" transition:fly={{ x: 500, duration: 250, easing: cubicOut }}>
-          <ChatWindow bind:activeConversationIri {activeBoardConversationIri} onCloseConversation={activeConversationIri ? closeConversationToDefault : undefined} activeConversationLabel={conversations.find(c => c.iri === activeConversationIri)?.label ?? (activeConversationIri ? 'Conversa selecionada' : null)} />
+          <ChatWindow bind:activeConversationIri {activeBoardConversationIri} onCloseConversation={activeConversationIri ? closeConversationToDefault : undefined} />
         </div>
       {/if}
     </div>

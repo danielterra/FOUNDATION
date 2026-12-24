@@ -25,7 +25,7 @@
 	const CAMERA_INACTIVITY_TIMEOUT_MS = 3000;
 
 	// Props
-	let { isOpen = $bindable(false), activeConversationIri = $bindable(null), activeBoardConversationIri = null, activeConversationLabel = null, onCloseConversation = null } = $props();
+	let { isOpen = $bindable(false), activeConversationIri = $bindable(null), activeBoardConversationIri = null, onCloseConversation = null } = $props();
 
 	// State
 	let messages = $state([]);
@@ -935,7 +935,6 @@
 
 <div class="chat-panel">
 	<ChatHeader
-		conversationLabel={activeConversationLabel}
 		{conversationAgent}
 		{agents}
 		onOpenAgentInspector={openAgentInspector}

@@ -4,7 +4,6 @@
 	import { convertFileSrc } from '@tauri-apps/api/core';
 
 	let {
-		conversationLabel = null,
 		conversationAgent = null,
 		agents = [],
 		onOpenAgentInspector,
@@ -70,9 +69,6 @@
 				/>
 			{/if}
 		</div>
-		{#if conversationLabel}
-			<span class="semantic-metadata chat-subject" title={conversationLabel}>{conversationLabel}</span>
-		{/if}
 	</div>
 	<div class="chat-header-right">
 		{#if onToggleCamera}
@@ -198,13 +194,6 @@
 		align-items: center;
 		gap: var(--spacing-inline-tight);
 		flex-shrink: 0;
-	}
-
-	.chat-subject {
-		min-width: 0;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
 	}
 
 	.toggle-off { opacity: 0.5; }
