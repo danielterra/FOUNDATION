@@ -657,6 +657,19 @@ pub async fn trigger_transform(app: &AppHandle, ds_iri: &str) -> bool {
     trigger_transform_automation(app, ds_iri).await.is_some()
 }
 
+fn transform_failure_reason(error: Option<&str>) -> &'static str {
+    let detail = error.unwrap_or("").to_ascii_lowercase();
+    if detail.contains("datasync_identity_conflict") {
+        "datasync_identity_conflict"
+    } else if detail.contains("timeout") || detail.contains("timed out") {
+        "transform_execution_timeout"
+    } else if detail.contains("not found") {
+        "transform_execution_not_found"
+    } else {
+        "transform_execution_failed"
+    }
+}
+
 /// Trigger only DataSources configured to transform each durably staged event.
 /// The record write has already committed before this function is called.
 fn automatic_transform_mode_enabled(mode: &str, resuming: bool, status: Option<&str>) -> bool {
@@ -1004,15 +1017,8 @@ fn trigger_transform_automation<'a>(
                     }
                 };
                 if !result.success {
-                    let detail = result.error.as_deref().unwrap_or("").to_ascii_lowercase();
                     // Classify without logging arbitrary tool errors, which may contain payloads or secrets.
-                    let reason = if detail.contains("timeout") || detail.contains("timed out") {
-                        "transform_execution_timeout"
-                    } else if detail.contains("not found") {
-                        "transform_execution_not_found"
-                    } else {
-                        "transform_execution_failed"
-                    };
+                    let reason = transform_failure_reason(result.error.as_deref());
                     crate::commands::log_backend("warn", &format!("[datasync] RAW {raw_iri}: {reason}; deferring"));
                     let deferred_raw = raw_iri.clone();
                     let deferred_source = source_key.clone();
@@ -4874,6 +4880,36 @@ mod multi_entity_transform_tests {
             "test:Conversation_retracted", "message-retracted",
         ).unwrap_err();
         assert!(retracted.contains("occupied without the requested match"), "{retracted}");
+    }
+
+    #[test]
+    fn transform_failure_classifies_identity_conflicts_without_exposing_details() {
+        assert_eq!(transform_failure_reason(Some("Runtime error: datasync_identity_conflict: sensitive target (line 42)")), "datasync_identity_conflict");
+        assert_eq!(transform_failure_reason(Some("DATASYNC_IDENTITY_CONFLICT: timed out")), "datasync_identity_conflict");
+        assert_eq!(transform_failure_reason(Some("request timed out")), "transform_execution_timeout");
+        assert_eq!(transform_failure_reason(Some("timeout")), "transform_execution_timeout");
+        assert_eq!(transform_failure_reason(Some("target not found")), "transform_execution_not_found");
+        assert_eq!(transform_failure_reason(Some("unexpected private detail")), "transform_execution_failed");
+        assert_eq!(transform_failure_reason(None), "transform_execution_failed");
+    }
+
+    #[test]
+    fn identity_conflict_defers_pending_raw_with_a_retry_deadline() {
+        let (mut conn, source, raw) = setup();
+        let reason = transform_failure_reason(Some("Runtime error: datasync_identity_conflict: private detail"));
+        crate::owl::with_transaction(&mut conn, |conn| {
+            crate::core_ontology::data_sync::defer_raw_retry_in_transaction(
+                conn, source, raw, reason, chrono::Utc::now(),
+            )?;
+            Ok(())
+        }).expect("defer conflict");
+        let detail = crate::core_ontology::data_sync::inspect_raw_record(&conn, raw).unwrap();
+        assert_eq!(detail.transform_status.as_deref(), Some("foundation:Pending"));
+        assert_eq!(detail.transform_error.as_deref(), Some("datasync_identity_conflict"));
+        let retry = crate::owl::get_literal_property(&conn, raw, "foundation:rawNextRetryAt").unwrap();
+        assert!(retry.is_some(), "conflict must retain its retry deadline");
+        assert!(!crate::core_ontology::data_sync::raw_retry_is_eligible(retry.as_deref(), chrono::Utc::now()).unwrap());
+        assert!(crate::owl::get_all_iri_properties(&conn, raw, "foundation:transformedInto").unwrap().is_empty());
     }
 
     #[test]
