@@ -3,7 +3,7 @@ use crate::owl::{query_property, DbExecutor};
 use crate::owl::{Object, Triple};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 use tauri::{AppHandle, Listener, Manager, Runtime};
 use tokio::sync::{mpsc::unbounded_channel, mpsc::UnboundedSender, oneshot};
@@ -24,6 +24,8 @@ pub enum WorkerCommand {
         /// Predicates written in this batch for this entity. Empty when enqueued
         /// via `await_drained` (those are synchronous callers that always process).
         written_predicates: Vec<String>,
+        /// Values written or retracted for this subject, when available.
+        written_facts: Option<Vec<(String, String)>>,
         /// True when the listener detected `foundation:queryConfig` or `rdfs:domain`
         /// in the written predicates, signalling that the cache must be reloaded
         /// unconditionally before processing — without requiring a `has_query_config`
@@ -41,6 +43,7 @@ pub struct QueryWorker {
     pending_commands: Arc<AtomicUsize>,
     active_entity: Arc<Mutex<Option<String>>>,
     startup_error: Arc<Mutex<Option<String>>>,
+    direct_filter_predicates: Arc<RwLock<HashSet<String>>>,
 }
 
 /// Parsed query property with its domain classes, loaded once and cached between writes.
@@ -79,12 +82,39 @@ fn build_relevant_predicates(entries: &[CachedQueryProperty]) -> HashSet<String>
     set
 }
 
+fn direct_owner_predicates(entries: &[CachedQueryProperty]) -> HashSet<String> {
+    entries.iter().flat_map(|entry| entry.config.filters.iter())
+        .filter(|filter| filter.operator == "eq" && filter.value.as_deref() == Some("{{self.iri}}"))
+        .map(|filter| filter.property_iri.clone()).collect()
+}
+
 impl QueryWorker {
+    /// Keep only type and configured direct-owner filter values in the internal event.
+    pub fn capture_write_facts(
+        &self,
+        entity_iri: &str,
+        predicates: &[String],
+        triples: &[crate::eavto::WrittenTriple],
+    ) -> Option<Vec<(String, String)>> {
+        let direct = self.direct_filter_predicates.read().ok()?;
+        let relevant = |predicate: &str| predicate == "rdf:type" || direct.contains(predicate);
+        if predicates.is_empty() { return None; }
+        for predicate in predicates.iter().filter(|predicate| relevant(predicate)) {
+            if !triples.iter().any(|triple| triple.subject == entity_iri && &triple.predicate == predicate) {
+                return None;
+            }
+        }
+        triples.iter().filter(|triple| triple.subject == entity_iri && relevant(&triple.predicate))
+            .map(|triple| Some((triple.predicate.clone(), triple.object_iri.as_ref().or(triple.object_value.as_ref())?.clone())))
+            .collect()
+    }
+
     pub fn spawn<R: Runtime + 'static>(app: AppHandle<R>, executor: DbExecutor) -> Self {
         let (tx, mut rx) = unbounded_channel::<WorkerCommand>();
         let pending_commands = Arc::new(AtomicUsize::new(0));
         let active_entity = Arc::new(Mutex::new(None));
         let startup_error = Arc::new(Mutex::new(None));
+        let direct_filter_predicates = Arc::new(RwLock::new(HashSet::new()));
 
         let worker = QueryWorker {
             sender: tx,
@@ -93,6 +123,7 @@ impl QueryWorker {
             pending_commands: pending_commands.clone(),
             active_entity: active_entity.clone(),
             startup_error: startup_error.clone(),
+            direct_filter_predicates: direct_filter_predicates.clone(),
         };
 
         let worker_app = app.clone();
@@ -134,6 +165,9 @@ impl QueryWorker {
 
             let mut cache: Arc<Vec<CachedQueryProperty>> = initial_cache;
             let mut relevant_predicates: Arc<HashSet<String>> = initial_predicates;
+            if let Ok(mut predicates) = direct_filter_predicates.write() {
+                *predicates = direct_owner_predicates(&cache);
+            }
 
             while let Some(cmd) = rx.recv().await {
                 // Batch-drain: consume all pending commands before processing, deduplicating
@@ -143,26 +177,28 @@ impl QueryWorker {
                 // so a single invalidating event in the batch still triggers the reload.
                 let mut batch: HashMap<
                     String,
-                    (Vec<String>, bool, Vec<u64>, Vec<MaterializationCorrelation>),
+                    (Vec<String>, bool, Vec<u64>, Vec<MaterializationCorrelation>, Option<Vec<(String, String)>>),
                 > = HashMap::new();
                 let mut received_commands = 1usize;
                 let first = cmd;
                 let WorkerCommand::Enqueue {
                     entity_iri,
                     written_predicates,
+                    written_facts,
                     force_reload,
                     barrier_id,
                     correlations,
                 } = first;
                 let entry = batch
                     .entry(entity_iri)
-                    .or_insert((vec![], false, vec![], vec![]));
+                    .or_insert((vec![], false, vec![], vec![], Some(vec![])));
                 merge_into_batch_entry(
                     entry,
                     written_predicates,
                     force_reload,
                     barrier_id,
                     correlations,
+                    written_facts,
                 );
 
                 loop {
@@ -170,6 +206,7 @@ impl QueryWorker {
                         Ok(WorkerCommand::Enqueue {
                             entity_iri,
                             written_predicates,
+                            written_facts,
                             force_reload,
                             barrier_id,
                             correlations,
@@ -178,13 +215,14 @@ impl QueryWorker {
                             let entry =
                                 batch
                                     .entry(entity_iri)
-                                    .or_insert((vec![], false, vec![], vec![]));
+                                    .or_insert((vec![], false, vec![], vec![], Some(vec![])));
                             merge_into_batch_entry(
                                 entry,
                                 written_predicates,
                                 force_reload,
                                 barrier_id,
                                 correlations,
+                                written_facts,
                             );
                         }
                         Err(_) => break,
@@ -205,7 +243,7 @@ impl QueryWorker {
                     ),
                 );
 
-                for (entity_iri, (written_predicates, force_reload, barrier_ids, correlations)) in
+                for (entity_iri, (written_predicates, force_reload, barrier_ids, correlations, written_facts)) in
                     batch
                 {
                     let startup_failure = startup_error.lock().ok().and_then(|error| error.clone());
@@ -256,6 +294,8 @@ impl QueryWorker {
                         &mut relevant_predicates,
                         force_reload,
                         &correlations,
+                        &written_predicates,
+                        written_facts.as_deref(),
                     )
                     .await
                     {
@@ -344,6 +384,7 @@ impl QueryWorker {
             // Synchronous callers always need the full evaluation — empty written_predicates
             // bypasses the guard (the worker treats empty as "unconditional").
             written_predicates: vec![],
+            written_facts: None,
             force_reload: false,
             barrier_id: Some(barrier_id),
             correlations: vec![MaterializationCorrelation {
@@ -484,11 +525,12 @@ fn log_drain_failure(
 
 /// Merges a single Enqueue payload into a batch-accumulation entry.
 fn merge_into_batch_entry(
-    entry: &mut (Vec<String>, bool, Vec<u64>, Vec<MaterializationCorrelation>),
+    entry: &mut (Vec<String>, bool, Vec<u64>, Vec<MaterializationCorrelation>, Option<Vec<(String, String)>>),
     predicates: Vec<String>,
     force: bool,
     barrier_id: Option<u64>,
     correlations: Vec<MaterializationCorrelation>,
+    written_facts: Option<Vec<(String, String)>>,
 ) {
     entry.1 |= force;
     for p in predicates {
@@ -505,6 +547,13 @@ fn merge_into_batch_entry(
         if !entry.3.contains(&correlation) {
             entry.3.push(correlation);
         }
+    }
+    match (&mut entry.4, written_facts) {
+        (Some(current), Some(facts)) => {
+            for fact in facts { if !current.contains(&fact) { current.push(fact); } }
+        }
+        (current, None) => *current = None,
+        (None, Some(_)) => {}
     }
 }
 
@@ -543,9 +592,14 @@ fn fail_all_waiters<R: Runtime>(app: &AppHandle<R>, error: String) {
 }
 
 pub fn register_listener<R: Runtime + 'static>(app: AppHandle<R>) {
+    register_query_listener(app.clone(), "entity-changed-internal");
+    register_query_listener(app, "query-entity-changed-internal");
+}
+
+fn register_query_listener<R: Runtime + 'static>(app: AppHandle<R>, event_name: &'static str) {
     let app_clone = app.clone();
-    app.listen("entity-changed-internal", move |event| {
-        let Some((entity_iri, written_predicates)) = parse_payload(event.payload()) else {
+    app.listen(event_name, move |event| {
+        let Some((entity_iri, written_predicates, written_facts)) = parse_payload(event.payload()) else {
             return;
         };
 
@@ -562,6 +616,7 @@ pub fn register_listener<R: Runtime + 'static>(app: AppHandle<R>) {
         if let Err(error) = worker.enqueue(WorkerCommand::Enqueue {
             entity_iri,
             written_predicates,
+            written_facts,
             force_reload,
             barrier_id: None,
             correlations: vec![],
@@ -574,7 +629,7 @@ pub fn register_listener<R: Runtime + 'static>(app: AppHandle<R>) {
     });
 }
 
-fn parse_payload(payload: &str) -> Option<(String, Vec<String>)> {
+fn parse_payload(payload: &str) -> Option<(String, Vec<String>, Option<Vec<(String, String)>>)> {
     let v: serde_json::Value = match serde_json::from_str(payload) {
         Ok(value) => value,
         Err(error) => {
@@ -597,7 +652,14 @@ fn parse_payload(payload: &str) -> Option<(String, Vec<String>)> {
                 .collect()
         })
         .unwrap_or_default();
-    Some((entity_id, written_predicates))
+    let written_facts = v.get("writtenFacts").and_then(|v| v.as_array()).and_then(|items| {
+        items.iter().map(|item| {
+            let pair = item.as_array()?;
+            if pair.len() != 2 { return None; }
+            Some((pair[0].as_str()?.to_string(), pair[1].as_str()?.to_string()))
+        }).collect::<Option<Vec<_>>>()
+    });
+    Some((entity_id, written_predicates, written_facts))
 }
 
 /// Loads the cache and derives the relevant-predicate allowlist in a single pass.
@@ -619,9 +681,13 @@ async fn process_entity_update(
     relevant_predicates: &mut Arc<HashSet<String>>,
     force_reload: bool,
     correlations: &[MaterializationCorrelation],
+    written_predicates: &[String],
+    written_facts: Option<&[(String, String)]>,
 ) -> Result<(), String> {
     let entity = entity_iri.to_string();
     let cache_snapshot = cache.clone();
+    let written_predicates = written_predicates.to_vec();
+    let written_facts = written_facts.map(<[(String, String)]>::to_vec);
     let required_tx = correlations
         .iter()
         .filter_map(|c| c.source_tx)
@@ -665,7 +731,7 @@ async fn process_entity_update(
                 None
             };
 
-            let jobs = try_collect_affected_jobs(conn, &entity, &entries)?;
+            let jobs = try_collect_affected_jobs_with_facts(conn, &entity, &entries, &written_predicates, written_facts.as_deref())?;
             crate::diagnostics::log_backend(
                 "debug",
                 &format!(
@@ -697,6 +763,11 @@ async fn process_entity_update(
     let (jobs, refreshed) = result;
 
     if let Some((new_cache, new_predicates)) = refreshed {
+        if let Some(worker) = app.try_state::<QueryWorker>() {
+            if let Ok(mut predicates) = worker.direct_filter_predicates.write() {
+                *predicates = direct_owner_predicates(&new_cache);
+            }
+        }
         *cache = new_cache;
         *relevant_predicates = new_predicates;
     }
@@ -977,20 +1048,67 @@ fn try_load_query_property_cache(
         .collect()
 }
 
-fn try_collect_affected_jobs(
+fn try_collect_affected_jobs_with_facts(
     conn: &rusqlite::Connection,
     entity_iri: &str,
     entries: &[CachedQueryProperty],
+    written_predicates: &[String],
+    written_facts: Option<&[(String, String)]>,
 ) -> Result<Vec<(String, String, query_property::QueryConfig)>, String> {
-    let entity_types = try_get_types(conn, entity_iri)?;
+    let mut entity_types = try_get_types(conn, entity_iri)?;
+    if let Some(facts) = written_facts {
+        for (_, class) in facts.iter().filter(|(predicate, _)| predicate == "rdf:type") {
+            if !entity_types.contains(class) { entity_types.push(class.clone()); }
+        }
+    }
     let mut jobs: Vec<(String, String, query_property::QueryConfig)> = Vec::new();
 
     for entry in entries {
-        let entity_is_target = entity_types.contains(&entry.config.target_class);
+        // A type can be retracted or replaced before this worker reads it. Existing
+        // materialized backlinks identify owners that still contain the target.
+        let check_old_result = entity_types.is_empty() || written_predicates.is_empty()
+            || written_predicates.iter().any(|predicate| predicate == "rdf:type");
+        let mut old_owners = if check_old_result || entity_types.contains(&entry.config.target_class) {
+            crate::owl::query_by_predicate_object(conn, &entry.property_iri, entity_iri)
+                .map_err(|error| error.to_string())?.triples.into_iter()
+                .map(|triple| triple.subject).collect::<Vec<_>>()
+        } else { Vec::new() };
+        let unknown_type = written_facts.is_none() && entity_types.is_empty()
+            && !entries.iter().any(|other| other.property_iri == entity_iri);
+        let entity_is_target = entity_types.contains(&entry.config.target_class)
+            || !old_owners.is_empty() || unknown_type;
 
         if entity_is_target || entry.property_iri == entity_iri {
-            // Target changes and query definition changes both affect existing owners.
-            let owners = try_find_owners_for_domains(conn, &entry.domains)?;
+            let direct_filter = entry.config.filters.iter().find(|filter| {
+                filter.operator == "eq" && filter.value.as_deref() == Some("{{self.iri}}")
+            });
+            let missing_relation_facts = direct_filter.is_some_and(|filter| {
+                written_predicates.contains(&filter.property_iri)
+                    && written_facts.is_none_or(|facts| !facts.iter().any(|(predicate, _)| predicate == &filter.property_iri))
+            });
+            let owners = if entry.property_iri != entity_iri && !unknown_type
+                && !missing_relation_facts && written_facts.is_some() && direct_filter.is_some() {
+                let predicate = &direct_filter.expect("checked").property_iri;
+                let current = crate::owl::query_by_entity_predicate(conn, entity_iri, predicate)
+                    .map_err(|error| error.to_string())?;
+                old_owners.extend(current.triples.into_iter().filter_map(|triple| {
+                    triple.object.as_iri().map(str::to_string).or_else(|| triple.object.as_literal())
+                }));
+                old_owners.extend(written_facts.unwrap().iter()
+                    .filter(|(p, _)| p == predicate).map(|(_, value)| value.clone()));
+                old_owners.sort();
+                old_owners.dedup();
+                let mut eligible = Vec::new();
+                for owner in old_owners {
+                    if try_get_types(conn, &owner)?.iter().any(|class| entry.domains.contains(class)) {
+                        eligible.push(owner);
+                    }
+                }
+                eligible
+            } else {
+                // Unknown or non-optimizable events must preserve the full scan.
+                try_find_owners_for_domains(conn, &entry.domains)?
+            };
             for owner_iri in owners {
                 if !jobs
                     .iter()
@@ -1016,6 +1134,15 @@ fn try_collect_affected_jobs(
     }
 
     Ok(jobs)
+}
+
+#[cfg(test)]
+fn try_collect_affected_jobs(
+    conn: &rusqlite::Connection,
+    entity_iri: &str,
+    entries: &[CachedQueryProperty],
+) -> Result<Vec<(String, String, query_property::QueryConfig)>, String> {
+    try_collect_affected_jobs_with_facts(conn, entity_iri, entries, &[], None)
 }
 
 fn try_get_types(conn: &rusqlite::Connection, iri: &str) -> Result<Vec<String>, String> {
@@ -1154,10 +1281,12 @@ mod tests {
             pending_commands: Arc::new(AtomicUsize::new(0)),
             active_entity: Arc::new(Mutex::new(None)),
             startup_error: Arc::new(Mutex::new(None)),
+            direct_filter_predicates: Arc::new(RwLock::new(HashSet::new())),
         };
         let result = worker.enqueue(WorkerCommand::Enqueue {
             entity_iri: "foundation:test".into(),
             written_predicates: vec![],
+            written_facts: None,
             force_reload: false,
             barrier_id: Some(7),
             correlations: vec![],
@@ -1182,6 +1311,7 @@ mod tests {
             startup_error: Arc::new(Mutex::new(Some(
                 "query worker initial cache load failed: fixture".into(),
             ))),
+            direct_filter_predicates: Arc::new(RwLock::new(HashSet::new())),
         };
         let result = worker
             .await_drained(
@@ -1212,6 +1342,7 @@ mod tests {
             pending_commands: Arc::new(AtomicUsize::new(0)),
             active_entity: Arc::new(Mutex::new(None)),
             startup_error: Arc::new(Mutex::new(None)),
+            direct_filter_predicates: Arc::new(RwLock::new(HashSet::new())),
         };
         app.manage(worker);
 
@@ -1601,7 +1732,7 @@ mod tests {
             let queue_started = Instant::now();
             let mut batch: HashMap<
                 String,
-                (Vec<String>, bool, Vec<u64>, Vec<MaterializationCorrelation>),
+                (Vec<String>, bool, Vec<u64>, Vec<MaterializationCorrelation>, Option<Vec<(String, String)>>),
             > = HashMap::new();
             let mut queued_at_by_entity = HashMap::new();
             for index in 0..target_count {
@@ -1609,8 +1740,8 @@ mod tests {
                 queued_at_by_entity.insert(entity.clone(), Instant::now());
                 let entry = batch
                     .entry(entity)
-                    .or_insert((vec![], false, vec![], vec![]));
-                merge_into_batch_entry(entry, vec!["rdf:type".to_string()], false, None, vec![]);
+                    .or_insert((vec![], false, vec![], vec![], Some(vec![])));
+                merge_into_batch_entry(entry, vec!["rdf:type".to_string()], false, None, vec![], None);
             }
             let enqueue_duration_us = queue_started.elapsed().as_micros();
             let queue_depth = batch.len();
@@ -1656,7 +1787,7 @@ mod tests {
         let property = seed_query_materialization_db(&conn, 1);
         let cache = load_query_property_cache(&conn);
         let entity = "foundation:payment-0";
-        let mut entry = (vec![], false, vec![], vec![]);
+        let mut entry = (vec![], false, vec![], vec![], Some(vec![]));
         let mut duplicate_count = 0;
         for _ in 0..170 {
             duplicate_count += 1;
@@ -1666,6 +1797,7 @@ mod tests {
                 false,
                 None,
                 vec![],
+                None,
             );
         }
         assert_eq!(duplicate_count, 170);
@@ -1805,6 +1937,195 @@ mod tests {
         assert_eq!(jobs.len(), 1, "one job expected for owner");
         assert_eq!(jobs[0].0, owner);
         assert_eq!(jobs[0].1, prop);
+    }
+
+    #[test]
+    fn retracted_target_schedules_owner_and_clears_materialized_result() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut conn = crate::eavto::connection::initialize_db(
+            &directory.path().join("query-worker-retracted-target.db"),
+        ).unwrap();
+        let property = "test:retractionQuery";
+        let owner = "test:retractionOwner";
+        let target = "test:retractionTarget";
+        let target_triples = vec![
+            Triple::new(target, "rdf:type", Object::Iri("test:Target".into())),
+            Triple::new(target, "test:owner", Object::Iri(owner.into())),
+        ];
+        let mut initial = vec![
+            Triple::new(property, "foundation:queryConfig", Object::Literal {
+                value: r#"{"targetClass":"test:Target","filters":[{"propertyIri":"test:owner","operator":"eq","value":"{{self.iri}}"}]}"#.into(),
+                datatype: Some("xsd:string".into()),
+                language: None,
+            }),
+            Triple::new(property, "rdfs:domain", Object::Iri("test:Owner".into())),
+            Triple::new(owner, "rdf:type", Object::Iri("test:Owner".into())),
+        ];
+        initial.extend(target_triples.clone());
+        store::assert_triples(&mut conn, &initial, "query_worker_test").unwrap();
+        let cache = load_query_property_cache(&conn);
+        let jobs = collect_affected_jobs(&conn, target, &cache);
+        assert_eq!(jobs.len(), 1, "initial target must schedule the owner");
+        let results = query_property::evaluate_query(&conn, owner, &jobs[0].2).unwrap();
+        assert_eq!(results, vec![target.to_string()]);
+        update_query_property_triples(&mut conn, owner, property, &results).unwrap();
+
+        store::retract_triples(&mut conn, &target_triples, "query_worker_test").unwrap();
+        assert!(query_property::evaluate_query(&conn, owner, &jobs[0].2).unwrap().is_empty());
+        let stale = crate::owl::query_by_entity_predicate(&conn, owner, property).unwrap().triples;
+        assert_eq!(stale.len(), 1, "the materialized target remains after retraction");
+        assert_eq!(stale[0].object.as_iri(), Some(target));
+        let after_retraction = collect_affected_jobs(&conn, target, &cache);
+        assert_eq!(after_retraction.len(), 1, "retracting the target must schedule its owner");
+        for (affected_owner, affected_property, config) in after_retraction {
+            let remaining = query_property::evaluate_query(&conn, &affected_owner, &config).unwrap();
+            update_query_property_triples(&mut conn, &affected_owner, &affected_property, &remaining).unwrap();
+        }
+        assert!(crate::owl::query_by_entity_predicate(&conn, owner, property).unwrap().triples.is_empty());
+    }
+
+    #[test]
+    fn direct_owner_filter_tracks_moves_sort_changes_and_safe_fallback() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut conn = crate::eavto::connection::initialize_db(
+            &directory.path().join("query-owner-moves.db"),
+        ).unwrap();
+        let property = "test:directQuery";
+        let target = "test:directTarget";
+        let owners = ["test:ownerA", "test:ownerB", "test:ownerC"];
+        let mut triples = vec![
+            Triple::new(property, "foundation:queryConfig", Object::Literal {
+                value: r#"{"targetClass":"test:DirectTarget","filters":[{"propertyIri":"test:owner","operator":"eq","value":"{{self.iri}}"}],"orderBy":[{"propertyIri":"test:time","direction":"desc"}],"limit":1}"#.into(),
+                datatype: Some("xsd:string".into()), language: None,
+            }),
+            Triple::new(property, "rdfs:domain", Object::Iri("test:DirectOwner".into())),
+            Triple::new(target, "rdf:type", Object::Iri("test:DirectTarget".into())),
+            Triple::new(target, "test:owner", Object::Iri(owners[0].into())),
+        ];
+        triples.extend(owners.iter().map(|owner| Triple::new(*owner, "rdf:type", Object::Iri("test:DirectOwner".into()))));
+        store::assert_triples(&mut conn, &triples, "query_worker_test").unwrap();
+        let cache = load_query_property_cache(&conn);
+        let collect = |conn: &Connection, predicates: &[&str], facts: Option<Vec<(&str, &str)>>| {
+            let predicates = predicates.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+            let facts = facts.map(|values| values.into_iter().map(|(p, v)| (p.to_string(), v.to_string())).collect::<Vec<_>>());
+            let mut result = try_collect_affected_jobs_with_facts(conn, target, &cache, &predicates, facts.as_deref()).unwrap()
+                .into_iter().filter(|(_, p, _)| p == property).map(|(owner, _, _)| owner).collect::<Vec<_>>();
+            result.sort();
+            result
+        };
+        assert_eq!(collect(&conn, &["rdf:type", "test:owner"], Some(vec![("rdf:type", "test:DirectTarget"), ("test:owner", owners[0])])), vec![owners[0]]);
+        let config = &cache.iter().find(|entry| entry.property_iri == property).unwrap().config;
+        let result = query_property::evaluate_query(&conn, owners[0], config).unwrap();
+        update_query_property_triples(&mut conn, owners[0], property, &result).unwrap();
+        assert_eq!(collect(&conn, &["test:time"], Some(vec![("test:time", "2026-01-01")])), vec![owners[0]]);
+
+        // assert_triples can replace a value without reporting the old object.
+        // The previously materialized backlink must still schedule owner A.
+        store::assert_triples(&mut conn, &[Triple::new(target, "test:owner", Object::Iri(owners[1].into()))], "query_worker_test").unwrap();
+        assert_eq!(collect(&conn, &["test:owner"], Some(vec![("test:owner", owners[1])])), vec![owners[0], owners[1]]);
+        store::assert_triples(&mut conn, &[Triple::new(target, "test:owner", Object::Iri(owners[2].into()))], "query_worker_test").unwrap();
+        assert_eq!(collect(&conn, &["test:owner"], Some(vec![("test:owner", owners[1]), ("test:owner", owners[2])])), owners);
+        assert_eq!(collect(&conn, &["test:owner"], None), owners, "unknown facts must scan all owners");
+        assert_eq!(collect(&conn, &["test:owner"], Some(vec![])), owners, "missing relation values must scan all owners");
+
+        store::retract_triples(&mut conn, &[
+            Triple::new(target, "rdf:type", Object::Iri("test:DirectTarget".into())),
+            Triple::new(target, "test:owner", Object::Iri(owners[2].into())),
+        ], "query_worker_test").unwrap();
+        assert_eq!(collect(&conn, &["rdf:type", "test:owner"], Some(vec![("rdf:type", "test:DirectTarget"), ("test:owner", owners[2])])), vec![owners[0], owners[2]]);
+    }
+
+    #[test]
+    fn coalesced_write_facts_preserve_all_values_and_unknown_falls_back() {
+        let mut entry = (vec![], false, vec![], vec![], Some(vec![]));
+        merge_into_batch_entry(&mut entry, vec!["test:owner".into()], false, None, vec![],
+            Some(vec![("test:owner".into(), "test:A".into()), ("test:owner".into(), "test:B".into())]));
+        merge_into_batch_entry(&mut entry, vec!["test:owner".into()], false, None, vec![],
+            Some(vec![("test:owner".into(), "test:B".into()), ("test:owner".into(), "test:C".into())]));
+        assert_eq!(entry.4.as_ref().unwrap().len(), 3);
+        merge_into_batch_entry(&mut entry, vec!["test:time".into()], false, None, vec![], None);
+        assert!(entry.4.is_none(), "an incomplete event must force the safe fallback");
+    }
+
+    #[test]
+    fn write_facts_exclude_unrelated_literal_content() {
+        let (sender, _receiver) = unbounded_channel();
+        let worker = QueryWorker {
+            sender, waiters: Mutex::new(HashMap::new()), next_barrier_id: AtomicU64::new(1),
+            pending_commands: Arc::new(AtomicUsize::new(0)), active_entity: Arc::new(Mutex::new(None)),
+            startup_error: Arc::new(Mutex::new(None)),
+            direct_filter_predicates: Arc::new(RwLock::new(HashSet::from(["test:owner".into()]))),
+        };
+        let triples = vec![
+            crate::eavto::WrittenTriple { subject: "test:message".into(), predicate: "test:owner".into(), object_iri: Some("test:ownerA".into()), object_value: None, tx: 1 },
+            crate::eavto::WrittenTriple { subject: "test:message".into(), predicate: "test:content".into(), object_iri: None, object_value: Some("private message body".into()), tx: 1 },
+        ];
+        let facts = worker.capture_write_facts("test:message", &["test:owner".into(), "test:content".into()], &triples).unwrap();
+        assert_eq!(facts, vec![("test:owner".into(), "test:ownerA".into())]);
+        assert!(worker.capture_write_facts("test:message", &["test:owner".into()], &[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn notified_retraction_clears_query_result_without_manual_barrier() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("query-worker-retract-notify.db");
+        let mut conn = crate::eavto::connection::initialize_db(&path).unwrap();
+        let owner = "test:notifyOwner";
+        let target = "test:notifyTarget";
+        let property = "test:notifyQuery";
+        let target_triples = vec![
+            Triple::new(target, "rdf:type", Object::Iri("test:NotifyTarget".into())),
+            Triple::new(target, "test:owner", Object::Iri(owner.into())),
+        ];
+        let mut initial = vec![
+            Triple::new(property, "foundation:queryConfig", Object::Literal {
+                value: r#"{"targetClass":"test:NotifyTarget","filters":[{"propertyIri":"test:owner","operator":"eq","value":"{{self.iri}}"}]}"#.into(),
+                datatype: Some("xsd:string".into()), language: None,
+            }),
+            Triple::new(property, "rdfs:domain", Object::Iri("test:NotifyOwner".into())),
+            Triple::new(owner, "rdf:type", Object::Iri("test:NotifyOwner".into())),
+        ];
+        initial.extend(target_triples.clone());
+        store::assert_triples(&mut conn, &initial, "query_worker_test").unwrap();
+        let cache = load_query_property_cache(&conn);
+        let config = &cache.iter().find(|entry| entry.property_iri == property).unwrap().config;
+        let result = query_property::evaluate_query(&conn, owner, config).unwrap();
+        update_query_property_triples(&mut conn, owner, property, &result).unwrap();
+        assert_eq!(result, vec![target.to_string()]);
+
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let executor = DbExecutor::new_with_notify(conn, path, Some(sender));
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        app.manage(QueryWorker::spawn(handle.clone(), executor.clone()));
+        register_listener(handle.clone());
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if app.state::<QueryWorker>().direct_filter_predicates.read().unwrap().contains("test:owner") { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }).await.expect("query cache ready");
+        let forward_handle = handle.clone();
+        let forward = tauri::async_runtime::spawn(async move {
+            while let Some((subjects, _, written)) = receiver.recv().await {
+                let tx = written.iter().map(|triple| triple.tx).max().unwrap_or(0);
+                for (entity, predicates) in subjects {
+                    let facts = forward_handle.state::<QueryWorker>().capture_write_facts(&entity, &predicates, &written);
+                    crate::realtime::emit_internal_write_update_with_facts(&forward_handle, &entity, &predicates, tx, facts.as_deref());
+                }
+            }
+        });
+        executor.write(move |conn| store::retract_triples(conn, &target_triples, "query_worker_test")
+            .map(|tx| tx.to_string()).map_err(|error| error.to_string())).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let empty = executor.read(|conn| Ok(crate::owl::query_by_entity_predicate(conn, owner, property)
+                    .map_err(|error| error.to_string())?.triples.is_empty())).await.unwrap();
+                if empty { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("retraction notification must clear materialized result");
+        forward.abort();
     }
 
     /// `collect_affected_jobs` cenário B: entity é o owner → recebe job para si.

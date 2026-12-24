@@ -757,6 +757,31 @@ pub fn emit_internal_write_update<R: Runtime>(
     emit_entity_changed_internal(app, entity_id, written_predicates, tx);
 }
 
+/// Forward complete write facts to QueryWorker without changing public events.
+/// An absent fact set means callers cannot prove the full write contents.
+pub fn emit_internal_write_update_with_facts<R: Runtime>(
+    app: &AppHandle<R>,
+    entity_id: &str,
+    written_predicates: &[String],
+    tx: i64,
+    written_facts: Option<&[(String, String)]>,
+) {
+    let duplicate_creation = app.try_state::<SubscriptionRegistry>()
+        .is_some_and(|registry| registry.take_internal_creation(entity_id, tx));
+    let payload = serde_json::json!({
+        "entityId": entity_id,
+        "writtenPredicates": written_predicates,
+        "writtenFacts": written_facts,
+        "tx": tx,
+        "eventKey": "entity-updated",
+    });
+    if duplicate_creation {
+        app.emit("query-entity-changed-internal", payload).ok();
+    } else {
+        app.emit("entity-changed-internal", payload).ok();
+    }
+}
+
 /// Emit a pre-built event queued during a batch, honoring the registry for entity-*
 /// events while passing every other event through untouched.
 pub fn emit_queued<R: Runtime>(app: &AppHandle<R>, name: &str, payload: serde_json::Value) {

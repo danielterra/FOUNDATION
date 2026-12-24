@@ -852,11 +852,14 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
                     .map(|triple| triple.tx)
                     .max()
                     .unwrap_or(batch_tx);
-                crate::realtime::emit_internal_write_update(
+                let facts = app_for_notify.try_state::<crate::commands::query_worker::QueryWorker>()
+                    .and_then(|worker| worker.capture_write_facts(iri, predicates, &written_triples));
+                crate::realtime::emit_internal_write_update_with_facts(
                     &app_for_notify,
                     iri,
                     predicates,
                     entity_tx,
+                    facts.as_deref(),
                 );
                 predicate_invalidation.enqueue(predicates, entity_tx);
                 seen_subjects.push(iri.clone());
