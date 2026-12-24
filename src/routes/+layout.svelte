@@ -16,7 +16,6 @@
   import { appState } from '#lib/appState.svelte';
   import { activityPanelOpen, activityCount } from '#lib/stores/activityPanel';
   import { openEntity } from '#lib/blackboard';
-  import { getCurrentWindow } from '@tauri-apps/api/window';
 
   appState.databaseReadyForCurrentWebview = false;
 
@@ -588,12 +587,6 @@
     initializeLogging();
     document.addEventListener('click', handleLinkClick, true);
     window.addEventListener('foundation:widget-remove-error', handleWidgetOperationError);
-
-    try {
-      await getCurrentWindow().setDecorations(false);
-    } catch (e) {
-      console.error('[layout] setDecorations failed:', e);
-    }
 
     try {
       unlistenStartupMaintenance = await listen<StartupMaintenanceStatus>(
