@@ -10,6 +10,26 @@ const ORIGIN: &str = "widget_shortcuts";
 
 pub const PROFILE: &str = "foundation:ThisUser";
 
+/// Add the shared conversation inbox once. A removed shortcut records the
+/// user's choice and must not be restored at the next startup.
+pub fn initialize_conversation_shortcut(conn: &mut Connection) -> Result<(), String> {
+    const INBOX: &str = "foundation:ConversationInbox_1798113184080";
+    const TYPE: &str = "semantic_json_render";
+    if !Individual::exists(conn, PROFILE).map_err(|e| e.to_string())?
+        || !Individual::exists(conn, INBOX).map_err(|e| e.to_string())?
+    {
+        return Ok(());
+    }
+    let iri = shortcut_iri(PROFILE, INBOX, TYPE);
+    if Individual::exists(conn, &iri).map_err(|e| e.to_string())?
+        || Individual::get_from_retracted(conn, &iri).map_err(|e| e.to_string())?.is_some()
+    {
+        return Ok(());
+    }
+    set_pinned(conn, PROFILE, INBOX, TYPE, true)?;
+    Ok(())
+}
+
 // @story foundation:UserStory_1797331355354
 // @ac foundation:AcceptanceCriterion_1797331343504
 // @ac foundation:AcceptanceCriterion_1797331343599
@@ -239,6 +259,17 @@ mod tests {
         set_pinned(&mut conn, "test:owner", "test:spec", "semantic_json_render", false).unwrap();
         set_pinned(&mut conn, "test:owner", "test:inbox", "semantic_json_render", false).unwrap();
         assert!(list(&conn, "test:owner").unwrap().is_empty());
+
+        Individual::new(PROFILE)
+            .assert_without_icon(&mut conn, "foundation:Person", "Profile", "test").unwrap();
+        Individual::new("foundation:ConversationInbox_1798113184080")
+            .assert_without_icon(&mut conn, "foundation:ConversationInbox", "Conversas", "test").unwrap();
+        initialize_conversation_shortcut(&mut conn).unwrap();
+        initialize_conversation_shortcut(&mut conn).unwrap();
+        assert_eq!(list(&conn, PROFILE).unwrap().len(), 1);
+        set_pinned(&mut conn, PROFILE, "foundation:ConversationInbox_1798113184080", "semantic_json_render", false).unwrap();
+        initialize_conversation_shortcut(&mut conn).unwrap();
+        assert!(list(&conn, PROFILE).unwrap().is_empty());
     }
 
     #[test]

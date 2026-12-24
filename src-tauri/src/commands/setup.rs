@@ -727,6 +727,7 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
             crate::core_ontology::file_protection::sync_schema(conn)?;
             crate::core_ontology::whatsapp::sync_schema(conn)?;
             crate::core_ontology::widget_shortcuts::sync_schema(conn)?;
+            crate::core_ontology::widget_shortcuts::initialize_conversation_shortcut(conn)?;
             let width_roles_migrated = crate::commands::widget::migrate_widget_width_roles(conn)?;
             if width_roles_migrated > 0 {
                 super::log_backend(
@@ -1848,6 +1849,7 @@ pub async fn setup__init(
             let user = Individual::new("foundation:ThisUser");
             user.assert(conn, "foundation:Person", &user_name, "person", "setup")
                 .map_err(|e| format!("Failed to create Person: {}", e))?;
+            crate::core_ontology::widget_shortcuts::initialize_conversation_shortcut(conn)?;
             user.add_property(
                 conn,
                 "foundation:name",
