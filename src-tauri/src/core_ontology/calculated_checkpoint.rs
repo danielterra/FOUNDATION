@@ -132,6 +132,37 @@ pub fn replay_history_floors(conn: &Connection) -> Result<Vec<(String, i64)>, St
     Ok(floors.into_iter().collect())
 }
 
+
+/// Preserve a purge-start snapshot for every active replay-based aggregation.
+/// Existing checkpoints may need an older floor. Read this on the serialized
+/// writer before each batch so definitions created during maintenance are covered.
+pub fn purge_replay_floors(
+    conn: &Connection,
+    initial_floors: &[(String, i64)],
+    purge_start_tx: i64,
+) -> Result<Vec<(String, i64)>, String> {
+    use std::collections::BTreeMap;
+    if purge_start_tx < 0 {
+        return Err("purge snapshot cannot be negative".into());
+    }
+    let mut floors = initial_floors.iter().cloned().collect::<BTreeMap<_, _>>();
+    for triple in crate::owl::query_by_predicate(conn, "foundation:aggregation")
+        .map_err(|error| error.to_string())?.triples
+    {
+        let Some(definition) = triple.object.as_literal() else { continue };
+        let Ok(call) = foundation_core::owl::aggregation::parse_aggregation_call(&definition) else { continue };
+        if call.temporal.is_none() && call.func != foundation_core::owl::aggregation::AggregationFunc::Count {
+            continue;
+        }
+        for predicate in call.temporal_predicates() {
+            floors.entry(predicate)
+                .and_modify(|floor| *floor = (*floor).min(purge_start_tx))
+                .or_insert(purge_start_tx);
+        }
+    }
+    Ok(floors.into_iter().collect())
+}
+
 fn ensure_property(
     conn: &mut Connection,
     iri: &str,
@@ -211,6 +242,91 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn purge_floors_cover_new_aggregations_and_keep_older_checkpoints() {
+        let directory = tempfile::tempdir().unwrap();
+        let conn = foundation_core::eavto::initialize_db(&directory.path().join("purge-floors.sqlite")).unwrap();
+        insert_checkpoint_fact(&conn, "test:count", "foundation:aggregation", None,
+            Some("COUNT({{test:related}})"), None, Some("xsd:string"), 1);
+        let floors = purge_replay_floors(&conn, &[("test:related".into(), 3)], 8).unwrap();
+        assert_eq!(floors.iter().find(|(predicate, _)| predicate == "test:related").map(|(_, floor)| *floor), Some(3));
+        insert_checkpoint_fact(&conn, "test:later", "foundation:aggregation", None,
+            Some("COUNT({{test:other}})"), None, Some("xsd:string"), 2);
+        let floors = purge_replay_floors(&conn, &[("test:related".into(), 3)], 8).unwrap();
+        assert_eq!(floors.iter().find(|(predicate, _)| predicate == "test:related").map(|(_, floor)| *floor), Some(3));
+        assert_eq!(floors.iter().find(|(predicate, _)| predicate == "test:other").map(|(_, floor)| *floor), Some(8));
+    }
+
+    #[tokio::test]
+    async fn purge_preserves_anchor_and_rejects_stale_count_checkpoint() {
+        use foundation_core::owl::materialization::{
+            write_computed_property_if_snapshot_current, ComputedPropertyKind,
+        };
+        use crate::owl::{DbExecutor, Object, Triple};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("purge-checkpoint.sqlite");
+        let mut conn = foundation_core::eavto::initialize_db(&path).unwrap();
+        let text = |value: &str| Object::Literal {
+            value: value.into(),
+            datatype: Some("xsd:string".into()),
+            language: None,
+        };
+        crate::owl::assert_raw_triples(&mut conn, &[
+            Triple::new("test:count", "foundation:aggregation", text("COUNT({{test:source}})")),
+            Triple::new("test:item", "test:source", text("older")),
+        ], "test").unwrap();
+        crate::owl::assert_raw_triples(&mut conn, &[
+            Triple::new("test:item", "test:source", text("baseline")),
+        ], "test").unwrap();
+        let snapshot = crate::owl::current_snapshot_tx(&conn).unwrap();
+        conn.execute(
+            "UPDATE triples SET created_at=1 WHERE subject='test:item' AND predicate='test:source'",
+            [],
+        ).unwrap();
+        crate::owl::assert_raw_triples(&mut conn, &[
+            Triple::new("test:item", "test:source", text("changed")),
+        ], "test").unwrap();
+
+        let floors = purge_replay_floors(&conn, &[], snapshot).unwrap();
+        assert!(crate::owl::maintenance::purge_superseded_before(&mut conn, 50, 500, &floors).unwrap() > 0);
+        let anchor_exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM triples WHERE subject='test:item' AND predicate='test:source' AND tx=?1)",
+            [snapshot], |row| row.get(0),
+        ).unwrap();
+        assert!(anchor_exists, "purge must retain the snapshot anchor");
+
+        let executor = DbExecutor::new(conn, path);
+        let commit = |snapshot| write_computed_property_if_snapshot_current(
+            &executor, "test:owner".into(), "test:count".into(), "1".into(),
+            "xsd:integer".into(), snapshot,
+            vec![(String::new(), "test:source".into())],
+            vec![Triple::new("test:checkpoint", "foundation:processedThroughTx", Object::Integer(snapshot))],
+            ComputedPropertyKind::Aggregation, "foundation:formula".into(), "foundation:aggregation".into(),
+        );
+        let error = commit(snapshot).await.unwrap_err();
+        assert!(error.starts_with("calculated-property snapshot conflict"));
+        let stale_checkpoint = executor.read(|conn| {
+            crate::owl::get_literal_property(conn, "test:checkpoint", "foundation:processedThroughTx")
+                .map_err(|error| error.to_string())
+        }).await.unwrap();
+        assert!(stale_checkpoint.is_none(), "conflict must not commit a checkpoint");
+
+        let current = executor.read(|conn| crate::owl::current_snapshot_tx(conn)).await.unwrap();
+        commit(current).await.unwrap();
+        let saved = executor.read(|conn| {
+            let count = crate::owl::query_by_entity_predicate(conn, "test:owner", "test:count")
+                .map_err(|error| error.to_string())?.triples;
+            let checkpoint = crate::owl::query_by_entity_predicate(conn, "test:checkpoint", "foundation:processedThroughTx")
+                .map_err(|error| error.to_string())?.triples;
+            Ok((count, checkpoint))
+        }).await.unwrap();
+        assert_eq!(saved.0[0].object.as_literal().as_deref(), Some("1"));
+        assert_eq!(saved.0[0].object.datatype(), Some("xsd:integer"));
+        assert_eq!(saved.1[0].object.as_literal().as_deref(), Some(current.to_string().as_str()));
+        assert_eq!(saved.0[0].tx, saved.1[0].tx, "value and checkpoint must commit together");
     }
 
     #[test]

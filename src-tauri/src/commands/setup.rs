@@ -229,8 +229,11 @@ async fn run_retraction_purge(
         ),
     );
 
-    let replay_floors = executor
-        .read(crate::core_ontology::calculated_checkpoint::replay_history_floors)
+    let (replay_floors, purge_start_tx) = executor
+        .read(|conn| Ok((
+            crate::core_ontology::calculated_checkpoint::replay_history_floors(conn)?,
+            crate::owl::current_snapshot_tx(conn)?,
+        )))
         .await?;
     super::log_backend(
         "info",
@@ -250,11 +253,14 @@ async fn run_retraction_purge(
         let batch_started = std::time::Instant::now();
         let deleted = executor
             .write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
+                let protected = crate::core_ontology::calculated_checkpoint::purge_replay_floors(
+                    conn, &purge_floors, purge_start_tx,
+                )?;
                 owl::maintenance::purge_superseded_before(
                     conn,
                     cutoff,
                     RETRACTION_PURGE_BATCH_SIZE,
-                    &purge_floors,
+                    &protected,
                 )
                 .map(|count| count.to_string())
             })
@@ -286,8 +292,11 @@ async fn run_retraction_purge(
         let completion_floors = replay_floors.clone();
         let completion = executor
             .write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
+                let protected = crate::core_ontology::calculated_checkpoint::purge_replay_floors(
+                    conn, &completion_floors, purge_start_tx,
+                )?;
                 let still_pending =
-                    owl::maintenance::has_superseded_before(conn, cutoff, &completion_floors)
+                    owl::maintenance::has_superseded_before(conn, cutoff, &protected)
                         .map_err(|error| error.to_string())?;
                 if still_pending {
                     return Ok("pending".to_string());
@@ -969,6 +978,37 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
         }
     });
 
+    app.manage(crate::process_automation::executor::ActiveExecutions::new());
+
+    let app_for_executions = app.clone();
+    tauri::async_runtime::spawn(async move {
+        crate::process_automation::executor::recover_interrupted_executions(&app_for_executions)
+            .await;
+    });
+    super::log_backend("debug", "[STARTUP] recover_executions=spawned (background)");
+
+    let app_watchdog = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(tokio::time::Duration::from_secs(600)).await;
+            crate::process_automation::executor::recover_interrupted_executions(&app_watchdog)
+                .await;
+            crate::data_sync::request_worker::resume_pending_finalizations(&app_watchdog).await;
+        }
+    });
+    super::log_backend(
+        "debug",
+        "[STARTUP] execution_watchdog=spawned (10min interval)",
+    );
+
+    tauri::async_runtime::spawn(crate::process_automation::scheduler::reload(app.clone()));
+    tauri::async_runtime::spawn(crate::process_automation::task_scheduler::start(
+        app.clone(),
+    ));
+    tauri::async_runtime::spawn(crate::imap::sync_worker::start_data_source_workers(app.clone()));
+    crate::ingestion::start(app.clone());
+    crate::data_sync::request_worker::start_request_worker(app.clone());
+
     let purge_ready = match purge_task.await {
         Ok(Ok(())) => true,
         Ok(Err(error)) => {
@@ -1011,36 +1051,6 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
         app.state::<DbExecutor>().inner().clone(),
     );
 
-    app.manage(crate::process_automation::executor::ActiveExecutions::new());
-
-    let app_for_executions = app.clone();
-    tauri::async_runtime::spawn(async move {
-        crate::process_automation::executor::recover_interrupted_executions(&app_for_executions)
-            .await;
-    });
-    super::log_backend("debug", "[STARTUP] recover_executions=spawned (background)");
-
-    let app_watchdog = app.clone();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            tokio::time::sleep(tokio::time::Duration::from_secs(600)).await;
-            crate::process_automation::executor::recover_interrupted_executions(&app_watchdog)
-                .await;
-            crate::data_sync::request_worker::resume_pending_finalizations(&app_watchdog).await;
-        }
-    });
-    super::log_backend(
-        "debug",
-        "[STARTUP] execution_watchdog=spawned (10min interval)",
-    );
-
-    tauri::async_runtime::spawn(crate::process_automation::scheduler::reload(app.clone()));
-    tauri::async_runtime::spawn(crate::process_automation::task_scheduler::start(
-        app.clone(),
-    ));
-    tauri::async_runtime::spawn(crate::imap::sync_worker::start_data_source_workers(app.clone()));
-    crate::ingestion::start(app.clone());
-    crate::data_sync::request_worker::start_request_worker(app.clone());
     super::log_backend(
         "debug",
         &format!("[STARTUP] total_before_emit={}ms", t0.elapsed().as_millis()),

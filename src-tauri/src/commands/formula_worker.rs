@@ -1584,45 +1584,51 @@ async fn update_incremental_count(
             (value, watermark)
         }
         _ => {
-            let instance = instance_iri.to_string();
-            let property = property_iri.to_string();
-            let baseline = executor
-                .read(move |conn| {
-                    conn.execute_batch("BEGIN DEFERRED")
-                        .map_err(|error| error.to_string())?;
-                    let result = (|| {
-                        let snapshot = crate::owl::current_snapshot_tx(conn)?;
-                        let value = crate::owl::aggregation::evaluate_aggregation_for_instance(
-                            conn, &instance, &property,
-                        )?
-                        .parse::<i64>()
-                        .map_err(|error| format!("COUNT result is not an integer: {error}"))?;
-                        Ok((snapshot, value))
-                    })();
-                    match result {
-                        Ok(value) => {
-                            conn.execute_batch("COMMIT")
-                                .map_err(|error| error.to_string())?;
-                            Ok(value)
-                        }
-                        Err(error) => {
-                            let _ = conn.execute_batch("ROLLBACK");
-                            Err(error)
-                        }
+            // A new checkpoint must not commit a stale baseline after purge
+            // removed an older anchor. Retry if an input changed since the read.
+            const MAX_SNAPSHOT_RETRIES: usize = 8;
+            let mut last_conflict = String::new();
+            for _ in 0..MAX_SNAPSHOT_RETRIES {
+                let instance = instance_iri.to_string();
+                let property = property_iri.to_string();
+                let baseline = executor
+                    .read(move |conn| {
+                        crate::owl::with_read_snapshot(conn, |conn, snapshot| {
+                            let value = crate::owl::aggregation::evaluate_aggregation_for_instance(
+                                conn, &instance, &property,
+                            )?.parse::<i64>()
+                                .map_err(|error| format!("COUNT result is not an integer: {error}"))?;
+                            Ok((snapshot, value))
+                        })
+                    })
+                    .await
+                    .map_err(|error| MaterializationTerminal::Failed(error.to_string()))?;
+                let mut dependencies = vec![
+                    (String::new(), source_prop.to_string()),
+                    (instance_iri.to_string(), "rdf:type".into()),
+                    (property_iri.to_string(), "foundation:aggregation".into()),
+                    (source_prop.to_string(), "rdfs:domain".into()),
+                    (checkpoint.clone(), "foundation:processedThroughTx".into()),
+                ];
+                dependencies.extend(filter_props.iter().cloned().map(|predicate| (String::new(), predicate)));
+                let mut facts = checkpoint_identity(&checkpoint, instance_iri, property_iri);
+                facts.push(crate::owl::Triple::new(&checkpoint, "foundation:processedThroughTx", crate::owl::Object::Integer(baseline.0)));
+                match foundation_core::owl::materialization::write_computed_property_if_snapshot_current(
+                    executor, instance_iri.to_string(), property_iri.to_string(), baseline.1.to_string(),
+                    "xsd:integer".into(), baseline.0, dependencies, facts, ComputedPropertyKind::Aggregation,
+                    "foundation:formula".into(), "foundation:aggregation".into(),
+                ).await {
+                    Ok(_) => return Ok(baseline.1),
+                    Err(error) if error.starts_with("calculated-property snapshot conflict") => {
+                        last_conflict = error;
+                        tokio::task::yield_now().await;
                     }
-                })
-                .await
-                .map_err(|error| MaterializationTerminal::Failed(error.to_string()))?;
-            persist_count_checkpoint(
-                executor,
-                instance_iri,
-                property_iri,
-                &checkpoint,
-                baseline.1,
-                baseline.0,
-            )
-            .await?;
-            return Ok(baseline.1);
+                    Err(error) => return Err(MaterializationTerminal::Failed(error)),
+                }
+            }
+            return Err(MaterializationTerminal::Failed(format!(
+                "temporal snapshot conflict: COUNT baseline remained contended: {last_conflict}"
+            )));
         }
     };
 
