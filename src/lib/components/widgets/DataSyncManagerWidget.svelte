@@ -7,6 +7,8 @@
   import { invoke } from '@tauri-apps/api/core';
   import WidgetContainer from './WidgetContainer.svelte';
   import { createEntitySubscription } from '#lib/realtime/subscriptions';
+  import { Button } from '#lib/components/ui/button';
+  import DataSourceSettings from './DataSourceSettings.svelte';
 
   let { widgetId, entityId, windowState = 'normal', onWindowStateChange }: {
     widgetId: string;
@@ -119,6 +121,7 @@
   let loading   = $state(true);
   let loadError = $state<string | null>(null);
   let refreshError = $state<string | null>(null);
+  let settingsOpen = $state(false);
   let loadGeneration = 0;
   let needsInitialReplay = true;
 
@@ -213,6 +216,7 @@
 
   $effect(() => {
     void entityId;
+    settingsOpen = false;
     needsInitialReplay = true;
     untrack(() => loadSource());
   });
@@ -292,6 +296,16 @@
             {/if}
             {#if refreshError}
               <p class="refresh-error" role="status">{refreshError}</p>
+            {/if}
+            {#if source.transport_kind === 'integrated_library' && source.sync_namespace?.startsWith('imap_')}
+              {#if settingsOpen && entityId}
+                <DataSourceSettings sourceIri={entityId} onClose={() => settingsOpen = false}
+                  onSaved={() => { settingsOpen = false; void loadSource(); }} />
+              {:else}
+                <Button variant="outline" onclick={() => settingsOpen = true}>
+                  <span class="material-symbols-outlined">settings</span> Configurar fonte
+                </Button>
+              {/if}
             {/if}
 
       </div>

@@ -227,7 +227,18 @@ pub async fn imap__list_folders(
     use_tls: bool,
     username: String,
     password: String,
+    data_source_iri: Option<String>,
+    executor: State<'_, DbExecutor>,
 ) -> Result<Vec<String>, String> {
+    let password = if password.is_empty() {
+        let source = data_source_iri.ok_or("Informe a senha da conta IMAP.")?;
+        let (host, username) = (host.clone(), username.clone());
+        executor.read(move |conn| {
+            existing_test_password(conn, &source, &host, port, use_tls, &username)
+        }).await?
+    } else {
+        password
+    };
     tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
         let folders = list_imap_folders(&host, port, use_tls, &username, &password)?;
         Ok(folders)
