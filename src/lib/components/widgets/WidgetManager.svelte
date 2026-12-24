@@ -22,7 +22,6 @@
   import AIConversationWidget from './AIConversationWidget.svelte';
   import NotificationCenterWidget from './NotificationCenterWidget.svelte';
   import AICallHistoryWidget from './AICallHistoryWidget.svelte';
-  import EmailViewerWidget from './EmailViewerWidget.svelte';
   import SemanticJsonRenderWidget from './SemanticJsonRenderWidget.svelte';
   import WhatsAppHubWidget from './WhatsAppHubWidget.svelte';
   import WidgetSidebar from './WidgetSidebar.svelte';
@@ -1381,8 +1380,6 @@
       <NotificationCenterWidget widgetId={widget.id} entityId={widget.entity_id} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} conversationIri={activeConversationIri} />
     {:else if widget.widget_type === 'ai_call_history'}
       <AICallHistoryWidget widgetId={widget.id} entityId={widget.entity_id} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
-    {:else if widget.widget_type === 'email_viewer'}
-      <EmailViewerWidget widgetId={widget.id} entityId={widget.entity_id} conversationIri={activeConversationIri} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
     {:else if widget.widget_type === 'semantic_json_render' || widget.widget_type === 'whatsapp_conversation'}
       <SemanticJsonRenderWidget widgetId={widget.id} entityId={widget.entity_id} specTemplateIri={widget.spec_template_iri ?? null} isWhatsAppConversationWidget={widget.widget_type === 'whatsapp_conversation'} conversationIri={activeConversationIri} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
     {:else if widget.widget_type === 'whatsapp_hub'}
