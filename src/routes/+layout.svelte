@@ -413,8 +413,7 @@
       + automationUpdates.filter(update => automationUpdateStatus(update) === 'running').length
       + Number(retentionRunning)
       + Number(startupMaintenanceStatus?.phase === 'running')
-      + imapSyncs.filter(item => item.status === 'running').length
-      + imapExtractions.filter(item => item.status === 'running').length
+      + sourceSyncs.filter(item => item.status === 'running').length
     );
   });
 
@@ -557,36 +556,22 @@
     }
   }
 
-  type ImapSyncEvent = {
+  type SourceSyncEvent = {
     dataSourceIri: string;
-    accountLabel: string;
+    sourceLabel: string;
     storedCount?: number;
     error?: string;
   };
 
-  type ImapSyncToast = {
+  type SourceSyncToast = {
     dataSourceIri: string;
-    accountLabel: string;
     status: 'running' | 'done' | 'error';
     message: string;
   };
 
-  type ImapExtractionStartedEvent = { emailIri: string; subject: string };
-  type ImapExtractionFinishedEvent = { emailIri: string; subject: string; entitiesCount: number | null; error: string | null };
-
-  type ImapExtractionToast = {
-    emailIri: string;
-    subject: string;
-    status: 'running' | 'done' | 'error';
-    message: string;
-  };
-
-  let imapSyncs = $state<ImapSyncToast[]>([]);
-  let imapExtractions = $state<ImapExtractionToast[]>([]);
-  let unlistenImapSyncStarted: (() => void) | undefined;
-  let unlistenImapSyncFinished: (() => void) | undefined;
-  let unlistenImapExtractionStarted: (() => void) | undefined;
-  let unlistenImapExtractionFinished: (() => void) | undefined;
+  let sourceSyncs = $state<SourceSyncToast[]>([]);
+  let unlistenSourceSyncStarted: (() => void) | undefined;
+  let unlistenSourceSyncFinished: (() => void) | undefined;
   let retentionRunning = $state(false);
   let unlistenRetentionStarted: (() => void) | undefined;
   let unlistenRetentionComplete: (() => void) | undefined;
@@ -643,64 +628,28 @@
       }, TASK_NOTIFICATION_DURATION_MS);
     });
 
-    unlistenImapSyncStarted = await listen<ImapSyncEvent>('imap-sync-started', (event) => {
-      const { dataSourceIri, accountLabel } = event.payload;
-      const entry: ImapSyncToast = {
-        dataSourceIri, accountLabel,
+    unlistenSourceSyncStarted = await listen<SourceSyncEvent>('data-source-sync-started', (event) => {
+      const { dataSourceIri, sourceLabel } = event.payload;
+      const entry: SourceSyncToast = {
+        dataSourceIri,
         status: 'running',
-        message: `Verificando emails de ${accountLabel}`,
+        message: `Sincronizando ${sourceLabel}`,
       };
-      const existing = imapSyncs.findIndex(s => s.dataSourceIri === dataSourceIri);
-      if (existing >= 0) imapSyncs[existing] = entry;
-      else imapSyncs = [...imapSyncs, entry];
+      sourceSyncs = [...sourceSyncs.filter(item => item.dataSourceIri !== dataSourceIri), entry];
     });
 
-    unlistenImapSyncFinished = await listen<ImapSyncEvent>('imap-sync-finished', (event) => {
-      const { dataSourceIri, accountLabel, storedCount, error } = event.payload;
-      const toast: ImapSyncToast = error
-        ? { dataSourceIri, accountLabel, status: 'error', message: `Falha em ${accountLabel}: ${error}` }
-        : (storedCount && storedCount > 0)
-          ? { dataSourceIri, accountLabel, status: 'done', message: `${storedCount} ${storedCount === 1 ? 'email novo' : 'emails novos'} em ${accountLabel}` }
-          : { dataSourceIri, accountLabel, status: 'done', message: `Sem novos emails em ${accountLabel}` };
-
-      const existing = imapSyncs.findIndex(s => s.dataSourceIri === dataSourceIri);
-      if (existing >= 0) imapSyncs[existing] = toast;
-      else imapSyncs = [...imapSyncs, toast];
-
-      const dismissAfter = error ? 6000 : (storedCount && storedCount > 0 ? 4000 : 2000);
-      setTimeout(() => {
-        imapSyncs = imapSyncs.filter(s => !(s.dataSourceIri === dataSourceIri && s.status !== 'running'));
-      }, dismissAfter);
-    });
-
-    unlistenImapExtractionStarted = await listen<ImapExtractionStartedEvent>('imap-extraction-started', (event) => {
-      const { emailIri, subject } = event.payload;
-      const entry: ImapExtractionToast = {
-        emailIri, subject,
-        status: 'running',
-        message: `Extraindo dados: ${subject || '(sem assunto)'}`,
+    unlistenSourceSyncFinished = await listen<SourceSyncEvent>('data-source-sync-finished', (event) => {
+      const { dataSourceIri, sourceLabel, storedCount, error } = event.payload;
+      const entry: SourceSyncToast = {
+        dataSourceIri,
+        status: error ? 'error' : 'done',
+        message: error ? `Falha em ${sourceLabel}: ${error}`
+          : `${storedCount ?? 0} novo(s) item(ns) em ${sourceLabel}`,
       };
-      if (!imapExtractions.some(e => e.emailIri === emailIri)) {
-        imapExtractions = [...imapExtractions, entry];
-      }
-    });
-
-    unlistenImapExtractionFinished = await listen<ImapExtractionFinishedEvent>('imap-extraction-finished', (event) => {
-      const { emailIri, subject, entitiesCount, error } = event.payload;
-      const toast: ImapExtractionToast = error
-        ? { emailIri, subject, status: 'error', message: `Erro extraindo "${subject}": ${error}` }
-        : (entitiesCount && entitiesCount > 0)
-          ? { emailIri, subject, status: 'done', message: `${entitiesCount} ${entitiesCount === 1 ? 'entidade extraída' : 'entidades extraídas'} de "${subject}"` }
-          : { emailIri, subject, status: 'done', message: `Sem entidades em "${subject}"` };
-
-      const idx = imapExtractions.findIndex(e => e.emailIri === emailIri);
-      if (idx >= 0) imapExtractions[idx] = toast;
-      else imapExtractions = [...imapExtractions, toast];
-
-      const dismissAfter = error ? 6000 : (entitiesCount && entitiesCount > 0 ? 4000 : 1500);
+      sourceSyncs = [...sourceSyncs.filter(item => item.dataSourceIri !== dataSourceIri), entry];
       setTimeout(() => {
-        imapExtractions = imapExtractions.filter(e => !(e.emailIri === emailIri && e.status !== 'running'));
-      }, dismissAfter);
+        sourceSyncs = sourceSyncs.filter(item => item.dataSourceIri !== dataSourceIri || item.status === 'running');
+      }, error ? 6000 : 4000);
     });
 
     unlistenRecalc = await listen<FormulaProgressEvent>('formula-recalc-progress', (event) => {
@@ -731,10 +680,8 @@
     unlistenAutomationStarted?.();
     unlistenAutomationStep?.();
     unlistenAutomationFinished?.();
-    unlistenImapSyncStarted?.();
-    unlistenImapSyncFinished?.();
-    unlistenImapExtractionStarted?.();
-    unlistenImapExtractionFinished?.();
+    unlistenSourceSyncStarted?.();
+    unlistenSourceSyncFinished?.();
   });
 
   let unlistenWhatsAppActivityHolder: (() => void) | undefined;
@@ -749,7 +696,7 @@
 
 <GlobalModal />
 
-{#if whatsappActivity || recalcToast || automationUpdates.length > 0 || retentionRunning || startupToast || taskNotifications.length > 0 || widgetOperationErrors.length > 0 || imapSyncs.length > 0 || imapExtractions.length > 0 || $activityPanelOpen}
+{#if whatsappActivity || recalcToast || automationUpdates.length > 0 || retentionRunning || startupToast || taskNotifications.length > 0 || widgetOperationErrors.length > 0 || sourceSyncs.length > 0 || $activityPanelOpen}
   <aside class="toast-stack" class:activity-hidden={!$activityPanelOpen} aria-label="Atividades" inert={!$activityPanelOpen}>
     <div class="activity-panel-heading">
       <strong>Atividades</strong>
@@ -937,45 +884,22 @@
       </section>
     {/each}
 
-    {#each imapSyncs as sync (sync.dataSourceIri)}
+    {#each sourceSyncs as sync (sync.dataSourceIri)}
       <div class="automation-toast" class:failed={sync.status === 'error'} class:done={sync.status === 'done'} class:running={sync.status === 'running'}>
         {#if sync.status === 'running'}
           <div class="toast-thinking"><ThinkingDots /></div>
         {:else}
-          <span class="material-symbols-outlined toast-icon">
-            {sync.status === 'done' ? 'mark_email_read' : 'error'}
-          </span>
+          <span class="material-symbols-outlined toast-icon">{sync.status === 'done' ? 'sync' : 'error'}</span>
         {/if}
-        <div class="toast-body">
-          <span class="toast-label">{sync.message}</span>
-        </div>
+        <div class="toast-body"><span class="toast-label">{sync.message}</span></div>
         {#if sync.status !== 'running'}
-          <Button variant="ghost" size="icon-sm" class="toast-close" onclick={() => { imapSyncs = imapSyncs.filter(s => s.dataSourceIri !== sync.dataSourceIri); }}>
+          <Button variant="ghost" size="icon-sm" class="toast-close" onclick={() => { sourceSyncs = sourceSyncs.filter(item => item.dataSourceIri !== sync.dataSourceIri); }}>
             <span class="material-symbols-outlined">close</span>
           </Button>
         {/if}
       </div>
     {/each}
 
-    {#each imapExtractions as ext (ext.emailIri)}
-      <div class="automation-toast" class:failed={ext.status === 'error'} class:done={ext.status === 'done'} class:running={ext.status === 'running'}>
-        {#if ext.status === 'running'}
-          <div class="toast-thinking"><ThinkingDots /></div>
-        {:else}
-          <span class="material-symbols-outlined toast-icon">
-            {ext.status === 'done' ? 'psychology' : 'error'}
-          </span>
-        {/if}
-        <div class="toast-body">
-          <span class="toast-label">{ext.message}</span>
-        </div>
-        {#if ext.status !== 'running'}
-          <Button variant="ghost" size="icon-sm" class="toast-close" onclick={() => { imapExtractions = imapExtractions.filter(e => e.emailIri !== ext.emailIri); }}>
-            <span class="material-symbols-outlined">close</span>
-          </Button>
-        {/if}
-      </div>
-    {/each}
   </aside>
 {/if}
 

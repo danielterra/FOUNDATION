@@ -927,10 +927,10 @@ async fn run_data_source_loop(
             }
         };
         let _ = app.emit(
-            "imap-sync-started",
+            "data-source-sync-started",
             serde_json::json!({
                 "dataSourceIri": source.data_source_iri,
-                "accountLabel": account.username,
+                "sourceLabel": account.username,
             }),
         );
         let account_clone = account.clone();
@@ -1045,10 +1045,10 @@ async fn run_data_source_loop(
                 }
 
                 let _ = app.emit(
-                    "imap-sync-finished",
+                    "data-source-sync-finished",
                     serde_json::json!({
                         "dataSourceIri": data_source_iri,
-                        "accountLabel": account.username,
+                        "sourceLabel": account.username,
                         "storedCount": stored_count,
                     }),
                 );
@@ -1099,10 +1099,10 @@ async fn run_data_source_loop(
 
                 if should_alert_after_failure(failure_count) {
                     let _ = app.emit(
-                        "imap-sync-finished",
+                        "data-source-sync-finished",
                         serde_json::json!({
                             "dataSourceIri": source.data_source_iri,
-                            "accountLabel": account.username,
+                            "sourceLabel": account.username,
                             "error": msg,
                         }),
                     );
