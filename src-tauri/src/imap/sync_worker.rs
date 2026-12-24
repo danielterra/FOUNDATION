@@ -614,6 +614,19 @@ mod data_sync_ack_context_tests {
         configure_fixture_account(&executor, account_iri, 19991).await;
         let source_iri = crate::data_sync::source::integrated_library_data_source_iri("imap", account_iri);
 
+        executor.write({
+            let source = source_iri.clone();
+            move |conn| {
+                let alternate = "foundation:Automation_imap_worker_fixture";
+                Individual::new(alternate)
+                    .assert_without_icon(conn, "foundation:Automation", "Alternative transform", "test")
+                    .map_err(|error| error.to_string())?;
+                crate::owl::replace_all_property_iris(conn, &source, "foundation:transformAutomation", &[alternate], "test")
+                    .map_err(|error| error.to_string())?;
+                Ok(String::new())
+            }
+        }).await.unwrap();
+
         let source_for_read = source_iri.clone();
         let loaded = executor.read(move |conn| load_imap_data_source_config(conn, &source_for_read))
             .await.unwrap().expect("provisioned IMAP source");
@@ -624,6 +637,20 @@ mod data_sync_ack_context_tests {
         assert_eq!(loaded.account.username, "synthetic-user");
         assert_eq!(loaded.account.password, "synthetic-password");
         assert_eq!(loaded.account.monitored_folders, vec!["INBOX"]);
+        for mode in [crate::data_sync::integrated_library::TRANSFORM_TRIGGER_MANUAL,
+            crate::data_sync::integrated_library::TRANSFORM_TRIGGER_AFTER_EXTRACT] {
+            executor.write({
+                let source = source_iri.clone();
+                move |conn| {
+                    crate::owl::replace_all_property_literals(conn, &source, "foundation:transformTriggerMode", &[mode], "test")
+                        .map_err(|error| error.to_string())?;
+                    Ok(String::new())
+                }
+            }).await.unwrap();
+            let source = source_iri.clone();
+            assert!(executor.read(move |conn| load_imap_data_source_config(conn, &source))
+                .await.unwrap().is_some(), "capture must not depend on transform mode {mode}");
+        }
     }
 
     #[tokio::test]
@@ -800,7 +827,7 @@ pub async fn start_data_source_workers(app: AppHandle) {
     }
 }
 
-pub async fn start_data_source_sync(app: AppHandle, data_source_iri: String) {
+pub async fn start_data_source_sync(app: AppHandle, data_source_iri: String) -> Result<(), String> {
     let executor = app.state::<DbExecutor>().inner().clone();
     let data_source_for_read = data_source_iri.clone();
     let source = match executor
@@ -809,16 +836,15 @@ pub async fn start_data_source_sync(app: AppHandle, data_source_iri: String) {
     {
         Ok(Some(source)) => source,
         Ok(None) => {
-            crate::imap::log_error("IMAP DataSource is not eligible for processing");
-            return;
+            return Err("IMAP DataSource is not eligible for processing".into());
         }
         Err(error) => {
-            crate::imap::log_error(&format!("IMAP DataSource load failed: {error}"));
-            return;
+            return Err(format!("IMAP DataSource load failed: {error}"));
         }
     };
 
     spawn_data_source_sync(executor, app, source);
+    Ok(())
 }
 
 // @story foundation:UserStory_1776972953892
@@ -1030,6 +1056,9 @@ async fn run_data_source_loop(
                         None,
                     )
                     .await;
+                }
+                if stored_count > 0 {
+                    let _ = crate::ai::functions::data_sync::trigger_transform_after_extract(&app, &data_source_iri).await;
                 }
 
                 // After delivering emails, wait for server push notification before fetching again.
@@ -1906,25 +1935,6 @@ fn load_imap_data_source_config(
     if status.as_deref() != Some(crate::core_ontology::data_sync::DATASOURCE_STATUS_ACTIVE) {
         return Ok(None);
     }
-    let automation = crate::owl::get_iri_property(
-        conn,
-        data_source_iri,
-        "foundation:transformAutomation",
-    )
-    .map_err(|error| error.to_string())?;
-    let trigger_mode = crate::owl::get_literal_property(
-        conn,
-        data_source_iri,
-        "foundation:transformTriggerMode",
-    )
-    .map_err(|error| error.to_string())?;
-    if automation.as_deref() != Some("foundation:Automation_1797789106594")
-        || trigger_mode.as_deref()
-            != Some(crate::data_sync::integrated_library::TRANSFORM_TRIGGER_AFTER_EVENT)
-    {
-        return Ok(None);
-    }
-
     let account_iri = crate::owl::get_literal_property(
         conn,
         data_source_iri,

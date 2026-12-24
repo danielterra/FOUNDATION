@@ -314,6 +314,7 @@ pub struct DataSourceSaveInput {
     pub provider_config: serde_json::Value,
     pub credential: Option<DataSourceCredentialInput>,
     pub transform_automation_iri: Option<String>,
+    pub transform_trigger_mode: Option<String>,
     pub verification_token: Option<String>,
     pub verification_digest: Option<String>,
 }
@@ -415,6 +416,7 @@ pub async fn datasource__save(
         credential_class,
         credential_properties,
         input.transform_automation_iri,
+        input.transform_trigger_mode,
     ).await
 }
 
@@ -448,7 +450,7 @@ pub async fn datasource__start_sync(app: AppHandle, data_source_iri: String, exe
         }
     }).await?;
     match provider.as_str() {
-        "imap" => crate::imap::sync_worker::start_data_source_sync(app, data_source_iri).await,
+        "imap" => crate::imap::sync_worker::start_data_source_sync(app, data_source_iri).await?,
         _ => return Err(format!("No integrated-library adapter is registered for provider '{provider}'")),
     }
     Ok(())

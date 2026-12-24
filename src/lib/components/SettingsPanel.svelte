@@ -1236,6 +1236,7 @@
 						},
 					} : null,
 					transformAutomationIri: 'foundation:Automation_1797789106594',
+					transformTriggerMode: imapEditing === 'new' ? 'after_event' : null,
 					verificationToken: finalTest.verificationToken,
 					verificationDigest: finalTest.verificationDigest,
 				},
@@ -1245,7 +1246,7 @@
 			imapAvailableFolders = [];
 			imapSelectedFolders = [];
 			await loadImapAccounts();
-			invoke('datasource__start_sync', { dataSourceIri: savedIri });
+			await invoke('datasource__start_sync', { dataSourceIri: savedIri });
 		} catch (e) {
 			imapMessage = String(e);
 			imapError = true;

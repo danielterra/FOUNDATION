@@ -494,6 +494,7 @@ pub async fn save_data_source(
     credential_class: String,
     credential_properties: std::collections::BTreeMap<String, String>,
     transform_automation_iri: Option<String>,
+    transform_trigger_mode: Option<String>,
 ) -> Result<String, String> {
     let config: serde_json::Value = serde_json::from_str(&config_json)
         .map_err(|error| format!("Integrated library config is invalid JSON: {error}"))?;
@@ -501,6 +502,11 @@ pub async fn save_data_source(
         || credential_iri.trim().is_empty() || credential_class.trim().is_empty() || label.trim().is_empty()
     {
         return Err("Integrated library DataSource settings are incomplete".into());
+    }
+    if transform_trigger_mode.as_deref().is_some_and(|mode| !matches!(mode,
+        TRANSFORM_TRIGGER_AFTER_EVENT | TRANSFORM_TRIGGER_AFTER_EXTRACT | TRANSFORM_TRIGGER_MANUAL))
+    {
+        return Err("Integrated library transform trigger mode is unsupported".into());
     }
     let expected_iri = data_source_iri(&source_namespace, &source_key);
     if source_iri.as_deref().is_some_and(|iri| iri != expected_iri) {
@@ -554,6 +560,14 @@ pub async fn save_data_source(
                 Individual::clear_property(conn, &source, "foundation:transformAutomation", "data_sync").map_err(|e| e.to_string())?;
                 Individual::new(&source).add_property(conn, "foundation:transformAutomation", vec![Object::Iri(automation)], "data_sync")
                     .map_err(|e| e.to_string())?;
+            }
+            if let Some(mode) = transform_trigger_mode {
+                if crate::owl::get_literal_property(conn, &source, "foundation:transformTriggerMode")
+                    .map_err(|e| e.to_string())?.is_none()
+                {
+                    Individual::new(&source).add_property(conn, "foundation:transformTriggerMode", vec![str_lit(mode)], "data_sync")
+                        .map_err(|e| format!("DataSource transform trigger mode: {e}"))?;
+                }
             }
             Ok(source)
         })
@@ -706,6 +720,7 @@ mod tests {
                 .into_iter()
                 .collect(),
                 Some(TEST_AUTOMATION.to_string()),
+                Some(TRANSFORM_TRIGGER_AFTER_EVENT.to_string()),
             )
         };
 
@@ -717,6 +732,28 @@ mod tests {
             .unwrap();
 
         assert_ne!(first, second);
+        let initial_trigger = executor.read({
+            let source = first.clone();
+            move |conn| crate::owl::get_literal_property(conn, &source, "foundation:transformTriggerMode")
+                .map_err(|error| error.to_string())
+        }).await.unwrap();
+        assert_eq!(initial_trigger.as_deref(), Some(TRANSFORM_TRIGGER_AFTER_EVENT));
+        executor.write({
+            let source = first.clone();
+            move |conn| {
+                crate::owl::replace_all_property_literals(conn, &source, "foundation:transformTriggerMode", &[TRANSFORM_TRIGGER_MANUAL], "test")
+                    .map_err(|error| error.to_string())?;
+                Ok(String::new())
+            }
+        }).await.unwrap();
+        save("fixture-account-a", "A", "foundation:Credential_fixture_a", "a@example.test")
+            .await.unwrap();
+        let retained_trigger = executor.read({
+            let source = first.clone();
+            move |conn| crate::owl::get_literal_property(conn, &source, "foundation:transformTriggerMode")
+                .map_err(|error| error.to_string())
+        }).await.unwrap();
+        assert_eq!(retained_trigger.as_deref(), Some(TRANSFORM_TRIGGER_MANUAL));
         let values = executor
             .read(move |conn| {
                 let first_credential = crate::owl::get_iri_property(

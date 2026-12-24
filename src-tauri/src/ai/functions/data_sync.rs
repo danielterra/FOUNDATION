@@ -709,6 +709,20 @@ pub async fn trigger_transform_after_event(app: &AppHandle, ds_iri: &str) -> boo
     trigger_after_event_checked(app, ds_iri).await.unwrap_or(false)
 }
 
+/// Trigger a completed extraction only when the DataSource requests that mode.
+pub async fn trigger_transform_after_extract(app: &AppHandle, ds_iri: &str) -> bool {
+    let config = match crate::data_sync::source::load_data_source_config(
+        &app.state::<crate::owl::DbExecutor>(), ds_iri,
+    ).await {
+        Ok(config) => config,
+        Err(_) => return false,
+    };
+    if config.transform_trigger_mode != crate::data_sync::source::TRANSFORM_TRIGGER_AFTER_EXTRACT {
+        return false;
+    }
+    trigger_automatic_checked(app, ds_iri, true).await.unwrap_or(false)
+}
+
 /// Resume due DataSync work after startup and while the app remains open.
 /// Sources still opt in through their configured trigger mode.
 pub fn start_datasync_retry_scheduler(app: AppHandle) {

@@ -607,6 +607,7 @@
 						},
 					},
 					transformAutomationIri: 'foundation:Automation_1797789106594',
+					transformTriggerMode: 'after_event',
 					verificationToken: emailVerificationToken,
 					verificationDigest: emailVerificationDigest,
 				},
@@ -657,6 +658,7 @@
 				aiServiceIri,
 				aiModelIri,
 			});
+			await invoke('datasource__start_sync', { dataSourceIri: emailDataSourceIri });
 
 			onComplete?.();
 		} catch (e) {
