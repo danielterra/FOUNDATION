@@ -658,6 +658,12 @@ fn parse_payload(payload: &str) -> Option<(String, Vec<String>, Option<Vec<(Stri
             if pair.len() != 2 { return None; }
             Some((pair[0].as_str()?.to_string(), pair[1].as_str()?.to_string()))
         }).collect::<Option<Vec<_>>>()
+    }).or_else(|| {
+        // A new entity has no prior owners. This marker is set only after the
+        // creation transaction commits; other incomplete events still fall back.
+        (v.get("eventKey").and_then(|value| value.as_str()) == Some("entity-created")
+            && v.get("queryCreationCommitted").and_then(|value| value.as_bool()) == Some(true))
+            .then(Vec::new)
     });
     Some((entity_id, written_predicates, written_facts))
 }
@@ -2048,6 +2054,16 @@ mod tests {
     }
 
     #[test]
+    fn creation_without_committed_marker_keeps_safe_fallback() {
+        let (_, _, facts) = parse_payload(r#"{"entityId":"test:target","eventKey":"entity-created","writtenPredicates":["rdf:type"],"tx":1}"#).unwrap();
+        assert!(facts.is_none());
+        let (_, _, facts) = parse_payload(r#"{"entityId":"test:target","eventKey":"entity-created","queryCreationCommitted":true,"writtenPredicates":["rdf:type"],"tx":1}"#).unwrap();
+        assert_eq!(facts, Some(vec![]));
+        let (_, _, facts) = parse_payload(r#"{"entityId":"test:target","eventKey":"entity-updated","queryCreationCommitted":true,"writtenPredicates":["rdf:type"],"tx":1}"#).unwrap();
+        assert!(facts.is_none());
+    }
+
+    #[test]
     fn write_facts_exclude_unrelated_literal_content() {
         let (sender, _receiver) = unbounded_channel();
         let worker = QueryWorker {
@@ -2126,6 +2142,147 @@ mod tests {
             }
         }).await.expect("retraction notification must clear materialized result");
         forward.abort();
+    }
+
+    #[tokio::test]
+    async fn committed_assert_individual_creation_schedules_only_related_owner() {
+        use crate::ai::functions::{execute_tool, ToolCall};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("query-worker-assert-individual.db");
+        let mut conn = crate::eavto::connection::initialize_db(&path).unwrap();
+        let owner_a = "test:createOwnerA";
+        let owner_b = "test:createOwnerB";
+        let property = "test:createQuery";
+        let initial = vec![
+            Triple::new("test:CreateTarget", "rdf:type", Object::Iri("owl:Class".into())),
+            Triple::new("test:CreateOwner", "rdf:type", Object::Iri("owl:Class".into())),
+            Triple::new("test:createRelation", "rdf:type", Object::Iri("owl:ObjectProperty".into())),
+            Triple::new("test:createRelation", "rdfs:domain", Object::Iri("test:CreateTarget".into())),
+            Triple::new("test:createRelation", "rdfs:range", Object::Iri("test:CreateOwner".into())),
+            Triple::new(owner_a, "rdf:type", Object::Iri("test:CreateOwner".into())),
+            Triple::new(owner_b, "rdf:type", Object::Iri("test:CreateOwner".into())),
+            Triple::new(property, "foundation:queryConfig", Object::Literal {
+                value: r#"{"targetClass":"test:CreateTarget","filters":[{"propertyIri":"test:createRelation","operator":"eq","value":"{{self.iri}}"}]}"#.into(),
+                datatype: Some("xsd:string".into()), language: None,
+            }),
+            Triple::new(property, "rdfs:domain", Object::Iri("test:CreateOwner".into())),
+        ];
+        store::assert_triples(&mut conn, &initial, "query_worker_test").unwrap();
+        let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel();
+        let executor = DbExecutor::new_with_notify(conn, path, Some(notify_tx));
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        app.manage(crate::realtime::SubscriptionRegistry::default());
+        app.manage(executor.clone());
+        app.manage(QueryWorker::spawn(handle.clone(), executor.clone()));
+        register_listener(handle.clone());
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if app.state::<QueryWorker>().direct_filter_predicates.read().unwrap().contains("test:createRelation") { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }).await.expect("query cache ready");
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let _listener = app.listen("entity-changed-internal", move |event| {
+            let _ = event_tx.send(event.payload().to_string());
+        });
+        let call = ToolCall { name: "assert_individual".into(), arguments: serde_json::json!({
+            "operations":[{"class_iri":"test:CreateTarget", "label":"fixture", "icon":"https://example.com/icon.svg",
+                "properties":[{"property_iri":"test:createRelation", "values":[owner_a]}]}]
+        })};
+        let iri = executor.write(move |conn| {
+            let result = execute_tool(conn, &call, None, None);
+            if !result.success { return Err(result.error.unwrap_or_default()); }
+            result.result.and_then(|value| value["results"][0]["iri"].as_str().map(str::to_string))
+                .ok_or_else(|| "assert_individual did not return an IRI".to_string())
+        }).await.expect("create individual");
+        let first_iri = iri.clone();
+        let first_tx = executor.read(move |conn| crate::owl::entity_last_tx(conn, &first_iri)
+            .map_err(|error| error.to_string())?.ok_or_else(|| "created IRI has no tx".to_string())).await.unwrap();
+        crate::realtime::emit_queued_from_committed_write(&handle, "entity-created", serde_json::json!({"entityId": iri, "tx": first_tx}));
+        let payload = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let payload = event_rx.recv().await.expect("creation event");
+                let event: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                if event["entityId"] == iri && event["eventKey"] == "entity-created" { break payload; }
+            }
+        }).await.expect("creation event arrived");
+        let (entity, predicates, facts) = parse_payload(&payload).unwrap();
+        let owners = executor.read(move |conn| {
+            let cache = load_query_property_cache(conn);
+            let mut owners = try_collect_affected_jobs_with_facts(conn, &entity, &cache, &predicates, facts.as_deref())?
+                .into_iter().filter(|(_, p, _)| p == property).map(|(owner, _, _)| owner).collect::<Vec<_>>();
+            owners.sort();
+            Ok(owners)
+        }).await.unwrap();
+        assert_eq!(owners, vec![owner_a], "committed creation must not schedule unrelated owners");
+        let (subjects, _, written) = tokio::time::timeout(std::time::Duration::from_secs(10), notify_rx.recv())
+            .await.expect("write notification arrived").expect("notification channel");
+        assert!(subjects.contains_key(&iri));
+        assert!(written.iter().any(|triple| triple.subject == iri && triple.predicate == "test:createRelation"));
+
+        // Create another target without a relation. Its committed creation must
+        // schedule no owner; a later relation write must schedule its owner.
+        let second_call = ToolCall { name: "assert_individual".into(), arguments: serde_json::json!({
+            "operations":[{"class_iri":"test:CreateTarget", "label":"two-step", "icon":"https://example.com/icon.svg"}]
+        })};
+        let second = executor.write(move |conn| {
+            let result = execute_tool(conn, &second_call, None, None);
+            if !result.success { return Err(result.error.unwrap_or_default()); }
+            result.result.and_then(|value| value["results"][0]["iri"].as_str().map(str::to_string))
+                .ok_or_else(|| "assert_individual did not return an IRI".to_string())
+        }).await.unwrap();
+        let second_iri = second.clone();
+        let second_tx = executor.read(move |conn| crate::owl::entity_last_tx(conn, &second_iri)
+            .map_err(|error| error.to_string())?.ok_or_else(|| "created IRI has no tx".to_string())).await.unwrap();
+        crate::realtime::emit_queued_from_committed_write(&handle, "entity-created", serde_json::json!({"entityId": second, "tx": second_tx}));
+        let second_payload = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let payload = event_rx.recv().await.expect("creation event");
+                let event: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                if event["entityId"] == second && event["eventKey"] == "entity-created" { break payload; }
+            }
+        }).await.unwrap();
+        let (entity, predicates, facts) = parse_payload(&second_payload).unwrap();
+        let owners = executor.read(move |conn| {
+            let cache = load_query_property_cache(conn);
+            Ok(try_collect_affected_jobs_with_facts(conn, &entity, &cache, &predicates, facts.as_deref())?
+                .into_iter().filter(|(_, p, _)| p == property).map(|(owner, _, _)| owner).collect::<Vec<_>>())
+        }).await.unwrap();
+        assert!(owners.is_empty(), "creation without a relation must not schedule unrelated owners");
+
+        for (operation, value, expected) in [
+            ("add_property_values", owner_a, vec![owner_a]),
+            ("replace_property_values", owner_b, vec![owner_a, owner_b]),
+        ] {
+            let call = ToolCall { name: operation.into(), arguments: serde_json::json!({"operations":[{
+                "iri": second, "property_iri":"test:createRelation", "values":[value]
+            }]})};
+            executor.write(move |conn| {
+                let result = execute_tool(conn, &call, None, None);
+                if result.success { Ok(String::new()) } else { Err(result.error.unwrap_or_default()) }
+            }).await.unwrap();
+            let (predicates, written) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let (subjects, _, written) = notify_rx.recv().await.expect("write notification");
+                    if let Some(predicates) = subjects.get(&second) {
+                        if predicates.iter().any(|value| value == "test:createRelation") {
+                            break (predicates.clone(), written);
+                        }
+                    }
+                }
+            }).await.unwrap();
+            let facts = app.state::<QueryWorker>().capture_write_facts(&second, &predicates, &written);
+            let entity = second.clone();
+            let owners = executor.read(move |conn| {
+                let cache = load_query_property_cache(conn);
+                let mut owners = try_collect_affected_jobs_with_facts(conn, &entity, &cache, &predicates, facts.as_deref())?
+                    .into_iter().filter(|(_, p, _)| p == property).map(|(owner, _, _)| owner).collect::<Vec<_>>();
+                owners.sort();
+                Ok(owners)
+            }).await.unwrap();
+            assert_eq!(owners, expected, "{operation} must schedule its affected owner(s)");
+        }
     }
 
     /// `collect_affected_jobs` cenário B: entity é o owner → recebe job para si.

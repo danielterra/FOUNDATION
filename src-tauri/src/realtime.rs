@@ -728,16 +728,27 @@ pub fn emit_entity_changed_internal_for_event<R: Runtime>(
     written_predicates: &[String],
     tx: i64,
 ) {
-    app.emit(
-        "entity-changed-internal",
-        serde_json::json!({
+    emit_entity_changed_internal_event(app, event_key, entity_id, written_predicates, tx, false);
+}
+
+fn emit_entity_changed_internal_event<R: Runtime>(
+    app: &AppHandle<R>,
+    event_key: &str,
+    entity_id: &str,
+    written_predicates: &[String],
+    tx: i64,
+    committed_creation: bool,
+) {
+    let mut payload = serde_json::json!({
             "entityId": entity_id,
             "writtenPredicates": written_predicates,
             "tx": tx,
             "eventKey": event_key,
-        }),
-    )
-    .ok();
+        });
+    if committed_creation {
+        payload["queryCreationCommitted"] = serde_json::Value::Bool(true);
+    }
+    app.emit("entity-changed-internal", payload).ok();
 }
 
 /// Emits the generic write notification unless an explicit creation event has
@@ -785,6 +796,15 @@ pub fn emit_internal_write_update_with_facts<R: Runtime>(
 /// Emit a pre-built event queued during a batch, honoring the registry for entity-*
 /// events while passing every other event through untouched.
 pub fn emit_queued<R: Runtime>(app: &AppHandle<R>, name: &str, payload: serde_json::Value) {
+    emit_queued_inner(app, name, payload, false);
+}
+
+/// A batch caller invokes this only after the entity creation transaction commits.
+pub(crate) fn emit_queued_from_committed_write<R: Runtime>(app: &AppHandle<R>, name: &str, payload: serde_json::Value) {
+    emit_queued_inner(app, name, payload, true);
+}
+
+fn emit_queued_inner<R: Runtime>(app: &AppHandle<R>, name: &str, payload: serde_json::Value, committed_write: bool) {
     if name == "entity-updated" {
         if let Some(entity_id) = payload.get("entityId").and_then(|value| value.as_str()) {
             let predicates = payload
@@ -817,12 +837,13 @@ pub fn emit_queued<R: Runtime>(app: &AppHandle<R>, name: &str, payload: serde_js
                 .try_state::<SubscriptionRegistry>()
                 .is_none_or(|registry| registry.mark_internal_creation(entity_id, tx));
             if first_signal {
-                emit_entity_changed_internal_for_event(
+                emit_entity_changed_internal_event(
                     app,
                     name,
                     entity_id,
                     &["rdf:type".to_string()],
                     tx,
+                    committed_write,
                 );
             }
         }

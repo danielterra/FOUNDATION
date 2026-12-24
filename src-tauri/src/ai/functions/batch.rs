@@ -374,7 +374,7 @@ pub(super) fn run_atomic(
 
     if let Some(app_handle) = app {
         for (name, payload) in pending_events {
-            crate::realtime::emit_queued(app_handle, &name, payload);
+            crate::realtime::emit_queued_from_committed_write(app_handle, &name, payload);
         }
 
         dispatch_formula_recalcs(app_handle, before_tx, after_tx);
