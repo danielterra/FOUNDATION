@@ -569,6 +569,7 @@ pub async fn save_data_source(
                         .map_err(|e| format!("DataSource transform trigger mode: {e}"))?;
                 }
             }
+            crate::core_ontology::data_sync::link_data_source_if_application_instance_exists(conn, &source)?;
             Ok(source)
         })
     }).await
