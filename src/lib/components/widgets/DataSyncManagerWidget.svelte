@@ -8,7 +8,7 @@
   import WidgetContainer from './WidgetContainer.svelte';
   import { createEntitySubscription } from '#lib/realtime/subscriptions';
   import { Button } from '#lib/components/ui/button';
-  import DataSourceSettings from './DataSourceSettings.svelte';
+  import { sourceSettingsView } from '#lib/dataSync/providers/settings';
 
   let { widgetId, entityId, windowState = 'normal', onWindowStateChange }: {
     widgetId: string;
@@ -36,6 +36,7 @@
     sync_direction: string | null;
     transport_kind: string | null;
     sync_namespace: string | null;
+    provider: string | null;
     sync_schedule: string | null;
     counts: SourceCounts;
   }
@@ -62,6 +63,7 @@
     'foundation:lastConnectionError',
     'foundation:syncDirection',
     'foundation:transportKind',
+    'foundation:integratedLibraryProvider',
     'foundation:syncNamespace',
     'foundation:syncSchedule',
     'foundation:dataSourceRawRecordCount',
@@ -178,6 +180,7 @@
         last_connection_error: literal('foundation:lastConnectionError'),
         sync_direction: literal('foundation:syncDirection'),
         transport_kind: literal('foundation:transportKind'),
+        provider: literal('foundation:integratedLibraryProvider'),
         sync_namespace: literal('foundation:syncNamespace'),
         sync_schedule: literal('foundation:syncSchedule'),
         counts: {
@@ -297,9 +300,10 @@
             {#if refreshError}
               <p class="refresh-error" role="status">{refreshError}</p>
             {/if}
-            {#if source.transport_kind === 'integrated_library' && source.sync_namespace?.startsWith('imap_')}
+            {#if source.transport_kind === 'integrated_library' && sourceSettingsView(source.provider)}
               {#if settingsOpen && entityId}
-                <DataSourceSettings sourceIri={entityId} onClose={() => settingsOpen = false}
+                {@const SettingsView = sourceSettingsView(source.provider)}
+                <SettingsView sourceIri={entityId} onClose={() => settingsOpen = false}
                   onSaved={() => { settingsOpen = false; void loadSource(); }} />
               {:else}
                 <Button variant="outline" onclick={() => settingsOpen = true}>
