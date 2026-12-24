@@ -750,7 +750,7 @@ Example — find all active Tasks whose due date is before this Project's deadli
                 Parameter {
                     name: "file_iri".to_string(),
                     param_type: "string".to_string(),
-                    description: "IRI of the foundation:File individual holding the ZIP (e.g. 'foundation:EmailAttachment_1787310779670')".to_string(),
+                    description: "IRI of the foundation:File individual holding the ZIP (e.g. 'foundation:File_1787310779670')".to_string(),
                     required: true,
                     schema: None,
                 },

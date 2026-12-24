@@ -1203,11 +1203,11 @@ mod tests {
                 "test",
             )
             .unwrap();
-        Class::new("foundation:Email")
+        Class::new("foundation:Message")
             .assert(
                 &mut conn,
                 ClassType::OwlClass,
-                "Email",
+                "Message",
                 "mail",
                 None,
                 "test",
@@ -1223,6 +1223,7 @@ mod tests {
                     "foundation:IngestionSession",
                     "foundation:IngestionItem",
                     "foundation:IngestionControl",
+                    "foundation:WidgetType",
                 ],
                 Some("foundation:Status"),
                 None,
@@ -1239,8 +1240,8 @@ mod tests {
             )
             .unwrap();
         sync_schema(&mut conn).unwrap();
-        Individual::new("foundation:Email_fixture")
-            .assert(&mut conn, "foundation:Email", "Test email", "mail", "test")
+        Individual::new("foundation:Message_fixture")
+            .assert(&mut conn, "foundation:Message", "Test email", "mail", "test")
             .unwrap();
         conn
     }
@@ -1253,7 +1254,7 @@ mod tests {
                 conn,
                 "imap_email",
                 "rollback-thread",
-                "foundation:Email_fixture",
+                "foundation:Message_fixture",
                 "first",
             )?;
             Ok(())
@@ -1276,7 +1277,7 @@ mod tests {
                 conn,
                 "imap_email",
                 "rollback-thread",
-                "foundation:Email_fixture",
+                "foundation:Message_fixture",
                 "second",
             )?;
             Ok(())
@@ -1294,7 +1295,7 @@ mod tests {
     #[test]
     fn enqueue_is_idempotent_and_assigns_monotonic_sequences_per_conversation() {
         let mut conn = test_connection();
-        let source = "foundation:Email_fixture";
+        let source = "foundation:Message_fixture";
         let session = stable_iri("IngestionSession", &["imap_email", "account:thread-42"]);
         let first_item = stable_iri("IngestionItem", &["imap_email", "account:message-1"]);
         let second_item = stable_iri("IngestionItem", &["imap_email", "account:message-2"]);
@@ -1369,7 +1370,7 @@ mod tests {
     fn enqueue_sequence_matches_individual_projection_for_missing_invalid_and_multiple_values() {
         let mut conn = test_connection();
         let thread = "account:sequence-cases";
-        let source = "foundation:Email_fixture";
+        let source = "foundation:Message_fixture";
         enqueue_source_item(&mut conn, "imap_email", thread, source, "case-initial").unwrap();
         let session = stable_iri("IngestionSession", &["imap_email", thread]);
         let property = "foundation:ingestionNextSequence";
@@ -1413,7 +1414,7 @@ mod tests {
     fn enqueue_rollback_preserves_sequence_and_retry_assigns_it_once() {
         let mut conn = test_connection();
         let thread = "account:rollback-case";
-        let source = "foundation:Email_fixture";
+        let source = "foundation:Message_fixture";
         enqueue_source_item(&mut conn, "imap_email", thread, source, "rollback-first").unwrap();
         let session = stable_iri("IngestionSession", &["imap_email", thread]);
         let item = stable_iri("IngestionItem", &["imap_email", "rollback-second"]);
@@ -1450,13 +1451,13 @@ mod tests {
         use crate::owl::Object;
 
         let mut conn = test_connection();
-        Property::new("foundation:emailBody")
+        Property::new("foundation:content")
             .assert(
                 &mut conn,
                 PropertyType::DatatypeProperty,
-                "Email Body",
+                "Message Content",
                 None,
-                &["foundation:Email"],
+                &["foundation:Message"],
                 Some("xsd:string"),
                 None,
                 "test",
@@ -1478,7 +1479,7 @@ mod tests {
                 PropertyType::ObjectProperty,
                 "Attachments",
                 None,
-                &["foundation:Email"],
+                &["foundation:Message"],
                 Some("foundation:AbstractContinuant"),
                 None,
                 "test",
@@ -1493,10 +1494,10 @@ mod tests {
                 "test",
             )
             .unwrap();
-        Individual::new("foundation:Email_fixture")
+        Individual::new("foundation:Message_fixture")
             .add_property(
                 &mut conn,
-                "foundation:emailBody",
+                "foundation:content",
                 vec![Object::Literal {
                     value: "Published update".into(),
                     datatype: Some("xsd:string".into()),
@@ -1510,7 +1511,7 @@ mod tests {
             &mut conn,
             "whatsapp_status",
             "status-key",
-            "foundation:Email_fixture",
+            "foundation:Message_fixture",
             "status-key",
         )
         .unwrap());
@@ -1548,7 +1549,7 @@ mod tests {
                 "test",
             )
             .unwrap();
-        Individual::new("foundation:Email_fixture")
+        Individual::new("foundation:Message_fixture")
             .add_property(
                 &mut conn,
                 "foundation:attachments",
@@ -1561,7 +1562,7 @@ mod tests {
             &mut conn,
             "whatsapp_status",
             "status-key",
-            "foundation:Email_fixture",
+            "foundation:Message_fixture",
             "status-key",
         )
         .unwrap());
@@ -1589,7 +1590,7 @@ mod tests {
             &mut conn,
             "whatsapp_status",
             "status-key",
-            "foundation:Email_fixture",
+            "foundation:Message_fixture",
             "status-key",
         )
         .unwrap());
@@ -1604,9 +1605,35 @@ mod tests {
     #[test]
     fn publication_source_has_generic_context_without_fabricated_conversation() {
         let mut conn = test_connection();
+        Class::new("foundation:WidgetType").assert(
+            &mut conn, ClassType::OwlClass, "Widget Type", "widgets", None, "test",
+        ).unwrap();
+        for (iri, kind, range) in [
+            ("foundation:widgetTypeId", PropertyType::DatatypeProperty, "xsd:string"),
+            ("foundation:widgetSupportedClass", PropertyType::DatatypeProperty, "xsd:string"),
+            ("foundation:widgetDefaultWidth", PropertyType::DatatypeProperty, "xsd:decimal"),
+            ("foundation:widgetDefaultHeight", PropertyType::DatatypeProperty, "xsd:decimal"),
+            ("foundation:widgetUsageNote", PropertyType::DatatypeProperty, "xsd:string"),
+        ] {
+            Property::new(iri).assert(&mut conn, kind, iri, None, &["foundation:WidgetType"], Some(range),
+                (range == "xsd:decimal").then_some("unit:Pixel"), "test").unwrap();
+        }
         Individual::new("foundation:TestActiveStatus")
             .assert_without_icon(&mut conn, "foundation:Status", "Ativo", "test")
             .unwrap();
+        for status in [
+            "foundation:Status_1781300928585",
+            "foundation:Status_1781300928559",
+            "foundation:Status_1781300928612",
+        ] {
+            Individual::new(status)
+                .assert_without_icon(&mut conn, "foundation:Status", status, "test")
+                .unwrap();
+        }
+        Property::new("foundation:transformedInto").assert(
+            &mut conn, PropertyType::ObjectProperty, "Transformed Into", None,
+            &["owl:Thing"], Some("owl:Thing"), None, "test",
+        ).unwrap();
         crate::core_ontology::whatsapp::sync_schema(&mut conn).unwrap();
         Individual::new("foundation:WhatsAppStatus_fixture")
             .assert_without_icon(
@@ -1681,7 +1708,7 @@ mod tests {
             &mut conn,
             "imap_email",
             "account:thread-100",
-            "foundation:Email_fixture",
+            "foundation:Message_fixture",
             "account:message-100",
         )
         .unwrap();
@@ -1689,7 +1716,7 @@ mod tests {
             &mut conn,
             "imap_email",
             "account:thread-200",
-            "foundation:Email_fixture",
+            "foundation:Message_fixture",
             "account:message-200",
         )
         .unwrap();

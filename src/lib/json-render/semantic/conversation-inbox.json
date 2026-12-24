@@ -1,0 +1,61 @@
+{
+  "root": "conversations",
+  "elements": {
+    "conversations": {
+      "type": "Records",
+      "children": [],
+      "props": {
+        "title": "Conversas",
+        "columns": [
+          {
+            "id": "name",
+            "label": "Conversa",
+            "valueType": "text",
+            "sortable": true,
+            "filterOperators": [
+              "contains"
+            ]
+          },
+          {
+            "id": "peer",
+            "label": "Participantes",
+            "valueType": "reference"
+          },
+          {
+            "id": "preview",
+            "label": "Última mensagem",
+            "valueType": "reference"
+          },
+          {
+            "id": "status",
+            "label": "Estado",
+            "valueType": "reference"
+          }
+        ],
+        "defaultSort": {
+          "columnId": "name",
+          "direction": "asc"
+        },
+        "pageSize": 25,
+        "emptyMessage": "Nenhuma conversa encontrada."
+      },
+      "bindings": {
+        "records": {
+          "sources": [
+            {
+              "source": "entity",
+              "alias": "conversations",
+              "propertyIri": "foundation:inboxConversations",
+              "fields": {
+                "name": "rdfs:label",
+                "peer": "foundation:hasParticipant",
+                "status": "foundation:hasStatus",
+                "preview": "foundation:conversationLatestMessage"
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

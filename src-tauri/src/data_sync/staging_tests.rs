@@ -29,7 +29,7 @@ fn raw_record_exists_checks_for_the_expected_type() {
             Triple::new(
                 "foundation:OtherRecord_test",
                 "rdf:type",
-                Object::Iri("foundation:Email".to_string()),
+                Object::Iri("foundation:Message".to_string()),
             ),
         ],
         "test",

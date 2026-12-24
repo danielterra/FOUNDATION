@@ -43,8 +43,153 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
                 .assert(conn, kind, &label, comment.as_deref(), &domain_refs, Some(range), None, "shared_conversation_schema")
                 .map_err(|error| format!("Shared conversation property {iri}: {error}"))?;
         }
-        Ok(())
+        ensure_conversation_widgets(conn)
     })
+}
+
+fn ensure_conversation_widgets(conn: &mut Connection) -> Result<(), String> {
+    use crate::owl::{self, Class, ClassType, Property, PropertyType};
+
+    const INBOX_CLASS: &str = "foundation:ConversationInbox";
+    const INBOX: &str = "foundation:ConversationInbox_1798113184080";
+    const CONVERSATION_SPEC: &str = "foundation:JsonRenderSpec_1798043244585";
+    const INBOX_SPEC: &str = "foundation:JsonRenderSpec_1798113200359";
+    const ORIGIN: &str = "shared_conversation_schema";
+
+    for (iri, label, comment) in [
+        ("foundation:ConversationThread", "Conversation Thread", "A discussion within a conversation. Its topic is a display label, not an identity key."),
+        ("foundation:CommunicationMedium", "Communication Medium", "The channel through which a message is transmitted."),
+    ] {
+        if !Class::exists(conn, iri) {
+            Class::new(iri).assert(conn, ClassType::OwlClass, label, "forum", Some("foundation:AbstractContinuant"), ORIGIN)
+                .map_err(|error| error.to_string())?;
+            let _ = comment;
+        }
+    }
+    for (iri, label, domain, range, kind) in [
+        ("foundation:threadConversation", "Thread Conversation", "foundation:ConversationThread", CONVERSATION_CLASS, PropertyType::ObjectProperty),
+        ("foundation:threadTopic", "Thread Topic", "foundation:ConversationThread", "xsd:string", PropertyType::DatatypeProperty),
+        ("foundation:messageThread", "Message Thread", "foundation:Message", "foundation:ConversationThread", PropertyType::ObjectProperty),
+        ("foundation:transmittedVia", "Transmitted Via", "foundation:Message", "foundation:CommunicationMedium", PropertyType::ObjectProperty),
+        ("foundation:mediumName", "Medium Name", "foundation:CommunicationMedium", "xsd:string", PropertyType::DatatypeProperty),
+        ("foundation:mediumType", "Medium Type", "foundation:CommunicationMedium", "xsd:string", PropertyType::DatatypeProperty),
+    ] {
+        let current = Property::get(conn, iri).map_err(|error| error.to_string())?;
+        let (label, comment, mut domains) = if let Some(current) = current {
+            if current.property_type != kind || current.ranges.iter().any(|value| value != range) {
+                return Err(format!("Shared conversation property {iri} has an incompatible type or range"));
+            }
+            (current.label.unwrap_or_else(|| label.into()), current.comment, current.domains)
+        } else {
+            (label.into(), None, Vec::new())
+        };
+        if !domains.iter().any(|value| value == domain) { domains.push(domain.into()); }
+        let refs = domains.iter().map(String::as_str).collect::<Vec<_>>();
+        Property::new(iri).assert(conn, kind, &label, comment.as_deref(), &refs, Some(range), None, ORIGIN)
+            .map_err(|error| error.to_string())?;
+    }
+    if !Class::exists(conn, INBOX_CLASS) {
+        Class::new(INBOX_CLASS)
+            .assert(conn, ClassType::OwlClass, "Conversation Inbox", "forum", Some("foundation:AbstractContinuant"), ORIGIN)
+            .map_err(|error| error.to_string())?;
+    }
+    for (iri, label, domain, range, query) in [
+        ("foundation:inboxConversations", "Conversations", INBOX_CLASS, CONVERSATION_CLASS, serde_json::json!({
+            "targetClass": CONVERSATION_CLASS,
+            "filters": [{"propertyIri": "rdf:type", "operator": "eq", "value": CONVERSATION_CLASS}]
+        })),
+        ("foundation:conversationLatestMessage", "Latest Message", CONVERSATION_CLASS, "foundation:Message", serde_json::json!({
+            "targetClass": "foundation:Message",
+            "filters": [{"propertyIri": "foundation:partOfConversation", "operator": "eq", "value": "{{self.iri}}"}],
+            "orderBy": [{"propertyIri": "foundation:sentAt", "direction": "desc"}],
+            "limit": 1
+        })),
+    ] {
+        let current = Property::get(conn, iri).map_err(|error| error.to_string())?;
+        let (label, comment, mut domains) = if let Some(current) = current {
+            if current.property_type != PropertyType::ObjectProperty || current.ranges.iter().any(|value| value != range) {
+                return Err(format!("Shared conversation query {iri} has an incompatible type or range"));
+            }
+            (current.label.unwrap_or_else(|| label.into()), current.comment, current.domains)
+        } else {
+            (label.into(), None, Vec::new())
+        };
+        if !domains.iter().any(|value| value == domain) {
+            domains.push(domain.into());
+        }
+        let refs = domains.iter().map(String::as_str).collect::<Vec<_>>();
+        Property::new(iri).assert(conn, PropertyType::ObjectProperty, &label, comment.as_deref(), &refs, Some(range), None, ORIGIN)
+            .map_err(|error| error.to_string())?;
+        let query_text = query.to_string();
+        let config = owl::query_property::parse_query_config(&query_text).map_err(|error| error.to_string())?;
+        owl::query_property::validate_query_config(conn, &config).map_err(|error| format!("{iri}: {error}"))?;
+        match owl::get_literal_property(conn, iri, "foundation:queryConfig").map_err(|error| error.to_string())? {
+            Some(existing) => {
+                let existing: serde_json::Value = serde_json::from_str(&existing).map_err(|error| format!("{iri}: {error}"))?;
+                if existing != query {
+                    return Err(format!("Shared conversation query {iri} has a conflicting queryConfig"));
+                }
+            }
+            None => Individual::new(iri).add_property(conn, "foundation:queryConfig", vec![crate::owl::Object::Literal {
+                value: query_text, datatype: Some("xsd:string".into()), language: None,
+            }], ORIGIN).map_err(|error| error.to_string())?,
+        }
+    }
+    let status = crate::core_ontology::status::resolve_active_status(conn)?;
+    const EMAIL_MEDIUM: &str = "foundation:CommunicationMedium_1798114393256";
+    if !Individual::exists(conn, EMAIL_MEDIUM).map_err(|error| error.to_string())? {
+        let medium = Individual::new(EMAIL_MEDIUM);
+        medium.assert_without_icon(conn, "foundation:CommunicationMedium", "Email", ORIGIN).map_err(|error| error.to_string())?;
+        for (predicate, value) in [("foundation:mediumName", "Email"), ("foundation:mediumType", "email")] {
+            medium.add_property(conn, predicate, vec![owl::Object::Literal {
+                value: value.into(), datatype: Some("xsd:string".into()), language: None,
+            }], ORIGIN).map_err(|error| error.to_string())?;
+        }
+        medium.add_property(conn, STATUS, vec![owl::Object::Iri(status.clone())], ORIGIN).map_err(|error| error.to_string())?;
+    } else if !owl::is_instance_of(conn, EMAIL_MEDIUM, "foundation:CommunicationMedium") {
+        return Err(format!("{EMAIL_MEDIUM} is not a CommunicationMedium"));
+    }
+    if !Individual::exists(conn, INBOX).map_err(|error| error.to_string())? {
+        let inbox = Individual::new(INBOX);
+        inbox.assert_without_icon(conn, INBOX_CLASS, "Conversas", ORIGIN).map_err(|error| error.to_string())?;
+        inbox.add_property(conn, STATUS, vec![owl::Object::Iri(status.clone())], ORIGIN).map_err(|error| error.to_string())?;
+    } else if !owl::is_instance_of(conn, INBOX, INBOX_CLASS) {
+        return Err(format!("{INBOX} is not a ConversationInbox"));
+    }
+    for (iri, target, label, source, pins) in [
+        (CONVERSATION_SPEC, CONVERSATION_CLASS, "Conversation", include_str!("../../../src/lib/json-render/semantic/conversation-view.json"), &["Information_v1", "Records_v3", "Transcription_v8"][..]),
+        (INBOX_SPEC, INBOX, "Conversations", include_str!("../../../src/lib/json-render/semantic/conversation-inbox.json"), &["Records_v3"][..]),
+    ] {
+        if Individual::exists(conn, iri).map_err(|error| error.to_string())? {
+            if !owl::is_instance_of(conn, iri, "foundation:JsonRenderSpec") || owl::get_iri_property(conn, iri, "foundation:rendersEntity").map_err(|error| error.to_string())?.as_deref() != Some(target) {
+                return Err(format!("Shared conversation specification {iri} has a conflicting target"));
+            }
+            continue;
+        }
+        let spec = Individual::new(iri);
+        spec.assert_without_icon(conn, "foundation:JsonRenderSpec", label, ORIGIN).map_err(|error| error.to_string())?;
+        for (predicate, values) in [
+            (STATUS, vec![owl::Object::Iri(status.clone())]),
+            ("foundation:rendersEntity", vec![owl::Object::Iri(target.into())]),
+            ("foundation:specSource", vec![owl::Object::Literal { value: source.trim().into(), datatype: Some("xsd:string".into()), language: None }]),
+            ("foundation:widgetTypeId", vec![owl::Object::Literal { value: "semantic_json_render".into(), datatype: Some("xsd:string".into()), language: None }]),
+            ("foundation:usesComponentContract", pins.iter().map(|pin| owl::Object::Iri(format!("foundation:SemanticComponentDefinition_{pin}"))).collect()),
+        ] {
+            spec.add_property(conn, predicate, values, ORIGIN).map_err(|error| error.to_string())?;
+        }
+    }
+    for (class, spec) in [(CONVERSATION_CLASS, CONVERSATION_SPEC), (INBOX_CLASS, INBOX_SPEC)] {
+        if owl::get_literal_property(conn, class, "foundation:defaultWidgetType").map_err(|error| error.to_string())?.is_none() {
+            Individual::new(class).add_property(conn, "foundation:defaultWidgetType", vec![owl::Object::Literal {
+                value: "semantic_json_render".into(), datatype: Some("xsd:string".into()), language: None,
+            }], ORIGIN).map_err(|error| error.to_string())?;
+        }
+        match owl::get_iri_property(conn, class, "foundation:defaultWidgetSpec").map_err(|error| error.to_string())? {
+            None => Individual::new(class).add_property(conn, "foundation:defaultWidgetSpec", vec![owl::Object::Iri(spec.into())], ORIGIN).map_err(|error| error.to_string())?,
+            Some(_) => {}
+        }
+    }
+    Ok(())
 }
 
 /// Finds or creates the unique direct conversation for a previously resolved
@@ -166,6 +311,46 @@ mod tests {
     use std::sync::{Arc, Barrier};
 
     const ACTIVE_STATUS: &str = "test:ActiveStatus";
+
+    #[test]
+    fn shared_widgets_install_without_replacing_existing_specs() {
+        let mut conn = setup_test_db();
+        crate::owl::seed_icon_library(&mut conn);
+        configure_test_schema(&mut conn);
+        Property::new("rdf:type").assert(&mut conn, PropertyType::ObjectProperty, "type", None, &["rdfs:Resource"], Some("rdfs:Class"), None, "test").unwrap();
+        for (iri, label) in [("foundation:Message", "Message"), ("foundation:JsonRenderSpec", "Json Render Spec")] {
+            Class::new(iri).assert(&mut conn, ClassType::OwlClass, label, "circle", Some("owl:Thing"), "test").unwrap();
+        }
+        for (iri, kind, range) in [
+            ("foundation:partOfConversation", PropertyType::ObjectProperty, CONVERSATION_CLASS),
+            ("foundation:sentAt", PropertyType::DatatypeProperty, "xsd:dateTime"),
+            ("foundation:rendersEntity", PropertyType::ObjectProperty, "owl:Thing"),
+            ("foundation:usesComponentContract", PropertyType::ObjectProperty, "owl:Thing"),
+            ("foundation:specSource", PropertyType::DatatypeProperty, "xsd:string"),
+            ("foundation:widgetTypeId", PropertyType::DatatypeProperty, "xsd:string"),
+            ("foundation:defaultWidgetType", PropertyType::DatatypeProperty, "xsd:string"),
+            ("foundation:defaultWidgetSpec", PropertyType::ObjectProperty, "owl:Thing"),
+            ("foundation:hasStatus", PropertyType::ObjectProperty, "foundation:Status"),
+        ] {
+            Property::new(iri).assert(&mut conn, kind, iri, None, &["owl:Thing"], Some(range), None, "test").unwrap();
+        }
+        for pin in ["Information_v1", "Records_v3", "Transcription_v8"] {
+            Individual::new(&format!("foundation:SemanticComponentDefinition_{pin}"))
+                .assert_without_icon(&mut conn, "owl:Thing", pin, "test").unwrap();
+        }
+        sync_schema(&mut conn).unwrap();
+        let spec = "foundation:JsonRenderSpec_1798113200359";
+        let before = crate::owl::get_literal_property(&conn, spec, "foundation:specSource").unwrap();
+        sync_schema(&mut conn).unwrap();
+        assert!(before.is_some());
+        assert_eq!(before, crate::owl::get_literal_property(&conn, spec, "foundation:specSource").unwrap());
+        assert_eq!(get_iri_property(&conn, "foundation:ConversationInbox", "foundation:defaultWidgetSpec").unwrap().as_deref(), Some(spec));
+        assert!(crate::owl::is_instance_of(&conn, "foundation:CommunicationMedium_1798114393256", "foundation:CommunicationMedium"));
+        assert_eq!(crate::owl::get_literal_property(&conn, "foundation:CommunicationMedium_1798114393256", "foundation:mediumType").unwrap().as_deref(), Some("email"));
+        for iri in ["foundation:threadConversation", "foundation:threadTopic", "foundation:messageThread", "foundation:transmittedVia"] {
+            assert!(Property::get(&conn, iri).unwrap().is_some());
+        }
+    }
 
     #[test]
     fn shared_schema_installs_and_reuses_message_properties() {

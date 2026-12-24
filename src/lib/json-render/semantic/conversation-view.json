@@ -1,0 +1,350 @@
+{
+  "root": "chat",
+  "elements": {
+    "chat": {
+      "type": "Information",
+      "children": [
+        "history",
+        "threads",
+        "index",
+        "people",
+        "files",
+        "linkedTasks",
+        "linkedWidgets"
+      ],
+      "props": {
+        "title": "",
+        "layout": {
+          "columns": 1
+        }
+      },
+      "bindings": {
+        "facts": {
+          "source": "entity",
+          "propertyIri": "foundation:topic"
+        },
+        "relationships": {
+          "source": "entity",
+          "propertyIri": "foundation:conversationDirectPeer"
+        }
+      }
+    },
+    "history": {
+      "type": "Transcription",
+      "children": [],
+      "props": {
+        "title": "Mensagens",
+        "columns": [
+          {
+            "id": "sender",
+            "label": "De",
+            "valueType": "reference"
+          },
+          {
+            "id": "timestamp",
+            "label": "Enviada em",
+            "valueType": "date_time",
+            "sortable": true
+          },
+          {
+            "id": "content",
+            "label": "Mensagem",
+            "valueType": "text"
+          },
+          {
+            "id": "quote",
+            "label": "Resposta a",
+            "valueType": "reference"
+          },
+          {
+            "id": "media",
+            "label": "Anexo",
+            "valueType": "reference"
+          },
+          {
+            "id": "kind",
+            "label": "Tipo",
+            "valueType": "text"
+          },
+          {
+            "id": "status",
+            "label": "Estado",
+            "valueType": "reference"
+          }
+        ],
+        "defaultSort": {
+          "columnId": "timestamp",
+          "direction": "asc"
+        },
+        "initialWindow": "latest",
+        "senderColumn": "sender",
+        "timestampColumn": "timestamp",
+        "contentColumn": "content",
+        "quoteColumn": "quote",
+        "mediaColumn": "media",
+        "payloadTypeColumn": "kind",
+        "messageStatusColumn": "status",
+        "pageSize": 25,
+        "emptyMessage": "Ainda não há mensagens nesta conversa."
+      },
+      "bindings": {
+        "messages": {
+          "sources": [
+            {
+              "source": "entity",
+              "alias": "messages",
+              "propertyIri": "foundation:partOfConversation",
+              "direction": "incoming",
+              "classIri": "foundation:Message",
+              "fields": {
+                "sender": "foundation:sender",
+                "timestamp": "foundation:sentAt",
+                "content": "foundation:content",
+                "quote": "foundation:inReplyToMessage",
+                "media": "foundation:attachments",
+                "kind": "foundation:messageType",
+                "status": "foundation:hasStatus"
+              }
+            }
+          ]
+        }
+      }
+    },
+    "threads": {
+      "type": "Records",
+      "children": [],
+      "props": {
+        "title": "Tópicos",
+        "columns": [
+          {
+            "id": "topic",
+            "label": "Assunto",
+            "valueType": "text",
+            "sortable": true,
+            "filterOperators": [
+              "contains"
+            ]
+          },
+          {
+            "id": "start",
+            "label": "Início",
+            "valueType": "date_time",
+            "sortable": true
+          },
+          {
+            "id": "state",
+            "label": "Estado",
+            "valueType": "reference"
+          }
+        ],
+        "defaultSort": {
+          "columnId": "start",
+          "direction": "desc"
+        },
+        "pageSize": 5,
+        "emptyMessage": "Nenhum tópico separado."
+      },
+      "bindings": {
+        "records": {
+          "sources": [
+            {
+              "source": "entity",
+              "alias": "threads",
+              "direction": "incoming",
+              "propertyIri": "foundation:threadConversation",
+              "classIri": "foundation:ConversationThread",
+              "fields": {
+                "topic": "foundation:threadTopic",
+                "start": "foundation:hasStartTime",
+                "state": "foundation:hasStatus"
+              }
+            }
+          ]
+        }
+      }
+    },
+    "index": {
+      "type": "Records",
+      "children": [],
+      "props": {
+        "title": "Localizar por tópico ou mensagem",
+        "columns": [
+          {
+            "id": "thread",
+            "label": "Tópico",
+            "valueType": "reference",
+            "filterOperators": [
+              "equals"
+            ]
+          },
+          {
+            "id": "text",
+            "label": "Mensagem",
+            "valueType": "text",
+            "filterOperators": [
+              "contains"
+            ]
+          },
+          {
+            "id": "date",
+            "label": "Envio",
+            "valueType": "date_time",
+            "sortable": true
+          },
+          {
+            "id": "via",
+            "label": "Canal",
+            "valueType": "reference"
+          }
+        ],
+        "defaultSort": {
+          "columnId": "date",
+          "direction": "desc"
+        },
+        "pageSize": 5,
+        "emptyMessage": "Nenhuma mensagem encontrada."
+      },
+      "bindings": {
+        "records": {
+          "sources": [
+            {
+              "source": "entity",
+              "alias": "index",
+              "direction": "incoming",
+              "classIri": "foundation:Message",
+              "propertyIri": "foundation:partOfConversation",
+              "fields": {
+                "thread": "foundation:messageThread",
+                "text": "foundation:content",
+                "date": "foundation:sentAt",
+                "via": "foundation:transmittedVia"
+              }
+            }
+          ]
+        }
+      }
+    },
+    "people": {
+      "type": "Information",
+      "children": [],
+      "props": {
+        "title": "Participantes",
+        "layout": {
+          "columns": 1
+        }
+      },
+      "bindings": {
+        "relationships": {
+          "source": "entity",
+          "propertyIri": "foundation:hasParticipant"
+        }
+      }
+    },
+    "files": {
+      "type": "Information",
+      "children": [],
+      "props": {
+        "title": "Arquivos e estado da conversa",
+        "layout": {
+          "columns": 1
+        }
+      },
+      "bindings": {
+        "relationships": {
+          "source": "entity",
+          "propertyIri": "foundation:hasFile"
+        },
+        "facts": {
+          "source": "entity",
+          "propertyIri": "foundation:hasStatus"
+        }
+      }
+    },
+    "linkedTasks": {
+      "type": "Records",
+      "children": [],
+      "props": {
+        "title": "Tarefas vinculadas",
+        "columns": [
+          {
+            "id": "name",
+            "label": "Nome",
+            "valueType": "text",
+            "sortable": true
+          },
+          {
+            "id": "state",
+            "label": "Estado",
+            "valueType": "reference"
+          }
+        ],
+        "defaultSort": {
+          "columnId": "name",
+          "direction": "asc"
+        },
+        "pageSize": 5,
+        "emptyMessage": "Sem vínculos adicionais."
+      },
+      "bindings": {
+        "records": {
+          "sources": [
+            {
+              "source": "entity",
+              "alias": "tasks",
+              "direction": "incoming",
+              "classIri": "foundation:Task",
+              "propertyIri": "foundation:delegatedFromConversation",
+              "fields": {
+                "name": "rdfs:label",
+                "state": "foundation:hasStatus"
+              }
+            }
+          ]
+        }
+      }
+    },
+    "linkedWidgets": {
+      "type": "Records",
+      "children": [],
+      "props": {
+        "title": "Widgets vinculados",
+        "columns": [
+          {
+            "id": "name",
+            "label": "Nome",
+            "valueType": "text",
+            "sortable": true
+          },
+          {
+            "id": "state",
+            "label": "Estado",
+            "valueType": "reference"
+          }
+        ],
+        "defaultSort": {
+          "columnId": "name",
+          "direction": "asc"
+        },
+        "pageSize": 5,
+        "emptyMessage": "Sem vínculos adicionais."
+      },
+      "bindings": {
+        "records": {
+          "sources": [
+            {
+              "source": "entity",
+              "alias": "widgets",
+              "direction": "incoming",
+              "classIri": "foundation:Widget",
+              "propertyIri": "foundation:partOfConversation",
+              "fields": {
+                "name": "rdfs:label",
+                "state": "foundation:hasStatus"
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

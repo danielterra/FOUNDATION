@@ -3188,7 +3188,7 @@ mod tests {
             }
             let source = "foundation:Email_BacklogFixture";
             Individual::new(source)
-                .assert_without_icon(&mut conn, "foundation:Email", "Fixture", "ingestion_test")
+                .assert_without_icon(&mut conn, "foundation:Message", "Fixture", "ingestion_test")
                 .unwrap();
             enqueue_source_item(
                 &mut conn,
@@ -4811,7 +4811,7 @@ mod tests {
                 "foundation:messageHtmlContent".into(),
                 Object::Literal {
                     value: "<html><script>tracking noise</script></html>".into(),
-                    datatype: Some("rdf:HTML".into()),
+                    datatype: Some("xsd:string".into()),
                     language: None,
                 },
             ),
@@ -4823,7 +4823,7 @@ mod tests {
             assert!(facts.contains(company), "Missing company: {company}");
             assert!(facts.contains(location), "Missing location: {location}");
         }
-        assert!(!facts.contains("emailBodyHtml"));
+        assert!(!facts.contains("foundation:messageHtmlContent"));
         assert!(!facts.contains("tracking noise"));
     }
 
@@ -4844,7 +4844,7 @@ mod tests {
                 "foundation:messageHtmlContent".into(),
                 Object::Literal {
                     value: "<html><head><title>Alert</title><script>tracking()</script></head><body><h1>Senior Researcher</h1><p>Acme · Remote</p><p>Salary: R$ 12,000 per month</p><p>Apply by 30 November 2026</p></body></html>".into(),
-                    datatype: Some("rdf:HTML".into()),
+                    datatype: Some("xsd:string".into()),
                     language: None,
                 },
             ),
@@ -4990,7 +4990,7 @@ mod tests {
                 .unwrap();
         }
 
-        let email_iri = "foundation:Email_IngestionProviderEval";
+        let email_iri = "foundation:Message_IngestionProviderEval";
         let conversation_key = "provider-eval-linkedin-job-alert";
         let expected = [
             (
@@ -5022,7 +5022,7 @@ mod tests {
         email
             .assert(
                 &mut conn,
-                "foundation:Email",
+                "foundation:Message",
                 "LinkedIn job alert",
                 "mail",
                 "ingestion_eval",
@@ -5031,7 +5031,7 @@ mod tests {
         email
             .add_property(
                 &mut conn,
-                "foundation:emailSubject",
+                "rdfs:label",
                 vec![Object::Literal {
                     value: "Seu alerta de vaga para Líder técnico em São Paulo".into(),
                     datatype: Some("xsd:string".into()),
@@ -5043,7 +5043,7 @@ mod tests {
         email
             .add_property(
                 &mut conn,
-                "foundation:emailBody",
+                "foundation:content",
                 vec![Object::Literal {
                     value: text_body,
                     datatype: Some("xsd:string".into()),
@@ -5055,10 +5055,10 @@ mod tests {
         email
             .add_property(
                 &mut conn,
-                "foundation:emailBodyHtml",
+                "foundation:messageHtmlContent",
                 vec![Object::Literal {
                     value: "<html><script>tracking noise</script>not ingestion input</html>".into(),
-                    datatype: Some("rdf:HTML".into()),
+                    datatype: Some("xsd:string".into()),
                     language: None,
                 }],
                 "ingestion_eval",
