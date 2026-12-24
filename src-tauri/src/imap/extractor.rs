@@ -6,6 +6,12 @@
 pub struct ParsedEmail {
     pub message_id: String,
     pub conversation_key: String,
+    /// Message identifiers from all References headers, in source order.
+    #[serde(default)]
+    pub references: Vec<String>,
+    /// Message identifiers from all In-Reply-To headers, in source order.
+    #[serde(default)]
+    pub in_reply_to: Vec<String>,
     pub from: String,
     pub to: Vec<String>,
     pub subject: String,

@@ -1639,6 +1639,17 @@ fn parse_raw_email_with_fallback(
 ) -> Result<ParsedEmail, String> {
     let parsed = mailparse::parse_mail(raw).map_err(|e| e.to_string())?;
 
+    let parse_reference_ids = |header: &str| -> Vec<String> {
+        parsed.headers.get_all_values(header).iter()
+            .flat_map(|value| value.split_whitespace())
+            .map(|id| id.trim().trim_start_matches('<').trim_end_matches('>'))
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let references = parse_reference_ids("References");
+    let in_reply_to = parse_reference_ids("In-Reply-To");
+
     let message_id = parsed
         .headers
         .get_first_value("Message-ID")
@@ -1658,6 +1669,8 @@ fn parse_raw_email_with_fallback(
                 .split_whitespace()
                 .next()
                 .unwrap_or_default()
+                .trim_start_matches('<')
+                .trim_end_matches('>')
                 .to_string()
         })
         .filter(|value| !value.is_empty())
@@ -1701,6 +1714,8 @@ fn parse_raw_email_with_fallback(
     Ok(ParsedEmail {
         message_id,
         conversation_key,
+        references,
+        in_reply_to,
         from,
         to,
         subject,
@@ -2027,6 +2042,35 @@ mod tests {
         let parsed = parse_raw_email_with_fallback(raw, "imap-uid:account:INBOX:42:100").unwrap();
 
         assert_eq!(parsed.message_id, "message-42@example.com");
+    }
+
+    #[test]
+    fn structured_email_preserves_normalized_reply_references() {
+        let raw = b"Message-ID: <reply@example.com>\r\nReferences: <root@example.com>\r\n <middle@example.com>\r\nIn-Reply-To: <middle@example.com>\r\n\r\nBody";
+        let parsed = parse_raw_email_with_fallback(raw, "fallback").unwrap();
+
+        assert_eq!(parsed.references, ["root@example.com", "middle@example.com"]);
+        assert_eq!(parsed.in_reply_to, ["middle@example.com"]);
+        assert_eq!(parsed.conversation_key, "root@example.com");
+        let staged = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(staged["references"][0], "root@example.com");
+        assert_eq!(staged["in_reply_to"][0], "middle@example.com");
+
+        let existing: ParsedEmail = serde_json::from_str(r#"{"message_id":"old","conversation_key":"old","from":"a@example.com","to":[],"subject":"","date":null,"body":"","body_html":null}"#).unwrap();
+        assert!(existing.references.is_empty());
+        assert!(existing.in_reply_to.is_empty());
+    }
+
+    #[test]
+    fn root_and_reply_use_the_same_normalized_conversation_key() {
+        let root = parse_raw_email_with_fallback(
+            b"Message-ID: <root@example.com>\r\n\r\nRoot", "fallback-root",
+        ).unwrap();
+        let reply = parse_raw_email_with_fallback(
+            b"Message-ID: <reply@example.com>\r\nReferences: <root@example.com>\r\nIn-Reply-To: <root@example.com>\r\n\r\nReply", "fallback-reply",
+        ).unwrap();
+        assert_eq!(root.conversation_key, "root@example.com");
+        assert_eq!(reply.conversation_key, root.conversation_key);
     }
 
     const MULTIPART_WITH_CSV: &[u8] = b"From: alice@example.com\r\n\
