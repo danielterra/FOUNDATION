@@ -897,6 +897,7 @@ async fn run_data_source_loop(
 ) {
     const BACKOFFS: [u64; 3] = [5, 30, 120];
     let mut failure_count: usize = 0;
+    let mut connection_recorded = false;
 
     loop {
         if *cancel.borrow() {
@@ -952,10 +953,10 @@ async fn run_data_source_loop(
 
         match result {
             Ok(Ok(emails)) => {
-                if failure_count > 0 {
-                    failure_count = 0;
+                failure_count = 0;
+                if !connection_recorded {
                     let iri = account.iri.clone();
-                    executor
+                    let result = executor
                         .write(move |conn| {
                             Individual::clear_property(
                                 conn,
@@ -981,8 +982,13 @@ async fn run_data_source_loop(
                                 .map_err(|e| e.to_string())?;
                             Ok(String::new())
                         })
-                        .await
-                        .ok();
+                        .await;
+                    match result {
+                        Ok(_) => connection_recorded = true,
+                        Err(error) => crate::imap::log_error(&format!(
+                            "IMAP DataSource connection state could not be recorded: {error}"
+                        )),
+                    }
                 }
 
                 // @story foundation:UserStory_1797330106330
@@ -1089,6 +1095,7 @@ async fn run_data_source_loop(
                 }
 
                 failure_count += 1;
+                connection_recorded = false;
 
                 if should_alert_after_failure(failure_count) {
                     let _ = app.emit(
