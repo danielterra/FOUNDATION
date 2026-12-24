@@ -16,6 +16,37 @@ const PERSON_CLASS: &str = "foundation:Person";
 const DIRECT_PEER: &str = "foundation:conversationDirectPeer";
 const STATUS: &str = "foundation:hasStatus";
 
+/// Ensure the shared properties used by channel transformations exist at startup.
+pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
+    use crate::owl::{Property, PropertyType};
+
+    crate::owl::with_transaction(conn, |conn| {
+        for (iri, label, comment, domain, range, kind) in [
+            (DIRECT_PEER, "Direct Conversation Peer", "The confirmed other participant of a direct conversation.", CONVERSATION_CLASS, "foundation:AgentCapacity", PropertyType::ObjectProperty),
+            ("foundation:messageDataSource", "Message Data Source", "The account-specific DataSource that supplied this message.", "foundation:Message", "foundation:DataSource", PropertyType::ObjectProperty),
+            ("foundation:messageHtmlContent", "Message HTML Content", "The original formatted HTML body of a message, when provided by its source.", "foundation:Message", "xsd:string", PropertyType::DatatypeProperty),
+        ] {
+            let current = Property::get(conn, iri).map_err(|error| error.to_string())?;
+            let (label, comment, mut domains) = if let Some(current) = current {
+                if current.property_type != kind || current.ranges.iter().any(|value| value != range) {
+                    return Err(format!("Shared conversation property {iri} has an incompatible type or range"));
+                }
+                (current.label.unwrap_or_else(|| label.into()), current.comment, current.domains)
+            } else {
+                (label.into(), Some(comment.into()), Vec::new())
+            };
+            if !domains.iter().any(|value| value == domain) {
+                domains.push(domain.into());
+            }
+            let domain_refs = domains.iter().map(String::as_str).collect::<Vec<_>>();
+            Property::new(iri)
+                .assert(conn, kind, &label, comment.as_deref(), &domain_refs, Some(range), None, "shared_conversation_schema")
+                .map_err(|error| format!("Shared conversation property {iri}: {error}"))?;
+        }
+        Ok(())
+    })
+}
+
 /// Finds or creates the unique direct conversation for a previously resolved
 /// Person IRI. The lookup and creation run under `BEGIN IMMEDIATE`, so writers
 /// from different channels serialize and cannot create parallel conversations.
@@ -135,6 +166,23 @@ mod tests {
     use std::sync::{Arc, Barrier};
 
     const ACTIVE_STATUS: &str = "test:ActiveStatus";
+
+    #[test]
+    fn shared_schema_installs_and_reuses_message_properties() {
+        let mut conn = setup_test_db();
+        sync_schema(&mut conn).unwrap();
+        sync_schema(&mut conn).unwrap();
+        for (iri, kind, domain, range) in [
+            (DIRECT_PEER, PropertyType::ObjectProperty, CONVERSATION_CLASS, "foundation:AgentCapacity"),
+            ("foundation:messageDataSource", PropertyType::ObjectProperty, "foundation:Message", "foundation:DataSource"),
+            ("foundation:messageHtmlContent", PropertyType::DatatypeProperty, "foundation:Message", "xsd:string"),
+        ] {
+            let property = crate::owl::Property::get(&conn, iri).unwrap().unwrap();
+            assert_eq!(property.property_type, kind);
+            assert!(property.domains.iter().any(|value| value == domain));
+            assert!(property.ranges.iter().any(|value| value == range));
+        }
+    }
 
     fn configure_test_schema(conn: &mut Connection) {
         for (iri, label, parent) in [
