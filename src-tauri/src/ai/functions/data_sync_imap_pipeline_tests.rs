@@ -370,9 +370,9 @@ async fn packaged_imap_code_task_creates_shared_conversation_and_message() {
     let source = configure_data_source(&executor, "synthetic-script-account", 1).await;
     let payload = serde_json::json!({
         "message_id": "<fixture@example.test>", "conversation_key": "fixture",
-        "from": "sender@example.test", "to": ["synthetic-user"],
+        "from": "sender@example.test", "to": ["synthetic-user", "recipient@example.test"],
         "subject": "Fixture", "body": "Hello", "body_html": "<p>Hello</p>",
-        "date": "2026-12-24T12:00:00Z", "attachments": [], "in_reply_to": []
+        "date": "2026-12-24T12:00:00Z", "attachments": [], "in_reply_to": ["unknown@example.test"]
     }).to_string();
     let raw = crate::data_sync::staging::stage_structured_event(&executor, StructuredEventInput {
         data_source_iri: &source, structured_payload: payload,
@@ -442,5 +442,19 @@ async fn packaged_imap_code_task_creates_shared_conversation_and_message() {
     let (links, status, _) = stored_entities(&executor, &raw).await;
     assert!(links.iter().any(|iri| iri.contains("Message")));
     assert!(links.iter().any(|iri| iri.contains("Conversation")));
+    assert!(links.iter().any(|iri| iri.contains("ConversationThread")));
     assert_eq!(status.as_deref(), Some("foundation:Pending"));
+    let message = links.iter().find(|iri| iri.contains("Message")).unwrap().clone();
+    let (receivers, html, thread, reply) = executor.read(move |conn| {
+        Ok((
+            crate::owl::get_all_iri_properties(conn, &message, "foundation:receiver").map_err(|e| e.to_string())?,
+            crate::owl::get_literal_property(conn, &message, "foundation:messageHtmlContent").map_err(|e| e.to_string())?,
+            crate::owl::get_iri_property(conn, &message, "foundation:messageThread").map_err(|e| e.to_string())?,
+            crate::owl::get_iri_property(conn, &message, "foundation:inReplyToMessage").map_err(|e| e.to_string())?,
+        ))
+    }).await.unwrap();
+    assert_eq!(receivers.len(), 2);
+    assert_eq!(html.as_deref(), Some("<p>Hello</p>"));
+    assert!(thread.is_some());
+    assert!(reply.is_none(), "An unknown reply target must not be guessed");
 }
