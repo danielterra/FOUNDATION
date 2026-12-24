@@ -144,9 +144,22 @@ pub fn set_pinned(
             let definitions = crate::commands::widget::try_blackboard__list_widget_types(conn)?;
             let definition = definitions.iter().find(|definition| definition.id == widget_type)
                 .ok_or("Widget shortcut type is not available")?;
-            if definition.supported_class != "owl:Thing"
-                && !owl::is_instance_of(conn, entity, &definition.supported_class)
-            {
+            // Semantic widgets render an entity through its default specification.
+            // Their registry type describes the specification, not the rendered entity.
+            let supports_entity = if widget_type == "semantic_json_render" {
+                crate::commands::widget::resolve_widget_spec_template(conn, entity, widget_type)
+                    .is_some_and(|spec| {
+                        owl::is_instance_of(conn, &spec, "foundation:JsonRenderSpec")
+                            && owl::get_iri_property(conn, &spec, "foundation:rendersEntity")
+                                .ok().flatten().is_some_and(|target| {
+                                    target == entity || owl::is_instance_of(conn, entity, &target)
+                                })
+                    })
+            } else {
+                definition.supported_class == "owl:Thing"
+                    || owl::is_instance_of(conn, entity, &definition.supported_class)
+            };
+            if !supports_entity {
                 return Err("Widget shortcut type does not support this entity".into());
             }
         }
@@ -171,6 +184,59 @@ pub fn set_pinned(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn semantic_conversation_shortcut_validates_the_rendered_entity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = owl::initialize_db(&dir.path().join("semantic-shortcut.sqlite")).unwrap();
+        sync_schema(&mut conn).unwrap();
+        for class in ["foundation:Person", "foundation:ConversationInbox", "foundation:JsonRenderSpec", "foundation:WidgetType"] {
+            if !owl::Class::exists(&conn, class) {
+                owl::Class::new(class).assert(&mut conn, owl::ClassType::OwlClass, class, "circle", Some("owl:Thing"), "test").unwrap();
+            }
+        }
+        for (property, kind, range) in [
+            ("foundation:widgetTypeId", owl::PropertyType::DatatypeProperty, "xsd:string"),
+            ("foundation:widgetSupportedClass", owl::PropertyType::DatatypeProperty, "xsd:string"),
+            ("foundation:widgetDefaultWidthRole", owl::PropertyType::DatatypeProperty, "xsd:string"),
+            ("foundation:widgetDefaultWidth", owl::PropertyType::DatatypeProperty, "xsd:decimal"),
+            ("foundation:widgetDefaultHeight", owl::PropertyType::DatatypeProperty, "xsd:decimal"),
+            ("foundation:defaultWidgetSpec", owl::PropertyType::ObjectProperty, "owl:Thing"),
+            ("foundation:rendersEntity", owl::PropertyType::ObjectProperty, "owl:Thing"),
+        ] {
+            if owl::Property::get(&conn, property).unwrap().is_none() {
+                owl::Property::new(property).assert(&mut conn, kind, property, None, &["owl:Thing"], Some(range), None, "test").unwrap();
+            }
+        }
+        for (iri, class) in [
+            ("test:owner", "foundation:Person"),
+            ("test:inbox", "foundation:ConversationInbox"),
+            ("test:other", "foundation:Person"),
+            ("test:spec", "foundation:JsonRenderSpec"),
+            ("test:widget", "foundation:WidgetType"),
+        ] {
+            Individual::new(iri).assert_without_icon(&mut conn, class, iri, "test").unwrap();
+        }
+        let widget = Individual::new("test:widget");
+        for (property, value) in [
+            ("foundation:widgetTypeId", "semantic_json_render"),
+            ("foundation:widgetSupportedClass", "foundation:JsonRenderSpec"),
+            ("foundation:widgetDefaultWidthRole", "3/6"),
+        ] {
+            widget.add_property(&mut conn, property, vec![literal(value)], "test").unwrap();
+        }
+        for (property, value) in [("foundation:widgetDefaultWidth", 700.0), ("foundation:widgetDefaultHeight", 500.0)] {
+            widget.add_property(&mut conn, property, vec![Object::Number(value)], "test").unwrap();
+        }
+        Individual::new("foundation:ConversationInbox").add_property(&mut conn, "foundation:defaultWidgetSpec", vec![Object::Iri("test:spec".into())], "test").unwrap();
+        Individual::new("test:spec").add_property(&mut conn, "foundation:rendersEntity", vec![Object::Iri("foundation:ConversationInbox".into())], "test").unwrap();
+        let shortcut = set_pinned(&mut conn, "test:owner", "test:inbox", "semantic_json_render", true).unwrap().unwrap();
+        assert_eq!(shortcut.entity_id, "test:inbox");
+        assert_eq!(list(&conn, "test:owner").unwrap().len(), 1);
+        assert!(set_pinned(&mut conn, "test:owner", "test:other", "semantic_json_render", true).is_err());
+        set_pinned(&mut conn, "test:owner", "test:inbox", "semantic_json_render", false).unwrap();
+        assert!(list(&conn, "test:owner").unwrap().is_empty());
+    }
 
     #[test]
     fn shortcut_can_be_pinned_unpinned_and_pinned_again() {
