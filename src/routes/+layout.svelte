@@ -13,7 +13,6 @@
   import GlobalModal from '#lib/components/GlobalModal.svelte';
   import ThinkingDots from '#lib/components/ThinkingDots.svelte';
   import BackgroundActivityToast from '#lib/components/BackgroundActivityToast.svelte';
-  import AppHeader from '#lib/components/AppHeader.svelte';
   import { appState } from '#lib/appState.svelte';
   import { activityPanelOpen, activityCount } from '#lib/stores/activityPanel';
   import { openEntity } from '#lib/blackboard';
@@ -688,7 +687,6 @@
 </script>
 
 <div class="app-shell" class:activity-open={$activityPanelOpen}>
-  <AppHeader />
   <main class="app-main">
     {@render children()}
   </main>
