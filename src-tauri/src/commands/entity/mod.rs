@@ -229,6 +229,8 @@ pub async fn owl__search_entities(
     let limit = limit.unwrap_or(100);
     let candidates = if type_iri.is_none() {
         crate::core_ontology::search::prepare_global_text_candidates(&query, limit, 0).await
+    } else if let Some(class_iri) = type_iri.as_deref().filter(|iri| *iri != "owl:Class") {
+        crate::core_ontology::search::prepare_class_text_candidates(&query, class_iri, limit).await
     } else {
         None
     };
@@ -251,18 +253,18 @@ pub async fn owl__search_entities(
             } else if let Some(ref class_iri) = type_iri {
                 let tokens: Vec<String> =
                     query.split_whitespace().map(|s| s.to_lowercase()).collect();
-                let (results, _) = crate::core_ontology::search::search(
-                    conn,
-                    &tokens,
-                    None,
-                    Some(class_iri.as_str()),
-                    None,
-                    false,
-                    limit,
-                    0,
-                )
-                .map_err(|e| e.to_string())?;
-                results
+                let indexed = match candidates {
+                    Some(candidates) => crate::core_ontology::search::search_class_candidates(
+                        conn, candidates, class_iri, &query, limit,
+                    ).map_err(|e| e.to_string())?,
+                    None => None,
+                };
+                match indexed {
+                    Some(results) => results,
+                    None => crate::core_ontology::search::search(
+                        conn, &tokens, None, Some(class_iri.as_str()), None, false, limit, 0,
+                    ).map_err(|e| e.to_string())?.0,
+                }
             } else {
                 let search = match candidates {
                     Some(candidates) => {

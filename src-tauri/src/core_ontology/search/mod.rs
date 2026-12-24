@@ -32,6 +32,51 @@ pub(crate) async fn prepare_global_text_candidates(
     .ok()
 }
 
+pub(crate) async fn prepare_class_text_candidates(
+    query: &str,
+    class_iri: &str,
+    limit: usize,
+) -> Option<GlobalTextCandidates> {
+    let query = query.to_owned();
+    let class_iri = class_iri.to_owned();
+    if query.trim().is_empty() {
+        return None;
+    }
+    tokio::task::spawn_blocking(move || {
+        GlobalTextCandidates(crate::search::search_published_by_class(
+            &query,
+            Some(&class_iri),
+            engine::text_candidate_limit(limit, 0),
+        ))
+    })
+    .await
+    .ok()
+}
+
+pub(crate) fn search_class_candidates(
+    conn: &Connection,
+    candidates: GlobalTextCandidates,
+    class_iri: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Option<Vec<SearchResult>>> {
+    let Some(iris) = candidates.0 else { return Ok(None) };
+    let classes: std::collections::HashSet<String> =
+        crate::owl::Class::get_descendant_iris(conn, class_iri)?.into_iter().collect();
+    let batch = crate::eavto::query::batch_load_triples_for_subjects(conn, &iris)
+        .map_err(|e| crate::owl::OwlError::DatabaseError(e.to_string()))?;
+    let tokens = search_tokens(query);
+    let results = iris.iter().filter_map(|iri| {
+        let triples = batch.get(iri)?;
+        let belongs = triples.iter().any(|t| t.predicate == "rdf:type"
+            && t.object.as_iri().is_some_and(|class| classes.contains(class)));
+        belongs.then(|| enrich_from_triples(
+            conn, iri, triples, scoring::matched_properties_for_tokens(iri, triples, &tokens),
+        ))
+    }).take(limit).collect();
+    Ok(Some(results))
+}
+
 /// Rich search result for instances, including matched properties, concept type and status.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -545,5 +590,24 @@ mod secret_index_tests {
             vec!["test:item"]
         );
         assert_search_results();
+    }
+}
+
+#[cfg(test)]
+mod class_candidate_tests {
+    #[test]
+    fn indexed_candidates_recheck_current_class_and_limit() {
+        use crate::eavto::{Object, Triple};
+        let mut conn = crate::eavto::test_helpers::setup_test_db();
+        crate::eavto::store::assert_triples(&mut conn, &[
+            Triple::new("test:child", "rdfs:subClassOf", Object::Iri("test:parent".into())),
+            Triple::new("test:match", "rdf:type", Object::Iri("test:child".into())),
+            Triple::new("test:stale", "rdf:type", Object::Iri("test:other".into())),
+        ], "test").unwrap();
+        let candidates = super::GlobalTextCandidates(Some(vec!["test:stale".into(), "test:match".into()]));
+        let results = super::search_class_candidates(&conn, candidates, "test:parent", "example", 1).unwrap().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "test:match");
+        assert!(super::search_class_candidates(&conn, super::GlobalTextCandidates(None), "test:parent", "example", 1).unwrap().is_none());
     }
 }
