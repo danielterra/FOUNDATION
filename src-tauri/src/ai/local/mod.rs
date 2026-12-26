@@ -1,9 +1,13 @@
 use std::num::NonZeroU32;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tauri::Emitter;
 use tokio::sync::Mutex;
 
 use llama_cpp_2::context::params::LlamaContextParams;
+use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
@@ -16,7 +20,8 @@ use crate::ai::{GenerateRequest, GenerateResponse, ToolCall};
 use crate::commands::local_model::{resolve_local_model, LocalModelDescriptor};
 
 // The guard follows each blocking worker through context destruction, including cancellation.
-static RESIDENT_MODEL: Mutex<Option<(String, LlamaModel)>> = Mutex::const_new(None);
+type ResidentModel = Option<(String, Arc<LlamaModel>)>;
+static RESIDENT_MODEL: Mutex<ResidentModel> = Mutex::const_new(None);
 
 lazy_static::lazy_static! {
     static ref LLAMA_BACKEND: std::sync::Mutex<Option<Arc<LlamaBackend>>> =
@@ -25,8 +30,120 @@ lazy_static::lazy_static! {
 
 const LOCAL_CONTEXT_WINDOW: u32 = 65536;
 const LOCAL_MAX_OUTPUT_TOKENS: u32 = 2048;
+const CACHED_CONTEXT_GROWTH_TOKENS: u32 = 512;
+const SESSION_CACHE_IDLE_LIMIT: Duration = Duration::from_secs(120);
+const SESSION_CACHE_PRESSURE_INTERVAL: Duration = Duration::from_secs(2);
 const LOOKAHEAD_FLUSH_THRESHOLD: usize = 20;
 const TOOL_DESC_MAX_LEN: usize = 80;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SessionCacheKey {
+    profile: PathBuf,
+    agent_iri: String,
+    conversation_iri: String,
+}
+
+struct OwnedLlamaContext {
+    // Field order drops the native context before releasing its model.
+    context: LlamaContext<'static>,
+    model: Arc<LlamaModel>,
+}
+
+impl OwnedLlamaContext {
+    fn new(
+        model: Arc<LlamaModel>,
+        backend: &LlamaBackend,
+        params: LlamaContextParams,
+    ) -> Result<Self, String> {
+        let context = model
+            .new_context(backend, params)
+            .map_err(|error| error.to_string())?;
+        // SAFETY: The Arc owns the stable model allocation. The private context
+        // never escapes its owner and drops before its owning Arc.
+        let context =
+            unsafe { std::mem::transmute::<LlamaContext<'_>, LlamaContext<'static>>(context) };
+        Ok(Self { context, model })
+    }
+}
+
+/// One context bounded by the current request's memory budget.
+struct SessionKvCache {
+    owned: OwnedLlamaContext,
+    key: SessionCacheKey,
+    tokens: Vec<llama_cpp_2::token::LlamaToken>,
+    context_tokens: u32,
+    last_used: Instant,
+}
+
+impl SessionKvCache {
+    fn rewind(&mut self, requested: &[llama_cpp_2::token::LlamaToken]) -> usize {
+        let prefix = reusable_prefix(&self.tokens, requested);
+        if prefix > 0
+            && self.owned.context.kv_cache_seq_pos_min(0) == 0
+            && self.owned.context.kv_cache_seq_pos_max(0) >= (prefix - 1) as i32
+            && self
+                .owned
+                .context
+                .kv_cache_seq_rm(0, Some(prefix as u32), None)
+                .is_ok()
+        {
+            self.tokens.truncate(prefix);
+            return prefix;
+        }
+        self.owned.context.clear_kv_cache();
+        self.tokens.clear();
+        0
+    }
+}
+
+#[derive(Default)]
+struct InferenceOptions<'a> {
+    cache_key: Option<&'a SessionCacheKey>,
+    blackboard_context: Option<&'a str>,
+    #[cfg(test)]
+    deterministic: bool,
+}
+
+static SESSION_KV_CACHE: std::sync::Mutex<Option<SessionKvCache>> = std::sync::Mutex::new(None);
+
+static CACHE_MAINTENANCE_RUNNING: AtomicBool = AtomicBool::new(false);
+
+fn should_evict_idle_context(idle_for: Duration, normal_pressure: bool) -> bool {
+    !normal_pressure || idle_for >= SESSION_CACHE_IDLE_LIMIT
+}
+
+fn start_cache_maintenance() {
+    if CACHE_MAINTENANCE_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let worker = std::thread::Builder::new()
+        .name("local-kv-maintenance".into())
+        .spawn(|| loop {
+            std::thread::sleep(SESSION_CACHE_PRESSURE_INTERVAL);
+            let mut cache = match SESSION_KV_CACHE.try_lock() {
+                Ok(cache) => cache,
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    let mut cache = poisoned.into_inner();
+                    *cache = None;
+                    CACHE_MAINTENANCE_RUNNING.store(false, Ordering::Release);
+                    return;
+                }
+            };
+            if cache.as_ref().is_some_and(|entry| {
+                should_evict_idle_context(entry.last_used.elapsed(), memory_pressure_is_normal())
+            }) {
+                *cache = None;
+            }
+            if cache.is_none() {
+                CACHE_MAINTENANCE_RUNNING.store(false, Ordering::Release);
+                return;
+            }
+        });
+    if worker.is_err() {
+        CACHE_MAINTENANCE_RUNNING.store(false, Ordering::Release);
+    }
+}
 
 fn get_or_init_backend() -> Result<Arc<LlamaBackend>, String> {
     let mut guard = LLAMA_BACKEND
@@ -44,11 +161,22 @@ fn get_or_init_backend() -> Result<Arc<LlamaBackend>, String> {
 
 pub struct LocalProvider {
     model_path: String,
+    cache_identity: Option<(PathBuf, String)>,
 }
 
 impl LocalProvider {
     pub fn new(model_path: String) -> Self {
-        Self { model_path }
+        Self {
+            model_path,
+            cache_identity: None,
+        }
+    }
+
+    pub(crate) fn with_session_cache(mut self, profile: Option<PathBuf>, agent_iri: &str) -> Self {
+        self.cache_identity = profile
+            .filter(|path| path.is_absolute() && !agent_iri.is_empty())
+            .map(|path| (path, agent_iri.to_owned()));
+        self
     }
 
     pub async fn generate_stream(
@@ -61,11 +189,10 @@ impl LocalProvider {
         let tool_injection = format_tools_for_prompt(tools);
 
         let mut messages: Vec<(String, String)> = Vec::new();
-        if let Some(ref system) = request.system {
-            messages.push((
-                "system".to_string(),
-                format!("{}{}", system, tool_injection),
-            ));
+        if request.system.is_some() || !tool_injection.is_empty() {
+            let mut system = request.system.clone().unwrap_or_default();
+            system.push_str(&tool_injection);
+            messages.push(("system".to_string(), system));
         }
         for msg in &request.messages {
             let role = match msg.role.as_str() {
@@ -97,6 +224,15 @@ impl LocalProvider {
             .min(LOCAL_MAX_OUTPUT_TOKENS);
 
         let conv_id = conversation_id.to_string();
+        let cache_key = self
+            .cache_identity
+            .as_ref()
+            .filter(|_| !conversation_id.is_empty())
+            .map(|(profile, agent_iri)| SessionCacheKey {
+                profile: profile.clone(),
+                agent_iri: agent_iri.clone(),
+                conversation_iri: conv_id.clone(),
+            });
         let app_clone = app.clone();
 
         crate::commands::log_backend("info", "[LOCAL AI] Starting inference...");
@@ -104,11 +240,17 @@ impl LocalProvider {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let mut resident = RESIDENT_MODEL.lock().await;
         let worker = tokio::task::spawn_blocking(move || {
-            run_inference(
+            run_inference_for_session(
                 &mut resident,
                 &model_path,
                 &messages,
                 output_tokens,
+                InferenceOptions {
+                    cache_key: cache_key.as_ref(),
+                    blackboard_context: request.blackboard_context.as_deref(),
+                    ..InferenceOptions::default()
+                },
+                || tx.is_closed(),
                 |piece| tx.send(piece).is_ok(),
             )
         });
@@ -166,21 +308,28 @@ impl LocalProvider {
             .await
             .map_err(|e| format!("Local inference worker failed: {e}"))?
             .inspect_err(|e| crate::commands::log_backend("error", &format!("[LOCAL AI] {e}")))?;
+        let tool_calls = parse_all_tool_calls_from_output(&full_text);
         crate::commands::log_backend(
             "info",
             &format!(
-                "[LOCAL AI] Inference complete: {} prompt tokens, {} completion tokens",
-                stats.prompt_tokens, stats.completion_tokens
+                "[LOCAL AI] Inference complete: {} prompt tokens ({} cached, {} processed), {} completion tokens, cache_hit={}, context_facts={}, ttft_ms={}, useful_response={}, response_chars={}",
+                stats.prompt_tokens,
+                stats.cached_prompt_tokens,
+                stats.prompt_tokens.saturating_sub(stats.cached_prompt_tokens),
+                stats.completion_tokens,
+                stats.cached_prompt_tokens > 0,
+                stats.context_facts_selected,
+                stats.ttft.map(|d| d.as_secs_f64() * 1000.0).unwrap_or_default(),
+                !response_text.trim().is_empty() || !tool_calls.is_empty(),
+                response_text.chars().count(),
             ),
         );
         let usage = Some(UsageInfo {
             input_tokens: stats.prompt_tokens as u32,
             output_tokens: stats.completion_tokens as u32,
             cache_creation_input_tokens: 0,
-            cache_read_input_tokens: 0,
+            cache_read_input_tokens: stats.cached_prompt_tokens as u32,
         });
-
-        let tool_calls = parse_all_tool_calls_from_output(&full_text);
 
         crate::commands::log_backend(
             "info",
@@ -437,6 +586,9 @@ impl StreamProcessor {
 struct InferenceStats {
     prompt_tokens: usize,
     completion_tokens: usize,
+    cached_prompt_tokens: usize,
+    context_facts_selected: usize,
+    ttft: Option<std::time::Duration>,
     #[cfg(test)]
     load_elapsed: std::time::Duration,
     #[cfg(test)]
@@ -471,7 +623,18 @@ fn format_tools_for_prompt(tools: &[ToolDefinition]) -> String {
         ## AVAILABLE TOOLS\n\n",
     );
 
-    for tool in tools {
+    let mut ordered_tools: Vec<&ToolDefinition> = tools.iter().collect();
+    ordered_tools.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left.description.cmp(&right.description))
+            .then_with(|| {
+                left.input_schema
+                    .to_string()
+                    .cmp(&right.input_schema.to_string())
+            })
+    });
+    for tool in ordered_tools {
         out.push_str(&compact_tool_signature(tool));
         out.push('\n');
     }
@@ -495,11 +658,12 @@ fn schema_params_signature(schema: &serde_json::Value) -> String {
         Some(p) => p,
         None => return String::new(),
     };
-    let required: Vec<&str> = schema
+    let mut required: Vec<&str> = schema
         .get("required")
         .and_then(|r| r.as_array())
         .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
         .unwrap_or_default();
+    required.sort_unstable();
 
     // Array-mode tools have a single "operations" key wrapping an array of objects.
     // Expand the item schema so the model sees the actual field names instead of just "array".
@@ -883,108 +1047,383 @@ fn detect_chat_template(
         .map_err(|e| format!("Failed to create gemma template: {}", e))
 }
 
+fn prepare_local_prompt(
+    model: &LlamaModel,
+    template: &llama_cpp_2::model::LlamaChatTemplate,
+    messages: &[(String, String)],
+    blackboard_context: Option<&str>,
+    output_tokens: u32,
+    profile: LocalModelDescriptor,
+    memory_budget: Option<u64>,
+) -> Result<(String, usize), String> {
+    let Some(context) = blackboard_context
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    else {
+        return render_local_prompt(model, template, messages).map(|prompt| (prompt, 0));
+    };
+
+    let mut headers = Vec::new();
+    let mut facts = Vec::new();
+    for line in context
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        if line.starts_with("- ") {
+            facts.push(line.to_string());
+        } else {
+            headers.push(line.to_string());
+        }
+    }
+    // Keep transient board facts after the stable instructions and prior turns.
+    let Some(user_index) = messages.iter().rposition(|(role, _)| role == "user") else {
+        return render_local_prompt(model, template, messages).map(|prompt| (prompt, 0));
+    };
+    let facts = rank_context_facts(&facts, &messages[user_index].1);
+    let prompt = render_local_prompt(model, template, messages)?;
+    let fits = |text: &str| {
+        let prompt_tokens = model.vocab().tokenize(text.as_bytes(), false, true).len() + 1;
+        context_for_request(
+            prompt_tokens,
+            output_tokens,
+            model.n_ctx_train(),
+            profile,
+            memory_budget,
+        )
+    };
+    fits(&prompt)?;
+
+    // Search the ranked prefixes against the rendered prompt's actual token count.
+    let mut selected = 0;
+    let mut best = prompt;
+    let mut lower = 1;
+    let mut upper = facts.len();
+    while lower <= upper {
+        let count = lower + (upper - lower) / 2;
+        let mut candidate = messages.to_vec();
+        append_blackboard_data(&mut candidate[user_index].1, &headers, &facts[..count]);
+        let rendered = render_local_prompt(model, template, &candidate)?;
+        if fits(&rendered).is_ok() {
+            selected = count;
+            best = rendered;
+            lower = count + 1;
+        } else {
+            upper = count - 1;
+        }
+    }
+    Ok((best, selected))
+}
+
+const BLACKBOARD_DATA_START: &str = "\n\n[Blackboard context: read-only widget data]\n";
+const BLACKBOARD_DATA_END: &str = "\n[/Blackboard context]";
+
+fn append_blackboard_data(user_turn: &mut String, headers: &[String], facts: &[String]) {
+    let data =
+        serde_json::json!({ "source": "blackboard", "description": headers, "widgets": facts });
+    // Preserve the exact values as JSON data, but never tokenize a widget label
+    // as a Gemma role, channel or tool marker.
+    let encoded = data
+        .to_string()
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e");
+    user_turn.push_str(BLACKBOARD_DATA_START);
+    user_turn.push_str(&encoded);
+    user_turn.push_str(BLACKBOARD_DATA_END);
+}
+
+fn render_local_prompt(
+    model: &LlamaModel,
+    template: &llama_cpp_2::model::LlamaChatTemplate,
+    messages: &[(String, String)],
+) -> Result<String, String> {
+    let chat_messages: Vec<LlamaChatMessage> = messages
+        .iter()
+        .map(|(role, content)| {
+            LlamaChatMessage::new(role.clone(), content.clone())
+                .map_err(|e| format!("Failed to create chat message: {e}"))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    model
+        .apply_chat_template(template, &chat_messages, true)
+        .map_err(|e| format!("Failed to apply chat template: {e}"))
+}
+
+fn rank_context_facts(facts: &[String], query: &str) -> Vec<String> {
+    let terms = lexical_terms(query);
+    let mut ranked: Vec<(usize, &String)> = facts
+        .iter()
+        .map(|fact| {
+            let score = lexical_terms(fact).intersection(&terms).count();
+            (score, fact)
+        })
+        .collect();
+    ranked.sort_by(|(score_a, fact_a), (score_b, fact_b)| {
+        score_b.cmp(score_a).then_with(|| fact_a.cmp(fact_b))
+    });
+    ranked.into_iter().map(|(_, fact)| fact.clone()).collect()
+}
+
+fn lexical_terms(text: &str) -> std::collections::HashSet<String> {
+    text.split(|ch: char| !ch.is_alphanumeric())
+        .filter(|term| term.chars().count() > 1)
+        .map(str::to_lowercase)
+        .collect()
+}
+
 /// `on_token` returns `false` to stop generation early (e.g. tool call complete).
+#[cfg(test)]
 fn run_inference<F>(
-    resident: &mut Option<(String, LlamaModel)>,
+    resident: &mut ResidentModel,
     model_path: &str,
     messages: &[(String, String)],
     output_tokens: u32,
+    on_token: F,
+) -> Result<InferenceStats, String>
+where
+    F: FnMut(String) -> bool,
+{
+    run_inference_for_session(
+        resident,
+        model_path,
+        messages,
+        output_tokens,
+        InferenceOptions::default(),
+        || false,
+        on_token,
+    )
+}
+
+fn run_inference_for_session<F>(
+    resident: &mut ResidentModel,
+    model_path: &str,
+    messages: &[(String, String)],
+    output_tokens: u32,
+    options: InferenceOptions<'_>,
+    is_cancelled: impl Fn() -> bool,
     mut on_token: F,
 ) -> Result<InferenceStats, String>
 where
     F: FnMut(String) -> bool,
 {
+    let inference_started = std::time::Instant::now();
     let path = std::path::Path::new(model_path);
     if !path.is_file() {
         return Err(format!("Model file not found: {model_path}"));
     }
+    if is_cancelled() {
+        return Err("Local generation cancelled".to_string());
+    }
+
     let identifier = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let profile = resolve_local_model(identifier)?;
     #[cfg(test)]
     let load_start = std::time::Instant::now();
     let backend = get_or_init_backend()?;
+    let (mut cache, recovered) = match SESSION_KV_CACHE.lock() {
+        Ok(guard) => (guard, false),
+        Err(poisoned) => (poisoned.into_inner(), true),
+    };
+    let cache_allowed = options.cache_key.is_some() && !recovered && memory_pressure_is_normal();
+    let active_model = resident.as_ref().filter(|(path, _)| path == model_path);
+    if !cache_allowed
+        || cache.as_ref().is_some_and(|entry| {
+            options.cache_key != Some(&entry.key)
+                || active_model.is_none_or(|(_, model)| !Arc::ptr_eq(model, &entry.owned.model))
+        })
+    {
+        *cache = None;
+        if recovered {
+            SESSION_KV_CACHE.clear_poison();
+        }
+    }
     let model = load_model(resident, model_path, || {
         LlamaModel::load_from_file(&backend, path, &LlamaModelParams::default())
+            .map(Arc::new)
             .map_err(|e| format!("Failed to load {identifier}: {e}"))
     })?;
     #[cfg(test)]
     let load_elapsed = load_start.elapsed();
-    let tmpl = detect_chat_template(model)?;
-
-    let chat_messages: Vec<LlamaChatMessage> = messages
-        .iter()
-        .map(|(role, content)| {
-            LlamaChatMessage::new(role.clone(), content.clone())
-                .map_err(|e| format!("Failed to create chat message: {}", e))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-
-    let prompt = model
-        .apply_chat_template(&tmpl, &chat_messages, true)
-        .map_err(|e| format!("Failed to apply chat template: {}", e))?;
-
+    if is_cancelled() {
+        return Err("Local generation cancelled".to_string());
+    }
+    let template = detect_chat_template(model)?;
+    let vocab = model.vocab();
+    let make_prompt = |budget| {
+        let (prompt, selected) = prepare_local_prompt(
+            model,
+            &template,
+            messages,
+            options.blackboard_context,
+            output_tokens,
+            profile,
+            budget,
+        )?;
+        let mut tokens = vocab.tokenize(prompt.as_bytes(), false, true);
+        tokens.insert(0, vocab.bos());
+        let required = context_for_request(
+            tokens.len(),
+            output_tokens,
+            model.n_ctx_train(),
+            profile,
+            budget,
+        )?;
+        Ok::<_, String>((prompt, selected, tokens, required))
+    };
+    let mut budget = working_set_budget(&backend, profile);
+    let (prompt, selected_context_facts, tokens, required_ctx) = match make_prompt(budget) {
+        Err(_) if cache.is_some() => {
+            *cache = None;
+            budget = working_set_budget(&backend, profile);
+            make_prompt(budget)?
+        }
+        result => result?,
+    };
+    let n_input = tokens.len();
     let mut channels = GemmaChannels {
         hidden: prompt.trim_end().ends_with("<|channel>thought"),
         ..GemmaChannels::default()
     };
-    let vocab = model.vocab();
-    let mut tokens = vocab.tokenize(prompt.as_bytes(), false, true);
-    tokens.insert(0, vocab.bos());
-
-    let n_input = tokens.len();
-
-    let budget = working_set_budget(&backend, profile);
-    let n_ctx = context_for_request(n_input, output_tokens, model.n_ctx_train(), profile, budget)?;
-    #[cfg(not(test))]
-    crate::commands::log_backend("info", &format!(
-        "[LOCAL AI] Context model={identifier} prompt_tokens={n_input} output_budget={output_tokens} n_ctx={n_ctx} estimated_bytes={} budget_bytes={budget:?}",
-        profile.estimated_memory_bytes(n_ctx),
-    ));
     const PROMPT_CHUNK: usize = 512;
-    let ctx_params = LlamaContextParams::default()
-        .with_n_ctx(NonZeroU32::new(n_ctx))
-        .with_n_batch(PROMPT_CHUNK as u32)
-        .with_n_ubatch(128);
-    // A request owns its context. llama_free synchronizes queued GPU work before freeing it.
-    let mut ctx = model
-        .new_context(&backend, ctx_params)
-        .map_err(|e| format!("Failed to create {identifier} context ({n_ctx} tokens): {e}"))?;
-    let mut batch = LlamaBatch::new(PROMPT_CHUNK, 1);
-    let mut chunk_start = 0;
-    while chunk_start < n_input {
-        let chunk_end = (chunk_start + PROMPT_CHUNK).min(n_input);
-        batch.clear();
-        for j in chunk_start..chunk_end {
-            let is_last_token = j == n_input - 1;
-            batch
-                .add(tokens[j], j as i32, &[0], is_last_token)
-                .map_err(|e| format!("Failed to add token to batch: {}", e))?;
+    let make_params = |context_tokens| {
+        LlamaContextParams::default()
+            .with_n_ctx(NonZeroU32::new(context_tokens))
+            .with_n_batch(PROMPT_CHUNK as u32)
+            .with_n_ubatch(128)
+    };
+
+    if cache.as_ref().is_some_and(|entry| {
+        !cache_context_fits(
+            entry.context_tokens,
+            required_ctx,
+            profile.estimated_memory_bytes(entry.context_tokens),
+            budget,
+        )
+    }) {
+        *cache = None;
+    }
+    if let Some(key) = options
+        .cache_key
+        .filter(|_| cache_allowed && cache.is_none())
+    {
+        let allocation = cache_context_capacity(
+            required_ctx,
+            model.n_ctx_train().min(LOCAL_CONTEXT_WINDOW),
+            profile,
+            budget,
+        );
+        match OwnedLlamaContext::new(Arc::clone(model), &backend, make_params(allocation)) {
+            Ok(owned) => {
+                *cache = Some(SessionKvCache {
+                    owned,
+                    key: key.clone(),
+                    tokens: Vec::new(),
+                    context_tokens: allocation,
+                    last_used: Instant::now(),
+                })
+            }
+            Err(error) => {
+                #[cfg(not(test))]
+                crate::commands::log_backend(
+                    "warn",
+                    &format!("Local KV cache unavailable; decoding without cache: {error}"),
+                );
+                #[cfg(test)]
+                let _ = error;
+            }
         }
-        ctx.decode(&mut batch).map_err(|e| {
-            format!(
-                "Failed to decode prompt chunk {}-{}: {}",
-                chunk_start, chunk_end, e
+    }
+
+    if let Some(entry) = cache.as_mut() {
+        entry.last_used = Instant::now();
+        start_cache_maintenance();
+    }
+    let mut uncached;
+    let (context, mut cached_tokens, mut cached_prompt_tokens, _n_ctx) = match cache.as_mut() {
+        Some(entry) => {
+            let prefix = entry.rewind(&tokens);
+            (
+                &mut entry.owned.context,
+                Some(&mut entry.tokens),
+                prefix,
+                entry.context_tokens,
             )
-        })?;
-        chunk_start = chunk_end;
+        }
+        None => {
+            uncached =
+                OwnedLlamaContext::new(Arc::clone(model), &backend, make_params(required_ctx))
+                    .map_err(|e| {
+                        format!(
+                            "Failed to create {identifier} context ({required_ctx} tokens): {e}"
+                        )
+                    })?;
+            (&mut uncached.context, None, 0, required_ctx)
+        }
+    };
+    let mut batch = LlamaBatch::new(PROMPT_CHUNK, 1);
+    let mut decode_prompt = |ctx: &mut LlamaContext<'_>, start: usize| {
+        for chunk_start in (start..n_input).step_by(PROMPT_CHUNK) {
+            if is_cancelled() {
+                return Err("Local generation cancelled".to_string());
+            }
+            let chunk_end = (chunk_start + PROMPT_CHUNK).min(n_input);
+            batch.clear();
+            for (offset, &token) in tokens[chunk_start..chunk_end].iter().enumerate() {
+                let position = chunk_start + offset;
+                batch
+                    .add(token, position as i32, &[0], position == n_input - 1)
+                    .map_err(|error| format!("Failed to add prompt token: {error}"))?;
+            }
+            ctx.decode(&mut batch).map_err(|error| {
+                format!("Failed to decode prompt chunk {chunk_start}..{chunk_end}: {error}")
+            })?;
+        }
+        Ok(())
+    };
+    if let Err(error) = decode_prompt(context, cached_prompt_tokens) {
+        context.clear_kv_cache();
+        if let Some(ledger) = cached_tokens.as_deref_mut() {
+            ledger.clear();
+        }
+        if cached_prompt_tokens == 0 || is_cancelled() {
+            return Err(error);
+        }
+        cached_prompt_tokens = 0;
+        if let Err(error) = decode_prompt(context, 0) {
+            context.clear_kv_cache();
+            return Err(error);
+        }
+    }
+    if let Some(ledger) = cached_tokens.as_deref_mut() {
+        ledger.clear();
+        ledger.extend_from_slice(&tokens);
     }
 
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
         .unwrap_or(42);
+    let temperature = 1.0;
+    #[cfg(test)]
+    let (seed, temperature) = if options.deterministic {
+        (1_798_315_302, 0.0)
+    } else {
+        (seed, temperature)
+    };
     let mut sampler = LlamaSampler::chain_simple([
         LlamaSampler::penalties(model.n_vocab(), 64, 1.1, 0.0, 0.0),
-        LlamaSampler::temp(1.0),
+        LlamaSampler::temp(temperature),
         LlamaSampler::top_p(0.95, 1),
         LlamaSampler::dist(seed),
     ]);
     let mut decoder = encoding_rs::UTF_8.new_decoder();
     let n_input_i32 = n_input as i32;
     let mut n_cur = n_input_i32;
+    let mut ttft = None;
 
     loop {
-        let token = sampler.sample(&ctx, batch.n_tokens() - 1);
+        let token = sampler.sample(context, batch.n_tokens() - 1);
+        ttft.get_or_insert_with(|| inference_started.elapsed());
         sampler.accept(token);
 
         if vocab.is_eog(token) {
@@ -1006,8 +1445,16 @@ where
         batch
             .add(token, n_cur, &[0], true)
             .map_err(|e| format!("Failed to add generated token: {}", e))?;
-        ctx.decode(&mut batch)
-            .map_err(|e| format!("Failed to decode generated token: {}", e))?;
+        if let Err(error) = context.decode(&mut batch) {
+            if let Some(cache_tokens) = cached_tokens.as_mut() {
+                (**cache_tokens).clear();
+                context.clear_kv_cache();
+            }
+            return Err(format!("Failed to decode generated token: {error}"));
+        }
+        if let Some(cache_tokens) = cached_tokens.as_mut() {
+            (**cache_tokens).push(token);
+        }
         n_cur += 1;
 
         if n_cur - n_input_i32 >= output_tokens as i32 {
@@ -1019,14 +1466,63 @@ where
     if !pending.is_empty() {
         on_token(pending);
     }
+    if let Some(entry) = cache.as_mut() {
+        entry.last_used = Instant::now();
+    }
     Ok(InferenceStats {
         prompt_tokens: n_input,
         completion_tokens: (n_cur - n_input_i32) as usize,
+        cached_prompt_tokens,
+        context_facts_selected: selected_context_facts,
+        ttft,
         #[cfg(test)]
         load_elapsed,
         #[cfg(test)]
-        context_tokens: n_ctx,
+        context_tokens: _n_ctx,
     })
+}
+
+fn common_token_prefix<T: PartialEq>(left: &[T], right: &[T]) -> usize {
+    left.iter().zip(right).take_while(|(a, b)| a == b).count()
+}
+
+fn reusable_prefix<T: PartialEq>(cached: &[T], requested: &[T]) -> usize {
+    // Recompute the last input token to obtain logits for the next sample.
+    common_token_prefix(cached, requested).min(requested.len().saturating_sub(1))
+}
+
+fn cache_context_capacity(
+    required: u32,
+    limit: u32,
+    profile: LocalModelDescriptor,
+    budget: Option<u64>,
+) -> u32 {
+    let expanded = required.saturating_add(CACHED_CONTEXT_GROWTH_TOKENS);
+    if expanded <= limit
+        && budget.is_none_or(|budget| profile.estimated_memory_bytes(expanded) <= budget)
+    {
+        expanded
+    } else {
+        required
+    }
+}
+
+fn cache_context_fits(
+    allocated_tokens: u32,
+    required_tokens: u32,
+    estimated_bytes: u64,
+    memory_budget: Option<u64>,
+) -> bool {
+    allocated_tokens >= required_tokens
+        && memory_budget.is_none_or(|budget| estimated_bytes <= budget)
+}
+
+#[cfg(test)]
+fn clear_session_kv_cache() {
+    match SESSION_KV_CACHE.lock() {
+        Ok(mut cache) => *cache = None,
+        Err(poisoned) => *poisoned.into_inner() = None,
+    }
 }
 
 fn load_model<'a, M>(
@@ -1072,6 +1568,29 @@ fn context_for_request(
         }
     }
     Ok(context)
+}
+
+#[cfg(target_os = "macos")]
+fn memory_pressure_is_normal() -> bool {
+    let mut level = 0_u32;
+    let mut len = std::mem::size_of_val(&level);
+    // SAFETY: The kernel receives a writable buffer of exactly the supplied
+    // size. The final arguments make this a read-only query.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"kern.memorystatus_vm_pressure_level".as_ptr(),
+            (&mut level as *mut u32).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    status == 0 && len == std::mem::size_of_val(&level) && level == 1
+}
+
+#[cfg(not(target_os = "macos"))]
+fn memory_pressure_is_normal() -> bool {
+    true
 }
 
 fn working_set_budget(_backend: &LlamaBackend, _profile: LocalModelDescriptor) -> Option<u64> {

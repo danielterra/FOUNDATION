@@ -57,7 +57,10 @@ pub async fn run_conversation_loop(
             crate::commands::local_model::resolve_model_path(app, &agent_config.model_identifier)?
                 .to_string_lossy()
                 .into_owned();
-        AiProvider::Local(LocalProvider::new(model_path))
+        AiProvider::Local(
+            LocalProvider::new(model_path)
+                .with_session_cache(agent_config.local_profile.clone(), &agent_config.agent_iri),
+        )
     } else if url::Url::parse(&agent_config.base_url)
         .ok()
         .and_then(|url| url.host_str().map(|host| host == "api.openai.com"))

@@ -4,6 +4,8 @@ const DEFAULT_MAX_INPUT_TOKENS: usize = 30000;
 const DEFAULT_TIMEOUT_SECS: u64 = 900;
 
 pub struct AgentConfig {
+    pub agent_iri: String,
+    pub local_profile: Option<std::path::PathBuf>,
     pub api_key: String,
     pub authentication_mode: String,
     pub is_local: bool,
@@ -175,7 +177,16 @@ pub fn load_agent_config(
             config_started.elapsed().as_millis()
         ),
     );
+    let local_profile = if is_local {
+        conn.path()
+            .filter(|path| !path.is_empty())
+            .and_then(|path| std::fs::canonicalize(path).ok())
+    } else {
+        None
+    };
     Ok(AgentConfig {
+        agent_iri,
+        local_profile,
         api_key,
         authentication_mode,
         is_local,

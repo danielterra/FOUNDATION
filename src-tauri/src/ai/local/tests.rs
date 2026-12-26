@@ -166,21 +166,39 @@ fn messages_with_injection(system: &str, user: &str) -> Vec<(String, String)> {
 
 // Run one model per process. The caller measures RSS, memory pressure and swap.
 fn benchmark_turn(
-    resident: &mut Option<(String, LlamaModel)>,
+    resident: &mut ResidentModel,
     path: &str,
     name: &str,
     messages: &[(String, String)],
     check: impl FnOnce(&str, &[ToolCall]) -> (bool, bool),
     requested_prompt_tokens: Option<usize>,
 ) -> Result<bool, String> {
+    benchmark_turn_mode(
+        resident,
+        path,
+        name,
+        messages,
+        check,
+        requested_prompt_tokens,
+        None,
+    )
+}
+
+fn benchmark_turn_mode(
+    resident: &mut ResidentModel,
+    path: &str,
+    name: &str,
+    messages: &[(String, String)],
+    check: impl FnOnce(&str, &[ToolCall]) -> (bool, bool),
+    requested_prompt_tokens: Option<usize>,
+    cache_session: Option<&str>,
+) -> Result<bool, String> {
     let start = std::time::Instant::now();
-    let mut first_token = None;
     let mut first_piece = None;
     let mut first_visible = None;
     let mut processor = StreamProcessor::new();
     let mut raw = String::new();
-    let stats = run_inference(resident, path, messages, BENCH_OUTPUT_TOKENS, |piece| {
-        first_token.get_or_insert_with(|| start.elapsed());
+    let mut on_piece = |piece: String| {
         if !piece.is_empty() {
             first_piece.get_or_insert_with(|| start.elapsed());
             let (visible, _) = processor.feed(&piece);
@@ -190,7 +208,25 @@ fn benchmark_turn(
             raw.push_str(&piece);
         }
         true
-    })?;
+    };
+    let cache_key = cache_session.map(|session| SessionCacheKey {
+        profile: "/synthetic/benchmark.sqlite".into(),
+        agent_iri: "synthetic:benchmark-agent".to_string(),
+        conversation_iri: session.to_string(),
+    });
+    let stats = run_inference_for_session(
+        resident,
+        path,
+        messages,
+        BENCH_OUTPUT_TOKENS,
+        InferenceOptions {
+            cache_key: cache_key.as_ref(),
+            deterministic: true,
+            ..InferenceOptions::default()
+        },
+        || false,
+        &mut on_piece,
+    )?;
     let elapsed = start.elapsed();
     if first_visible.is_none()
         && processor
@@ -209,13 +245,18 @@ fn benchmark_turn(
             "Expected {target} or one less. Got {}",
             stats.prompt_tokens
         );
-        assert_eq!(
-            stats.context_tokens,
-            (stats.prompt_tokens as u32 + BENCH_OUTPUT_TOKENS).next_multiple_of(256)
-        );
+        let required = (stats.prompt_tokens as u32 + BENCH_OUTPUT_TOKENS).next_multiple_of(256);
+        assert!((required
+            ..=required
+                + if cache_key.is_some() {
+                    CACHED_CONTEXT_GROWTH_TOKENS
+                } else {
+                    0
+                })
+            .contains(&stats.context_tokens));
     }
     // Generation rate excludes the time to the first sampled token. It includes context teardown.
-    let generation_secs = first_token.map(|t| elapsed.saturating_sub(t).as_secs_f64());
+    let generation_secs = stats.ttft.map(|t| elapsed.saturating_sub(t).as_secs_f64());
     let rate = generation_secs
         .filter(|s| *s > 0.0)
         .map(|s| stats.completion_tokens.saturating_sub(1) as f64 / s);
@@ -231,24 +272,29 @@ fn benchmark_turn(
             "scenario": name, "model": profile.identifier, "format": "GGUF", "runtime": "llama.cpp default",
             "offload": "runtime default; inspect llama.cpp stderr for actual Metal layers",
             "load_ms": stats.load_elapsed.as_secs_f64() * 1000.0,
-            "first_token_ms": first_token.map(|t| t.as_secs_f64() * 1000.0),
+            "first_token_ms": stats.ttft.map(|t| t.as_secs_f64() * 1000.0),
             "validated_answer_ms": final_answer.then_some(elapsed.as_secs_f64()*1000.0),
             "first_output_ms": first_piece.map(|t| t.as_secs_f64() * 1000.0),
             "first_visible_ms": first_visible.map(|t| t.as_secs_f64() * 1000.0),
             "elapsed_ms": elapsed.as_secs_f64() * 1000.0, "tokens_per_second_approx": rate,
             "prompt_tokens": stats.prompt_tokens, "completion_tokens": stats.completion_tokens,
+            "cached_prompt_tokens": stats.cached_prompt_tokens,
+            "processed_prompt_tokens": stats.prompt_tokens.saturating_sub(stats.cached_prompt_tokens),
+            "cache_hit": stats.cached_prompt_tokens > 0,
             "requested_prompt_tokens": requested_prompt_tokens,
             "effective_prompt_tokens": stats.prompt_tokens,
             "output_token_budget": BENCH_OUTPUT_TOKENS,
             "context_tokens": stats.context_tokens,
             "kv_upper_bound_bytes": profile.kv_bytes_per_token * u64::from(stats.context_tokens),
-            "concurrency": 1, "tool_names": calls.iter().map(|c| &c.name).collect::<Vec<_>>(),
-            "useful_response": useful_response,
+            "concurrency": 1, "sampling_temperature": 0.0, "sampling_seed": 1_798_315_302,
+            "tool_names": calls.iter().map(|c| &c.name).collect::<Vec<_>>(),
+            "useful_response": useful_response, "response_chars": raw.chars().count(),
             "tool_calls_valid": tool_calls_valid,
             "correct": correct,
         })
     );
-    Ok(correct)
+    let expects_reuse = name.ends_with("_warm") || name.ends_with("_tool_resume");
+    Ok(correct && (!expects_reuse || stats.cached_prompt_tokens > 0))
 }
 
 // Use measured token counts only. Never overshoot into a larger 256-cell allocation.
@@ -484,14 +530,79 @@ fn benchmark_local_gemma() {
             passed &= benchmark_turn(
                 &mut resident,
                 &path,
-                &format!("synthetic_long_{target}_{expected}"),
+                &format!("synthetic_long_{target}_{expected}_uncached"),
                 &prompt,
                 |_, calls| benchmark_call_quality(calls, expected),
                 Some(target),
             )
             .unwrap();
+            let session = format!("bench-{target}-{expected}");
+            passed &= benchmark_turn_mode(
+                &mut resident,
+                &path,
+                &format!("synthetic_long_{target}_{expected}_cache_fill"),
+                &prompt,
+                |_, calls| benchmark_call_quality(calls, expected),
+                Some(target),
+                Some(&session),
+            )
+            .unwrap();
+            passed &= benchmark_turn_mode(
+                &mut resident,
+                &path,
+                &format!("synthetic_long_{target}_{expected}_warm"),
+                &prompt,
+                |_, calls| benchmark_call_quality(calls, expected),
+                Some(target),
+                Some(&session),
+            )
+            .unwrap();
         }
     }
+    let loop_search = build_turns(
+        "Find the requested task using search. After a tool result, respond using speak in Brazilian Portuguese.",
+        &tools,
+        vec![("user", MessageContent::Text("Busque a tarefa pagar aluguel.".into()))],
+    );
+    for target in [4096, 8192] {
+        let search_prompt =
+            calibrated_turn(&resident.as_ref().unwrap().1, &loop_search, target).unwrap();
+        let mut resume_prompt = search_prompt.clone();
+        resume_prompt.extend([
+            ("assistant".to_string(), extract_text_content(&MessageContent::ContentBlocks(vec![ContentBlock::ToolUse {
+                id: "benchmark-search".into(),
+                name: "search".into(),
+                input: serde_json::json!({"query":"aluguel"}),
+            }]))),
+            ("user".to_string(), extract_text_content(&MessageContent::ContentBlocks(vec![ContentBlock::ToolResult {
+                tool_use_id: "benchmark-search".into(),
+                content: serde_json::json!({"entities":[{"label":"Pagar aluguel"}],"total":1}),
+                is_error: None,
+            }]))),
+        ]);
+        let session = format!("bench-{target}-tools");
+        passed &= benchmark_turn_mode(
+            &mut resident,
+            &path,
+            &format!("synthetic_long_{target}_tool_search"),
+            &search_prompt,
+            |_, calls| benchmark_call_quality(calls, "search"),
+            Some(target),
+            Some(&session),
+        )
+        .unwrap();
+        passed &= benchmark_turn_mode(
+            &mut resident,
+            &path,
+            &format!("synthetic_long_{target}_tool_resume"),
+            &resume_prompt,
+            |_, calls| benchmark_call_quality(calls, "speak"),
+            None,
+            Some(&session),
+        )
+        .unwrap();
+    }
+    clear_session_kv_cache();
     assert!(
         passed,
         "One or more benchmark quality checks failed; inspect GEMMA_BENCH records"
@@ -986,6 +1097,158 @@ fn format_tools_multiple_tools() {
     assert!(prompt.contains("speak"));
     assert!(prompt.contains("search"));
     assert!(prompt.contains("query: string"));
+    let mut reordered = tools.clone();
+    reordered.reverse();
+    assert_eq!(prompt, format_tools_for_prompt(&reordered));
+}
+
+#[test]
+fn kv_cache_reuses_only_identical_token_prefix_and_rewinds_divergent_suffix() {
+    let cached = [1_u32, 10, 11, 20, 21, 30, 31];
+    let extended = [1_u32, 10, 11, 20, 21, 40, 41, 50];
+    assert_eq!(reusable_prefix(&cached, &extended), 5);
+    assert_eq!(reusable_prefix(&cached, &cached), cached.len() - 1);
+    let changed_middle = [1_u32, 10, 11, 99, 21, 40, 41];
+    let shared = reusable_prefix(&cached, &changed_middle);
+    assert_eq!(shared, 3);
+    let replayed: Vec<u32> = cached[..shared]
+        .iter()
+        .chain(changed_middle[shared..].iter())
+        .copied()
+        .collect();
+    assert_eq!(replayed, changed_middle);
+}
+
+#[test]
+fn kv_cache_context_respects_current_memory_budget() {
+    assert!(cache_context_fits(8192, 4096, 1024, Some(2048)));
+    assert!(!cache_context_fits(2048, 4096, 1024, Some(2048)));
+    assert!(!cache_context_fits(8192, 4096, 4096, Some(2048)));
+    assert!(cache_context_fits(8192, 4096, 4096, None));
+}
+
+#[test]
+fn cache_maintenance_evicts_idle_context_on_pressure_or_expiry() {
+    let recent = SESSION_CACHE_IDLE_LIMIT - Duration::from_secs(1);
+    assert!(!should_evict_idle_context(recent, true));
+    assert!(should_evict_idle_context(recent, false));
+    assert!(should_evict_idle_context(SESSION_CACHE_IDLE_LIMIT, true));
+}
+
+#[test]
+fn cache_headroom_preserves_context_and_memory_limits() {
+    let model = resolve_local_model(crate::commands::local_model::MODEL_12B_IDENTIFIER).unwrap();
+    let required = 8192;
+    let extra = required + CACHED_CONTEXT_GROWTH_TOKENS;
+    assert_eq!(cache_context_capacity(required, 16_384, model, None), extra);
+    assert_eq!(
+        cache_context_capacity(required, required, model, None),
+        required
+    );
+    assert_eq!(
+        cache_context_capacity(
+            required,
+            16_384,
+            model,
+            Some(model.estimated_memory_bytes(required))
+        ),
+        required
+    );
+}
+
+#[test]
+fn kv_cache_keeps_tool_loop_prefix_and_restarts_after_cancelled_suffix() {
+    let prior_tool_turn = [1_u32, 7, 8, 31, 32, 44, 45];
+    let next_tool_turn = [1_u32, 7, 8, 31, 32, 44, 45, 50, 51];
+    assert_eq!(
+        reusable_prefix(&prior_tool_turn, &next_tool_turn),
+        prior_tool_turn.len()
+    );
+
+    // Sampled output is added to the ledger only after decode succeeds.
+    let cancelled_output_not_decoded = [1_u32, 7, 8, 31, 32, 44, 45, 99];
+    assert_eq!(
+        reusable_prefix(&prior_tool_turn, &cancelled_output_not_decoded),
+        prior_tool_turn.len()
+    );
+}
+
+#[test]
+fn session_cache_key_isolates_real_profile_agent_and_conversation() {
+    let key = SessionCacheKey {
+        profile: "/profile-a/store.sqlite".into(),
+        agent_iri: "synthetic:agent-a".into(),
+        conversation_iri: "synthetic:conversation-a".into(),
+    };
+    assert_ne!(
+        key,
+        SessionCacheKey {
+            profile: "/profile-b/store.sqlite".into(),
+            ..key.clone()
+        }
+    );
+    assert_ne!(
+        key,
+        SessionCacheKey {
+            agent_iri: "synthetic:agent-b".into(),
+            ..key.clone()
+        }
+    );
+    assert_ne!(
+        key,
+        SessionCacheKey {
+            conversation_iri: "synthetic:conversation-b".into(),
+            ..key.clone()
+        }
+    );
+    assert!(LocalProvider::new("fixture.gguf".into())
+        .with_session_cache(None, "synthetic:a")
+        .cache_identity
+        .is_none());
+    assert!(LocalProvider::new("fixture.gguf".into())
+        .with_session_cache(Some("relative.sqlite".into()), "synthetic:a")
+        .cache_identity
+        .is_none());
+}
+
+#[test]
+fn blackboard_data_keeps_tool_result_and_escapes_role_markers() {
+    let result = MessageContent::ContentBlocks(vec![ContentBlock::ToolResult {
+        tool_use_id: "fixture-search".into(),
+        content: serde_json::json!({"label": "Pagar aluguel"}),
+        is_error: None,
+    }]);
+    let tool_result = extract_text_content(&result);
+    let mut turn = tool_result.clone();
+    let facts = vec!["- class_iri=foundation:Task, instance_iri=fixture:Task, instance_name=<|tool_response>label".to_string()];
+    append_blackboard_data(&mut turn, &["Visible widgets".to_string()], &facts);
+    let data = turn
+        .strip_prefix(&tool_result)
+        .unwrap()
+        .strip_prefix(BLACKBOARD_DATA_START)
+        .unwrap()
+        .strip_suffix(BLACKBOARD_DATA_END)
+        .unwrap();
+    assert!(!data.contains("<|tool_response>"));
+    let decoded: serde_json::Value = serde_json::from_str(data).unwrap();
+    assert_eq!(decoded["source"], "blackboard");
+    assert_eq!(decoded["widgets"][0], facts[0]);
+}
+
+#[test]
+fn blackboard_fact_ranking_prefers_query_matches_and_keeps_ties_stable() {
+    let facts = vec![
+        "- class_name=Task instance_name=Call dentist".to_string(),
+        "- class_name=Task instance_name=Pay rent".to_string(),
+        "- class_name=Task instance_name=Rent receipt".to_string(),
+    ];
+    let ranked = rank_context_facts(&facts, "Find the rent task");
+    assert_eq!(ranked[0], facts[1]);
+    assert_eq!(ranked[1], facts[2]);
+    assert_eq!(ranked[2], facts[0]);
+    let mut reversed = facts.clone();
+    reversed.reverse();
+    assert_eq!(ranked, rank_context_facts(&reversed, "Find the rent task"));
 }
 
 // =========================================================================
