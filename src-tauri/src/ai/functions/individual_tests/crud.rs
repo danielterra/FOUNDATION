@@ -1254,7 +1254,7 @@ fn test_replace_property_values_rdfs_comment_direct_still_works() {
 
 #[test]
 fn bulk_retract_requires_explicit_scope_and_is_atomic() {
-    let mut conn = setup_test_db();
+    let mut conn = foundation_core::eavto::test_helpers::setup_bulk_test_db();
     store::assert_triples(&mut conn, &[
         Triple::new("test:a", "rdf:type", Object::Iri("test:Class".into())),
         Triple::new("test:b", "rdf:type", Object::Iri("test:Other".into())),
@@ -1287,7 +1287,7 @@ fn bulk_retract_requires_explicit_scope_and_is_atomic() {
 
 #[test]
 fn bulk_retract_rejects_protected_file_identity() {
-    let mut conn = setup_test_db();
+    let mut conn = foundation_core::eavto::test_helpers::setup_bulk_test_db();
     store::assert_triples(&mut conn, &[
         Triple::new("test:ordinary", "rdf:type", Object::Iri("test:Class".into())),
         Triple::new("test:protected", "rdf:type", Object::Iri("test:Class".into())),
@@ -1305,7 +1305,7 @@ fn bulk_retract_rejects_protected_file_identity() {
 
 #[test]
 fn bulk_retract_preserves_protected_external_owner() {
-    let mut conn = setup_test_db();
+    let mut conn = foundation_core::eavto::test_helpers::setup_bulk_test_db();
     store::assert_triples(&mut conn, &[
         Triple::new("test:target", "rdf:type", Object::Iri("test:Class".into())),
         Triple::new("test:owner", "rdf:type", Object::Iri("test:Owner".into())),
