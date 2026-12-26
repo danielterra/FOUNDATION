@@ -1489,6 +1489,39 @@ impl HistorySyncDurabilityHook for OfficialWhatsAppCapture {
         if let Some(request_id) = metadata.peer_data_request_session_id {
             let (message_count, oldest_message_anchor, anchor_conversation, multiple_conversations) =
                 history_page_accounting(&history);
+            // The broadcast below is only a wake-up hint. Record a correlated
+            // response from the durable reservation and advance its checkpoint
+            // here, after every RAW and partition cursor has committed, so a
+            // dropped subscriber or process restart cannot lose confirmation.
+            if message_count > 0
+                && !multiple_conversations
+                && anchor_conversation.is_some()
+                && oldest_message_anchor.is_some()
+                && crate::whatsapp_store::history_response_is_candidate(
+                    &self.executor,
+                    request_id.to_string(),
+                    anchor_conversation.clone().unwrap_or_default(),
+                )
+                .await
+                .unwrap_or(false)
+            {
+                let conversation_key = anchor_conversation.clone().unwrap_or_default();
+                if let Ok(Some(checkpoint)) = crate::whatsapp_store::load_recovery_checkpoint(
+                    &self.executor,
+                    conversation_key.clone(),
+                )
+                .await
+                {
+                    let _ = crate::whatsapp_store::advance_staged_history_page(
+                        &self.executor,
+                        conversation_key,
+                        request_id.to_string(),
+                        checkpoint,
+                        oldest_message_anchor.clone().unwrap_or_default(),
+                    )
+                    .await;
+                }
+            }
             if let Some(events) = &self.history_sync_events {
                 let _ = events.send(crate::commands::whatsapp::HistorySyncPageResult {
                     request_id: Some(request_id.to_string()),

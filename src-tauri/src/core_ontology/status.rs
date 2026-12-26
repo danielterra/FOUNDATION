@@ -5,6 +5,72 @@ use crate::owl::{
 };
 use std::collections::HashSet;
 
+/// The durable result of changing an entity's single `foundation:hasStatus` value.
+/// `tx` is zero when the requested status was already current.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusTransition {
+    pub entity_iri: String,
+    pub previous_status_iri: Option<String>,
+    pub new_status_iri: String,
+    pub tx: i64,
+}
+
+/// Replace an entity's status atomically after checking the target status and
+/// every asserted class's `foundation:allowedStatus` list. Repeating the
+/// current value is an idempotent no-op.
+pub fn transition_entity_status(
+    conn: &mut Connection,
+    entity_iri: &str,
+    new_status_iri: &str,
+    origin: &str,
+) -> std::result::Result<StatusTransition, String> {
+    crate::owl::with_transaction(conn, |conn| {
+        if !Individual::exists(conn, entity_iri).map_err(|error| error.to_string())? {
+            return Err(format!("Status transition entity does not exist: {entity_iri}"));
+        }
+        if !is_instance_of(conn, new_status_iri, "foundation:Status") {
+            return Err(format!("Status transition target is not a foundation:Status: {new_status_iri}"));
+        }
+        let class_iris = get_all_iri_properties(conn, entity_iri, "rdf:type")
+            .map_err(|error| error.to_string())?;
+        if class_iris.is_empty() {
+            return Err(format!("Status transition entity has no asserted class: {entity_iri}"));
+        }
+        for class_iri in class_iris {
+            validate_allowed_status(conn, &class_iri, new_status_iri)
+                .map_err(|error| error.to_string())?;
+        }
+        let current = get_all_iri_properties(conn, entity_iri, "foundation:hasStatus")
+            .map_err(|error| error.to_string())?;
+        if current.len() > 1 {
+            return Err(format!("Entity has multiple current statuses: {entity_iri}"));
+        }
+        let previous_status_iri = current.into_iter().next();
+        if previous_status_iri.as_deref() == Some(new_status_iri) {
+            return Ok(StatusTransition {
+                entity_iri: entity_iri.to_string(),
+                previous_status_iri,
+                new_status_iri: new_status_iri.to_string(),
+                tx: 0,
+            });
+        }
+        crate::owl::replace_all_property_iris(
+            conn,
+            entity_iri,
+            "foundation:hasStatus",
+            &[new_status_iri],
+            origin,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(StatusTransition {
+            entity_iri: entity_iri.to_string(),
+            previous_status_iri,
+            new_status_iri: new_status_iri.to_string(),
+            tx: crate::owl::current_snapshot_tx(conn).map_err(|error| error.to_string())?,
+        })
+    })
+}
+
 // @story foundation:UserStory_1780778158388
 // @ac foundation:AcceptanceCriterion_1794437244356
 pub fn resolve_active_status(conn: &Connection) -> std::result::Result<String, String> {
@@ -271,6 +337,80 @@ mod tests {
         Individual::new(iri)
             .assert_without_icon(conn, "foundation:Status", label, "test")
             .unwrap();
+    }
+
+    #[test]
+    fn status_transition_reports_old_and_new_and_replays_as_noop() {
+        let mut conn = setup_test_db();
+        seed_status_class(&mut conn);
+        seed_status(&mut conn, "test:Active", "Active");
+        seed_status(&mut conn, "test:Recovering", "RecoveringMessages");
+        Class::new("test:Conversation")
+            .assert(
+                &mut conn,
+                ClassType::OwlClass,
+                "Conversation",
+                "forum",
+                None,
+                "test",
+            )
+            .unwrap();
+        crate::owl::Property::new("foundation:hasStatus")
+            .assert(
+                &mut conn,
+                crate::owl::PropertyType::ObjectProperty,
+                "Status",
+                None,
+                &["test:Conversation"],
+                Some("foundation:Status"),
+                None,
+                "test",
+            )
+            .unwrap();
+        crate::owl::replace_all_property_iris(
+            &mut conn,
+            "test:Conversation",
+            "foundation:allowedStatus",
+            &["test:Active", "test:Recovering"],
+            "test",
+        )
+        .unwrap();
+        Individual::new("test:Conversation_1")
+            .assert_without_icon(&mut conn, "test:Conversation", "Fixture", "test")
+            .unwrap();
+        Individual::new("test:Conversation_1")
+            .add_property(
+                &mut conn,
+                "foundation:hasStatus",
+                vec![crate::owl::Object::Iri("test:Active".into())],
+                "test",
+            )
+            .unwrap();
+
+        let transition = transition_entity_status(
+            &mut conn,
+            "test:Conversation_1",
+            "test:Recovering",
+            "test",
+        )
+        .unwrap();
+        assert_eq!(transition.previous_status_iri.as_deref(), Some("test:Active"));
+        assert_eq!(transition.new_status_iri, "test:Recovering");
+        assert!(transition.tx > 0);
+        let repeated = transition_entity_status(
+            &mut conn,
+            "test:Conversation_1",
+            "test:Recovering",
+            "test",
+        )
+        .unwrap();
+        assert_eq!(repeated.previous_status_iri.as_deref(), Some("test:Recovering"));
+        assert_eq!(repeated.tx, 0);
+        assert_eq!(
+            get_all_iri_properties(&conn, "test:Conversation_1", "foundation:hasStatus")
+                .unwrap(),
+            vec!["test:Recovering"]
+        );
     }
 
     #[test]
