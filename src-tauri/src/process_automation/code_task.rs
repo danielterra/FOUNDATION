@@ -445,6 +445,7 @@ const DRY_RUN_WRITE_TOOLS: &[&str] = &[
     "remove_property_values",
     "clear_property",
     "retract_individual",
+    "retract_individuals_bulk",
     "retract_class",
     "retract_property",
     "define_class",
@@ -1379,6 +1380,20 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&result).unwrap();
         assert!(v["success"].as_bool().unwrap());
         assert!(v["result"].is_null());
+    }
+
+    #[test]
+    fn dry_run_intercepts_bulk_retract() {
+        DRY_RUN_INTERCEPTED.with(|cell| cell.borrow_mut().clear());
+        let mut ctx = ExecutionContext::new();
+        ctx.insert("dryRun".to_string(), "true".to_string());
+        let engine = test_engine_dry_run(ctx);
+        let result: String = engine.eval(r#"mcp("retract_individuals_bulk", "{}")"#).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(value["success"], true);
+        let calls = DRY_RUN_INTERCEPTED.with(|cell| cell.borrow().clone());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["tool"], "retract_individuals_bulk");
     }
 
     #[test]

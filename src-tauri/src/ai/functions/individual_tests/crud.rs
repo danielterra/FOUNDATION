@@ -1251,3 +1251,72 @@ fn test_replace_property_values_rdfs_comment_direct_still_works() {
         "Value must be persisted under rdfs:comment",
     );
 }
+
+#[test]
+fn bulk_retract_requires_explicit_scope_and_is_atomic() {
+    let mut conn = setup_test_db();
+    store::assert_triples(&mut conn, &[
+        Triple::new("test:a", "rdf:type", Object::Iri("test:Class".into())),
+        Triple::new("test:b", "rdf:type", Object::Iri("test:Other".into())),
+    ], "test").unwrap();
+    for args in [
+        serde_json::json!({"classes":["test:Class"]}),
+        serde_json::json!({"classes":[],"iris":["test:a"]}),
+        serde_json::json!({"classes":["test:Class"],"iris":["test:a", 42]}),
+        serde_json::json!({"classes":["test:Class"],"iris":["test:a","test:b"]}),
+    ] {
+        let result = retract_individuals_bulk(&mut conn, &args, None);
+        assert!(!result.success, "{args}: {:?}", result.result);
+        assert!(Individual::get(&conn, "test:a").unwrap().is_some());
+        assert!(Individual::get(&conn, "test:b").unwrap().is_some());
+    }
+    let args = serde_json::json!({"classes":["test:Class"],"iris":["test:a","test:a"]});
+    let call = ToolCall {
+        name: "retract_individuals_bulk".into(),
+        arguments: args.clone(),
+    };
+    let result = execute_tool(&mut conn, &call, None, None);
+    assert!(result.success, "{:?}", result.error);
+    assert_eq!(result.result.unwrap()["retracted"], 1);
+    assert!(Individual::get(&conn, "test:a").unwrap().is_none());
+    assert!(Individual::get(&conn, "test:b").unwrap().is_some());
+    let repeated = retract_individuals_bulk(&mut conn, &args, None);
+    assert!(repeated.success, "{:?}", repeated.error);
+    assert_eq!(repeated.result.unwrap()["already_retracted"], 1);
+}
+
+#[test]
+fn bulk_retract_rejects_protected_file_identity() {
+    let mut conn = setup_test_db();
+    store::assert_triples(&mut conn, &[
+        Triple::new("test:ordinary", "rdf:type", Object::Iri("test:Class".into())),
+        Triple::new("test:protected", "rdf:type", Object::Iri("test:Class".into())),
+        Triple::new("test:protected", crate::core_ontology::file_protection::IDENTITY_PROPERTY,
+            Object::Literal { value: "identity".into(), datatype: Some("xsd:string".into()), language: None }),
+    ], "test").unwrap();
+    let result = retract_individuals_bulk(&mut conn, &serde_json::json!({
+        "classes": ["test:Class"], "iris": ["test:ordinary", "test:protected"]
+    }), None);
+    assert!(!result.success);
+    assert!(result.error.unwrap().contains("protection"));
+    assert!(Individual::get(&conn, "test:ordinary").unwrap().is_some());
+    assert!(Individual::get(&conn, "test:protected").unwrap().is_some());
+}
+
+#[test]
+fn bulk_retract_preserves_protected_external_owner() {
+    let mut conn = setup_test_db();
+    store::assert_triples(&mut conn, &[
+        Triple::new("test:target", "rdf:type", Object::Iri("test:Class".into())),
+        Triple::new("test:owner", "rdf:type", Object::Iri("test:Owner".into())),
+        Triple::new("test:owner", "test:link", Object::Iri("test:target".into())),
+        Triple::new("test:owner", crate::core_ontology::file_protection::IDENTITY_PROPERTY,
+            Object::Literal { value: "identity".into(), datatype: Some("xsd:string".into()), language: None }),
+    ], "test").unwrap();
+    let result = retract_individuals_bulk(&mut conn, &serde_json::json!({
+        "classes": ["test:Class"], "iris": ["test:target"]
+    }), None);
+    assert!(!result.success);
+    assert!(result.error.unwrap().contains("protected"));
+    assert!(Individual::get(&conn, "test:target").unwrap().is_some());
+}

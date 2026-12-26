@@ -423,6 +423,28 @@ Example — find all active Tasks whose due date is before this Project's deadli
         },
 
         ToolTemplate {
+            name: "retract_individuals_bulk".to_string(),
+            array_mode: false,
+            description: "Logically retract only the explicitly selected individuals in the specified classes. Both lists are required. The operation is atomic and never deletes class definitions.".to_string(),
+            parameters: vec![
+                Parameter {
+                    name: "classes".to_string(),
+                    param_type: "array".to_string(),
+                    description: "Allowed class IRIs".to_string(),
+                    required: true,
+                    schema: Some(serde_json::json!({"type": "array", "items": {"type": "string"}, "minItems": 1})),
+                },
+                Parameter {
+                    name: "iris".to_string(),
+                    param_type: "array".to_string(),
+                    description: "Explicit individual IRIs to retract".to_string(),
+                    required: true,
+                    schema: Some(serde_json::json!({"type": "array", "items": {"type": "string"}, "minItems": 1})),
+                },
+            ],
+        },
+
+        ToolTemplate {
             name: "retract_class".to_string(),
             array_mode: true,
             description: "Permanently remove a class definition and all its instances.".to_string(),

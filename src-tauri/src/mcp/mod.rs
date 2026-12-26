@@ -271,9 +271,17 @@ fn to_mcp_tool(f: crate::ai::functions::ToolTemplate) -> Value {
     let mut required = Vec::new();
 
     for param in f.parameters {
+        // Keep existing MCP schemas unchanged. The bulk tool requires typed lists.
+        let mut schema = if f.name == "retract_individuals_bulk" {
+            param.schema.unwrap_or_else(|| json!({ "type": param.param_type }))
+        } else {
+            json!({ "type": param.param_type })
+        };
+        schema.as_object_mut().expect("parameter schema must be an object")
+            .insert("description".into(), json!(param.description));
         properties.insert(
             param.name.clone(),
-            json!({ "type": param.param_type, "description": param.description }),
+            schema,
         );
         if param.required {
             required.push(param.name);
@@ -307,6 +315,25 @@ fn to_mcp_tool(f: crate::ai::functions::ToolTemplate) -> Value {
         "description": f.description,
         "inputSchema": input_schema
     })
+}
+
+#[cfg(test)]
+mod bulk_retract_schema_tests {
+    #[test]
+    fn mcp_requires_explicit_class_and_individual_lists() {
+        let tool = crate::ai::functions::get_available_tools()
+            .into_iter()
+            .find(|tool| tool.name == "retract_individuals_bulk")
+            .expect("bulk retract tool must be exposed");
+        let schema = super::to_mcp_tool(tool);
+        let input = &schema["inputSchema"];
+        assert_eq!(input["required"], serde_json::json!(["classes", "iris"]));
+        for key in ["classes", "iris"] {
+            assert_eq!(input["properties"][key]["type"], "array");
+            assert_eq!(input["properties"][key]["items"]["type"], "string");
+            assert_eq!(input["properties"][key]["minItems"], 1);
+        }
+    }
 }
 
 fn error_response(id: Value, code: i32, message: &str) -> Value {

@@ -1789,6 +1789,66 @@ pub fn retract_individual(
     super::batch::run_atomic(conn, args, app, retract_individual_one)
 }
 
+// @story foundation:UserStory_1798314658499
+// @ac foundation:AcceptanceCriterion_1798314671637
+/// Retract an explicit selection in one transaction. Never infer a selection from a class.
+pub fn retract_individuals_bulk(
+    conn: &mut Connection,
+    args: &Value,
+    app: Option<&tauri::AppHandle>,
+) -> ToolResult {
+    let affected = std::cell::RefCell::new(Vec::<String>::new());
+    let operations = serde_json::json!([args]);
+    let mut result = super::batch::run_atomic(conn, &operations, app, |conn, args| {
+        let failure = |error: String| ToolResult {
+            success: false,
+            result: None,
+            error: Some(error),
+            concept: None,
+        };
+        let strings = |key: &str| -> Result<Vec<String>, String> {
+            let values = args.get(key).and_then(Value::as_array)
+                .filter(|values| !values.is_empty())
+                .ok_or_else(|| format!("{} must be a non-empty array of IRIs", key))?;
+            values.iter().map(|value| {
+                value.as_str().filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("{} must contain only non-empty IRIs", key))
+            }).collect()
+        };
+        let classes = match strings("classes") { Ok(v) => v, Err(e) => return failure(e) };
+        let iris = match strings("iris") { Ok(v) => v, Err(e) => return failure(e) };
+        if let Err(error) = crate::core_ontology::file_protection::check_bulk_retraction(conn, &iris) {
+            return failure(error);
+        }
+        match Individual::retract_bulk(conn, &classes, &iris, "ai") {
+            Ok(outcome) => {
+                for iri in &outcome.retracted_iris {
+                    super::batch::queue_event("entity-deleted", serde_json::json!({"entityId": iri}));
+                }
+                affected.replace(outcome.retracted_iris);
+                ToolResult {
+                    success: true,
+                    result: Some(serde_json::json!({
+                        "retracted": outcome.retracted,
+                        "already_retracted": outcome.already_retracted
+                    })),
+                    error: None,
+                    concept: None,
+                }
+            }
+            Err(error) => failure(error.to_string()),
+        }
+    });
+    if result.success {
+        // Update the search index only after the transaction commits.
+        crate::search::remove_from_index(&affected.into_inner());
+        result.result = result.result.as_ref()
+            .and_then(|r| r["results"].get(0)).cloned();
+    }
+    result
+}
+
 fn retract_individual_one(conn: &mut Connection, args: &Value) -> ToolResult {
     if let Some(result) = reserved_individual_mutation(conn, args) {
         return result;

@@ -289,6 +289,7 @@ pub(crate) fn is_ontology_write_tool(name: &str) -> bool {
             | "remove_property_values"
             | "clear_property"
             | "retract_individual"
+            | "retract_individuals_bulk"
             | "retract_class"
             | "retract_property"
             | "restore_individual"
@@ -365,6 +366,7 @@ pub fn execute_tool(
         "remove_property_values" => individual::remove_property_values(conn, args, app),
         "clear_property" => individual::clear_property(conn, args, app),
         "retract_individual" => individual::retract_individual(conn, args, app),
+        "retract_individuals_bulk" => individual::retract_individuals_bulk(conn, args, app),
         "retract_class" => class::retract_class(conn, args, app),
         "retract_property" => property::retract_property(conn, args, app),
         "restore_individual" => individual::restore_individual(conn, args, app),

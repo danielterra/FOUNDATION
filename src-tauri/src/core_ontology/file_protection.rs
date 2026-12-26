@@ -1531,3 +1531,48 @@ mod tests {
         drop(second);
     }
 }
+
+/// Reject a bulk retraction that would change protected identities or their links.
+pub fn check_bulk_retraction(conn: &crate::owl::Connection, iris: &[String]) -> Result<(), String> {
+    if iris.iter().any(|iri| is_reserved_entity(iri)) {
+        return Err("System file protection metadata cannot be changed by this tool".into());
+    }
+    let reserved: Vec<&str> = [
+        COVERAGE_CLASS, COVERAGE_IRI, IDENTITY_PROPERTY, PUBLICATION_STATE_PROPERTY,
+    ].into_iter().chain(COVERAGE_PROPERTIES.iter().copied()).collect();
+    for chunk in iris.chunks(400) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM triples WHERE predicate = ? AND is_current = 1 AND retracted = 0 AND subject IN ({placeholders}))"
+        );
+        let protected = conn.query_row(
+            &sql,
+            rusqlite::params_from_iter(std::iter::once(IDENTITY_PROPERTY).chain(chunk.iter().map(String::as_str))),
+            |row| row.get::<_, bool>(0),
+        ).map_err(|error| error.to_string())?;
+        if protected {
+            return Err("System file protection metadata cannot be changed by this tool".into());
+        }
+        // Retraction removes incoming links. Preserve protected owners as well.
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM triples edge
+             WHERE edge.object IN ({placeholders}) AND edge.object_type = 'iri'
+               AND edge.is_current = 1 AND edge.retracted = 0
+               AND (EXISTS(SELECT 1 FROM triples identity
+                    WHERE identity.subject = edge.subject AND identity.predicate = ?
+                      AND identity.is_current = 1 AND identity.retracted = 0)
+                    OR edge.subject IN ({reserved})) )",
+            reserved = vec!["?"; reserved.len()].join(","),
+        );
+        let protected_owner = conn.query_row(
+            &sql,
+            rusqlite::params_from_iter(chunk.iter().map(String::as_str)
+                .chain(std::iter::once(IDENTITY_PROPERTY)).chain(reserved.iter().copied())),
+            |row| row.get::<_, bool>(0),
+        ).map_err(|error| error.to_string())?;
+        if protected_owner {
+            return Err("Retraction would change protected file metadata".into());
+        }
+    }
+    Ok(())
+}
