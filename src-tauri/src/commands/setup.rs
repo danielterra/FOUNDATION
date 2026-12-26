@@ -1155,6 +1155,19 @@ mod tests {
         RETRACTION_PURGE_COOLDOWN_MS,
     };
 
+    #[test]
+    fn purge_progress_reports_processed_rows_and_resets_on_completion() {
+        let app = tauri::test::mock_app();
+        let status = super::StartupMaintenanceState::default();
+        status.publish(app.handle(), "running", "purging_old_facts", None);
+        status.publish_purge_progress(app.handle(), 500);
+        let progress = serde_json::to_value(status.snapshot().unwrap()).unwrap();
+        assert_eq!(progress["processedRows"], 500);
+        status.publish(app.handle(), "complete", "retraction_purge_complete", None);
+        status.publish_purge_progress(app.handle(), 1000);
+        assert!(status.snapshot().unwrap().processed_rows.is_none());
+    }
+
     #[tokio::test]
     async fn purge_batches_keep_foreground_readers_responsive() {
         let directory = tempfile::tempdir().unwrap();
