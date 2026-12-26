@@ -389,7 +389,7 @@
 		gap: 8px;
 		min-width: 0;
 		padding: 8px 12px;
-		border-radius: var(--radius);
+		border-radius: var(--size-chat-message-radius, 10px);
 	}
 
 	.message.user .message-bubble {
@@ -406,6 +406,8 @@
 	}
 
 	.message-text {
+		font-family: var(--font-body);
+		font-weight: 400;
 		line-height: 1.4;
 		font-size: 14px;
 		color: var(--color-neutral-active);

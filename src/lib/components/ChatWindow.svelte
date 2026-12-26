@@ -1015,6 +1015,8 @@
 <style>
 	.chat-panel {
 		position: relative;
+		font-family: var(--font-body);
+		font-weight: 400;
 		width: 100%;
 		height: auto;
 		max-height: 100%;
