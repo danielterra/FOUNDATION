@@ -19,6 +19,31 @@ Inspect the branch, upstream, `git status --short`, and `git diff --stat HEAD`. 
 - Retrieve the task commit and test evidence through the private handoff. Astra verifies the revision and evidence locally, then rebases and integrates one task at a time. If Cloud checks cannot exercise Mac hardware or real data, Astra performs the required checks on the Mac. Record the result through the local MCP.
 - Keep the task environment until the handoff is verified. Apply the cleanup checklist to the isolated environment and the local integration worktree. Release only resources owned by the completed task.
 
+## Check the private V22 Linux virtual machine
+
+Run this check only in the assigned Linux virtual machine. Run it in the Desktop repository before a build. Compare the fetched `origin/0.22.0` revision with the current SHA from Astra. If they differ, report the mismatch and wait for an updated base. Do not use `main`.
+
+```sh
+. /workspace/v22/activate || exit 1
+git fetch origin 0.22.0 || exit 1
+git rev-parse --verify origin/0.22.0 || exit 1
+```
+
+After the SHA matches, check the Core path that `build.rs` uses. Stop and report any error. Never replace an existing path.
+
+```sh
+core=/workspace/foundation-core
+link=/workspace/v22/foundation-core
+[ -d "$core/assets" ] || { echo "Missing Core assets" >&2; exit 1; }
+if [ ! -e "$link" ] && [ ! -L "$link" ]; then
+    python3 -c 'import os, sys; os.symlink(sys.argv[1], sys.argv[2])' "$core" "$link" || exit 1
+fi
+if [ ! -L "$link" ] || [ ! -d "$link" ] || [ ! "$link" -ef "$core" ]; then
+    echo "Unexpected Core path at $link" >&2
+    exit 1
+fi
+```
+
 ## Delivery scope
 
 Astra creates a clean worktree and temporary branch per task from the current V22 (0.22.0) version branch. Give each task a named, exclusive `CARGO_TARGET_DIR` outside the shared checkout and shared targets. Luna works only in that worktree. Parallelize independent tasks within available RAM and CPU. Luna must not use the main checkout, real app, real database or ports, publish, or run Code Delivery. For backend work, use test-driven development with focused unit or regression tests; do not start the real app. Luna may commit locally and must return the branch, SHA, changed paths, checks, and limits to Astra. Review and deliver only that package to the version branch. Preserve unrelated WIP and unpublished commits. Verify the outgoing range before pushing; stop if it contains unreviewed changes. Never force-push. Bug packages require focused unit tests; reuse valid evidence without an additional validation round.
