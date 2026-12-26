@@ -4547,6 +4547,45 @@ mod multi_entity_transform_tests {
     }
 
     #[test]
+    fn synthetic_batch_drains_supported_raws_without_repeating_deferred_or_unsupported() {
+        let (mut conn, source, first) = setup();
+        let supported = [first, "test:raw-batch-2", "test:raw-batch-3", "test:raw-batch-4"];
+        let deferred = "test:raw-batch-deferred";
+        let unsupported = "test:raw-batch-unsupported";
+        for raw in supported[1..].iter().copied().chain([deferred, unsupported]) {
+            add_source_raw(&mut conn, source, raw);
+        }
+        let before = crate::core_ontology::data_sync::list_eligible_raw_iris(
+            &conn, source, 100, chrono::Utc::now(), &std::collections::HashSet::new()
+        ).unwrap().0;
+        assert_eq!(before.len(), 6);
+        for (index, raw) in supported.iter().enumerate() {
+            let entity = DataSyncEntityWrite {
+                class_iri: "test:Thing".into(), external_id: format!("batch-item-{index}"),
+                properties: serde_json::json!({"label":format!("Synthetic item {index}")}),
+                target_iri: None, resolve_unique: None, replace_properties: Vec::new(),
+                require_compatible_existing_properties: Vec::new(), revision_guard: None,
+            };
+            let result = write_datasync_entities(&mut conn, source, raw, &[entity.clone()], true).unwrap();
+            assert_eq!(write_datasync_entities(&mut conn, source, raw, &[entity], true).unwrap(), result);
+        }
+        for (raw, reason) in [(deferred, "deferred_dependency:target_missing"), (unsupported, "unsupported:format")] {
+            let result = datasync_mark_raw_error(&mut conn, &serde_json::json!({
+                "data_source_iri":source,"raw_record_iri":raw,"reason":reason
+            }));
+            assert!(result.success, "{:?}", result.error);
+        }
+        for raw in supported {
+            assert_eq!(crate::core_ontology::data_sync::inspect_raw_record(&conn, raw).unwrap().transform_status.as_deref(),
+                Some(crate::core_ontology::data_sync::STATUS_TRANSFORMED));
+        }
+        let after = crate::core_ontology::data_sync::list_eligible_raw_iris(
+            &conn, source, 100, chrono::Utc::now(), &std::collections::HashSet::new()
+        ).unwrap().0;
+        assert!(after.is_empty(), "deferred waits for deadline and unsupported is excluded");
+    }
+
+    #[test]
     fn unsupported_raw_stays_pending_with_reason_and_requires_owning_source() {
         let (mut conn, source, raw) = setup();
         let marked = datasync_mark_raw_error(
