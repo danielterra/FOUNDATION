@@ -10,6 +10,9 @@ use crate::owl::{
 };
 
 /// Status IRIs for RawDataRecord transform outcomes.
+/// A RAW owned by an explicit dispatch must never be consumed by a source-wide sweep.
+pub(crate) const EXPLICIT_TRANSFORM_SOURCE_PREFIX: &str = "explicit-transform:";
+
 pub const STATUS_TRANSFORMED: &str = "foundation:Status_1781300928585";
 pub const STATUS_PENDING: &str = "foundation:Pending";
 pub const STATUS_ERROR: &str = "foundation:Status_1781300928559";
@@ -1337,6 +1340,13 @@ pub(crate) fn list_eligible_raw_iris_for_raws(
         snapshot = Some(page.snapshot_tx);
         for item in &page.items {
             if allowed_raw_iris.is_some_and(|allowed| !allowed.contains(&item.iri)) { continue; }
+            // The exact approved RAW set owns its own recovery and retry lane.
+            if allowed_raw_iris.is_none()
+                && optional_literal(conn, &item.iri, "foundation:rawSourceRef")?
+                    .is_some_and(|value| value.starts_with(EXPLICIT_TRANSFORM_SOURCE_PREFIX))
+            {
+                continue;
+            }
             if attempted.contains(&item.iri) { continue; }
             if optional_iri(conn, &item.iri, STATUS_PREDICATE)?.as_deref() != Some(STATUS_PENDING)
                 || optional_iri(conn, &item.iri, SOURCE_PREDICATE)?.as_deref() != Some(source) { continue; }
@@ -1384,6 +1394,13 @@ pub(crate) fn next_raw_retry_at_for_raws(
         snapshot = Some(page.snapshot_tx);
         for item in &page.items {
             if allowed_raw_iris.is_some_and(|allowed| !allowed.contains(&item.iri)) { continue; }
+            // The exact approved RAW set owns its own recovery and retry lane.
+            if allowed_raw_iris.is_none()
+                && optional_literal(conn, &item.iri, "foundation:rawSourceRef")?
+                    .is_some_and(|value| value.starts_with(EXPLICIT_TRANSFORM_SOURCE_PREFIX))
+            {
+                continue;
+            }
             if optional_iri(conn, &item.iri, STATUS_PREDICATE)?.as_deref() != Some(STATUS_PENDING)
                 || optional_iri(conn, &item.iri, SOURCE_PREDICATE)?.as_deref() != Some(source) { continue; }
             let reason = optional_literal(conn, &item.iri, "foundation:transformError")?;

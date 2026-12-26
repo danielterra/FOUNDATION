@@ -39,29 +39,34 @@ pub async fn load_checkpoint(
     }
     let source = data_source_iri.to_string();
     let partition = partition_key.to_string();
-    let checkpoint = checkpoint_iri(&source, &partition);
     executor
-        .read(move |conn| {
-            if !crate::owl::is_instance_of(conn, &source, DATA_SOURCE_CLASS) {
-                return Err("Checkpoint DataSource is not a DataSource".into());
-            }
-            if !crate::owl::is_instance_of(conn, &checkpoint, CHECKPOINT_CLASS) {
-                return Ok(None);
-            }
-            validate_identity(conn, &checkpoint, &source, &partition)?;
-            let cursor = crate::owl::get_literal_property(
-                conn,
-                &checkpoint,
-                "foundation:checkpointCursor",
-            )
-            .map_err(|error| error.to_string())?;
-            match cursor {
-                Some(cursor) if !cursor.is_empty() => Ok(Some(cursor)),
-                Some(_) => Err("Checkpoint cursor is empty".into()),
-                None => Err("Checkpoint cursor is missing".into()),
-            }
-        })
+        .read(move |conn| read_checkpoint_in_connection(conn, &source, &partition))
         .await
+}
+
+pub(crate) fn read_checkpoint_in_connection(
+    conn: &crate::owl::Connection,
+    source: &str,
+    partition: &str,
+) -> Result<Option<String>, String> {
+    if source.is_empty() || partition.is_empty() {
+        return Err("DataSource and checkpoint partition key are required".into());
+    }
+    let checkpoint = checkpoint_iri(source, partition);
+    if !crate::owl::is_instance_of(conn, source, DATA_SOURCE_CLASS) {
+        return Err("Checkpoint DataSource is not a DataSource".into());
+    }
+    if !crate::owl::is_instance_of(conn, &checkpoint, CHECKPOINT_CLASS) {
+        return Ok(None);
+    }
+    validate_identity(conn, &checkpoint, source, partition)?;
+    let cursor = crate::owl::get_literal_property(conn, &checkpoint, "foundation:checkpointCursor")
+        .map_err(|error| error.to_string())?;
+    match cursor {
+        Some(cursor) if !cursor.is_empty() => Ok(Some(cursor)),
+        Some(_) => Err("Checkpoint cursor is empty".into()),
+        None => Err("Checkpoint cursor is missing".into()),
+    }
 }
 
 /// Advance a source partition checkpoint with compare-and-set semantics after a
@@ -84,94 +89,109 @@ pub async fn advance_checkpoint_after_staged_page(
     let expected = expected_cursor.map(str::to_string);
     let next = next_cursor.to_string();
     let staged_raw_iris = staged_raw_iris.to_vec();
-    let checkpoint = checkpoint_iri(&source, &partition);
-    let checkpoint_for_write = checkpoint.clone();
     executor
         .write(move |conn| {
             crate::owl::with_transaction(conn, |conn| {
-                if !crate::owl::is_instance_of(conn, &source, DATA_SOURCE_CLASS) {
-                    return Err("Checkpoint DataSource is not a DataSource".into());
-                }
-                for raw_iri in &staged_raw_iris {
-                    let raw = crate::core_ontology::data_sync::inspect_raw_record(conn, raw_iri)?;
-                    if raw.data_source_iri.as_deref() != Some(source.as_str()) {
-                        return Err("Staged page contains a RawDataRecord from another DataSource".into());
-                    }
-                }
-                if crate::owl::is_instance_of(conn, &checkpoint_for_write, CHECKPOINT_CLASS) {
-                    validate_identity(conn, &checkpoint_for_write, &source, &partition)?;
-                    let current = crate::owl::get_literal_property(
-                        conn,
-                        &checkpoint_for_write,
-                        "foundation:checkpointCursor",
-                    )
-                    .map_err(|error| error.to_string())?
-                    .ok_or_else(|| "Checkpoint cursor is missing".to_string())?;
-                    if current == next {
-                        return Ok(checkpoint_for_write.clone());
-                    }
-                    if expected.as_deref() != Some(current.as_str()) {
-                        return Err("Checkpoint cursor changed; reload before advancing".into());
-                    }
-                    Individual::new(&checkpoint_for_write)
-                        .add_property(
-                            conn,
-                            "foundation:checkpointCursor",
-                            vec![str_lit(next)],
-                            "data_sync",
-                        )
-                        .map_err(|error| format!("update checkpoint cursor: {error}"))?;
-                    return Ok(checkpoint_for_write.clone());
-                }
-
-                if expected.is_some() {
-                    return Err("Checkpoint does not exist at the expected cursor".into());
-                }
-                let individual = Individual::new(&checkpoint_for_write);
-                individual
-                    .assert_without_icon(
-                        conn,
-                        CHECKPOINT_CLASS,
-                        "Data Sync checkpoint",
-                        "data_sync",
-                    )
-                    .map_err(|error| format!("assert checkpoint: {error}"))?;
-                individual
-                    .add_property(
-                        conn,
-                        "foundation:hasStatus",
-                        vec![Object::Iri(ACTIVE_STATUS.into())],
-                        "data_sync",
-                    )
-                    .map_err(|error| format!("checkpoint status: {error}"))?;
-                individual
-                    .add_property(
-                        conn,
-                        "foundation:belongsToDataSource",
-                        vec![Object::Iri(source)],
-                        "data_sync",
-                    )
-                    .map_err(|error| format!("checkpoint DataSource: {error}"))?;
-                individual
-                    .add_property(
-                        conn,
-                        "foundation:checkpointPartitionKey",
-                        vec![str_lit(partition)],
-                        "data_sync",
-                    )
-                    .map_err(|error| format!("checkpoint partition: {error}"))?;
-                individual
-                    .add_property(
-                        conn,
-                        "foundation:checkpointCursor",
-                        vec![str_lit(next)],
-                        "data_sync",
-                    )
-                    .map_err(|error| format!("checkpoint cursor: {error}"))?;
-                Ok(checkpoint_for_write.clone())
+                advance_checkpoint_in_transaction(
+                    conn,
+                    &source,
+                    &partition,
+                    expected.as_deref(),
+                    &next,
+                    &staged_raw_iris,
+                )
             })
         })
         .await
+}
+
+pub(crate) fn advance_checkpoint_in_transaction(
+    conn: &mut crate::owl::Connection,
+    source: &str,
+    partition: &str,
+    expected: Option<&str>,
+    next: &str,
+    staged_raw_iris: &[String],
+) -> Result<String, String> {
+    if source.is_empty() || partition.is_empty() || next.is_empty() {
+        return Err("DataSource, partition key, and next cursor are required".into());
+    }
+    let checkpoint_for_write = checkpoint_iri(source, partition);
+    if !crate::owl::is_instance_of(conn, source, DATA_SOURCE_CLASS) {
+        return Err("Checkpoint DataSource is not a DataSource".into());
+    }
+    for raw_iri in staged_raw_iris {
+        let raw = crate::core_ontology::data_sync::inspect_raw_record(conn, raw_iri)?;
+        if raw.data_source_iri.as_deref() != Some(source) {
+            return Err("Staged page contains a RawDataRecord from another DataSource".into());
+        }
+    }
+    if crate::owl::is_instance_of(conn, &checkpoint_for_write, CHECKPOINT_CLASS) {
+        validate_identity(conn, &checkpoint_for_write, source, partition)?;
+        let current = crate::owl::get_literal_property(
+            conn,
+            &checkpoint_for_write,
+            "foundation:checkpointCursor",
+        )
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Checkpoint cursor is missing".to_string())?;
+        if current == next {
+            return Ok(checkpoint_for_write.clone());
+        }
+        if expected != Some(current.as_str()) {
+            return Err("Checkpoint cursor changed; reload before advancing".into());
+        }
+        Individual::new(&checkpoint_for_write)
+            .add_property(
+                conn,
+                "foundation:checkpointCursor",
+                vec![str_lit(next)],
+                "data_sync",
+            )
+            .map_err(|error| format!("update checkpoint cursor: {error}"))?;
+        return Ok(checkpoint_for_write.clone());
+    }
+
+    if expected.is_some() {
+        return Err("Checkpoint does not exist at the expected cursor".into());
+    }
+    let individual = Individual::new(&checkpoint_for_write);
+    individual
+        .assert_without_icon(conn, CHECKPOINT_CLASS, "Data Sync checkpoint", "data_sync")
+        .map_err(|error| format!("assert checkpoint: {error}"))?;
+    individual
+        .add_property(
+            conn,
+            "foundation:hasStatus",
+            vec![Object::Iri(ACTIVE_STATUS.into())],
+            "data_sync",
+        )
+        .map_err(|error| format!("checkpoint status: {error}"))?;
+    individual
+        .add_property(
+            conn,
+            "foundation:belongsToDataSource",
+            vec![Object::Iri(source.to_string())],
+            "data_sync",
+        )
+        .map_err(|error| format!("checkpoint DataSource: {error}"))?;
+    individual
+        .add_property(
+            conn,
+            "foundation:checkpointPartitionKey",
+            vec![str_lit(partition)],
+            "data_sync",
+        )
+        .map_err(|error| format!("checkpoint partition: {error}"))?;
+    individual
+        .add_property(
+            conn,
+            "foundation:checkpointCursor",
+            vec![str_lit(next)],
+            "data_sync",
+        )
+        .map_err(|error| format!("checkpoint cursor: {error}"))?;
+    Ok(checkpoint_for_write.clone())
 }
 
 fn validate_identity(
@@ -183,19 +203,15 @@ fn validate_identity(
     if !crate::owl::is_instance_of(conn, checkpoint_iri, CHECKPOINT_CLASS) {
         return Err("Checkpoint identity has the wrong type".into());
     }
-    let recorded_source = crate::owl::get_iri_property(
-        conn,
-        checkpoint_iri,
-        "foundation:belongsToDataSource",
-    )
-    .map_err(|error| error.to_string())?;
-    let recorded_partition = crate::owl::get_literal_property(
-        conn,
-        checkpoint_iri,
-        "foundation:checkpointPartitionKey",
-    )
-    .map_err(|error| error.to_string())?;
-    if recorded_source.as_deref() != Some(source) || recorded_partition.as_deref() != Some(partition) {
+    let recorded_source =
+        crate::owl::get_iri_property(conn, checkpoint_iri, "foundation:belongsToDataSource")
+            .map_err(|error| error.to_string())?;
+    let recorded_partition =
+        crate::owl::get_literal_property(conn, checkpoint_iri, "foundation:checkpointPartitionKey")
+            .map_err(|error| error.to_string())?;
+    if recorded_source.as_deref() != Some(source)
+        || recorded_partition.as_deref() != Some(partition)
+    {
         return Err("Checkpoint identity conflicts with source or partition".into());
     }
     Ok(())

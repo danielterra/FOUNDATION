@@ -8845,57 +8845,65 @@ pub(crate) async fn record_explicit_recovery_outcome(
     end_type: Option<i32>,
     complete: bool,
 ) -> Result<(), String> {
-    executor
-        .write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
-            crate::owl::with_transaction(conn, |conn| {
-                let iri = stable_iri("WhatsAppConversation", &conversation_key);
-                if !crate::owl::is_instance_of(conn, &iri, "foundation:WhatsAppConversation") {
-                    return Err("Recovery outcome conversation is unavailable".into());
-                }
-                let status = crate::owl::get_iri_property(conn, &iri, "foundation:hasStatus")
-                    .map_err(|error| error.to_string())?;
-                if status.as_deref()
-                    != Some(crate::core_ontology::whatsapp::CONVERSATION_RECOVERING_MESSAGES_STATUS)
-                {
-                    return Ok(String::new());
-                }
-                let individual = crate::owl::Individual::new(&iri);
-                individual
-                    .add_property(
-                        conn,
-                        "foundation:whatsappHistoryCoverageState",
-                        vec![Object::Literal {
-                            value: outcome,
-                            datatype: Some("xsd:string".into()),
-                            language: None,
-                        }],
-                        ORIGIN,
-                    )
-                    .map_err(|error| error.to_string())?;
-                if let Some(end_type) = end_type {
-                    individual
-                        .add_property(
-                            conn,
-                            "foundation:whatsappHistoryEndType",
-                            vec![Object::Integer(i64::from(end_type))],
-                            ORIGIN,
-                        )
-                        .map_err(|error| error.to_string())?;
-                }
-                if complete {
-                    let active = crate::core_ontology::status::resolve_active_status(conn)?;
-                    crate::core_ontology::status::transition_entity_status_in_transaction(
-                        conn,
-                        &iri,
-                        &active,
-                        ORIGIN,
-                    )?;
-                }
-                Ok(String::new())
-            })
+    executor.write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
+        crate::owl::with_transaction(conn, |conn| {
+            write_explicit_recovery_outcome(conn, &conversation_key, outcome, end_type, complete)?;
+            Ok(String::new())
         })
-        .await
-        .map(|_| ())
+    }).await.map(|_| ())
+}
+
+fn write_explicit_recovery_outcome(
+    conn: &mut crate::owl::Connection,
+    conversation_key: &str,
+    outcome: String,
+    end_type: Option<i32>,
+    complete: bool,
+) -> Result<(), String> {
+    let iri = stable_iri("WhatsAppConversation", conversation_key);
+    if !crate::owl::is_instance_of(conn, &iri, "foundation:WhatsAppConversation") {
+        return Err("Recovery outcome conversation is unavailable".into());
+    }
+    let status = crate::owl::get_iri_property(conn, &iri, "foundation:hasStatus")
+        .map_err(|error| error.to_string())?;
+    if status.as_deref()
+        != Some(crate::core_ontology::whatsapp::CONVERSATION_RECOVERING_MESSAGES_STATUS)
+    {
+        return Ok(());
+    }
+    let individual = crate::owl::Individual::new(&iri);
+    individual
+        .add_property(
+            conn,
+            "foundation:whatsappHistoryCoverageState",
+            vec![Object::Literal {
+                value: outcome,
+                datatype: Some("xsd:string".into()),
+                language: None,
+            }],
+            ORIGIN,
+        )
+        .map_err(|error| error.to_string())?;
+    if let Some(end_type) = end_type {
+        individual
+            .add_property(
+                conn,
+                "foundation:whatsappHistoryEndType",
+                vec![Object::Integer(i64::from(end_type))],
+                ORIGIN,
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    if complete {
+        let active = crate::core_ontology::status::resolve_active_status(conn)?;
+        crate::core_ontology::status::transition_entity_status_in_transaction(
+            conn,
+            &iri,
+            &active,
+            ORIGIN,
+        )?;
+    }
+    Ok(())
 }
 
 pub async fn update_recovery_checkpoint(
@@ -8978,6 +8986,7 @@ pub async fn update_recovery_checkpoint(
 // @story foundation:UserStory_1794857495179
 // Resolve only a durably staged, correlated page. Logical retraction retains
 // the technical reservation history while releasing the active budget.
+#[cfg(test)]
 pub(crate) async fn advance_staged_history_page(
     executor: &DbExecutor,
     conversation_key: String,
@@ -8985,10 +8994,26 @@ pub(crate) async fn advance_staged_history_page(
     expected: WhatsAppRecoveryCheckpoint,
     anchor: (i64, String, bool),
 ) -> Result<bool, String> {
-    let (timestamp_ms, message_id, from_me) = anchor;
-    if message_id.is_empty() || timestamp_ms <= 0 || timestamp_ms >= expected.timestamp_ms
-        || message_id == expected.message_id
-        || !matches!(expected.state, WhatsAppRecoveryCheckpointState::LegacyRevalidation | WhatsAppRecoveryCheckpointState::Pending)
+    confirm_staged_history_page(
+        executor, conversation_key, request_id, expected, Some(anchor), None, None,
+    ).await
+}
+
+pub(crate) async fn confirm_staged_history_page(
+    executor: &DbExecutor,
+    conversation_key: String,
+    request_id: String,
+    expected: WhatsAppRecoveryCheckpoint,
+    anchor: Option<(i64, String, bool)>,
+    dispatch: Option<crate::whatsapp_official_ingress::ExplicitHistoryDispatch>,
+    end_type: Option<i32>,
+) -> Result<bool, String> {
+    if !matches!(expected.state, WhatsAppRecoveryCheckpointState::LegacyRevalidation | WhatsAppRecoveryCheckpointState::Pending)
+        || anchor.as_ref().is_some_and(|(timestamp, message, _)|
+            message.is_empty() || *timestamp <= 0 || *timestamp >= expected.timestamp_ms
+                || *message == expected.message_id
+        )
+        || (anchor.is_none() && !matches!(end_type, Some(1 | 3)))
     {
         return Ok(false);
     }
@@ -8998,6 +9023,12 @@ pub(crate) async fn advance_staged_history_page(
     executor.write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
         crate::owl::with_transaction(conn, |conn| {
             let conversation = stable_iri("WhatsAppConversation", &conversation_key);
+            if dispatch.is_some() && crate::owl::get_iri_property(conn, &conversation, "foundation:hasStatus")
+                .map_err(|error| error.to_string())?
+                .as_deref() != Some(crate::core_ontology::whatsapp::CONVERSATION_RECOVERING_MESSAGES_STATUS)
+            {
+                return Err("WhatsApp conversation is no longer recovering".into());
+            }
             if read_recovery_checkpoint(conn, &conversation)? != Some(expected.clone()) {
                 return Err("Recovery checkpoint changed".into());
             }
@@ -9089,15 +9120,30 @@ pub(crate) async fn advance_staged_history_page(
                 triples.extend(outgoing);
             }
             crate::owl::retract_raw_triples(conn, &triples, ORIGIN).map_err(|e| e.to_string())?;
-            let individual = crate::owl::Individual::new(conversation);
-            let values = [
-                Object::Literal { value: message_id.clone(), datatype: Some("xsd:string".into()), language: None },
-                Object::Integer(timestamp_ms),
-                Object::Boolean(from_me),
-                Object::Literal { value: if expected.state == WhatsAppRecoveryCheckpointState::Pending { "confirmed" } else { "legacy_revalidation" }.into(), datatype: Some("xsd:string".into()), language: None },
-            ];
-            for (property, value) in RECOVERY_CHECKPOINT_PROPERTIES.into_iter().zip(values) {
-                individual.add_property(conn, property, vec![value], ORIGIN).map_err(|e| e.to_string())?;
+            if let Some((timestamp_ms, message_id, from_me)) = anchor {
+                let individual = crate::owl::Individual::new(conversation);
+                let values = [
+                    Object::Literal { value: message_id, datatype: Some("xsd:string".into()), language: None },
+                    Object::Integer(timestamp_ms),
+                    Object::Boolean(from_me),
+                    Object::Literal { value: if expected.state == WhatsAppRecoveryCheckpointState::Pending { "confirmed" } else { "legacy_revalidation" }.into(), datatype: Some("xsd:string".into()), language: None },
+                ];
+                for (property, value) in RECOVERY_CHECKPOINT_PROPERTIES.into_iter().zip(values) {
+                    individual.add_property(conn, property, vec![value], ORIGIN).map_err(|e| e.to_string())?;
+                }
+            }
+            if let Some(dispatch) = dispatch {
+                if dispatch.request_id != request_id || dispatch.conversation_key != conversation_key {
+                    return Err("History dispatch does not match its reservation".into());
+                }
+                // Commit the exact RAW allowlist together with confirmation and the reservation release.
+                dispatch.persist_in_transaction(conn)?;
+                let outcome = match end_type {
+                    Some(1) => "complete",
+                    Some(3) => "no_access",
+                    _ => "more_available",
+                };
+                write_explicit_recovery_outcome(conn, &conversation_key, outcome.into(), end_type, end_type == Some(1))?;
             }
             Ok(String::new())
         })

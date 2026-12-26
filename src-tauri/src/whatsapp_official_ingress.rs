@@ -21,6 +21,10 @@ use crate::{
     owl::DbExecutor,
 };
 
+mod recovery;
+pub(crate) use recovery::ExplicitHistoryDispatch;
+use recovery::pending_explicit_history_dispatches;
+
 /// Exercise the upstream builder's real durability probe without connecting.
 #[cfg(feature = "synthetic-harness")]
 pub async fn synthetic_sdk_durability_probe(
@@ -143,7 +147,7 @@ impl OfficialWhatsAppCapture {
                 // event for that account. If a notification fails, later SDK
                 // events may retry after a cooldown; ordinary event bursts do
                 // not rescan the entire Pending queue.
-                let retryable = match replay_pending_history_notifications(
+                let mut retryable = match replay_pending_history_notifications(
                     &self.executor,
                     client,
                     &data_source_iri,
@@ -159,6 +163,17 @@ impl OfficialWhatsAppCapture {
                         true
                     }
                 };
+                match pending_explicit_history_dispatches(&self.executor, &data_source_iri).await {
+                    Ok(pages) => {
+                        for page in pages {
+                            self.trigger_selected_raws_after_staging(&data_source_iri, page).await;
+                        }
+                    }
+                    Err(error) => {
+                        crate::commands::log_backend("warn", &format!("[whatsapp] scoped history dispatch replay deferred: {error}"));
+                        retryable = true;
+                    }
+                }
                 finish_history_replay(&self.history_replay_gate, &account, retryable);
             }
             if was_new_account {
@@ -1048,16 +1063,57 @@ mod structured_event_tests {
         encoder.write_all(&wire).unwrap();
         let compressed = encoder.finish().unwrap();
 
-        capture
-            .on_compressed_chunk(&key, &metadata, &compressed)
-            .await
-            .unwrap();
-        let partition_key = format!("history-conversation:{}", key.chat);
-        let saved_cursor = load_checkpoint(&executor, &data_source_iri, &partition_key)
-            .await
-            .unwrap()
-            .expect("durable hook stores the per-conversation cursor");
-        assert!(saved_cursor.contains("history-message-1"));
+        // A durable RAW alone is not authority to dispatch. Simulate a crash
+        // after staging but before reservation confirmation.
+        let early_raw = stage_structured_event(&executor, StructuredEventInput {
+            data_source_iri: &data_source_iri,
+            structured_payload: serde_json::json!({
+                "conversation": {"id": baseline_key},
+                "recovery_request_id": "history-request-1",
+            }).to_string(),
+            external_id: Some("uncommitted-scoped-raw".into()),
+            revision: None,
+            source_ref: super::recovery::RECOVERY_RAW_SOURCE.into(),
+        }).await.unwrap();
+        let unrelated_raw = stage_structured_event(&executor, StructuredEventInput {
+            data_source_iri: &data_source_iri,
+            structured_payload: r#"{"conversation":{"id":"other-conversation"}}"#.to_string(),
+            external_id: Some("unrelated-normal-raw".into()),
+            revision: None,
+            source_ref: "whatsapp-live".into(),
+        }).await.unwrap();
+        let reopened = crate::whatsapp_store::synthetic_whatsapp_executor(&path);
+        assert!(super::pending_explicit_history_dispatches(&reopened, &data_source_iri)
+            .await.unwrap().is_empty());
+
+        drop(capture);
+        let recovered_capture = OfficialWhatsAppCapture::new(reopened.clone(), Arc::new(tokio::sync::Notify::new()));
+        *recovered_capture.authenticated_account.write().unwrap() = Some(account.to_string());
+        recovered_capture.on_compressed_chunk(&key, &metadata, &compressed).await.unwrap();
+        drop(recovered_capture);
+
+        let partition_key = "whatsapp-recovery-dispatch:history-request-1";
+        let saved_cursor = load_checkpoint(&executor, &data_source_iri, partition_key)
+            .await.unwrap().expect("hook persists the exact dispatch before releasing the reservation");
+        let after_restart = super::pending_explicit_history_dispatches(&reopened, &data_source_iri)
+            .await.unwrap();
+        assert_eq!(after_restart.len(), 1);
+        assert_eq!(after_restart[0].len(), 2);
+        assert!(!after_restart[0].contains(&early_raw));
+        assert!(!after_restart[0].contains(&unrelated_raw));
+        let source_for_read = data_source_iri.clone();
+        let unrelated_for_read = unrelated_raw.clone();
+        let early_for_read = early_raw.clone();
+        reopened.read(move |conn| {
+            let (eligible, _) = crate::core_ontology::data_sync::list_eligible_raw_iris(
+                conn, &source_for_read, 100, chrono::Utc::now(), &std::collections::HashSet::new(),
+            )?;
+            assert!(eligible.contains(&unrelated_for_read));
+            assert!(!eligible.contains(&early_for_read));
+            let status = crate::core_ontology::data_sync::inspect_raw_record(conn, &unrelated_for_read)?.transform_status;
+            assert_eq!(status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_PENDING));
+            Ok(())
+        }).await.unwrap();
         let confirmed = crate::whatsapp_store::load_recovery_checkpoint(
             &executor, baseline_key.clone(),
         ).await.unwrap().unwrap();
@@ -1065,7 +1121,7 @@ mod structured_event_tests {
         assert_eq!(confirmed.timestamp_ms, 123_000);
         assert_eq!(confirmed.state, crate::whatsapp_store::WhatsAppRecoveryCheckpointState::LegacyRevalidation);
         let restarted_capture = OfficialWhatsAppCapture::new(
-            executor.clone(),
+            reopened.clone(),
             Arc::new(tokio::sync::Notify::new()),
         );
         *restarted_capture
@@ -1077,7 +1133,7 @@ mod structured_event_tests {
             .await
             .unwrap();
         assert_eq!(
-            load_checkpoint(&executor, &data_source_iri, &partition_key)
+            load_checkpoint(&executor, &data_source_iri, partition_key)
                 .await
                 .unwrap()
                 .as_deref(),
@@ -1135,14 +1191,14 @@ mod structured_event_tests {
                 crate::owl::query_by_predicate_literal_value(
                     conn,
                     "foundation:rawSourceRef",
-                    "whatsapp-history-message",
+                    super::recovery::RECOVERY_RAW_SOURCE,
                 )
                 .map(|result| result.triples)
                 .map_err(|error| error.to_string())
             })
             .await
             .unwrap();
-        assert_eq!(staged.len(), 6, "two additional synthetic response variants are separately staged; exact replay adds no duplicate");
+        assert_eq!(staged.len(), 3, "two accepted messages and the pre-confirmation fixture stay durable, without new RAWs for wrong IDs or conversations");
         let payload = executor.read(move |conn| {
             for record in staged {
                 let payload = crate::owl::query_by_entity_predicate(
@@ -1207,6 +1263,28 @@ mod structured_event_tests {
                 .map(|detail| detail.transform_status)
         }).await.unwrap();
         assert_eq!(notification_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_TRANSFORMED));
+
+        // The divergent response did not consume the reservation. A later
+        // explicit end for its actual conversation may transition to Active.
+        let mut terminal = wa::HistorySync::default();
+        let mut terminal_conversation = wa::Conversation::default();
+        terminal_conversation.id = baseline_key.clone();
+        terminal_conversation.end_of_history_transfer_type = Some(
+            wa::conversation::EndOfHistoryTransferType::COMPLETE_AND_NO_MORE_MESSAGE_REMAIN_ON_PRIMARY,
+        );
+        terminal.conversations.push(terminal_conversation);
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&terminal.encode_to_vec()).unwrap();
+        let terminal_chunk = encoder.finish().unwrap();
+        restarted_capture.on_compressed_chunk(&key, &divergent_metadata, &terminal_chunk).await.unwrap();
+        let selected_iri = crate::whatsapp_store::stable_iri("WhatsAppConversation", &baseline_key);
+        assert!(executor.read(move |conn| {
+            let current = crate::owl::get_iri_property(conn, &selected_iri, "foundation:hasStatus")
+                .map_err(|error| error.to_string())?;
+            Ok(current.as_deref() == Some(crate::core_ontology::status::resolve_active_status(conn)?.as_str()))
+        }).await.unwrap());
+        assert_eq!(super::pending_explicit_history_dispatches(&executor, &data_source_iri).await.unwrap(), after_restart);
+
     }
 
     #[tokio::test]
@@ -1466,6 +1544,13 @@ impl HistorySyncDurabilityHook for OfficialWhatsAppCapture {
         let scope = self.observed_account_scope().await?;
         let history = decode_history_chunk(compressed)
             .map_err(|message| std::io::Error::other(message))?;
+        if let Some(request_id) = metadata.peer_data_request_session_id {
+            self.confirm_explicit_history_chunk(&scope, key, metadata, request_id, &history)
+                .await
+                .map_err(std::io::Error::other)?;
+            self.worker_wake.notify_one();
+            return Ok(());
+        }
         let mut staged = 0usize;
         let mut staged_by_partition: std::collections::BTreeMap<
             String,
@@ -1629,94 +1714,8 @@ impl HistorySyncDurabilityHook for OfficialWhatsAppCapture {
         complete_staged_notifications_for_key(&self.executor, &scope, key)
             .await
             .map_err(std::io::Error::other)?;
-        let mut explicit_recovery_raws = None;
-        if let Some(request_id) = metadata.peer_data_request_session_id {
-            let (message_count, oldest_message_anchor, anchor_conversation, multiple_conversations) =
-                history_page_accounting(&history);
-            let terminal_record = history_page_terminal_record(&history);
-            // The broadcast below is only a wake-up hint. Record a correlated
-            // response from the durable reservation and advance its checkpoint
-            // here, after every RAW and partition cursor has committed, so a
-            // dropped subscriber or process restart cannot lose confirmation.
-            if message_count > 0
-                && !multiple_conversations
-                && anchor_conversation.is_some()
-                && oldest_message_anchor.is_some()
-                && crate::whatsapp_store::history_response_is_candidate(
-                    &self.executor,
-                    request_id.to_string(),
-                    anchor_conversation.clone().unwrap_or_default(),
-                )
-                .await
-                .unwrap_or(false)
-            {
-                let conversation_key = anchor_conversation.clone().unwrap_or_default();
-                let partition = format!("history-conversation:{conversation_key}");
-                explicit_recovery_raws = staged_by_partition.get(&partition).map(|(_, _, raw_iris)| raw_iris.clone());
-                if let Ok(Some(checkpoint)) = crate::whatsapp_store::load_recovery_checkpoint(
-                    &self.executor,
-                    conversation_key.clone(),
-                )
-                .await
-                {
-                    let _ = crate::whatsapp_store::advance_staged_history_page(
-                        &self.executor,
-                        conversation_key,
-                        request_id.to_string(),
-                        checkpoint,
-                        oldest_message_anchor.clone().unwrap_or_default(),
-                    )
-                    .await;
-                }
-            }
-            if let Some((conversation_key, end_type)) = terminal_record {
-                if crate::whatsapp_store::history_response_is_candidate(
-                    &self.executor,
-                    request_id.to_string(),
-                    conversation_key.clone(),
-                )
-                .await
-                .unwrap_or(false)
-                {
-                    let outcome = match end_type {
-                        Some(1) => "complete",
-                        Some(3) => "no_access",
-                        Some(0 | 2) => "more_available",
-                        _ if message_count == 0 => "empty_inconclusive",
-                        _ => "page_received",
-                    };
-                    let _ = crate::whatsapp_store::record_explicit_recovery_outcome(
-                        &self.executor,
-                        conversation_key,
-                        outcome.to_string(),
-                        end_type,
-                        end_type == Some(1),
-                    )
-                    .await;
-                }
-            }
-            if let Some(events) = &self.history_sync_events {
-                let _ = events.send(crate::commands::whatsapp::HistorySyncPageResult {
-                    request_id: Some(request_id.to_string()),
-                    // This reports durable DataSource staging, not graph materialization.
-                    processed: true,
-                    message_count,
-                    inserted_count: 0,
-                    succeeded: true,
-                    oldest_message_anchor,
-                    anchor_conversation,
-                    multiple_conversations,
-                    end_of_history_transfer_type: history_page_terminal_record(&history)
-                        .and_then(|(_, end_type)| end_type),
-                });
-            }
-        }
         if staged > 0 {
-            if let Some(raw_iris) = explicit_recovery_raws {
-                self.trigger_selected_raws_after_staging(&scope, raw_iris).await;
-            } else if metadata.peer_data_request_session_id.is_none() {
-                self.trigger_after_staging(&scope).await;
-            }
+            self.trigger_after_staging(&scope).await;
         }
         self.worker_wake.notify_one();
         Ok(())
@@ -1743,6 +1742,7 @@ fn decode_history_chunk(compressed: &[u8]) -> Result<wa::HistorySync, String> {
         .map_err(|_| "History chunk protobuf decode failed".to_string())
 }
 
+#[cfg(test)]
 fn history_page_accounting(
     history: &wa::HistorySync,
 ) -> (usize, Option<(i64, String, bool)>, Option<String>, bool) {
@@ -1792,6 +1792,7 @@ fn history_page_accounting(
     }
 }
 
+#[cfg(test)]
 fn history_page_terminal_record(history: &wa::HistorySync) -> Option<(String, Option<i32>)> {
     let [conversation] = history.conversations.as_slice() else {
         return None;
