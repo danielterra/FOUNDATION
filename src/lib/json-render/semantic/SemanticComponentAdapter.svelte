@@ -1340,6 +1340,13 @@
                 </div>
               {/if}
               {#if contentText && !contentIsPlaceholder}<p class="transcription-content">{contentText}</p>{/if}
+              {#if row.values['__whatsappReactions']?.length}
+                <div class="transcription-reactions" aria-label="Reações à mensagem">
+                  {#each row.values['__whatsappReactions'] as reaction}
+                    <span title={reaction.valueLabel ?? 'Autor não identificado'} aria-label={`${reaction.value} · ${reaction.valueLabel ?? 'Autor não identificado'}`}>{reaction.value}</span>
+                  {/each}
+                </div>
+              {/if}
               {#each row.values['__whatsappDeletionNotice'] ?? [] as notice (notice.value)}
                 <p class="transcription-message-state" role="status">
                   <span class="material-symbols-outlined" aria-hidden="true">info</span>{notice.value}
@@ -1681,6 +1688,8 @@
   .transcription-delivery-status.delivered, .transcription-delivery-status.read { color: var(--color-success); }
   .transcription-delivery-status.failed { color: var(--color-error); }
   .transcription-content { color: var(--text-primary); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .transcription-reactions { display: flex; flex-wrap: wrap; gap: var(--spacing-label-to-value); align-items: center; }
+  .transcription-reactions span { border: 1px solid var(--border-color, currentColor); border-radius: 1rem; padding: 0.1rem 0.4rem; }
   .transcription-attachment { display: flex; align-items: center; gap: var(--spacing-control-internal); width: 100%; min-width: 0; padding: var(--spacing-control-internal); color: var(--text-primary); text-align: start; overflow-wrap: anywhere; background: var(--color-surface-2); border: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); }
   .transcription-attachment-type { flex: 0 0 auto; }
   .transcription-quote { min-width: 0; max-width: 100%; margin-block-end: var(--spacing-label-to-value); }

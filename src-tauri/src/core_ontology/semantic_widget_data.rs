@@ -286,6 +286,7 @@ pub fn get_entity_records_page(
         attach_related_records(conn, &mut rows, &request.sources, snapshot_tx)?;
         project_whatsapp_record_senders(conn, &mut rows, &request.sources, snapshot_tx)?;
         project_whatsapp_deletion_notices(conn, &mut rows, &request.sources, snapshot_tx)?;
+        project_whatsapp_reactions(conn, &mut rows, &request.sources, snapshot_tx)?;
         project_whatsapp_mention_content(conn, &mut rows, &request.sources, snapshot_tx);
         let next_cursor = if page.has_more {
             page.items
@@ -455,6 +456,7 @@ pub fn get_entity_records_page(
     project_whatsapp_mention_content(conn, &mut page_rows, &request.sources, snapshot_tx);
     project_whatsapp_record_senders(conn, &mut page_rows, &request.sources, snapshot_tx)?;
     project_whatsapp_deletion_notices(conn, &mut page_rows, &request.sources, snapshot_tx)?;
+    project_whatsapp_reactions(conn, &mut page_rows, &request.sources, snapshot_tx)?;
     let has_more = end < total_count;
     let next_cursor = if has_more {
         Some(encode_records_cursor(&EntityRecordsCursor {
@@ -834,6 +836,85 @@ fn project_whatsapp_mention_content(
 }
 
 
+fn project_whatsapp_reactions(
+    conn: &Connection,
+    rows: &mut [EntityRecordRow],
+    sources: &[EntityRecordsSource],
+    tx: i64,
+) -> Result<(), String> {
+    let aliases: HashSet<_> = sources.iter()
+        .filter(|source| matches!(source.class_iri.as_deref(), Some("foundation:Message" | "foundation:WhatsAppMessage"))
+            || source.fields.values().any(|p| p == "foundation:whatsappMessageKey" || p == "foundation:whatsappMessageSender"))
+        .map(|source| source.alias.as_str()).collect();
+    let iris: Vec<_> = rows.iter().filter(|row| aliases.contains(row.source_alias.as_str()))
+        .map(|row| row.entity_iri.clone()).collect();
+    let mut by_message: HashMap<String, Vec<SnapshotPropertyValue>> = HashMap::new();
+    for parents in iris.chunks(100) {
+        let parent_values = (1..=parents.len()).map(|i| format!("(?{i})")).collect::<Vec<_>>().join(",");
+        let snapshot = parents.len() + 1;
+        // Restrict the reverse lookup to the visible messages and the requested snapshot.
+        // Rank observations by participant before limiting active reactions, so repeated
+        // events from one participant cannot displace other participants.
+        let field = |predicate: &str| format!(
+            "(SELECT COALESCE(p.object_value,CAST(p.object_integer AS TEXT),CAST(p.object_boolean AS TEXT),p.object)
+              FROM triples p WHERE p.subject=link.subject AND p.predicate='{predicate}'
+                AND p.tx=(SELECT MAX(q.tx) FROM triples q WHERE q.subject=p.subject AND q.predicate=p.predicate AND q.tx<=?{snapshot})
+                AND p.retracted=0 ORDER BY p.object LIMIT 1)"
+        );
+        let sql = format!(
+            "WITH parents(iri) AS (VALUES {parent_values}),
+             observations AS (
+               SELECT parents.iri AS parent, link.subject AS observation,
+                 {text} AS text, {participant} AS participant, {own} AS own, {time} AS time
+               FROM parents JOIN triples link ON link.object=parents.iri
+                 AND link.predicate='foundation:whatsappReactionTargetMessage' AND link.object_type='iri'
+                 AND link.tx=(SELECT MAX(q.tx) FROM triples q WHERE q.subject=link.subject AND q.predicate=link.predicate AND q.tx<=?{snapshot})
+                 AND link.retracted=0
+               WHERE EXISTS (SELECT 1 FROM triples typ WHERE typ.subject=link.subject
+                 AND typ.predicate='rdf:type' AND typ.object='foundation:WhatsAppReactionObservation'
+                 AND typ.object_type='iri' AND typ.retracted=0
+                 AND typ.tx=(SELECT MAX(q.tx) FROM triples q WHERE q.subject=typ.subject AND q.predicate=typ.predicate AND q.tx<=?{snapshot}))
+             ),
+             keyed AS (
+               SELECT *, CASE WHEN own IN ('true','1') THEN 'self'
+                 WHEN COALESCE(participant,'')<>'' THEN 'participant:'||participant
+                 ELSE 'unknown:'||observation END AS actor,
+                 COALESCE(CAST(time AS INTEGER),-1) AS event_time FROM observations
+             ),
+             latest AS (
+               SELECT *, ROW_NUMBER() OVER (PARTITION BY parent,actor ORDER BY event_time DESC,observation DESC) AS actor_rank FROM keyed
+             ),
+             active AS (
+               SELECT *, ROW_NUMBER() OVER (PARTITION BY parent ORDER BY event_time DESC,observation DESC) AS message_rank
+               FROM latest WHERE actor_rank=1 AND TRIM(COALESCE(text,''))<>''
+             )
+             SELECT parent,text,own FROM active WHERE message_rank<=10 ORDER BY parent,message_rank",
+            text=field("foundation:whatsappReactionText"),
+            participant=field("foundation:whatsappHistoryEventEnvelopeParticipant"),
+            own=field("foundation:whatsappHistoryEventEnvelopeFromMe"),
+            time=field("foundation:whatsappReactionSenderTimestampMs"),
+        );
+        let mut params = parents.iter().cloned().map(rusqlite::types::Value::Text).collect::<Vec<_>>();
+        params.push(rusqlite::types::Value::Integer(tx));
+        let mut statement = conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
+        let records = statement.query_map(rusqlite::params_from_iter(params), |row|
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?))
+        ).map_err(|e| e.to_string())?;
+        for record in records {
+            let (parent, text, own) = record.map_err(|e| e.to_string())?;
+            let mut value = literal_value(text, Some("xsd:string".into()), None)?;
+            value.label = Some(if matches!(own.as_deref(), Some("true" | "1")) { "Você" } else { "Autor não identificado" }.into());
+            by_message.entry(parent).or_default().push(value);
+        }
+    }
+    for row in rows.iter_mut() {
+        if let Some(values) = by_message.remove(&row.entity_iri) {
+            row.values.insert("__whatsappReactions".into(), values);
+        }
+    }
+    Ok(())
+}
+
 fn whatsapp_deletion_notice(value: &str) -> Option<String> {
     let rest = value.strip_prefix("Exclusão solicitada no WhatsApp [evento ")?;
     let (fingerprint, details) = rest.split_once(']')?;
@@ -850,8 +931,9 @@ fn project_whatsapp_deletion_notices(
     tx: i64,
 ) -> Result<(), String> {
     let aliases: HashSet<_> = sources.iter()
-        .filter(|source| source.fields.values().any(|p| p == "foundation:whatsappMessageKey"
-            || p == "foundation:whatsappMessageSender"))
+        .filter(|source| matches!(source.class_iri.as_deref(), Some("foundation:Message" | "foundation:WhatsAppMessage"))
+            || source.fields.values().any(|p| p == "foundation:whatsappMessageKey"
+                || p == "foundation:whatsappMessageSender"))
         .map(|source| source.alias.as_str()).collect();
     let iris: Vec<_> = rows.iter().filter(|row| aliases.contains(row.source_alias.as_str()))
         .map(|row| row.entity_iri.clone()).collect();
@@ -1505,6 +1587,37 @@ fn validate_projection_properties(property_iris: &[String]) -> Result<(), String
 mod tests {
     use super::*;
     use crate::eavto::{store, test_helpers::setup_test_db, Object, Triple};
+
+    #[test]
+    fn whatsapp_reactions_select_latest_per_actor_before_limiting() {
+        let mut conn = setup_test_db();
+        let literal = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Literal {
+            value: v.into(), datatype: Some("xsd:string".into()), language: None,
+        });
+        let mut facts = Vec::new();
+        for index in 0..13 {
+            let observation = format!("test:reaction-{index:02}");
+            let actor = if index == 0 { "other" } else { "repeated" };
+            facts.extend([
+                Triple::new(&observation, "rdf:type", Object::Iri("foundation:WhatsAppReactionObservation".into())),
+                Triple::new(&observation, "foundation:whatsappReactionTargetMessage", Object::Iri("test:message".into())),
+                literal(&observation, "foundation:whatsappHistoryEventEnvelopeParticipant", actor),
+                literal(&observation, "foundation:whatsappReactionSenderTimestampMs", &format!("{index:03}")),
+                literal(&observation, "foundation:whatsappReactionText", if index == 12 { "" } else if index == 0 { "❤️" } else { "👍" }),
+            ]);
+        }
+        store::assert_triples(&mut conn, &facts, "fixture").unwrap();
+        let tx = owl::current_snapshot_tx(&conn).unwrap();
+        let mut rows = vec![EntityRecordRow { entity_iri: "test:message".into(), source_alias: "messages".into(),
+            values: BTreeMap::new(), related_records: BTreeMap::new(), related_record_entity_iris: BTreeMap::new() }];
+        let source = EntityRecordsSource { source: "entity".into(), alias: "messages".into(),
+            property_iri: "foundation:partOfConversation".into(), direction: Some("incoming".into()),
+            class_iri: Some("foundation:Message".into()), fields: BTreeMap::new(), related_records: vec![], membership_watch: None };
+        project_whatsapp_reactions(&conn, &mut rows, &[source], tx).unwrap();
+        let values = &rows[0].values["__whatsappReactions"];
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].value, "❤️");
+    }
 
     #[test]
     fn historical_whatsapp_transcription_projects_verified_sender_without_rewriting() {
