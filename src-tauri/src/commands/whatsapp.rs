@@ -2779,6 +2779,28 @@ fn profile_image_owner(
         .cloned()
 }
 
+fn verified_profile_image_owner(
+    conversation_iri: &str,
+    conversation_key: &str,
+    identity: Option<&serde_json::Value>,
+    people_by_key: &std::collections::HashMap<String, HashSet<String>>,
+    person_iris: &HashSet<String>,
+) -> Option<String> {
+    if is_whatsapp_group_key(conversation_key) {
+        return Some(conversation_iri.to_string());
+    }
+    let identity = identity?;
+    if matches!(identity["state"].as_str(), Some("ambiguous" | "error")) {
+        return None;
+    }
+    if identity["state"] == "resolved" {
+        if let Some(person) = identity["personIri"].as_str() {
+            return Some(person.to_string());
+        }
+    }
+    profile_image_owner(conversation_iri, conversation_key, people_by_key, person_iris)
+}
+
 /// Returns profile images for one already-loaded Hub page. Every ontology lookup here is
 /// batched: conversation facts, exact participant keys, person facts, image links and file paths.
 #[tauri::command]
@@ -2796,6 +2818,11 @@ pub async fn whatsapp__get_hub_profile_images(
     let started = Instant::now();
     executor
         .read(move |conn| {
+            // Use the same session-scoped identity resolution as the Hub labels.
+            // A verified identity can link a Person without an exact participant key.
+            let identities: serde_json::Value = serde_json::from_str(
+                &whatsapp_conversation_identities_read(conn, &conversation_iris)?
+            ).map_err(|error| error.to_string())?;
             let mut results = conversation_iris
                 .iter()
                 .map(|iri| (iri.clone(), image_result("error", None, None)))
@@ -2901,7 +2928,7 @@ pub async fn whatsapp__get_hub_profile_images(
 
             let mut image_owners = groups;
             for (conversation_iri, key) in &keys_by_conversation {
-                if let Some(owner) = profile_image_owner(conversation_iri, key, &people_by_key, &person_iris) {
+                if let Some(owner) = verified_profile_image_owner(conversation_iri, key, identities.get(conversation_iri), &people_by_key, &person_iris) {
                     image_owners.push(owner);
                 }
             }
@@ -2970,7 +2997,7 @@ pub async fn whatsapp__get_hub_profile_images(
                 .collect::<std::collections::HashMap<_, _>>();
 
             for (conversation_iri, key) in keys_by_conversation {
-                let owner = profile_image_owner(&conversation_iri, &key, &people_by_key, &person_iris);
+                let owner = verified_profile_image_owner(&conversation_iri, &key, identities.get(&conversation_iri), &people_by_key, &person_iris);
                 let Some(owner) = owner else { continue };
                 let Some(file_iri) = files_by_owner.get(&owner) else { continue };
                 let Some(stored_path) = file_paths.get(file_iri) else { continue };
@@ -3293,6 +3320,36 @@ pub(crate) fn whatsapp_hub_conversations_page_read(
             snapshot_tx,
         )?
     };
+    let sender_iris = sender_rows.iter()
+        .map(|row| row.related_entity_iri.clone())
+        .collect::<Vec<_>>();
+    let resolve_sender_labels = |conn: &crate::owl::Connection| -> Result<HashMap<String, String>, String> {
+        let canonical_senders = crate::whatsapp_store::project_legacy_whatsapp_senders(
+            conn, &sender_iris, snapshot_tx,
+        )?;
+        let canonical_people = canonical_senders.values().cloned().collect::<HashSet<_>>()
+            .into_iter().collect::<Vec<_>>();
+        let canonical_labels = crate::owl::bounded_property_values_as_of(
+            conn, &canonical_people, &["foundation:name".into(), "rdfs:label".into()], snapshot_tx,
+        ).map_err(|error| error.to_string())?;
+        Ok(canonical_senders.iter().filter_map(|(sender, person)| {
+            let label = ["foundation:name", "rdfs:label"].into_iter().find_map(|predicate| {
+                let field = canonical_labels.iter().find(|field| field.subject == *person && field.predicate == predicate)?;
+                if field.has_more || field.values.len() != 1 { return None; }
+                let value = &field.values[0];
+                if value.object_type != "literal" || value.datatype.as_deref() != Some("xsd:string") || value.language.is_some() {
+                    return None;
+                }
+                value.value.as_deref().and_then(usable_identity_name).map(str::to_string)
+            })?;
+            Some((sender.clone(), label))
+        }).collect())
+    };
+    let sender_labels = if conn.is_autocommit() {
+        crate::owl::with_read_snapshot(conn, |conn, _| resolve_sender_labels(conn))
+    } else {
+        resolve_sender_labels(conn)
+    }.unwrap_or_default();
     let senders_projection_ms = senders_projection_started.elapsed().as_millis();
     let senders_assembly_started = Instant::now();
     let items = session_page
@@ -3308,8 +3365,8 @@ pub(crate) fn whatsapp_hub_conversations_page_read(
                         .iter()
                         .find(|row| row.parent_iri == message.related_entity_iri)
                 })
-                .and_then(|row| row.fields.get("label"))
-                .map(|value| value.value.clone())
+                .and_then(|row| sender_labels.get(&row.related_entity_iri).cloned()
+                    .or_else(|| row.fields.get("label").map(|value| value.value.clone())))
                 .unwrap_or_else(|| "Remetente desconhecido".into());
             let latest_message = latest.map(|message| {
                 let preview = message
@@ -13309,6 +13366,28 @@ mod tests {
     }
 
     #[test]
+    fn profile_image_uses_verified_scoped_person_and_rejects_ambiguous_identity() {
+        let people = HashMap::from([(
+            "contact@lid".into(), HashSet::from(["person:old".into()]),
+        )]);
+        let types = HashSet::from(["person:old".into()]);
+        let resolved = serde_json::json!({"state":"resolved", "personIri":"person:verified"});
+        let ambiguous = serde_json::json!({"state":"ambiguous", "personIri":"person:old"});
+        assert_eq!(
+            super::verified_profile_image_owner("conversation:1", "contact@lid", Some(&resolved), &people, &types),
+            Some("person:verified".into())
+        );
+        assert_eq!(
+            super::verified_profile_image_owner("conversation:1", "contact@lid", Some(&ambiguous), &people, &types),
+            None
+        );
+        assert_eq!(
+            super::verified_profile_image_owner("conversation:group", "group@g.us", None, &people, &types),
+            Some("conversation:group".into())
+        );
+    }
+
+    #[test]
     fn profile_image_path_rejects_unsupported_and_missing_files() {
         let path =
             std::env::temp_dir().join(format!("foundation-profile-{}.png", uuid::Uuid::new_v4()));
@@ -13374,6 +13453,44 @@ mod tests {
         );
     }
     use crate::owl::{Object, RelatedCollectionField, RelatedCollectionFieldKind, Triple};
+
+    #[test]
+    fn hub_preview_uses_scoped_person_name_for_legacy_sender() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut conn = foundation_core::eavto::initialize_db(&directory.path().join("hub-sender.sqlite")).unwrap();
+        let iri = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        let lit = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Literal {
+            value: v.into(), datatype: Some("xsd:string".into()), language: None,
+        });
+        let key = "123@lid";
+        let sender = crate::whatsapp_store::stable_iri("WhatsAppPerson", key);
+        let rows = vec![
+            iri("foundation:Person", "rdf:type", "owl:Class"),
+            iri("foundation:WhatsAppContactIdentity", "rdf:type", "owl:Class"),
+            iri("test:conversation", "rdf:type", "foundation:WhatsAppConversation"),
+            iri("test:conversation", "foundation:whatsappConversationSession", crate::core_ontology::whatsapp::SESSION_IRI),
+            lit("test:conversation", "foundation:whatsappConversationLastActivity", "2026-01-01T00:00:00Z"),
+            lit("test:conversation", "rdfs:label", "Conversation"),
+            iri("test:message", "rdf:type", "foundation:WhatsAppMessage"),
+            iri("test:message", "foundation:whatsappMessageConversation", "test:conversation"),
+            iri("test:message", "foundation:whatsappMessageSender", &sender),
+            lit("test:message", "foundation:whatsappMessageTimestamp", "2026-01-01T00:00:00Z"),
+            lit("test:message", "foundation:whatsappMessageContent", "Synthetic"),
+            iri(&sender, "rdf:type", "foundation:Person"),
+            lit(&sender, "foundation:whatsappParticipantKey", key),
+            lit(&sender, "rdfs:label", "Contato do WhatsApp"),
+            iri("test:person", "rdf:type", "foundation:Person"),
+            lit("test:person", "foundation:name", "Synthetic person"),
+            iri("test:identity", "rdf:type", "foundation:WhatsAppContactIdentity"),
+            iri("test:identity", "foundation:whatsappIdentitySession", crate::core_ontology::whatsapp::SESSION_IRI),
+            lit("test:identity", "foundation:whatsappIdentityKey", key),
+            iri("test:identity", "foundation:whatsappIdentityPerson", "test:person"),
+        ];
+        foundation_core::eavto::store::assert_triples(&mut conn, &rows, "fixture").unwrap();
+        let page = super::whatsapp_hub_conversations_page_read(&conn, None, None, Some(1), "fixture").unwrap();
+        let page: serde_json::Value = serde_json::from_str(&page).unwrap();
+        assert_eq!(page["items"][0]["latestMessage"]["senderLabel"], "Synthetic person");
+    }
 
     #[test]
     fn hub_preview_uneven_fanout_preserves_counts_and_latest_at_snapshot() {
