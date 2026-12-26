@@ -10,6 +10,32 @@ use crate::data_sync::checkpoint::{
 
 pub(super) const RECOVERY_RAW_SOURCE: &str = "explicit-transform:whatsapp-history-message";
 
+fn request_partition(request: &str) -> String {
+    format!("whatsapp-explicit-request:{request}")
+}
+
+/// Record the selected conversation before the SDK can deliver a response.
+pub(crate) async fn register_explicit_history_request(
+    executor: &DbExecutor,
+    source: &str,
+    request: &str,
+    conversation: &str,
+) -> Result<(), String> {
+    if request.is_empty() || conversation.is_empty() {
+        return Err("Explicit recovery requires a request and conversation".into());
+    }
+    advance_checkpoint_after_staged_page(
+        executor,
+        source,
+        &request_partition(request),
+        None,
+        conversation,
+        &[],
+    )
+    .await
+    .map(|_| ())
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ExplicitHistoryDispatch {
     pub(crate) data_source: String,
@@ -27,6 +53,14 @@ impl ExplicitHistoryDispatch {
         &self,
         conn: &mut crate::owl::Connection,
     ) -> Result<(), String> {
+        let owner = read_checkpoint_in_connection(
+            conn,
+            &self.data_source,
+            &request_partition(&self.request_id),
+        )?;
+        if owner.as_deref() != Some(self.conversation_key.as_str()) {
+            return Err("Recovery dispatch has no matching request ownership".into());
+        }
         let mut seen = HashSet::new();
         for iri in &self.raw_iris {
             let raw = inspect_raw_record(conn, iri)?;
@@ -183,17 +217,62 @@ fn selected_conversation(history: &wa::HistorySync) -> Option<wa::Conversation> 
 }
 
 impl OfficialWhatsAppCapture {
+    pub(super) async fn classify_recovery_response(
+        &self,
+        source: &str,
+        request: &str,
+        history: &wa::HistorySync,
+    ) -> Result<(Option<String>, bool), String> {
+        let source = source.to_string();
+        let request = request.to_string();
+        let conversations: Vec<_> = history
+            .conversations
+            .iter()
+            .filter(|item| !item.id.is_empty())
+            .map(|item| item.id.clone())
+            .collect();
+        self.executor
+            .read(move |conn| {
+                let owner =
+                    read_checkpoint_in_connection(conn, &source, &request_partition(&request))?;
+                if owner.is_some() {
+                    return Ok((owner, false));
+                }
+                // An unidentified peer response must not enter ordinary ingestion
+                // for a conversation currently undergoing explicit recovery.
+                for conversation in conversations {
+                    let iri =
+                        crate::whatsapp_store::stable_iri("WhatsAppConversation", &conversation);
+                    let status = crate::owl::get_iri_property(conn, &iri, "foundation:hasStatus")
+                        .map_err(|error| error.to_string())?;
+                    if status.as_deref()
+                        == Some(
+                            crate::core_ontology::whatsapp::CONVERSATION_RECOVERING_MESSAGES_STATUS,
+                        )
+                    {
+                        return Ok((None, true));
+                    }
+                }
+                Ok((None, false))
+            })
+            .await
+    }
+
     pub(super) async fn confirm_explicit_history_chunk(
         &self,
         source: &str,
         key: &HistorySyncKey,
         metadata: &HistorySyncMetadata<'_>,
         request_id: &str,
+        owner: &str,
         history: &wa::HistorySync,
     ) -> Result<(), String> {
         let Some(conversation) = selected_conversation(history) else {
             return complete_staged_notifications_for_key(&self.executor, source, key).await;
         };
+        if conversation.id != owner {
+            return complete_staged_notifications_for_key(&self.executor, source, key).await;
+        }
         let read_source = source.to_string();
         let read_request = request_id.to_string();
         if let Some(dispatch) = self

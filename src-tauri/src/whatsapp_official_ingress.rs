@@ -22,7 +22,7 @@ use crate::{
 };
 
 mod recovery;
-pub(crate) use recovery::ExplicitHistoryDispatch;
+pub(crate) use recovery::{register_explicit_history_request, ExplicitHistoryDispatch};
 use recovery::pending_explicit_history_dispatches;
 
 /// Exercise the upstream builder's real durability probe without connecting.
@@ -991,6 +991,9 @@ mod structured_event_tests {
         crate::whatsapp_store::mark_history_request_sending(
             &executor, request.clone(), "history-request-1".into(),
         ).await.unwrap();
+        super::register_explicit_history_request(
+            &executor, &data_source_iri, "history-request-1", &baseline_key,
+        ).await.unwrap();
         let expired_deadline_request = request.clone();
         executor.write(move |conn| {
             crate::owl::Individual::new(&expired_deadline_request)
@@ -1163,6 +1166,9 @@ mod structured_event_tests {
         crate::whatsapp_store::mark_history_request_sending(
             &executor, divergent_reservation, divergent_request.into(),
         ).await.unwrap();
+        super::register_explicit_history_request(
+            &executor, &data_source_iri, divergent_request, &baseline_key,
+        ).await.unwrap();
         let mut divergent_history = history.clone();
         for conversation in &mut divergent_history.conversations {
             conversation.id = "different-chat@s.whatsapp.net".into();
@@ -1284,6 +1290,32 @@ mod structured_event_tests {
             Ok(current.as_deref() == Some(crate::core_ontology::status::resolve_active_status(conn)?.as_str()))
         }).await.unwrap());
         assert_eq!(super::pending_explicit_history_dispatches(&executor, &data_source_iri).await.unwrap(), after_restart);
+
+        // Ordinary manual peer requests still stage through Data Sync and wake
+        // their original subscriber. They never widen the explicit allowlist.
+        let (legacy_events, mut legacy_rx) = tokio::sync::broadcast::channel(2);
+        let legacy_capture = restarted_capture.with_history_sync_events(legacy_events);
+        let mut legacy_metadata = HistorySyncMetadata::default();
+        legacy_metadata.peer_data_request_session_id = Some("fixture-manual-peer");
+        legacy_capture.on_compressed_chunk(&key, &legacy_metadata, &compressed).await.unwrap();
+        let notice = legacy_rx.try_recv().unwrap();
+        assert_eq!(notice.request_id.as_deref(), Some("fixture-manual-peer"));
+        assert!(notice.processed);
+        assert_eq!(notice.message_count, 2);
+        assert_eq!(super::pending_explicit_history_dispatches(&executor, &data_source_iri).await.unwrap(), after_restart);
+
+        // Simulate a committed transform: a restart dispatches only the
+        // remaining allowlisted RAW, never one already consumed.
+        let consumed = after_restart[0][0].clone();
+        executor.write(move |conn| {
+            crate::core_ontology::data_sync::mark_raw_transformed(conn, &consumed, &[])?;
+            Ok(String::new())
+        }).await.unwrap();
+        assert_eq!(
+            super::pending_explicit_history_dispatches(&reopened, &data_source_iri).await.unwrap(),
+            vec![vec![after_restart[0][1].clone()]],
+        );
+
 
     }
 
@@ -1545,11 +1577,19 @@ impl HistorySyncDurabilityHook for OfficialWhatsAppCapture {
         let history = decode_history_chunk(compressed)
             .map_err(|message| std::io::Error::other(message))?;
         if let Some(request_id) = metadata.peer_data_request_session_id {
-            self.confirm_explicit_history_chunk(&scope, key, metadata, request_id, &history)
-                .await
-                .map_err(std::io::Error::other)?;
-            self.worker_wake.notify_one();
-            return Ok(());
+            let (owner, uncorrelated) = self.classify_recovery_response(&scope, request_id, &history)
+                .await.map_err(std::io::Error::other)?;
+            if let Some(owner) = owner {
+                self.confirm_explicit_history_chunk(&scope, key, metadata, request_id, &owner, &history)
+                    .await.map_err(std::io::Error::other)?;
+                self.worker_wake.notify_one();
+                return Ok(());
+            }
+            if uncorrelated {
+                complete_staged_notifications_for_key(&self.executor, &scope, key)
+                    .await.map_err(std::io::Error::other)?;
+                return Ok(());
+            }
         }
         let mut staged = 0usize;
         let mut staged_by_partition: std::collections::BTreeMap<
@@ -1714,6 +1754,22 @@ impl HistorySyncDurabilityHook for OfficialWhatsAppCapture {
         complete_staged_notifications_for_key(&self.executor, &scope, key)
             .await
             .map_err(std::io::Error::other)?;
+        // Ordinary peer requests retain their existing delivery for reimport/media subscribers.
+        if let (Some(request_id), Some(events)) = (metadata.peer_data_request_session_id, &self.history_sync_events) {
+            let (message_count, oldest_message_anchor, anchor_conversation, multiple_conversations) =
+                history_page_accounting(&history);
+            let _ = events.send(crate::commands::whatsapp::HistorySyncPageResult {
+                request_id: Some(request_id.to_string()),
+                processed: true,
+                message_count,
+                inserted_count: 0,
+                succeeded: true,
+                oldest_message_anchor,
+                anchor_conversation,
+                multiple_conversations,
+                end_of_history_transfer_type: history_page_terminal_record(&history).and_then(|(_, end)| end),
+            });
+        }
         if staged > 0 {
             self.trigger_after_staging(&scope).await;
         }
@@ -1742,7 +1798,6 @@ fn decode_history_chunk(compressed: &[u8]) -> Result<wa::HistorySync, String> {
         .map_err(|_| "History chunk protobuf decode failed".to_string())
 }
 
-#[cfg(test)]
 fn history_page_accounting(
     history: &wa::HistorySync,
 ) -> (usize, Option<(i64, String, bool)>, Option<String>, bool) {
@@ -1792,7 +1847,6 @@ fn history_page_accounting(
     }
 }
 
-#[cfg(test)]
 fn history_page_terminal_record(history: &wa::HistorySync) -> Option<(String, Option<i32>)> {
     let [conversation] = history.conversations.as_slice() else {
         return None;

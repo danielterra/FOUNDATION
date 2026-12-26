@@ -6151,6 +6151,15 @@ async fn run_explicit_conversation_recovery(
         }
     };
     let Some(request_id) = send_request else { return };
+    let Some(account) = client.pn().and_then(normalized_phone_from_pn_jid) else { return };
+    let source = crate::data_sync::source::integrated_library_data_source_iri("whatsapp", &account);
+    if let Err(error) = crate::whatsapp_official_ingress::register_explicit_history_request(
+        executor, &source, &request_id, &conversation_key,
+    ).await {
+        crate::commands::log_backend("warn", &format!("[whatsapp] recovery request not sent: {error}"));
+        return;
+    }
+
     let Ok(jid) = Jid::from_str(&conversation_key) else { return };
     let Ok(id) = whatsapp_rust::MessageId::new(&request_id) else { return };
     let sent = client.fetch_message_history_with_id(
