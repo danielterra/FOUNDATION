@@ -240,6 +240,8 @@ pub fn datasync_mark_raw_error(conn: &mut Connection, args: &Value) -> ToolResul
         if reason.starts_with("deferred_dependency:") {
             crate::core_ontology::data_sync::defer_raw_retry_in_transaction(conn, &data_source_iri, &raw_record_iri, &reason, chrono::Utc::now())?;
         } else if reason.starts_with("unsupported") {
+            Individual::clear_property(conn, &raw_record_iri, "foundation:transformError", "data_sync")
+                .map_err(|error| error.to_string())?;
             Individual::new(&raw_record_iri)
                 .add_property(
                     conn,
@@ -4525,6 +4527,23 @@ mod multi_entity_transform_tests {
         let detail = crate::core_ontology::data_sync::inspect_raw_record(&conn, raw).unwrap();
         assert_eq!(detail.transform_status.as_deref(), Some("foundation:Pending"));
         assert_eq!(detail.transform_error.as_deref(), Some("deferred_dependency:target_missing"));
+    }
+
+    #[test]
+    fn unsupported_replaces_previous_deferred_reason_and_stops_selection() {
+        let (mut conn, source, raw) = setup();
+        for reason in ["deferred_dependency:target_missing", "unsupported:retry_limit"] {
+            let marked = datasync_mark_raw_error(&mut conn, &serde_json::json!({
+                "data_source_iri":source,"raw_record_iri":raw,"reason":reason
+            }));
+            assert!(marked.success, "{:?}", marked.error);
+        }
+        let detail = crate::core_ontology::data_sync::inspect_raw_record(&conn, raw).unwrap();
+        assert_eq!(detail.transform_error.as_deref(), Some("unsupported:retry_limit"));
+        let (eligible, _) = crate::core_ontology::data_sync::list_eligible_raw_iris(
+            &conn, source, 10, chrono::Utc::now(), &std::collections::HashSet::new()
+        ).unwrap();
+        assert!(!eligible.iter().any(|iri| iri == raw));
     }
 
     #[test]
