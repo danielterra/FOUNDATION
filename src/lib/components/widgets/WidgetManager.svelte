@@ -44,6 +44,13 @@
 
   let widgets = $state([]);
   let groupLayouts = $state({});
+  /** @type {HTMLDialogElement | undefined} */
+  let groupDialog = $state();
+  /** @type {string | null} */
+  let groupingWidgetId = $state(null);
+  let selectedGroupId = $state('');
+  let newGroupLabel = $state('');
+  let groupingBusy = $state(false);
   $effect(() => {
     const blackboardIri = activeBlackboardIri;
     untrack(() => {
@@ -165,12 +172,13 @@
         return {
           id: w.id,
           icon: entity?.icon || typeFallback?.icon || 'widgets',
-          title: entity?.label || typeFallback?.description || w.widget_type,
+          title: entity?.label || (w.widget_type === 'semantic_json_render' ? 'Widget personalizado' : typeFallback?.description || w.widget_type),
           isFocused: i === 0 && w.window_state !== 'minimized',
           isMinimized: w.window_state === 'minimized'
         };
       })
   );
+  const sidebarMetadata = $derived(new Map(sidebarEntries.map(entry => [entry.id, entry])));
   const widgetGroups = $derived(widgets.filter((widget) => widget.widget_type === 'widget_group' && widget.window_state !== 'minimized'));
 
   const hasOpenWidgets = $derived(widgets.some(w => w.window_state !== 'minimized'));
@@ -715,7 +723,7 @@
 
   // @story foundation:UserStory_1797077399942
   // @ac foundation:AcceptanceCriterion_1797077408268
-  async function createWidgetGroup() {
+  async function createWidgetGroup(label = 'Grupo') {
     if (!activeBlackboardIri) return;
     const groupEntityIri = `foundation:WidgetGroup_${crypto.randomUUID().replaceAll('-', '')}`;
     try {
@@ -728,11 +736,35 @@
       });
       const group = created.widget ?? created;
       handleWidgetAdded({ payload: created });
-      if (!await saveWidgetGroupSettings(group.id, { version: 1, label: 'Grupo', memberIds: [], widthRole: '6/6' })) return;
+      if (!await saveWidgetGroupSettings(group.id, { version: 1, label, memberIds: [], widthRole: '6/6' })) return null;
       groupLayouts = { ...groupLayouts, [group.id]: { width: widgetGroupWidth('6/6') + 48, height: 128, positions: {}, memberCount: 0 } };
+      return group.id;
     } catch (error) {
       widgetAnnouncement = 'Não foi possível criar o grupo de widgets.';
       console.error('Failed to create widget group:', error);
+      return null;
+    }
+  }
+
+  function openGroupDialog(widgetId) {
+    groupingWidgetId = widgetId;
+    selectedGroupId = '';
+    newGroupLabel = '';
+    groupDialog?.showModal();
+  }
+
+  async function confirmWidgetGroup() {
+    if (!groupingWidgetId || groupingBusy) return;
+    const label = newGroupLabel.trim();
+    if (selectedGroupId === '__new' ? !label : !selectedGroupId) return;
+    groupingBusy = true;
+    try {
+      const target = selectedGroupId === '__new' ? await createWidgetGroup(label) : selectedGroupId;
+      if (!target) return;
+      await updateWidgetGroupMembership(groupingWidgetId, target);
+      groupDialog?.close();
+    } finally {
+      groupingBusy = false;
     }
   }
 
@@ -1277,8 +1309,29 @@
     aria-label="Lousa. Use as setas para mover e mais ou menos para ajustar o zoom."
   >
     <div class="sr-only" aria-live="polite" aria-atomic="true">{widgetAnnouncement}</div>
+    <dialog bind:this={groupDialog} class="group-dialog" onclose={() => { groupingWidgetId = null; }}>
+      <form onsubmit={(event) => { event.preventDefault(); void confirmWidgetGroup(); }}>
+        <h2>Agrupar widget</h2>
+        <label>Grupo
+          <select bind:value={selectedGroupId} required>
+            <option value="">Selecione um grupo</option>
+            {#each widgets.filter(item => item.widget_type === 'widget_group') as group (group.id)}
+              <option value={group.id}>{widgetGroupSettings(group).label || 'Grupo'}</option>
+            {/each}
+            <option value="__new">Criar novo grupo</option>
+          </select>
+        </label>
+        {#if selectedGroupId === '__new'}
+          <label>Nome do grupo <input bind:value={newGroupLabel} required maxlength="100" /></label>
+        {/if}
+        <div class="group-dialog-actions">
+          <button type="button" onclick={() => groupDialog?.close()} disabled={groupingBusy}>Cancelar</button>
+          <button type="submit" disabled={groupingBusy || !selectedGroupId || (selectedGroupId === '__new' && !newGroupLabel.trim())}>Mover widget</button>
+        </div>
+      </form>
+    </dialog>
     <div class="canvas-controls" aria-label="Controles da lousa">
-      <Button variant="ghost" size="icon-touch" class="canvas-control" aria-label="Criar grupo de widgets" title="Criar grupo de widgets" onclick={createWidgetGroup}>
+      <Button variant="ghost" size="icon-touch" class="canvas-control" aria-label="Criar grupo de widgets" title="Criar grupo de widgets" onclick={() => createWidgetGroup()}>
         <span class="material-symbols-outlined">grid_view</span>
       </Button>
       <Button variant="ghost" size="icon-touch" class="canvas-control" aria-label="Diminuir zoom" title="Diminuir zoom" disabled={camera.scale <= MIN_CANVAS_SCALE + CANVAS_SCALE_BOUNDARY_EPSILON} onclick={() => changeZoom(-1)}>
@@ -1361,6 +1414,9 @@
     in:fly={{ x: -viewportWidth, duration: reducedMotion ? 0 : WIDGET_FLY_DURATION, opacity: 1, easing: cubicOut }}
     out:fly={{ x: -viewportWidth, duration: reducedMotion ? 0 : WIDGET_FLY_DURATION, opacity: 1, easing: cubicIn }}
   >
+    <button class="group-widget-action" type="button" aria-label="Agrupar widget" title="Agrupar widget" onclick={(event) => { event.stopPropagation(); openGroupDialog(widget.id); }}>
+      <span class="material-symbols-outlined" aria-hidden="true">group_work</span>
+    </button>
     {#if widget.widget_type === 'relationship_diagram'}
       <WidgetContainer naturalSize title={widget.title} icon="account_tree" entityId={widget.entity_id} canCopyId={false} closePlacement="start" windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)}>
         <RelationshipDiagram architecture={widget.architecture} title={widget.title} />
@@ -1370,7 +1426,7 @@
     {:else if widget.widget_type === 'mermaid'}
       <MermaidWidget widgetId={widget.id} entityId={widget.entity_id} conversationIri={activeConversationIri} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
     {:else if widget.widget_type === 'software_feature'}
-      <SemanticJsonRenderWidget widgetId={widget.id} entityId={widget.entity_id} specTemplateIri="foundation:JsonRenderSpec_SoftwareFeature" conversationIri={activeConversationIri}
+      <SemanticJsonRenderWidget widgetId={widget.id} displayTitle={sidebarMetadata.get(widget.id)?.title} displayIcon={sidebarMetadata.get(widget.id)?.icon} entityId={widget.entity_id} specTemplateIri="foundation:JsonRenderSpec_SoftwareFeature" conversationIri={activeConversationIri}
         windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
     {:else if widget.widget_type === 'process_status'}
       <ProcessStatusWidget widgetId={widget.id} entityId={widget.entity_id} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
@@ -1395,7 +1451,7 @@
     {:else if widget.widget_type === 'ai_call_history'}
       <AICallHistoryWidget widgetId={widget.id} entityId={widget.entity_id} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
     {:else if widget.widget_type === 'semantic_json_render' || widget.widget_type === 'whatsapp_conversation'}
-      <SemanticJsonRenderWidget widgetId={widget.id} entityId={widget.entity_id} specTemplateIri={widget.spec_template_iri ?? null} isWhatsAppConversationWidget={widget.widget_type === 'whatsapp_conversation'} conversationIri={activeConversationIri} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
+      <SemanticJsonRenderWidget widgetId={widget.id} displayTitle={sidebarMetadata.get(widget.id)?.title} displayIcon={sidebarMetadata.get(widget.id)?.icon} entityId={widget.entity_id} specTemplateIri={widget.spec_template_iri ?? null} isWhatsAppConversationWidget={widget.widget_type === 'whatsapp_conversation'} conversationIri={activeConversationIri} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
     {:else if widget.widget_type === 'whatsapp_hub'}
       <WhatsAppHubWidget widgetId={widget.id} entityId={widget.entity_id} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} onOpenEntity={openReferencedEntity} />
     {/if}
@@ -1526,6 +1582,47 @@
   .widget-group-actions { gap: var(--spacing-inline-tight); color: var(--text-secondary); font-size: var(--type-caption); pointer-events: auto; }
   .widget-group-empty { position: absolute; top: 56px; left: 24px; transform-origin: top left; margin: 0; color: var(--text-secondary); font-size: var(--type-caption); white-space: nowrap; }
 
+  .group-widget-action {
+    position: absolute;
+    top: -30px;
+    right: 0;
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border: 1px solid var(--color-hud-line-subtle);
+    color: var(--text-secondary);
+    background: var(--color-surface-2);
+    border-radius: 4px;
+    opacity: 0;
+    cursor: pointer;
+  }
+  .widget-container:hover .group-widget-action,
+  .widget-container:focus-within .group-widget-action { opacity: 1; }
+  .group-dialog {
+    position: fixed;
+    inset: 0;
+    margin: auto;
+    padding: 20px;
+    min-width: 300px;
+    border: 1px solid var(--color-hud-line-subtle);
+    color: var(--text-primary);
+    background: var(--color-surface-2);
+    border-radius: 8px;
+  }
+  .group-dialog::backdrop { background: rgb(0 0 0 / 45%); }
+  .group-dialog form, .group-dialog label { display: grid; gap: 8px; }
+  .group-dialog form { gap: 16px; }
+  .group-dialog h2 { margin: 0; font-weight: 600; }
+  .group-dialog select, .group-dialog input, .group-dialog button {
+    color: var(--text-primary);
+    background: var(--color-surface-2);
+    border: 1px solid var(--color-hud-line-subtle);
+    padding: 6px 10px;
+    border-radius: 4px;
+  }
+  .group-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
   .widget-container {
     position: absolute;
     transition:
@@ -1543,6 +1640,11 @@
   .widget-container[data-width-role="4/6"] { width: min(var(--size-widget-width-4-6), var(--size-widget-max-width)); }
   .widget-container[data-width-role="5/6"] { width: min(var(--size-widget-width-5-6), var(--size-widget-max-width)); }
   .widget-container[data-width-role="6/6"] { width: min(var(--size-widget-width-6-6), var(--size-widget-max-width)); }
+
+  .widget-container:has(:global([data-width-limit="2/6"])) { max-width: var(--size-widget-width-2-6); }
+  .widget-container:has(:global([data-width-limit="3/6"])) { max-width: var(--size-widget-width-3-6); }
+  .widget-container:has(:global([data-width-limit="4/6"])) { max-width: var(--size-widget-width-4-6); }
+  .widget-container:has(:global([data-width-limit="5/6"])) { max-width: var(--size-widget-width-5-6); }
 
   .widget-container.diagram-natural { width: max-content; min-width: 600px; }
 

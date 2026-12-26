@@ -431,6 +431,10 @@ export function buildRuntimeSemanticSpec(source: RuntimeSemanticSpec, requests: 
   }
 
   for (const [elementId, element] of Object.entries(spec.elements)) {
+    if (element.type === 'Information' && Array.isArray(element.children) && element.children.length) {
+      element.props ??= {};
+      element.props.__hasContent = true;
+    }
     if (element.type === 'Records' || element.type === 'Transcription') {
       element.props ??= {};
       element.props.__semanticElementId = elementId;
@@ -449,4 +453,18 @@ export function buildRuntimeSemanticSpec(source: RuntimeSemanticSpec, requests: 
   }
 
   return { spec, bindingTargets };
+}
+
+// A width limit depends only on the declared composition, never on the current row count.
+export function semanticWidthLimit(spec: RuntimeSemanticSpec | null) {
+  if (!spec) return undefined;
+  const root = spec.elements[spec.root];
+  if (!root) return undefined;
+  const mode = (root.props?.presentation as { mode?: string } | undefined)?.mode ?? 'table';
+  if (root.type === 'Records' && mode === 'list') return '2/6';
+  if (root.type === 'Records' && mode === 'table' && Array.isArray(root.props?.columns) && root.props.columns.length <= 4) return '4/6';
+  const parts = Object.values(spec.elements);
+  if (parts.some(part => part.type === 'Transcription')) return '3/6';
+  if (parts.some(part => part.type === 'Records' || part.type === 'Comparison')) return '5/6';
+  return undefined;
 }

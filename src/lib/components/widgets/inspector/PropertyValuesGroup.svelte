@@ -277,6 +277,11 @@
             compact
             reference
           />
+          {#if detailGroup.isSymmetric}
+            <span class="relation-direction" title="Direção do vínculo registrado">
+              {val.relationDirection === 'both' ? 'Ambos os sentidos' : val.relationDirection === 'backlink' ? 'Recebido' : 'Direto'}
+            </span>
+          {/if}
           {#if val.valueStatus}
             <span
               class="inline-status"
@@ -465,6 +470,11 @@
 </div>
 
 <style>
+  .relation-direction {
+    color: var(--color-neutral);
+    font-size: var(--type-caption-compact);
+  }
+
   .detail-values-group {
     display: flex;
     flex-direction: column;

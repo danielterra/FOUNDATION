@@ -110,7 +110,7 @@
 	}
 
 	function updateIntrinsicBounds() {
-		if (!fitContent || !svgSelection) return;
+		if (!fitContent || !svg || !svgSelection) return;
 		const points = (layoutNodes ?? []).filter(node => Number.isFinite(node.x) && Number.isFinite(node.y));
 		if (points.length === 0) return;
 
@@ -128,7 +128,6 @@
 			.attr('width', viewWidth)
 			.attr('height', naturalHeight);
 		svg.style.width = `${viewWidth}px`;
-		height = naturalHeight;
 	}
 
 	function clearFocusMode() {
@@ -214,6 +213,10 @@
 
 	export function recenter() {
 		if (!svgSelection || !zoomBehavior) return;
+		if (fitContent) {
+			updateIntrinsicBounds();
+			return;
+		}
 
 		svgSelection
 			.transition()
@@ -231,6 +234,8 @@
 
 		// Clear previous content
 		d3.select(svg).selectAll('*').remove();
+		intrinsicBounds = null;
+		if (fitContent) svg.style.width = '';
 
 		// Create SVG container
 		svgSelection = d3.select(svg).attr('width', width).attr('height', height);
@@ -459,8 +464,14 @@
 			}
 		}
 
+		let lastFitTime = 0;
 		// Tick handler function - updates positions on each simulation tick
 		function onTick() {
+			const now = performance.now();
+			if (fitContent && now - lastFitTime >= 100) {
+				updateIntrinsicBounds();
+				lastFitTime = now;
+			}
 			// Update links with curved paths
 			links.attr('d', (d) => {
 				const sourceConfig = getNodeVisualConfig(d.source);
@@ -755,7 +766,10 @@
 
 		// Register tick handler
 		simulation.on('tick', onTick);
-		if (fitContent) simulation.on('end', updateIntrinsicBounds);
+		if (fitContent) {
+			updateIntrinsicBounds();
+			simulation.on('end', updateIntrinsicBounds);
+		}
 
 		// Cleanup function
 		const cleanup = () => {

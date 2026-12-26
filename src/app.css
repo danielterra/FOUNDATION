@@ -287,7 +287,7 @@
   --spacing-inline-tight: var(--space-1);
   --spacing-inline-related: var(--space-2);
   --spacing-label-to-value: var(--space-1);
-  --spacing-inspector-property: var(--space-6);
+  --spacing-inspector-property: var(--space-4);
   --spacing-inspector-label-value: var(--spacing-label-to-value);
   --spacing-field-group: var(--space-3);
   --spacing-field-block: var(--space-3);

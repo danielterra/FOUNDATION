@@ -5,10 +5,11 @@
   import type { Spec } from '@json-render/core';
   import { JsonUIProvider, Renderer } from '@json-render/svelte';
   import WidgetContainer from './WidgetContainer.svelte';
+  import { isIconUrl } from '#lib/utils/icon';
   import MessageComposer from './MessageComposer.svelte';
   import { Button } from '#lib/components/ui/button';
   import { registry } from '#lib/json-render/semantic/registry';
-import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalescedSnapshotRefresh, createSemanticLoadController, formatSemanticSpecLoadError, isSemanticRequestCurrent, matchesSemanticRecordCollectionMembership, mergeTranscriptionPage, partitionSemanticComponentCompatibility, resolveSemanticRefreshSnapshot, resolveSemanticWidgetSource, resolveTranscriptionPageSort, semanticComponentContractVersionMap, semanticPaginationAdvanced, semanticWidgetEventAction, semanticWidgetLoadIdentity, shouldContinueSemanticPagination, shouldRefreshSemanticRecordCollection, shouldReloadSemanticTemplate, SEMANTIC_COMPONENT_CONTRACT_VERSIONS, type SemanticComponentCompatibility } from '#lib/json-render/semantic/runtimeSpec';
+import { semanticWidthLimit, addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalescedSnapshotRefresh, createSemanticLoadController, formatSemanticSpecLoadError, isSemanticRequestCurrent, matchesSemanticRecordCollectionMembership, mergeTranscriptionPage, partitionSemanticComponentCompatibility, resolveSemanticRefreshSnapshot, resolveSemanticWidgetSource, resolveTranscriptionPageSort, semanticComponentContractVersionMap, semanticPaginationAdvanced, semanticWidgetEventAction, semanticWidgetLoadIdentity, shouldContinueSemanticPagination, shouldRefreshSemanticRecordCollection, shouldReloadSemanticTemplate, SEMANTIC_COMPONENT_CONTRACT_VERSIONS, type SemanticComponentCompatibility } from '#lib/json-render/semantic/runtimeSpec';
   import { validateSemanticSpec } from '#lib/json-render/semantic/spec';
   import type { SemanticBindingRequest } from '#lib/json-render/semantic/runtimeSpec';
   import { onDevInvokeReady } from '#lib/devInvokeReadiness';
@@ -87,8 +88,10 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalesce
     pageInfo: { returnedCount: number; totalCount: number; hasMore: boolean; nextCursor?: string };
   };
 
-  let { widgetId, entityId = '', specTemplateIri = null, conversationIri = null, isWhatsAppConversationWidget = false, windowState = 'normal', onWindowStateChange }: {
+  let { widgetId, displayTitle, displayIcon, entityId = '', specTemplateIri = null, conversationIri = null, isWhatsAppConversationWidget = false, windowState = 'normal', onWindowStateChange }: {
     widgetId: string;
+    displayTitle?: string;
+    displayIcon?: string;
     entityId?: string;
     specTemplateIri?: string | null;
     conversationIri?: string | null;
@@ -223,7 +226,7 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalesce
     removeOptimisticOutgoingMessage,
     get: (propertyIri) => bindingStates[propertyIri],
     loadMore: (propertyIri) => { void loadMoreProperty(propertyIri); },
-    retry: (propertyIri) => { void loadProperty(propertyIri, true); },
+    retry: (propertyIri) => { void loadProperties([propertyIri]); },
     openEntity: (iri) => { void import('#lib/blackboard').then(({ openEntity }) => openEntity(iri, conversationIri)); },
     getRecords: (elementId) => recordsStates[elementId],
     loadRecords: (elementId, criteria, cursor) => { void loadRecordsPage(elementId, criteria, cursor); },
@@ -323,10 +326,20 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalesce
     }));
   }
 
+  function propertyDisplayLabel(iri: string, label?: string) {
+    const name = label?.trim().toLowerCase();
+    if (iri === 'foundation:conversationDirectPeer' && (!name || label === iri || name === 'direct conversation peer')) return 'Contato';
+    if (iri === 'rdfs:label' && (!name || label === iri || name === 'label')) return 'Nome';
+    if (iri === 'foundation:hasStatus' && (!name || label === iri || name === 'has status')) return 'Estado';
+    if (iri === 'rdfs:comment' && (!name || label === iri || name === 'comment')) return 'Descrição';
+    if (iri === 'foundation:solvesProblem' && (!name || label === iri || name === 'solves problem')) return 'Problema resolvido';
+    return label || iri;
+  }
+
   function normalizeSnapshotPage(page: SnapshotPage): BoundPropertyState {
     return {
       propertyIri: page.propertyIri,
-      propertyLabel: page.propertyLabel,
+      propertyLabel: propertyDisplayLabel(page.propertyIri, page.propertyLabel || propertyLabelByIri[page.propertyIri]),
       entityIri: page.entityIri,
       unitIri: page.unitIri,
       unitLabel: page.unitLabel,
@@ -496,6 +509,7 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalesce
     if (!sourceEntityIri) return;
     const recordsBinding = recordsBindingFor(elementId);
     if (!recordsBinding) return;
+    const generation = specLoadController.generation;
     const requestGeneration = (recordsRequestGeneration[elementId] ?? 0) + 1;
     recordsRequestGeneration[elementId] = requestGeneration;
     const previousState = recordsStates[elementId];
@@ -528,7 +542,7 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalesce
         },
       });
       const response = JSON.parse(raw) as RecordsPageResponse;
-      if (recordsRequestGeneration[elementId] !== requestGeneration) return;
+      if (!specLoadController.isCurrent(generation) || recordsRequestGeneration[elementId] !== requestGeneration) return;
       const rows: SemanticRecordsRow[] = response.rows.map((row) => ({
         entityIri: row.entityIri,
         sourceAlias: row.sourceAlias,
@@ -563,7 +577,7 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalesce
       }
       syncReferenceSubscriptions();
     } catch (error) {
-      if (recordsRequestGeneration[elementId] !== requestGeneration) return;
+      if (!specLoadController.isCurrent(generation) || recordsRequestGeneration[elementId] !== requestGeneration) return;
       recordsStates[elementId] = {
         ...recordsStates[elementId],
         loading: false,
@@ -572,59 +586,49 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalesce
     }
   }
 
-  async function loadProperty(
-    propertyIri: string,
-    retry = false,
+  async function loadProperties(
+    propertyIris: string[],
     generation = specLoadController.generation,
     refreshGeneration = sourceRefreshGeneration,
   ) {
-    if (!sourceEntityIri || !propertyIri) return;
-    const previous = bindingStates[propertyIri];
-    bindingStates[propertyIri] = {
-      propertyIri,
-      propertyLabel: propertyLabelByIri[propertyIri] ?? propertyIri,
-      items: retry ? previous?.items ?? [] : [],
-      hasMore: retry ? previous?.hasMore ?? false : false,
-      cursor: retry ? previous?.cursor ?? null : null,
-      loading: !retry || !previous?.items.length,
-      loadingMore: false,
-      error: '',
-      snapshotTx: sourceSnapshotTx,
-    };
+    if (!sourceEntityIri || !spec || !propertyIris.length) return;
+    const current = () => isSemanticRequestCurrent(generation, specLoadController.generation, refreshGeneration, sourceRefreshGeneration);
+    const projections: Record<string, string[]> = {};
+    for (const binding of extractBindings(spec)) {
+      if (binding.projections && propertyIris.includes(binding.propertyIri)) {
+        projections[binding.propertyIri] = [...new Set([...(projections[binding.propertyIri] ?? []), ...Object.values(binding.projections)])];
+      }
+    }
+    for (const iri of propertyIris) {
+      const previous = bindingStates[iri];
+      bindingStates[iri] = { ...previous, loading: !previous.items.length, loadingMore: false, error: '' };
+    }
     try {
-      const bindingRequest = extractBindings(spec as RuntimeSpec).find((request) => request.propertyIri === propertyIri);
-      const projectionPropertyIris = bindingRequest?.projections ? Object.values(bindingRequest.projections) : undefined;
       const raw = await invoke<string>('widget_inspector__get_entity_property_snapshot', {
         entityIri: sourceEntityIri,
-        propertyIris: [propertyIri],
-        propertyProjections: projectionPropertyIris?.length ? { [propertyIri]: projectionPropertyIris } : undefined,
+        propertyIris,
+        propertyProjections: Object.keys(projections).length ? projections : undefined,
         snapshotTx: sourceSnapshotTx,
         pageSize: 20,
       });
+      if (!current()) return;
       const snapshot = JSON.parse(raw) as SnapshotResult;
-      const page = snapshot.properties?.[0];
-      if (!page) throw new Error('A propriedade ligada não foi retornada no snapshot.');
-      const normalized = normalizeSnapshotPage(page);
-      if (!isSemanticRequestCurrent(generation, specLoadController.generation, refreshGeneration, sourceRefreshGeneration)) return;
-      const current = bindingStates[propertyIri];
-      bindingStates[propertyIri] = {
-        ...current,
-        ...normalized,
-        propertyLabel: normalized.propertyLabel || current.propertyLabel,
-        loading: false,
-        loadingMore: false,
-        snapshotTx: snapshot.snapshotTx,
-      };
+      const pages = new Map(snapshot.properties.map(page => [page.propertyIri, page]));
+      for (const iri of propertyIris) {
+        const page = pages.get(iri);
+        bindingStates[iri] = page
+          ? { ...normalizeSnapshotPage(page), snapshotTx: snapshot.snapshotTx }
+          : { ...bindingStates[iri], loading: false, error: 'A consulta não retornou esta propriedade.' };
+      }
       syncReferenceSubscriptions();
     } catch (error) {
-      if (!isSemanticRequestCurrent(generation, specLoadController.generation, refreshGeneration, sourceRefreshGeneration)) return;
-      const current = bindingStates[propertyIri];
-      bindingStates[propertyIri] = {
-        ...current,
-        loading: false,
-        loadingMore: false,
-        error: error instanceof Error ? error.message : 'Não foi possível carregar este dado.',
-      };
+      if (!current()) return;
+      for (const iri of propertyIris) {
+        bindingStates[iri] = {
+          ...bindingStates[iri], loading: false, loadingMore: false,
+          error: error instanceof Error ? error.message : 'Não foi possível carregar este dado.',
+        };
+      }
     }
   }
 
@@ -665,10 +669,16 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalesce
   }
 
   async function refreshBindings(generation = specLoadController.generation, refreshGeneration: number) {
-    const propertyIris = [...new Set(Object.values(bindingTargets).flat())];
+    if (!spec) return;
+    // Record fields are watched for changes but belong to the rows, not the parent entity.
+    const propertyIris = [...new Set(extractBindings(spec).map(request => request.propertyIri))];
     const visibleValueCounts = Object.fromEntries(propertyIris.map((propertyIri) => [propertyIri, bindingStates[propertyIri]?.items.length ?? 0]));
-    await Promise.all(propertyIris.map(async (propertyIri) => {
-      await loadProperty(propertyIri, true, generation, refreshGeneration);
+    // Keep page requests bounded and refresh each group of related values together.
+    const propertyLoads = [];
+    for (let start = 0; start < propertyIris.length; start += 8) {
+      propertyLoads.push(loadProperties(propertyIris.slice(start, start + 8), generation, refreshGeneration));
+    }
+    const restorePages = async (propertyIri: string) => {
       if (!isSemanticRequestCurrent(generation, specLoadController.generation, refreshGeneration, sourceRefreshGeneration)) return;
       let current = bindingStates[propertyIri];
       while (current && shouldContinueSemanticPagination({
@@ -684,15 +694,17 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalesce
         if (!semanticPaginationAdvanced(previousPage, next)) return;
         current = next;
       }
-    }));
+    };
     const recordElements = Object.entries(spec?.elements ?? {}).filter(([, element]) => element.type === 'Records' || element.type === 'Transcription');
-    await Promise.all(recordElements.map(([elementId, element]) => {
+    const collectionLoads = recordElements.map(([elementId, element]) => {
       const criteria = recordsStates[elementId]?.criteria ?? {
         filters: [],
         sort: (element.props?.defaultSort as SemanticRecordsCriteria['sort']) ?? { columnId: '', direction: 'desc' },
       };
       return loadRecordsPage(elementId, criteria);
-    }));
+    });
+    await Promise.all(propertyLoads);
+    await Promise.all([...propertyIris.map(restorePages), ...collectionLoads]);
   }
 
   const refreshCoalescedEventSnapshot = createCoalescedSnapshotRefresh((eventTx) => refreshSourceSnapshotAt(eventTx));
@@ -893,22 +905,20 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalesce
       for (const propertyIri of new Set(requests.map((request) => request.propertyIri))) {
         bindingStates[propertyIri] = {
           propertyIri,
-          propertyLabel: propertyLabelByIri[propertyIri] ?? propertyIri,
+          propertyLabel: propertyDisplayLabel(propertyIri, propertyLabelByIri[propertyIri]),
           items: [], hasMore: false, cursor: null, loading: true, loadingMore: false, error: '', snapshotTx: sourceSnapshotTx,
         };
       }
       const runtime = buildRuntimeSemanticSpec(parsedSpec, requests);
       bindingTargets = runtime.bindingTargets;
+      const root = runtime.spec.elements[runtime.spec.root];
+      if (root?.props && root.props.title === label) root.props.__titleInHeader = true;
       spec = runtime.spec;
       setSubscriptionIris();
-      void Promise.all([
-        ...[...new Set(requests.map((request) => request.propertyIri))].map((propertyIri) => loadProperty(propertyIri)),
-      ]).then(async () => {
+      void refreshBindings(generation, sourceRefreshGeneration).then(async () => {
         if (!specLoadController.isCurrent(generation)) return;
         await entitySubscription.synchronize();
-        if (!specLoadController.isCurrent(generation)) return;
-        entitySubscription.replayMissed();
-        await refreshSourceSnapshot();
+        if (specLoadController.isCurrent(generation)) entitySubscription.replayMissed();
       }).catch(() => {
         if (specLoadController.isCurrent(generation)) errorMessage = 'Não foi possível concluir o carregamento dos dados desta interface.';
       });
@@ -985,15 +995,15 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalesce
   });
 </script>
 
-<WidgetContainer icon="schema" title={conversationIdentity ? identityLabel(conversationIdentity) : label} {windowState} {onWindowStateChange} onClose={closeWidget} {entityId} {conversationIri} heightMode={isWhatsAppConversation ? 'fixed-max' : 'content'} scrollBody={!isWhatsAppConversation}>
+<WidgetContainer icon={displayIcon && !isIconUrl(displayIcon) ? displayIcon : 'schema'} iconSrc={displayIcon && isIconUrl(displayIcon) ? displayIcon : null} title={loading || !spec ? displayTitle || 'Widget' : conversationIdentity ? identityLabel(conversationIdentity) : label} {windowState} {onWindowStateChange} onClose={closeWidget} {entityId} {conversationIri} heightMode={isWhatsAppConversation ? 'fixed-max' : 'content'} scrollBody={!isWhatsAppConversation}>
   {#snippet footer()}
     {#if isWhatsAppConversation}<div class="conversation-composer"><MessageComposer widgetId={widgetId} onsend={sendWhatsAppText} /></div>{/if}
   {/snippet}
   {#snippet children()}
-  <section class="semantic-render-body" class:conversation-layout={isWhatsAppConversation} aria-busy={loading}>
+  <section class="semantic-render-body" data-width-limit={semanticWidthLimit(spec)} class:conversation-layout={isWhatsAppConversation} aria-busy={loading}>
     {#if conversationIdentityError}<div role="alert">Não foi possível atualizar a identificação da conversa. <Button variant="outline" size="sm" onclick={() => void conversationIdentityLoader.refresh()}>Tentar novamente</Button></div>{/if}
     {#if loading}
-      <div class="state-message" role="status" aria-live="polite"><span class="material-symbols-outlined" aria-hidden="true">progress_activity</span><span>Carregando interface…</span></div>
+      <div class="state-message" role="status" aria-live="polite"><span class="material-symbols-outlined" aria-hidden="true">progress_activity</span><span>Carregando dados…</span></div>
       {:else if compatibility.blocked.length > 0}
         <aside class="contract-warning" role="alert" aria-live="assertive">
           <span class="material-symbols-outlined" aria-hidden="true">warning</span>
@@ -1035,6 +1045,8 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalesce
   .semantic-render-body.conversation-layout :global(.information-block > .semantic-children) { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; align-items: stretch; }
   .semantic-render-body.conversation-layout :global(.semantic-block.transcription-block) { display: flex; flex: 1 1 auto; flex-direction: column; height: 100%; min-height: 0; }
   .semantic-render-body.conversation-layout :global(.transcription-scroll) { flex: 1 1 0; height: 0; min-height: 0; max-height: none; }
+  .semantic-render-body.conversation-layout :global(.supplemental-info) { flex: 0 0 auto; max-height: 45%; overflow: auto; }
+  .semantic-render-body.conversation-layout :global(.supplemental-info .information-block) { height: auto; }
   .conversation-composer { flex: 0 0 auto; padding: 0 var(--spacing-widget-inset) var(--spacing-widget-inset); }
   .state-message { display: flex; min-height: 8rem; flex-direction: column; align-items: center; justify-content: center; gap: var(--spacing-field-group); color: var(--text-secondary); text-align: center; overflow-wrap: anywhere; }
   .error-state { color: var(--color-error); }

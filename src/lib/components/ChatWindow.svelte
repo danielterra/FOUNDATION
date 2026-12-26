@@ -54,7 +54,6 @@
 	let editingMessageIri = $state(null);
 	let editingMessageText = $state('');
 	let conversationAgent = $state(null);
-	let agents = $state([]);
 	let streamingReasoning = $state('');
 	let streamingSpeak = $state('');
 	let activeModelInfo = $state(null);
@@ -269,7 +268,6 @@
 			await initializeAI();
 			console.debug(`[INIT] initializeAI=${Math.round(performance.now() - t0)}ms`);
 			await loadMessages();
-			loadAgents();
 		};
 
 		const unlistenImport = await listen('import-complete', async () => {
@@ -401,27 +399,6 @@
 			activeModelInfo = config;
 		} catch {
 			conversationAgent = null;
-		}
-	}
-
-	async function loadAgents() {
-		try {
-			agents = await invoke('chat__list_agents');
-		} catch {
-			agents = [];
-		}
-	}
-
-	async function switchAgent(agentIri) {
-		if (!activeConversationIri) return;
-		try {
-			await invoke('chat__set_conversation_agent', {
-				conversationId: activeConversationIri,
-				agentIri,
-			});
-			await loadConversationAgent(activeConversationIri);
-		} catch (err) {
-			showError(err?.toString() ?? 'Failed to switch assistant');
 		}
 	}
 
@@ -936,9 +913,7 @@
 <div class="chat-panel">
 	<ChatHeader
 		{conversationAgent}
-		{agents}
 		onOpenAgentInspector={openAgentInspector}
-		onSwitchAgent={switchAgent}
 		onDownloadChat={downloadChat}
 		{cameraEnabled}
 		onToggleCamera={toggleCamera}
@@ -970,7 +945,7 @@
 		{/if}
 
 		{#if !activeConversationIri}
-			<div class="chat-no-conversation" role="status">Selecione ou crie uma conversa pela barra superior para começar.</div>
+			<div class="chat-no-conversation" role="status">Preparando a conversa com a NOVA…</div>
 		{:else if !hasPendingQuestion}
 			<ChatInputArea
 				bind:inputText

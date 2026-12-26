@@ -78,7 +78,7 @@
     <span class="material-symbols-outlined">settings</span>{#if expanded}<span>Configurações</span>{/if}
   </Button>
   {#if $widgetShortcuts.length}
-    <div class="rail-divider" aria-label="Fixados">{#if expanded}<span>Fixados</span>{/if}</div>
+    <div class="rail-section-label">{#if expanded}<span>Fixados</span>{/if}</div>
     {#each $widgetShortcuts as shortcut (shortcut.iri)}
       <Button variant="ghost" class="rail-action" title={shortcut.label} aria-label={shortcut.label} onclick={() => openShortcut(shortcut)}>
         <span class="material-symbols-outlined">keep</span>{#if expanded}<span>{shortcut.label}</span>{/if}
@@ -97,8 +97,7 @@
     width: var(--navigation-rail-width, 48px);
     overflow-x: hidden;
     overflow-y: auto;
-    background: var(--color-surface-1);
-    border-right: 1px solid var(--color-hud-line-subtle);
+    background: var(--color-surface-2);
     z-index: 201;
   }
   .navigation-rail.expanded { flex-basis: 15rem; width: 15rem; }
@@ -124,5 +123,10 @@
     color: var(--destructive-foreground);
     font-size: 10px;
   }
-  .rail-divider { margin: var(--space-2) 0; border-top: 1px solid var(--color-hud-line-subtle); }
+  .rail-section-label { margin-block-start: var(--space-2); }
+  .navigation-rail.expanded .rail-section-label {
+    padding: var(--spacing-label-to-value) var(--spacing-widget-inset) 0;
+    color: var(--text-secondary);
+    font-size: var(--type-label);
+  }
 </style>

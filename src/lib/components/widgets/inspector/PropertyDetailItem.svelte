@@ -1,5 +1,7 @@
 <script>
   import { slide } from 'svelte/transition';
+  import cronstrue from 'cronstrue';
+  import 'cronstrue/locales/pt_BR';
   import { cubicOut } from 'svelte/easing';
   import { Button } from '#lib/components/ui/button';
   import FileGrid from './FileGrid.svelte';
@@ -17,6 +19,7 @@
   import InspectorInformation from './InspectorInformation.svelte';
   import InspectorDetails from './InspectorDetails.svelte';
   import OntologyEntityIdentity from './OntologyEntityIdentity.svelte';
+  import { editableSymmetricValues, safeSymmetricDelta, mergeRelationValue } from './symmetricRelations.js';
 
   let {
     detailGroup,
@@ -37,6 +40,7 @@
     onSaveQueryConfig = null,
     onLoadMoreBacklinks = null,
     onLoadMoreProperty = null,
+    onLoadMoreSymmetric = null,
   } = $props();
 
   const isMultipleLiteralEntry = $derived(detailGroup.maxCount !== 1);
@@ -75,13 +79,16 @@
   }
 
   function currentReferenceValues() {
-    if (!Object.hasOwn(drafts, detailGroup.property)) return detailGroup.values.map((item) => ({
+    const values = detailGroup.isSymmetric
+      ? editableSymmetricValues([...detailGroup.values, ...extraValues])
+      : detailGroup.values;
+    if (!Object.hasOwn(drafts, detailGroup.property)) return values.map((item) => ({
       iri: item.value,
       label: item.valueLabel ?? item.value,
       icon: item.valueIcon ?? null,
     }));
     return (drafts[detailGroup.property] ?? []).map((iri) => {
-      const previous = detailGroup.values.find((item) => item.value === iri);
+      const previous = values.find((item) => item.value === iri);
       return { iri, label: previous?.valueLabel ?? iri, icon: previous?.valueIcon ?? null };
     });
   }
@@ -106,14 +113,14 @@
   let pageSnapshotTx = null;
 
   const isBacklink = $derived(detailGroup.sourceClassIri != null);
-  const initialCursor = $derived(isBacklink ? detailGroup.backlinkNextCursor : detailGroup.propertyNextCursor);
+  const initialCursor = $derived(detailGroup.isSymmetric ? detailGroup.symmetricNextCursor :
+    isBacklink ? detailGroup.backlinkNextCursor : detailGroup.propertyNextCursor);
   const scopeKey = $derived(JSON.stringify([entityId, detailGroup._groupKey]));
   // An unrelated transaction can refresh the Inspector without changing this property's value set.
   const paginationKey = $derived(JSON.stringify([
     scopeKey, detailGroup.groupTotal,
     initialCursor != null,
-    isBacklink ? initialCursor?.lastTx : initialCursor?.valueTx,
-    isBacklink ? initialCursor?.subject : initialCursor?.valueKey,
+    initialCursor,
     detailGroup.values.map(({ value, datatype, language }) => [value, datatype, language]),
   ]));
   const pageIsCurrent = $derived(loadedPageKey === paginationKey);
@@ -139,25 +146,26 @@
     }
   });
 
-  async function loadMore() {
+  async function loadMore(limit = 5) {
     if (!pageIsCurrent || loadingMore || !nextCursor) return false;
     const generation = pageGeneration;
     const cursor = nextCursor;
     const { property, sourceClassIri } = detailGroup;
     const backlink = sourceClassIri != null;
-    const loadPage = backlink ? onLoadMoreBacklinks : onLoadMoreProperty;
+    const symmetric = detailGroup.isSymmetric;
+    const loadPage = symmetric ? onLoadMoreSymmetric : backlink ? onLoadMoreBacklinks : onLoadMoreProperty;
     if (!loadPage) return false;
     loadingMore = true;
     pageError = null;
     try {
-      const result = backlink
+      const result = symmetric ? await loadPage(property, cursor, pageSnapshotTx, limit) : backlink
         ? await loadPage(property, sourceClassIri, cursor, pageSnapshotTx)
         : await loadPage(property, cursor, pageSnapshotTx);
       if (generation !== pageGeneration || !pageIsCurrent) return false;
       if (result.has_more && (!result.next_cursor || JSON.stringify(result.next_cursor) === JSON.stringify(cursor))) {
         throw new Error('Property pagination did not advance');
       }
-      const items = backlink ? result.items : result.items.map(item => ({
+      const items = symmetric || backlink ? result.items : result.items.map(item => ({
           value: item.value,
           valueLabel: item.valueLabel ?? null,
           valueIcon: item.valueIcon ?? null,
@@ -170,7 +178,11 @@
           formulaError: null,
           fileInfo: null,
       }));
-      loadedValues = [...loadedValues, ...items];
+      if (symmetric) {
+        const combined = [...detailGroup.values, ...loadedValues];
+        for (const item of items) mergeRelationValue(combined, item, true);
+        loadedValues = combined.slice(detailGroup.values.length);
+      } else loadedValues = [...loadedValues, ...items];
       nextCursor = result.next_cursor;
       pageHasMore = result.has_more;
       return true;
@@ -190,7 +202,7 @@
     loadingAllForEdit = true;
     try {
       while (generation === pageGeneration && pageHasMore) {
-        if (!await loadMore()) break;
+        if (!await loadMore(detailGroup.isSymmetric ? 500 : 5)) break;
       }
     } finally {
       if (generation === pageGeneration && pageIsCurrent) loadingAllForEdit = false;
@@ -336,7 +348,8 @@
   }
 
   function referenceDeltaFrom(iris) {
-    const baseline = new Set(detailGroup.values.map((item) => item.value));
+    const values = [...detailGroup.values, ...extraValues];
+    const baseline = new Set((detailGroup.isSymmetric ? editableSymmetricValues(values) : values).map((item) => item.value));
     const selected = new Set(iris);
     return {
       added: [...selected].filter((iri) => !baseline.has(iri)),
@@ -346,11 +359,19 @@
 
   async function saveRefEdit(propertyIri, iris, delta = null) {
     if (!onSaveReference || savingRef) return;
-    const changes = delta ?? referenceDeltaFrom(iris);
+    const rawChanges = delta ?? referenceDeltaFrom(iris);
+    const changes = detailGroup.isSymmetric
+      ? safeSymmetricDelta(rawChanges, [...detailGroup.values, ...extraValues])
+      : rawChanges;
+    const selected = detailGroup.isSymmetric
+      ? iris.filter(iri => ![...detailGroup.values, ...extraValues].some(value =>
+          value.value === iri && value.relationDirection === 'backlink'))
+      : iris;
     savingRef = true;
     try {
-      if (editMode && onDraftChange) onDraftChange(propertyIri, iris, null, 'references', changes);
-      else await onSaveReference(propertyIri, changes, detailGroup.groupTotal ?? detailGroup.values.length);
+      if (editMode && onDraftChange) onDraftChange(propertyIri, selected, null, 'references', changes);
+      else await onSaveReference(propertyIri, changes,
+        detailGroup.isSymmetric ? changes.currentCount : detailGroup.groupTotal ?? detailGroup.values.length);
     } finally {
       savingRef = false;
       editingRefKey = null;
@@ -388,6 +409,16 @@
     const minStr = min !== null && min !== undefined ? String(min) : '0';
     const maxStr = max !== null && max !== undefined ? String(max) : '*';
     return `${minStr}..${maxStr}`;
+  }
+
+  function describeSchedule(value) {
+    const expression = String(value ?? '').trim();
+    if (![6, 7].includes(expression.split(/\s+/).length)) return 'Expressão cron inválida';
+    try {
+      return cronstrue.toString(expression, { locale: 'pt_BR', use24HourTimeFormat: true });
+    } catch {
+      return 'Expressão cron inválida';
+    }
   }
 
   function isRruleType(datatype) {
@@ -615,6 +646,9 @@
     <div class="detail-heading">
       <div class="detail-name field-label">
         {detailGroup.propertyLabel}
+        {#if !isClass && detailGroup.sourceClassIri && detailGroup.sourceClassLabel}
+          <span class="inverse-source-label">de {detailGroup.sourceClassLabel}</span>
+        {/if}
         {#if detailGroup.propertyComment || detailGroup.sourceClassLabel}
           <Tooltip.Root>
             <Tooltip.Trigger class="prop-info-trigger" aria-label="Ajuda sobre {detailGroup.propertyLabel}">
@@ -716,6 +750,14 @@
     {/if}
   </div>
 
+  {#if ['foundation:timeCycle', 'foundation:syncSchedule'].includes(detailGroup.property) && !editMode && !isClass}
+    {#each detailGroup.values as item}
+      <div class="schedule-description">
+        <span>{describeSchedule(item.value)}</span>
+        <details><summary>Expressão cron</summary><code>{item.value}</code></details>
+      </div>
+    {/each}
+  {:else}
   <InspectorInformation title={detailGroup.propertyLabel ?? detailGroup.property} active={isReadOnlyPreview}>
   <InspectorDetails
     title={detailGroup.propertyLabel ?? detailGroup.property}
@@ -725,7 +767,18 @@
     active={isReadOnlyPreview && hasPreviewOverflow}
   >
   <div id={previewId} bind:this={previewElement} class="detail-content" class:preview-collapsed={isReadOnlyPreview && !isPreviewExpanded}>
-  {#if isGlobalReferenceEditable}
+  {#if isGlobalReferenceEditable && detailGroup.isSymmetric && hasMore}
+    <div class="load-all-values" role="status">
+      <span>Carregue os vínculos para separar referências diretas e recebidas antes de editar.</span>
+      <Button variant="outline" size="sm" onclick={loadAllValuesForEdit} disabled={loadingAllForEdit || loadingMore}>
+        <span class:spinning-small={loadingAllForEdit} class="material-symbols-outlined">{loadingAllForEdit ? 'progress_activity' : 'unfold_more'}</span>
+        {loadingAllForEdit ? 'Carregando vínculos…' : 'Carregar vínculos para editar'}
+      </Button>
+    </div>
+  {:else if isGlobalReferenceEditable}
+    {#if detailGroup.isSymmetric}
+      <p class="relation-edit-note">A edição altera os vínculos diretos. Vínculos recebidos são mantidos no registro de origem.</p>
+    {/if}
     <InspectorReferenceDecision
       title={detailGroup.propertyLabel ?? detailGroup.property}
       rangeLabel={detailGroup.rangeClassLabel}
@@ -772,6 +825,22 @@
         {/if}
       {/snippet}
     </InspectorReferenceDecision>
+    {#if detailGroup.isSymmetric && [...detailGroup.values, ...extraValues].some(value => value.relationDirection === 'backlink')}
+      <div class="received-relations">
+        <span class="semantic-metadata">Vínculos recebidos</span>
+        <PropertyValuesGroup
+          detailGroup={{ ...detailGroup, values: [...detailGroup.values, ...extraValues].filter(value => value.relationDirection === 'backlink') }}
+          editingKey={null}
+          editingDatatype={null}
+          bind:draftValue
+          saving={false}
+          {now}
+          onSaveEdit={saveEdit}
+          onCancelEdit={cancelEdit}
+          {openEntityInspector}
+        />
+      </div>
+    {/if}
     {#if fieldErrors[detailGroup.property]}
       <div class="save-error" role="alert">
         <span class="material-symbols-outlined save-error-icon">error</span>
@@ -1020,7 +1089,7 @@
       {openEntityInspector}
     />
     {#if hasMore && (onLoadMoreBacklinks || onLoadMoreProperty)}
-      <Button variant="ghost" size="sm" class="load-more-btn" onclick={loadMore} disabled={loadingMore}>
+      <Button variant="ghost" size="sm" class="load-more-btn" onclick={() => loadMore()} disabled={loadingMore}>
         {#if loadingMore}
           <span class="material-symbols-outlined spinning-small">progress_activity</span>
         {:else}
@@ -1064,9 +1133,27 @@
   {/if}
   </InspectorDetails>
   </InspectorInformation>
+  {/if}
 </div>
 
 <style>
+  .inverse-source-label { color: var(--text-secondary); font-size: var(--type-label); font-weight: 400; }
+  .schedule-description { display: grid; gap: var(--spacing-label-to-value); color: var(--text-primary); }
+  .schedule-description details { color: var(--text-secondary); font-size: var(--type-label); }
+  .schedule-description code { overflow-wrap: anywhere; }
+
+  .relation-edit-note {
+    color: var(--color-neutral);
+    font-size: var(--type-caption-compact);
+    margin: 0;
+  }
+
+  .received-relations {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-inline-related);
+  }
+
   .detail-item {
     display: flex;
     flex-direction: column;

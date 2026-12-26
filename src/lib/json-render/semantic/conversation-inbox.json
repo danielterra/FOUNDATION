@@ -36,6 +36,16 @@
             "id": "status",
             "label": "Estado",
             "valueType": "reference"
+          },
+          {
+            "id": "kind",
+            "label": "Tipo de publicação",
+            "valueType": "text"
+          },
+          {
+            "id": "scope",
+            "label": "Contexto",
+            "valueType": "text"
           }
         ],
         "defaultSort": {
@@ -72,7 +82,9 @@
                   "direction": "incoming",
                   "fields": {
                     "preview": "foundation:content",
-                    "latest": "foundation:sentAt"
+                    "latest": "foundation:sentAt",
+                    "kind": "foundation:messageType",
+                    "scope": "foundation:messageScope"
                   },
                   "cardinality": "latest",
                   "orderBy": "foundation:sentAt",

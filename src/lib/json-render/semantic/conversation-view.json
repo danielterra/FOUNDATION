@@ -5,27 +5,12 @@
       "type": "Information",
       "children": [
         "history",
-        "threads",
-        "index",
-        "people",
-        "files",
-        "linkedTasks",
-        "linkedWidgets"
+        "context"
       ],
       "props": {
         "title": "",
         "layout": {
           "columns": 1
-        }
-      },
-      "bindings": {
-        "facts": {
-          "source": "entity",
-          "propertyIri": "foundation:topic"
-        },
-        "relationships": {
-          "source": "entity",
-          "propertyIri": "foundation:conversationDirectPeer"
         }
       }
     },
@@ -70,6 +55,11 @@
             "id": "status",
             "label": "Estado",
             "valueType": "reference"
+          },
+          {
+            "id": "scope",
+            "label": "Contexto",
+            "valueType": "text"
           }
         ],
         "defaultSort": {
@@ -85,7 +75,7 @@
         "payloadTypeColumn": "kind",
         "messageStatusColumn": "status",
         "pageSize": 25,
-        "emptyMessage": "Ainda não há mensagens nesta conversa."
+        "emptyMessage": "Nenhuma mensagem nesta conversa."
       },
       "bindings": {
         "messages": {
@@ -103,7 +93,8 @@
                 "quote": "foundation:inReplyToMessage",
                 "media": "foundation:attachments",
                 "kind": "foundation:messageType",
-                "status": "foundation:hasStatus"
+                "status": "foundation:hasStatus",
+                "scope": "foundation:messageScope"
               }
             }
           ]
@@ -167,7 +158,7 @@
       "type": "Records",
       "children": [],
       "props": {
-        "title": "Localizar por tópico ou mensagem",
+        "title": "Busca nas mensagens",
         "columns": [
           {
             "id": "thread",
@@ -195,6 +186,11 @@
             "id": "via",
             "label": "Canal",
             "valueType": "reference"
+          },
+          {
+            "id": "scope",
+            "label": "Contexto",
+            "valueType": "text"
           }
         ],
         "defaultSort": {
@@ -217,7 +213,8 @@
                 "thread": "foundation:messageThread",
                 "text": "foundation:content",
                 "date": "foundation:sentAt",
-                "via": "foundation:transmittedVia"
+                "via": "foundation:transmittedVia",
+                "scope": "foundation:messageScope"
               }
             }
           ]
@@ -244,7 +241,7 @@
       "type": "Information",
       "children": [],
       "props": {
-        "title": "Arquivos e estado da conversa",
+        "title": "Estado e arquivos",
         "layout": {
           "columns": 1
         }
@@ -343,6 +340,34 @@
               }
             }
           ]
+        }
+      }
+    },
+    "context": {
+      "type": "Information",
+      "children": [
+        "people",
+        "files",
+        "index",
+        "threads",
+        "linkedTasks",
+        "linkedWidgets"
+      ],
+      "props": {
+        "title": "Detalhes da conversa",
+        "layout": {
+          "columns": 1
+        },
+        "priority": "supplemental"
+      },
+      "bindings": {
+        "facts": {
+          "source": "entity",
+          "propertyIri": "foundation:topic"
+        },
+        "relationships": {
+          "source": "entity",
+          "propertyIri": "foundation:conversationDirectPeer"
         }
       }
     }

@@ -40,10 +40,18 @@
   } = $props();
 
   let isExpanded = $derived(expanded);
+  let search = $state('');
+  function normalizeSearch(value: string) {
+    return value.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLocaleLowerCase().trim();
+  }
+  let filteredEntries = $derived(entries.filter(entry => normalizeSearch(entry.title).includes(normalizeSearch(search))));
+  $effect(() => {
+    if (!expanded) search = '';
+  });
 
   function handlePointerDown(event: PointerEvent) {
     lastPointerType = event.pointerType;
-    isFocusInside = false;
+    isFocusInside = event.target instanceof Element && !!event.target.closest(".sidebar-search");
   }
 
   function handleTogglePointerDown(event: PointerEvent) {
@@ -67,6 +75,10 @@
   }
 
   function handleFocusIn(event: FocusEvent) {
+    if (event.target instanceof Element && event.target.closest(".sidebar-search")) {
+      isFocusInside = true;
+      return;
+    }
     if (lastPointerType === 'mouse' || lastPointerType === 'touch') {
       isFocusInside = false;
       return;
@@ -145,8 +157,15 @@
         ><span class="material-symbols-outlined">vertical_align_top</span></Button>
       </div>
     </div>
+    <div class="sidebar-search">
+      <label for="widget-sidebar-search" class="sr-only">Buscar widgets</label>
+      <input id="widget-sidebar-search" type="search" placeholder="Buscar widgets" bind:value={search} />
+    </div>
     <div class="sidebar-list">
-      {#each entries as entry (entry.id)}
+      {#if filteredEntries.length === 0}
+        <p class="sidebar-empty" role="status">{search.trim() ? 'Nenhum widget encontrado.' : 'Nenhum widget aberto.'}</p>
+      {/if}
+      {#each filteredEntries as entry (entry.id)}
         <Button
           variant="ghost"
           class={`sidebar-entry${entry.isFocused ? ' is-focused' : ''}${entry.isMinimized ? ' is-minimized' : ''}`}
@@ -261,6 +280,46 @@
     line-height: 1;
   }
 
+  .sidebar-search {
+    padding: var(--spacing-control-internal);
+    flex-shrink: 0;
+  }
+
+  .sidebar-search input {
+    width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+    padding: var(--spacing-control-internal);
+    color: var(--text-primary);
+    background: var(--color-surface-2);
+    border: 1px solid var(--color-hud-line-subtle);
+    border-radius: var(--radius);
+    font-size: var(--type-body);
+  }
+
+  .sidebar-search input:focus-visible {
+    outline: 2px solid var(--color-interactive);
+    outline-offset: 1px;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .sidebar-empty {
+    padding: var(--spacing-control-internal);
+    color: var(--text-secondary);
+    font-size: var(--type-body);
+  }
+
   .sidebar-list {
     display: flex;
     flex-direction: column;
@@ -312,11 +371,11 @@
   }
 
   :global([data-slot="button"].sidebar-entry.is-minimized) {
-    opacity: 0.5;
+    color: var(--text-secondary);
   }
 
   :global([data-slot="button"].sidebar-entry.is-minimized:hover) {
-    opacity: 0.8;
+    color: var(--text-primary);
   }
 
   .entry-icon {
@@ -334,8 +393,8 @@
 
   .entry-title {
     flex: 1;
-    font-size: var(--type-caption);
-    line-height: 1.2;
+    font-size: var(--type-body);
+    line-height: 1.35;
     display: -webkit-box;
     -webkit-box-orient: vertical;
     line-clamp: 2;

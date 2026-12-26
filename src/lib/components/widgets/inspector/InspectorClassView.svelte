@@ -54,7 +54,7 @@
 
 {#if entityData.superClasses?.length > 0}
   <div class="section-group">
-    <div class="semantic-label">Parent Classes</div>
+    <h2>Superclasses</h2>
     <div class="item-list">
       {#each entityData.superClasses as superClass}
         <OntologyEntityReferenceChip
@@ -71,7 +71,7 @@
 
 {#if entityData.subClasses?.length > 0}
   <div class="section-group">
-    <div class="semantic-label">Child Classes</div>
+    <h2>Subclasses</h2>
     <div class="item-list">
       {#each entityData.subClasses as subClass}
         <OntologyEntityReferenceChip
@@ -90,8 +90,8 @@
 <!-- @ac foundation:AcceptanceCriterion_1797091217266 -->
 {#if entityData.isClass && ((entityData.relatedProcesses?.length ?? 0) > 0 || (!isLocked && onAddRelatedProcess))}
   <div class="section-group">
-    <div class="semantic-label section-label-row">
-      <span>Processos Relacionados</span>
+    <div class="section-label-row">
+      <h2>Processos relacionados</h2>
       {#if !isLocked && onAddRelatedProcess}
         <Button
           variant="ghost"
@@ -137,8 +137,8 @@
 <!-- @ac foundation:AcceptanceCriterion_1797091217303 -->
 {#if entityData.isClass && ((entityData.applicableAutomations?.length ?? 0) > 0 || (!isLocked && onAddInputAutomation))}
   <div class="section-group">
-    <div class="semantic-label section-label-row">
-      <span>Automações de Entrada</span>
+    <div class="section-label-row">
+      <h2>Automações de entrada</h2>
       {#if !isLocked && onAddInputAutomation}
         <Button
           variant="ghost"
@@ -189,8 +189,8 @@
 <!-- @ac foundation:AcceptanceCriterion_1780781583622 -->
 {#if entityData.isClass && (disjointGroups.length > 0 || (!isLocked && onAddDisjoint))}
   <div class="section-group">
-    <div class="semantic-label section-label-row">
-      <span>Classes Disjuntas</span>
+    <div class="section-label-row">
+      <h2>Classes disjuntas</h2>
       {#if !isLocked && onAddDisjoint}
         <Button
           variant="ghost"
@@ -304,7 +304,7 @@
 
 {#if entityData.isClass && entityData.allowedStatuses?.length > 0}
   <div class="section-group">
-    <div class="semantic-label">Allowed Statuses</div>
+    <h2>Estados permitidos</h2>
     <div class="item-list">
       {#each entityData.allowedStatuses as status}
           <OntologyEntityReferenceChip
@@ -322,16 +322,16 @@
 
 {#if entityData.isClass}
   <div class="class-props-header">
-    <span class="semantic-label">Properties</span>
+    <h2>Propriedades</h2>
     {#if !isLocked}
       <Button
         variant="ghost"
         size="sm"
         onclick={() => showAddPropertyForm = !showAddPropertyForm}
-        title="Add property"
+        title="Adicionar propriedade"
       >
         <span class="material-symbols-outlined">{showAddPropertyForm ? 'close' : 'add'}</span>
-        {showAddPropertyForm ? 'Cancel' : 'Add property'}
+        {showAddPropertyForm ? 'Cancelar' : 'Adicionar propriedade'}
       </Button>
     {/if}
   </div>
@@ -504,9 +504,16 @@
     background: color-mix(in srgb, var(--color-neutral) 22%, transparent);
   }
 
+  h2 {
+    margin: 0;
+    color: var(--text-primary);
+    font-size: var(--type-body-prominent);
+    font-weight: var(--weight-primary-title);
+  }
+
   .section-label-row {
     display: flex;
-    align-items: flex-end;
+    align-items: center;
     justify-content: space-between;
   }
 

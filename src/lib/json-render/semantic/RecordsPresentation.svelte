@@ -1,12 +1,15 @@
 <script lang="ts">
   import { convertFileSrc } from '@tauri-apps/api/core';
   import { Button } from '#lib/components/ui/button';
+  import { transcriptionIsStatus, transcriptionScopeLabel } from './transcriptionPresentation';
   import { onMount, tick } from 'svelte';
   import { timelineScales, timelineWindow, moveTimeline, type TimelineScale } from './recordsPresentation';
   import type { EntityBindingContext, SemanticRecordsCriteria, SemanticRecordsRow } from './entityBindingContext';
   import { formatRelativeTime } from '#lib/utils/dateFormatters';
 
-  let { mode, presentation, columns, rows, entityBindingContext, cell, criteria, elementId }: {
+  let { mode, presentation, messageTypeKey, messageScopeKey, columns, rows, entityBindingContext, cell, criteria, elementId }: {
+    messageTypeKey?: string;
+    messageScopeKey?: string;
     mode: 'list' | 'grid' | 'kanban' | 'timeline' | 'gallery';
     presentation: { titleColumn?: string; previewColumn?: string; timestampColumn?: string; groupColumn?: string; imageColumn?: string };
     columns: Array<{ id: string; label: string; valueType: string; unit?: string }>;
@@ -93,6 +96,10 @@
     if (!raw || !Number.isFinite(new Date(raw).getTime())) return '';
     return formatRelativeTime(raw, clock);
   }
+  function hasValue(row: SemanticRecordsRow, id?: string) {
+    const item = id ? row.values[id]?.[0] : undefined;
+    return !!item && !!(item.valueLabel ?? item.value).trim();
+  }
   function initials(row: SemanticRecordsRow) {
     const title = value(row, presentation.titleColumn).trim();
     return title.split(/\s+/).slice(0, 2).map(part => part[0] ?? '').join('').toLocaleUpperCase();
@@ -128,7 +135,7 @@
         <span class="tick-label">{tickLabel(tick)}</span><span class="tick-mark" aria-hidden="true"></span>
         <div class="tick-records">
           {#each recordsAt(tick, nextTick(index)) as row (`${row.sourceAlias}:${row.entityIri}`)}
-            <button class="record-card" onclick={() => open(row)}>{value(row, presentation.titleColumn)}{#if presentation.previewColumn}<span class="record-preview">{value(row, presentation.previewColumn)}</span>{/if}</button>
+            <button class="record-card" onclick={() => open(row)}>{value(row, presentation.titleColumn)}{#if hasValue(row, presentation.previewColumn)}<span class="record-preview">{value(row, presentation.previewColumn)}</span>{/if}</button>
           {/each}
         </div>
       </div>
@@ -139,7 +146,7 @@
     {#each groupNames() as group}
       <section class="record-group"><h3>{group}</h3>
         {#each rows.filter(row => value(row, presentation.groupColumn) === group) as row (`${row.sourceAlias}:${row.entityIri}`)}
-          <button class="record-card" onclick={() => open(row)}>{value(row, presentation.titleColumn)}{#if presentation.previewColumn}<span class="record-preview">{value(row, presentation.previewColumn)}</span>{/if}</button>
+          <button class="record-card" onclick={() => open(row)}>{value(row, presentation.titleColumn)}{#if hasValue(row, presentation.previewColumn)}<span class="record-preview">{value(row, presentation.previewColumn)}</span>{/if}</button>
         {/each}
       </section>
     {/each}
@@ -147,15 +154,21 @@
 {:else}
   <div class:cards={mode !== 'list'} class:record-list={mode === 'list'}>
     {#each rows as row (`${row.sourceAlias}:${row.entityIri}`)}
-      <button class="record-card" class:list-row={mode === 'list'} onclick={() => open(row)}>
-        {#if presentation.imageColumn}
+      {@const scope = messageScopeKey ? row.values[messageScopeKey]?.[0]?.value : undefined}
+      {@const publication = transcriptionIsStatus(messageTypeKey ? row.values[messageTypeKey]?.[0]?.value : undefined, scope)}
+      {@const scopeLabel = transcriptionScopeLabel(scope)}
+      <button class="record-card" class:list-row={mode === 'list'} aria-label={scopeLabel ? `Abrir ${scopeLabel}: ${value(row, presentation.titleColumn)}` : undefined} onclick={() => open(row)}>
+        {#if publication}
+          <span class="material-symbols-outlined publication-icon" aria-hidden="true">amp_stories</span>
+        {:else if presentation.imageColumn}
           {@const src = image(row)}
-          {#if src}<img class:thumbnail={mode === 'gallery'} {src} alt="" />{:else}<span class="image-placeholder" aria-hidden="true">{mode === 'gallery' ? '▧' : initials(row)}</span>{/if}
+          {#if src}<img class:thumbnail={mode === 'gallery'} {src} alt="" />{:else}<span class="image-placeholder" aria-hidden="true">{mode === 'gallery' ? '▧' : initials(row) || '·'}</span>{/if}
         {/if}
-        <span class="record-text"><strong>{value(row, presentation.titleColumn)}</strong>
-          {#if presentation.previewColumn}<span class="record-preview">{value(row, presentation.previewColumn)}</span>{/if}
+        <span class="record-text"><strong>{hasValue(row, presentation.titleColumn) ? value(row, presentation.titleColumn) : 'Registro sem nome'}</strong>
+          {#if publication}<span class="publication-label">Status do WhatsApp</span>{/if}
+          {#if hasValue(row, presentation.previewColumn)}<span class="record-preview">{value(row, presentation.previewColumn)}</span>{/if}
         </span>
-        {#if presentation.timestampColumn}<span class="semantic-metadata">{relativeTime(row)}</span>{/if}
+        {#if relativeTime(row)}<span class="record-time semantic-metadata">{relativeTime(row)}</span>{/if}
       </button>
     {/each}
   </div>
@@ -169,16 +182,62 @@
   .tick-label { color: var(--text-metadata); text-align: end; padding-inline-end: .6rem; }
   .tick-mark { position: relative; border-inline-start: 2px solid var(--color-interactive); margin-inline-start: .5rem; }
   .tick-mark::before { content: ''; position: absolute; width: 8px; height: 8px; border-radius: 50%; background: var(--color-interactive); left: -5px; top: .5rem; }
-  .tick-records, .record-text, .record-group, .record-list { display: flex; flex-direction: column; gap: .4rem; }
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(12rem, 100%), 1fr)); gap: .6rem; }
-  .record-card, .record-group { background: var(--color-surface-3); color: var(--text-primary); border-radius: .4rem; padding: .65rem; text-align: start; }
-  .record-card { display: flex; gap: .5rem; flex-direction: column; cursor: pointer; }
-  .record-card:hover { background: var(--color-surface-4); }
-  .list-row { flex-direction: row; align-items: center; }
-  .record-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-  .record-preview, .record-text strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .record-card img, .image-placeholder { width: 2.5rem; height: 2.5rem; object-fit: cover; border-radius: 50%; }
-  .record-card img.thumbnail { width: 100%; height: 7rem; border-radius: .3rem; object-fit: contain; }
-  .image-placeholder { display: grid; place-items: center; background: var(--color-surface-4); }
+  .tick-records, .record-text, .record-group, .record-list { display: flex; flex-direction: column; gap: var(--spacing-inline-tight); }
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(12rem, 100%), 1fr));
+    gap: var(--spacing-field-group);
+    min-width: 0;
+  }
+  .record-card, .record-group {
+    background: var(--color-surface-3);
+    color: var(--text-primary);
+    border-radius: var(--radius);
+    padding: var(--spacing-control-internal);
+    text-align: start;
+    min-width: 0;
+    box-sizing: border-box;
+  }
+  .record-card { display: flex; gap: var(--spacing-inline-related); flex-direction: column; cursor: pointer; }
+  .record-card:hover { background: var(--color-action-hover-surface); }
+  .record-card:focus-visible { outline: 2px solid var(--color-interactive); outline-offset: -2px; }
+  .record-list { gap: 0; min-width: 0; }
+  .record-card.list-row {
+    flex-direction: row;
+    align-items: center;
+    gap: var(--spacing-field-group);
+    width: 100%;
+    padding: var(--spacing-control-internal) var(--spacing-inline-related);
+    background: transparent;
+    border: 0;
+    border-bottom: 1px solid var(--color-hud-line-subtle);
+    border-radius: 0;
+  }
+  .record-card.list-row:hover, .record-card.list-row:focus-visible {
+    background: var(--color-action-hover-surface);
+  }
+  .publication-label { color: var(--text-accent); font-size: var(--type-label); font-weight: var(--weight-primary-title); }
+  .publication-icon { color: var(--text-accent); display: grid; place-items: center; width: 2.5rem; flex: 0 0 2.5rem; }
+  .record-text { flex: 1 1 0%; min-width: 0; }
+  .record-text strong, .record-preview {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .record-text strong { font-size: var(--type-body-prominent); font-weight: var(--weight-primary-title); line-height: 1.3; }
+  .record-preview { display: block; font-size: var(--type-body); color: var(--text-secondary); line-height: 1.4; }
+  .record-time { flex: 0 0 auto; white-space: nowrap; font-size: var(--type-caption); text-transform: none; }
+  .record-card img, .image-placeholder {
+    width: 2.5rem;
+    height: 2.5rem;
+    flex: 0 0 auto;
+    object-fit: cover;
+    border-radius: 50%;
+  }
+  .record-card img.thumbnail { width: 100%; height: 7rem; border-radius: var(--radius); object-fit: contain; }
+  .image-placeholder { display: grid; place-items: center; background: var(--color-surface-4); color: var(--text-secondary); }
   .record-group { align-self: stretch; flex: 1; min-width: 9rem; }
+  @media (max-width: 480px) {
+    .record-card.list-row { gap: var(--spacing-inline-related); }
+  }
 </style>

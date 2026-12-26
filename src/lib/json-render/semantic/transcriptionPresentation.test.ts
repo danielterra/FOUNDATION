@@ -9,10 +9,21 @@ const {
   transcriptionExtractionStatusMessage,
   transcriptionMediaPresentation,
   transcriptionMediaStatusMessage,
+  transcriptionFileReady,
   transcriptionPayloadPresentation,
   transcriptionAvatarInitials,
   transcriptionIngestionPresentation,
+  transcriptionCountLabel,
+  transcriptionIsStatus,
+  transcriptionScopeLabel,
 } = helpers;
+
+test('resolved attachment is displayable independently of a delayed download status', () => {
+  assert.equal(transcriptionFileReady({ status: 'ready', filePath: '/fixture/image.jpg' }), true);
+  assert.equal(transcriptionFileReady({ status: 'loading', filePath: '/fixture/image.jpg' }), false);
+  assert.equal(transcriptionFileReady({ status: 'ready' }), false);
+  assert.equal(transcriptionFileReady(undefined), false);
+});
 
 test('sender avatar fallback initials stay short and legible', () => {
   assert.equal(transcriptionAvatarInitials('Daniel Borlino de Oliveira'), 'DO');
@@ -65,4 +76,29 @@ test('legacy generic WhatsApp placeholders are replaced with the media type when
   assert.equal(legacyWhatsAppPlaceholderMediaType('[Conteúdo WhatsApp: gif]'), 'gif');
   assert.equal(legacyWhatsAppPlaceholderMediaType('[Conteúdo WhatsApp]'), null);
   assert.equal(legacyWhatsAppPlaceholderMediaType('Mensagem normal'), null);
+});
+
+test('only the explicit WhatsApp status message type identifies a publication', () => {
+  assert.equal(transcriptionIsStatus('status'), true);
+  for (const value of [undefined, '', 'Status', 'extendedTextMessage', 'conversation', 'reply']) {
+    assert.equal(transcriptionIsStatus(value), false);
+  }
+});
+
+test('transcription counts publications separately from messages', () => {
+  assert.equal(transcriptionCountLabel(3, 1), '2 mensagens · 1 publicação de status');
+  assert.equal(transcriptionCountLabel(1, 1), '1 publicação de status');
+  assert.equal(transcriptionCountLabel(1, 0), '1 mensagem');
+});
+
+test('message scope identifies status independently of payload type', () => {
+  for (const type of ['text', 'imageMessage', 'audioMessage', undefined]) {
+    assert.equal(transcriptionIsStatus(type, 'status'), true);
+    for (const scope of ['direct', 'group', 'broadcast']) assert.equal(transcriptionIsStatus(type, scope), false);
+  }
+  assert.equal(transcriptionIsStatus('status', 'direct'), false);
+  assert.equal(transcriptionIsStatus('status'), true);
+  assert.equal(transcriptionScopeLabel('status'), 'Status do WhatsApp');
+  assert.equal(transcriptionScopeLabel('direct'), 'Conversa direta');
+  assert.equal(transcriptionScopeLabel('unknown'), undefined);
 });

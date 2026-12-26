@@ -23,7 +23,7 @@
   import { isTranscriptionAtBottom, resolveIncomingTranscriptionScrollTop } from './transcriptionScroll.js';
   import ArchitectureRelationshipBinding from '#lib/components/widgets/ArchitectureRelationshipBinding.svelte';
   import RecordsPresentation from './RecordsPresentation.svelte';
-  import { legacyWhatsAppPlaceholderMediaType, transcriptionAvatarInitials, transcriptionExtractionStatusMessage, transcriptionIngestionPresentation, transcriptionMediaPresentation, transcriptionMediaStatusMessage, transcriptionPayloadHasMedia, transcriptionPayloadPresentation } from './transcriptionPresentation';
+  import { legacyWhatsAppPlaceholderMediaType, transcriptionAvatarInitials, transcriptionExtractionStatusMessage, transcriptionFileReady, transcriptionIngestionPresentation, transcriptionIsStatus, transcriptionScopeLabel, transcriptionCountLabel, transcriptionMediaPresentation, transcriptionMediaStatusMessage, transcriptionPayloadHasMedia, transcriptionPayloadPresentation } from './transcriptionPresentation';
 
   type Candidate = { value: string; title: string; description?: string; disabled?: boolean; comparison?: Record<string, string> };
   type Fact = { label: string; value: string; unit?: string };
@@ -92,6 +92,18 @@
   let informationColumns = $derived(Number((props.layout as { columns?: unknown } | undefined)?.columns ?? 1));
   let informationPrimaryChildSpans = $derived(componentType === 'Information' && shouldSpanPrimaryInformationChild(componentContractVersion));
   let informationContractBase = $derived(componentType === 'Information' && (componentContractVersion === 0 || componentContractVersion === 7));
+  let hasInformationHeader = $derived(Boolean(props.title || props.role || props.status || props.summary));
+  let singleMetric = $derived.by(() => {
+    const item = relationshipsPage?.items[0];
+    return relationshipsPage?.items.length === 1 && item && !item.isObjectProperty &&
+      /^(?:xsd:|http:\/\/www[.]w3[.]org\/2001\/XMLSchema#)(?:integer|int|long|decimal|double|float|nonNegativeInteger)$/.test(item.datatype ?? '');
+  });
+  let redundantFactLabel = $derived.by(() => {
+    if (factsPage?.items.length !== 1) return false;
+    const title = String(props.title ?? '').trim().toLowerCase();
+    const label = factsPage.propertyLabel.trim().toLowerCase();
+    return title === label || (title === 'resumo' && label === 'descrição' && factsPage.propertyIri === 'rdfs:comment');
+  });
   let informationSummaryIsVisible = $derived(informationSummaryVisible(componentContractVersion, props.summary, props.title));
   let boundFactLabelIsVisible = $derived(informationFactLabelVisible(componentContractVersion, factsPage?.items.length ?? 0));
   let distributionProjectionBindings = $derived((props.__ontologyProjectionBindings as Record<string, Record<string, string>> | undefined) ?? {});
@@ -102,6 +114,17 @@
   let recordsPresentation = $derived((props.presentation ?? {}) as {
     mode?: 'table' | 'list' | 'grid' | 'kanban' | 'timeline' | 'gallery';
     titleColumn?: string; previewColumn?: string; timestampColumn?: string; groupColumn?: string; imageColumn?: string;
+  });
+  let messageTypeKey = $derived.by(() => {
+    const binding = props.__ontologyRecordsBinding as { sources?: Array<{ relatedRecords?: Array<{ fields: Record<string, string> }> }> } | undefined;
+    const related = binding?.sources?.flatMap(source => source.relatedRecords ?? []) ?? [];
+    return related.flatMap(source => Object.entries(source.fields)).find(([, iri]) => iri === 'foundation:messageType')?.[0];
+  });
+  let messageScopeKey = $derived.by(() => {
+    const binding = props.__ontologyRecordsBinding as { sources?: Array<{ fields?: Record<string, string>; relatedRecords?: Array<{ fields: Record<string, string> }> }> } | undefined;
+    const sources = binding?.sources ?? [];
+    return sources.flatMap(source => [source.fields ?? {}, ...(source.relatedRecords ?? []).map(related => related.fields)])
+      .flatMap(fields => Object.entries(fields)).find(([, iri]) => iri === 'foundation:messageScope')?.[0];
   });
   let recordsMode = $derived(recordsPresentation.mode ?? 'table');
   let transcriptionSenderColumn = $derived(String(props.senderColumn ?? ''));
@@ -118,9 +141,11 @@
   let transcriptionMessageStatusColumn = $derived(String(props.messageStatusColumn ?? ''));
   let transcriptionIngestionStatus = $derived(props.ingestionStatus as { sourceAlias: string; field: string } | undefined);
   let transcriptionInitialWindow = $derived(props.initialWindow === 'earliest' ? 'earliest' : 'latest');
-  let informationChildSpanStyle = $derived((Array.isArray((props.layout as { childSpans?: unknown } | undefined)?.childSpans)
-    ? (props.layout as { childSpans: number[] }).childSpans
-    : []).map((span, index) => `--information-child-span-${index + 1}: ${span}`).join(';'));
+  let informationChildSpanStyle = $derived.by(() => {
+    const spans = (props.layout as { childSpans?: number[] } | undefined)?.childSpans;
+    // CSS custom properties inherit. Each nested grid must own all 12 supported slots.
+    return Array.from({ length: 12 }, (_, i) => `--information-child-span-${i + 1}: ${spans?.[i] ?? 1}`).join(';');
+  });
   let transcriptionScrollContainer = $state<HTMLDivElement | undefined>(undefined);
   let initialTranscriptionPositioned = false;
   let pendingTranscriptionAnchor: { entityIri: string; offset: number; scrollTop: number; scrollHeight: number; rowCount: number } | null = null;
@@ -348,9 +373,20 @@
       console.error('Não foi possível abrir o anexo da conversa:', error);
     }
   }
+  let recordsFilterOpen = $state(false);
+  let recordsFilterField: HTMLSelectElement | undefined = $state();
   let recordsFilterColumn = $state('');
   let recordsFilterValue = $state('');
   let recordsFilterOperator = $state('contains');
+  $effect(() => {
+    if (componentType !== 'Records') return;
+    const filter = recordsPage?.criteria.filters[0];
+    if (!filter) return;
+    recordsFilterOpen = true;
+    recordsFilterColumn = filter.columnId;
+    recordsFilterOperator = filter.operator;
+    recordsFilterValue = filter.value;
+  });
   let relativeNow = $state(Date.now());
   onMount(() => {
     const timer = setInterval(() => relativeNow = Date.now(), 60_000);
@@ -459,6 +495,19 @@
     return 'Pode ser desfeita';
   }
 
+  function toggleRecordsFilter() {
+    if (recordsPage?.criteria.filters.length) {
+      recordsFilterOpen = true;
+      recordsFilterField?.focus();
+      return;
+    }
+    recordsFilterOpen = !recordsFilterOpen;
+  }
+
+  function recordsOperatorLabel(operator: string) {
+    return ({ contains: 'Contém', equals: 'Igual a', gt: 'Maior que', gte: 'Maior ou igual a', lt: 'Menor que', lte: 'Menor ou igual a' } as Record<string, string>)[operator] ?? operator;
+  }
+
   function submitRecordsFilter() {
     if (!recordsElementId || !recordsPage || !recordsFilterColumn || !recordsFilterValue.trim()) return;
     entityBindingContext?.loadRecords(recordsElementId, {
@@ -470,6 +519,9 @@
   function clearRecordsFilter() {
     if (!recordsElementId || !recordsPage) return;
     recordsFilterValue = '';
+    recordsFilterColumn = '';
+    recordsFilterOperator = 'contains';
+    recordsFilterOpen = false;
     entityBindingContext?.loadRecords(recordsElementId, { filters: [], sort: recordsPage.criteria.sort });
   }
 
@@ -488,12 +540,6 @@
     entityBindingContext?.openEntity(entityIri);
   }
 
-  function openRecordFromRowKeyboard(event: KeyboardEvent, entityIri: string) {
-    if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return;
-    event.preventDefault();
-    entityBindingContext?.openEntity(entityIri);
-  }
-
   function openTranscriptionFromMessage(event: MouseEvent, entityIri: string) {
     if (isNestedEntityAction(event.target)) return;
     entityBindingContext?.openEntity(entityIri);
@@ -509,6 +555,11 @@
     const item = row.values[column.id]?.[0];
     if (!item) return '—';
     if (item.isObjectProperty) return item.valueLabel ?? item.value;
+    if (column.id === messageScopeKey) return transcriptionScopeLabel(item.value) ?? item.value;
+    if (item.datatype === 'xsd:boolean' || item.datatype === 'http://www.w3.org/2001/XMLSchema#boolean') {
+      if (item.value === 'true' || item.value === '1') return 'Sim';
+      if (item.value === 'false' || item.value === '0') return 'Não';
+    }
     if (column.valueType === 'currency' || column.valueType === 'number' || column.valueType === 'percentage') {
       const number = Number(item.value);
       if (Number.isFinite(number)) {
@@ -606,7 +657,7 @@
     {#if props.reversibility}<p class="supporting-text">{reversibilityLabel(props.reversibility)}</p>{/if}
   </section>
 {:else if componentType === 'ValueEntry'}
-  <section class="semantic-block value-entry">
+  <section class={['semantic-block value-entry', { 'numeric-value': ['number', 'currency', 'percentage'].includes(String(props.valueType)) }]}>
     <label class="field-label" class:visually-hidden={props.labelVisible === false} for={hasLabelableValueControl ? semanticDomIds.value : undefined} id={semanticDomIds.valueLabel}>{props.label}{#if props.required}<span aria-hidden="true"> ·</span>{/if}</label>
     {#if props.description}<p class="supporting-text" id={semanticDomIds.valueDescription}>{props.description}</p>{/if}
     {#if valuePage}
@@ -842,7 +893,10 @@
     </Button>
   </section>
 {:else if componentType === 'Information'}
-  <section class="semantic-block information-block" class:first-child-spans={informationPrimaryChildSpans} class:contract-base={informationContractBase} aria-labelledby={semanticDomIds.informationTitle}>
+  {@const supplemental = props.priority === 'supplemental' && Boolean(props.title) && Boolean(props.__hasContent)}
+  {#snippet informationBody()}
+  <section class="semantic-block information-block" class:first-child-spans={informationPrimaryChildSpans} class:contract-base={informationContractBase} aria-labelledby={props.title ? semanticDomIds.informationTitle : undefined}>
+    {#if hasInformationHeader && !supplemental}
     <header class="semantic-heading">
       <div>
         {#if props.role}<p class="eyebrow">{props.role}</p>{/if}
@@ -873,10 +927,11 @@
       </div>
       {#if props.status}<span class="status-indicator"><span aria-hidden="true" class="material-symbols-outlined">{statusIcon(props.urgency)}</span>{props.status}</span>{/if}
     </header>
+    {/if}
     {#if !ontologyBindings.facts && Array.isArray(props.facts) && props.facts.length}
       <dl class="fact-list">
         {#each props.facts as fact (fact.label)}
-          <div class="fact fact-labeled"><dt>{fact.label}</dt><dd>{fact.value}{#if fact.unit}<span>{fact.unit}</span>{/if}</dd></div>
+          <div class={['fact fact-labeled', { 'single-literal': props.facts.length === 1 && !fact.unit }]}><dt>{fact.label}</dt><dd>{fact.value}{#if fact.unit}<span>{fact.unit}</span>{/if}</dd></div>
         {/each}
       </dl>
     {:else if ontologyBindings.facts && factsPage}
@@ -885,14 +940,21 @@
       {:else if factsPage.items.length}
         <dl class="fact-list">
           {#each factsPage.items as item, index (`${item.value}:${index}`)}
-            <div class="fact" class:fact-labeled={boundFactLabelIsVisible}>{#if boundFactLabelIsVisible}<dt>{factsPage.propertyLabel}</dt>{/if}<dd>
+            <div class={['fact', {
+              'fact-labeled': boundFactLabelIsVisible,
+              'single-literal': factsPage.items.length === 1 && !item.isObjectProperty && !factsPage.unitLabel,
+            }]}>
+              {#if boundFactLabelIsVisible}
+                <dt class={{ 'visually-hidden': redundantFactLabel }}>{factsPage.propertyLabel}</dt>
+              {/if}
+              <dd>
               {#if item.isObjectProperty && item.valueEntityKind}<OntologyEntityReferenceChip kind={item.valueEntityKind} label={item.valueLabel ?? item.value} icon={item.valueIcon} entityIri={item.value} onopen={(iri) => entityBindingContext?.openEntity(iri)} />{:else}{@render boundText(item)}{/if}
             </dd></div>
           {/each}
         </dl>
         {#if factsPage.error}<p class="binding-error" role="alert">{factsPage.error}</p>{/if}
         {#if factsPage.hasMore}<Button variant="outline" size="sm" disabled={factsPage.loadingMore} onclick={() => entityBindingContext?.loadMore(factsPage.propertyIri)}><span class="material-symbols-outlined" aria-hidden="true">expand_more</span>{factsPage.loadingMore ? 'Carregando…' : 'Mostrar mais'}</Button>{/if}
-      {:else}<p class="supporting-text">Sem valor registrado.</p>{/if}
+      {:else if !props.__hasContent && !ontologyBindings.relationships}<p class="supporting-text">Sem valor registrado.</p>{/if}
     {/if}
     {#if !ontologyBindings.relationships && Array.isArray(props.relationships) && props.relationships.length}
       <dl class="relationship-list">
@@ -903,15 +965,27 @@
     {:else if ontologyBindings.relationships && relationshipsPage}
       {#if relationshipsPage.loading && !relationshipsPage.items.length}<p class="supporting-text" role="status">Carregando {relationshipsPage.propertyLabel}…</p>
       {:else if relationshipsPage.error && !relationshipsPage.items.length}<div class="binding-error" role="alert"><span>{relationshipsPage.error}</span><Button variant="outline" size="sm" onclick={() => entityBindingContext?.retry(relationshipsPage.propertyIri)}>Tentar novamente</Button></div>
-      {:else if relationshipsPage.items.length}<div class="bound-value-list">{#each relationshipsPage.items as item, index (`${item.value}:${index}`)}{#if item.isObjectProperty && item.valueEntityKind}<OntologyEntityReferenceChip kind={item.valueEntityKind} label={item.valueLabel ?? item.value} icon={item.valueIcon} entityIri={item.value} onopen={(iri) => entityBindingContext?.openEntity(iri)} />{:else}{@render boundText(item)}{/if}{/each}</div>{#if relationshipsPage.error}<p class="binding-error" role="alert">{relationshipsPage.error}</p>{/if}{#if relationshipsPage.hasMore}<Button variant="outline" size="sm" disabled={relationshipsPage.loadingMore} onclick={() => entityBindingContext?.loadMore(relationshipsPage.propertyIri)}><span class="material-symbols-outlined" aria-hidden="true">expand_more</span>{relationshipsPage.loadingMore ? 'Carregando…' : 'Mostrar mais'}</Button>{/if}
-      {:else}<p class="supporting-text">Sem valor registrado.</p>{/if}
+      {:else if relationshipsPage.items.length}<div class={['bound-value-list', { 'metric-value': singleMetric }]}>{#each relationshipsPage.items as item, index (`${item.value}:${index}`)}{#if item.isObjectProperty && item.valueEntityKind}<OntologyEntityReferenceChip kind={item.valueEntityKind} label={item.valueLabel ?? item.value} icon={item.valueIcon} entityIri={item.value} onopen={(iri) => entityBindingContext?.openEntity(iri)} />{:else}{@render boundText(item)}{/if}{/each}</div>{#if relationshipsPage.error}<p class="binding-error" role="alert">{relationshipsPage.error}</p>{/if}{#if relationshipsPage.hasMore}<Button variant="outline" size="sm" disabled={relationshipsPage.loadingMore} onclick={() => entityBindingContext?.loadMore(relationshipsPage.propertyIri)}><span class="material-symbols-outlined" aria-hidden="true">expand_more</span>{relationshipsPage.loadingMore ? 'Carregando…' : 'Mostrar mais'}</Button>{/if}
+      {:else if !(factsPage?.items.length || (Array.isArray(props.facts) && props.facts.length) || props.__hasContent)}<p class="supporting-text">Nenhum item.</p>{/if}
     {/if}
-    {#if supportsDefaultSlot && children}
+    {#if supportsDefaultSlot && children && props.__hasContent}
     <div class="semantic-children" data-layout-columns={informationColumns} style={`--information-columns: ${informationColumns}; ${informationChildSpanStyle}`}>
       {@render children()}
     </div>
     {/if}
   </section>
+  {/snippet}
+  {#if supplemental}
+    <details class="supplemental-info">
+      <summary id={semanticDomIds.informationTitle}>
+        <span>{props.title}</span>
+        <span class="material-symbols-outlined disclosure-icon" aria-hidden="true">expand_more</span>
+      </summary>
+      {@render informationBody()}
+    </details>
+  {:else}
+    {@render informationBody()}
+  {/if}
 {:else if componentType === 'Details'}
   <details class="semantic-block detail-block" open={Boolean(props.initiallyExpanded)}>
     <summary>
@@ -1063,34 +1137,49 @@
 {:else if componentType === 'Records'}
   <section class="semantic-block records-block" aria-labelledby={semanticDomIds.recordsTitle} aria-busy={recordsPage?.loading ?? true}>
     <header class="comparison-heading">
-      <div><h2 id={semanticDomIds.recordsTitle}>{props.title}</h2></div>
-      <span class="material-symbols-outlined semantic-icon" aria-hidden="true">table_view</span>
+      <div><h2 class={{ 'visually-hidden': Boolean(props.__titleInHeader) }} id={semanticDomIds.recordsTitle}>{props.title}</h2></div>
+      {#if recordsPage && recordsColumns.some(column => column.filterOperators?.length)}
+        <Button type="button" variant="ghost" size="sm" aria-expanded={recordsFilterOpen || Boolean(recordsPage.criteria.filters.length)} aria-controls={`${semanticDomIds.recordsFilterColumn}-panel`} onclick={toggleRecordsFilter}>
+          <span class="material-symbols-outlined" aria-hidden="true">filter_alt</span>Filtrar
+          {#if recordsPage.criteria.filters.length}<span class="records-filter-count" aria-label="Filtros ativos">{recordsPage.criteria.filters.length}</span>{/if}
+        </Button>
+      {/if}
     </header>
     {#if recordsPage}
-      <form class="records-filters" onsubmit={(event) => { event.preventDefault(); submitRecordsFilter(); }}>
-        <label class="visually-hidden" for={semanticDomIds.recordsFilterColumn}>Campo para filtrar</label>
-        <select id={semanticDomIds.recordsFilterColumn} class="semantic-input" bind:value={recordsFilterColumn} onchange={(event) => {
-          recordsFilterColumn = event.currentTarget.value;
-          recordsFilterOperator = recordsColumns.find((column) => column.id === recordsFilterColumn)?.filterOperators?.[0] ?? 'equals';
-        }}>
-          <option value="">Filtrar por campo</option>
-          {#each recordsColumns.filter((column) => column.filterOperators?.length) as column (column.id)}
-            <option value={column.id}>{column.label}</option>
-          {/each}
-        </select>
-        <label class="visually-hidden" for={semanticDomIds.recordsFilterValue}>Valor do filtro</label>
-        <input id={semanticDomIds.recordsFilterValue} class="semantic-input" type={recordsColumns.find((column) => column.id === recordsFilterColumn)?.valueType === 'date' ? 'date' : ['number', 'currency', 'percentage'].includes(recordsColumns.find((column) => column.id === recordsFilterColumn)?.valueType ?? '') ? 'number' : 'search'} bind:value={recordsFilterValue} placeholder="Valor para filtrar" />
-        {#if recordsFilterColumn}
-          <label class="visually-hidden" for={semanticDomIds.recordsFilterOperator}>Tipo de filtro</label>
-          <select id={semanticDomIds.recordsFilterOperator} class="semantic-input" bind:value={recordsFilterOperator}>
-            {#each recordsColumns.find((column) => column.id === recordsFilterColumn)?.filterOperators ?? [] as operator (operator)}
-              <option value={operator}>{operator === 'contains' ? 'Contém' : operator === 'equals' ? 'Igual a' : operator}</option>
-            {/each}
-          </select>
+      <div id={`${semanticDomIds.recordsFilterColumn}-panel`} hidden={!recordsFilterOpen && !recordsPage.criteria.filters.length}>
+        {#if recordsFilterOpen || recordsPage.criteria.filters.length}
+          <form class="records-filters" onsubmit={(event) => { event.preventDefault(); submitRecordsFilter(); }}>
+            <label>Campo
+              <select bind:this={recordsFilterField} id={semanticDomIds.recordsFilterColumn} class="semantic-input" bind:value={recordsFilterColumn} required onchange={(event) => {
+                recordsFilterColumn = event.currentTarget.value;
+                recordsFilterValue = '';
+                recordsFilterOperator = recordsColumns.find((column) => column.id === recordsFilterColumn)?.filterOperators?.[0] ?? 'equals';
+              }}>
+                <option value="">Selecione um campo</option>
+                {#each recordsColumns.filter((column) => column.filterOperators?.length) as column (column.id)}
+                  <option value={column.id}>{column.label}</option>
+                {/each}
+              </select>
+            </label>
+            {#if recordsFilterColumn}
+              <label>Condição
+                <select id={semanticDomIds.recordsFilterOperator} class="semantic-input" bind:value={recordsFilterOperator}>
+                  {#each recordsColumns.find((column) => column.id === recordsFilterColumn)?.filterOperators ?? [] as operator (operator)}
+                    <option value={operator}>{recordsOperatorLabel(operator)}</option>
+                  {/each}
+                </select>
+              </label>
+              <label>Valor
+                <input id={semanticDomIds.recordsFilterValue} class="semantic-input" type={recordsColumns.find((column) => column.id === recordsFilterColumn)?.valueType === 'date' ? 'date' : ['number', 'currency', 'percentage'].includes(recordsColumns.find((column) => column.id === recordsFilterColumn)?.valueType ?? '') ? 'number' : 'search'} value={recordsFilterValue} oninput={(event) => recordsFilterValue = event.currentTarget.value} required />
+              </label>
+            {/if}
+            <div class="records-filter-actions">
+              <Button type="submit" variant="outline" size="sm" disabled={!recordsFilterColumn || !recordsFilterValue.trim() || (recordsPage.loading && !recordsPage.rows.length)}><span class="material-symbols-outlined" aria-hidden="true">filter_alt</span>Aplicar filtro</Button>
+              {#if recordsPage.criteria.filters.length}<Button type="button" variant="ghost" size="sm" onclick={clearRecordsFilter}><span class="material-symbols-outlined" aria-hidden="true">filter_alt_off</span>Limpar filtro</Button>{/if}
+            </div>
+          </form>
         {/if}
-        <Button type="submit" variant="outline" size="sm" disabled={!recordsFilterColumn || !recordsFilterValue.trim()}><span class="material-symbols-outlined" aria-hidden="true">search</span>Filtrar</Button>
-        {#if recordsPage.criteria.filters.length}<Button type="button" variant="ghost" size="sm" onclick={clearRecordsFilter}><span class="material-symbols-outlined" aria-hidden="true">filter_alt_off</span>Limpar</Button>{/if}
-      </form>
+      </div>
       {#if recordsPage.loading && !recordsPage.rows.length}
         <p class="supporting-text" role="status">Carregando registros…</p>
       {:else if recordsPage.error && !recordsPage.rows.length}
@@ -1100,6 +1189,8 @@
           <RecordsPresentation
             mode={recordsMode}
             presentation={recordsPresentation}
+            messageTypeKey={messageTypeKey}
+            messageScopeKey={messageScopeKey}
             columns={recordsColumns}
             rows={recordsPage.rows}
             {entityBindingContext}
@@ -1108,32 +1199,29 @@
             elementId={recordsElementId}
           />
         {:else}
-        <div class="records-table-scroll">
+        <div class="records-table-scroll" role="region" aria-label={`Tabela de ${props.title}`} tabindex="0">
           <table class="records-table">
             <thead><tr>
               {#each recordsColumns as column (column.id)}
-                <th scope="col" data-column-type={column.valueType}>
+                <th scope="col" data-column-type={column.valueType} aria-sort={column.sortable ? (recordsPage.criteria.sort.columnId === column.id ? (recordsPage.criteria.sort.direction === 'asc' ? 'ascending' : 'descending') : 'none') : undefined}>
                   {#if column.sortable}<button type="button" class="records-sort" aria-label="Ordenar por {column.label}" onclick={() => sortRecords(column.id)}>{column.label}<span class="material-symbols-outlined" aria-hidden="true">{recordsPage.criteria.sort.columnId === column.id ? (recordsPage.criteria.sort.direction === 'asc' ? 'arrow_upward' : 'arrow_downward') : 'unfold_more'}</span></button>
                   {:else}{column.label}{/if}
                 </th>
               {/each}
               {#if recordsPage.sources.length > 1}<th scope="col">Tipo</th>{/if}
+              <th scope="col"><span class="visually-hidden">Ações</span></th>
             </tr></thead>
             <tbody>
               {#each recordsPage.rows as row (`${row.sourceAlias}:${row.entityIri}`)}
                 {@const rowLabel = recordsColumns.length ? recordCell(row, recordsColumns[0]) : 'registro'}
-                <!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_no_noninteractive_tabindex -->
-                <tr
-                  class="records-row"
-                  tabindex="0"
-                  aria-label="Abrir registro: {rowLabel}"
-                  onclick={(event) => openRecordFromRow(event, row.entityIri)}
-                  onkeydown={(event) => openRecordFromRowKeyboard(event, row.entityIri)}
-                >
+                <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+                <tr class="records-row" onclick={(event) => openRecordFromRow(event, row.entityIri)}>
                   {#each recordsColumns as column (column.id)}
                     {@const cellItem = row.values[column.id]?.[0]}
                     <td data-column-type={column.valueType}>
-                      {#if cellItem?.isObjectProperty}
+                      {#if column.id === messageScopeKey && cellItem?.value === 'status'}
+                        <strong>Status do WhatsApp</strong>
+                      {:else if cellItem?.isObjectProperty}
                         <OntologyEntityReferenceChip kind={cellItem.valueEntityKind ?? 'individual'} label={cellItem.valueLabel ?? cellItem.value} icon={cellItem.valueIcon} entityIri={cellItem.value} onopen={(iri) => entityBindingContext?.openEntity(iri)} />
                       {:else if cellItem && (column.valueType === 'date' || column.valueType === 'date_time')}
                         {@const date = dateValue(cellItem.value, column.valueType)}
@@ -1142,14 +1230,16 @@
                     </td>
                   {/each}
                   {#if recordsPage.sources.length > 1}<td><span class="records-source">{recordsPage.sources.find((source) => source.alias === row.sourceAlias)?.label ?? row.sourceAlias}</span></td>{/if}
+                  <td class="records-row-action"><Button type="button" variant="ghost" size="sm" aria-label={`Abrir registro: ${rowLabel}`} onclick={() => entityBindingContext?.openEntity(row.entityIri)}><span class="material-symbols-outlined" aria-hidden="true">open_in_new</span></Button></td>
                 </tr>
               {/each}
             </tbody>
           </table>
         </div>
         {/if}
+        {#if recordsPage.error}<div class="binding-error" role="alert"><span>{recordsPage.error}</span><Button variant="outline" size="sm" onclick={() => entityBindingContext?.retryRecords(recordsElementId)}>Tentar novamente</Button></div>{/if}
         <footer class="records-pagination" aria-live="polite">
-          <span class="semantic-metadata">{recordsPage.rows.length} de {recordsPage.pageInfo.totalCount} registros{#if recordsPage.loading} · atualizando{/if}</span>
+          <span class="semantic-metadata">{recordsPage.rows.length} de {recordsPage.pageInfo.totalCount} {recordsPage.pageInfo.totalCount === 1 ? 'registro' : 'registros'}{#if recordsPage.loading} · atualizando{/if}</span>
           {#if recordsPage.pageInfo.hasMore}<Button variant="outline" size="sm" disabled={recordsPage.loading} onclick={() => entityBindingContext?.loadRecords(recordsElementId, recordsPage.criteria, recordsPage.pageInfo.nextCursor)}><span class="material-symbols-outlined" aria-hidden="true">{recordsPage.loading ? 'progress_activity' : 'expand_more'}</span>Carregar próxima página</Button>{/if}
         </footer>
       {:else}
@@ -1160,22 +1250,25 @@
     {/if}
   </section>
 {:else if componentType === 'Transcription'}
-  <section class="semantic-block transcription-block" aria-label={String(props.title || 'Mensagens da conversa')} aria-busy={recordsPage?.loading ?? true}>
-    {#if recordsPage?.loading && !recordsPage.rows.length}
-      <p class="supporting-text" role="status">Carregando mensagens…</p>
+  {@const publications = (transcriptionPayloadTypeColumn || messageScopeKey) ? recordsPage?.rows.filter(row => transcriptionIsStatus(row.values[transcriptionPayloadTypeColumn]?.[0]?.value, row.values[messageScopeKey ?? '']?.[0]?.value)).length ?? 0 : 0}
+  {@const historyTitle = publications ? (publications === recordsPage?.rows.length ? 'Publicações de status' : 'Mensagens e status') : String(props.title || 'Mensagens')}
+  <section class="semantic-block transcription-block" aria-label={historyTitle} aria-busy={recordsPage?.loading ?? true}>
+    <h2>{historyTitle}</h2>
+    {#if !recordsPage || (recordsPage.loading && !recordsPage.rows.length)}
+      <p class="supporting-text" role="status">Carregando histórico…</p>
     {:else if recordsPage?.error && !recordsPage.rows.length}
       <div class="binding-error" role="alert"><span>{recordsPage.error}</span><Button variant="outline" size="sm" onclick={() => entityBindingContext?.retryRecords(recordsElementId)}>Tentar novamente</Button></div>
     {:else if recordsPage?.rows.length}
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-      <div class="transcription-scroll" data-canvas-scroll-region bind:this={transcriptionScrollContainer} onscroll={handleTranscriptionScroll} tabindex="0" role="region" aria-label={String(props.title || 'Mensagens da conversa')}>
+      <div class="transcription-scroll" data-canvas-scroll-region bind:this={transcriptionScrollContainer} onscroll={handleTranscriptionScroll} tabindex="0" role="region" aria-label={historyTitle}>
         {#if recordsPage.pageInfo.hasMore || recordsPage.loading || recordsPage.error}
           <p class="transcription-page-status semantic-metadata" role={recordsPage.error ? 'alert' : 'status'} aria-live="polite">
-            {#if recordsPage.loading}<span class="material-symbols-outlined" aria-hidden="true">progress_activity</span>{transcriptionInitialWindow === 'latest' ? 'Carregando mensagens anteriores…' : 'Carregando próximas mensagens…'}
+            {#if recordsPage.loading}<span class="material-symbols-outlined" aria-hidden="true">progress_activity</span>{transcriptionInitialWindow === 'latest' ? 'Carregando histórico anterior…' : 'Carregando mais itens…'}
             {:else if recordsPage.error}{recordsPage.error}
-            {:else}<span class="material-symbols-outlined" aria-hidden="true">{transcriptionInitialWindow === 'latest' ? 'expand_less' : 'expand_more'}</span>{transcriptionInitialWindow === 'latest' ? 'Role para cima para ver mensagens anteriores' : 'Role para baixo para ver próximas mensagens'}{/if}
+            {:else}<span class="material-symbols-outlined" aria-hidden="true">{transcriptionInitialWindow === 'latest' ? 'expand_less' : 'expand_more'}</span>{transcriptionInitialWindow === 'latest' ? 'Role para cima para ver mais' : 'Role para baixo para ver mais'}{/if}
           </p>
         {/if}
-      <ol class="transcription-list" aria-label={String(props.title || 'Mensagens da conversa')}>
+      <ol class="transcription-list" aria-label={historyTitle}>
         {#each recordsPage.rows as row, index (`${row.sourceAlias}:${row.entityIri}`)}
           {@const sender = row.values[transcriptionSenderColumn]?.[0]}
           {@const previousSender = index > 0 ? recordsPage.rows[index - 1].values[transcriptionSenderColumn]?.[0] : undefined}
@@ -1190,6 +1283,8 @@
           {@const mediaStatus = transcriptionMediaStatusColumn ? row.values[transcriptionMediaStatusColumn]?.[0]?.value : undefined}
           {@const extractionStatus = transcriptionExtractionStatusColumn ? row.values[transcriptionExtractionStatusColumn]?.[0]?.value : undefined}
           {@const payloadType = transcriptionPayloadTypeColumn ? row.values[transcriptionPayloadTypeColumn]?.[0]?.value : undefined}
+          {@const isPublication = transcriptionIsStatus(payloadType, row.values[messageScopeKey ?? '']?.[0]?.value)}
+          {@const previousIsPublication = index > 0 && transcriptionIsStatus(recordsPage.rows[index - 1].values[transcriptionPayloadTypeColumn]?.[0]?.value, recordsPage.rows[index - 1].values[messageScopeKey ?? '']?.[0]?.value)}
           {@const groupMember = sender?.isObjectProperty ? entityBindingContext?.getGroupMemberName?.(sender.value) : undefined}
           {@const senderName = groupMember?.state === 'resolved' && groupMember.label ? groupMember.label : sender?.valueLabel ?? (sender?.isObjectProperty ? 'Remetente não identificado' : sender?.value) ?? 'Remetente não identificado'}
           {@const senderAvatarState = sender?.isObjectProperty ? entityBindingContext?.getEntityAvatar(sender.value) : undefined}
@@ -1199,9 +1294,9 @@
           {@const ingestionStatusValue = transcriptionIngestionStatus ? row.relatedRecords?.[transcriptionIngestionStatus.sourceAlias]?.[transcriptionIngestionStatus.field]?.[0]?.value : undefined}
           {@const ingestionPresentation = transcriptionIngestionPresentation(ingestionStatusValue)}
           {@const messageStatusIri = transcriptionMessageStatusColumn ? row.values[transcriptionMessageStatusColumn]?.[0]?.value : undefined}
-          {@const deliveryPresentation = isThisUserSender(sender) ? transcriptionDeliveryPresentation(messageStatusIri) : null}
+          {@const deliveryPresentation = !isPublication && isThisUserSender(sender) ? transcriptionDeliveryPresentation(messageStatusIri) : null}
           {@const isOutgoing = isThisUserSender(sender)}
-          {@const groupedWithPrevious = !isOutgoing && sameTranscriptionSender(previousSender, sender)}
+          {@const groupedWithPrevious = !isPublication && !previousIsPublication && !isOutgoing && sameTranscriptionSender(previousSender, sender)}
           {@const contentText = content && !content.isObjectProperty ? content.value : ''}
           {@const contentIsPlaceholder = /^\[?conteúdo(?:\s+de)?\s+whatsapp(?::[^\]]*)?\]?$/i.test(contentText.trim()) || /^\[?mensagem\s+(?:de\s+)?whatsapp\]?$/i.test(contentText.trim())}
           {@const legacyMediaType = contentIsPlaceholder ? legacyWhatsAppPlaceholderMediaType(contentText) : null}
@@ -1213,7 +1308,7 @@
           {@const temporaryState = temporaryPreview?.iri === row.entityIri ? temporaryPreview.state : null}
           {@const extractionMessage = temporaryState === 'available' || temporaryState === 'unavailable' ? null : transcriptionExtractionStatusMessage(extractionStatus)}
           {@const mediaStatusMessage = transcriptionMediaStatusMessage(mediaStatus, displayPresentation?.label ?? 'mídia')}
-          <li use:observeTranscriptionMember={{ iri: sender?.isObjectProperty && !isOutgoing ? sender.value : '', groupIri: entityBindingContext?.getGroupConversationIri?.() ?? '' }} class="transcription-message-row" class:outgoing={isOutgoing} class:grouped={groupedWithPrevious || inSameGroup} data-message-iri={row.entityIri}>
+          <li use:observeTranscriptionMember={{ iri: sender?.isObjectProperty && !isOutgoing ? sender.value : '', groupIri: entityBindingContext?.getGroupConversationIri?.() ?? '' }} class="transcription-message-row" class:outgoing={isOutgoing && !isPublication} class:publication={isPublication} class:grouped={!isPublication && (groupedWithPrevious || inSameGroup)} data-message-iri={row.entityIri}>
             <div class="transcription-avatar" role="img" aria-label={`Foto de perfil de ${senderName}`} title={senderName}>
               {#if senderAvatarUrl}<img src={senderAvatarUrl} alt={senderName} />
               {:else if senderAvatarInitials}<span aria-hidden="true">{senderAvatarInitials}</span>
@@ -1221,14 +1316,19 @@
             </div>
             <!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_no_noninteractive_tabindex -->
             <article
-              class="transcription-message hover-corners"
-              class:outgoing={isOutgoing}
-              aria-label="Abrir mensagem {isOutgoing ? 'enviada' : `de ${senderName}`}"
+              class={isPublication ? 'transcription-message transcription-publication' : 'transcription-message hover-corners'}
+              class:outgoing={isOutgoing && !isPublication}
+              aria-label={isPublication ? `Abrir status do WhatsApp de ${senderName}` : `Abrir mensagem ${isOutgoing ? 'enviada' : `de ${senderName}`}${transcriptionScopeLabel(row.values[messageScopeKey ?? '']?.[0]?.value) ? `, ${transcriptionScopeLabel(row.values[messageScopeKey ?? '']?.[0]?.value)}` : ''}`}
               tabindex="0"
               onclick={(event) => openTranscriptionFromMessage(event, row.entityIri)}
               onkeydown={(event) => openTranscriptionFromMessageKeyboard(event, row.entityIri)}
             >
-              {#if !isOutgoing && !groupedWithPrevious}<span class="transcription-sender">{senderName}{#if groupMember?.state === 'ambiguous'} <span class="semantic-metadata">NOME NO GRUPO AMBÍGUO</span>{:else if groupMember?.state === 'error'} <span class="semantic-metadata">NOME NO GRUPO INDISPONÍVEL</span>{/if}</span>{/if}
+              {#if isPublication}
+                <header class="transcription-publication-header">
+                  <span class="transcription-publication-type"><span class="material-symbols-outlined" aria-hidden="true">new_releases</span>Status do WhatsApp</span>
+                  <span class="transcription-sender">{senderName}</span>
+                </header>
+              {:else if !isOutgoing && !groupedWithPrevious}<span class="transcription-sender">{senderName}{#if groupMember?.state === 'ambiguous'} <span class="semantic-metadata">NOME NO GRUPO AMBÍGUO</span>{:else if groupMember?.state === 'error'} <span class="semantic-metadata">NOME NO GRUPO INDISPONÍVEL</span>{/if}</span>{/if}
               {#if group?.isObjectProperty && !inSameGroup}
                 <div class="transcription-quote">
                   <OntologyEntityReferenceChip kind={group.valueEntityKind ?? 'individual'} label={transcriptionGroupLabel} icon={group.valueIcon ?? 'collections'} entityIri={group.value} onopen={(iri) => entityBindingContext?.openEntity(iri)} />
@@ -1256,7 +1356,7 @@
               {#each mediaItems as media, mediaIndex (`${media.value}:${mediaIndex}`)}
                 {#if media.isObjectProperty}
                   {@const asset = entityBindingContext?.getFileAsset(media.value)}
-                  {@const mediaReady = asset?.status === 'ready' && Boolean(asset.filePath) && (isPairedSticker || !mediaStatus || mediaStatus === 'downloaded')}
+                  {@const mediaReady = transcriptionFileReady(asset)}
                   {@const assetUrl = mediaReady ? convertFileSrc(asset.filePath!) : ''}
                   {@const isImageAsset = mediaReady && asset.mimeType?.startsWith('image/')}
                   {@const isAudioAsset = mediaReady && (asset.mimeType?.startsWith('audio/') || mediaTypeValue === 'audio')}
@@ -1301,7 +1401,7 @@
               {/each}
               {#if isMediaPayload && !mediaItems.length}
                 <p class="transcription-message-state" role="status"><span class="material-symbols-outlined" aria-hidden="true">{mediaStatus === 'pending_download' || extractionStatus === 'pending_extraction' || extractionStatus === 'reimport_pending' ? 'progress_activity' : displayPresentation?.icon ?? 'attach_file'}</span>{mediaStatusMessage ?? extractionMessage ?? `Arquivo de ${(displayPresentation?.label ?? 'mídia').toLocaleLowerCase()} indisponível`}</p>
-              {:else if isPairedSticker && mediaStatusMessage}
+              {:else if isPairedSticker && mediaStatusMessage && !mediaItems.every(media => transcriptionFileReady(entityBindingContext?.getFileAsset(media.value)))}
                 <p class="transcription-message-state" role="status">{mediaStatusMessage}</p>
               {:else if extractionMessage && !isMediaPayload && (contentIsPlaceholder || !contentText || extractionStatus !== 'available')}
                 <p class="transcription-message-state" role="status"><span class="material-symbols-outlined" aria-hidden="true">{extractionStatus === 'pending_extraction' || extractionStatus === 'reimport_pending' ? 'progress_activity' : displayPresentation?.icon ?? 'info'}</span>{displayPresentation && !isMediaPayload ? `${displayPresentation.label} · ` : ''}{extractionMessage}</p>
@@ -1310,9 +1410,9 @@
               {:else if displayPresentation && !isMediaPayload && !contentText}
                 <p class="transcription-message-state"><span class="material-symbols-outlined" aria-hidden="true">{displayPresentation.icon}</span>{displayPresentation.label}</p>
               {:else if !contentText && !mediaItems.length && !extractionMessage}
-                <p class="transcription-message-state"><span class="material-symbols-outlined" aria-hidden="true">info</span>Mensagem sem conteúdo de texto</p>
+                <p class="transcription-message-state"><span class="material-symbols-outlined" aria-hidden="true">info</span>{isPublication ? 'Publicação sem conteúdo de texto' : 'Mensagem sem conteúdo de texto'}</p>
               {/if}
-              {#if mediaItems.length && mediaStatusMessage && mediaStatus !== 'downloaded'}
+              {#if mediaItems.length && mediaStatusMessage && mediaStatus !== 'downloaded' && !mediaItems.every(media => transcriptionFileReady(entityBindingContext?.getFileAsset(media.value)))}
                 <p class="transcription-message-state" role="status"><span class="material-symbols-outlined" aria-hidden="true">{mediaStatus === 'pending_download' ? 'progress_activity' : 'warning'}</span>{mediaStatusMessage}</p>
               {/if}
               <footer class="transcription-message-meta">
@@ -1343,7 +1443,7 @@
       </ol>
       </div>
       <footer class="records-pagination" aria-live="polite">
-        <span class="semantic-metadata">{new Intl.NumberFormat().format(recordsPage.rows.length)} mensagens carregadas{#if recordsPage.loading} · atualizando{/if}</span>
+        <span class="semantic-metadata">{transcriptionCountLabel(recordsPage.rows.length, publications)}{#if recordsPage.loading} · atualizando{/if}</span>
       </footer>
     {:else}
       <p class="supporting-text">{props.emptyMessage ?? 'Nenhuma mensagem nesta conversa.'}</p>
@@ -1384,20 +1484,16 @@
   :global(.information-block:not(.first-child-spans) > .semantic-children > :nth-child(10)) { grid-column: span var(--information-child-span-10, 1); }
   :global(.information-block:not(.first-child-spans) > .semantic-children > :nth-child(11)) { grid-column: span var(--information-child-span-11, 1); }
   :global(.information-block:not(.first-child-spans) > .semantic-children > :nth-child(12)) { grid-column: span var(--information-child-span-12, 1); }
-  :global(.information-block > .semantic-children > .semantic-block:not(:first-child) h2) { font-size: var(--type-body); }
+  :global(.information-block > .semantic-children > .semantic-block > header h2),
+  :global(.information-block > .semantic-children > .relationship-block > h2) {
+    font-size: var(--type-body-prominent);
+    font-weight: var(--weight-primary-title);
+  }
   :global(.information-block.contract-base > .semantic-children > .semantic-block) {
     padding: var(--spacing-widget-inset);
     background: var(--background);
   }
-  :global(.information-block.contract-base > .semantic-children > .semantic-block:first-child h2) {
-    font-size: var(--type-title);
-    font-weight: var(--weight-primary-title);
-  }
-  :global(.information-block.contract-base > .semantic-children > .semantic-block:not(:first-child) h2) { font-size: var(--type-body-prominent); }
-  :global(.information-block > .semantic-children > .semantic-block:first-child .fact-list dd),
-  :global(.information-block > .semantic-children > .semantic-block:first-child .read-only-value) { font-size: var(--type-title); }
-  :global(.information-block.contract-base > .semantic-children > .semantic-block:first-child .fact-list dd),
-  :global(.information-block.contract-base > .semantic-children > .semantic-block:first-child .read-only-value) {
+  :global(.information-block > .semantic-children > .value-entry.numeric-value:first-child .read-only-value) {
     font-size: var(--type-display);
     font-weight: var(--weight-primary-title);
   }
@@ -1406,7 +1502,7 @@
   h2 { color: var(--text-primary); font-size: var(--type-heading); font-weight: 400; overflow-wrap: anywhere; }
   .eyebrow { margin-block-end: var(--spacing-label-to-value); color: var(--text-accent); font-family: var(--font-body); font-size: var(--type-label); text-transform: uppercase; letter-spacing: 0.08em; }
   .supporting-text { color: var(--text-secondary); font-size: var(--type-body-compact); line-height: 1.45; overflow-wrap: anywhere; }
-  .semantic-icon { color: var(--text-accent); font-size: var(--type-icon-large); }
+  .semantic-icon { flex: 0 0 auto; color: var(--text-secondary); font-size: var(--type-icon-medium); }
   .candidate-list { display: grid; gap: var(--spacing-control-internal); }
   .candidate { position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: var(--spacing-control-internal); width: 100%; padding: var(--spacing-control-internal); border: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); border-radius: var(--radius); background: var(--color-surface-2); color: var(--text-body); text-align: start; cursor: pointer; }
   .candidate:hover, .candidate.selected, .candidate:has(.selection-control:checked) { border-color: var(--color-interactive); background: color-mix(in srgb, var(--color-interactive) 10%, var(--color-surface-2)); }
@@ -1431,6 +1527,16 @@
   .multiple-value-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: var(--spacing-control-internal); }
   .unit-label, .sensitivity { color: var(--text-secondary); white-space: nowrap; }
   .read-only-value { display: flex; gap: var(--spacing-control-internal); color: var(--text-primary); }
+  .information-block .semantic-heading { align-items: center; }
+  .information-title-row { min-height: var(--type-title); }
+  .semantic-children > :global(.information-block .information-block:not(:has(.semantic-children)) > header h2) {
+    font-size: var(--type-body);
+    font-weight: 400;
+    color: var(--text-secondary);
+  }
+  .information-block:has(> .bound-value-list.metric-value) { background: var(--color-surface-2); padding: var(--spacing-field-group); gap: var(--spacing-label-to-value); }
+  .bound-value-list.metric-value { font-size: var(--type-title); font-weight: var(--weight-primary-title); font-variant-numeric: tabular-nums; color: var(--text-primary); }
+  .information-block:first-child > .bound-value-list.metric-value { font-size: var(--type-display); }
   .bound-value-list { display: grid; justify-items: start; gap: var(--spacing-control-internal); min-width: 0; }
   .binding-error { display: flex; align-items: center; flex-wrap: wrap; gap: var(--spacing-control-internal); color: var(--color-error); overflow-wrap: anywhere; }
   .validation-message { color: var(--color-success); font-size: var(--type-body-compact); }
@@ -1447,9 +1553,11 @@
   :global(.context-tooltip-trigger .material-symbols-outlined) { font-size: var(--type-icon-small); }
   .fact-list, .relationship-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--spacing-control-internal); min-width: 0; margin: 0; }
   .fact, .relationship-list > div { display: grid; grid-template-columns: minmax(0, 0.7fr) minmax(0, 1.3fr); gap: var(--spacing-label-to-value); min-width: 0; }
-  .fact:not(.fact-labeled) { grid-template-columns: minmax(0, 1fr); }
-  dt { min-width: 0; color: var(--text-secondary); font-size: var(--type-body-compact); overflow-wrap: anywhere; }
-  dd { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--spacing-label-to-value); min-width: 0; margin: 0; color: var(--text-primary); overflow-wrap: normal; word-break: normal; }
+  .fact:not(.fact-labeled), .fact.single-literal { grid-template-columns: minmax(0, 1fr); }
+  .fact.single-literal { gap: var(--spacing-label-to-value); }
+  .fact.single-literal dd { font-size: var(--type-body); line-height: 1.5; }
+  dt { min-width: 0; color: var(--text-secondary); font-size: var(--type-label); line-height: 1.45; overflow-wrap: anywhere; }
+  dd { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--spacing-label-to-value); min-width: 0; margin: 0; color: var(--text-primary); font-weight: 500; overflow-wrap: normal; word-break: normal; }
   .atomic-value { white-space: nowrap; }
   details > summary { display: flex; align-items: center; justify-content: space-between; gap: var(--spacing-section); cursor: pointer; list-style: none; }
   details > summary::-webkit-details-marker { display: none; }
@@ -1464,15 +1572,23 @@
   .confirmation-actions { display: flex; justify-content: flex-end; gap: var(--spacing-control-internal); }
   .comparison-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--spacing-section); }
   .comparison-values { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--spacing-control-internal); }
+  .comparison-block { gap: var(--spacing-inline-related); }
+  .comparison-block .comparison-heading { align-items: center; }
+  .comparison-block .comparison-heading .eyebrow { color: var(--text-secondary); }
+  .comparison-block .comparison-heading .semantic-icon { display: none; }
+  .comparison-block .comparison-values { grid-template-columns: 1fr; gap: var(--spacing-label-to-value); }
+  .comparison-block .comparison-reference { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; background: transparent; padding-block: var(--spacing-inline-tight); }
+  .comparison-block .comparison-current strong { font-size: var(--type-title); font-weight: var(--weight-primary-title); }
+  .comparison-block:first-child .comparison-current { background: var(--color-surface-3); }
   .comparison-period-value { display: grid; gap: var(--spacing-label-to-value); min-width: 0; padding: var(--spacing-control-internal); background: var(--color-surface-2); }
   .comparison-current strong { color: var(--text-primary); font-size: var(--type-heading); font-weight: 500; }
-  .comparison-reference > .comparison-value { color: var(--text-primary); font-size: var(--type-body); }
+  .comparison-reference > .comparison-value { color: var(--text-secondary); font-size: var(--type-body); }
   .comparison-value { white-space: nowrap; overflow-wrap: normal; word-break: normal; font-variant-numeric: tabular-nums; }
-  .comparison-change { display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-control-internal); margin: 0; color: var(--text-secondary); }
+  .comparison-change { font-size: var(--type-body-compact); display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-control-internal); margin: 0; color: var(--text-secondary); }
   .comparison-change .material-symbols-outlined { font-size: var(--type-icon-small); }
   .comparison-change.favorable { color: var(--color-success); }
   .comparison-change.unfavorable { color: var(--color-warning); }
-  .comparison-change-divider { align-self: stretch; width: var(--size-hud-frame-line); min-height: var(--size-touch-target); background: var(--color-hud-line-subtle); }
+  .comparison-change-divider { align-self: stretch; width: var(--size-hud-frame-line); min-height: 1em; background: var(--color-hud-line-subtle); }
   .distribution-groups { display: grid; gap: var(--spacing-section); margin: 0; padding: 0; list-style: none; }
   .distribution-row { display: grid; gap: var(--spacing-label-to-value); min-width: 0; }
   .distribution-row-heading { display: flex; justify-content: space-between; gap: var(--spacing-section); color: var(--text-primary); }
@@ -1481,30 +1597,59 @@
   .distribution-track > span { display: block; width: var(--distribution-share); height: 100%; background: var(--color-interactive); }
   .distribution-total { display: flex; justify-content: space-between; gap: var(--spacing-section); padding-block-start: var(--spacing-control-internal); border-block-start: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); color: var(--text-primary); }
   .distribution-total strong { text-align: end; }
-  .records-filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-inline-related); }
-  .records-filters .semantic-input { min-width: 9rem; max-width: 16rem; }
-  .records-table-scroll { overflow-x: auto; }
+  .records-filter-count { color: var(--text-accent); font-size: var(--type-label); }
+  .records-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr)); align-items: end; gap: var(--spacing-control-internal); padding: var(--spacing-control-internal); background: var(--color-surface-2); }
+  .records-filters label { display: grid; gap: var(--spacing-label-to-value); min-width: 0; color: var(--text-secondary); font-size: var(--type-label); }
+  .records-filters .semantic-input { min-width: 0; max-width: 100%; font-size: var(--type-body); }
+  .records-filter-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-inline-related); }
+  .records-block > .comparison-heading { align-items: center; }
+  .records-table-scroll { overflow-x: auto; container-type: inline-size; }
+  @container (max-width: 38rem) {
+    .records-table:has(thead th:is(:nth-child(5), :nth-child(6)):last-child):not(:has([data-column-type="currency"])) {
+      table-layout: fixed;
+    }
+    .records-table th:last-child { width: calc(var(--size-touch-target) + 2 * var(--spacing-control-internal)); }
+    .records-table :is(th, td) { padding-inline: var(--spacing-label-to-value); }
+    .records-table :is(.date-value-absolute, .date-value-relative) { white-space: normal; }
+    .records-table td :global(.entity-reference-chip .identity-icon) { display: none; }
+    .records-table td :global(.entity-reference-chip) { min-width: 0; max-width: 100%; overflow: hidden; }
+  }
+  .records-table-scroll:focus-visible { outline: var(--size-hud-frame-line) solid var(--color-interactive); outline-offset: 2px; }
   .records-table { width: 100%; border-collapse: collapse; color: var(--text-primary); }
   .records-table th, .records-table td { padding: var(--spacing-control-internal); text-align: start; vertical-align: top; border-block-end: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); }
-  .records-table th { color: var(--text-metadata); font: inherit; }
-  .records-table td { overflow-wrap: anywhere; }
-  .records-table td[data-column-type="currency"], .records-table td[data-column-type="number"], .records-table td[data-column-type="percentage"] { white-space: nowrap; overflow-wrap: normal; }
+  .records-table th { color: var(--text-secondary); font-size: var(--type-label); font-weight: var(--weight-primary-title); }
+  .records-table td { font-size: var(--type-body); overflow-wrap: anywhere; }
+  .records-table :is(th, td):is([data-column-type="currency"], [data-column-type="number"], [data-column-type="percentage"]) { text-align: end; white-space: nowrap; font-variant-numeric: tabular-nums; overflow-wrap: normal; }
+  .records-row:nth-child(even) > td { background: var(--color-surface-2); }
+  .records-row-action { width: 1%; white-space: nowrap; }
+  .records-row:focus-within > td { background: var(--color-action-hover-surface); }
   .records-table td[data-column-type="date"], .records-table td[data-column-type="date_time"] { white-space: normal; }
   .date-value-display { display: grid; gap: var(--spacing-label-to-value); min-width: 0; }
   .date-value-absolute { white-space: nowrap; }
   .date-value-relative { white-space: nowrap; }
-  .records-sort { display: inline-flex; align-items: center; gap: var(--spacing-inline); padding: 0; color: var(--color-interactive); background: transparent; border: 0; cursor: pointer; }
+  .records-sort { display: inline-flex; align-items: center; gap: var(--spacing-inline-related); padding: 0; color: var(--color-interactive); font: inherit; background: transparent; border: 0; cursor: pointer; }
   .records-sort .material-symbols-outlined { font-size: var(--type-icon-small); }
   .records-row { cursor: pointer; }
   .records-row:hover > td { background: var(--color-action-hover-surface); }
   .records-row:focus-visible { outline: var(--size-hud-frame-line) solid var(--color-selection); outline-offset: -1px; }
   .records-row:focus-visible > td { background: var(--color-action-hover-surface); }
   .records-pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--spacing-control-internal); }
+  .supplemental-info { min-width: 0; }
+  .supplemental-info > summary { color: var(--color-action); min-height: var(--size-touch-target); font-size: var(--type-body); padding-inline: var(--spacing-control-internal); }
+  .supplemental-info > summary:hover { background: var(--color-action-hover-surface); }
+  .supplemental-info > summary:focus-visible { outline: 2px solid var(--color-action); }
+  .supplemental-info[open] > .information-block { margin-block-start: var(--spacing-field-group); }
+  .transcription-block > h2 { font-size: var(--type-body-prominent); font-weight: var(--weight-primary-title); }
   .transcription-list { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
-  .transcription-scroll { max-height: min(72vh, 48rem); min-height: 16rem; overflow-y: auto; overscroll-behavior: contain; scroll-behavior: auto; }
+  .transcription-scroll { max-height: min(54vh, 36rem); min-height: 0; overflow-y: auto; overscroll-behavior: contain; scroll-behavior: auto; }
   .transcription-page-status { display: flex; align-items: center; justify-content: center; gap: var(--spacing-inline-related); min-height: var(--size-touch-target); margin: 0; }
   .transcription-page-status .material-symbols-outlined { color: var(--color-transition); font-size: var(--type-icon-small); }
   .transcription-message-row { display: flex; align-items: flex-start; justify-content: flex-start; gap: var(--spacing-inline-related); min-width: 0; margin-block-start: var(--spacing-control-internal); }
+  .transcription-message-row.publication { align-items: flex-start; justify-content: flex-start; margin-block: var(--spacing-control-internal); }
+  .transcription-message.transcription-publication { width: min(100%, 48rem); max-width: 100%; border-radius: 0; border-inline-start: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); background: var(--color-surface-2); }
+  .transcription-publication-header { display: grid; gap: var(--spacing-label-to-value); }
+  .transcription-publication-type { display: inline-flex; align-items: center; gap: var(--spacing-label-to-value); color: var(--text-secondary); font-size: var(--type-label); }
+  .transcription-publication-type .material-symbols-outlined { font-size: var(--type-icon-medium); }
   .transcription-message-row.grouped { margin-block-start: var(--spacing-label-to-value); }
   .transcription-message-row.outgoing { flex-direction: row-reverse; justify-content: flex-start; }
   .transcription-avatar { display: grid; place-items: center; flex: 0 0 var(--size-transcription-avatar); width: var(--size-transcription-avatar); height: var(--size-transcription-avatar); overflow: hidden; color: var(--text-secondary); background: var(--color-surface-2); border: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); border-radius: 50%; font-size: var(--type-label); font-weight: var(--weight-primary-title); }

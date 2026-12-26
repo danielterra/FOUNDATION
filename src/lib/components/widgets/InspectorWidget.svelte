@@ -472,7 +472,7 @@
         }
         try {
           await applyReferenceDelta(propertyIri, changes);
-          const currentCount = current?.groupTotal ?? currentProperties.length;
+          const currentCount = changes.currentCount ?? current?.groupTotal ?? currentProperties.length;
           const resultingCount = currentCount - changes.removed.length + changes.added.length;
           if (resultingCount <= 0) await clearDependentsOf(propertyIri);
           delete remainingDrafts[propertyIri];
@@ -740,6 +740,18 @@
     return JSON.parse(raw);
   }
 
+  async function loadMoreSymmetric(predicate, afterIri, pageSnapshotTx, limit = 5) {
+    const raw = await invoke('inspector__get_symmetric_page', {
+      entityIri: entityId,
+      predicate,
+      afterIri,
+      snapshotTx: pageSnapshotTx,
+      limit,
+    });
+    const page = JSON.parse(raw);
+    return { items: page.items, next_cursor: page.nextCursor, has_more: page.hasMore };
+  }
+
   async function initiateRemoveProperty(propertyIri, propertyLabel) {
     checkingUsage = true;
     removeConfirmProp = null;
@@ -911,7 +923,7 @@
   <WidgetContainer
     icon={entityData?.icon && !isIconUrl(entityData.icon) ? entityData.icon : 'info'}
     iconSrc={entityData?.icon && isIconUrl(entityData.icon) ? getIconSrc(entityData.icon) : null}
-    title={entityData?.label ?? 'Inspector'}
+    title={entityData?.label ?? 'Inspetor'}
     showTitle={true}
     subtitleBeforeTitle={true}
     {windowState}
@@ -934,11 +946,11 @@
         <button
           class="inspector-title"
           class:editable={!isLocked}
-          title={isLocked ? entityData?.label : 'Editar nome da entidade'}
+          title={entityData?.label}
           aria-label={isLocked ? entityData?.label : 'Editar nome da entidade'}
           onclick={requestEntityLabelEdit}
           disabled={isLocked}
-        >{entityData?.label ?? 'Inspector'}</button>
+        >{entityData?.label ?? 'Inspetor'}</button>
       {/if}
     {/snippet}
 
@@ -1098,9 +1110,9 @@
     {/snippet}
 
     {#if loading && !entityData}
-      <div class="loading">
-        <span class="material-symbols-outlined spinning">progress_activity</span>
-        <p>Loading...</p>
+      <div class="loading" role="status">
+        <span class="material-symbols-outlined spinning" aria-hidden="true">progress_activity</span>
+        <p>Carregando dados…</p>
       </div>
     {:else if error && !entityData}
       <div class="error">
@@ -1199,6 +1211,7 @@
           onSaveQueryConfig={entityData.isClass && !isLocked ? saveQueryConfig : null}
           onLoadMoreBacklinks={entityData.isClass ? null : loadMoreBacklinks}
           onLoadMoreProperty={entityData.isClass ? null : loadMoreProperty}
+          onLoadMoreSymmetric={entityData.isClass ? null : loadMoreSymmetric}
         />
       </div>
 
@@ -1292,8 +1305,8 @@
     overflow-wrap: anywhere;
     display: -webkit-box;
     -webkit-box-orient: vertical;
-    line-clamp: 2;
-    -webkit-line-clamp: 2;
+    line-clamp: 3;
+    -webkit-line-clamp: 3;
   }
 
   :global(.inspector-title.editable) {
@@ -1468,6 +1481,23 @@
   :global(.inspector-wrapper .header-left),
   :global(.inspector-wrapper .header-controls) {
     align-items: flex-start;
+  }
+
+  :global(.inspector-wrapper .header-title-block) {
+    gap: var(--spacing-label-to-value);
+  }
+
+  :global(.inspector-wrapper .header-subtitle .semantic-label) {
+    color: var(--text-secondary);
+    font-size: var(--type-label);
+  }
+
+  :global(.inspector-wrapper .detail-name) {
+    color: var(--text-secondary);
+  }
+
+  :global(.inspector-wrapper .detail-value) {
+    color: var(--text-primary);
   }
 
   .header-types {
@@ -1648,8 +1678,10 @@
 
   .inspector-status {
     flex: 0 0 auto;
+    min-width: max-content;
     max-width: 100%;
   }
+  .inspector-status :global(button) { white-space: nowrap; }
 
   :global(.inspector-wrapper .header-actions [data-slot="button"]),
   :global(.inspector-wrapper .header-actions .delete-trigger) {

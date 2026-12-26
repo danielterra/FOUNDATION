@@ -9,7 +9,6 @@
   import SettingsPanel from '#lib/components/SettingsPanel.svelte';
   import { Button } from '#lib/components/ui/button';
   import HomeNavigationMenu from '#lib/components/HomeNavigationMenu.svelte';
-  import { createEntitySubscription } from '#lib/realtime/subscriptions';
   import { appState } from '#lib/appState.svelte';
   import { openEntity } from '#lib/blackboard';
   import { createBlackboardSelectionFlow } from '#lib/blackboardSelectionFlow.js';
@@ -20,8 +19,6 @@
   let isChatOpen = $state(false);
   let homeInitialized = $state(false);
   let providerState = $state('loading');
-  let conversations = $state([]);
-  let conversationsLoading = $state(false);
   let conversationsError = $state(null);
   let chatVisibilityReady = $state(false);
   let chatVisibilityError = $state(null);
@@ -37,9 +34,6 @@
   let activeBlackboardIri = $state(null);
   let blackboardResolutionId = 0;
   let chatVisibilityRequestId = 0;
-  let conversationsSnapshotTx = 0;
-  let conversationsLoadId = 0;
-  const conversationsSub = createEntitySubscription(handleConversationEvent);
   let showSettings = $state(false);
   let startupTasksStartRequested = false;
 
@@ -120,7 +114,6 @@
 
   onMount(() => {
     initializeHome();
-    return () => conversationsSub.destroy();
   });
 
   async function initializeHome() {
@@ -169,17 +162,10 @@
   }
 
   async function hydrateHomeState() {
-    const restoredSelectionVersion = boardSelectionFlow.currentGeneration();
     await checkChatEnabled();
     if (providerState === 'configured') {
       await loadChatVisibility();
-      restoreActiveConversation();
-      const savedBoard = localStorage.getItem(BOARD_SELECTION_KEY);
-      const boardConversation = savedBoard === DEFAULT_BOARD ? null : (savedBoard ?? (isChatOpen ? activeConversationIri : null));
-      if (boardConversation && restoredSelectionVersion === boardSelectionFlow.currentGeneration()) {
-        void runBoardSelection({ kind: 'restore', conversationIri: boardConversation });
-      }
-      void loadConversations({ all: false });
+      await ensureNovaConversation();
     } else {
       activeConversationIri = null;
       isChatOpen = false;
@@ -226,21 +212,20 @@
   }
 
   async function refreshProviderState() {
-    const previousState = providerState;
     await checkChatEnabled();
     if (providerState === 'configured') {
       await loadChatVisibility();
-      restoreActiveConversation();
-      void loadConversations({ all: false });
+      await ensureNovaConversation();
+
     } else {
       activeConversationIri = null;
       isChatOpen = false;
       chatVisibilityReady = true;
-      if (previousState === 'configured') conversations = [];
+
     }
   }
 
-  $effect(() => { appState.activeConversationIri = activeBoardConversationIri; });
+  $effect(() => { appState.activeConversationIri = activeConversationIri; });
 
   async function handleSearchResult(entityId) {
     if (!activeBlackboardIri) return false;
@@ -269,14 +254,6 @@
     persistChatVisibility(visibility, previousVisibility, requestId);
   }
 
-  async function selectConversation(iri) {
-    return runBoardSelection({ kind: 'conversation', conversationIri: iri });
-  }
-
-  async function selectDefaultBoard() {
-    return runBoardSelection({ kind: 'default', conversationIri: null });
-  }
-
   async function runBoardSelection(selection) {
     pendingBoardSelection = selection;
     return boardSelectionFlow.run(selection);
@@ -290,7 +267,7 @@
     if (selection.kind === 'conversation') {
       const previousVisibility = isChatOpen;
       activeConversationIri = selection.conversationIri;
-      localStorage.setItem('activeConversationIri', selection.conversationIri);
+
       localStorage.setItem(BOARD_SELECTION_KEY, selection.conversationIri);
       isChatOpen = true;
       chatVisibilityReady = true;
@@ -308,104 +285,17 @@
 
   // @story foundation:UserStory_1793817924820
   // @ac foundation:AcceptanceCriterion_1793817916310
-  function closeConversationToDefault() {
-    if (providerState !== 'configured') return;
-    const requestId = ++chatVisibilityRequestId;
-    chatVisibilitySaveError = null;
-    isChatOpen = false;
-    activeConversationIri = null;
-    localStorage.removeItem('activeConversationIri');
-    void persistChatVisibility('closed', false, requestId);
-    void selectDefaultBoard();
-  }
-
   async function retryBoardSelection() {
     if (!pendingBoardSelection || boardSelectionLoading) return;
     await runBoardSelection(pendingBoardSelection);
   }
 
-  async function createConversation(subject) {
-    const label = subject.trim();
-    if (!label) return;
+  async function ensureNovaConversation() {
     try {
-      const conversation = await invoke('chat__create_conversation', { label });
-      await loadConversations();
-      await selectConversation(conversation.iri);
-    } catch (error) {
-      conversationsError = `Não foi possível criar a conversa: ${String(error)}`;
-    }
-  }
-
-  async function handleConversationDeleted(iri) {
-    if (activeBoardConversationIri === iri) await selectDefaultBoard();
-    if (activeConversationIri === iri) {
-      const previousVisibility = isChatOpen;
-      activeConversationIri = null;
+      activeConversationIri = await invoke('chat__ensure_nova_conversation');
       localStorage.removeItem('activeConversationIri');
-      isChatOpen = false;
-      await persistChatVisibility('closed', previousVisibility, ++chatVisibilityRequestId);
-    }
-    await loadConversations();
-  }
-
-  async function handleConversationEvent(event) {
-    if (event.type !== 'joined-set' || event.classIri !== 'foundation:AIConversationMessage') return;
-    if (event.tx != null && event.tx <= conversationsSnapshotTx) return;
-    await loadConversations();
-  }
-
-  function restoreActiveConversation() {
-    if (activeConversationIri) return;
-    const saved = localStorage.getItem('activeConversationIri');
-    if (saved) activeConversationIri = saved;
-  }
-
-  async function loadConversations({ all = true } = {}) {
-    if (providerState !== 'configured') return;
-    const requestId = ++conversationsLoadId;
-    conversationsLoading = true;
-    conversationsError = null;
-    try {
-      const allItems = [];
-      let cursor = null;
-      let snapshotTx = null;
-      let hasMore = true;
-      while (true) {
-        const page = await invoke('chat__list_conversations', {
-          limit: 200,
-          afterCursorTx: cursor?.order_tx ?? null,
-          afterCursorSubject: cursor?.after_subject ?? null,
-          snapshotTx,
-        });
-        if (requestId !== conversationsLoadId) return;
-        if (snapshotTx === null) snapshotTx = page.snapshot_tx;
-        else if (snapshotTx !== page.snapshot_tx) throw new Error('O histórico mudou durante a paginação.');
-        allItems.push(...page.items);
-        hasMore = page.has_more;
-        cursor = page.next_cursor;
-        if (hasMore && !cursor) throw new Error('A paginação retornou um cursor inválido.');
-        if (!all || !hasMore) break;
-      }
-      if (requestId !== conversationsLoadId) return;
-      conversations = allItems;
-      conversationsSnapshotTx = snapshotTx ?? 0;
-      conversationsSub.setCreationQueries(allItems.map(conversation => ({
-        classIri: 'foundation:AIConversationMessage',
-        predicate: 'foundation:partOfConversation',
-        objectValue: conversation.iri,
-      })));
-      conversationsSub.setSinceTx(conversationsSnapshotTx);
-      conversationsSub.replayMissed();
-      if (all && activeConversationIri && !allItems.some(item => item.iri === activeConversationIri)) {
-        activeConversationIri = null;
-        localStorage.removeItem('activeConversationIri');
-      }
     } catch (error) {
-      if (requestId === conversationsLoadId) {
-        conversationsError = `Não foi possível carregar as conversas: ${String(error)}`;
-      }
-    } finally {
-      if (requestId === conversationsLoadId) conversationsLoading = false;
+      conversationsError = `Não foi possível abrir a conversa com a NOVA: ${String(error)}`;
     }
   }
 
@@ -503,7 +393,7 @@
 
       {#if providerState === 'configured' && chatVisibilityReady && isChatOpen}
         <div id="home-chat-panel" class="chat-slot" class:hud-corners={isChatOpen} role="region" aria-label="Conversa" transition:fly={{ x: 500, duration: 250, easing: cubicOut }}>
-          <ChatWindow bind:activeConversationIri {activeBoardConversationIri} onCloseConversation={activeConversationIri ? closeConversationToDefault : undefined} />
+          <ChatWindow bind:activeConversationIri {activeBoardConversationIri} />
         </div>
       {/if}
     </div>

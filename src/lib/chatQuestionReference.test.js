@@ -10,7 +10,7 @@ const question = await readFile(new URL('./components/ChatQuestionBlock.svelte',
 test('question block receives the bubble entity callback and renders question text through MarkdownValue', () => {
 	assert.match(bubble, /<ChatQuestionBlock[\s\S]*?onEntityClick=\{onEntityClick\}/);
 	assert.match(question, /let \{[^}]*onEntityClick\s*=\s*null[^}]*\}\s*=\s*\$props\(\)/);
-	assert.match(question, /<MarkdownValue value=\{q\.question\} \{onEntityClick\}/);
+	assert.match(question, /<MarkdownValue value=\{q\.question\} openEntityInspector=\{onEntityClick\}/);
 });
 
 test('only complete inline entity IRIs are selected; links, expressions, and pre blocks are excluded', () => {

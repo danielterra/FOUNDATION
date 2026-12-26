@@ -1411,13 +1411,15 @@ test('semantic component DOM ids are unique per instance and keep accessible rel
   assert.match(adapter, /for=\{hasLabelableValueControl \? semanticDomIds\.value : undefined\}/);
   assert.match(adapter, /aria-labelledby=\{semanticDomIds\.valueLabel\}/);
   assert.match(adapter, /aria-describedby=\{props\.description \? semanticDomIds\.valueDescription : undefined\}/);
-  assert.match(adapter, /aria-labelledby=\{semanticDomIds\.informationTitle\}/);
+  assert.match(adapter, /aria-labelledby=\{props\.title \? semanticDomIds\.informationTitle : undefined\}/);
   assert.match(adapter, /aria-labelledby=\{semanticDomIds\.comparisonTitle\}/);
   assert.match(adapter, /id=\{semanticDomIds\.comparisonTitle\}/);
   assert.match(adapter, /data-layout-columns=\{informationColumns\}/);
   assert.match(adapter, /class:first-child-spans=\{informationPrimaryChildSpans\}/);
   assert.match(adapter, /information-block\.first-child-spans > \.semantic-children > \.semantic-block:first-child/);
-  assert.match(adapter, /semantic-children > \.semantic-block:first-child \.fact-list dd/);
+  assert.match(adapter, /semantic-children > \.value-entry\.numeric-value:first-child \.read-only-value/);
+  assert.match(adapter, /'single-literal': factsPage.items.length === 1 && !item.isObjectProperty/);
+  assert.match(adapter, /\.fact.single-literal \{ gap: var\(--spacing-label-to-value\)/);
   assert.match(adapter, /aria-label=\{`\$\{props\.metric\}: \$\{comparison\.interpretation/);
   assert.match(adapter, /comparison-change-divider/);
   assert.match(adapter, /id=\{semanticDomIds\.recordsTitle\}/);
@@ -1461,4 +1463,24 @@ test('Records validates presentation fields and timeline date columns', () => {
   assert.equal(validateSemanticSpec(spec).success, false);
   props.presentation = { mode: 'list' };
   assert.equal(validateSemanticSpec(spec).success, false);
+});
+
+test('runtime identifies groups with children without treating empty leaf slots as content', () => {
+  const source = { root: 'parent', elements: {
+    parent: { type: 'Information', props: { title: '' }, children: ['child'] },
+    child: { type: 'Information', props: { title: 'Objetivos' }, children: [] },
+  } };
+  const { spec } = buildRuntimeSemanticSpec(source, []);
+  assert.equal(spec.elements.parent.props.__hasContent, true);
+  assert.equal(spec.elements.child.props.__hasContent, undefined);
+  assert.equal('__hasContent' in source.elements.parent.props, false);
+});
+
+test('semantic width limits distinguish lists, small tables, conversations and wide dashboards', () => {
+  const limit = (type: string, props: object = {}) => runtimeSpecModule.semanticWidthLimit({root:'a', elements:{a:{type, props}}});
+  assert.equal(limit('Records', {presentation:{mode:'list'}}), '2/6');
+  assert.equal(limit('Records', {columns: Array(4)}), '4/6');
+  assert.equal(limit('Transcription'), '3/6');
+  assert.equal(limit('Records', {columns: Array(5)}), '5/6');
+  assert.equal(limit('Information'), undefined);
 });

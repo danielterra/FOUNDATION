@@ -9,6 +9,7 @@
   import { Button } from '#lib/components/ui/button';
   import * as Tooltip from '#lib/components/ui/tooltip';
   import { onMount } from 'svelte';
+  import { mergeRelationValue } from './symmetricRelations.js';
 
   let {
     properties, requiredFields = [], isClass = false,
@@ -23,6 +24,7 @@
     onSaveQueryConfig = null,
     onLoadMoreBacklinks = null,
     onLoadMoreProperty = null,
+    onLoadMoreSymmetric = null,
     propertyOrder = [], propertyOrderDraft = [], orderingProperties = false,
     canOrganizeProperties = false, onBeginPropertyOrdering = null,
     onMovePropertyOrder = null, onDropPropertyOrder = null,
@@ -135,7 +137,8 @@
       // Discriminator: backlink = sourceClass != null. The backlinkNextCursor is eventual —
       // the backend attaches it only to the first item of the group (group_cursor.remove()),
       // so it cannot be part of the discriminator or the group key.
-      const isBacklink = prop.sourceClass != null;
+      const isSymmetric = !isClass && prop.isSymmetric === true;
+      const isBacklink = !isSymmetric && prop.sourceClass != null;
       const key = isBacklink ? `${prop.property}__backlink__${prop.sourceClass}` : prop.property;
       if (!acc[key]) {
         acc[key] = {
@@ -144,9 +147,11 @@
           propertyLabel: prop.propertyLabel,
           propertyComment: prop.propertyComment,
           isObjectProperty: prop.isObjectProperty,
-          sourceClassLabel: prop.sourceClassLabel,
-          sourceClassIcon: prop.sourceClassIcon,
-          sourceClassIri: prop.sourceClass ?? null,
+          sourceClassLabel: isSymmetric ? null : prop.sourceClassLabel,
+          sourceClassIcon: isSymmetric ? null : prop.sourceClassIcon,
+          sourceClassIri: isSymmetric ? null : prop.sourceClass ?? null,
+          isSymmetric,
+          symmetricNextCursor: null,
           datatype: prop.datatype,
           presentation: prop.presentation ?? null,
           language: prop.language ?? null,
@@ -171,7 +176,7 @@
       }
       if (!prop.isEmpty && prop.calculationState !== 'awaiting_input') {
         acc[key].isEmpty = false;
-        acc[key].values.push({
+        mergeRelationValue(acc[key].values, {
           value: prop.value,
           valueLabel: prop.valueLabel,
           valueIcon: prop.valueIcon,
@@ -182,12 +187,17 @@
           language: prop.language ?? null,
           valueStatus: prop.valueStatus,
           formulaError: prop.formulaError ?? null,
-          fileInfo: prop.fileInfo ?? null
-        });
+          fileInfo: prop.fileInfo ?? null,
+          relationDirection: prop.relationDirection ?? (prop.sourceClass != null ? 'backlink' : 'forward')
+        }, isSymmetric);
         if (prop.groupTotal != null && acc[key].groupTotal == null) {
           acc[key].groupTotal = prop.groupTotal;
         }
-        if (isBacklink) {
+        if (isSymmetric) {
+          if (acc[key].symmetricNextCursor == null && prop.symmetricNextCursor != null) {
+            acc[key].symmetricNextCursor = prop.symmetricNextCursor;
+          }
+        } else if (isBacklink) {
           if (acc[key].sourceClassIri == null && prop.sourceClass != null) {
             acc[key].sourceClassIri = prop.sourceClass;
           }
@@ -285,6 +295,7 @@
     {onSaveQueryConfig}
     {onLoadMoreBacklinks}
     {onLoadMoreProperty}
+    {onLoadMoreSymmetric}
   />
 {/snippet}
 

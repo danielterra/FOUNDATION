@@ -151,7 +151,7 @@
       {#if headerLeading || (canClose && closePlacement === 'start')}
         <div class="header-leading">
           {#if canClose && closePlacement === 'start'}
-            <Button variant="ghost" size="icon-touch" title="Close" aria-label="Fechar widget" onclick={closeWidget}><span class="material-symbols-outlined">close</span></Button>
+            <Button variant="ghost" size="icon-touch" title="Fechar widget" aria-label="Fechar widget" onclick={closeWidget}><span class="material-symbols-outlined">close</span></Button>
           {/if}
           {#if headerLeading}{@render headerLeading()}{/if}
         </div>
@@ -172,7 +172,7 @@
             {#if headerTitle}
               {@render headerTitle()}
             {:else}
-              <span class="header-title">{title}</span>
+              <span class="header-title" {title}>{title}</span>
             {/if}
           {/if}
           {#if !subtitleBeforeTitle && headerSubtitle}
@@ -210,11 +210,12 @@
           ><span class="material-symbols-outlined">info</span></Button>
         {/if}
         <Button variant="ghost" size="icon-touch"
-          title={windowState === 'minimized' ? 'Restore' : 'Minimize'}
+          title={windowState === 'minimized' ? 'Restaurar widget' : 'Minimizar widget'}
+          aria-label={windowState === 'minimized' ? 'Restaurar widget' : 'Minimizar widget'}
           onclick={toggleMinimize}
         ><span class="material-symbols-outlined">{windowState === 'minimized' ? 'filter_none' : 'horizontal_rule'}</span></Button>
         {#if canClose && closePlacement !== 'start'}
-          <Button variant="ghost" size="icon-touch" title="Close" aria-label="Fechar widget" onclick={closeWidget}><span class="material-symbols-outlined">close</span></Button>
+          <Button variant="ghost" size="icon-touch" title="Fechar widget" aria-label="Fechar widget" onclick={closeWidget}><span class="material-symbols-outlined">close</span></Button>
         {/if}
       </div>
     </div>
@@ -285,7 +286,7 @@
   .widget-footer { flex: 0 0 auto; min-width: 0; }
 
   .widget::before {
-    --widget-frame-line: calc(2 * var(--size-hud-frame-line));
+    --widget-frame-line: var(--size-hud-frame-line);
     content: '';
     position: absolute;
     inset: 0;
@@ -300,7 +301,6 @@
       linear-gradient(var(--widget-selection-accent, var(--color-interactive)) 0 0) bottom left / var(--widget-frame-line) var(--size-hud-frame-run) no-repeat,
       linear-gradient(var(--widget-selection-accent, var(--color-interactive)) 0 0) bottom right / var(--size-hud-frame-run) var(--widget-frame-line) no-repeat,
       linear-gradient(var(--widget-selection-accent, var(--color-interactive)) 0 0) bottom right / var(--widget-frame-line) var(--size-hud-frame-run) no-repeat;
-    filter: drop-shadow(0 0 var(--size-hud-glow-blur) var(--color-hud-glow));
   }
 
   .widget-header {
@@ -346,6 +346,13 @@
     gap: var(--spacing-inline-tight);
     flex-shrink: 0;
   }
+
+  .widget:has(:global([data-width-limit="2/6"])) .header-top {
+    padding: var(--spacing-inline-tight) var(--spacing-inline-related);
+    gap: var(--spacing-inline-tight);
+  }
+  .widget:has(:global([data-width-limit="2/6"])) .header-controls { gap: 0; }
+  .widget:has(:global([data-width-limit="2/6"])) .header-icon-wrap { display: none; }
 
   .header-controls :global(.material-symbols-outlined) {
     font-size: var(--type-icon-medium);
@@ -400,17 +407,23 @@
 
   .header-title {
     font-family: var(--font-title);
-    font-size: var(--type-body);
+    font-size: var(--type-title);
+    font-weight: var(--weight-primary-title);
+    line-height: 1.25;
     color: var(--text-primary);
-    white-space: nowrap;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    overflow-wrap: anywhere;
     overflow: hidden;
-    text-overflow: ellipsis;
   }
 
   .header-subtitle {
     display: flex;
     align-items: center;
-    color: var(--color-neutral-active);
+    color: var(--text-secondary);
+    font-size: var(--type-body-compact);
   }
 
   .header-actions {

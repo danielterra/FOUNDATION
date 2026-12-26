@@ -111,6 +111,11 @@ export function transcriptionExtractionStatusMessage(value: string | undefined):
   }
 }
 
+// A resolved attachment can precede a lagging ingestion status update.
+export function transcriptionFileReady<T extends { status?: string; filePath?: string }>(asset: T | null | undefined): asset is T & { status: 'ready'; filePath: string } {
+  return asset?.status === 'ready' && Boolean(asset.filePath);
+}
+
 export function transcriptionMediaStatusMessage(status: string | undefined, mediaLabel: string): string | null {
   if (!status || status === 'downloaded') return null;
   const label = mediaLabel.toLocaleLowerCase();
@@ -138,4 +143,27 @@ export function legacyWhatsAppPlaceholderMediaType(value: string): string | null
   if (/vídeo|video|ptv/.test(detail)) return 'video';
   if (/documento|document/.test(detail)) return 'document';
   return null;
+}
+
+// A WhatsApp status is a broadcast publication. Prefer the communication scope and preserve legacy status values.
+export function transcriptionIsStatus(messageType: string | undefined, scope?: string): boolean {
+  return scope ? scope === 'status' : messageType === 'status';
+}
+
+export function transcriptionScopeLabel(scope: string | undefined): string | undefined {
+  switch (scope) {
+    case 'status': return 'Status do WhatsApp';
+    case 'direct': return 'Conversa direta';
+    case 'group': return 'Conversa em grupo';
+    case 'broadcast': return 'Transmissão';
+    default: return undefined;
+  }
+}
+
+export function transcriptionCountLabel(total: number, publications: number): string {
+  const messages = total - publications;
+  return [
+    messages === 1 ? '1 mensagem' : messages ? `${messages.toLocaleString('pt-BR')} mensagens` : '',
+    publications === 1 ? '1 publicação de status' : publications ? `${publications.toLocaleString('pt-BR')} publicações de status` : '',
+  ].filter(Boolean).join(' · ');
 }
