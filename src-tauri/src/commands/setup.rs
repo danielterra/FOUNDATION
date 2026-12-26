@@ -104,6 +104,7 @@ pub struct StartupMaintenanceSnapshot {
     pub started_at_ms: Option<i64>,
     pub updated_at_ms: i64,
     pub error: Option<String>,
+    pub processed_rows: Option<usize>,
 }
 
 impl Default for StartupMaintenanceState {
@@ -115,6 +116,7 @@ impl Default for StartupMaintenanceState {
                 started_at_ms: None,
                 updated_at_ms: startup_now_ms(),
                 error: None,
+                processed_rows: None,
             })),
         }
     }
@@ -146,6 +148,19 @@ impl StartupMaintenanceState {
         snapshot.stage = stage.to_string();
         snapshot.updated_at_ms = now;
         snapshot.error = error;
+        snapshot.processed_rows = None;
+        let value = snapshot.clone();
+        drop(snapshot);
+        let _ = app.emit(STARTUP_MAINTENANCE_EVENT, value);
+    }
+
+    fn publish_purge_progress<R: tauri::Runtime>(&self, app: &tauri::AppHandle<R>, rows: usize) {
+        let Ok(mut snapshot) = self.snapshot.lock() else { return };
+        if snapshot.phase != "running" || snapshot.stage != "purging_old_facts" {
+            return;
+        }
+        snapshot.processed_rows = Some(rows);
+        snapshot.updated_at_ms = startup_now_ms();
         let value = snapshot.clone();
         drop(snapshot);
         let _ = app.emit(STARTUP_MAINTENANCE_EVENT, value);
@@ -247,6 +262,8 @@ async fn run_retraction_purge(
     let purge_started = std::time::Instant::now();
     let mut rows_deleted = 0usize;
     let mut batches = 0usize;
+    let mut last_progress = std::time::Instant::now();
+    status.publish_purge_progress(app, 0);
     loop {
         let cutoff = cutoff_ms;
         let purge_floors = replay_floors.clone();
@@ -269,6 +286,10 @@ async fn run_retraction_purge(
             .map_err(|error| format!("Invalid retraction purge batch result: {error}"))?;
         batches += 1;
         rows_deleted += deleted;
+        if last_progress.elapsed().as_secs() >= 1 || deleted == 0 {
+            status.publish_purge_progress(app, rows_deleted);
+            last_progress = std::time::Instant::now();
+        }
         super::log_backend(
             if batch_started.elapsed().as_millis() >= 1000 {
                 "warn"
@@ -284,6 +305,7 @@ async fn run_retraction_purge(
         );
 
         if deleted > 0 {
+            tokio::task::yield_now().await;
             continue;
         }
 
@@ -1132,6 +1154,54 @@ mod tests {
         parse_retraction_purge_timestamp, retraction_purge_within_cooldown, StartupRetentionGate,
         RETRACTION_PURGE_COOLDOWN_MS,
     };
+
+    #[tokio::test]
+    async fn purge_batches_keep_foreground_readers_responsive() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("purge-fixture.sqlite");
+        let seed = crate::eavto::test_helpers::setup_test_db();
+        seed.execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
+        let conn = crate::owl::Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;").unwrap();
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO origins(id, name) VALUES (1, 'test');
+             INSERT OR IGNORE INTO transactions(tx, origin, created_at) VALUES (1, 'test', 1);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 5000)
+             INSERT INTO triples(subject, predicate, object_value, object_type, tx, origin_id, created_at, retracted, is_current)
+             SELECT 'fixture:' || i, 'fixture:value', 'old', 'literal', 1, 1, 1, 0, 0 FROM n;"
+        ).unwrap();
+        let reader = crate::owl::Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN DEFERRED").unwrap();
+        let count = |conn: &crate::owl::Connection| -> Result<i64, String> {
+            conn.query_row("SELECT COUNT(*) FROM triples WHERE is_current = 0", [], |row| row.get(0))
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(count(&reader).unwrap(), 5000);
+        let executor = crate::owl::DbExecutor::new(conn, path);
+        let writer = executor.clone();
+        let purge = tokio::spawn(async move {
+            let mut removed = 0;
+            loop {
+                let batch = writer.write_with_priority(crate::write_priority::BACKGROUND, |conn| {
+                    crate::owl::maintenance::purge_superseded_before(conn, 100, 500, &[])
+                        .map(|n| n.to_string()).map_err(|error| error.to_string())
+                }).await.unwrap().parse::<usize>().unwrap();
+                removed += batch;
+                if batch == 0 { break; }
+                tokio::task::yield_now().await;
+            }
+            removed
+        });
+        for _ in 0..10 {
+            let result = tokio::time::timeout(std::time::Duration::from_secs(3), executor.read(move |conn| count(conn)))
+                .await.expect("foreground read stalled").unwrap();
+            assert!((0..=5000).contains(&result));
+            assert_eq!(count(&reader).unwrap(), 5000);
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(purge.await.unwrap(), 5000);
+        reader.execute_batch("ROLLBACK").unwrap();
+    }
 
     #[test]
     fn retraction_purge_cooldown_reads_rfc3339_and_legacy_milliseconds() {

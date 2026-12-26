@@ -35,6 +35,7 @@
     startedAtMs: number | null;
     updatedAtMs: number;
     error: string | null;
+    processedRows?: number | null;
   };
 
   let startupMaintenanceStatus = $state<StartupMaintenanceStatus | null>(null);
@@ -834,6 +835,9 @@
         {/if}
         <div class="toast-body">
           <span class="toast-label">{startupToast.title}</span>
+          {#if startupMaintenanceStatus?.phase === 'running' && startupMaintenanceStatus.stage === 'purging_old_facts' && startupMaintenanceStatus.processedRows != null}
+            <span class="toast-detail">{startupMaintenanceStatus.processedRows.toLocaleString('pt-BR')} registros removidos</span>
+          {/if}
           {#if startupToast.error}<span class="toast-error">{startupToast.error}</span>{/if}
         </div>
         {#if startupMaintenanceStatus?.phase === 'failed'}
