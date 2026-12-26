@@ -1090,7 +1090,7 @@
     },
     {
       "id": "Records",
-      "contractVersion": 3,
+      "contractVersion": 4,
       "description": "Permite inspecionar uma coleção estruturada, comparar seus campos e refinar o conjunto com filtros, ordenação e paginação, sem ocultar registros.",
       "propsSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1172,6 +1172,41 @@
             "required": [
               "columnId",
               "direction"
+            ],
+            "additionalProperties": false
+          },
+          "presentation": {
+            "type": "object",
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "table",
+                  "list",
+                  "grid",
+                  "kanban",
+                  "timeline",
+                  "gallery"
+                ]
+              },
+              "titleColumn": {
+                "type": "string"
+              },
+              "previewColumn": {
+                "type": "string"
+              },
+              "timestampColumn": {
+                "type": "string"
+              },
+              "groupColumn": {
+                "type": "string"
+              },
+              "imageColumn": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "mode"
             ],
             "additionalProperties": false
           },

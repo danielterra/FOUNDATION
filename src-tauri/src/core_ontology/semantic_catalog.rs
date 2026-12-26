@@ -234,7 +234,7 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
             SPEC_SOURCE,
             "Specification Source",
             PropertyType::DatatypeProperty,
-            "xsd:string",
+            "rdf:JSON",
             vec![SPEC_CLASS],
         ),
         (
@@ -621,7 +621,7 @@ fn ensure_feature_view_template(conn: &mut Connection) -> Result<(), String> {
                 vec![Object::Literal {
                     value: include_str!("../../../src/lib/json-render/semantic/feature-view.json")
                         .into(),
-                    datatype: Some("xsd:string".into()),
+                    datatype: Some("rdf:JSON".into()),
                     language: None,
                 }],
             ),
@@ -1115,7 +1115,7 @@ fn replace_literal_property(
             predicate,
             vec![Object::Literal {
                 value: value.to_string(),
-                datatype: Some("xsd:string".to_string()),
+                datatype: Some(if predicate == SPEC_SOURCE { "rdf:JSON" } else { "xsd:string" }.to_string()),
                 language: None,
             }],
             SYNC_ORIGIN,
@@ -3182,7 +3182,7 @@ mod tests {
             ("Information", 1),
             ("MediaPreview", 2),
             ("Message", 1),
-            ("Records", 3),
+            ("Records", 4),
             ("RelationshipDiagram", 1),
             ("StatusUpdate", 1),
             ("Transcription", 8),

@@ -48,6 +48,7 @@ export type SemanticRecordsColumn = {
 export type SemanticRecordsCriteria = {
   filters: Array<{ columnId: string; operator: 'equals' | 'contains' | 'gt' | 'gte' | 'lt' | 'lte'; value: string }>;
   sort: { columnId: string; direction: 'asc' | 'desc' };
+  timeRange?: { columnId: string; start: string; end: string };
 };
 
 export type SemanticRecordsSource = { alias: string; label?: string; classIri?: string };

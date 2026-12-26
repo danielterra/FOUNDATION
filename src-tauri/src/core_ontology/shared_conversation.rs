@@ -212,12 +212,30 @@ fn ensure_conversation_widgets(conn: &mut Connection) -> Result<(), String> {
         return Err(format!("{INBOX} is not a ConversationInbox"));
     }
     for (iri, target, label, source, pins) in [
-        (CONVERSATION_SPEC, CONVERSATION_CLASS, "Conversation", include_str!("../../../src/lib/json-render/semantic/conversation-view.json"), &["Information_v1", "Records_v3", "Transcription_v8"][..]),
-        (INBOX_SPEC, INBOX, "Conversations", include_str!("../../../src/lib/json-render/semantic/conversation-inbox.json"), &["Records_v3"][..]),
+        (CONVERSATION_SPEC, CONVERSATION_CLASS, "Conversation", include_str!("../../../src/lib/json-render/semantic/conversation-view.json"), &["Information_v1", "Records_v4", "Transcription_v8"][..]),
+        (INBOX_SPEC, INBOX, "Conversations", include_str!("../../../src/lib/json-render/semantic/conversation-inbox.json"), &["Records_v4"][..]),
     ] {
         if Individual::exists(conn, iri).map_err(|error| error.to_string())? {
             if !owl::is_instance_of(conn, iri, "foundation:JsonRenderSpec") || owl::get_iri_property(conn, iri, "foundation:rendersEntity").map_err(|error| error.to_string())?.as_deref() != Some(target) {
                 return Err(format!("Shared conversation specification {iri} has a conflicting target"));
+            }
+            // Upgrade only the exact bundled inbox. Preserve customized specifications.
+            if iri == INBOX_SPEC
+                && owl::get_literal_property(conn, iri, "foundation:specSource").map_err(|error| error.to_string())?
+                    .and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok())
+                    == serde_json::from_str::<serde_json::Value>(include_str!("../../../src/lib/json-render/semantic/conversation-inbox-v3.json")).ok()
+            {
+                let spec = Individual::new(iri);
+                spec.replace_property_literals(conn, "foundation:specSource", vec![owl::Object::Literal {
+                    value: source.trim().into(), datatype: Some("rdf:JSON".into()), language: None
+                }], ORIGIN).map_err(|error| error.to_string())?;
+                let old = "foundation:SemanticComponentDefinition_Records_v3";
+                let existing_pins = owl::get_all_iri_properties(conn, iri, "foundation:usesComponentContract").map_err(|error| error.to_string())?;
+                if existing_pins.iter().any(|value| value == old) {
+                    Individual::clear_property(conn, iri, "foundation:usesComponentContract", ORIGIN).map_err(|error| error.to_string())?;
+                    let updated = existing_pins.into_iter().map(|pin| owl::Object::Iri(if pin == old { "foundation:SemanticComponentDefinition_Records_v4".into() } else { pin })).collect();
+                    spec.add_property(conn, "foundation:usesComponentContract", updated, ORIGIN).map_err(|error| error.to_string())?;
+                }
             }
             continue;
         }
@@ -226,7 +244,7 @@ fn ensure_conversation_widgets(conn: &mut Connection) -> Result<(), String> {
         for (predicate, values) in [
             (STATUS, vec![owl::Object::Iri(status.clone())]),
             ("foundation:rendersEntity", vec![owl::Object::Iri(target.into())]),
-            ("foundation:specSource", vec![owl::Object::Literal { value: source.trim().into(), datatype: Some("xsd:string".into()), language: None }]),
+            ("foundation:specSource", vec![owl::Object::Literal { value: source.trim().into(), datatype: Some("rdf:JSON".into()), language: None }]),
             ("foundation:widgetTypeId", vec![owl::Object::Literal { value: "semantic_json_render".into(), datatype: Some("xsd:string".into()), language: None }]),
             ("foundation:usesComponentContract", pins.iter().map(|pin| owl::Object::Iri(format!("foundation:SemanticComponentDefinition_{pin}"))).collect()),
         ] {
@@ -381,7 +399,7 @@ mod tests {
             ("foundation:sentAt", PropertyType::DatatypeProperty, "xsd:dateTime"),
             ("foundation:rendersEntity", PropertyType::ObjectProperty, "owl:Thing"),
             ("foundation:usesComponentContract", PropertyType::ObjectProperty, "owl:Thing"),
-            ("foundation:specSource", PropertyType::DatatypeProperty, "xsd:string"),
+            ("foundation:specSource", PropertyType::DatatypeProperty, "rdf:JSON"),
             ("foundation:widgetTypeId", PropertyType::DatatypeProperty, "xsd:string"),
             ("foundation:defaultWidgetType", PropertyType::DatatypeProperty, "xsd:string"),
             ("foundation:defaultWidgetSpec", PropertyType::ObjectProperty, "owl:Thing"),
@@ -389,7 +407,7 @@ mod tests {
         ] {
             Property::new(iri).assert(&mut conn, kind, iri, None, &["owl:Thing"], Some(range), None, "test").unwrap();
         }
-        for pin in ["Information_v1", "Records_v3", "Transcription_v8"] {
+        for pin in ["Information_v1", "Records_v4", "Transcription_v8"] {
             Individual::new(&format!("foundation:SemanticComponentDefinition_{pin}"))
                 .assert_without_icon(&mut conn, "owl:Thing", pin, "test").unwrap();
         }
@@ -423,7 +441,7 @@ mod tests {
         ] {
             Property::new(iri).assert(&mut conn, kind, iri, None, &["owl:Thing"], Some(range), None, "test").unwrap();
         }
-        for pin in ["Information_v1", "Records_v3", "Transcription_v8"] {
+        for pin in ["Information_v1", "Records_v4", "Transcription_v8"] {
             Individual::new(&format!("foundation:SemanticComponentDefinition_{pin}"))
                 .assert_without_icon(&mut conn, "owl:Thing", pin, "test").unwrap();
         }

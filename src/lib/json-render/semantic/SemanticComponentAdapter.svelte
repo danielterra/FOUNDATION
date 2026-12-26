@@ -22,6 +22,7 @@
   import { createVisibleMemberObserver } from './visibleMemberObserver';
   import { isTranscriptionAtBottom, resolveIncomingTranscriptionScrollTop } from './transcriptionScroll.js';
   import ArchitectureRelationshipBinding from '#lib/components/widgets/ArchitectureRelationshipBinding.svelte';
+  import RecordsPresentation from './RecordsPresentation.svelte';
   import { legacyWhatsAppPlaceholderMediaType, transcriptionAvatarInitials, transcriptionExtractionStatusMessage, transcriptionIngestionPresentation, transcriptionMediaPresentation, transcriptionMediaStatusMessage, transcriptionPayloadHasMedia, transcriptionPayloadPresentation } from './transcriptionPresentation';
 
   type Candidate = { value: string; title: string; description?: string; disabled?: boolean; comparison?: Record<string, string> };
@@ -98,6 +99,11 @@
   let recordsElementId = $derived(String(props.__semanticElementId ?? ''));
   let recordsPage = $derived(recordsElementId ? entityBindingContext?.getRecords(recordsElementId) : undefined);
   let recordsColumns = $derived((Array.isArray(props.columns) ? props.columns : []) as Array<{ id: string; label: string; valueType: string; unit?: string; sortable?: boolean; filterOperators?: string[] }>);
+  let recordsPresentation = $derived((props.presentation ?? {}) as {
+    mode?: 'table' | 'list' | 'grid' | 'kanban' | 'timeline' | 'gallery';
+    titleColumn?: string; previewColumn?: string; timestampColumn?: string; groupColumn?: string; imageColumn?: string;
+  });
+  let recordsMode = $derived(recordsPresentation.mode ?? 'table');
   let transcriptionSenderColumn = $derived(String(props.senderColumn ?? ''));
   let transcriptionTimestampColumn = $derived(String(props.timestampColumn ?? ''));
   let transcriptionContentColumn = $derived(String(props.contentColumn ?? ''));
@@ -1089,7 +1095,19 @@
         <p class="supporting-text" role="status">Carregando registros…</p>
       {:else if recordsPage.error && !recordsPage.rows.length}
         <div class="binding-error" role="alert"><span>{recordsPage.error}</span><Button variant="outline" size="sm" onclick={() => entityBindingContext?.retryRecords(recordsElementId)}>Tentar novamente</Button></div>
-      {:else if recordsPage.rows.length}
+      {:else if recordsPage.rows.length || recordsMode === 'timeline'}
+        {#if recordsMode !== 'table'}
+          <RecordsPresentation
+            mode={recordsMode}
+            presentation={recordsPresentation}
+            columns={recordsColumns}
+            rows={recordsPage.rows}
+            {entityBindingContext}
+            cell={recordCell}
+            criteria={recordsPage.criteria}
+            elementId={recordsElementId}
+          />
+        {:else}
         <div class="records-table-scroll">
           <table class="records-table">
             <thead><tr>
@@ -1129,6 +1147,7 @@
             </tbody>
           </table>
         </div>
+        {/if}
         <footer class="records-pagination" aria-live="polite">
           <span class="semantic-metadata">{recordsPage.rows.length} de {recordsPage.pageInfo.totalCount} registros{#if recordsPage.loading} · atualizando{/if}</span>
           {#if recordsPage.pageInfo.hasMore}<Button variant="outline" size="sm" disabled={recordsPage.loading} onclick={() => entityBindingContext?.loadRecords(recordsElementId, recordsPage.criteria, recordsPage.pageInfo.nextCursor)}><span class="material-symbols-outlined" aria-hidden="true">{recordsPage.loading ? 'progress_activity' : 'expand_more'}</span>Carregar próxima página</Button>{/if}

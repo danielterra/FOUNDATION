@@ -227,11 +227,19 @@ export const semanticCatalog = defineCatalog(schema, {
       description: 'Apresenta uma prévia de relações e permite abri-las na lousa usando seus controles de navegação.',
     },
     Records: {
-      contractVersion: 3,
+      contractVersion: 4,
       props: z.object({
         title: text,
         columns: z.array(recordsColumn).min(1),
         defaultSort: z.object({ columnId: text.min(1), direction: z.enum(['asc', 'desc']) }).strict(),
+        presentation: z.object({
+          mode: z.enum(['table', 'list', 'grid', 'kanban', 'timeline', 'gallery']),
+          titleColumn: optionalText,
+          previewColumn: optionalText,
+          timestampColumn: optionalText,
+          groupColumn: optionalText,
+          imageColumn: optionalText,
+        }).strict().optional(),
         pageSize: z.number().int().min(1).max(100).optional(),
         emptyMessage: optionalText,
       }).strict(),

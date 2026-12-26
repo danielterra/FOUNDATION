@@ -383,12 +383,34 @@ pub fn get_entity_records_page(
                 related_records: BTreeMap::new(),
                 related_record_entity_iris: BTreeMap::new(),
             };
-            if records_row_matches_filters(&row, &request.filters)? {
-                rows.push(row);
-            }
+            rows.push(row);
         }
     }
 
+    // Project before pagination only when a related field controls the result.
+    let needs_related_order = request.sources.iter().any(|source| {
+        source.related_records.iter().any(|related| {
+            related.fields.contains_key(&request.sort.column_id)
+                || request.filters.iter().any(|filter| related.fields.contains_key(&filter.column_id))
+        })
+    });
+    if needs_related_order {
+        attach_related_records(conn, &mut rows, &request.sources, snapshot_tx)?;
+        for row in &mut rows {
+            for fields in row.related_records.values() {
+                for (key, values) in fields {
+                    row.values.insert(key.clone(), values.clone());
+                }
+            }
+        }
+    }
+    let mut filtered = Vec::with_capacity(rows.len());
+    for row in rows {
+        if records_row_matches_filters(&row, &request.filters)? {
+            filtered.push(row);
+        }
+    }
+    let mut rows = filtered;
     rows.sort_by(|left, right| {
         let left_value = left
             .values
@@ -419,7 +441,16 @@ pub fn get_entity_records_page(
         .skip(offset)
         .take(end - offset)
         .collect::<Vec<_>>();
-    attach_related_records(conn, &mut page_rows, &request.sources, snapshot_tx)?;
+    if !needs_related_order {
+        attach_related_records(conn, &mut page_rows, &request.sources, snapshot_tx)?;
+        for row in &mut page_rows {
+            for fields in row.related_records.values() {
+                for (key, values) in fields {
+                    row.values.insert(key.clone(), values.clone());
+                }
+            }
+        }
+    }
     project_whatsapp_mention_content(conn, &mut page_rows, &request.sources, snapshot_tx);
     project_whatsapp_record_senders(conn, &mut page_rows, &request.sources, snapshot_tx)?;
     let has_more = end < total_count;
@@ -532,6 +563,7 @@ fn validate_records_request(
             all_columns.insert(column_id.as_str());
         }
         let mut related_aliases = HashSet::new();
+        let mut projected_columns = source.fields.keys().map(String::as_str).collect::<HashSet<_>>();
         related_source_count = related_source_count.saturating_add(source.related_records.len());
         if related_source_count > MAX_RECORD_RELATED_SOURCES {
             return Err(format!(
@@ -539,6 +571,9 @@ fn validate_records_request(
             ));
         }
         for related in &source.related_records {
+            for column_id in related.fields.keys() {
+                all_columns.insert(column_id.as_str());
+            }
             if related.alias.trim().is_empty()
                 || related.property_iri.trim().is_empty()
                 || related.class_iri.trim().is_empty()
@@ -575,6 +610,9 @@ fn validate_records_request(
                     "Related Records '{}' contains an empty field key or IRI",
                     related.alias
                 ));
+            }
+            if related.fields.keys().any(|key| !projected_columns.insert(key.as_str())) {
+                return Err(format!("Records source '{}' has duplicate projected column IDs", source.alias));
             }
             if related.alias == source.alias {
                 return Err(format!(
@@ -636,9 +674,12 @@ fn attach_related_records(
                     predicate: predicate.clone(),
                 })
                 .collect::<Vec<_>>();
-            let projected = owl::get_related_projection_page(
+            // The Core projection API accepts at most 100 parents per request.
+            let mut projected = Vec::new();
+            for parents in parent_iris.chunks(100) {
+                projected.extend(owl::get_related_projection_page(
                 conn,
-                &parent_iris,
+                parents,
                 &related.property_iri,
                 &related.direction,
                 &related.class_iri,
@@ -647,7 +688,8 @@ fn attach_related_records(
                 &fields,
                 related.limit,
                 snapshot_tx,
-            )?;
+                )?);
+            }
             let by_parent = projected
                 .into_iter()
                 .map(|record| {

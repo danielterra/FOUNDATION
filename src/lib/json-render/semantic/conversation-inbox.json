@@ -24,7 +24,13 @@
           {
             "id": "preview",
             "label": "Última mensagem",
-            "valueType": "reference"
+            "valueType": "text"
+          },
+          {
+            "id": "latest",
+            "label": "Última atividade",
+            "valueType": "date_time",
+            "sortable": true
           },
           {
             "id": "status",
@@ -33,11 +39,18 @@
           }
         ],
         "defaultSort": {
-          "columnId": "name",
-          "direction": "asc"
+          "columnId": "latest",
+          "direction": "desc"
         },
         "pageSize": 25,
-        "emptyMessage": "Nenhuma conversa encontrada."
+        "emptyMessage": "Nenhuma conversa encontrada.",
+        "presentation": {
+          "mode": "list",
+          "titleColumn": "name",
+          "previewColumn": "preview",
+          "timestampColumn": "latest",
+          "imageColumn": "peer"
+        }
       },
       "bindings": {
         "records": {
@@ -49,9 +62,24 @@
               "fields": {
                 "name": "rdfs:label",
                 "peer": "foundation:hasParticipant",
-                "status": "foundation:hasStatus",
-                "preview": "foundation:conversationLatestMessage"
-              }
+                "status": "foundation:hasStatus"
+              },
+              "relatedRecords": [
+                {
+                  "alias": "latestMessage",
+                  "classIri": "foundation:Message",
+                  "propertyIri": "foundation:partOfConversation",
+                  "direction": "incoming",
+                  "fields": {
+                    "preview": "foundation:content",
+                    "latest": "foundation:sentAt"
+                  },
+                  "cardinality": "latest",
+                  "orderBy": "foundation:sentAt",
+                  "order": "desc",
+                  "limit": 1
+                }
+              ]
             }
           ]
         }

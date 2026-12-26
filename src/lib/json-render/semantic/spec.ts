@@ -268,6 +268,26 @@ export function validateSemanticSpec(input: unknown): SemanticSpecValidation {
         columnIds.add(column.id);
       }
       const defaultSort = props.defaultSort as { columnId?: unknown; direction?: unknown } | undefined;
+      const presentation = props.presentation as Record<string, unknown> | undefined;
+      if (presentation) {
+        const required: Record<string, string[]> = {
+          table: [], list: ['titleColumn'], grid: ['titleColumn'],
+          kanban: ['titleColumn', 'groupColumn'], timeline: ['titleColumn', 'timestampColumn'],
+          gallery: ['titleColumn', 'imageColumn'],
+        };
+        const mode = String(presentation.mode);
+        if (!required[mode] || required[mode].some(key => !presentation[key])) {
+          return { success: false, message: 'A apresentação de Records não tem os campos obrigatórios.' };
+        }
+        for (const key of ['titleColumn', 'previewColumn', 'timestampColumn', 'groupColumn', 'imageColumn']) {
+          if (presentation[key] && !columnIds.has(String(presentation[key]))) {
+            return { success: false, message: 'A apresentação de Records referencia uma coluna inexistente.' };
+          }
+        }
+        if (mode === 'timeline' && !columns.some(c => c.id === presentation.timestampColumn && ['date', 'date_time'].includes(String((c as { valueType?: string }).valueType)))) {
+          return { success: false, message: 'A linha do tempo precisa de uma coluna de data.' };
+        }
+      }
       const sortableDefault = columns.find((column) => column.id === defaultSort?.columnId);
       if (!sortableDefault || sortableDefault.sortable === false) {
         return { success: false, message: 'A ordenação inicial de Records precisa usar uma coluna ordenável.' };

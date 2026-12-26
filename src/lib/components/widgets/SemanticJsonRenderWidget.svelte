@@ -518,7 +518,10 @@ import { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalesce
           entityIri: sourceEntityIri,
           snapshotTx: sourceSnapshotTx,
           sources: recordsBinding.sources,
-          filters: criteria.filters,
+          filters: [...criteria.filters, ...(criteria.timeRange ? [
+            { columnId: criteria.timeRange.columnId, operator: 'gte', value: criteria.timeRange.start },
+            { columnId: criteria.timeRange.columnId, operator: 'lt', value: criteria.timeRange.end },
+          ] : [])],
           sort: requestSort,
           pageSize: Number(spec?.elements[elementId]?.props?.pageSize ?? 25),
           cursor,

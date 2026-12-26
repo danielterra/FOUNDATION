@@ -230,7 +230,7 @@ test('ontology-published component contract versions match the frontend declarat
   assert.equal(semanticCatalogManifest.version, 2, 'component contract updates must not bump the global manifest version');
   assert.deepEqual(
     { ValueEntry: versions.ValueEntry, MediaPreview: versions.MediaPreview, Message: versions.Message, StatusUpdate: versions.StatusUpdate, Information: versions.Information, Details: versions.Details, Comparison: versions.Comparison, Distribution: versions.Distribution, Records: versions.Records, Transcription: versions.Transcription },
-    { ValueEntry: 2, MediaPreview: 2, Message: 1, StatusUpdate: 1, Information: 1, Details: 2, Comparison: 3, Distribution: 2, Records: 3, Transcription: 8 },
+    { ValueEntry: 2, MediaPreview: 2, Message: 1, StatusUpdate: 1, Information: 1, Details: 2, Comparison: 3, Distribution: 2, Records: 4, Transcription: 8 },
   );
 });
 
@@ -1434,4 +1434,31 @@ test('legacy component specs continue validating in the original catalog', () =>
     assert.equal(validateLegacyJsonSpec(legacySpec), true);
   }
   assert.equal(Object.hasOwn(componentCatalog.data.components, 'EntityList'), false, 'EntityList is not currently part of the legacy catalog');
+});
+
+test('Records timeline uses continuous local time ticks and calendar navigation', async () => {
+  const timeline: any = await jiti.import('./recordsPresentation.ts');
+  const date = new Date(2026, 11, 25, 10, 37);
+  const quarter = timeline.timelineWindow(date, '15min');
+  assert.equal(quarter.ticks.length, 96);
+  assert.equal(quarter.start.getHours(), 0);
+  assert.equal(timeline.timelineWindow(date, '30min').ticks.length, 48);
+  assert.equal(timeline.timelineWindow(date, 'hour').ticks.length, 24);
+  assert.equal(timeline.timelineWindow(date, 'month').ticks.length, 12);
+  assert.equal(timeline.timelineWindow(date, 'year').ticks.length, 10);
+  assert.equal(timeline.moveTimeline(date, 'day', 1).getMonth(), 0);
+  assert.equal(timeline.moveTimeline(date, 'hour', -1).getDate(), 24);
+});
+
+test('Records validates presentation fields and timeline date columns', () => {
+  const spec = structuredClone(semanticExamples.Records);
+  const props = spec.elements.ledger.props as any;
+  props.presentation = { mode: 'timeline', titleColumn: 'description', timestampColumn: 'date' };
+  assert.equal(validateSemanticSpec(spec).success, true);
+  props.presentation.timestampColumn = 'amount';
+  assert.equal(validateSemanticSpec(spec).success, false);
+  props.presentation = { mode: 'kanban', titleColumn: 'description', groupColumn: 'missing' };
+  assert.equal(validateSemanticSpec(spec).success, false);
+  props.presentation = { mode: 'list' };
+  assert.equal(validateSemanticSpec(spec).success, false);
 });
