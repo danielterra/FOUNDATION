@@ -715,6 +715,38 @@ mod tests {
         assert_eq!(response.stop_reason.as_deref(), Some("tool_calls"));
     }
 
+    #[tokio::test]
+    async fn local_sse_transport_ignores_provisional_and_deduplicates_completed_calls() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = [
+            event(json!({"type":"response.output_item.added","item":{
+                "type":"function_call","call_id":"call-1","name":"search","arguments":""
+            }})),
+            event(json!({"type":"response.function_call_arguments.delta","delta":"{\"query\":\"test\"}"})),
+            event(json!({"type":"response.completed","response":{"output":[
+                {"type":"function_call","call_id":"call-1","name":"search","arguments":"{\"query\":\"test\"}"},
+                {"type":"function_call","call_id":"call-1","name":"search","arguments":"{\"query\":\"test\"}"}
+            ]}})),
+        ].concat();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let _ = socket.read(&mut request).unwrap();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            for chunk in body.as_bytes().chunks(7) {
+                socket.write_all(chunk).unwrap();
+                socket.flush().unwrap();
+            }
+        });
+        let response = reqwest::get(format!("http://{address}/stream")).await.unwrap();
+        let result = OpenAIResponsesProvider::collect_stream(response, |_| {}).await.unwrap();
+        server.join().unwrap();
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.tool_calls[0].input["query"], "test");
+    }
+
     #[test]
     fn stream_accumulator_propagates_provider_failure_and_missing_completion() {
         let mut failed = ResponseStreamAccumulator::default();
