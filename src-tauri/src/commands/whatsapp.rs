@@ -5922,6 +5922,27 @@ pub(crate) fn start_outgoing_message_worker<R: tauri::Runtime + 'static>(app: Ap
     });
 }
 
+async fn dispatch_shared_whatsapp_text<F, Fut>(
+    source: &str,
+    account: Option<String>,
+    chat: &str,
+    id: &str,
+    content: String,
+    send: F,
+) -> Result<(), &'static str>
+where
+    F: FnOnce(whatsapp_rust::Jid, whatsapp_rust::MessageId, String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), ()>>,
+{
+    let account = account.ok_or("unconfirmed")?;
+    if crate::data_sync::source::integrated_library_data_source_iri("whatsapp", &account) != source {
+        return Err("unconfirmed");
+    }
+    let destination = whatsapp_rust::Jid::from_str(chat).map_err(|_| "failed")?;
+    let id = whatsapp_rust::MessageId::new(id).map_err(|_| "failed")?;
+    send(destination, id, content).await.map_err(|_| "unconfirmed")
+}
+
 async fn process_shared_outgoing_whatsapp_message(
     service: &WhatsAppService,
     executor: &DbExecutor,
@@ -5943,22 +5964,29 @@ async fn process_shared_outgoing_whatsapp_message(
             return Err("failed");
         };
         let client = service.send_client().map_err(|_| "unconfirmed")?;
-        let account = client.pn().and_then(normalized_phone_from_pn_jid).ok_or("unconfirmed")?;
-        if crate::data_sync::source::integrated_library_data_source_iri("whatsapp", &account) != source { return Err("unconfirmed"); }
-        let destination = whatsapp_rust::Jid::from_str(&chat).map_err(|_| "failed")?;
-        let id = whatsapp_rust::MessageId::new(&id).map_err(|_| "failed")?;
-        client.send(whatsapp_rust::SendRequest::new(
-            &destination, whatsapp_rust::waproto::whatsapp::Message::text(content),
-        ).with_options(whatsapp_rust::SendOptions::default().with_message_id(id)))
-            .await.map_err(|_| "unconfirmed")?;
+        let account = client.pn().and_then(normalized_phone_from_pn_jid);
+        dispatch_shared_whatsapp_text(&source, account, &chat, &id, content, |destination, id, content| async move {
+            client.send(whatsapp_rust::SendRequest::new(
+                &destination, whatsapp_rust::waproto::whatsapp::Message::text(content),
+            ).with_options(whatsapp_rust::SendOptions::default().with_message_id(id)))
+                .await.map(|_| ()).map_err(|_| ())
+        }).await?;
         Ok::<_, &str>("sent")
     }.await;
     let state = result.unwrap_or_else(|state| state).to_string();
+    let status = match state.as_str() {
+        "sent" => WHATSAPP_OUTGOING_STATUS_SENT,
+        "failed" => WHATSAPP_OUTGOING_STATUS_FAILED,
+        _ => WHATSAPP_OUTGOING_STATUS_UNCONFIRMED,
+    };
     let iri = message_iri.to_string();
-    let _ = executor.write(move |conn| {
+    let persisted = executor.write(move |conn| {
         crate::owl::replace_all_property_literals(conn, &iri, "foundation:outgoingTransportState", &[&state], "whatsapp_outgoing").map_err(|e| e.to_string())?;
         Ok(String::new())
     }).await;
+    if persisted.is_ok() {
+        let _ = crate::whatsapp_store::set_outgoing_whatsapp_message_status(executor, message_iri.to_string(), status).await;
+    }
     true
 }
 
@@ -9286,7 +9314,7 @@ pub async fn whatsapp__send_shared_text(
             let label: String = text.chars().take(60).collect();
             message.assert_without_icon(conn, "foundation:Message", &label, "whatsapp_outgoing").map_err(|e| e.to_string())?;
             for (property, object) in [
-                ("foundation:hasStatus", crate::owl::Object::Iri("foundation:Pending".into())),
+                ("foundation:hasStatus", crate::owl::Object::Iri(WHATSAPP_OUTGOING_STATUS_SENDING.into())),
                 ("foundation:sender", crate::owl::Object::Iri("foundation:ThisUser".into())),
                 ("foundation:partOfConversation", crate::owl::Object::Iri(conversation_iri.clone())),
                 ("foundation:messageDataSource", crate::owl::Object::Iri(expected_source)),
@@ -11924,6 +11952,23 @@ mod tests {
             Err("transport_disconnected")
         );
         assert_eq!(super::send_client_readiness(true, true, true), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn shared_send_uses_only_the_confirmed_account_and_transport() {
+        let account = "5511999999999".to_string();
+        let source = crate::data_sync::source::integrated_library_data_source_iri("whatsapp", &account);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let send = |_: whatsapp_rust::Jid, _: whatsapp_rust::MessageId, text: String| {
+            assert_eq!(text, "Synthetic message");
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Ok(()) }
+        };
+        assert_eq!(super::dispatch_shared_whatsapp_text(&source, Some(account.clone()),
+            "123@s.whatsapp.net", "test-message", "Synthetic message".into(), send).await, Ok(()));
+        assert_eq!(super::dispatch_shared_whatsapp_text("test:other-source", Some(account),
+            "123@s.whatsapp.net", "test-message", "Synthetic message".into(), send).await, Err("unconfirmed"));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -259,6 +259,16 @@
       default: return null;
     }
   }
+  function groupWhatsAppReactions(items: BoundPropertyItem[]) {
+    const groups = new Map<string, { value: string; count: number; authors: string[] }>();
+    for (const item of items) {
+      const group = groups.get(item.value) ?? { value: item.value, count: 0, authors: [] };
+      group.count += 1;
+      group.authors.push(item.valueLabel ?? 'Autor não identificado');
+      groups.set(item.value, group);
+    }
+    return [...groups.values()];
+  }
   function sameTranscriptionSender(left: BoundPropertyItem | undefined, right: BoundPropertyItem | undefined) {
     if (!left || !right) return false;
     return left.isObjectProperty && right.isObjectProperty
@@ -1342,8 +1352,8 @@
               {#if contentText && !contentIsPlaceholder}<p class="transcription-content">{contentText}</p>{/if}
               {#if row.values['__whatsappReactions']?.length}
                 <div class="transcription-reactions" aria-label="Reações à mensagem">
-                  {#each row.values['__whatsappReactions'] as reaction}
-                    <span title={reaction.valueLabel ?? 'Autor não identificado'} aria-label={`${reaction.value} · ${reaction.valueLabel ?? 'Autor não identificado'}`}>{reaction.value}</span>
+                  {#each groupWhatsAppReactions(row.values['__whatsappReactions']) as reaction (reaction.value)}
+                    <span title={reaction.authors.join(', ')} aria-label={`${reaction.value} · ${reaction.count} reações · ${reaction.authors.join(', ')}`}>{reaction.value}{#if reaction.count > 1} {reaction.count}{/if}</span>
                   {/each}
                 </div>
               {/if}

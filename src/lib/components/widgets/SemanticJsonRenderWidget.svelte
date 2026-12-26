@@ -259,6 +259,14 @@ import { semanticWidthLimit, addWhatsAppDeliveryProjection, buildRuntimeSemantic
   });
 
   const entitySubscription = createEntitySubscription((event) => {
+    // Incoming observations (including WhatsApp reactions) reference visible
+    // records. Refresh their snapshot when that relation changes.
+    if (event.type === 'referenced' && Object.values(recordsStates)
+      .some((state) => state.sources.some((source) => source.classIri === 'foundation:Message' || source.classIri === 'foundation:WhatsAppMessage')
+        && state.rows.some((row) => row.entityIri === event.entityId))) {
+      void refreshSourceSnapshot(event.tx);
+      return;
+    }
     const action = semanticWidgetEventAction({
       eventType: event.type,
       eventEntityIri: event.entityId,
