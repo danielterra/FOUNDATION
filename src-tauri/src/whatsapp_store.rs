@@ -8986,7 +8986,6 @@ pub async fn update_recovery_checkpoint(
 // @story foundation:UserStory_1794857495179
 // Resolve only a durably staged, correlated page. Logical retraction retains
 // the technical reservation history while releasing the active budget.
-#[cfg(test)]
 pub(crate) async fn advance_staged_history_page(
     executor: &DbExecutor,
     conversation_key: String,
