@@ -23,7 +23,7 @@ Before dispatch and after handoff, apply the mandatory Feature â†’ User Story â†
 
 Foundation is in Alpha (`v0.*.*`) and has no users. Do not require backward compatibility for obsolete API or storage contracts. For Data Sync, require the DataSource as the only source configuration authority. Remove legacy account-based contracts and fallbacks within approved scope. Preserve current persisted data unless an approved migration changes it.
 
-The primary agent moves each assigned User Story to `InProgress` at execution start and reads it back. Astra updates assigned ACs to `Em Desenvolvimento` at start and `Implementado` when implementation and required checks are done, recording concise evidence and reading back each transition. The primary agent reviews the handoff, performs a quick risk-based check of the main user outcome, records independent validation evidence, and alone sets final AC and User Story statuses. Follow `.agents/skills/development-govern/SKILL.md` for lifecycle ownership and allowed statuses.
+The primary agent moves each assigned User Story to `InProgress` at execution start and reads it back. The coordinator updates assigned ACs to `Em Desenvolvimento` at start and `Implementado` when implementation and required checks are done, recording concise evidence and reading back each transition. The primary agent reviews the handoff, performs a quick risk-based check of the main user outcome, records independent validation evidence, and alone sets final AC and User Story statuses. Follow `.agents/skills/development-govern/SKILL.md` for lifecycle ownership and allowed statuses.
 
 ## Before dispatch
 

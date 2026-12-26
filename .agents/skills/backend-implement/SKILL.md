@@ -18,7 +18,7 @@ Use for Rust/Tauri, ontology command, storage, and platform integration work. Al
 - Implement the approved Feature/User Story/AC scope and plan end to end. Investigate and fix defects or integration issues encountered within that scope, make routine implementation choices, and complete the assigned checks before handoff. Do not return to the primary agent for routine details.
 - Escalate only when a decision changes approved scope, a cross-component contract, data semantics, or migration. Also escalate when the user must decide.
   Report the evidence. Continue independent approved work.
-- Astra must set for each assigned AC `foundation:Status_1796152263544` (Em Desenvolvimento) when work starts and `foundation:Status_1796152263613` (Implementado) only after code and required developer checks pass. Use the coder’s evidence to record the transition and read the status back immediately.
+- The coordinator must set for each assigned AC `foundation:Status_1796152263544` (Em Desenvolvimento) when work starts and `foundation:Status_1796152263613` (Implementado) only after code and required developer checks pass. Use the coder’s evidence to record the transition and read the status back immediately.
 - Never change parent Feature/UserStory status or set final outcome statuses.
 
 ### Refactor requests
@@ -163,7 +163,7 @@ Use for Rust/Tauri, ontology command, storage, and platform integration work. Al
 - Allow closures until the planned closures-to-named-functions refactor is complete; reintroduce a named-functions-only rule only after that refactor.
 
 ### Checks and coordination
-- Use the exclusive task Rust target assigned by Astra. Coordinate concurrency with Astra under `code-deliver`. Use test-driven development for backend changes. Reuse valid test evidence and rerun checks invalidated by edits.
+- Use the exclusive task Rust target assigned by the coordinator. Coordinate concurrency with the coordinator under `code-deliver`. Use test-driven development for backend changes. Reuse valid test evidence and rerun checks invalidated by edits.
 - Run `cargo check` or `cargo build --manifest-path src-tauri/Cargo.toml` for Rust changes.
 - If changing a `#[cfg(test)]` module, run `cargo test` or `cargo check --tests`; `cargo check` alone skips test code.
 - If Cargo.toml, profiles, features, or dependencies change, use `cargo build` before the user runs `tauri dev` to avoid duplicate codegen. Warn before profile/feature changes that invalidate build cache.

@@ -20,7 +20,7 @@ Use this skill when planning or reviewing architecture for reusable Foundation p
   List artifacts under **Create**, **Modify**, and **Remove**. Include files, components, ontology contracts, and dependencies when relevant. Write “None” when a list is empty. The coder chooses private code structure within these limits.
 - Return the structured proposal to the primary agent. The primary agent records the reviewed contracts and status after the applicable approval gate. Implementation is assigned only by `$userstory-implement` or `$feature-implement`. If architecture requires a material change to approved scope, return that change to the primary agent for user approval.
 - Keep planning, implementation, and final statuses separate. The primary agent records and reads back approval transitions.
-  Astra updates AC and refactor records from the coder’s evidence. The primary agent records independent validation and final outcomes. Follow `.agents/skills/development-govern/SKILL.md` for status names and owners.
+  The coordinator updates AC and refactor records from the coder’s evidence. The primary agent records independent validation and final outcomes. Follow `.agents/skills/development-govern/SKILL.md` for status names and owners.
 - Reuse approvals that already cover the proposed delivery. Send applicable new or changed UX and architecture contracts to the primary agent for approval.
 - ALWAYS make operations idempotent across retries, startup, remounts, and development reloads. Identify one authoritative state and avoid duplicate control state.
 - Plan isolated task worktrees and exclusive Rust targets as defined in `code-deliver`. Preserve user and concurrent-agent changes.

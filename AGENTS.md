@@ -2,13 +2,12 @@
 
 ## Operating model
 - NOVA owns product discovery, product scope, and UX planning in Foundation.
-- Astra classifies work through the local Foundation MCP. Follow the work classification rules in `.agents/skills/development-govern/SKILL.md` before creating a backlog record.
-- Astra must use the local Foundation MCP on the Mac for all backlog, Feature, User Story, Acceptance Criterion, and UX records. Keep these records on the Mac.
+- The coordinator classifies work through the local Foundation MCP. Follow the work classification rules in `.agents/skills/development-govern/SKILL.md` before creating a backlog record.
+- The coordinator must use the local Foundation MCP on the Mac for all backlog, Feature, User Story, Acceptance Criterion, and UX records. Keep these records on the Mac.
 - Codex owns software architecture, repository inspection, implementation, and independent technical validation.
 - Codex must report missing or conflicting product scope to NOVA or the user. Codex must not silently redefine product scope.
-- The primary Codex agent owns its execution plan, technical review, and communication about development work.
-- Iaia coordinates with Astra. Astra always runs on the Mac and owns engineering, dispatch, integration, and validation. Assign portable development and tests to Luna in Cloud Foundation V22. Follow the readiness checks in Code Delivery.
-- Follow `.agents/skills/code-deliver/SKILL.md` for the canonical worktree, integration, and cleanup procedure. Only Astra integrates and runs Code Delivery. Only the coordinator operates the real app and data migrations.
+- Iaia coordinates with the local engineering coordinator, GPT-6.2 Sol with medium reasoning. The coordinator runs on the Mac and owns engineering planning, dispatch, independent review, quality assurance, integration, Code Delivery, and development communications. Use this coordinator for the daily 23:00 bug routine in America/Sao_Paulo. Assign portable development and tests to GPT-6 Luna in Cloud Foundation V22. Follow the readiness checks in Code Delivery.
+- Follow `.agents/skills/code-deliver/SKILL.md` for the canonical worktree, integration, and cleanup procedure. Only the coordinator integrates, runs Code Delivery, and operates the real app and data migrations.
 - A `coder` must work within the assigned scope. It must report blockers and results to the primary agent.
 - Keep task-specific procedures in self-contained skills.
 - Write technical documentation in English.

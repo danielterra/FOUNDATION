@@ -5,7 +5,7 @@ description: Deliver completed FOUNDATION changes from review and fixes through 
 
 # Code Delivery
 
-Read `.agents/skills/devops-manage/SKILL.md` and `AGENTS.md`. Astra is the integration owner. Iaia coordinates with Astra. Follow this procedure for each task. Keep releases, tags, PR merges, and deployment in their separately authorized workflows.
+Read `.agents/skills/devops-manage/SKILL.md` and `AGENTS.md`. The coordinator is the integration owner. Follow this procedure for each task. Keep releases, tags, PR merges, and deployment in their separately authorized workflows.
 
 ## Scope and authorization
 
@@ -13,15 +13,15 @@ Inspect the branch, upstream, `git status --short`, and `git diff --stat HEAD`. 
 
 ## Route work from the Mac
 
-- Astra stays on the Mac. Read and update product records only through the local Foundation MCP. Keep the real app, migrations, private data, and hardware-specific checks on the Mac under Astra.
+- The coordinator stays on the Mac. Read and update product records only through the local Foundation MCP. Keep the real app, migrations, private data, and hardware-specific checks on the Mac under the coordinator.
 - Verify private publication and a successful smoke test before dispatch. Until then, queue new portable tasks. Existing local deliveries may finish. On each fresh virtual machine, activate the pinned setup and verify the baseline revisions, Rust, Node, the native smoke check, and a short synthetic test. Fetch the latest V22 branch and the exact Core revision from the Desktop lockfile before creating the task branch. Do not use the setup baseline as the delivery base.
 - Give Luna a separate Cloud virtual machine and task branch for each portable implementation, heavy build, or synthetic test. Send only the minimum technical brief, the verified version revision, synthetic cases, and required checks. Exclude database copies, MCP exports, credentials, user profiles, personal data, and private logs.
-- Retrieve the task commit and test evidence through the private handoff. Astra verifies the revision and evidence locally, then rebases and integrates one task at a time. If Cloud checks cannot exercise Mac hardware or real data, Astra performs the required checks on the Mac. Record the result through the local MCP.
+- Retrieve the task commit and test evidence through the private handoff. The coordinator verifies the revision and evidence locally, then rebases and integrates one task at a time. If Cloud checks cannot exercise Mac hardware or real data, the coordinator performs the required checks on the Mac. Record the result through the local MCP.
 - Keep the task environment until the handoff is verified. Apply the cleanup checklist to the isolated environment and the local integration worktree. Release only resources owned by the completed task.
 
 ## Check the private V22 Linux virtual machine
 
-Run this check only in the assigned Linux virtual machine. Run it in the Desktop repository before a build. Compare the fetched `origin/0.22.0` revision with the current SHA from Astra. If they differ, report the mismatch and wait for an updated base. Do not use `main`.
+Run this check only in the assigned Linux virtual machine. Run it in the Desktop repository before a build. Compare the fetched `origin/0.22.0` revision with the current SHA from the coordinator. If they differ, report the mismatch and wait for an updated base. Do not use `main`.
 
 ```sh
 . /workspace/v22/activate || exit 1
@@ -46,11 +46,11 @@ fi
 
 ## Delivery scope
 
-Astra creates a clean worktree and temporary branch per task from the current V22 (0.22.0) version branch. Give each task a named, exclusive `CARGO_TARGET_DIR` outside the shared checkout and shared targets. Luna works only in that worktree. Parallelize independent tasks within available RAM and CPU. Luna must not use the main checkout, real app, real database or ports, publish, or run Code Delivery. For backend work, use test-driven development with focused unit or regression tests; do not start the real app. Luna may commit locally and must return the branch, SHA, changed paths, checks, and limits to Astra. Review and deliver only that package to the version branch. Preserve unrelated WIP and unpublished commits. Verify the outgoing range before pushing; stop if it contains unreviewed changes. Never force-push. Bug packages require focused unit tests; reuse valid evidence without an additional validation round.
+The coordinator creates a clean worktree and temporary branch per task from the current V22 (0.22.0) version branch. Give each task a named, exclusive `CARGO_TARGET_DIR` outside the shared checkout and shared targets. Luna works only in that worktree. Parallelize independent tasks within available RAM and CPU. Luna must not use the main checkout, real app, real database or ports, publish, or run Code Delivery. For backend work, use test-driven development with focused unit or regression tests; do not start the real app. Luna may commit locally and must return the branch, SHA, changed paths, checks, and limits to the coordinator. Review and deliver only that package to the version branch. Preserve unrelated WIP and unpublished commits. Verify the outgoing range before pushing; stop if it contains unreviewed changes. Never force-push. Bug packages require focused unit tests; reuse valid evidence without an additional validation round.
 
 ## Integrate one task at a time
 
-- Astra checks scope, task evidence, and uncommitted or unintegrated work. Update the version base from the verified remote. Rebase the task branch in its worktree onto the current version branch. Resolve conflicts without discarding user work; stop for a material conflict.
+- The coordinator checks scope, task evidence, and uncommitted or unintegrated work. Update the version base from the verified remote. Rebase the task branch in its worktree onto the current version branch. Resolve conflicts without discarding user work; stop for a material conflict.
 - Revalidate checks affected by the rebase. Only the coordinator may run the real app or migrations. Validate the user entry point when the change affects it. Record the exact approved SHA.
 - Deliver only that SHA to the version branch by fast-forward or an appropriate merge. Never force-push the version branch. Verify the remote result and return the main checkout to a clean version branch without overwriting existing work. If it is dirty, preserve the work and report the blocker.
 

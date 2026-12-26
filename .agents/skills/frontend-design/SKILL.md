@@ -3,7 +3,7 @@ name: frontend-design
 description: "Design, implement, and validate Foundation frontend UX, semantic components, widgets, realtime behavior, and visual interactions."
 ---
 
-Use for Svelte, widgets, semantic components, styling, and visual interactions. Run the required checks and report reproducible UI steps to Astra. Astra inspects the user entry point against the relevant Acceptance Criteria and records observed evidence.
+Use for Svelte, widgets, semantic components, styling, and visual interactions. Run the required checks and report reproducible UI steps to the coordinator. The coordinator inspects the user entry point against the relevant Acceptance Criteria and records observed evidence.
 
 The coordinator manages the real app and its validation session.
 
@@ -94,4 +94,4 @@ The coordinator manages the real app and its validation session.
 - Separate diagnosis/proposal from implementation when the user asks to decide first. Extract durable principles from user corrections and record them in this skill when asked or through the approved product process; do not edit `AGENTS.md` without first telling the user what change is proposed.
 - Classify scope before creating work items: configured-application-only behavior belongs in that app's ontology/automation/widget; create Foundation Feature/User Story only for reusable platform behavior.
 - Use shadcn-svelte primitives from `src/lib/components/ui/` when suitable; extend shared variants rather than adding call-site-only CSS. Do not add render-dispatch catch-all fallbacks; fix missing concrete mappings. Do not add compatibility/fallback behavior without explicit user approval.
-- Code comments explain why, not what. Do not suppress warnings/errors or add redundant wrappers/TODOs. Provide reproducible steps for relevant loading, empty, error, and success states. Astra manages the app and records visual validation evidence.
+- Code comments explain why, not what. Do not suppress warnings/errors or add redundant wrappers/TODOs. Provide reproducible steps for relevant loading, empty, error, and success states. The coordinator manages the app and records visual validation evidence.
