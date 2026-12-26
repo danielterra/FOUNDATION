@@ -31,8 +31,6 @@
   let boardSelectionLoading = $state(false);
   let boardSelectionSlow = $state(false);
   let pendingBoardSelection = $state(null);
-  const BOARD_SELECTION_KEY = 'selectedBoardConversationIri';
-  const DEFAULT_BOARD = '__default__';
   let activeBlackboardIri = $state(null);
   let blackboardResolutionId = 0;
   let chatVisibilityRequestId = 0;
@@ -237,23 +235,8 @@
   // @ac foundation:AcceptanceCriterion_1793817916310
   async function commitBoardSelection(selection, blackboardIri) {
     activeBlackboardIri = blackboardIri;
-    activeBoardConversationIri = selection.conversationIri;
-    if (selection.kind === 'conversation') {
-      const previousVisibility = isChatOpen;
-      activeConversationIri = selection.conversationIri;
-
-      localStorage.setItem(BOARD_SELECTION_KEY, selection.conversationIri);
-      isChatOpen = true;
-      chatVisibilityReady = true;
-      chatVisibilitySaveError = null;
-      pendingBoardSelection = null;
-      await persistChatVisibility('open', previousVisibility, ++chatVisibilityRequestId);
-    } else if (selection.kind === 'default') {
-      localStorage.setItem(BOARD_SELECTION_KEY, DEFAULT_BOARD);
-      pendingBoardSelection = null;
-    } else {
-      pendingBoardSelection = null;
-    }
+    activeBoardConversationIri = null;
+    pendingBoardSelection = null;
     return true;
   }
 

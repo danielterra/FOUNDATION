@@ -15,7 +15,6 @@ const PRED_POSITION_Y: &str = "foundation:widgetPositionY";
 const WIDGET_ORIGIN: &str = "widget";
 const PRED_WINDOW_STATE: &str = "foundation:widgetWindowState";
 const PRED_BLACKBOARD: &str = "foundation:onBlackboard";
-const PRED_FOR_CONVERSATION: &str = "foundation:forConversation";
 const CLASS_DEFAULT_WIDGET_SPEC: &str = "foundation:defaultWidgetSpec";
 const SEMANTIC_JSON_RENDERER_TYPE: &str = "semantic_json_render";
 const WHATSAPP_CONVERSATION_WIDGET_TYPE: &str = "whatsapp_conversation";
@@ -284,26 +283,12 @@ fn existing_whatsapp_hub(conn: &Connection, blackboard_iri: &str) -> Result<bool
     .map_err(|error| error.to_string())
 }
 
-fn blackboard_iri_for(conversation_iri: Option<&str>) -> String {
-    match conversation_iri {
-        Some(conversation) => format!(
-            "foundation:Blackboard_for_{}",
-            sanitize_for_iri(conversation)
-        ),
-        None => DEFAULT_BLACKBOARD_IRI.to_string(),
-    }
-}
-
-/// Returns the IRI of the Blackboard tied to a conversation (lazy-create).
-/// If `conversation_iri` is None, returns the singleton DefaultBlackboard.
+/// Resolve the canonical blackboard without creating conversation-specific boards.
 pub fn resolve_blackboard_iri(
     conn: &mut Connection,
-    conversation_iri: Option<&str>,
+    _conversation_iri: Option<&str>,
 ) -> Result<String, String> {
-    let (bb_iri, label) = match conversation_iri {
-        Some(c) => (blackboard_iri_for(Some(c)), format!("Blackboard for {}", c)),
-        None => (blackboard_iri_for(None), "Default Blackboard".to_string()),
-    };
+    let bb_iri = DEFAULT_BLACKBOARD_IRI.to_string();
 
     let exists = Individual::exists(conn, &bb_iri).map_err(|e| e.to_string())?;
 
@@ -312,20 +297,11 @@ pub fn resolve_blackboard_iri(
         bb.assert(
             conn,
             BLACKBOARD_CLASS,
-            &label,
+            "Default Blackboard",
             BLACKBOARD_ICON,
             WIDGET_ORIGIN,
         )
         .map_err(|e| e.to_string())?;
-        if let Some(c) = conversation_iri {
-            bb.add_property(
-                conn,
-                PRED_FOR_CONVERSATION,
-                vec![Object::Iri(c.to_string())],
-                WIDGET_ORIGIN,
-            )
-            .map_err(|e| e.to_string())?;
-        }
     }
 
     Ok(bb_iri)
@@ -335,7 +311,7 @@ async fn resolve_blackboard_async(
     executor: &DbExecutor,
     conversation_iri: Option<String>,
 ) -> Result<String, String> {
-    let blackboard_iri = blackboard_iri_for(conversation_iri.as_deref());
+    let blackboard_iri = DEFAULT_BLACKBOARD_IRI.to_string();
     let candidate = blackboard_iri.clone();
     let exists = executor
         .read(move |conn| Individual::exists(conn, &candidate).map_err(|error| error.to_string()))
@@ -1853,10 +1829,10 @@ pub async fn widget_blackboard__add_widget(
     conversation_id: Option<String>,
     executor: State<'_, DbExecutor>,
 ) -> Result<OpenWidgetResult, String> {
-    let bb_iri = match blackboard_id {
-        Some(b) => b,
-        None => resolve_blackboard_async(executor.inner(), conversation_id.clone()).await?,
-    };
+    if blackboard_id.as_deref().is_some_and(|id| id != DEFAULT_BLACKBOARD_IRI) {
+        return Err("Apenas a lousa padrão está disponível.".into());
+    }
+    let bb_iri = resolve_blackboard_async(executor.inner(), conversation_id.clone()).await?;
     let widget_type_check = widget_type.clone();
     let entity_id_check = entity_id.clone();
     let bb_iri_check = bb_iri.clone();

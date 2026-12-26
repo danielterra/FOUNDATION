@@ -828,6 +828,13 @@ fn add_widget_to_blackboard_tool(
     app: Option<&tauri::AppHandle>,
     conversation_id: Option<&str>,
 ) -> ToolResult {
+    if args["blackboard_iri"]
+        .as_str()
+        .filter(|id| !id.is_empty() && *id != crate::commands::widget::DEFAULT_BLACKBOARD_IRI)
+        .is_some()
+    {
+        return tool_error("Only the default blackboard accepts new widgets.");
+    }
     // @story foundation:UserStory_1776965080780
     // @ac foundation:AcceptanceCriterion_1780780686277
     // @ac foundation:AcceptanceCriterion_1780780686335

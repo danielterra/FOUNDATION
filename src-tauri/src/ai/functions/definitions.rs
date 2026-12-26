@@ -994,7 +994,7 @@ Example — find all active Tasks whose due date is before this Project's deadli
                 Parameter {
                     name: "blackboard_iri".to_string(),
                     param_type: "string".to_string(),
-                    description: "IRI of the Blackboard to inspect. Optional — if omitted, the blackboard of the active conversation is used (or the default blackboard when no conversation is active).".to_string(),
+                    description: "IRI of the default blackboard to inspect. Optional.".to_string(),
                     required: false,
                     schema: None,
                 },
@@ -1037,7 +1037,7 @@ Example — find all active Tasks whose due date is before this Project's deadli
                 Parameter {
                     name: "blackboard_iri".to_string(),
                     param_type: "string".to_string(),
-                    description: "IRI of the Blackboard to add the widget to. Optional — if omitted, the blackboard of the active conversation is used (or the default blackboard when no conversation is active).".to_string(),
+                    description: "IRI of the default blackboard to add the widget to. Optional.".to_string(),
                     required: false,
                     schema: None,
                 },

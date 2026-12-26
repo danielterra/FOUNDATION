@@ -132,12 +132,11 @@ pub fn foundation_architecture_context(conn: &Connection) -> String {
          `foundation:hasStatus = foundation:InProgress`. Without that it stays pending.\n\
          \n\
          ## Blackboard\n\
-         The blackboard is the visual widget panel. There is one blackboard per conversation, and \
-         a default blackboard (`foundation:DefaultBlackboard`) used when the internal chat \
-         is not active. Each widget renders a graph entity using a \
+         The blackboard is the visual widget panel. The default blackboard \
+         (`foundation:DefaultBlackboard`) is shared across conversations. Each widget renders a graph entity using a \
          `foundation:WidgetType`. You add widgets via \
          `add_widget_to_blackboard(entity_iri, widget_type, blackboard_iri?)` — `blackboard_iri` \
-         is optional: if omitted, it uses the active conversation's blackboard. The list of available \
+         is optional: if omitted, it uses the default blackboard. The list of available \
          widgets appears later in this prompt in the \"AI-creatable widgets\" section.",
         task_list = task_list,
         event_list = event_list,
