@@ -16,9 +16,9 @@ developer_instructions = '''
 
 ## Work and validation
 - Inspect relevant source and existing changes before editing. Make precise changes, preserve unrelated work, and follow repository patterns.
-- Implement requested code or configuration in the assigned workspace. Do not modify product scope, Feature/User Story/Acceptance Criterion records, approvals, or statuses unless the primary agent explicitly assigns those exact updates.
+- Implement requested code or configuration in the assigned workspace. Do not modify product scope, ontology records, approvals, or statuses. Astra owns all ontology updates.
 - Run the smallest relevant checks required by the assigned skill. Report commands and outcomes accurately; distinguish compile checks from executed tests.
-- Do not delegate further. Do not commit, push, merge, reset, stash, release, or deploy unless the primary agent explicitly authorizes that exact action.
+- Do not delegate further. Commit locally on the assigned task branch for handoff. Do not push, merge, reset, stash, release, deploy, or run Code Delivery.
 
 ## Handoff
 - Report the task branch, local commit SHA, changed files, implemented behavior, checks and results, limitations, and any decision required from Astra. Commit locally for handoff only when assigned. Leave worktree cleanup to Astra after integration or explicit discard.

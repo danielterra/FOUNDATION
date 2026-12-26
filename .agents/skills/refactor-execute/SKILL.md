@@ -20,14 +20,14 @@ Use this skill only for approved `foundation:SoftwareRefactoring` records in a F
 
 ## Implementation and handoff
 
-1. At work start, the coder sets each assigned, approved `SoftwareRefactoring` record to `Em Progresso` and reads back the transition.
+1. At work start, Astra sets each assigned, approved `SoftwareRefactoring` record to `Em Progresso` and reads back the transition.
    The coder implements the approved refactor end to end and preserves linked story outcomes and ACs.
    The coder reports evidence and concrete blockers. The primary agent owns terminal outcomes and reads back each transition.
    Set `Concluído` only after independent validation. Set `Bloqueado` only for a concrete external blocker.
    Set `Cancelado` only after an explicit decision to stop the approved scope.
    Follow `.agents/skills/development-govern/SKILL.md`.
 2. Require focused checks for changed contracts and risk. Revalidate the existing linked ACs most directly affected by the refactor; add depth for data, persistence, security, migration, or recovery risks. For UI changes, require reproducible steps from the coder. The coordinator validates the real user entry point under `code-deliver`. Do not change ACs to make implementation pass.
-3. The coder hands the complete slice directly to the primary agent with changed paths, source inventory and links, implementation details, checks, AC-level evidence, visual observations where applicable, limitations, and reproducible validation steps. After implementation checks, append evidence to the refactoring record's changelog and read back the result; leave final refactor closure to primary review.
+3. The coder hands the complete slice directly to the primary agent with changed paths, source inventory and links, implementation details, checks, AC-level evidence, visual observations where applicable, limitations, and reproducible validation steps. Astra appends implementation evidence to the refactoring record's changelog and reads back the result.
 4. The primary agent reviews the handoff, performs focused independent validation against linked ACs, reconciles affected `SoftwareSourceFile` records, and updates validation evidence and refactoring status. Mark a record `Concluído` only after validation passes; use `Bloqueado` only for a concrete external blocker. If a product requirement proves incomplete or must change, obtain the user's decision instead of editing approved scope inside execution.
 5. Use `$code-deliver` only when its existing authorization trigger applies. A refactor-only Project does not by itself authorize commit, push, merge, or deployment; follow the applicable delivery authorization and never merge or deploy without an explicit user command.
 

@@ -3,9 +3,9 @@ name: frontend-design
 description: "Design, implement, and validate Foundation frontend UX, semantic components, widgets, realtime behavior, and visual interactions."
 ---
 
-Use for Svelte, widgets, semantic components, styling, and visual interactions. Before reporting frontend work complete, run the required checks and inspect the UI in the integrated browser against the relevant Acceptance Criteria. Never use Safari. Report observations and reproducible steps to the primary agent; code checks do not replace visual inspection. If the integrated browser is unavailable, report the blocker without claiming verification.
+Use for Svelte, widgets, semantic components, styling, and visual interactions. Run the required checks and report reproducible UI steps to Astra. Astra inspects the user entry point against the relevant Acceptance Criteria and records observed evidence.
 
-Open the integrated browser in the background for Foundation work. Keep it hidden during validation unless the user explicitly asks to see it.
+The coordinator manages the real app and its validation session.
 
 ## Source of truth
 - Foundation is in Alpha (`v0.*.*`) and has no users. Use the best current product contract. Do not preserve obsolete UI flows, API shapes, storage paths, or compatibility bridges for hypothetical users.
@@ -94,4 +94,4 @@ Open the integrated browser in the background for Foundation work. Keep it hidde
 - Separate diagnosis/proposal from implementation when the user asks to decide first. Extract durable principles from user corrections and record them in this skill when asked or through the approved product process; do not edit `AGENTS.md` without first telling the user what change is proposed.
 - Classify scope before creating work items: configured-application-only behavior belongs in that app's ontology/automation/widget; create Foundation Feature/User Story only for reusable platform behavior.
 - Use shadcn-svelte primitives from `src/lib/components/ui/` when suitable; extend shared variants rather than adding call-site-only CSS. Do not add render-dispatch catch-all fallbacks; fix missing concrete mappings. Do not add compatibility/fallback behavior without explicit user approval.
-- Code comments explain why, not what. Do not suppress warnings/errors or add redundant wrappers/TODOs. Start the app via the managed server workflow; inspect logs/process state before restarting. Inspect each visual AC in the integrated browser, including relevant loading/empty/error/success states, and report observed evidence and reproducible steps. The primary agent records final validation evidence.
+- Code comments explain why, not what. Do not suppress warnings/errors or add redundant wrappers/TODOs. Provide reproducible steps for relevant loading, empty, error, and success states. Astra manages the app and records visual validation evidence.

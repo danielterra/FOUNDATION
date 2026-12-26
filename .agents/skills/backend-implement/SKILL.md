@@ -18,7 +18,7 @@ Use for Rust/Tauri, ontology command, storage, and platform integration work. Al
 - Implement the approved Feature/User Story/AC scope and plan end to end. Investigate and fix defects or integration issues encountered within that scope, make routine implementation choices, and complete the assigned checks before handoff. Do not return to the primary agent for routine details.
 - Escalate only when a decision changes approved scope, a cross-component contract, data semantics, or migration. Also escalate when the user must decide.
   Report the evidence. Continue independent approved work.
-- For each assigned AC, set `foundation:Status_1796152263544` (Em Desenvolvimento) when work starts and `foundation:Status_1796152263613` (Implementado) only after code and required developer checks pass. Add concise evidence and read the status back immediately.
+- Astra must set for each assigned AC `foundation:Status_1796152263544` (Em Desenvolvimento) when work starts and `foundation:Status_1796152263613` (Implementado) only after code and required developer checks pass. Use the coder’s evidence to record the transition and read the status back immediately.
 - Never change parent Feature/UserStory status or set final outcome statuses.
 
 ### Refactor requests

@@ -20,7 +20,7 @@ NOVA owns product discovery, product scope, and UX planning. Codex owns software
 ## Execution and evidence
 
 - Set only the active story or bug and assigned criteria to their applicable implementation states. Read back every status write.
-- The coder sets assigned ACs to `foundation:Status_1796152263544` at start and `foundation:Status_1796152263613` after implementation and required checks. Record evidence and read back each change.
+- Astra sets assigned ACs to `foundation:Status_1796152263544` at start and `foundation:Status_1796152263613` after implementation and required checks. Record evidence and read back each change.
 - Keep the User Story `foundation:InProgress` during implementation and validation. The primary agent records independent AC validation through `foundation:hasValidationEvidence`.
 - Set an AC to Completed only after observed validation. Use Rejected for a confirmed failure and Blocked for an external blocker. Set a User Story to Completed only when all in-scope ACs pass.
 - Read back the Feature, affected stories, all linked ACs, and evidence before handoff. Report partial or inconsistent writes.
