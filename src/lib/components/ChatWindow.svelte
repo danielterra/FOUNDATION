@@ -1,8 +1,9 @@
 <script>
 	import { invoke } from '@tauri-apps/api/core';
-	import { onMount } from 'svelte';
+	import { onMount, onDestroy } from 'svelte';
 	import { createEntitySubscription } from '#lib/realtime/subscriptions';
 	import { chatPhaseStatusLabel } from '#lib/chatStatusPresentation.js';
+	import { pendingToolMessageIris, mergeRefreshedToolMessages } from '#lib/chatToolResultRefresh.js';
 	import { openEntity } from '#lib/blackboard';
 	import { marked } from 'marked';
 	import ChatAttachmentPreview from './ChatAttachmentPreview.svelte';
@@ -101,6 +102,13 @@
 		streamingReasoning = streamingSpeak = '';
 	}
 	let loadMessagesVersion = 0;
+	let unlistenToolRefresh = null;
+	let requestToolRefresh = null;
+	let chatDestroyed = false;
+	onDestroy(() => {
+		chatDestroyed = true;
+		unlistenToolRefresh?.();
+	});
 	let cameraEnabled = $state(localStorage.getItem('camera_vision_enabled') !== 'false');
 	let thinkingEnabled = $state(localStorage.getItem('thinking_enabled') !== 'false');
 	let cameraStream = null;
@@ -194,6 +202,7 @@
 					clearStreaming();
 				}
 				messages = [...base, unit];
+				if (unit.type === 'tool_use') void requestToolRefresh?.();
 				// Add new message IRI to subscription so future updates to it are received.
 				conversationSub.setIris([
 					activeConversationIri,
@@ -273,6 +282,42 @@
 		const unlistenImport = await listen('import-complete', async () => {
 			await initializeApp();
 		});
+
+		// Tool results are stored in separate messages. Refresh visible pending
+		// calls as soon as the backend announces a persisted message.
+		let refreshingTools = false;
+		let refreshToolsAgain = false;
+		const refreshTools = async () => {
+			refreshToolsAgain = true;
+			if (refreshingTools) return;
+			refreshingTools = true;
+			try {
+				while (refreshToolsAgain) {
+					refreshToolsAgain = false;
+					const conversation = activeConvIriRef;
+					const version = loadMessagesVersion;
+					const iris = pendingToolMessageIris(messages);
+					const refreshed = [];
+					for (let i = 0; i < iris.length; i += 4) {
+						refreshed.push(...await Promise.all(iris.slice(i, i + 4).map(messageIri =>
+							invoke('chat__get_message_by_iri', { messageIri }).catch(() => null))));
+					}
+					if (conversation === activeConvIriRef && version === loadMessagesVersion) {
+						messages = mergeRefreshedToolMessages(messages, refreshed);
+					}
+				}
+			} finally {
+				refreshingTools = false;
+			}
+		};
+		requestToolRefresh = refreshTools;
+		const unlistenMessages = await listen('chat-message-added', async (event) => {
+			if (event.payload?.conversationId && event.payload.conversationId === activeConvIriRef) {
+				await refreshTools();
+			}
+		});
+		if (chatDestroyed) unlistenMessages();
+		else unlistenToolRefresh = unlistenMessages;
 
 		await initializeApp();
 
