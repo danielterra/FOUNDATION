@@ -352,7 +352,7 @@
           <Button variant="outline" size="sm" onclick={retryBoardSelection}>Tentar novamente</Button>
         </div>
       {/if}
-      <div class="canvas-area" class:hud-corners={isChatOpen}>
+      <div class="canvas-area hud-corners">
         {#if homeInitialized}
           <WidgetManager {activeBlackboardIri} activeConversationIri={activeBoardConversationIri} />
         {:else}
@@ -393,6 +393,9 @@
   }
 
   .workspace-layer {
+    --size-chat-message-radius: 10px;
+    --size-hud-frame-run: 18px;
+    --font-workspace: var(--font-family-app);
     position: absolute;
     inset: 0;
   }
@@ -415,6 +418,13 @@
     inset: 0;
     overflow: hidden;
     background: var(--color-black);
+    border-radius: 0;
+    font-family: var(--font-workspace);
+    font-weight: 400;
+  }
+
+  .canvas-area::before {
+    z-index: 1;
   }
 
   .workspace-layer.chat-open .canvas-area {
@@ -486,5 +496,28 @@
 
   .chat-slot::before {
     z-index: 1;
+  }
+
+  @media (max-width: 640px) {
+    .workspace-layer.chat-open .chat-slot {
+      width: 48%;
+      min-width: 0;
+      flex: 0 0 48%;
+      min-height: 0;
+    }
+
+    .canvas-area :global(.canvas-controls) {
+      top: 4px;
+      right: 4px;
+      gap: 2px;
+      padding: 2px;
+    }
+
+    .canvas-area :global([data-slot="button"].canvas-control) {
+      width: 32px;
+      height: 32px;
+      min-width: 0;
+      padding: 0;
+    }
   }
 </style>
