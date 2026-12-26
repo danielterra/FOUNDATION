@@ -5445,6 +5445,7 @@ mod history_round_robin_tests {
             oldest_message_anchor: None,
             anchor_conversation: None,
             multiple_conversations: false,
+            end_of_history_transfer_type: None,
         };
         assert!(!is_processed_history_delivery(&event, Some("attempt-a")));
         event.request_id = Some("attempt-a".into());
@@ -5514,6 +5515,7 @@ pub(crate) struct HistorySyncPageResult {
     pub(crate) oldest_message_anchor: Option<(i64, String, bool)>,
     pub(crate) anchor_conversation: Option<String>,
     pub(crate) multiple_conversations: bool,
+    pub(crate) end_of_history_transfer_type: Option<i32>,
 }
 
 fn is_processed_history_delivery(
@@ -5847,6 +5849,7 @@ pub struct WhatsAppService {
     group_titles_syncing: Arc<AtomicBool>,
     group_titles_sync_requested: Arc<AtomicBool>,
     outgoing_message_jobs: Arc<Mutex<HashSet<String>>>,
+    explicit_recovery_jobs: Arc<Mutex<HashSet<String>>>,
     bot: Arc<Mutex<Option<ActiveBot>>>,
     integrated_source_provisioning: Arc<AtomicBool>,
     integrated_source_account: Arc<Mutex<Option<String>>>,
@@ -5920,6 +5923,252 @@ pub(crate) fn start_outgoing_message_worker<R: tauri::Runtime + 'static>(app: Ap
                 .remove(&iri);
         });
     });
+}
+
+/// A status-driven, conversation-scoped recovery reactor. Entity changes are
+/// the fast path; the bounded periodic scan repairs missed wakeups after a
+/// process restart. The scan selects only conversations explicitly marked
+/// RecoveringMessages and never starts the legacy global recovery worker.
+pub(crate) fn start_explicit_conversation_recovery<R: tauri::Runtime + 'static>(
+    app: AppHandle<R>,
+) {
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    if REGISTERED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Some(service) = app.try_state::<WhatsAppService>().map(|state| state.inner().clone()) else {
+        return;
+    };
+    let Some(executor) = app.try_state::<DbExecutor>().map(|state| state.inner().clone()) else {
+        return;
+    };
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let listener_wake = wake.clone();
+    app.listen("entity-changed-internal", move |event| {
+        let Ok(payload) = serde_json::from_str::<serde_json::Value>(event.payload()) else { return };
+        let relevant = payload["writtenPredicates"].as_array().is_some_and(|items| {
+            items.iter().any(|item| matches!(item.as_str(), Some(
+                "foundation:hasStatus"
+                    | "foundation:whatsappRecoveryAnchorMessageId"
+                    | "foundation:whatsappRecoveryCheckpointState"
+                    | "foundation:whatsappHistoryCoverageState"
+            )))
+        });
+        if relevant {
+            listener_wake.notify_one();
+        }
+    });
+
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let conversations = explicit_recovery_conversations(&executor).await;
+            if let Ok(conversations) = conversations {
+                for conversation in conversations {
+                    let inserted = service
+                        .explicit_recovery_jobs
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(conversation.clone());
+                    if inserted {
+                        let service = service.clone();
+                        let executor = executor.clone();
+                        let conversation_job = conversation.clone();
+                        tauri::async_runtime::spawn(async move {
+                            run_explicit_conversation_recovery(
+                                &service,
+                                &executor,
+                                &conversation_job,
+                            )
+                            .await;
+                            service
+                                .explicit_recovery_jobs
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .remove(&conversation_job);
+                        });
+                    }
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {},
+                _ = wake.notified() => {},
+            }
+        }
+    });
+}
+
+async fn explicit_recovery_conversations(executor: &DbExecutor) -> Result<Vec<String>, String> {
+    executor.read(|conn| {
+        let recovering = crate::core_ontology::whatsapp::CONVERSATION_RECOVERING_MESSAGES_STATUS;
+        let candidates = crate::owl::Class::get_instances(conn, "foundation:WhatsAppConversation")
+            .map_err(|error| error.to_string())?;
+        let mut conversations = Vec::new();
+        for iri in candidates {
+            if crate::owl::get_iri_property(conn, &iri, "foundation:hasStatus")
+                .map_err(|error| error.to_string())?
+                .as_deref() == Some(recovering)
+            {
+                conversations.push(iri);
+            }
+        }
+        Ok(conversations)
+    }).await
+}
+
+async fn run_explicit_conversation_recovery(
+    service: &WhatsAppService,
+    executor: &DbExecutor,
+    conversation_iri: &str,
+) {
+    let conversation = conversation_iri.to_string();
+    let conversation_key = match executor.read(move |conn| {
+        let key = crate::owl::get_literal_property(
+            conn,
+            &conversation,
+            "foundation:whatsappConversationKey",
+        ).map_err(|error| error.to_string())?;
+        Ok(key)
+    }).await {
+        Ok(Some(key)) if !key.is_empty() => key,
+        _ => return,
+    };
+    let Some(client) = service.connected_client() else { return };
+    if client.history_processing_paused() {
+        return;
+    }
+    let conversation = conversation_iri.to_string();
+    if executor.read(move |conn| {
+        let status = crate::owl::get_iri_property(conn, &conversation, "foundation:hasStatus")
+            .map_err(|error| error.to_string())?;
+        let coverage = crate::owl::get_literal_property(
+            conn,
+            &conversation,
+            "foundation:whatsappHistoryCoverageState",
+        ).map_err(|error| error.to_string())?;
+        Ok(status.as_deref() == Some(
+            crate::core_ontology::whatsapp::CONVERSATION_RECOVERING_MESSAGES_STATUS,
+        ) && coverage.as_deref() != Some("no_access"))
+    }).await != Ok(true) {
+        return;
+    }
+    let Some(mut checkpoint) = (match crate::whatsapp_store::explicit_recovery_checkpoint(
+        executor,
+        conversation_key.clone(),
+    ).await {
+        Ok(checkpoint) => checkpoint,
+        Err(error) => {
+            let _ = crate::whatsapp_store::record_explicit_recovery_outcome(
+                executor, conversation_key.clone(), "error_invalid_anchor".into(), None, false,
+            ).await;
+            crate::commands::log_backend("warn", &format!("[whatsapp] explicit recovery anchor rejected: {error}"));
+            return;
+        }
+    }) else {
+        let _ = crate::whatsapp_store::record_explicit_recovery_outcome(
+            executor, conversation_key, "no_anchor".into(), None, false,
+        ).await;
+        return;
+    };
+    if checkpoint.state == crate::whatsapp_store::WhatsAppRecoveryCheckpointState::Confirmed {
+        let mut pending = checkpoint.clone();
+        pending.state = crate::whatsapp_store::WhatsAppRecoveryCheckpointState::Pending;
+        if crate::whatsapp_store::update_recovery_checkpoint(
+            executor, conversation_key.clone(), checkpoint.clone(), pending.clone(),
+        ).await.is_err() { return; }
+        checkpoint = pending;
+    }
+    let plan = match crate::whatsapp_store::history_retry_plan(
+        executor, conversation_key.clone(), checkpoint.clone(),
+    ).await {
+        Ok(plan) => plan,
+        Err(_) => return,
+    };
+    let send_request = match plan {
+        crate::whatsapp_store::HistoryRetryPlan::Initial => {
+            match admit_history_request(
+                executor,
+                &conversation_key,
+                checkpoint.clone(),
+                &mut || client.generate_message_id().to_string(),
+                false,
+            ).await {
+                Ok(id) => Some(id),
+                Err(error) => {
+                    let _ = crate::whatsapp_store::record_explicit_recovery_outcome(
+                        executor, conversation_key.clone(), format!("error_reservation:{error}"), None, false,
+                    ).await;
+                    None
+                }
+            }
+        }
+        crate::whatsapp_store::HistoryRetryPlan::NeedsResponseDeadline { request_iri } => {
+            let _ = crate::whatsapp_store::ensure_history_response_deadlines(
+                executor, conversation_key.clone(), request_iri, checkpoint.clone(),
+            ).await;
+            None
+        }
+        crate::whatsapp_store::HistoryRetryPlan::WaitResponse { until } => {
+            let _ = crate::whatsapp_store::record_explicit_recovery_outcome(
+                executor, conversation_key.clone(), format!("awaiting_response:{until}"), None, false,
+            ).await;
+            None
+        }
+        crate::whatsapp_store::HistoryRetryPlan::Prepare { request_iri } => {
+            let id = client.generate_message_id().to_string();
+            match crate::whatsapp_store::prepare_history_retry(
+                executor, conversation_key.clone(), request_iri, checkpoint.clone(), id, 0,
+            ).await {
+                Ok(attempt) => {
+                    let _ = crate::whatsapp_store::record_explicit_recovery_outcome(
+                        executor,
+                        conversation_key.clone(),
+                        "timeout_retry".into(),
+                        None,
+                        false,
+                    ).await;
+                    if history_delay_until(&attempt.not_before).map(|delay| delay.is_zero()).unwrap_or(false)
+                        && crate::whatsapp_store::mark_history_retry_sending(
+                            executor, conversation_key.clone(), checkpoint.clone(),
+                            attempt.iri, attempt.id.clone(),
+                        ).await.is_ok()
+                    { Some(attempt.id) } else { None }
+                }
+                Err(_) => None,
+            }
+        }
+        crate::whatsapp_store::HistoryRetryPlan::Prepared { attempt_iri, id, not_before } => {
+            if history_delay_until(&not_before).map(|delay| delay.is_zero()).unwrap_or(false)
+                && crate::whatsapp_store::mark_history_retry_sending(
+                    executor, conversation_key.clone(), checkpoint.clone(), attempt_iri, id.clone(),
+                ).await.is_ok()
+            { Some(id) } else { None }
+        }
+        crate::whatsapp_store::HistoryRetryPlan::Exhausted => {
+            let _ = crate::whatsapp_store::record_explicit_recovery_outcome(
+                executor, conversation_key.clone(), "error_retry_exhausted".into(), None, false,
+            ).await;
+            None
+        }
+    };
+    let Some(request_id) = send_request else { return };
+    let Ok(jid) = Jid::from_str(&conversation_key) else { return };
+    let Ok(id) = whatsapp_rust::MessageId::new(&request_id) else { return };
+    let sent = client.fetch_message_history_with_id(
+        &jid,
+        &checkpoint.message_id,
+        checkpoint.from_me,
+        checkpoint.timestamp_ms,
+        HISTORY_RECOVERY_PAGE_SIZE,
+        &id,
+    ).await;
+    if sent.is_err() {
+        let _ = crate::whatsapp_store::record_explicit_recovery_outcome(
+            executor, conversation_key, "request_error_uncertain".into(), None, false,
+        ).await;
+    }
+    // The hook advances the durable checkpoint before broadcasting. Its
+    // predicate write wakes this reactor; the 30-second scan repairs a lost
+    // event and starts a later page only after that durable advancement.
 }
 
 async fn dispatch_shared_whatsapp_text<F, Fut>(
@@ -7280,6 +7529,7 @@ impl WhatsAppService {
                                 oldest_message_anchor: None,
                                 anchor_conversation: None,
                                 multiple_conversations: false,
+                                end_of_history_transfer_type: None,
                             });
                         }
                         Event::Disconnected(_disconnected) => {
@@ -7313,6 +7563,7 @@ impl WhatsAppService {
                                 oldest_message_anchor: None,
                                 anchor_conversation: None,
                                 multiple_conversations: false,
+                                end_of_history_transfer_type: None,
                             });
                         }
                         Event::LoggedOut(_) => {
@@ -7337,6 +7588,7 @@ impl WhatsAppService {
                                 oldest_message_anchor: None,
                                 anchor_conversation: None,
                                 multiple_conversations: false,
+                                end_of_history_transfer_type: None,
                             });
                         }
                         Event::ContactUpdate(update) => {
@@ -12836,6 +13088,7 @@ mod tests {
             oldest_message_anchor: Some((100, "message".into(), false)),
             anchor_conversation: current.clone(),
             multiple_conversations: multiple,
+            end_of_history_transfer_type: None,
         };
         assert!(super::page_anchor_matches_conversation(
             &response,

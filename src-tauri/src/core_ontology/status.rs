@@ -25,49 +25,59 @@ pub fn transition_entity_status(
     origin: &str,
 ) -> std::result::Result<StatusTransition, String> {
     crate::owl::with_transaction(conn, |conn| {
-        if !Individual::exists(conn, entity_iri).map_err(|error| error.to_string())? {
-            return Err(format!("Status transition entity does not exist: {entity_iri}"));
-        }
-        if !is_instance_of(conn, new_status_iri, "foundation:Status") {
-            return Err(format!("Status transition target is not a foundation:Status: {new_status_iri}"));
-        }
-        let class_iris = get_all_iri_properties(conn, entity_iri, "rdf:type")
-            .map_err(|error| error.to_string())?;
-        if class_iris.is_empty() {
-            return Err(format!("Status transition entity has no asserted class: {entity_iri}"));
-        }
-        for class_iri in class_iris {
-            validate_allowed_status(conn, &class_iri, new_status_iri)
-                .map_err(|error| error.to_string())?;
-        }
-        let current = get_all_iri_properties(conn, entity_iri, "foundation:hasStatus")
-            .map_err(|error| error.to_string())?;
-        if current.len() > 1 {
-            return Err(format!("Entity has multiple current statuses: {entity_iri}"));
-        }
-        let previous_status_iri = current.into_iter().next();
-        if previous_status_iri.as_deref() == Some(new_status_iri) {
-            return Ok(StatusTransition {
-                entity_iri: entity_iri.to_string(),
-                previous_status_iri,
-                new_status_iri: new_status_iri.to_string(),
-                tx: 0,
-            });
-        }
-        crate::owl::replace_all_property_iris(
-            conn,
-            entity_iri,
-            "foundation:hasStatus",
-            &[new_status_iri],
-            origin,
-        )
+        transition_entity_status_in_transaction(conn, entity_iri, new_status_iri, origin)
+    })
+}
+
+/// Transaction-body variant for callers already inside an ontology write.
+pub(crate) fn transition_entity_status_in_transaction(
+    conn: &mut Connection,
+    entity_iri: &str,
+    new_status_iri: &str,
+    origin: &str,
+) -> std::result::Result<StatusTransition, String> {
+    if !Individual::exists(conn, entity_iri).map_err(|error| error.to_string())? {
+        return Err(format!("Status transition entity does not exist: {entity_iri}"));
+    }
+    if !is_instance_of(conn, new_status_iri, "foundation:Status") {
+        return Err(format!("Status transition target is not a foundation:Status: {new_status_iri}"));
+    }
+    let class_iris = get_all_iri_properties(conn, entity_iri, "rdf:type")
         .map_err(|error| error.to_string())?;
-        Ok(StatusTransition {
+    if class_iris.is_empty() {
+        return Err(format!("Status transition entity has no asserted class: {entity_iri}"));
+    }
+    for class_iri in class_iris {
+        validate_allowed_status(conn, &class_iri, new_status_iri)
+            .map_err(|error| error.to_string())?;
+    }
+    let current = get_all_iri_properties(conn, entity_iri, "foundation:hasStatus")
+        .map_err(|error| error.to_string())?;
+    if current.len() > 1 {
+        return Err(format!("Entity has multiple current statuses: {entity_iri}"));
+    }
+    let previous_status_iri = current.into_iter().next();
+    if previous_status_iri.as_deref() == Some(new_status_iri) {
+        return Ok(StatusTransition {
             entity_iri: entity_iri.to_string(),
             previous_status_iri,
             new_status_iri: new_status_iri.to_string(),
-            tx: crate::owl::current_snapshot_tx(conn).map_err(|error| error.to_string())?,
-        })
+            tx: 0,
+        });
+    }
+    crate::owl::replace_all_property_iris(
+        conn,
+        entity_iri,
+        "foundation:hasStatus",
+        &[new_status_iri],
+        origin,
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(StatusTransition {
+        entity_iri: entity_iri.to_string(),
+        previous_status_iri,
+        new_status_iri: new_status_iri.to_string(),
+        tx: crate::owl::current_snapshot_tx(conn).map_err(|error| error.to_string())?,
     })
 }
 

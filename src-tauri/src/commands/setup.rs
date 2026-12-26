@@ -667,6 +667,7 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
     // initialize_app has published the executor, not during the earlier Tauri setup hook.
     crate::ai::functions::data_sync::start_datasync_retry_scheduler(app.clone());
     crate::commands::whatsapp::start_outgoing_message_worker(app.clone());
+    crate::commands::whatsapp::start_explicit_conversation_recovery(app.clone());
     app.manage(retention_gate.clone());
 
     let startup_app = app.clone();

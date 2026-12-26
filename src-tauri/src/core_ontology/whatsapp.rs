@@ -13,6 +13,8 @@ const IMPORTED_COUNT: &str = "foundation:whatsappImportScopeImportedMessageCount
 const PENDING_COUNT: &str = "foundation:whatsappImportScopePendingMessageCount";
 const IMPORTED_COUNT_AGGREGATION: &str = "CONTAR({{foundation:whatsappRawEventScope}}) FILTER {\"filters\":[{\"propertyIri\":\"foundation:whatsappRawEventKind\",\"operator\":\"eq\",\"value\":\"message\"},{\"propertyIri\":\"foundation:transformedInto\",\"operator\":\"exists\"}]}";
 const PENDING_COUNT_AGGREGATION: &str = "CONTAR({{foundation:whatsappRawEventScope}}) FILTER {\"filters\":[{\"propertyIri\":\"foundation:whatsappRawEventKind\",\"operator\":\"eq\",\"value\":\"message\"},{\"propertyIri\":\"foundation:transformedInto\",\"operator\":\"not_exists\"},{\"propertyIri\":\"foundation:hasStatus\",\"operator\":\"neq\",\"value\":\"foundation:Status_1781300928612\"}]}";
+pub const CONVERSATION_RECOVERING_MESSAGES_STATUS: &str =
+    "foundation:WhatsAppConversationRecoveringMessages";
 
 fn sync_import_scope_schema(conn: &mut Connection) -> Result<(), String> {
     const CLASS: &str = "foundation:WhatsAppImportScope";
@@ -3812,6 +3814,7 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
         }
     }
+    sync_conversation_recovery_status(conn)?;
     let active_status = crate::core_ontology::status::resolve_active_status(conn)?;
     let mut allowed_statuses = owl::get_all_iri_properties(
         conn,
@@ -4130,6 +4133,29 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
     }
     crate::whatsapp_store::migrate_interrupted_media_attempts(conn)?;
     Ok(())
+}
+
+/// Install the app-owned status used as an explicit, durable per-conversation
+/// recovery request. Preserve every status already allowed by the ontology.
+fn sync_conversation_recovery_status(conn: &mut Connection) -> Result<(), String> {
+    const CLASS: &str = "foundation:WhatsAppConversation";
+    let iri = CONVERSATION_RECOVERING_MESSAGES_STATUS;
+    if !crate::owl::Individual::exists(conn, iri).map_err(|error| error.to_string())? {
+        crate::owl::Individual::new(iri)
+            .assert_without_icon(conn, "foundation:Status", "RecoveringMessages", ORIGIN)
+            .map_err(|error| error.to_string())?;
+    }
+    let active = crate::core_ontology::status::resolve_active_status(conn)?;
+    let mut allowed = owl::get_all_iri_properties(conn, CLASS, "foundation:allowedStatus")
+        .map_err(|error| error.to_string())?;
+    for status in [active.as_str(), iri] {
+        if !allowed.iter().any(|value| value == status) {
+            allowed.push(status.to_string());
+        }
+    }
+    let refs = allowed.iter().map(String::as_str).collect::<Vec<_>>();
+    owl::replace_all_property_iris(conn, CLASS, "foundation:allowedStatus", &refs, ORIGIN)
+        .map_err(|error| error.to_string())
 }
 
 pub fn backfill_whatsapp_hub_index(conn: &mut Connection) -> Result<(), String> {
@@ -4594,6 +4620,66 @@ mod tests {
     fn sync_test_schema(conn: &mut Connection) -> Result<(), String> {
         foundation_core::owl::seed_icon_library(conn);
         sync_schema(conn)
+    }
+
+    #[test]
+    fn recovering_messages_status_is_available_to_inspector_and_mcp_idempotently() {
+        let mut conn = foundation_core::eavto::test_helpers::setup_test_db();
+        owl::Class::new("foundation:Status")
+            .assert(&mut conn, owl::ClassType::OwlClass, "Status", "category", None, "test")
+            .unwrap();
+        owl::Class::new("foundation:WhatsAppConversation")
+            .assert(&mut conn, owl::ClassType::OwlClass, "WhatsApp conversation", "forum", Some("owl:Thing"), "test")
+            .unwrap();
+        owl::Property::new("foundation:allowedStatus")
+            .assert(
+                &mut conn,
+                owl::PropertyType::ObjectProperty,
+                "Allowed status",
+                None,
+                &["foundation:WhatsAppConversation"],
+                Some("foundation:Status"),
+                None,
+                "test",
+            )
+            .unwrap();
+        owl::Individual::new("test:ActiveStatus")
+            .assert_without_icon(&mut conn, "foundation:Status", "Active", "test")
+            .unwrap();
+        let active = crate::core_ontology::status::resolve_active_status(&conn).unwrap();
+        let existing = ["test:ExistingConversationStatus"];
+        owl::replace_all_property_iris(
+            &mut conn,
+            "foundation:WhatsAppConversation",
+            "foundation:allowedStatus",
+            &existing,
+            "test",
+        )
+        .unwrap();
+
+        sync_conversation_recovery_status(&mut conn).unwrap();
+        sync_conversation_recovery_status(&mut conn).unwrap();
+        let allowed = owl::get_all_iri_properties(
+            &conn,
+            "foundation:WhatsAppConversation",
+            "foundation:allowedStatus",
+        )
+        .unwrap();
+        assert!(allowed.iter().any(|iri| iri == &active));
+        assert!(allowed
+            .iter()
+            .any(|iri| iri == CONVERSATION_RECOVERING_MESSAGES_STATUS));
+        assert!(allowed.iter().any(|iri| iri == "test:ExistingConversationStatus"));
+        assert_eq!(
+            crate::owl::get_literal_property(
+                &conn,
+                CONVERSATION_RECOVERING_MESSAGES_STATUS,
+                "rdfs:label",
+            )
+            .unwrap()
+            .as_deref(),
+            Some("RecoveringMessages")
+        );
     }
 
     #[test]

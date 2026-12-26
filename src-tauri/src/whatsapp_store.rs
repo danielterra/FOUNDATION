@@ -8794,6 +8794,110 @@ pub async fn load_recovery_checkpoint(
         .await
 }
 
+/// Resolve an anchor for one explicitly selected conversation. This never
+/// scans or schedules other conversations. Legacy anchors are promoted to the
+/// existing durable revalidation state before they are returned.
+pub(crate) async fn explicit_recovery_checkpoint(
+    executor: &DbExecutor,
+    conversation_key: String,
+) -> Result<Option<WhatsAppRecoveryCheckpoint>, String> {
+    let key = conversation_key.clone();
+    let expected_key = conversation_key.clone();
+    let candidate = executor
+        .read(move |conn| {
+            let iri = stable_iri("WhatsAppConversation", &key);
+            if !crate::owl::is_instance_of(conn, &iri, "foundation:WhatsAppConversation") {
+                return Err("Selected WhatsApp conversation does not exist".into());
+            }
+            let keys = crate::owl::get_all_property_values(
+                conn,
+                &iri,
+                "foundation:whatsappConversationKey",
+            )
+            .map_err(|error| error.to_string())?;
+            if keys.len() != 1 || keys[0] != expected_key {
+                return Err("Selected WhatsApp conversation key is ambiguous".into());
+            }
+            if let Some(checkpoint) = read_recovery_checkpoint(conn, &iri)? {
+                return Ok(Some(checkpoint));
+            }
+            let snapshot = crate::owl::current_snapshot_tx(conn).map_err(|e| e.to_string())?;
+            legacy_candidate_as_of(conn, &iri, snapshot)
+        })
+        .await?;
+    if let Some(checkpoint) = candidate {
+        if checkpoint.state == WhatsAppRecoveryCheckpointState::LegacyRevalidation {
+            begin_legacy_revalidation(executor, conversation_key, checkpoint.clone()).await?;
+        }
+        Ok(Some(checkpoint))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Persist a response class only for the conversation that owns the durable
+/// correlated request. An explicit end-of-history signal may return it to
+/// Active; no-access and inconclusive pages remain distinguishable.
+pub(crate) async fn record_explicit_recovery_outcome(
+    executor: &DbExecutor,
+    conversation_key: String,
+    outcome: String,
+    end_type: Option<i32>,
+    complete: bool,
+) -> Result<(), String> {
+    executor
+        .write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
+            crate::owl::with_transaction(conn, |conn| {
+                let iri = stable_iri("WhatsAppConversation", &conversation_key);
+                if !crate::owl::is_instance_of(conn, &iri, "foundation:WhatsAppConversation") {
+                    return Err("Recovery outcome conversation is unavailable".into());
+                }
+                let status = crate::owl::get_iri_property(conn, &iri, "foundation:hasStatus")
+                    .map_err(|error| error.to_string())?;
+                if status.as_deref()
+                    != Some(crate::core_ontology::whatsapp::CONVERSATION_RECOVERING_MESSAGES_STATUS)
+                {
+                    return Ok(String::new());
+                }
+                let individual = crate::owl::Individual::new(&iri);
+                individual
+                    .add_property(
+                        conn,
+                        "foundation:whatsappHistoryCoverageState",
+                        vec![Object::Literal {
+                            value: outcome,
+                            datatype: Some("xsd:string".into()),
+                            language: None,
+                        }],
+                        ORIGIN,
+                    )
+                    .map_err(|error| error.to_string())?;
+                if let Some(end_type) = end_type {
+                    individual
+                        .add_property(
+                            conn,
+                            "foundation:whatsappHistoryEndType",
+                            vec![Object::Integer(i64::from(end_type))],
+                            ORIGIN,
+                        )
+                        .map_err(|error| error.to_string())?;
+                }
+                if complete {
+                    let active = crate::core_ontology::status::resolve_active_status(conn)?;
+                    crate::core_ontology::status::transition_entity_status_in_transaction(
+                        conn,
+                        &iri,
+                        &active,
+                        ORIGIN,
+                    )?;
+                }
+                Ok(String::new())
+            })
+        })
+        .await
+        .map(|_| ())
+}
+
 pub async fn update_recovery_checkpoint(
     executor: &DbExecutor,
     conversation_key: String,
@@ -31513,6 +31617,69 @@ mod tests {
         assert!(!advance_staged_history_page(&reopened, key.into(), "request-page".into(), saved.clone(), earlier).await.unwrap());
         assert!(matches!(history_retry_plan(&reopened, key.into(), saved).await.unwrap(), HistoryRetryPlan::Initial));
         assert!(prepare_history_request(&reopened, key.into(), "request-page".into(), checkpoint).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn explicit_recovery_outcomes_stay_scoped_and_return_active_only_on_completion() {
+        let (_dir, path) = fixture_path();
+        let executor = fixture_executor(&path);
+        let key = "synthetic-outcome@s.whatsapp.net";
+        persist_received_messages(&executor, vec![IncomingWhatsAppMessage {
+            conversation_key: key.into(),
+            conversation_name: None,
+            message_key: "anchor|sender|false".into(),
+            sender: "15551234567@s.whatsapp.net".into(),
+            sender_identity: "15551234567@s.whatsapp.net".into(),
+            sender_name: None,
+            sender_is_self: false,
+            direction_observed: Some(false),
+            recipient_identity: "self".into(),
+            recipient_name: None,
+            recipient_is_self: true,
+            recipient_is_conversation: false,
+            content: "fixture".into(),
+            payload_type: "conversation".into(),
+            extraction_status: "available".into(),
+            raw_payload: None,
+            timestamp_seconds: 1_800_000_000,
+            media_type: None,
+            media: None,
+            origin: "history",
+        }]).await.unwrap();
+        let iri = stable_iri("WhatsAppConversation", key);
+        let recovering = crate::core_ontology::whatsapp::CONVERSATION_RECOVERING_MESSAGES_STATUS;
+        executor.write(move |conn| {
+            crate::core_ontology::status::transition_entity_status(conn, &iri, recovering, "test")
+                .map(|_| String::new())
+        }).await.unwrap();
+
+        record_explicit_recovery_outcome(&executor, key.into(), "no_access".into(), Some(3), false)
+            .await.unwrap();
+        let iri = stable_iri("WhatsAppConversation", key);
+        let (status, coverage, end_type) = executor.read(move |conn| {
+            Ok((
+                crate::owl::get_iri_property(conn, &iri, "foundation:hasStatus").unwrap(),
+                crate::owl::get_literal_property(conn, &iri, "foundation:whatsappHistoryCoverageState").unwrap(),
+                crate::owl::get_all_property_values(conn, &iri, "foundation:whatsappHistoryEndType").unwrap(),
+            ))
+        }).await.unwrap();
+        assert_eq!(status.as_deref(), Some(recovering));
+        assert_eq!(coverage.as_deref(), Some("no_access"));
+        assert_eq!(end_type, vec!["3"]);
+
+        record_explicit_recovery_outcome(&executor, key.into(), "complete".into(), Some(1), true)
+            .await.unwrap();
+        let iri = stable_iri("WhatsAppConversation", key);
+        let status = executor.read(move |conn| {
+            let status = crate::owl::get_iri_property(conn, &iri, "foundation:hasStatus")
+                .map_err(|error| error.to_string())?;
+            let label = status.as_deref().map(|status| {
+                crate::owl::get_literal_property(conn, status, "rdfs:label")
+                    .map_err(|error| error.to_string())
+            }).transpose()?.flatten();
+            Ok((status, label))
+        }).await.unwrap();
+        assert_eq!(status.1.as_deref(), Some("Ativo"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

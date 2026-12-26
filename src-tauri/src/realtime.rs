@@ -749,6 +749,34 @@ fn emit_entity_changed_internal_event<R: Runtime>(
         payload["queryCreationCommitted"] = serde_json::Value::Bool(true);
     }
     app.emit("entity-changed-internal", payload).ok();
+    if tx > 0 && written_predicates.iter().any(|predicate| predicate == "foundation:hasStatus") {
+        if let Some(executor) = app.try_state::<crate::owl::DbExecutor>().map(|state| state.inner().clone()) {
+            let app = app.clone();
+            let entity = entity_id.to_string();
+            tauri::async_runtime::spawn(async move {
+                let current_entity = entity.clone();
+                let statuses = executor.read(move |conn| {
+                    let previous = crate::owl::get_iri_property_as_of(
+                        conn, &current_entity, "foundation:hasStatus", tx - 1,
+                    ).map_err(|error| error.to_string())?;
+                    let next = crate::owl::get_iri_property_as_of(
+                        conn, &current_entity, "foundation:hasStatus", tx,
+                    ).map_err(|error| error.to_string())?;
+                    Ok((previous, next))
+                }).await;
+                if let Ok((Some(previous_status), Some(new_status))) = statuses {
+                    if previous_status != new_status {
+                        app.emit("entity-status-transition-internal", serde_json::json!({
+                            "entityId": entity,
+                            "tx": tx,
+                            "previousStatus": previous_status,
+                            "newStatus": new_status,
+                        })).ok();
+                    }
+                }
+            });
+        }
+    }
 }
 
 /// Emits the generic write notification unless an explicit creation event has

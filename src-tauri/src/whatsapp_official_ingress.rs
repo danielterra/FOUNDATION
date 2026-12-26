@@ -1236,6 +1236,23 @@ mod structured_event_tests {
     }
 
     #[test]
+    fn explicit_end_type_is_scoped_to_one_named_conversation() {
+        let mut history = wa::HistorySync::default();
+        let mut conversation = wa::Conversation::default();
+        conversation.id = "fixture@s.whatsapp.net".into();
+        conversation.end_of_history_transfer_type = Some(
+            wa::conversation::EndOfHistoryTransferType::COMPLETE_AND_NO_MORE_MESSAGE_REMAIN_ON_PRIMARY,
+        );
+        history.conversations.push(conversation);
+        assert_eq!(
+            super::history_page_terminal_record(&history),
+            Some(("fixture@s.whatsapp.net".into(), Some(1)))
+        );
+        history.conversations.push(wa::Conversation::default());
+        assert_eq!(super::history_page_terminal_record(&history), None);
+    }
+
+    #[test]
     fn history_message_identity_is_scoped_by_conversation_and_sender_direction() {
         let notification_key = HistorySyncKey::new("chat", "sender", "notification");
         let metadata = HistorySyncMetadata::default();
@@ -1489,6 +1506,7 @@ impl HistorySyncDurabilityHook for OfficialWhatsAppCapture {
         if let Some(request_id) = metadata.peer_data_request_session_id {
             let (message_count, oldest_message_anchor, anchor_conversation, multiple_conversations) =
                 history_page_accounting(&history);
+            let terminal_record = history_page_terminal_record(&history);
             // The broadcast below is only a wake-up hint. Record a correlated
             // response from the durable reservation and advance its checkpoint
             // here, after every RAW and partition cursor has committed, so a
@@ -1522,6 +1540,32 @@ impl HistorySyncDurabilityHook for OfficialWhatsAppCapture {
                     .await;
                 }
             }
+            if let Some((conversation_key, end_type)) = terminal_record {
+                if crate::whatsapp_store::history_response_is_candidate(
+                    &self.executor,
+                    request_id.to_string(),
+                    conversation_key.clone(),
+                )
+                .await
+                .unwrap_or(false)
+                {
+                    let outcome = match end_type {
+                        Some(1) => "complete",
+                        Some(3) => "no_access",
+                        Some(0 | 2) => "more_available",
+                        _ if message_count == 0 => "empty_inconclusive",
+                        _ => "page_received",
+                    };
+                    let _ = crate::whatsapp_store::record_explicit_recovery_outcome(
+                        &self.executor,
+                        conversation_key,
+                        outcome.to_string(),
+                        end_type,
+                        end_type == Some(1),
+                    )
+                    .await;
+                }
+            }
             if let Some(events) = &self.history_sync_events {
                 let _ = events.send(crate::commands::whatsapp::HistorySyncPageResult {
                     request_id: Some(request_id.to_string()),
@@ -1533,6 +1577,8 @@ impl HistorySyncDurabilityHook for OfficialWhatsAppCapture {
                     oldest_message_anchor,
                     anchor_conversation,
                     multiple_conversations,
+                    end_of_history_transfer_type: history_page_terminal_record(&history)
+                        .and_then(|(_, end_type)| end_type),
                 });
             }
         }
@@ -1611,6 +1657,18 @@ fn history_page_accounting(
     } else {
         (message_count, oldest_message_anchor, anchor_conversation, false)
     }
+}
+
+fn history_page_terminal_record(history: &wa::HistorySync) -> Option<(String, Option<i32>)> {
+    let [conversation] = history.conversations.as_slice() else {
+        return None;
+    };
+    (!conversation.id.is_empty()).then(|| {
+        (
+            conversation.id.clone(),
+            conversation.end_of_history_transfer_type.map(|value| value as i32),
+        )
+    })
 }
 
 fn conversation_anchor(
