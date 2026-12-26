@@ -23,15 +23,12 @@ pub async fn task__delegate(
         })
         .await?;
 
+    let guard = task_manager::claim_task(&app, &task_iri)
+        .ok_or_else(|| format!("Task {} is already running", task_iri))?;
     let app_clone = app.clone();
     let iri = task_iri.clone();
     tokio::spawn(async move {
-        if let Err(e) = task_manager::execute_task(&app_clone, &iri).await {
-            crate::commands::log_backend(
-                "error",
-                &format!("[task_manager] execute_task failed for {}: {}", iri, e),
-            );
-        }
+        task_manager::execute_claimed_task(&app_clone, &iri, guard).await;
     });
 
     Ok(())

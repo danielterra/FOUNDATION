@@ -622,6 +622,13 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
     let executor = DbExecutor::new_with_notify(conn, db_path.clone(), Some(notify_tx));
     // @story foundation:UserStory_1773785292423
     // @ac foundation:AcceptanceCriterion_1797102313712
+    // Provision the canonical chat on startup for configured installations.
+    executor.write(|conn| {
+        if Individual::exists(conn, "foundation:ThisUser").map_err(|e| e.to_string())? {
+            crate::commands::chat::conversation::ensure_nova_conversation(conn)?;
+        }
+        Ok(String::new())
+    }).await?;
     // Register FormulaWorker before QueryWorker: the latter enqueues formula recalculation
     // after query-property updates, and the eager barrier waits for both stages.
     if !ensure_materialization_workers_registered(&app, &executor) {
@@ -681,6 +688,7 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
         .write(|conn| {
             let ai_services_created = crate::core_ontology::ai_services::sync(conn)?;
             crate::core_ontology::semantic_catalog::sync_schema(conn)?;
+            let source_migration = crate::core_ontology::spec_source_migration::migrate_spec_sources(conn)?;
             let catalog_summary = crate::core_ontology::semantic_catalog::sync(conn)?;
             let migrated_specs = crate::core_ontology::semantic_catalog::sync_legacy_specs(conn)?;
             serde_json::to_string(&(
@@ -690,6 +698,7 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
                 catalog_summary.registry_contracts_verified,
                 catalog_summary.specs_requiring_update,
                 migrated_specs,
+                source_migration,
             ))
             .map_err(|error| error.to_string())
         })
@@ -706,8 +715,13 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
         contracts_verified,
         specs_requiring_update,
         migrated_specs,
-    ): (usize, usize, usize, usize, Vec<String>, usize) = serde_json::from_str(&catalog_updates)
+        source_migration,
+    ): (usize, usize, usize, usize, Vec<String>, usize, crate::core_ontology::spec_source_migration::SpecSourceMigration) = serde_json::from_str(&catalog_updates)
         .map_err(|error| format!("Invalid semantic catalog sync summary: {error}"))?;
+    super::log_backend("info", &format!("[SEMANTIC_WIDGET] Retyped {} specSource value(s) to rdf:JSON", source_migration.migrated));
+    for issue in source_migration.issues {
+        super::log_backend("warn", &format!("[SEMANTIC_WIDGET] specSource migration: {issue}"));
+    }
     super::log_backend(
         "info",
         &format!(
@@ -1736,6 +1750,8 @@ pub async fn setup__init(
                     "setup",
                 )
                 .map_err(|e| format!("Failed to create AI assistant: {}", e))?;
+
+            crate::commands::chat::conversation::ensure_nova_conversation(conn)?;
 
             crate::commands::persist_setup_ai_mode(conn, ai_mode)?;
             if ai_mode == crate::commands::SetupAIIntegrationMode::Chat {

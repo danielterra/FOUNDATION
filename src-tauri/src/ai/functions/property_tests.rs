@@ -515,3 +515,62 @@ fn temporal_aggregation_define_property_preserves_valid_spec_after_invalid_edit(
     let stored=crate::owl::query_by_entity_predicate(&conn,"test:series","foundation:aggregation").unwrap();
     assert_eq!(stored.triples[0].object.as_literal(),Some(spec.to_string()));
 }
+
+#[test]
+fn global_status_definition_preserves_domains_and_contract() {
+    let mut conn = setup_test_db();
+    setup_classes(&mut conn);
+    for iri in ["foundation:Continuant", "foundation:Occurrent", "foundation:Organization",
+        "foundation:Quality", "foundation:JobApplication", "foundation:Status", "test:A", "test:B"] {
+        Class::new(iri).assert(&mut conn, ClassType::OwlClass, iri, ICON, None, "test").unwrap();
+    }
+    let define = |conn: &mut Connection, args: serde_json::Value| {
+        execute_tool(conn, &ToolCall {
+            name: "define_property".into(),
+            arguments: serde_json::json!({"operations": [args]}),
+        }, None, None)
+    };
+    let canonical = serde_json::json!([
+        "foundation:Continuant", "foundation:Occurrent",
+        "foundation:Organization", "foundation:Quality"
+    ]);
+    // Initial creation is allowed, including a historical invalid fixture.
+    let created = define(&mut conn, serde_json::json!({
+        "iri":"foundation:hasStatus", "label":"has status", "property_type":"object",
+        "range":"foundation:Status", "domains":["foundation:JobApplication"],
+        "comment":"Status"
+    }));
+    assert!(created.success, "{:?}", created.error);
+    let partial = define(&mut conn, serde_json::json!({
+        "iri":"foundation:hasStatus", "domains":["foundation:Continuant"]
+    }));
+    assert!(!partial.success);
+    let repair = define(&mut conn, serde_json::json!({"iri":"foundation:hasStatus", "domains":canonical}));
+    assert!(repair.success, "{:?}", repair.error);
+    let before = crate::owl::Property::get(&conn, "foundation:hasStatus").unwrap().unwrap();
+    for args in [
+        serde_json::json!({"iri":"foundation:hasStatus", "domains":["foundation:JobApplication"]}),
+        serde_json::json!({"iri":"foundation:hasStatus", "domains":[]}),
+        serde_json::json!({"iri":"foundation:hasStatus", "property_type":"datatype"}),
+        serde_json::json!({"iri":"foundation:hasStatus", "range":"xsd:string"}),
+    ] {
+        let result = define(&mut conn, args);
+        assert!(!result.success, "unexpectedly accepted invalid status definition");
+        assert!(result.error.is_some());
+    }
+    let after = crate::owl::Property::get(&conn, "foundation:hasStatus").unwrap().unwrap();
+    assert_eq!(before.domains, after.domains);
+    assert_eq!(before.ranges, after.ranges);
+    assert_eq!(before.comment, after.comment);
+    assert!(define(&mut conn, serde_json::json!({"iri":"foundation:hasStatus", "comment":"Updated"})).success);
+    crate::owl::set_system_locked(&mut conn, "foundation:hasStatus", true).unwrap();
+    let locked = define(&mut conn, serde_json::json!({"iri":"foundation:hasStatus", "comment":"Forbidden"}));
+    assert!(!locked.success);
+    assert!(locked.error.unwrap().contains("system-locked"));
+    crate::owl::set_system_locked(&mut conn, "foundation:hasStatus", false).unwrap();
+    // The guard does not change replacement semantics for other properties.
+    assert!(define(&mut conn, serde_json::json!({
+        "iri":"test:other", "label":"Other", "property_type":"object", "domains":["test:A","test:B"]
+    })).success);
+    assert!(define(&mut conn, serde_json::json!({"iri":"test:other", "domains":["test:A"]})).success);
+}

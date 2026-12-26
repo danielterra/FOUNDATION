@@ -16,6 +16,37 @@ pub fn define_property(
     super::batch::run_atomic(conn, args, app, define_property_one)
 }
 
+// The base ontology defines hasStatus on these four domains. A single
+// unrelated domain can be repaired by restoring the complete base definition.
+const STATUS_DOMAINS: &[&str] = &[
+    "foundation:Continuant",
+    "foundation:Occurrent",
+    "foundation:Organization",
+    "foundation:Quality",
+];
+
+fn status_definition_error(
+    existing_domains: &[String],
+    requested_domains: &[String],
+    property_type: PropertyType,
+    range: Option<&str>,
+) -> Option<String> {
+    if property_type != PropertyType::ObjectProperty || range != Some("foundation:Status") {
+        return Some("foundation:hasStatus must remain an object property with range foundation:Status. Use describe_property to inspect it and preserve its canonical type and range.".into());
+    }
+    if !STATUS_DOMAINS.iter().all(|domain| requested_domains.iter().any(|d| d == domain)) {
+        return Some("foundation:hasStatus requires the complete base domains (Continuant, Occurrent, Organization, Quality). Call describe_property and reuse the inherited property where applicable. Preserve all existing domains when using define_property.".into());
+    }
+    let canonical_repair = existing_domains.len() == 1
+        && !STATUS_DOMAINS.contains(&existing_domains[0].as_str())
+        && requested_domains.len() == STATUS_DOMAINS.len()
+        && STATUS_DOMAINS.iter().all(|domain| requested_domains.iter().any(|d| d == domain));
+    if !canonical_repair && existing_domains.iter().any(|domain| !requested_domains.contains(domain)) {
+        return Some("Cannot remove domains from global foundation:hasStatus. Reuse the inherited property where applicable. Call describe_property for foundation:hasStatus and preserve every existing domain when using define_property.".into());
+    }
+    None
+}
+
 fn define_property_one(conn: &mut Connection, args: &Value) -> ToolResult {
     if let Some(result) = super::individual::reserved_mutation(args) {
         return result;
@@ -32,7 +63,18 @@ fn define_property_one(conn: &mut Connection, args: &Value) -> ToolResult {
         }
     };
 
-    let existing = Property::get(conn, iri).ok().flatten();
+    let existing = match Property::get(conn, iri) {
+        Ok(existing) => existing,
+        Err(error) if iri == "foundation:hasStatus" => {
+            return ToolResult {
+                success: false,
+                result: None,
+                error: Some(format!("Cannot inspect foundation:hasStatus before updating it: {error}")),
+                concept: None,
+            };
+        }
+        Err(_) => None,
+    };
     let is_new = existing.is_none();
 
     let label = args
@@ -101,6 +143,21 @@ fn define_property_one(conn: &mut Connection, args: &Value) -> ToolResult {
             .as_ref()
             .and_then(|p| p.ranges.first().map(|s| s.as_str()))
     });
+
+    if iri == "foundation:hasStatus" {
+        if let Some(property) = existing.as_ref() {
+            // assert() writes one range. Require an explicit repair when the
+            // stored range set is already invalid or ambiguous.
+            let error = if args.get("range").is_none() && property.ranges.len() != 1 {
+                Some("Inspect foundation:hasStatus with describe_property and explicitly restore its single range foundation:Status.".to_string())
+            } else {
+                status_definition_error(&property.domains, &domain_strings, property_type, range)
+            };
+            if let Some(error) = error {
+                return ToolResult { success: false, result: None, error: Some(error), concept: None };
+            }
+        }
+    }
 
     let comment = args.get("comment").and_then(|v| v.as_str());
 

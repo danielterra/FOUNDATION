@@ -4,6 +4,9 @@ use std::collections::HashMap;
 use tauri::{Emitter, Manager, State};
 
 mod individual;
+mod symmetric;
+
+fn is_false(value: &bool) -> bool { !*value }
 
 fn enqueue_formula_jobs<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
@@ -135,7 +138,7 @@ pub struct BacklinkCursor {
     pub subject: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 #[cfg_attr(test, derive(Default))]
 #[serde(rename_all = "camelCase")]
 pub struct PropertyValue {
@@ -152,6 +155,12 @@ pub struct PropertyValue {
     pub value_label: Option<String>,
     pub value_icon: Option<String>,
     pub is_object_property: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub is_symmetric: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relation_direction: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symmetric_next_cursor: Option<String>,
     pub source_class: Option<String>,
     pub source_class_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -208,7 +217,7 @@ pub struct PropertyValue {
     pub depends_on_property: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct FileInfo {
     pub file_path: Option<String>,
@@ -792,6 +801,7 @@ pub async fn inspector__get_entity(
                         entity_id_for_read
                     ));
                 };
+                symmetric::consolidate(conn, &entity_id_for_read, snapshot_tx, data.is_class, &mut data.properties)?;
                 let entity_loaded = std::time::Instant::now();
                 if data.is_class {
                     let order = crate::core_ontology::inspector_property_order::for_class(
@@ -1152,6 +1162,7 @@ pub async fn widget_inspector__add_property_value(
     let tx_range = executor
         .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             let before_tx = crate::owl::current_snapshot_tx(conn)?;
+            symmetric::ensure_add_allowed(conn, &entity_id_clone, &property_iri_clone, &value_iri, before_tx)?;
             Individual::add_iri_value(
                 conn,
                 &entity_id_clone,
@@ -1888,6 +1899,9 @@ fn get_class_data(
             value_label: Some(type_thing.label.clone()),
             value_icon: type_thing.icon.clone(),
             is_object_property: true,
+            is_symmetric: false,
+            relation_direction: None,
+            symmetric_next_cursor: None,
             source_class: None,
             source_class_label: None,
             source_class_icon: None,
@@ -1929,6 +1943,9 @@ fn get_class_data(
             value_label: Some(super_class.label.clone()),
             value_icon: super_class.icon.clone(),
             is_object_property: true,
+            is_symmetric: false,
+            relation_direction: None,
+            symmetric_next_cursor: None,
             source_class: None,
             source_class_label: None,
             source_class_icon: None,
@@ -2027,6 +2044,9 @@ fn get_class_data(
             value_label: Some(value_label),
             value_icon,
             is_object_property,
+            is_symmetric: false,
+            relation_direction: None,
+            symmetric_next_cursor: None,
             source_class,
             source_class_label,
             source_class_icon,
@@ -2096,6 +2116,9 @@ fn get_class_data(
             value_label,
             value_icon: None,
             is_object_property,
+            is_symmetric: false,
+            relation_direction: None,
+            symmetric_next_cursor: None,
             source_class: None,
             source_class_label: None,
             source_class_icon: None,
@@ -2186,6 +2209,9 @@ fn get_class_data(
             value_label: Some(source_thing.label),
             value_icon: source_thing.icon,
             is_object_property: true,
+            is_symmetric: false,
+            relation_direction: None,
+            symmetric_next_cursor: None,
             source_class: Some(class_id.to_string()),
             source_class_label: None,
             source_class_icon: None,
@@ -2743,4 +2769,22 @@ mod property_presentation_tests {
         })
         .unwrap();
     }
+}
+
+#[tauri::command]
+#[allow(non_snake_case)]
+pub async fn inspector__get_symmetric_page(
+    entity_iri: String,
+    predicate: String,
+    after_iri: Option<String>,
+    snapshot_tx: i64,
+    limit: Option<usize>,
+    executor: State<'_, crate::owl::DbExecutor>,
+) -> Result<String, String> {
+    executor.read(move |conn| {
+        owl::with_read_snapshot(conn, |conn, _| {
+            let page = symmetric::page(conn, &entity_iri, &predicate, after_iri.as_deref(), snapshot_tx, limit.unwrap_or(5))?;
+            serde_json::to_string(&page).map_err(|e| e.to_string())
+        })
+    }).await
 }

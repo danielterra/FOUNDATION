@@ -1697,32 +1697,10 @@ fn parse_raw_email_with_fallback(
         })
         .unwrap_or_else(|| fallback_message_id.to_string());
 
-    let conversation_key = parsed
-        .headers
-        .get_first_value("References")
-        .map(|references| {
-            references
-                .split_whitespace()
-                .next()
-                .unwrap_or_default()
-                .trim_start_matches('<')
-                .trim_end_matches('>')
-                .to_string()
-        })
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            parsed
-                .headers
-                .get_first_value("In-Reply-To")
-                .map(|value| {
-                    value
-                        .trim()
-                        .trim_start_matches('<')
-                        .trim_end_matches('>')
-                        .to_string()
-                })
-                .filter(|value| !value.is_empty())
-        })
+    let conversation_key = references
+        .first()
+        .or_else(|| in_reply_to.first())
+        .cloned()
         .unwrap_or_else(|| message_id.clone());
 
     let from = extract_first_addr(&parsed.headers.get_first_value("From").unwrap_or_default());
@@ -2088,6 +2066,16 @@ mod tests {
         ).unwrap();
         assert_eq!(root.conversation_key, "root@example.com");
         assert_eq!(reply.conversation_key, root.conversation_key);
+    }
+
+    #[test]
+    fn reply_without_references_uses_first_normalized_in_reply_to_id() {
+        let reply = parse_raw_email_with_fallback(
+            b"Message-ID: <reply@example.com>\r\nIn-Reply-To: <root@example.com> <other@example.com>\r\n\r\nReply",
+            "fallback",
+        ).unwrap();
+        assert_eq!(reply.in_reply_to, ["root@example.com", "other@example.com"]);
+        assert_eq!(reply.conversation_key, "root@example.com");
     }
 
     const MULTIPART_WITH_CSV: &[u8] = b"From: alice@example.com\r\n\

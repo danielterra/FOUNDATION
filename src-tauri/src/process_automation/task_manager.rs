@@ -60,6 +60,36 @@ impl TaskExecutionState {
             recurring: Mutex::new(HashSet::new()),
         }
     }
+
+    fn try_claim(&self, task_iri: &str) -> bool {
+        self.running.lock().unwrap_or_else(|e| e.into_inner()).insert(task_iri.to_string())
+    }
+
+    fn release(&self, task_iri: &str) {
+        self.running.lock().unwrap_or_else(|e| e.into_inner()).remove(task_iri);
+    }
+}
+
+/// Holds the same execution claim for automatic and explicit delegation.
+pub(crate) struct TaskRunGuard {
+    app: AppHandle,
+    task_iri: String,
+}
+
+impl Drop for TaskRunGuard {
+    fn drop(&mut self) {
+        if let Some(state) = self.app.try_state::<TaskExecutionState>() {
+            state.release(&self.task_iri);
+        }
+    }
+}
+
+pub(crate) fn claim_task(app: &AppHandle, task_iri: &str) -> Option<TaskRunGuard> {
+    let state = app.try_state::<TaskExecutionState>()?;
+    if !state.try_claim(task_iri) {
+        return None;
+    }
+    Some(TaskRunGuard { app: app.clone(), task_iri: task_iri.to_string() })
 }
 
 /// Returns true when a task is ready for automatic execution:
@@ -130,71 +160,60 @@ pub(crate) fn maybe_execute_task_for_entity(app: AppHandle, entity_id: String) {
             return;
         }
 
-        let execution_state = match app.try_state::<TaskExecutionState>() {
-            Some(s) => s,
-            None => return,
-        };
-        {
-            let mut running = execution_state
-                .running
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if running.contains(&entity_id) {
-                return;
-            }
-            running.insert(entity_id.clone());
+        let Some(guard) = claim_task(&app, &entity_id) else { return };
+        // A previous execution may have finished after the first readiness read.
+        let entity = entity_id.clone();
+        if !executor.read(move |conn| is_task_ready(conn, &entity)).await.unwrap_or(false) {
+            return;
         }
+        execute_claimed_task(&app, &entity_id, guard).await;
+    });
+}
 
-        let app2 = app.clone();
-        let task_iri = entity_id.clone();
-        tauri::async_runtime::spawn(async move {
-            if let Err(e) = execute_task(&app2, &task_iri).await {
+pub(crate) async fn execute_claimed_task(app: &AppHandle, task_iri: &str, _guard: TaskRunGuard) {
+    let app2 = app.clone();
+    let task_iri = task_iri.to_string();
+    if let Err(e) = execute_task(&app2, &task_iri).await {
+        crate::commands::log_backend(
+            "error",
+            &format!("[task_manager] execute_task failed for {}: {}", task_iri, e),
+        );
+
+        // Any failure leaves startedAt set without a result, which means the
+        // task would be recovered and re-run on every startup. Write result to
+        // prevent re-execution — the user can clear it manually to retry.
+        if let Some(executor) = app2.try_state::<DbExecutor>() {
+            let task_for_write = task_iri.clone();
+            let err_for_write = e.clone();
+            let prefix = if is_config_error(&e) {
+                "Configuration error"
+            } else {
+                "Execution error"
+            };
+            let result_write = executor
+                .write(move |conn| -> Result<String> {
+                    set_result(
+                        conn,
+                        &task_for_write,
+                        &format!("{}: {}", prefix, err_for_write),
+                    )?;
+                    set_status(conn, &task_for_write, "foundation:Rejected")?;
+                    Ok(String::new())
+                })
+                .await;
+            if let Err(set_err) = result_write {
                 crate::commands::log_backend(
                     "error",
-                    &format!("[task_manager] execute_task failed for {}: {}", task_iri, e),
+                    &format!(
+                        "[task_manager] failed to write error result for {}: {}",
+                        task_iri, set_err,
+                    ),
                 );
-
-                // Any failure leaves startedAt set without a result, which means the
-                // task would be recovered and re-run on every startup. Write result to
-                // prevent re-execution — the user can clear it manually to retry.
-                if let Some(executor) = app2.try_state::<DbExecutor>() {
-                    let task_for_write = task_iri.clone();
-                    let err_for_write = e.clone();
-                    let prefix = if is_config_error(&e) {
-                        "Configuration error"
-                    } else {
-                        "Execution error"
-                    };
-                    let result_write = executor
-                        .write(move |conn| -> Result<String> {
-                            set_result(
-                                conn,
-                                &task_for_write,
-                                &format!("{}: {}", prefix, err_for_write),
-                            )?;
-                            set_status(conn, &task_for_write, "foundation:Rejected")?;
-                            Ok(String::new())
-                        })
-                        .await;
-                    if let Err(set_err) = result_write {
-                        crate::commands::log_backend(
-                            "error",
-                            &format!(
-                                "[task_manager] failed to write error result for {}: {}",
-                                task_iri, set_err,
-                            ),
-                        );
-                    } else {
-                        crate::realtime::emit_entity_updated(&app2, &task_iri);
-                    }
-                }
+            } else {
+                crate::realtime::emit_entity_updated(&app2, &task_iri);
             }
-            if let Some(state) = app2.try_state::<TaskExecutionState>() {
-                let mut running = state.running.lock().unwrap_or_else(|e| e.into_inner());
-                running.remove(&task_iri);
-            }
-        });
-    });
+        }
+    }
 }
 
 pub fn listen_for_in_progress(app: AppHandle) {
@@ -274,8 +293,10 @@ fn set_status(conn: &mut rusqlite::Connection, task_iri: &str, status_iri: &str)
 }
 
 fn set_result(conn: &mut rusqlite::Connection, task_iri: &str, value: &str) -> Result<()> {
+    Individual::clear_property(conn, task_iri, "foundation:result", "task_manager")
+        .map_err(|e| e.to_string())?;
     Individual::new(task_iri)
-        .add_property(
+        .replace_property_literals(
             conn,
             "foundation:result",
             vec![crate::owl::Object::Literal {
@@ -294,7 +315,51 @@ fn set_result(conn: &mut rusqlite::Connection, task_iri: &str, value: &str) -> R
 // @ac foundation:AcceptanceCriterion_1780780479006
 // @ac foundation:AcceptanceCriterion_1780780479044
 // @ac foundation:AcceptanceCriterion_1780780479080
-pub async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
+// A result must be a nonblank literal asserted on this task after this run started.
+// A prior result, or a result written to a different task, cannot complete this run.
+fn finalize_task_result(
+    conn: &mut rusqlite::Connection,
+    task_iri: &str,
+    start_tx: i64,
+    last_text: &str,
+    loop_error: Option<&str>,
+) -> Result<(String, String)> {
+    let snapshot = crate::owl::current_snapshot_tx(conn)?;
+    let result = crate::eavto::query::first_by_entity_predicate_as_of(
+        conn, task_iri, "foundation:result", snapshot,
+    ).map_err(|e| e.to_string())?
+        .filter(|triple| triple.tx > start_tx)
+        .and_then(|triple| triple.object.as_literal())
+        .filter(|value| !value.trim().is_empty());
+
+    let previous_status = get_iri_property(conn, task_iri, "foundation:hasStatus")
+        .map_err(|e| e.to_string())?;
+    let (result, status) = match (result, loop_error) {
+        (Some(result), None) => {
+            let status = if previous_status.as_deref() == Some("foundation:Rejected") {
+                "foundation:Rejected"
+            } else {
+                "foundation:Completed"
+            };
+            (result, status)
+        }
+        (result, error) => {
+            let reason = error.filter(|s| !s.trim().is_empty())
+                .or_else(|| (!last_text.trim().is_empty()).then_some(last_text))
+                .unwrap_or("No final explanation was provided.");
+            let diagnostic = match result {
+                Some(result) => format!("Execution failed: {reason}\nRecorded result: {result}"),
+                None => format!("Task ended without a new nonblank result. {reason}"),
+            };
+            set_result(conn, task_iri, &diagnostic)?;
+            (diagnostic, "foundation:Rejected")
+        }
+    };
+    set_status(conn, task_iri, status)?;
+    Ok((result, status.to_string()))
+}
+
+async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     let executor = app.state::<DbExecutor>();
 
     let (label, description, agent_iri, ai_behavior_rules) = executor
@@ -333,13 +398,14 @@ pub async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     .await;
 
     let task_iri_owned = task_iri.to_string();
-    executor
+    let start_tx = executor
         .write(move |conn| -> Result<String> {
             set_started_at(conn, &task_iri_owned)?;
             set_status(conn, &task_iri_owned, "foundation:InProgress")?;
-            Ok(String::new())
+            crate::owl::current_snapshot_tx(conn).map(|tx| tx.to_string())
         })
-        .await?;
+        .await?
+        .parse::<i64>().map_err(|e| e.to_string())?;
 
     let current_datetime = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let behavior_section = if ai_behavior_rules.trim().is_empty() {
@@ -374,6 +440,7 @@ pub async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
         system: Some(agent_config.system_prompt),
         tools: task_mgr_tools,
         max_iterations: MAX_TOOL_LOOPS,
+        task_search_recovery_hint: true,
         persist_to: Some(super::tool_loop::PersistConfig {
             conv_iri: conv_iri.clone(),
             model_identifier: agent_config.model_identifier.clone(),
@@ -388,45 +455,32 @@ pub async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
         initial_messages,
         loop_config,
     )
-    .await?;
+    .await;
 
+    let (last_text, loop_error) = match output {
+        Ok(output) => (output.last_text, None),
+        Err(error) => (String::new(), Some(error)),
+    };
     let task_iri_done = task_iri.to_string();
-    let last_text = output.last_text.clone();
-    let delegated_conv_iri = executor
+    let outcome = executor
         .write(move |conn| -> Result<String> {
-            // The agent must call replace_property_values to record its result.
-            // If it did not, we still write a result so the task is not retried on
-            // the next startup — but we surface the exact failure cause rather than
-            // masking it with a generic "Completed." that hides the real outcome.
-            if get_literal_property(conn, &task_iri_done, "foundation:result")
-                .unwrap_or(None)
-                .is_none()
-            {
-                let fallback = if last_text.is_empty() {
-                    "Agent completed without recording a result. \
-                     The agent did not call replace_property_values as required. \
-                     Review the task conversation for details."
-                        .to_string()
-                } else {
-                    format!(
-                        "Agent ended without calling replace_property_values. Last message: {}",
-                        last_text
-                    )
-                };
-                crate::commands::log_backend("warn", &format!(
-                    "[task_manager] task {} completed without agent-set result — writing diagnostic fallback",
-                    task_iri_done
-                ));
-                set_result(conn, &task_iri_done, &fallback)?;
+            let (result_text, status) = finalize_task_result(
+                conn, &task_iri_done, start_tx, &last_text, loop_error.as_deref(),
+            )?;
+            if status == "foundation:Completed" {
+                super::task_blocker::check_and_unblock(conn, &task_iri_done);
+                // The result may have been written while this run was still active.
+                // Schedule recurrence only after the final successful status.
+                check_and_recur(conn, &task_iri_done);
             }
-            set_status(conn, &task_iri_done, "foundation:Completed")?;
-            super::task_blocker::check_and_unblock(conn, &task_iri_done);
             let conv = get_iri_property(conn, &task_iri_done, "foundation:delegatedFromConversation")
                 .map_err(|e| e.to_string())?
                 .unwrap_or_default();
-            Ok(conv)
+            serde_json::to_string(&(conv, result_text, status)).map_err(|e| e.to_string())
         })
         .await?;
+    let (delegated_conv_iri, result_text, status): (String, String, String) =
+        serde_json::from_str(&outcome).map_err(|e| e.to_string())?;
 
     crate::realtime::emit_entity_updated(&app, &task_iri);
     app.emit(
@@ -434,33 +488,17 @@ pub async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
         serde_json::json!({
             "task_iri": task_iri,
             "label": label,
-            "result_summary": output.last_text,
+            "result_summary": result_text,
+            "status": status,
         }),
     )
     .ok();
 
     if !delegated_conv_iri.is_empty() {
-        let result_text = executor
-            .read({
-                let task_iri = task_iri.to_string();
-                move |conn| {
-                    Ok(get_literal_property(conn, &task_iri, "foundation:result")
-                        .unwrap_or(None)
-                        .unwrap_or_default())
-                }
-            })
-            .await
-            .unwrap_or_default();
-
-        let result = if result_text.is_empty() {
-            &output.last_text
-        } else {
-            &result_text
-        };
-        inject_and_trigger_conversation(app, &delegated_conv_iri, task_iri, &label, result).await;
+        inject_and_trigger_conversation(app, &delegated_conv_iri, task_iri, &label, &result_text).await;
     }
 
-    Ok(output.last_text)
+    Ok(result_text)
 }
 
 fn format_delegation_result(task_iri: &str, label: &str, result: &str) -> String {
@@ -523,6 +561,11 @@ async fn inject_and_trigger_conversation(
 pub fn check_and_recur(conn: &mut rusqlite::Connection, task_iri: &str) {
     use crate::eavto::{store, Object, Triple};
 
+    if get_iri_property(conn, task_iri, "foundation:hasStatus")
+        .ok().flatten().as_deref() != Some("foundation:Completed") {
+        return;
+    }
+
     if get_iri_property(conn, task_iri, "foundation:nextTask")
         .unwrap_or(None)
         .is_some()
@@ -530,12 +573,18 @@ pub fn check_and_recur(conn: &mut rusqlite::Connection, task_iri: &str) {
         return;
     }
 
-    let has_result = get_literal_property(conn, task_iri, "foundation:result")
-        .unwrap_or(None)
-        .is_some();
-    if !has_result {
+    let snapshot = match crate::owl::current_snapshot_tx(conn) { Ok(tx) => tx, Err(_) => return };
+    let result = crate::eavto::query::first_by_entity_predicate_as_of(
+        conn, task_iri, "foundation:result", snapshot,
+    ).ok().flatten();
+    let Some(result) = result.filter(|r| r.object.as_literal().is_some_and(|v| !v.trim().is_empty())) else {
         return;
-    }
+    };
+    // An explicitly rerun task may still have a result from an earlier run.
+    let started = crate::eavto::query::first_by_entity_predicate_as_of(
+        conn, task_iri, "foundation:startedAt", snapshot,
+    ).ok().flatten();
+    if started.is_some_and(|s| result.tx <= s.tx) { return; }
 
     let rrule_str =
         match get_literal_property(conn, task_iri, "foundation:recurrence").unwrap_or(None) {
@@ -650,24 +699,18 @@ pub fn check_and_recur(conn: &mut rusqlite::Connection, task_iri: &str) {
         }
     }
 
-    if let Err(e) = store::assert_triples(conn, &triples, "recurrence") {
+    // Create the successor and its link atomically. A failed link must not
+    // leave an unlinked successor that the next event could create again.
+    let create_next = |conn: &mut rusqlite::Connection| -> Result<()> {
+        store::assert_triples(conn, &triples, "recurrence").map_err(|e| e.to_string())?;
+        crate::owl::replace_all_property_iris(
+            conn, task_iri, "foundation:nextTask", &[&new_iri], "recurrence",
+        ).map_err(|e| e.to_string())
+    };
+    if let Err(e) = crate::owl::with_transaction(conn, create_next) {
         crate::commands::log_backend(
             "error",
-            &format!("[recurrence] failed to create task: {}", e),
-        );
-        return;
-    }
-
-    if let Err(e) = crate::owl::replace_all_property_iris(
-        conn,
-        task_iri,
-        "foundation:nextTask",
-        &[&new_iri],
-        "recurrence",
-    ) {
-        crate::commands::log_backend(
-            "error",
-            &format!("[recurrence] failed to set nextTask: {}", e),
+            &format!("[recurrence] failed to create and link next task: {}", e),
         );
         return;
     }
@@ -688,11 +731,17 @@ pub fn listen_for_recurrence(app: AppHandle) {
         let Some((entity_id, written_predicates)) = parse_payload(event.payload()) else {
             return;
         };
-        // Recurrence only triggers when a task finishes: foundation:result is the sole
-        // predicate that transitions a task from running to done. Skip the per-task lock
-        // AND the executor.read() for every write that cannot possibly complete a task.
-        if !written_predicates.iter().any(|p| p == "foundation:result") {
+        // Either field may be written last. The check below requires both a
+        // successful status and a fresh, nonblank result.
+        if !written_predicates.iter().any(|p| p == "foundation:result" || p == "foundation:hasStatus") {
             return;
+        }
+        // The running task owns finalization. It schedules recurrence after
+        // finishing, so an intermediate result or status cannot schedule it.
+        if let Some(state) = app.try_state::<TaskExecutionState>() {
+            if state.running.lock().unwrap_or_else(|e| e.into_inner()).contains(&entity_id) {
+                return;
+            }
         }
         // Per-task lock: at most one in-flight recurrence check per IRI. Without this,
         // back-to-back internal signals can race past the nextTask guard before the
@@ -711,6 +760,10 @@ pub fn listen_for_recurrence(app: AppHandle) {
                 let should_recur = executor
                     .read(move |conn| {
                         if !crate::owl::is_instance_of(conn, &entity, "foundation:Task") {
+                            return Ok(false);
+                        }
+                        if get_iri_property(conn, &entity, "foundation:hasStatus")
+                            .map_err(|e| e.to_string())?.as_deref() != Some("foundation:Completed") {
                             return Ok(false);
                         }
                         Ok(get_literal_property(conn, &entity, "foundation:result")
@@ -778,6 +831,61 @@ mod tests {
             ));
         }
         t
+    }
+
+    fn result_fixture() -> rusqlite::Connection {
+        let mut conn = setup_test_db();
+        let iri = |s: &str| Object::Iri(s.to_string());
+        insert(&mut conn, &[
+            Triple::new("foundation:result", "rdf:type", iri("owl:DatatypeProperty")),
+            Triple::new("foundation:result", "rdfs:range", iri("xsd:string")),
+            Triple::new("foundation:result", "rdfs:domain", iri("foundation:Task")),
+            Triple::new("foundation:hasStatus", "rdf:type", iri("owl:ObjectProperty")),
+            Triple::new("foundation:Completed", "rdf:type", iri("foundation:Status")),
+            Triple::new("foundation:Rejected", "rdf:type", iri("foundation:Status")),
+        ]);
+        insert(&mut conn, &task_triples("test:task", None));
+        conn
+    }
+
+    #[test]
+    fn task_result_requires_a_fresh_nonblank_value_for_this_task() {
+        let mut conn = result_fixture();
+        set_result(&mut conn, "test:task", "old result").unwrap();
+        let start = crate::owl::current_snapshot_tx(&conn).unwrap();
+        set_result(&mut conn, "test:other", "other result").unwrap_err();
+        let (reason, status) = finalize_task_result(&mut conn, "test:task", start, "No access", None).unwrap();
+        assert_eq!(status, "foundation:Rejected");
+        assert!(reason.contains("No access"));
+        assert_eq!(get_literal_property(&conn, "test:task", "foundation:result").unwrap().as_deref(), Some(reason.as_str()));
+    }
+
+    #[test]
+    fn task_result_preserves_success_and_explicit_inability() {
+        let mut conn = result_fixture();
+        let start = crate::owl::current_snapshot_tx(&conn).unwrap();
+        set_result(&mut conn, "test:task", "verified").unwrap();
+        let (result, status) = finalize_task_result(&mut conn, "test:task", start, "", None).unwrap();
+        assert_eq!((result.as_str(), status.as_str()), ("verified", "foundation:Completed"));
+
+        let start = crate::owl::current_snapshot_tx(&conn).unwrap();
+        set_result(&mut conn, "test:task", "Unavailable: missing evidence").unwrap();
+        set_status(&mut conn, "test:task", "foundation:Rejected").unwrap();
+        let (result, status) = finalize_task_result(&mut conn, "test:task", start, "", None).unwrap();
+        assert_eq!((result.as_str(), status.as_str()), ("Unavailable: missing evidence", "foundation:Rejected"));
+    }
+
+    #[test]
+    fn blank_result_and_provider_error_are_terminal() {
+        let mut conn = result_fixture();
+        let start = crate::owl::current_snapshot_tx(&conn).unwrap();
+        set_result(&mut conn, "test:task", "  ").unwrap();
+        let (_, status) = finalize_task_result(&mut conn, "test:task", start, "No evidence", None).unwrap();
+        assert_eq!(status, "foundation:Rejected");
+        let start = crate::owl::current_snapshot_tx(&conn).unwrap();
+        let (result, status) = finalize_task_result(&mut conn, "test:task", start, "", Some("provider failed")).unwrap();
+        assert!(result.contains("provider failed"));
+        assert_eq!(status, "foundation:Rejected");
     }
 
     #[test]
@@ -901,6 +1009,11 @@ mod tests {
                 ),
                 Triple::new(
                     "foundation:Task_rec1",
+                    "foundation:hasStatus",
+                    Object::Iri("foundation:Completed".into()),
+                ),
+                Triple::new(
+                    "foundation:Task_rec1",
                     "foundation:recurrence",
                     Object::Literal {
                         value: "FREQ=DAILY;INTERVAL=1".to_string(),
@@ -1008,6 +1121,11 @@ mod tests {
                 ),
                 Triple::new(
                     "foundation:Task_rec2",
+                    "foundation:hasStatus",
+                    Object::Iri("foundation:Completed".into()),
+                ),
+                Triple::new(
+                    "foundation:Task_rec2",
                     "foundation:recurrence",
                     Object::Literal {
                         value: "FREQ=DAILY;INTERVAL=1".to_string(),
@@ -1063,6 +1181,11 @@ mod tests {
                         datatype: Some("xsd:string".to_string()),
                         language: None,
                     },
+                ),
+                Triple::new(
+                    "foundation:Task_fullcopy",
+                    "foundation:hasStatus",
+                    Object::Iri("foundation:Completed".into()),
                 ),
                 Triple::new(
                     "foundation:Task_fullcopy",
@@ -1146,6 +1269,48 @@ mod recurrence_contract_matrix {
 
     fn literal(value: &str) -> Object {
         Object::Literal { value: value.into(), datatype: Some("xsd:string".into()), language: None }
+    }
+
+    #[test]
+    fn execution_claim_is_exclusive_and_released() {
+        use std::sync::{Arc, Barrier};
+        let state = Arc::new(TaskExecutionState::new());
+        let barrier = Arc::new(Barrier::new(8));
+        let workers: Vec<_> = (0..8).map(|_| {
+            let state = state.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                state.try_claim("test:task")
+            })
+        }).collect();
+        let winners = workers.into_iter().map(|w| w.join().unwrap()).filter(|won| *won).count();
+        assert_eq!(winners, 1);
+        assert!(state.try_claim("test:other"));
+        state.release("test:task");
+        assert!(state.try_claim("test:task"));
+    }
+
+    #[test]
+    fn diagnostic_and_old_results_never_schedule_recurrence() {
+        let mut conn = crate::eavto::test_helpers::setup_test_db();
+        let task = "test:FailedTask";
+        let iri = |v: &str| Object::Iri(v.into());
+        store::assert_triples(&mut conn, &[
+            Triple::new(task, "rdf:type", iri("foundation:Task")),
+            Triple::new(task, "foundation:hasStatus", iri("foundation:InProgress")),
+            Triple::new(task, "foundation:result", literal("diagnostic")),
+            Triple::new(task, "foundation:startedAt", literal("later start")),
+            Triple::new(task, "foundation:recurrence", literal("FREQ=DAILY")),
+        ], "fixture").unwrap();
+        check_and_recur(&mut conn, task);
+        assert!(get_iri_property(&conn, task, "foundation:nextTask").unwrap().is_none());
+        set_status(&mut conn, task, "foundation:Rejected").unwrap();
+        check_and_recur(&mut conn, task);
+        assert!(get_iri_property(&conn, task, "foundation:nextTask").unwrap().is_none());
+        set_status(&mut conn, task, "foundation:Completed").unwrap();
+        check_and_recur(&mut conn, task);
+        assert!(get_iri_property(&conn, task, "foundation:nextTask").unwrap().is_none());
     }
 
     #[test]

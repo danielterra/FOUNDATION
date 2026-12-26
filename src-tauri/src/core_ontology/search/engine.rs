@@ -9,11 +9,48 @@ use crate::owl::{
 
 const BROWSE_PREFETCH_EXTRA: usize = 1000;
 
+// Class browsing already loaded the current forward facts. Resolve status from
+// those facts without loading the entity's potentially dense backlinks.
+fn browse_status(
+    conn: &Connection,
+    triples: &[crate::eavto::Triple],
+) -> Option<(String, String, Option<String>, Option<String>)> {
+    for iri in triples.iter()
+        .filter(|triple| !matches!(triple.predicate.as_str(), "rdf:type" | "rdfs:label" | "rdfs:comment" | "foundation:hasIcon"))
+        .filter_map(|triple| triple.object.as_iri())
+    {
+        if crate::owl::is_instance_of(conn, iri, "foundation:Status") {
+            let label = Thing::get(conn, iri).label;
+            let (icon, color) = crate::core_ontology::status::resolve_status_appearance(conn, iri);
+            return Some((iri.to_string(), label, color, icon));
+        }
+    }
+    None
+}
+
 pub(super) fn enrich_from_triples(
     conn: &Connection,
     iri: &str,
     triples: &[crate::eavto::Triple],
     matched_properties: Vec<serde_json::Value>,
+) -> SearchResult {
+    enrich_with_status(conn, iri, triples, matched_properties, get_entity_status_info(conn, iri))
+}
+
+fn enrich_browse_from_triples(
+    conn: &Connection,
+    iri: &str,
+    triples: &[crate::eavto::Triple],
+) -> SearchResult {
+    enrich_with_status(conn, iri, triples, Vec::new(), browse_status(conn, triples))
+}
+
+fn enrich_with_status(
+    conn: &Connection,
+    iri: &str,
+    triples: &[crate::eavto::Triple],
+    matched_properties: Vec<serde_json::Value>,
+    status_info: Option<(String, String, Option<String>, Option<String>)>,
 ) -> SearchResult {
     let label = triples
         .iter()
@@ -66,7 +103,7 @@ pub(super) fn enrich_from_triples(
         })
     };
 
-    let status = get_entity_status_info(conn, iri).map(|(s_iri, s_label, s_color, s_icon)| {
+    let status = status_info.map(|(s_iri, s_label, s_color, s_icon)| {
         serde_json::json!({
             "iri": s_iri,
             "label": s_label,
@@ -174,7 +211,11 @@ pub(super) fn search_structured(
             .map(|iri| {
                 let empty = vec![];
                 let triples = batch.get(iri.as_str()).unwrap_or(&empty);
-                enrich_from_triples(conn, iri, triples, vec![])
+                if class_iri.is_some() && filters.is_none() && !include_retracted {
+                    enrich_browse_from_triples(conn, iri, triples)
+                } else {
+                    enrich_from_triples(conn, iri, triples, vec![])
+                }
             })
             .collect();
         return Ok((results, total));
@@ -445,4 +486,48 @@ pub(super) fn search_global(
         .collect();
 
     Ok((results, total))
+}
+
+#[cfg(test)]
+mod browse_performance_tests {
+    use super::*;
+    use crate::eavto::{store, test_helpers::setup_test_db, Triple};
+
+    #[test]
+    fn class_browse_enriches_status_without_dense_backlinks() {
+        let mut conn = setup_test_db();
+        let iri = |value: &str| Object::Iri(value.into());
+        let literal = |value: &str| Object::Literal {
+            value: value.into(),
+            datatype: Some("xsd:string".into()),
+            language: None,
+        };
+        let mut facts = vec![
+            Triple::new("test:Agent", "rdfs:label", literal("Agent")),
+            Triple::new("test:Ready", "rdf:type", iri("foundation:Status")),
+            Triple::new("test:Ready", "rdfs:label", literal("Ready")),
+            Triple::new("test:Ready", "foundation:color", literal("#123456")),
+        ];
+        for n in 0..4 {
+            let agent = format!("test:agent{n}");
+            facts.push(Triple::new(&agent, "rdf:type", iri("test:Agent")));
+            facts.push(Triple::new(&agent, "rdfs:label", literal(&agent)));
+            facts.push(Triple::new(&agent, "foundation:hasStatus", iri("test:Ready")));
+        }
+        for n in 0..3000 {
+            facts.push(Triple::new(&format!("test:ref{n}"), "test:pointsTo", iri("test:agent0")));
+        }
+        store::assert_triples(&mut conn, &facts, "test").unwrap();
+        let agents = (0..4).map(|n| format!("test:agent{n}")).collect::<Vec<_>>();
+        let batch = crate::eavto::query::batch_load_triples_for_subjects(&conn, &agents).unwrap();
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_cur_spo ON triples(subject,predicate) WHERE is_current=1 AND retracted=0; CREATE INDEX IF NOT EXISTS idx_cur_pos ON triples(predicate,object,object_value) WHERE is_current=1 AND retracted=0;").unwrap();
+        let before = std::time::Instant::now();
+        let original = agents.iter().map(|id| enrich_from_triples(&conn, id, &batch[id], vec![])).collect::<Vec<_>>();
+        let before_ms = before.elapsed().as_millis();
+        let after = std::time::Instant::now();
+        let optimized = agents.iter().map(|id| enrich_browse_from_triples(&conn, id, &batch[id])).collect::<Vec<_>>();
+        let after_ms = after.elapsed().as_millis();
+        assert_eq!(serde_json::to_value(original).unwrap(), serde_json::to_value(optimized).unwrap());
+        eprintln!("class browse enrichment, 4 agents / 3000 backlinks: before={before_ms}ms after={after_ms}ms");
+    }
 }

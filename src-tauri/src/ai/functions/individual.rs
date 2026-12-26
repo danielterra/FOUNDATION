@@ -196,6 +196,7 @@ pub(crate) async fn prepare_search_candidates(
 ) -> Option<crate::core_ontology::search::GlobalTextCandidates> {
     let params = SearchParameters::from(args);
     if params.class_iri.is_some()
+        || args.get("type").and_then(Value::as_str) == Some("class")
         || params.include_retracted
         || args.get("filters").is_some_and(Value::is_array)
     {
@@ -207,6 +208,39 @@ pub(crate) async fn prepare_search_candidates(
         params.offset,
     )
     .await
+}
+
+fn parse_search_filters(value: Option<&Value>) -> Result<Option<Vec<(String, String, String)>>, String> {
+    let Some(value) = value.filter(|value| !value.is_null()) else { return Ok(None) };
+    let items = value.as_array().ok_or("Search filters must be an array")?;
+    let mut filters = Vec::with_capacity(items.len());
+    for item in items {
+        let parsed;
+        let item = if let Some(json) = item.as_str() {
+            parsed = serde_json::from_str::<Value>(json)
+                .map_err(|_| "Each search filter must be an object or a JSON object string")?;
+            &parsed
+        } else { item };
+        let detail = item.get("detail").and_then(Value::as_str)
+            .filter(|detail| !detail.trim().is_empty())
+            .ok_or("Each search filter requires a detail")?;
+        let operator = item.get("operator").and_then(Value::as_str).unwrap_or("=");
+        if !matches!(operator, "=" | "!=" | ">=" | "<=" | ">" | "<" | "exists" | "not_exists") {
+            return Err("Unsupported search filter operator".into());
+        }
+        let value = if matches!(operator, "exists" | "not_exists") {
+            String::new()
+        } else {
+            match item.get("value") {
+                Some(Value::String(value)) => value.clone(),
+                Some(Value::Number(value)) => value.to_string(),
+                Some(Value::Bool(value)) => value.to_string(),
+                _ => return Err("Each search filter requires a scalar value".into()),
+            }
+        };
+        filters.push((detail.to_string(), value, operator.to_string()));
+    }
+    Ok((!filters.is_empty()).then_some(filters))
 }
 
 pub(crate) fn search_with_candidates(
@@ -241,32 +275,18 @@ pub(crate) fn search_with_candidates(
             }
         };
 
-    let filters_owned: Option<Vec<(String, String, String)>> =
-        args.get("filters").and_then(|v| v.as_array()).map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    let detail = item.get("detail").and_then(|v| v.as_str())?.to_string();
-                    let operator = item
-                        .get("operator")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("=")
-                        .to_string();
-                    let value = if operator == "exists" || operator == "not_exists" {
-                        String::new()
-                    } else {
-                        match item.get("value")? {
-                            serde_json::Value::String(s) => s.clone(),
-                            serde_json::Value::Number(n) => n.to_string(),
-                            serde_json::Value::Bool(b) => b.to_string(),
-                            _ => return None,
-                        }
-                    };
-                    Some((detail, value, operator))
-                })
-                .collect()
-        });
+    // The public schema uses objects. Older MCP registrations may send each
+    // object as a JSON string. Reject malformed filters instead of dropping
+    // them and accidentally broadening the search.
+    let filters_owned = match parse_search_filters(args.get("filters")) {
+        Ok(filters) => filters,
+        Err(error) => return ToolResult {
+            success: false, result: None, error: Some(error), concept: None,
+        },
+    };
 
-    let iri_hit = if !query_str.is_empty() && filters_owned.is_none() {
+    let iri_hit = if !query_str.is_empty() && filters_owned.is_none()
+        && entity_type_filter != Some("class") && class_iri != Some("owl:Class") {
         crate::core_ontology::search::try_iri_direct_lookup(conn, query_str)
     } else {
         None
@@ -2496,3 +2516,20 @@ mod property_page_tests {
 #[cfg(test)]
 #[path = "individual_tests/mod.rs"]
 mod tests;
+
+#[cfg(test)]
+mod search_filter_contract_tests {
+    use super::parse_search_filters;
+    use serde_json::json;
+
+    #[test]
+    fn search_filters_accept_objects_and_legacy_json_strings() {
+        let object = json!([{"detail":"test:date","value":"2026-11-01","operator":">="}]);
+        let encoded = json!([r#"{"detail":"test:date","value":"2026-11-01","operator":">="}"#]);
+        assert_eq!(parse_search_filters(Some(&object)).unwrap(), parse_search_filters(Some(&encoded)).unwrap());
+        assert!(parse_search_filters(Some(&json!(["invalid"]))).is_err());
+        assert!(parse_search_filters(Some(&json!([{"detail":"test:date"}]))).is_err());
+        assert!(parse_search_filters(Some(&json!([{"detail":"test:date","value":"x","operator":"invalid"}]))).is_err());
+        assert!(parse_search_filters(Some(&json!([]))).unwrap().is_none());
+    }
+}

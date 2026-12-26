@@ -1,6 +1,31 @@
 use crate::owl::{DbExecutor, Individual, Object};
 use tauri::{Emitter, State};
 
+pub const NOVA_CONVERSATION: &str = "foundation:UserNovaConversation";
+
+/// Provision the single user chat without changing existing conversation history.
+pub fn ensure_nova_conversation(conn: &mut crate::owl::Connection) -> Result<String, String> {
+    crate::owl::with_transaction(conn, |conn| {
+        if !Individual::exists(conn, NOVA_CONVERSATION).map_err(|e| e.to_string())? {
+            let conversation = Individual::new(NOVA_CONVERSATION);
+            conversation.assert(conn, "foundation:AIConversation", "NOVA", "smart_toy", "system")
+                .map_err(|e| e.to_string())?;
+            let now = chrono::Utc::now().to_rfc3339();
+            conversation.add_property(conn, "foundation:createdAt", vec![Object::DateTime(now.clone())], "system").map_err(|e| e.to_string())?;
+            conversation.add_property(conn, "foundation:hasStartTime", vec![Object::DateTime(now)], "system").map_err(|e| e.to_string())?;
+            conversation.add_property(conn, "foundation:hasStatus", vec![Object::Iri("foundation:InProgress".into())], "system").map_err(|e| e.to_string())?;
+            conversation.add_property(conn, "foundation:handledBy", vec![Object::Iri("foundation:LocalAIAssistant".into())], "system").map_err(|e| e.to_string())?;
+            conversation.add_property(conn, "foundation:hasParticipant", vec![Object::Iri("foundation:ThisUser".into()), Object::Iri("foundation:LocalAIAssistant".into())], "system").map_err(|e| e.to_string())?;
+        }
+        Ok(NOVA_CONVERSATION.to_string())
+    })
+}
+
+#[tauri::command]
+pub async fn chat__ensure_nova_conversation(executor: State<'_, DbExecutor>) -> Result<String, String> {
+    executor.write(ensure_nova_conversation).await
+}
+
 #[tauri::command]
 pub async fn chat__create_conversation(
     label: Option<String>,
@@ -459,6 +484,42 @@ pub async fn chat__set_conversation_agent(
     )
     .ok();
     Ok(())
+}
+
+#[cfg(test)]
+mod nova_conversation_tests {
+    use super::*;
+    use crate::eavto::test_helpers::setup_test_db;
+
+    #[test]
+    fn provisions_one_nova_conversation_without_touching_other_chats() {
+        let mut conn = setup_test_db();
+        crate::owl::seed_icon_library(&mut conn);
+        crate::owl::Class::new("foundation:AIConversation")
+            .assert(&mut conn, crate::owl::ClassType::OwlClass, "AI Conversation", "chat", None, "test")
+            .unwrap();
+        for (property, kind, range) in [
+            ("foundation:createdAt", crate::owl::PropertyType::DatatypeProperty, "xsd:dateTime"),
+            ("foundation:hasStartTime", crate::owl::PropertyType::DatatypeProperty, "xsd:dateTime"),
+            ("foundation:hasStatus", crate::owl::PropertyType::ObjectProperty, "owl:Thing"),
+            ("foundation:handledBy", crate::owl::PropertyType::ObjectProperty, "owl:Thing"),
+            ("foundation:hasParticipant", crate::owl::PropertyType::ObjectProperty, "owl:Thing"),
+        ] {
+            crate::owl::Property::new(property)
+                .assert(&mut conn, kind, property, None, &["foundation:AIConversation"], Some(range), None, "test")
+                .unwrap();
+        }
+        for iri in ["foundation:InProgress", "foundation:ThisUser", "foundation:LocalAIAssistant"] {
+            Individual::new(iri).assert_without_icon(&mut conn, "foundation:AIConversation", iri, "test").unwrap();
+        }
+        Individual::new("foundation:OtherConversation")
+            .assert(&mut conn, "foundation:AIConversation", "Other", "smart_toy", "test")
+            .unwrap();
+        assert_eq!(ensure_nova_conversation(&mut conn).unwrap(), NOVA_CONVERSATION);
+        assert_eq!(ensure_nova_conversation(&mut conn).unwrap(), NOVA_CONVERSATION);
+        assert_eq!(crate::owl::get_iri_property(&conn, NOVA_CONVERSATION, "foundation:handledBy").unwrap().as_deref(), Some("foundation:LocalAIAssistant"));
+        assert!(Individual::exists(&conn, "foundation:OtherConversation").unwrap());
+    }
 }
 
 #[cfg(test)]

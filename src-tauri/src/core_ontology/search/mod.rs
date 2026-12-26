@@ -53,6 +53,8 @@ pub(crate) async fn prepare_class_text_candidates(
     .ok()
 }
 
+// @story foundation:UserStory_1776171063823
+// @ac foundation:AcceptanceCriterion_1780780684927
 pub(crate) fn search_class_candidates(
     conn: &Connection,
     candidates: GlobalTextCandidates,
@@ -60,20 +62,71 @@ pub(crate) fn search_class_candidates(
     query: &str,
     limit: usize,
 ) -> Result<Option<Vec<SearchResult>>> {
-    let Some(iris) = candidates.0 else { return Ok(None) };
+    const BATCH_SIZE: usize = 64;
+    if limit == 0 {
+        return Ok(Some(Vec::new()));
+    }
     let classes: std::collections::HashSet<String> =
         crate::owl::Class::get_descendant_iris(conn, class_iri)?.into_iter().collect();
-    let batch = crate::eavto::query::batch_load_triples_for_subjects(conn, &iris)
-        .map_err(|e| crate::owl::OwlError::DatabaseError(e.to_string()))?;
     let tokens = search_tokens(query);
-    let results = iris.iter().filter_map(|iri| {
+    let load = |iris: &[String]| {
+        crate::eavto::query::batch_load_triples_for_subjects(conn, iris)
+            .map_err(|error| crate::owl::OwlError::DatabaseError(error.to_string()))
+    };
+    let belongs = |triples: &[crate::eavto::Triple]| {
+        triples.iter().any(|triple| triple.predicate == "rdf:type"
+            && triple.object.as_iri().is_some_and(|class| classes.contains(class)))
+    };
+
+    if let Some(iris) = candidates.0 {
+        let mut results = Vec::new();
+        for chunk in iris.chunks(BATCH_SIZE) {
+            let batch = load(chunk)?;
+            for iri in chunk {
+                let Some(triples) = batch.get(iri) else { continue };
+                if !belongs(triples) || scoring::score_entity_against_tokens(iri, triples, &tokens, &mut Vec::new()).is_none() {
+                    continue;
+                }
+                results.push(enrich_from_triples(conn, iri, triples,
+                    scoring::matched_properties_for_tokens(iri, triples, &tokens)));
+                if results.len() == limit {
+                    break;
+                }
+            }
+            if results.len() == limit {
+                break;
+            }
+        }
+        if !results.is_empty() {
+            return Ok(Some(results));
+        }
+    }
+
+    // A published index can be empty or stale. Check current class members in
+    // bounded batches so a miss never loads the whole class's property payload.
+    let iris = crate::owl::Class::get_instances(conn, class_iri)?;
+    let mut ranked = Vec::new();
+    for chunk in iris.chunks(BATCH_SIZE) {
+        let batch = load(chunk)?;
+        for iri in chunk {
+            let Some(triples) = batch.get(iri) else { continue };
+            if !belongs(triples) {
+                continue;
+            }
+            if let Some(score) = scoring::score_entity_against_tokens(iri, triples, &tokens, &mut Vec::new()) {
+                ranked.push((iri.clone(), score));
+            }
+        }
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(limit);
+    }
+    let matched: Vec<String> = ranked.iter().map(|(iri, _)| iri.clone()).collect();
+    let batch = load(&matched)?;
+    let results = matched.iter().filter_map(|iri| {
         let triples = batch.get(iri)?;
-        let belongs = triples.iter().any(|t| t.predicate == "rdf:type"
-            && t.object.as_iri().is_some_and(|class| classes.contains(class)));
-        belongs.then(|| enrich_from_triples(
-            conn, iri, triples, scoring::matched_properties_for_tokens(iri, triples, &tokens),
-        ))
-    }).take(limit).collect();
+        Some(enrich_from_triples(conn, iri, triples,
+            scoring::matched_properties_for_tokens(iri, triples, &tokens)))
+    }).collect();
     Ok(Some(results))
 }
 
@@ -150,54 +203,142 @@ pub(crate) fn search_instances_with_candidates(
     Ok(results)
 }
 
-/// Search for classes by label (case-insensitive, ranked by relevance)
-pub fn search_classes(
-    conn: &Connection,
-    query: &str,
-    limit: usize,
-) -> Result<Vec<ClassSearchResult>> {
-    use crate::eavto::query;
-    use vocabulary::{owl, rdf};
-
-    let all_classes_result = query::get_by_predicate_object(conn, rdf::TYPE, owl::CLASS)?;
-
-    let mut results = Vec::new();
-    let query_lower = query.to_lowercase();
-
-    for triple in all_classes_result.triples {
-        let class_iri = &triple.subject;
-
-        let thing = Thing::get(conn, class_iri);
-        let label_lower = thing.label.to_lowercase();
-
-        if label_lower.contains(&query_lower) {
-            let score = if label_lower == query_lower {
-                0
-            } else if label_lower.starts_with(&query_lower) {
-                1
-            } else {
-                2
-            };
-
-            results.push((
-                score,
-                ClassSearchResult {
-                    id: class_iri.clone(),
-                    label: thing.label,
-                    icon: thing.icon,
-                    is_class: true,
-                },
-            ));
+// Split local names and query terms consistently, including acronym boundaries.
+fn class_search_words(value: &str) -> Vec<String> {
+    let chars: Vec<char> = value.chars().collect();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    for (i, &ch) in chars.iter().enumerate() {
+        let previous = i.checked_sub(1).and_then(|j| chars.get(j)).copied();
+        let next = chars.get(i + 1).copied();
+        let boundary = ch.is_uppercase() && (previous.is_some_and(|c| c.is_lowercase() || c.is_numeric())
+            || (previous.is_some_and(char::is_uppercase) && next.is_some_and(char::is_lowercase)));
+        if !ch.is_alphanumeric() || boundary {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+        }
+        if ch.is_alphanumeric() {
+            word.extend(ch.to_lowercase());
         }
     }
+    if !word.is_empty() { words.push(word); }
+    words
+}
 
-    results.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.label.len().cmp(&b.1.label.len()))
-            .then_with(|| a.1.label.cmp(&b.1.label))
-    });
+/// Search the current ontology class definitions directly. The text index may
+/// be incomplete during indexing, so it cannot determine class membership.
+pub(crate) fn search_class_definitions(
+    conn: &Connection,
+    query: &str,
+    class_scope: Option<&str>,
+    filters: Option<&[(String, String, String)]>,
+    include_retracted: bool,
+    limit: usize,
+    offset: usize,
+) -> Result<(Vec<SearchResult>, usize)> {
+    use crate::eavto::query;
+    use crate::owl::{Class, Individual, OwlError};
 
-    Ok(results.into_iter().take(limit).map(|(_, r)| r).collect())
+    let mut iris: Vec<String> = if include_retracted {
+        Individual::find_by_class_with_date_range(conn, "owl:Class", None, None, true)?
+    } else {
+        query::get_by_predicate_object(conn, "rdf:type", "owl:Class")?
+            .triples.into_iter().map(|triple| triple.subject).collect()
+    };
+    iris.sort_unstable();
+    iris.dedup();
+
+    // An explicit class scope still applies when the caller also requests classes.
+    if let Some(scope) = class_scope.filter(|scope| *scope != "owl:Class") {
+        let members = if include_retracted {
+            Individual::find_by_class_with_date_range(conn, scope, None, None, true)?
+        } else {
+            Class::get_instances(conn, scope)?
+        };
+        let members: std::collections::HashSet<_> = members.into_iter().collect();
+        iris.retain(|iri| members.contains(iri));
+    }
+    if let Some(filters) = filters.filter(|filters| !filters.is_empty()) {
+        let constraints: Vec<_> = filters.iter().map(|(detail, value, operator)|
+            query::PropertyFilter::Compare(detail.as_str(), value.as_str(), operator.as_str())
+        ).collect();
+        let (matches, _) = query::find_by_properties_with_options(
+            conn, &constraints, include_retracted, usize::MAX, 0
+        ).map_err(|error| OwlError::DatabaseError(error.to_string()))?;
+        let matches: std::collections::HashSet<_> = matches.into_iter().collect();
+        iris.retain(|iri| matches.contains(iri));
+    }
+
+    let tokens = class_search_words(query);
+    let mut ranked = Vec::new();
+    for chunk in iris.chunks(64) {
+        let mut triples = query::batch_load_triples_for_subjects(conn, chunk)
+            .map_err(|error| OwlError::DatabaseError(error.to_string()))?;
+        if include_retracted {
+            let missing: Vec<_> = chunk.iter().filter(|iri| !triples.contains_key(*iri)).cloned().collect();
+            if !missing.is_empty() {
+                triples.extend(query::batch_load_retracted_triples_for_subjects(conn, &missing)
+                    .map_err(|error| OwlError::DatabaseError(error.to_string()))?);
+            }
+        }
+        for iri in chunk {
+            let Some(facts) = triples.get(iri) else { continue };
+            let label = facts.iter().find(|t| t.predicate == "rdfs:label")
+                .and_then(|t| t.object.as_literal()).unwrap_or_else(|| iri.clone());
+            let label_words = class_search_words(&label);
+            let iri_words = class_search_words(iri);
+            let compact_label = label_words.join("");
+            let compact_iri = iri_words.join("");
+            if !tokens.iter().all(|token| label_words.iter().chain(iri_words.iter()).any(|word| word.contains(token))
+                || compact_label.contains(token) || compact_iri.contains(token)) {
+                continue;
+            }
+            let rank = if tokens == label_words || tokens == iri_words || tokens.join("") == compact_label
+                || iri.to_lowercase().rsplit(':').next() == Some(tokens.join("").as_str()) { 0 }
+                else if label_words.join(" ").starts_with(&tokens.join(" ")) { 1 } else { 2 };
+            ranked.push((rank, label.len(), label.to_lowercase(), iri.clone()));
+        }
+    }
+    ranked.sort();
+    let total = ranked.len();
+    let page: Vec<String> = ranked.into_iter().skip(offset).take(limit).map(|r| r.3).collect();
+    let mut results = Vec::new();
+    for chunk in page.chunks(64) {
+        let mut facts = query::batch_load_triples_for_subjects(conn, chunk)
+            .map_err(|error| OwlError::DatabaseError(error.to_string()))?;
+        if include_retracted {
+            let missing: Vec<_> = chunk.iter().filter(|iri| !facts.contains_key(*iri)).cloned().collect();
+            if !missing.is_empty() {
+                facts.extend(query::batch_load_retracted_triples_for_subjects(conn, &missing)
+                    .map_err(|error| OwlError::DatabaseError(error.to_string()))?);
+            }
+        }
+        for iri in chunk {
+            if let Some(triples) = facts.get(iri) {
+                let label = triples.iter().find(|t| t.predicate == "rdfs:label")
+                    .and_then(|t| t.object.as_literal()).unwrap_or_else(|| iri.clone());
+                let icon = triples.iter().find(|t| t.predicate == "foundation:hasIcon")
+                    .and_then(|t| match &t.object {
+                        Object::Iri(icon) => icon_iri_to_display(conn, icon),
+                        Object::Literal { value, .. } => Some(crate::owl::icon_literal_to_display(value)),
+                        _ => None,
+                    });
+                results.push(SearchResult { id: iri.clone(), label, icon, entity_type: "class".into(),
+                    matched_properties: Vec::new(), class_type: None, status: None });
+            }
+        }
+    }
+    Ok((results, total))
+}
+
+// @story foundation:UserStory_1776171063823
+// @ac foundation:AcceptanceCriterion_1780780684927
+pub fn search_classes(conn: &Connection, query: &str, limit: usize) -> Result<Vec<ClassSearchResult>> {
+    let (results, _) = search_class_definitions(conn, query, None, None, false, limit, 0)?;
+    Ok(results.into_iter().map(|result| ClassSearchResult {
+        id: result.id, label: result.label, icon: result.icon, is_class: true,
+    }).collect())
 }
 
 /// Search for individuals by label (case-insensitive, ranked by relevance)
@@ -332,6 +473,13 @@ pub(crate) fn search_with_candidates(
         return Err(crate::owl::OwlError::InvalidOperation(
             "Internal property is unavailable as a search filter".into(),
         ));
+    }
+
+    if entity_type_filter == Some("class")
+        || (class_iri == Some("owl:Class") && entity_type_filter != Some("individual"))
+    {
+        let query = tokens.join(" ");
+        return search_class_definitions(conn, &query, class_iri, filters, include_retracted, limit, offset);
     }
 
     let t0 = std::time::Instant::now();
@@ -595,19 +743,80 @@ mod secret_index_tests {
 
 #[cfg(test)]
 mod class_candidate_tests {
+    use crate::eavto::{Object, Triple};
+
     #[test]
-    fn indexed_candidates_recheck_current_class_and_limit() {
-        use crate::eavto::{Object, Triple};
+    fn class_candidates_recover_missing_and_stale_index_matches() {
         let mut conn = crate::eavto::test_helpers::setup_test_db();
+        let literal = |value: &str| Object::Literal {
+            value: value.into(), datatype: Some("xsd:string".into()), language: None,
+        };
         crate::eavto::store::assert_triples(&mut conn, &[
             Triple::new("test:child", "rdfs:subClassOf", Object::Iri("test:parent".into())),
             Triple::new("test:match", "rdf:type", Object::Iri("test:child".into())),
-            Triple::new("test:stale", "rdf:type", Object::Iri("test:other".into())),
+            Triple::new("test:match", "rdfs:label", literal("Agente de Software")),
+            Triple::new("test:wrong", "rdf:type", Object::Iri("test:other".into())),
+            Triple::new("test:wrong", "rdfs:label", literal("Agente de Software")),
+            Triple::new("test:stale", "rdf:type", Object::Iri("test:parent".into())),
+            Triple::new("test:stale", "rdfs:label", literal("Unrelated")),
         ], "test").unwrap();
-        let candidates = super::GlobalTextCandidates(Some(vec!["test:stale".into(), "test:match".into()]));
-        let results = super::search_class_candidates(&conn, candidates, "test:parent", "example", 1).unwrap().unwrap();
-        assert_eq!(results.len(), 1);
+
+        for query in ["Agente de Software", "agente de software"] {
+            for candidates in [vec![], vec!["test:stale".into(), "test:wrong".into()]] {
+                let results = super::search_class_candidates(
+                    &conn, super::GlobalTextCandidates(Some(candidates)), "test:parent", query, 10
+                ).unwrap().unwrap();
+                assert_eq!(results.len(), 1);
+                assert_eq!(results[0].id, "test:match");
+            }
+        }
+        let results = super::search_class_candidates(
+            &conn, super::GlobalTextCandidates(Some(vec!["test:wrong".into()])),
+            "test:parent", "no match", 10
+        ).unwrap().unwrap();
+        assert!(results.is_empty());
+        let results = super::search_class_candidates(
+            &conn, super::GlobalTextCandidates(Some(vec!["test:match".into()])),
+            "test:parent", "agente de software", 1
+        ).unwrap().unwrap();
         assert_eq!(results[0].id, "test:match");
-        assert!(super::search_class_candidates(&conn, super::GlobalTextCandidates(None), "test:parent", "example", 1).unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod class_definition_tests {
+    use super::search_class_definitions;
+    use crate::eavto::{Object, Triple};
+
+    #[test]
+    fn class_definitions_match_names_labels_and_pages() {
+        let mut conn = crate::eavto::test_helpers::setup_test_db();
+        let label = |value: &str| Object::Literal {
+            value: value.into(), datatype: Some("xsd:string".into()), language: None,
+        };
+        crate::eavto::store::assert_triples(&mut conn, &[
+            Triple::new("test:MonthlyBudget", "rdf:type", Object::Iri("owl:Class".into())),
+            Triple::new("test:MonthlyBudget", "rdfs:label", label("Orçamento Mensal")),
+            Triple::new("test:BudgetCategory", "rdf:type", Object::Iri("owl:Class".into())),
+            Triple::new("test:BudgetCategory", "rdfs:label", label("Categoria do Orçamento")),
+            Triple::new("test:NotAClass", "rdf:type", Object::Iri("test:MonthlyBudget".into())),
+            Triple::new("test:NotAClass", "rdfs:label", label("Orçamento Mensal")),
+        ], "test").unwrap();
+        for query in ["MonthlyBudget", "monthlybudget", "monthly budget", "ORÇAMENTO MENSAL", "test:MonthlyBudget"] {
+            let (results, total) = search_class_definitions(&conn, query, None, None, false, 10, 0).unwrap();
+            assert_eq!(total, 1, "{query}");
+            assert_eq!(results[0].id, "test:MonthlyBudget");
+            assert_eq!(results[0].entity_type, "class");
+        }
+        let (page, total) = search_class_definitions(&conn, "orçamento", Some("owl:Class"), None, false, 1, 1).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(page.len(), 1);
+        let (none, total) = search_class_definitions(&conn, "no matching class", None, None, false, 10, 0).unwrap();
+        assert!(none.is_empty());
+        assert_eq!(total, 0);
+        let filter = vec![("rdfs:label".into(), "Orçamento Mensal".into(), "=".into())];
+        let (filtered, total) = search_class_definitions(&conn, "", None, Some(&filter), false, 10, 0).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(filtered[0].id, "test:MonthlyBudget");
     }
 }

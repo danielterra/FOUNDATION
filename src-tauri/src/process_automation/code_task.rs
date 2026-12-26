@@ -460,6 +460,17 @@ const DRY_RUN_WRITE_TOOLS: &[&str] = &[
     "datasync_retry_transform",
 ];
 
+fn dry_run_allows_tool(tool_name: &str) -> bool {
+    DRY_RUN_WRITE_TOOLS.contains(&tool_name) || is_read_only_tool(tool_name)
+}
+
+fn set_dry_run_deadline(engine: &mut rhai::Engine, deadline: std::time::Instant) {
+    engine.on_progress(move |_| {
+        (std::time::Instant::now() >= deadline)
+            .then(|| rhai::Dynamic::from("Dry run deadline exceeded"))
+    });
+}
+
 fn dry_run_mock(tool_name: &str) -> String {
     if tool_name == "assert_individual" {
         let mock_iri = format!(
@@ -622,6 +633,12 @@ pub(crate) fn run_script(
         },
     );
     let dry_run = ctx.get("dryRun").map(|v| v == "true").unwrap_or(false);
+    if dry_run {
+        // A timed-out caller can leave a blocking script running. Stop it at
+        // the next Rhai operation once its own deadline has elapsed.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        set_dry_run_deadline(&mut engine, deadline);
+    }
     engine.register_fn("datasync_acknowledge_item", {
         let app = app.clone();
         let handle = handle.clone();
@@ -675,6 +692,11 @@ pub(crate) fn run_script(
                     }));
                 });
                 return dry_run_mock(&tool_name);
+            }
+            if dry_run && !dry_run_allows_tool(&tool_name) {
+                return mcp_error_result(format!(
+                    "MCP tool '{tool_name}' is unavailable during a dry run"
+                ));
             }
             let call = ToolCall {
                 name: tool_name,
@@ -943,6 +965,17 @@ fn extract_rhai_message(err: rhai::EvalAltResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dry_run_rejects_unregistered_tools_and_stops_at_deadline() {
+        assert!(dry_run_allows_tool("describe_individual"));
+        assert!(dry_run_allows_tool("datasync_upsert_item"));
+        assert!(!dry_run_allows_tool("datasync_set_transform"));
+        assert!(!dry_run_allows_tool("unknown_write_tool"));
+        let mut engine = rhai::Engine::new();
+        set_dry_run_deadline(&mut engine, std::time::Instant::now());
+        assert!(engine.eval::<rhai::Dynamic>("loop {}").is_err());
+    }
 
     #[test]
     fn parse_vcard_helper_retains_multiple_identifiers_parameters_and_folding() {

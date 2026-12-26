@@ -40,6 +40,8 @@ pub struct ToolLoopConfig {
     pub completion_tool: Option<CompletionToolConfig>,
     /// Emits confirmed AI/tool progress for long-running background work.
     pub progress_event: Option<ProgressEventConfig>,
+    /// Offer one discovery hint after repeated empty searches in delegated tasks.
+    pub task_search_recovery_hint: bool,
     /// Enables durable idempotency for ontology write tools within one ingestion batch.
     pub idempotency_scope: Option<String>,
     /// Compact the in-memory message history when input_tokens / max_tokens reaches this ratio.
@@ -91,6 +93,7 @@ impl Default for ToolLoopConfig {
             temperature: Some(DEFAULT_TEMPERATURE),
             completion_tool: None,
             progress_event: None,
+            task_search_recovery_hint: false,
             idempotency_scope: None,
             compaction_threshold: 0.80,
             context_window: 180_000,
@@ -147,6 +150,26 @@ pub struct CompletionResult {
 // @story foundation:UserStory_1773806491976
 // @ac foundation:AcceptanceCriterion_1780672186537
 // @ac foundation:AcceptanceCriterion_1780672186571
+#[derive(Default)]
+struct SearchRecoveryHint {
+    consecutive_empty: usize,
+    sent: bool,
+}
+
+impl SearchRecoveryHint {
+    fn observe(&mut self, name: &str, success: bool, result: Option<&serde_json::Value>) -> bool {
+        let empty = name == "search"
+            && success
+            && result.and_then(|r| r.get("entities")).and_then(|v| v.as_array()).is_some_and(|v| v.is_empty());
+        self.consecutive_empty = if empty { self.consecutive_empty.saturating_add(1) } else { 0 };
+        if !self.sent && self.consecutive_empty >= 2 {
+            self.sent = true;
+            return true;
+        }
+        false
+    }
+}
+
 // @story foundation:UserStory_1780416429218
 // @ac foundation:AcceptanceCriterion_1780782291878
 // @ac foundation:AcceptanceCriterion_1780782291910
@@ -164,6 +187,7 @@ pub async fn run_tool_loop(
     let mut last_text = String::new();
     let mut completion: Option<CompletionResult> = None;
     let mut pending_compaction_before = None;
+    let mut search_hint = SearchRecoveryHint::default();
 
     let conv_label = config
         .persist_to
@@ -455,7 +479,9 @@ pub async fn run_tool_loop(
             )
             .await?;
 
-            let content = format_tool_result_content(
+            let hint = config.task_search_recovery_hint
+                && search_hint.observe(&tool_name, tool_result.success, tool_result.result.as_ref());
+            let mut content = format_tool_result_content(
                 provider,
                 &tool_name,
                 &tool_arguments,
@@ -464,6 +490,13 @@ pub async fn run_tool_loop(
                 tool_result.error,
             );
 
+            if hint {
+                if let Some(text) = content.as_str() {
+                    content = serde_json::Value::String(format!(
+                        "{text}\nDiscovery hint: If useful, look up a known class with describe_class({{\"iris\":[\"foundation:ClassName\"]}}), or inspect its relationships with class_graph({{\"class_iri\":\"foundation:ClassName\",\"max_depth\":1}}). You may report a limitation and finish when evidence is unavailable."
+                    ));
+                }
+            }
             result_blocks.push(ContentBlock::ToolResult {
                 tool_use_id: tc_id,
                 content,
@@ -987,6 +1020,23 @@ mod tests {
     use crate::ai::{GenerateOnce, GenerateRequest, GenerateResponse};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn search_recovery_hint_is_bounded_and_resets_on_other_calls() {
+        let empty = serde_json::json!({"entities": []});
+        let found = serde_json::json!({"entities": ["test"]});
+        let mut hint = SearchRecoveryHint::default();
+        assert!(!hint.observe("search", true, Some(&empty)));
+        assert!(!hint.observe("search", true, Some(&found)));
+        assert!(!hint.observe("search", true, Some(&empty)));
+        assert!(!hint.observe("describe_class", true, Some(&empty)));
+        assert!(!hint.observe("search", true, Some(&empty)));
+        assert!(hint.observe("search", true, Some(&empty)));
+        assert!(!hint.observe("search", true, Some(&empty)));
+        assert!(!hint.observe("search", false, Some(&empty)));
+        assert!(!hint.observe("search", true, Some(&empty)));
+        assert!(!hint.observe("search", true, Some(&empty)));
+    }
 
     #[test]
     fn real_tantivy_writer_lock_does_not_block_agent_search_or_writes() {

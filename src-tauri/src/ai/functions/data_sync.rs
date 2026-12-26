@@ -2554,8 +2554,9 @@ pub async fn datasync_set_transform_tool(args: &Value, app: Option<&AppHandle>) 
         // Execute the candidate script against real data with writes mocked.
         // We do NOT use run_automation (which persists control instances).
         let source_for_sample = ds_iri.clone();
-        let sample_result = executor
-            .read(move |conn| {
+        let sample_result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            executor.read(move |conn| {
                 let (eligible, _) = crate::core_ontology::data_sync::list_eligible_raw_iris(
                     conn,
                     &source_for_sample,
@@ -2564,8 +2565,17 @@ pub async fn datasync_set_transform_tool(args: &Value, app: Option<&AppHandle>) 
                     &std::collections::HashSet::new(),
                 )?;
                 Ok(eligible.into_iter().next())
-            })
-            .await;
+            }),
+        ).await;
+        let sample_result = match sample_result {
+            Ok(result) => result,
+            Err(_) => return ToolResult {
+                success: false,
+                result: None,
+                error: Some("Dry run timed out while selecting a pending RAW record. Retry or inspect Data Sync staging.".into()),
+                concept: None,
+            },
+        };
         let raw_record_iri = match sample_result {
             Ok(Some(iri)) => iri,
             Ok(None) => {
@@ -2594,7 +2604,7 @@ pub async fn datasync_set_transform_tool(args: &Value, app: Option<&AppHandle>) 
         let app_clone = app.clone();
         let handle = tokio::runtime::Handle::current();
 
-        let exec_result = tokio::task::spawn_blocking(move || {
+        let execution = tokio::task::spawn_blocking(move || {
             let ctx = data_sync_transform_dry_run_context(&raw_record_iri);
             crate::process_automation::code_task::run_script_dry_run_collect(
                 &script_clone,
@@ -2602,9 +2612,18 @@ pub async fn datasync_set_transform_tool(args: &Value, app: Option<&AppHandle>) 
                 &app_clone,
                 &handle,
             )
-        })
-        .await
-        .map_err(|e| e.to_string());
+        });
+        let exec_result = match tokio::time::timeout(
+            std::time::Duration::from_secs(30), execution
+        ).await {
+            Ok(result) => result.map_err(|e| e.to_string()),
+            Err(_) => return ToolResult {
+                success: false,
+                result: None,
+                error: Some("Dry run timed out during script evaluation. Inspect the script and its read operations.".into()),
+                concept: None,
+            },
+        };
 
         return match exec_result {
             Ok(Ok((output, intercepted))) => {

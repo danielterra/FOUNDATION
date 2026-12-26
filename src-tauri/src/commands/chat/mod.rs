@@ -1466,6 +1466,17 @@ pub async fn chat__get_message_by_iri(
             filter_stored_gemma_channels(model.as_deref(), &mut blocks);
         }
 
+        let resolved_tool_results = if role == "assistant" {
+            match msg_triples.iter().find(|t| t.predicate == "foundation:partOfConversation")
+                .and_then(|t| t.object.as_iri())
+            {
+                Some(conversation) => resolve_display_tool_results(conn, conversation, &blocks, &block_triples_map)?,
+                None => Default::default(),
+            }
+        } else {
+            Default::default()
+        };
+
         let timestamp = msg_triples.iter()
             .find(|t| t.predicate == "foundation:sentAt")
             .and_then(|t| if let Object::DateTime(rfc) = &t.object {
@@ -1532,17 +1543,18 @@ pub async fn chat__get_message_by_iri(
                     None // question blocks need full context for answer resolution
                 } else if has_tool_use {
                     let tool_calls: Vec<serde_json::Value> = blocks.iter().filter_map(|b| {
-                        let ContentBlock::ToolUse { id: _, name, input, reason } = b else { return None; };
+                        let ContentBlock::ToolUse { id, name, input, reason } = b else { return None; };
                         if name == "ask_question" { return None; }
-                        // Without the full tool_results map we cannot resolve results here;
-                        // the frontend will reload the full set when a question is involved.
+                        let (result, is_error, duration_ms) = resolved_tool_results.get(id)
+                            .map(|(content, error, duration)| (Some(content), *error, *duration))
+                            .unwrap_or((None, false, None));
                         Some(serde_json::json!({
                             "name": name,
                             "input": input,
-                            "result": serde_json::Value::Null,
-                            "is_error": false,
+                            "result": result,
+                            "is_error": is_error,
                             "reason": reason,
-                            "duration_ms": serde_json::Value::Null,
+                            "duration_ms": duration_ms,
                         }))
                     }).collect();
                     let reasoning = {
@@ -1626,6 +1638,36 @@ pub async fn chat__get_message_by_iri(
 
 /// Returns the max(tx) across all triples for a given conversation's messages,
 /// giving the frontend a cursor for lossless replay on subscription.
+// Tool results are persisted in separate messages. Resolve only results
+// belonging to the same conversation when refreshing a displayed tool use.
+fn resolve_display_tool_results(
+    conn: &crate::owl::Connection,
+    conversation: &str,
+    blocks: &[ContentBlock],
+    block_triples: &std::collections::HashMap<String, Vec<crate::owl::Triple>>,
+) -> Result<std::collections::HashMap<String, (String, bool, Option<u64>)>, String> {
+    let result_messages: Vec<String> = blocks.iter().filter_map(|block| {
+        let ContentBlock::ToolUse { id, .. } = block else { return None; };
+        crate::core_ontology::chat::find_tool_result_message_iri(conn, id, conversation)
+    }).collect::<std::collections::HashSet<_>>().into_iter().collect();
+    let messages = Individual::batch_load_triples(conn, &result_messages)
+        .map_err(|e| format!("Failed to load tool result messages: {e}"))?;
+    let result_blocks: Vec<String> = messages.values().flat_map(|triples|
+        super::chat_storage::triple_iris(triples, "foundation:hasContentBlock")
+    ).collect();
+    let results = Individual::batch_load_triples(conn, &result_blocks)
+        .map_err(|e| format!("Failed to load tool result blocks: {e}"))?;
+    let mut resolved = std::collections::HashMap::new();
+    for triples in results.values() {
+        if let Some((_, ContentBlock::ToolResult { tool_use_id, content, is_error, duration_ms })) =
+            super::chat_storage::parse_content_block_from_batch(triples, block_triples)
+        {
+            resolved.insert(tool_use_id, (content, is_error.unwrap_or(false), duration_ms));
+        }
+    }
+    Ok(resolved)
+}
+
 #[tauri::command]
 pub async fn chat__get_conversation_snapshot_tx(
     conversation_id: String,
@@ -1651,4 +1693,38 @@ pub async fn chat__get_conversation_snapshot_tx(
             Ok(tx)
         })
         .await
+}
+
+#[cfg(test)]
+mod displayed_tool_result_tests {
+    use super::{resolve_display_tool_results, ContentBlock};
+    use crate::eavto::{store, test_helpers::setup_test_db, Object, Triple};
+    use crate::owl::Individual;
+
+    #[test]
+    fn displayed_tool_result_is_scoped_to_its_conversation() {
+        let mut conn = setup_test_db();
+        let iri = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        let lit = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Literal {
+            value: v.into(), datatype: Some("xsd:string".into()), language: None,
+        });
+        let facts = vec![
+            iri("test:use", "rdf:type", "anthropic:ToolUseBlock"),
+            lit("test:use", "anthropic:toolUseId", "call-1"),
+            iri("test:result", "rdf:type", "anthropic:ToolResultBlock"),
+            iri("test:result", "anthropic:resultOf", "test:use"),
+            lit("test:result", "anthropic:resultContent", "finished"),
+            lit("test:result", "anthropic:isError", "false"),
+            iri("test:message", "foundation:hasContentBlock", "test:result"),
+            iri("test:message", "foundation:partOfConversation", "test:conversation"),
+        ];
+        store::assert_triples(&mut conn, &facts, "test").unwrap();
+        let triples = Individual::batch_load_triples(&conn, &["test:use".into()]).unwrap();
+        let blocks = vec![ContentBlock::ToolUse {
+            id: "call-1".into(), name: "search".into(), input: serde_json::json!({}), reason: None,
+        }];
+        let found = resolve_display_tool_results(&conn, "test:conversation", &blocks, &triples).unwrap();
+        assert_eq!(found.get("call-1").map(|r| r.0.as_str()), Some("finished"));
+        assert!(resolve_display_tool_results(&conn, "test:other", &blocks, &triples).unwrap().is_empty());
+    }
 }
