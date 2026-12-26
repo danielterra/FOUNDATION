@@ -23,6 +23,7 @@
   let chatVisibilityReady = $state(false);
   let chatVisibilityError = $state(null);
   let chatVisibilitySaveError = $state(null);
+  let chatVisibilitySaving = $state(false);
   let searchComponent = $state();
   let activeConversationIri = $state(null);
   let activeBoardConversationIri = $state(null);
@@ -141,10 +142,14 @@
   }
 
   async function hydrateHomeState() {
+    chatVisibilityError = null;
+    chatVisibilitySaveError = null;
+    conversationsError = null;
+    chatVisibilityReady = false;
     await checkChatEnabled();
     if (providerState === 'configured') {
-      await loadChatVisibility();
-      await ensureNovaConversation();
+      // Restore visibility only after the single conversation is available.
+      if (await ensureNovaConversation()) await loadChatVisibility();
     } else {
       activeConversationIri = null;
       isChatOpen = false;
@@ -165,7 +170,7 @@
     } catch (e) {
       chatVisibilityError = `Não foi possível carregar a preferência de visibilidade do chat: ${String(e)}`;
       isChatOpen = false;
-      chatVisibilityReady = true;
+      chatVisibilityReady = false;
     }
   }
 
@@ -191,17 +196,7 @@
   }
 
   async function refreshProviderState() {
-    await checkChatEnabled();
-    if (providerState === 'configured') {
-      await loadChatVisibility();
-      await ensureNovaConversation();
-
-    } else {
-      activeConversationIri = null;
-      isChatOpen = false;
-      chatVisibilityReady = true;
-
-    }
+    await hydrateHomeState();
   }
 
   $effect(() => { appState.activeConversationIri = activeConversationIri; });
@@ -224,7 +219,7 @@
   // @story foundation:UserStory_1793730706274
   // @ac foundation:AcceptanceCriterion_1793772427626
   function toggleChat() {
-    if (providerState !== 'configured' || !chatVisibilityReady) return;
+    if (providerState !== 'configured' || !chatVisibilityReady || chatVisibilitySaving) return;
     chatVisibilitySaveError = null;
     const previousVisibility = isChatOpen;
     const visibility = isChatOpen ? 'closed' : 'open';
@@ -273,20 +268,26 @@
     try {
       activeConversationIri = await invoke('chat__ensure_nova_conversation');
       localStorage.removeItem('activeConversationIri');
+      return true;
     } catch (error) {
       conversationsError = `Não foi possível abrir a conversa com a NOVA: ${String(error)}`;
+      isChatOpen = false;
+      return false;
     }
   }
 
   // @story foundation:UserStory_1793730706274
   // @ac foundation:AcceptanceCriterion_1793730700254
   async function persistChatVisibility(visibility, previousVisibility, requestId) {
+    chatVisibilitySaving = true;
     try {
       await invoke('settings__set_chat_panel_visibility', { visibility });
     } catch (e) {
       if (requestId !== chatVisibilityRequestId) return;
       isChatOpen = previousVisibility;
       chatVisibilitySaveError = `Não foi possível salvar a preferência de visibilidade do chat: ${String(e)}`;
+    } finally {
+      if (requestId === chatVisibilityRequestId) chatVisibilitySaving = false;
     }
   }
 
@@ -351,6 +352,9 @@
       {#if chatVisibilityError || chatVisibilitySaveError || conversationsError || boardSelectionError || providerState === 'error'}
         <div class="chat-visibility-error" role="alert" aria-live="assertive">
           <span>{chatVisibilityError ?? chatVisibilitySaveError ?? conversationsError ?? boardSelectionError ?? 'Não foi possível verificar o provedor de IA.'}</span>
+          {#if chatVisibilityError || conversationsError || providerState === 'error'}
+            <Button variant="outline" size="sm" onclick={hydrateHomeState}>Tentar novamente</Button>
+          {/if}
           {#if boardSelectionError && pendingBoardSelection}
             <Button variant="outline" size="sm" onclick={retryBoardSelection} disabled={boardSelectionLoading}>
               <span class="material-symbols-outlined" aria-hidden="true">refresh</span>
