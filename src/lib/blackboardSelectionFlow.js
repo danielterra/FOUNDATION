@@ -1,5 +1,14 @@
 // @story foundation:UserStory_1793817924820
 // @ac foundation:AcceptanceCriterion_1793817916310
+export async function waitForBlackboard(request, onSlow, delayMs = 8000) {
+  const timer = setTimeout(onSlow, delayMs);
+  try {
+    return await request;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function createBlackboardSelectionFlow({ resolve, commit }) {
   let generation = 0;
 

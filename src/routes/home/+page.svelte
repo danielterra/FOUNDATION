@@ -11,7 +11,7 @@
   import HomeNavigationMenu from '#lib/components/HomeNavigationMenu.svelte';
   import { appState } from '#lib/appState.svelte';
   import { openEntity } from '#lib/blackboard';
-  import { createBlackboardSelectionFlow } from '#lib/blackboardSelectionFlow.js';
+  import { createBlackboardSelectionFlow, waitForBlackboard } from '#lib/blackboardSelectionFlow.js';
   import { fly } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
 
@@ -28,6 +28,7 @@
   let activeBoardConversationIri = $state(null);
   let boardSelectionError = $state(null);
   let boardSelectionLoading = $state(false);
+  let boardSelectionSlow = $state(false);
   let pendingBoardSelection = $state(null);
   const BOARD_SELECTION_KEY = 'selectedBoardConversationIri';
   const DEFAULT_BOARD = '__default__';
@@ -51,37 +52,13 @@
     const resolutionId = ++blackboardResolutionId;
     const startedAt = performance.now();
     boardSelectionLoading = true;
+    boardSelectionSlow = false;
     boardSelectionError = null;
-    let timeoutId;
-    let timedOut = false;
     const request = invoke('widget_blackboard__resolve_blackboard', { conversationId: conversationIri ?? null });
-    void request.then(
-      () => {
-        if (!timedOut) return;
-        console.info('[home] Blackboard resolution completed after timeout', {
-          conversationId: conversationIri,
-          durationMs: Math.round(performance.now() - startedAt),
-        });
-      },
-      (error) => {
-        if (!timedOut) return;
-        console.error('[home] Blackboard resolution failed after timeout', {
-          conversationId: conversationIri,
-          durationMs: Math.round(performance.now() - startedAt),
-          error: boardResolutionErrorDetail(error),
-        });
-      },
-    );
     try {
-      const blackboardIri = await Promise.race([
-        request,
-        new Promise((_, reject) => {
-          timeoutId = setTimeout(() => {
-            timedOut = true;
-            reject(new Error('Tempo limite de abertura excedido (8000 ms).'));
-          }, 8000);
-        })
-      ]);
+      const blackboardIri = await waitForBlackboard(request, () => {
+        if (resolutionId === blackboardResolutionId) boardSelectionSlow = true;
+      });
       if (resolutionId !== blackboardResolutionId) return null;
       console.info('[home] Blackboard resolved', {
         conversationId: conversationIri,
@@ -102,8 +79,10 @@
         : 'Não foi possível abrir a lousa selecionada.';
       return null;
     } finally {
-      clearTimeout(timeoutId);
-      if (resolutionId === blackboardResolutionId) boardSelectionLoading = false;
+      if (resolutionId === blackboardResolutionId) {
+        boardSelectionLoading = false;
+        boardSelectionSlow = false;
+      }
     }
   }
 
@@ -286,7 +265,7 @@
   // @story foundation:UserStory_1793817924820
   // @ac foundation:AcceptanceCriterion_1793817916310
   async function retryBoardSelection() {
-    if (!pendingBoardSelection || boardSelectionLoading) return;
+    if (!pendingBoardSelection || (boardSelectionLoading && !boardSelectionSlow)) return;
     await runBoardSelection(pendingBoardSelection);
   }
 
@@ -378,6 +357,12 @@
               Tentar novamente
             </Button>
           {/if}
+        </div>
+      {/if}
+      {#if boardSelectionSlow && pendingBoardSelection}
+        <div class="chat-visibility-error" role="status" aria-live="polite">
+          <span>{activeBlackboardIri ? 'A abertura da lousa está demorando. A lousa atual foi mantida.' : 'A abertura da lousa está demorando.'}</span>
+          <Button variant="outline" size="sm" onclick={retryBoardSelection}>Tentar novamente</Button>
         </div>
       {/if}
       <div class="canvas-area" class:hud-corners={isChatOpen}>
