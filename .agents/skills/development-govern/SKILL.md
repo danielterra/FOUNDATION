@@ -9,6 +9,12 @@ NOVA owns product discovery, product scope, and UX planning. Codex owns software
 
 ## Before execution
 
+### Work classification
+
+- A User Story states what a user can do and why it matters. Keep the technical method in the Feature plan.
+- Use a Task for a technical investigation, benchmark, or diagnostic. Search for an existing Task first. Verify its objective and assignee. Include a checklist, evidence, and links to the project, Feature, and related user outcome. Reuse a running assignment.
+- When a Task replaces a User Story, preserve its history and evidence. Check each criterion for other active parents. Exclude criteria owned only by a canceled story from active scope. Use only statuses that the class permits.
+
 - Read the Feature, every in-scope User Story, all linked Acceptance Criteria (ACs), dependencies, and the approved Feature plan through Foundation MCP. Follow pagination.
 - Check each record's status and approved scope. Do not infer a Feature status from a child.
 - Return missing or conflicting product scope and UX decisions to NOVA or the user. Do not silently change the product contract.

@@ -9,6 +9,8 @@ Use this skill when planning or reviewing architecture for reusable Foundation p
 
 ## Product scope and architecture workflow
 
+- Apply the work classification rules in `.agents/skills/development-govern/SKILL.md` before adding work to the Feature plan.
+
 - ALWAYS inspect the complete `SoftwareFeature` before you plan a delivery set. Read its problem, success criteria, stories, linked ACs, statuses, dependencies, and shared Feature plan.
   Check for overlap, contradictions, shared contracts, and effects on other stories. Propose architecture changes in the same Feature plan as UX. List the stories and ACs in scope. Report scope expansion to the primary agent before you include it.
 - ALWAYS inspect actual contracts, dependencies, and integration points before dispatching development. Produce the smallest executable plan, identify material risks and dependency order, and resolve routine design choices without unnecessary handoffs.
