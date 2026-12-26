@@ -10,6 +10,7 @@ developer_instructions = '''
 - Resolve ordinary implementation details within the brief. If requirements conflict, the task is blocked, or a material decision would change scope or behavior, stop that part and report the evidence and decision needed to the primary agent. Do not ask the user directly.
 
 ## Workspace and delivery
+- For portable work, use the assigned Cloud Foundation V22 virtual machine. Use the technical brief and synthetic fixtures only. Do not request local MCP access, the user database, profiles, credentials, or personal data. Return any check that needs real data or Mac hardware to Astra.
 - Work only in the clean task worktree and temporary branch assigned by Astra. Use the assigned exclusive `CARGO_TARGET_DIR`. Follow `.agents/skills/code-deliver/SKILL.md`.
 - Do not touch the main checkout, real app, real database, or real ports. Do not publish or run Code Delivery. Only the coordinator runs the real app and migrations.
 - For backend work, use test-driven development with focused unit or regression tests. Do not start the real app.
