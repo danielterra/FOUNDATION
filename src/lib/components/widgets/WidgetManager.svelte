@@ -141,6 +141,33 @@
   let panningCanvas = $state(false);
   let panStart = $state({ mouseX: 0, mouseY: 0, cameraX: 0, cameraY: 0 });
   let camera = $state({ x: 0, y: 0, scale: 1 });
+  // @story foundation:UserStory_1773682109994
+  // @ac foundation:AcceptanceCriterion_1780671241468
+  let defaultCameraKey;
+  let cameraStorageReady = $state(false);
+  let cameraSaveTimer;
+
+  function saveDefaultCamera() {
+    if (!cameraStorageReady || !defaultCameraKey || activeBlackboardIri !== 'foundation:DefaultBlackboard') return;
+    try {
+      localStorage.setItem(defaultCameraKey, JSON.stringify(camera));
+    } catch (error) {
+      console.warn('Failed to save blackboard camera:', error);
+    }
+  }
+
+  $effect(() => {
+    const current = camera;
+    if (!cameraStorageReady || !defaultCameraKey || activeBlackboardIri !== 'foundation:DefaultBlackboard') return;
+    clearTimeout(cameraSaveTimer);
+    cameraSaveTimer = setTimeout(saveDefaultCamera, 200);
+  });
+
+  $effect(() => {
+    if (activeBlackboardIri === 'foundation:DefaultBlackboard' && !cameraStorageReady) {
+      void restoreDefaultCamera();
+    }
+  });
   let topZIndex = $state(BASE_WIDGET_Z_INDEX);
   let viewportWidth = $state(0);
   let canvasElement = $state(null);
@@ -1240,6 +1267,29 @@
     reducedMotion = motionPreference?.matches ?? false;
   }
 
+  async function restoreDefaultCamera() {
+    if (activeBlackboardIri === 'foundation:DefaultBlackboard') {
+      try {
+        const directory = await invoke('settings__get_foundation_dir');
+        if (typeof directory !== 'string' || !directory || managerDestroyed) return;
+        const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(directory));
+        if (managerDestroyed) return;
+        const fingerprint = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+        defaultCameraKey = `foundation:default-blackboard-camera:${fingerprint}`;
+        const saved = JSON.parse(localStorage.getItem(defaultCameraKey) ?? 'null');
+        if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)
+          && Number.isFinite(saved.scale) && saved.scale >= MIN_CANVAS_SCALE && saved.scale <= MAX_CANVAS_SCALE
+          && camera.x === 0 && camera.y === 0 && camera.scale === 1) {
+          camera = { x: saved.x, y: saved.y, scale: saved.scale };
+        }
+        cameraStorageReady = true;
+        window.addEventListener('pagehide', saveDefaultCamera);
+      } catch (error) {
+        console.warn('Failed to restore blackboard camera:', error);
+      }
+    }
+  }
+
   async function initializeWidgetManager() {
     unregisterActiveBlackboardEntityOpener = registerActiveBlackboardEntityOpener(openEntityOnCurrentBlackboard);
     window.addEventListener('foundation:show-open-widgets-sidebar', showOpenWidgetsSidebar);
@@ -1263,6 +1313,11 @@
   }
 
   function cleanupWidgetManager() {
+    clearTimeout(cameraSaveTimer);
+    if (cameraStorageReady) {
+      saveDefaultCamera();
+      window.removeEventListener('pagehide', saveDefaultCamera);
+    }
     managerDestroyed = true;
     clearTimeout(diagramReflowTimer);
     pendingDiagramReflows.clear();

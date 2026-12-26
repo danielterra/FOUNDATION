@@ -179,6 +179,7 @@
 
 	.chat-input :global([data-slot="textarea"]) {
 		flex: 1;
+		min-width: 0;
 		border: none;
 		box-shadow: none;
 		border-radius: var(--radius);
@@ -194,6 +195,12 @@
 		color: var(--foreground);
 		overflow-y: auto;
 		field-sizing: unset;
+	}
+
+	@media (max-width: 900px) {
+		.chat-input { gap: 4px; }
+		.chat-input :global([data-slot="textarea"]) { padding-inline: 8px; }
+		.chat-input :global(button) { flex-shrink: 0; }
 	}
 
 	.chat-input :global([data-slot="textarea"]::placeholder) {
