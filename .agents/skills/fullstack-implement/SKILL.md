@@ -36,7 +36,7 @@ Execute approved Foundation User Stories, Bugs, and `SoftwareRefactoring` slices
 - At start, set each assigned AC in a Feature, User Story, or Bug delivery to `foundation:Status_1796152263544` (Em Desenvolvimento). Record concise evidence and read back the change.
 - After implementation and required checks, set the AC to `foundation:Status_1796152263613` (Implementado). Record evidence and read back this change too.
 - Behavior-preserving `SoftwareRefactoring` work uses its own lifecycle. Leave product story and AC statuses unchanged. Do not set parent or final outcome statuses.
-- Coordinate a single build owner; batch edits and use `cargo check` or build as appropriate, `npm run check` for frontend, and focused meaningful tests. Follow the referenced technical guides for conditions.
+- Coordinate builds with Astra using the exclusive task target in `code-deliver`. Batch edits and use `cargo check` or build as appropriate, `npm run check` for frontend, and focused meaningful tests. Follow the referenced technical guides for conditions.
 - Inspect UI changes in the integrated browser before handoff; never use Safari. Report observed visual evidence or the concrete availability blocker. The primary agent performs a focused, risk-based validation of the main user outcome.
 - Implement the assigned requirements together and return one coherent handoff. Report the changed production paths by repository, affected plan IRIs, delivered signatures or removals, story and AC IRIs, checks, visual observations, remaining limitations, and reproducible validation steps directly to the primary agent. The primary agent reconciles delivery with the structured Feature records and source inventory, and owns final outcomes.
 
@@ -65,4 +65,4 @@ rg -n '^[[:blank:]]*(//|#|--|<!--|/\*) @traceability-gap (missing-story|missing-
 
 ## Package branches
 
-Use a descriptive work branch based on the version branch. Hand off only the package and its focused test evidence to code-deliver.
+Use the task worktree and temporary branch procedure in `code-deliver`. Hand off the branch, SHA, package scope, and focused test evidence to Astra for integration.

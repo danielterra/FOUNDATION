@@ -163,7 +163,7 @@ Use for Rust/Tauri, ontology command, storage, and platform integration work. Al
 - Allow closures until the planned closures-to-named-functions refactor is complete; reintroduce a named-functions-only rule only after that refactor.
 
 ### Checks and coordination
-- Coordinate one build/test owner with the primary agent. Batch related edits, avoid competing Cargo jobs, reuse built test binaries when applicable, and rerun only checks invalidated by later edits. Preserve required checks and implementation evidence.
+- Use the exclusive task Rust target assigned by Astra. Coordinate concurrency with Astra under `code-deliver`. Use test-driven development for backend changes. Reuse valid test evidence and rerun checks invalidated by edits.
 - Run `cargo check` or `cargo build --manifest-path src-tauri/Cargo.toml` for Rust changes.
 - If changing a `#[cfg(test)]` module, run `cargo test` or `cargo check --tests`; `cargo check` alone skips test code.
 - If Cargo.toml, profiles, features, or dependencies change, use `cargo build` before the user runs `tauri dev` to avoid duplicate codegen. Warn before profile/feature changes that invalidate build cache.

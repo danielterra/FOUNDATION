@@ -21,9 +21,9 @@ Use this skill when planning or reviewing architecture for reusable Foundation p
   Coders update only assigned ACs or approved refactor records. The primary agent records independent validation and final outcomes. Follow `.agents/skills/development-govern/SKILL.md` for status names and owners.
 - Reuse approvals that already cover the proposed delivery. Send applicable new or changed UX and architecture contracts to the primary agent for approval.
 - ALWAYS make operations idempotent across retries, startup, remounts, and development reloads. Identify one authoritative state and avoid duplicate control state.
-- Plan delivery in the current workspace and app. Preserve user and concurrent-agent changes. Use another app copy only when a concrete technical need requires it.
+- Plan isolated task worktrees and exclusive Rust targets as defined in `code-deliver`. Preserve user and concurrent-agent changes.
   Include cleanup of inactive temporary artifacts. Preserve source and user data.
-- ALWAYS include concise, reproducible visual validation steps for each visual AC. The coder inspects UI work in the integrated browser before handoff; the primary agent validates and records evidence. Never use Safari. If the integrated browser is unavailable, report the blocker to the primary agent.
+- ALWAYS include concise, reproducible visual validation steps for each visual AC. The coder supplies focused checks and reproducible UI steps. The coordinator validates the user entry point and records evidence. Report unavailable validation.
 
 ## Refactor discovery
 

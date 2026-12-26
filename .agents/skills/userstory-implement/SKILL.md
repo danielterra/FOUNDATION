@@ -32,7 +32,7 @@ Read the Feature's approved canonical SVG and its scenario coverage. For UI chan
 Report discrepancies to the primary agent before coding. Do not reinterpret the SVG or implement from an unapproved draft.
 Backend-only work need not wait on unrelated mockup review. Use the Feature plan as the only planning source.
 If product or UX approval or scope is missing, return the gap to NOVA before dispatch.
-Use a descriptive work branch based on the version branch. Preserve concurrent work.
+Use the task worktree and temporary branch procedure in `code-deliver`. Preserve concurrent work.
 
 A quick fix may reuse existing approvals when the approved Feature contracts and AC already cover it. Return material contract changes to the primary agent for the applicable approval gates.
 

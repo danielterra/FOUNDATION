@@ -5,7 +5,7 @@ description: Deliver completed FOUNDATION changes from review and fixes through 
 
 # Code Delivery
 
-Read `.agents/skills/devops-manage/SKILL.md` and `AGENTS.md`. The primary agent coordinates delivery review, coder corrections, and focused validation. Keep releases, tags, PR merges, and deployment in their separately authorized workflows.
+Read `.agents/skills/devops-manage/SKILL.md` and `AGENTS.md`. Astra is the integration owner. Iaia coordinates with Astra. Follow this procedure for each task. Keep releases, tags, PR merges, and deployment in their separately authorized workflows.
 
 ## Scope and authorization
 
@@ -13,7 +13,13 @@ Inspect the branch, upstream, `git status --short`, and `git diff --stat HEAD`. 
 
 ## Delivery scope
 
-Each session or package uses a descriptive work branch based on the version branch. Review and deliver only that package to the version branch. Preserve unrelated WIP and unpublished commits. Verify the outgoing range before pushing; stop if it contains unreviewed changes. Never force-push. Bug packages require focused unit tests; reuse valid evidence without an additional validation round.
+Astra creates a clean worktree and temporary branch per task from the current V22 (0.22.0) version branch. Give each task a named, exclusive `CARGO_TARGET_DIR` outside shared targets. Luna works only in that worktree. Parallelize independent tasks within available RAM and CPU. Luna must not use the main checkout, real app, real database or ports, publish, or run Code Delivery. For backend work, use test-driven development with focused unit or regression tests; do not start the real app. Luna may commit locally and must return the branch, SHA, changed paths, checks, and limits to Astra. Review and deliver only that package to the version branch. Preserve unrelated WIP and unpublished commits. Verify the outgoing range before pushing; stop if it contains unreviewed changes. Never force-push. Bug packages require focused unit tests; reuse valid evidence without an additional validation round.
+
+## Integrate one task at a time
+
+- Astra checks scope, task evidence, and uncommitted or unintegrated work. Update the version base from the verified remote. Rebase the task branch in its worktree onto the current version branch. Resolve conflicts without discarding user work; stop for a material conflict.
+- Revalidate checks affected by the rebase. Only the coordinator may run the real app or migrations. Validate the user entry point when the change affects it. Record the exact approved SHA.
+- Deliver only that SHA to the version branch by fast-forward or an appropriate merge. Never force-push the version branch. Verify the remote result and return the main checkout to a clean version branch without overwriting existing work. If it is dirty, preserve the work and report the blocker.
 
 ## Review and correct
 
@@ -25,6 +31,12 @@ Each session or package uses a descriptive work branch based on the version bran
 ## Clean delivery artifacts
 
 Before staging, identify reproducible artifacts from this and earlier deliveries, including temporary fixtures, build reports, benchmark outputs, and superseded incremental generations or build targets. Remove only explicit paths confirmed to be unused by the managed app, Cargo, tests, or concurrent work. Keep the canonical development cache and any shared or active artifacts. Preserve source files, user data, databases, credentials, configuration, and unknown files. Avoid blanket `git clean` or `cargo clean`. Report removed artifacts, space reclaimed when measurable, and artifacts retained because ownership or use was uncertain.
+
+### Task cleanup checklist
+
+- After confirming the approved SHA is integrated and present on the remote, or after explicit task discard, record free space. Inspect task and main checkout status, branch, and `git worktree list`. Confirm no dirty or unintegrated changes remain. For discarded work, confirm the discard scope explicitly.
+- Stop only processes owned by the task. Remove the clean task worktree without force. Delete its temporary branch only after confirming integration or explicit discard. Remove only the task-owned Rust target with `cargo clean --target-dir <task-target>` or remove it with the worktree if it is inside it.
+- Never force-remove a dirty worktree or delete global caches, active targets, user files, Foundation data, or another task’s artifacts. For a failed task, clean only after confirming it is disposable. Keep uncertain work and report it. Record `git status --short --branch`, `git worktree list`, and free space (`df -h`) before and after in the delivery checklist.
 
 ## Commit and push
 

@@ -6,7 +6,8 @@
 - Codex owns software architecture, repository inspection, implementation, and independent technical validation.
 - Codex must report missing or conflicting product scope to NOVA or the user. Codex must not silently redefine product scope.
 - The primary Codex agent owns its execution plan, technical review, and communication about development work.
-- The primary agent selects the relevant skills. It may assign bounded implementation to a `coder` subagent. Prefer Luna when available.
+- Iaia coordinates with Astra. Astra owns engineering, scope, dispatch, integration, and validation. Astra assigns bounded development to Luna in isolated task worktrees.
+- Follow `.agents/skills/code-deliver/SKILL.md` for the canonical worktree, integration, and cleanup procedure. Only Astra integrates and runs Code Delivery. Only the coordinator operates the real app and data migrations.
 - A `coder` must work within the assigned scope. It must report blockers and results to the primary agent.
 - Keep task-specific procedures in self-contained skills.
 - Write technical documentation in English.
