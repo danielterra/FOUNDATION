@@ -437,6 +437,10 @@ impl StreamProcessor {
 struct InferenceStats {
     prompt_tokens: usize,
     completion_tokens: usize,
+    #[cfg(test)]
+    load_elapsed: std::time::Duration,
+    #[cfg(test)]
+    context_tokens: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -896,11 +900,15 @@ where
     }
     let identifier = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let profile = resolve_local_model(identifier)?;
+    #[cfg(test)]
+    let load_start = std::time::Instant::now();
     let backend = get_or_init_backend()?;
     let model = load_model(resident, model_path, || {
         LlamaModel::load_from_file(&backend, path, &LlamaModelParams::default())
             .map_err(|e| format!("Failed to load {identifier}: {e}"))
     })?;
+    #[cfg(test)]
+    let load_elapsed = load_start.elapsed();
     let tmpl = detect_chat_template(model)?;
 
     let chat_messages: Vec<LlamaChatMessage> = messages
@@ -927,6 +935,7 @@ where
 
     let budget = working_set_budget(&backend, profile);
     let n_ctx = context_for_request(n_input, output_tokens, model.n_ctx_train(), profile, budget)?;
+    #[cfg(not(test))]
     crate::commands::log_backend("info", &format!(
         "[LOCAL AI] Context model={identifier} prompt_tokens={n_input} output_budget={output_tokens} n_ctx={n_ctx} estimated_bytes={} budget_bytes={budget:?}",
         profile.estimated_memory_bytes(n_ctx),
@@ -1013,6 +1022,10 @@ where
     Ok(InferenceStats {
         prompt_tokens: n_input,
         completion_tokens: (n_cur - n_input_i32) as usize,
+        #[cfg(test)]
+        load_elapsed,
+        #[cfg(test)]
+        context_tokens: n_ctx,
     })
 }
 
@@ -1022,12 +1035,14 @@ fn load_model<'a, M>(
     load: impl FnOnce() -> Result<M, String>,
 ) -> Result<&'a M, String> {
     if resident.as_ref().is_none_or(|(path, _)| path != model_path) {
-        if let Some((path, weights)) = resident.take() {
+        if let Some((_path, weights)) = resident.take() {
             drop(weights);
-            crate::commands::log_backend("info", &format!("[LOCAL AI] Model unloaded: {path}"));
+            #[cfg(not(test))]
+            crate::commands::log_backend("info", &format!("[LOCAL AI] Model unloaded: {_path}"));
         }
         let weights = load()?;
         *resident = Some((model_path.to_owned(), weights));
+        #[cfg(not(test))]
         crate::commands::log_backend("info", &format!("[LOCAL AI] Model loaded: {model_path}"));
     }
     Ok(&resident.as_ref().expect("model loaded above").1)

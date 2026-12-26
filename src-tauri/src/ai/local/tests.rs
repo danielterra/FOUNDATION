@@ -1,6 +1,38 @@
 use super::*;
 use crate::ai::providers::{ContentBlock, MessageContent};
 
+// The benchmark never resolves the app's configured model or opens its database.
+fn benchmark_model_path(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    if !path.is_absolute() {
+        return Err("Use an absolute model path".into());
+    }
+    let path = path
+        .canonicalize()
+        .map_err(|e| format!("Resolve model: {e}"))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("Invalid model name")?;
+    resolve_local_model(name)?;
+    let mut file = std::fs::File::open(&path).map_err(|e| format!("Open model: {e}"))?;
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic)
+        .map_err(|e| format!("Read GGUF header: {e}"))?;
+    if &magic != b"GGUF" {
+        return Err("Model is not GGUF".into());
+    }
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| "Model path is not UTF-8".into())
+}
+
+#[test]
+fn benchmark_requires_explicit_absolute_gguf_path() {
+    assert!(benchmark_model_path(std::path::Path::new("model.gguf")).is_err());
+    assert!(benchmark_model_path(std::path::Path::new("/nonexistent/gemma.gguf")).is_err());
+}
+
 const MODEL_E4B: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/resources/models/gemma-4-E4B-it-Q4_K_M.gguf"
@@ -129,6 +161,155 @@ fn messages_with_injection(system: &str, user: &str) -> Vec<(String, String)> {
         ("system".to_string(), full_system),
         ("user".to_string(), user.to_string()),
     ]
+}
+
+// Run one model per process. The caller measures RSS, memory pressure and swap.
+fn benchmark_turn(
+    resident: &mut Option<(String, LlamaModel)>,
+    path: &str,
+    name: &str,
+    messages: &[(String, String)],
+    check: impl FnOnce(&str, &[ToolCall]) -> bool,
+) -> Result<bool, String> {
+    let start = std::time::Instant::now();
+    let mut first_piece = None;
+    let mut first_visible = None;
+    let mut processor = StreamProcessor::new();
+    let mut raw = String::new();
+    let stats = run_inference(resident, path, messages, 256, |piece| {
+        if !piece.is_empty() {
+            first_piece.get_or_insert_with(|| start.elapsed());
+            let (visible, _) = processor.feed(&piece);
+            if visible.is_some_and(|s| !s.trim().is_empty()) {
+                first_visible.get_or_insert_with(|| start.elapsed());
+            }
+            raw.push_str(&piece);
+        }
+        true
+    })?;
+    let elapsed = start.elapsed();
+    if first_visible.is_none()
+        && processor
+            .flush_pending_text()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        first_visible = Some(elapsed);
+    }
+    let calls = parse_all_tool_calls_from_output(&raw);
+    let correct = check(&raw, &calls);
+    // Generation rate excludes the time to first output. It includes context teardown.
+    let generation_secs = first_piece.map(|t| elapsed.saturating_sub(t).as_secs_f64());
+    let rate = generation_secs
+        .filter(|s| *s > 0.0)
+        .map(|s| stats.completion_tokens.saturating_sub(1) as f64 / s);
+    let profile = resolve_local_model(
+        std::path::Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("Invalid model name")?,
+    )?;
+    println!(
+        "GEMMA_BENCH {}",
+        serde_json::json!({
+            "scenario": name, "path": path, "format": "GGUF", "runtime": "llama.cpp default",
+            "offload": "runtime default; inspect llama.cpp stderr for actual Metal layers",
+            "load_ms": stats.load_elapsed.as_secs_f64() * 1000.0,
+            "first_output_ms": first_piece.map(|t| t.as_secs_f64() * 1000.0),
+            "first_visible_ms": first_visible.map(|t| t.as_secs_f64() * 1000.0),
+            "elapsed_ms": elapsed.as_secs_f64() * 1000.0, "tokens_per_second_approx": rate,
+            "prompt_tokens": stats.prompt_tokens, "completion_tokens": stats.completion_tokens,
+            "context_tokens": stats.context_tokens,
+            "kv_upper_bound_bytes": profile.kv_bytes_per_token * u64::from(stats.context_tokens),
+            "concurrency": 1, "tool_names": calls.iter().map(|c| &c.name).collect::<Vec<_>>(),
+            "correct": correct,
+        })
+    );
+    Ok(correct)
+}
+
+// From src-tauri, run each model in a separate process:
+// V22_GEMMA_BENCH_MODEL=/absolute/path/model.gguf cargo test --lib \
+//   ai::local::tests::benchmark_local_gemma -- --ignored --exact --nocapture --test-threads=1
+// Capture stderr for the actual backend/offload. Measure process RSS, pressure and swap externally.
+#[test]
+#[ignore = "opt-in: set V22_GEMMA_BENCH_MODEL to an existing absolute GGUF path"]
+fn benchmark_local_gemma() {
+    let path =
+        std::env::var_os("V22_GEMMA_BENCH_MODEL").expect("Set V22_GEMMA_BENCH_MODEL explicitly");
+    let path = benchmark_model_path(std::path::Path::new(&path)).expect("Invalid benchmark model");
+    let mut resident = None;
+    let messages = vec![
+        (
+            "system".into(),
+            "Responda em português brasileiro, de forma breve.".into(),
+        ),
+        ("user".into(), "Quanto é 2 + 2?".into()),
+    ];
+    let quality =
+        |raw: &str, _: &[ToolCall]| raw.contains('4') || raw.to_lowercase().contains("quatro");
+    let mut passed = benchmark_turn(&mut resident, &path, "cold_pt", &messages, quality).unwrap();
+    passed &= benchmark_turn(&mut resident, &path, "warm_pt", &messages, quality).unwrap();
+    let tools = vec![speak_tool(), search_tool()];
+    let search = build_turns(
+        "Use search to find tasks. Respond in Brazilian Portuguese.",
+        &tools,
+        vec![(
+            "user",
+            MessageContent::Text("Busque a tarefa pagar aluguel.".into()),
+        )],
+    );
+    passed &= benchmark_turn(&mut resident, &path, "search", &search, |_, calls| {
+        calls.len() == 1
+            && calls[0].name == "search"
+            && calls[0].input["query"]
+                .as_str()
+                .is_some_and(|s| s.to_lowercase().contains("aluguel"))
+    })
+    .unwrap();
+    let result = build_turns(
+        "Use speak after the tool result. Responda em português brasileiro.",
+        &tools,
+        vec![
+            (
+                "user",
+                MessageContent::Text("Busque a tarefa pagar aluguel.".into()),
+            ),
+            (
+                "assistant",
+                MessageContent::ContentBlocks(vec![ContentBlock::ToolUse {
+                    id: "t1".into(),
+                    name: "search".into(),
+                    input: serde_json::json!({"query": "aluguel"}),
+                }]),
+            ),
+            (
+                "user",
+                MessageContent::ContentBlocks(vec![ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: serde_json::json!({"entities": [{"label": "Pagar aluguel"}], "total": 1}),
+                    is_error: None,
+                }]),
+            ),
+        ],
+    );
+    passed &= benchmark_turn(
+        &mut resident,
+        &path,
+        "tool_result_no_repeat",
+        &result,
+        |_, calls| {
+            calls.len() == 1
+                && calls[0].name == "speak"
+                && calls[0].input["message"]
+                    .as_str()
+                    .is_some_and(|s| s.to_lowercase().contains("aluguel"))
+        },
+    )
+    .unwrap();
+    assert!(
+        passed,
+        "One or more benchmark quality checks failed; inspect GEMMA_BENCH records"
+    );
 }
 
 // =========================================================================
