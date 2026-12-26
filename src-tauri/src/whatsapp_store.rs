@@ -8870,6 +8870,136 @@ pub async fn update_recovery_checkpoint(
         .map(|_| ())
 }
 
+// @bug foundation:Bug_1798314655280
+// @story foundation:UserStory_1794857495179
+// Resolve only a durably staged, correlated page. Logical retraction retains
+// the technical reservation history while releasing the active budget.
+pub(crate) async fn advance_staged_history_page(
+    executor: &DbExecutor,
+    conversation_key: String,
+    request_id: String,
+    expected: WhatsAppRecoveryCheckpoint,
+    anchor: (i64, String, bool),
+) -> Result<bool, String> {
+    let (timestamp_ms, message_id, from_me) = anchor;
+    if message_id.is_empty() || timestamp_ms <= 0 || timestamp_ms >= expected.timestamp_ms
+        || message_id == expected.message_id
+        || !matches!(expected.state, WhatsAppRecoveryCheckpointState::LegacyRevalidation | WhatsAppRecoveryCheckpointState::Pending)
+    {
+        return Ok(false);
+    }
+    if !history_response_is_candidate(executor, request_id.clone(), conversation_key.clone()).await? {
+        return Ok(false);
+    }
+    executor.write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
+        crate::owl::with_transaction(conn, |conn| {
+            let conversation = stable_iri("WhatsAppConversation", &conversation_key);
+            if read_recovery_checkpoint(conn, &conversation)? != Some(expected.clone()) {
+                return Err("Recovery checkpoint changed".into());
+            }
+            let snapshot = crate::owl::current_snapshot_tx(conn).map_err(|e| e.to_string())?;
+            let requests = crate::owl::single_reference_candidates_as_of(conn,
+                "foundation:whatsappRecoveryRequestConversation", &conversation, 2, snapshot)
+                .map_err(|e| e.to_string())?;
+            if requests.has_more || requests.has_malformed_possible_match || requests.candidates.len() != 1 {
+                return Err("History request association is ambiguous".into());
+            }
+            let row = &requests.candidates[0];
+            if row.has_multiple_values || row.has_non_iri_value {
+                return Err("History request association is ambiguous".into());
+            }
+            let request = &row.subject;
+            validate_history_request_as_of(conn, request, snapshot)?;
+            let literal = |predicate: &str| -> Result<String, String> {
+                let page = crate::owl::get_property_values_page(conn, request, predicate, 2, snapshot, None)?;
+                if page.has_more || page.items.len() != 1 {
+                    return Err("History request field is ambiguous".into());
+                }
+                page.items[0].object.as_literal().ok_or("History request field is invalid".into())
+            };
+            if literal("foundation:whatsappRecoveryRequestState")? != "sending_uncertain"
+                || literal("foundation:whatsappRecoveryRequestAnchorId")? != expected.message_id
+                || literal("foundation:whatsappRecoveryRequestAnchorTimestamp")?.parse::<i64>().ok() != Some(expected.timestamp_ms)
+                || !matches!((literal("foundation:whatsappRecoveryRequestAnchorFromMe")?.as_str(), expected.from_me),
+                    ("true" | "1", true) | ("false" | "0", false))
+            {
+                return Err("History request anchor changed".into());
+            }
+            let attempts = attempts_for_request_as_of(conn, request, snapshot)?;
+            let matches_request = literal("foundation:whatsappRecoveryRequestId")? == request_id
+                || attempts.iter().any(|attempt| attempt.id == request_id
+                    && matches!(attempt.state.as_str(), "sending_uncertain" | "page_observed"));
+            if !matches_request {
+                return Err("History response no longer matches reservation".into());
+            }
+            // Never use Individual::retract here: it follows ontology cascades
+            // and removes backlinks. Reject unexpected references instead.
+            let technical: std::collections::HashSet<&str> = std::iter::once(request.as_str())
+                .chain(attempts.iter().map(|a| a.iri.as_str())).collect();
+            let mut triples = Vec::new();
+            for iri in &technical {
+                let incoming = foundation_core::eavto::query::get_by_object_iri(conn, iri)
+                    .map_err(|e| e.to_string())?;
+                if incoming.triples.iter().any(|t| {
+                    !attempts.iter().any(|a| a.iri == t.subject && request == iri
+                        && t.predicate == "foundation:whatsappRecoveryAttemptRequest"
+                        && t.object.as_iri() == Some(request.as_str()))
+                }) {
+                    return Err("History reservation has external references".into());
+                }
+                let outgoing = foundation_core::eavto::query::get_by_entity(conn, iri)
+                    .map_err(|e| e.to_string())?.triples;
+                for t in &outgoing {
+                    let common = match t.predicate.as_str() {
+                        "rdf:type" => t.object.as_iri() == Some(if *iri == request.as_str() {
+                            "foundation:WhatsAppHistoryRecoveryRequest"
+                        } else { "foundation:WhatsAppHistoryRecoveryAttempt" }),
+                        "rdfs:label" => t.object.as_literal().as_deref() == Some(
+                            if *iri == request.as_str() { "Solicitação de histórico" } else { "Tentativa de histórico" }),
+                        "foundation:lastUpdatedAt" => matches!(t.object, Object::DateTime(_)),
+                        "foundation:hasStatus" => t.object.as_iri() == Some(
+                            crate::core_ontology::status::resolve_active_status(conn)?.as_str()),
+                        _ => false,
+                    };
+                    let own = if *iri == request.as_str() {
+                        match t.predicate.as_str() {
+                            "foundation:whatsappRecoveryRequestConversation" => t.object.as_iri() == Some(conversation.as_str()),
+                            "foundation:whatsappRecoveryRequestState" | "foundation:whatsappRecoveryRequestId"
+                            | "foundation:whatsappRecoveryRequestAnchorId" | "foundation:whatsappRecoveryRequestAnchorTimestamp"
+                            | "foundation:whatsappRecoveryRequestAnchorFromMe" | "foundation:whatsappRecoveryRequestResponseWaitUntil" => true,
+                            _ => false,
+                        }
+                    } else {
+                        match t.predicate.as_str() {
+                            "foundation:whatsappRecoveryAttemptRequest" => t.object.as_iri() == Some(request.as_str()),
+                            "foundation:whatsappRecoveryAttemptId" | "foundation:whatsappRecoveryAttemptState"
+                            | "foundation:whatsappRecoveryAttemptSentAt" | "foundation:whatsappRecoveryAttemptNotBefore"
+                            | "foundation:whatsappRecoveryAttemptResponseWaitUntil" => true,
+                            _ => false,
+                        }
+                    };
+                    if !common && !own {
+                        return Err("History reservation contains external facts".into());
+                    }
+                }
+                triples.extend(outgoing);
+            }
+            crate::owl::retract_raw_triples(conn, &triples, ORIGIN).map_err(|e| e.to_string())?;
+            let individual = crate::owl::Individual::new(conversation);
+            let values = [
+                Object::Literal { value: message_id.clone(), datatype: Some("xsd:string".into()), language: None },
+                Object::Integer(timestamp_ms),
+                Object::Boolean(from_me),
+                Object::Literal { value: if expected.state == WhatsAppRecoveryCheckpointState::Pending { "confirmed" } else { "legacy_revalidation" }.into(), datatype: Some("xsd:string".into()), language: None },
+            ];
+            for (property, value) in RECOVERY_CHECKPOINT_PROPERTIES.into_iter().zip(values) {
+                individual.add_property(conn, property, vec![value], ORIGIN).map_err(|e| e.to_string())?;
+            }
+            Ok(String::new())
+        })
+    }).await.map(|_| true)
+}
+
 pub async fn begin_bootstrap_checkpoint(
     executor: &DbExecutor,
     conversation_key: String,
@@ -31317,6 +31447,72 @@ mod tests {
             assert!(!summary.is_terminal_with_gaps());
             assert_eq!(summary.no_access, usize::from(state == "no_access"));
         }
+    }
+
+    #[tokio::test]
+    async fn staged_history_advances_once_and_survives_reopen() {
+        let (_dir, path) = fixture_path();
+        let executor = fixture_executor(&path);
+        let key = "synthetic-page@s.whatsapp.net";
+        let message = IncomingWhatsAppMessage {
+            conversation_key: key.into(),
+            conversation_name: None,
+            message_key: "anchor|sender|false".into(),
+            sender: "15551234567@s.whatsapp.net".into(),
+            sender_identity: "15551234567@s.whatsapp.net".into(),
+            sender_name: None,
+            sender_is_self: false,
+            direction_observed: Some(false),
+            recipient_identity: "self".into(),
+            recipient_name: None,
+            recipient_is_self: true,
+            recipient_is_conversation: false,
+            content: "fixture".into(),
+            payload_type: "conversation".into(),
+            extraction_status: "available".into(),
+            raw_payload: None,
+            timestamp_seconds: 1_800_000_000,
+            media_type: None,
+            media: None,
+            origin: "history",
+        };
+        persist_received_messages(&executor, vec![message]).await.unwrap();
+        let checkpoint = WhatsAppRecoveryCheckpoint {
+            message_id: "anchor".into(),
+            timestamp_ms: 1_800_000_000_000,
+            from_me: false,
+            state: WhatsAppRecoveryCheckpointState::LegacyRevalidation,
+        };
+        assert!(begin_legacy_revalidation(&executor, key.into(), checkpoint.clone()).await.unwrap());
+        let request = prepare_history_request(&executor, key.into(), "request-page".into(), checkpoint.clone()).await.unwrap();
+        mark_history_request_sending(&executor, request.clone(), "request-page".into()).await.unwrap();
+        let earlier = (checkpoint.timestamp_ms - 1000, "older".to_string(), false);
+        assert!(!advance_staged_history_page(&executor, key.into(), "wrong".into(), checkpoint.clone(), earlier.clone()).await.unwrap());
+        assert!(!advance_staged_history_page(&executor, key.into(), "request-page".into(), checkpoint.clone(), (checkpoint.timestamp_ms, "same-time".into(), false)).await.unwrap());
+        let backlink = Triple::new("foundation:ExternalFixture", "foundation:fixtureReference", Object::Iri(request));
+        let backlink_for_write = backlink.clone();
+        executor.write(move |conn| {
+            crate::owl::assert_raw_triples_with_tx(conn, &[backlink_for_write], "test").map_err(|e| e.to_string())?;
+            Ok(String::new())
+        }).await.unwrap();
+        assert!(advance_staged_history_page(&executor, key.into(), "request-page".into(), checkpoint.clone(), earlier.clone()).await.is_err());
+        executor.write(move |conn| {
+            crate::owl::retract_raw_triples(conn, &[backlink], "test").map_err(|e| e.to_string())?;
+            Ok(String::new())
+        }).await.unwrap();
+        let (first, replay) = tokio::join!(
+            advance_staged_history_page(&executor, key.into(), "request-page".into(), checkpoint.clone(), earlier.clone()),
+            advance_staged_history_page(&executor, key.into(), "request-page".into(), checkpoint.clone(), earlier.clone())
+        );
+        assert_eq!(usize::from(matches!(first, Ok(true))) + usize::from(matches!(replay, Ok(true))), 1);
+        drop(executor);
+        let reopened = fixture_executor(&path);
+        let saved = load_recovery_checkpoint(&reopened, key.to_string()).await.unwrap().unwrap();
+        assert_eq!(saved.message_id, "older");
+        assert_eq!(saved.timestamp_ms, earlier.0);
+        assert!(!advance_staged_history_page(&reopened, key.into(), "request-page".into(), saved.clone(), earlier).await.unwrap());
+        assert!(matches!(history_retry_plan(&reopened, key.into(), saved).await.unwrap(), HistoryRetryPlan::Initial));
+        assert!(prepare_history_request(&reopened, key.into(), "request-page".into(), checkpoint).await.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

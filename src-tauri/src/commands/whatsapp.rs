@@ -7736,6 +7736,9 @@ fn spawn_whatsapp_history_recovery(
             let _ = app.emit("whatsapp:history-sync", snapshot);
 
             let mut unanswered_history_page = false;
+            // A staged page ends this conversation's work for this recovery
+            // pass. Do not immediately issue another request from the scan.
+            let advanced_conversations = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<String>::new()));
             let capacity_reached = Arc::new(AtomicBool::new(crate::whatsapp_store::history_request_capacity_reached(&executor).await?));
             let scheduling_error = Arc::new(AtomicBool::new(false));
             let mut wake_events = history_sync_events.subscribe();
@@ -7758,6 +7761,9 @@ fn spawn_whatsapp_history_recovery(
               page_snapshot = Some(page.snapshot_tx);
               page_cursor = page.next_cursor;
             for point in page.points {
+                if advanced_conversations.lock().unwrap_or_else(|e| e.into_inner()).contains(&point.conversation_key) {
+                    continue;
+                }
                 observed_points += 1;
                 let checkpoint = WhatsAppRecoveryCheckpoint {
                     message_id: point.oldest_message_id.clone(),
@@ -7863,6 +7869,7 @@ fn spawn_whatsapp_history_recovery(
                 let history_sync_events = history_sync_events.clone();
                 let capacity_reached = capacity_reached.clone();
                 let scheduling_error = scheduling_error.clone();
+                let advanced_conversations = advanced_conversations.clone();
                 async move {
                 let point = initial_point;
                 let mut send = Some((request_id, attempt));
@@ -8000,7 +8007,19 @@ fn spawn_whatsapp_history_recovery(
                         crate::commands::log_backend("warn", "[whatsapp] history page does not identify exactly the requested conversation; checkpoint remains inconclusive");
                         break;
                     }
-                    crate::commands::log_backend("warn", "[whatsapp] history page persisted; request termination remains unverified and checkpoint is retained");
+                    if let Some(anchor) = response.oldest_message_anchor {
+                        match crate::whatsapp_store::advance_staged_history_page(
+                            &executor, point.conversation_key.clone(), response_id,
+                            pending.clone(), anchor,
+                        ).await {
+                            Ok(true) => {
+                                advanced_conversations.lock().unwrap_or_else(|e| e.into_inner()).insert(point.conversation_key.clone());
+                                crate::commands::log_backend("info", "[whatsapp] staged history checkpoint advanced");
+                            },
+                            Ok(false) => crate::commands::log_backend("warn", "[whatsapp] history checkpoint did not advance"),
+                            Err(_) => crate::commands::log_backend("warn", "[whatsapp] history checkpoint update failed"),
+                        }
+                    }
                     break;
                 }
                 Ok::<bool, String>(true)
