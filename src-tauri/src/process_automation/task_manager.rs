@@ -359,6 +359,10 @@ fn finalize_task_result(
     Ok((result, status.to_string()))
 }
 
+fn needs_task_explanation(has_result: bool, last_text: &str) -> bool {
+    !has_result && last_text.trim().is_empty()
+}
+
 async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     let executor = app.state::<DbExecutor>();
 
@@ -422,6 +426,8 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
          - iri: `{}`\n\
          - property_iri: `foundation:result`\n\
          - values: [your detailed result]\n\n\
+         If you cannot complete the task, record the specific dependency or evidence missing in the result, \
+         then set foundation:hasStatus to foundation:Rejected. Do not claim completion.\n\n\
          Do NOT modify `rdfs:comment` — that field contains the original instructions.",
         current_datetime, label, description, behavior_section, task_iri
     );
@@ -437,7 +443,7 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     }
 
     let loop_config = super::tool_loop::ToolLoopConfig {
-        system: Some(agent_config.system_prompt),
+        system: Some(agent_config.system_prompt.clone()),
         tools: task_mgr_tools,
         max_iterations: MAX_TOOL_LOOPS,
         task_search_recovery_hint: true,
@@ -458,7 +464,44 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     .await;
 
     let (last_text, loop_error) = match output {
-        Ok(output) => (output.last_text, None),
+        Ok(output) => {
+            // If the model stopped without a result or a final explanation, give it
+            // one tool-free turn to report the blocker. Never rerun task actions.
+            let task = task_iri.to_string();
+            let has_result = executor.read(move |conn| {
+                let tx = crate::owl::current_snapshot_tx(conn)?;
+                let result = crate::eavto::query::first_by_entity_predicate_as_of(
+                    conn, &task, "foundation:result", tx,
+                ).map_err(|e| e.to_string())?;
+                Ok(result.filter(|t| t.tx > start_tx)
+                    .and_then(|t| t.object.as_literal())
+                    .is_some_and(|s| !s.trim().is_empty()).to_string())
+            }).await?;
+            if needs_task_explanation(has_result == "true", &output.last_text) {
+                let mut messages = output.messages;
+                messages.push(ChatMessage {
+                    role: "user".to_string(),
+                    content: MessageContent::ContentBlocks(vec![ContentBlock::Text {
+                        text: "The task ended without a recorded result. Without taking further actions, report what was accomplished and the specific dependency or evidence that prevented completion. If the cause is unknown, say so. Do not claim success.".to_string(),
+                    }]),
+                });
+                let config = super::tool_loop::ToolLoopConfig {
+                    system: Some(agent_config.system_prompt.clone()),
+                    max_iterations: 1,
+                    persist_to: Some(super::tool_loop::PersistConfig {
+                        conv_iri: conv_iri.clone(),
+                        model_identifier: agent_config.model_identifier.clone(),
+                    }),
+                    ..super::tool_loop::ToolLoopConfig::default()
+                };
+                match super::tool_loop::run_tool_loop(&executor, Some(app), &agent_config.provider, messages, config).await {
+                    Ok(report) => (report.last_text, None),
+                    Err(error) => (String::new(), Some(error)),
+                }
+            } else {
+                (output.last_text, None)
+            }
+        }
         Err(error) => (String::new(), Some(error)),
     };
     let task_iri_done = task_iri.to_string();
@@ -886,6 +929,22 @@ mod tests {
         let (result, status) = finalize_task_result(&mut conn, "test:task", start, "", Some("provider failed")).unwrap();
         assert!(result.contains("provider failed"));
         assert_eq!(status, "foundation:Rejected");
+    }
+
+    #[test]
+    fn delegated_task_without_result_preserves_report_and_does_not_complete() {
+        assert!(needs_task_explanation(false, "  "));
+        assert!(!needs_task_explanation(true, ""));
+        assert!(!needs_task_explanation(false, "Missing source"));
+        let mut conn = result_fixture();
+        let start = crate::owl::current_snapshot_tx(&conn).unwrap();
+        let (result, status) = finalize_task_result(
+            &mut conn, "test:task", start,
+            "The source schema is unavailable, so migration could not be verified.", None,
+        ).unwrap();
+        assert_eq!(status, "foundation:Rejected");
+        assert!(result.contains("source schema is unavailable"));
+        assert_eq!(get_literal_property(&conn, "test:task", "foundation:result").unwrap().as_deref(), Some(result.as_str()));
     }
 
     #[test]
