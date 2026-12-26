@@ -1340,6 +1340,11 @@
                 </div>
               {/if}
               {#if contentText && !contentIsPlaceholder}<p class="transcription-content">{contentText}</p>{/if}
+              {#each row.values['__whatsappDeletionNotice'] ?? [] as notice (notice.value)}
+                <p class="transcription-message-state" role="status">
+                  <span class="material-symbols-outlined" aria-hidden="true">info</span>{notice.value}
+                </p>
+              {/each}
               {#if payloadType === 'ephemeralMessage' && extractionStatus === 'restricted'}
                 {#if temporaryPreview?.iri === row.entityIri && temporaryPreview.state === 'available'}
                   <p class="transcription-content">{temporaryPreview.text}</p>

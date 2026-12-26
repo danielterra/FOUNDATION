@@ -285,6 +285,7 @@ pub fn get_entity_records_page(
         }
         attach_related_records(conn, &mut rows, &request.sources, snapshot_tx)?;
         project_whatsapp_record_senders(conn, &mut rows, &request.sources, snapshot_tx)?;
+        project_whatsapp_deletion_notices(conn, &mut rows, &request.sources, snapshot_tx)?;
         project_whatsapp_mention_content(conn, &mut rows, &request.sources, snapshot_tx);
         let next_cursor = if page.has_more {
             page.items
@@ -453,6 +454,7 @@ pub fn get_entity_records_page(
     }
     project_whatsapp_mention_content(conn, &mut page_rows, &request.sources, snapshot_tx);
     project_whatsapp_record_senders(conn, &mut page_rows, &request.sources, snapshot_tx)?;
+    project_whatsapp_deletion_notices(conn, &mut page_rows, &request.sources, snapshot_tx)?;
     let has_more = end < total_count;
     let next_cursor = if has_more {
         Some(encode_records_cursor(&EntityRecordsCursor {
@@ -831,6 +833,48 @@ fn project_whatsapp_mention_content(
     }
 }
 
+
+fn whatsapp_deletion_notice(value: &str) -> Option<String> {
+    let rest = value.strip_prefix("Exclusão solicitada no WhatsApp [evento ")?;
+    let (fingerprint, details) = rest.split_once(']')?;
+    if fingerprint.len() != 64 || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("Exclusão solicitada no WhatsApp{details}"))
+}
+
+fn project_whatsapp_deletion_notices(
+    conn: &Connection,
+    rows: &mut [EntityRecordRow],
+    sources: &[EntityRecordsSource],
+    tx: i64,
+) -> Result<(), String> {
+    let aliases: HashSet<_> = sources.iter()
+        .filter(|source| source.fields.values().any(|p| p == "foundation:whatsappMessageKey"
+            || p == "foundation:whatsappMessageSender"))
+        .map(|source| source.alias.as_str()).collect();
+    let iris: Vec<_> = rows.iter().filter(|row| aliases.contains(row.source_alias.as_str()))
+        .map(|row| row.entity_iri.clone()).collect();
+    if iris.is_empty() { return Ok(()); }
+    let mut pages = Vec::new();
+    for subjects in iris.chunks(100) {
+        pages.extend(owl::bounded_property_values_as_of(conn, subjects, &["rdfs:comment".into()], tx)
+            .map_err(|error| error.to_string())?);
+    }
+    let notices: HashMap<_, _> = pages.into_iter().map(|page| {
+        let values = page.values.into_iter().filter(|value| value.object_type == "literal").filter_map(|value| value.value)
+            .filter_map(|value| whatsapp_deletion_notice(&value))
+            .filter_map(|value| literal_value(value, Some("xsd:string".into()), None).ok())
+            .collect::<Vec<_>>();
+        (page.subject, values)
+    }).collect();
+    for row in rows.iter_mut().filter(|row| aliases.contains(row.source_alias.as_str())) {
+        if let Some(values) = notices.get(&row.entity_iri).filter(|values| !values.is_empty()) {
+            row.values.insert("__whatsappDeletionNotice".into(), values.clone());
+        }
+    }
+    Ok(())
+}
 
 fn project_whatsapp_record_senders(
     conn: &Connection,
