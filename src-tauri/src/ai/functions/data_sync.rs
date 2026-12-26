@@ -2031,11 +2031,15 @@ fn write_datasync_entities(
                 ).map_err(|error| format!("entity hasStatus: {}", error))?;
             } else {
                 if !preserve_existing {
-                    Individual::new(&entity_iri).add_property(
-                        conn, "rdfs:label", vec![Object::Literal {
-                            value: label, datatype: Some("xsd:string".to_string()), language: None,
-                        }], "data_sync",
-                    ).map_err(|error| format!("update label: {}", error))?;
+                    // An explicit target may be linked without changing its label.
+                    // Only update it when the caller supplied a label.
+                    if entity.target_iri.is_none() || entity.properties.get("label").is_some() {
+                        Individual::new(&entity_iri).add_property(
+                            conn, "rdfs:label", vec![Object::Literal {
+                                value: label, datatype: Some("xsd:string".to_string()), language: None,
+                            }], "data_sync",
+                        ).map_err(|error| format!("update label: {}", error))?;
+                    }
                     if let Some(status_value) = entity.properties.get("foundation:hasStatus") {
                         let status = data_sync_initial_status_iri(
                             conn,
@@ -4418,6 +4422,72 @@ mod multi_entity_transform_tests {
         }
         assert_eq!(crate::owl::get_iri_property(&conn, &owner, "test:linksTo").unwrap(), None);
         assert_eq!(crate::core_ontology::data_sync::inspect_raw_record(&conn, second_raw).unwrap().transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_TRANSFORMED));
+    }
+
+    #[test]
+    fn legacy_reference_errors_recover_individually_after_target_arrives() {
+        let (mut conn, source, target_raw) = setup();
+        let reaction_raw = "test:legacy-reaction";
+        let revoke_raw = "test:legacy-revoke";
+        let unrelated_raw = "test:unrelated-error";
+        for raw in [reaction_raw, revoke_raw, unrelated_raw] {
+            add_source_raw(&mut conn, source, raw);
+            crate::core_ontology::data_sync::mark_raw_error(&mut conn, raw, "deferred_dependency:target_missing").unwrap();
+        }
+        assert!(crate::core_ontology::data_sync::lookup_sync_record_target(&conn, source, "late-target").unwrap().is_none());
+        let target = DataSyncEntityWrite {
+            class_iri: "test:Thing".into(), external_id: "late-target".into(),
+            properties: serde_json::json!({"label":"Original"}), target_iri: None, resolve_unique: None,
+            replace_properties: vec![], require_compatible_existing_properties: vec![], revision_guard: None,
+        };
+        let target_ids: Vec<String> = serde_json::from_str(&write_datasync_entities(&mut conn, source, target_raw, &[target], true).unwrap()).unwrap();
+        let target = &target_ids[0];
+        assert_eq!(crate::core_ontology::data_sync::lookup_sync_record_target(&conn, source, "late-target").unwrap().as_ref(), Some(target));
+        for raw in [reaction_raw, revoke_raw] {
+            assert_eq!(crate::core_ontology::data_sync::validate_retryable(&conn, raw).unwrap(), source);
+            requeue_raw_for_retry(&mut conn, raw).unwrap();
+            let detail = crate::core_ontology::data_sync::inspect_raw_record(&conn, raw).unwrap();
+            assert_eq!(detail.transform_status.as_deref(), Some("foundation:Pending"));
+            assert!(detail.transform_error.is_none());
+        }
+        let reaction = DataSyncEntityWrite {
+            class_iri: "test:Thing".into(), external_id: "reaction:late-target:actor".into(),
+            properties: serde_json::json!({"label":"Reaction","test:linksTo":{"@iri":target}}),
+            target_iri: None, resolve_unique: None, replace_properties: vec![],
+            require_compatible_existing_properties: vec![], revision_guard: None,
+        };
+        let first = write_datasync_entities(&mut conn, source, reaction_raw, &[reaction.clone()], true).unwrap();
+        assert_eq!(write_datasync_entities(&mut conn, source, reaction_raw, &[reaction], true).unwrap(), first);
+        let reaction_ids: Vec<String> = serde_json::from_str(&first).unwrap();
+        let ambiguous = crate::core_ontology::data_sync::upsert_sync_record(
+            &mut conn, source, "foundation", "ambiguous-target", target
+        ).unwrap();
+        Individual::new(&ambiguous).add_property(&mut conn, "foundation:mapsToThing",
+            vec![Object::Iri(target.clone()), Object::Iri(reaction_ids[0].clone())], "fixture").unwrap();
+        assert!(crate::core_ontology::data_sync::lookup_sync_record_target(&conn, source, "ambiguous-target").is_err());
+        // The protocol path appends a notice and leaves the target's original label intact.
+        define(&mut conn, "define_property", serde_json::json!({"operations":[{
+            "iri":"rdfs:comment","label":"Comment","property_type":"datatype","range":"xsd:string"
+        }]}));
+        Individual::new(target).add_property(&mut conn, "rdfs:comment", vec![Object::Literal {
+            value:"Exclusão solicitada no WhatsApp".into(),datatype:Some("xsd:string".into()),language:None
+        }], "fixture").unwrap();
+        let revoke = DataSyncEntityWrite {
+            class_iri:"test:Thing".into(), external_id:"protocol-revoke:one".into(),
+            properties:serde_json::json!({}), target_iri:Some(target.clone()), resolve_unique:None,
+            replace_properties:vec![], require_compatible_existing_properties:vec![], revision_guard:None,
+        };
+        write_datasync_entities(&mut conn, source, revoke_raw, &[revoke], true).unwrap();
+        assert_eq!(crate::owl::get_literal_property(&conn, target, "rdfs:label").unwrap().as_deref(), Some("Original"));
+        assert_eq!(crate::owl::get_literal_property(&conn, target, "rdfs:comment").unwrap().as_deref(), Some("Exclusão solicitada no WhatsApp"));
+        for raw in [reaction_raw, revoke_raw] {
+            let links = crate::owl::get_all_iri_properties(&conn, raw, "foundation:transformedInto").unwrap();
+            assert_eq!(links.len(), 1);
+            assert_eq!(crate::core_ontology::data_sync::inspect_raw_record(&conn, raw).unwrap().transform_status.as_deref(),
+                Some(crate::core_ontology::data_sync::STATUS_TRANSFORMED));
+        }
+        assert_eq!(crate::core_ontology::data_sync::inspect_raw_record(&conn, unrelated_raw).unwrap().transform_status.as_deref(),
+            Some(crate::core_ontology::data_sync::STATUS_ERROR));
     }
 
     #[test]
