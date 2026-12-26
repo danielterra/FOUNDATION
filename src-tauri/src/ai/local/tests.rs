@@ -37,6 +37,7 @@ const MODEL_E4B: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/resources/models/gemma-4-E4B-it-Q4_K_M.gguf"
 );
+const BENCH_OUTPUT_TOKENS: u32 = 256;
 
 fn speak_tool() -> ToolDefinition {
     ToolDefinition {
@@ -169,14 +170,17 @@ fn benchmark_turn(
     path: &str,
     name: &str,
     messages: &[(String, String)],
-    check: impl FnOnce(&str, &[ToolCall]) -> bool,
+    check: impl FnOnce(&str, &[ToolCall]) -> (bool, bool),
+    requested_prompt_tokens: Option<usize>,
 ) -> Result<bool, String> {
     let start = std::time::Instant::now();
+    let mut first_token = None;
     let mut first_piece = None;
     let mut first_visible = None;
     let mut processor = StreamProcessor::new();
     let mut raw = String::new();
-    let stats = run_inference(resident, path, messages, 256, |piece| {
+    let stats = run_inference(resident, path, messages, BENCH_OUTPUT_TOKENS, |piece| {
+        first_token.get_or_insert_with(|| start.elapsed());
         if !piece.is_empty() {
             first_piece.get_or_insert_with(|| start.elapsed());
             let (visible, _) = processor.feed(&piece);
@@ -196,9 +200,22 @@ fn benchmark_turn(
         first_visible = Some(elapsed);
     }
     let calls = parse_all_tool_calls_from_output(&raw);
-    let correct = check(&raw, &calls);
-    // Generation rate excludes the time to first output. It includes context teardown.
-    let generation_secs = first_piece.map(|t| elapsed.saturating_sub(t).as_secs_f64());
+    let (useful_response, tool_calls_valid) = check(&raw, &calls);
+    let correct = useful_response && tool_calls_valid;
+    let final_answer = correct && calls.first().is_none_or(|call| call.name == "speak");
+    if let Some(target) = requested_prompt_tokens {
+        assert!(
+            (target - 1..=target).contains(&stats.prompt_tokens),
+            "Expected {target} or one less. Got {}",
+            stats.prompt_tokens
+        );
+        assert_eq!(
+            stats.context_tokens,
+            (stats.prompt_tokens as u32 + BENCH_OUTPUT_TOKENS).next_multiple_of(256)
+        );
+    }
+    // Generation rate excludes the time to the first sampled token. It includes context teardown.
+    let generation_secs = first_token.map(|t| elapsed.saturating_sub(t).as_secs_f64());
     let rate = generation_secs
         .filter(|s| *s > 0.0)
         .map(|s| stats.completion_tokens.saturating_sub(1) as f64 / s);
@@ -211,20 +228,163 @@ fn benchmark_turn(
     println!(
         "GEMMA_BENCH {}",
         serde_json::json!({
-            "scenario": name, "path": path, "format": "GGUF", "runtime": "llama.cpp default",
+            "scenario": name, "model": profile.identifier, "format": "GGUF", "runtime": "llama.cpp default",
             "offload": "runtime default; inspect llama.cpp stderr for actual Metal layers",
             "load_ms": stats.load_elapsed.as_secs_f64() * 1000.0,
+            "first_token_ms": first_token.map(|t| t.as_secs_f64() * 1000.0),
+            "validated_answer_ms": final_answer.then_some(elapsed.as_secs_f64()*1000.0),
             "first_output_ms": first_piece.map(|t| t.as_secs_f64() * 1000.0),
             "first_visible_ms": first_visible.map(|t| t.as_secs_f64() * 1000.0),
             "elapsed_ms": elapsed.as_secs_f64() * 1000.0, "tokens_per_second_approx": rate,
             "prompt_tokens": stats.prompt_tokens, "completion_tokens": stats.completion_tokens,
+            "requested_prompt_tokens": requested_prompt_tokens,
+            "effective_prompt_tokens": stats.prompt_tokens,
+            "output_token_budget": BENCH_OUTPUT_TOKENS,
             "context_tokens": stats.context_tokens,
             "kv_upper_bound_bytes": profile.kv_bytes_per_token * u64::from(stats.context_tokens),
             "concurrency": 1, "tool_names": calls.iter().map(|c| &c.name).collect::<Vec<_>>(),
+            "useful_response": useful_response,
+            "tool_calls_valid": tool_calls_valid,
             "correct": correct,
         })
     );
     Ok(correct)
+}
+
+// Use measured token counts only. Never overshoot into a larger 256-cell allocation.
+fn calibrate_padding(
+    target: usize,
+    mut count: impl FnMut(usize) -> Result<usize, String>,
+) -> Result<usize, String> {
+    let mut low = 0;
+    let mut high = target;
+    while low < high {
+        let n = low + (high - low).div_ceil(2);
+        if count(n)? <= target {
+            low = n;
+        } else {
+            high = n - 1;
+        }
+    }
+    let actual = count(low)?;
+    if !(target.saturating_sub(1)..=target).contains(&actual) {
+        return Err(format!(
+            "Cannot calibrate prompt: target {target}, measured {actual}"
+        ));
+    }
+    Ok(low)
+}
+
+#[test]
+fn context_benchmark_calibration_includes_overhead_and_reserve() {
+    for (target, expected) in [(4096, 4352), (8192, 8448)] {
+        for overhead in [47, 200, 271] {
+            let n = calibrate_padding(target, |n| Ok(n + overhead)).unwrap();
+            assert_eq!(n + overhead, target);
+            assert_eq!((n + overhead + 256).next_multiple_of(256), expected);
+        }
+    }
+}
+#[test]
+fn context_benchmark_calibration_fails_closed() {
+    assert!(calibrate_padding(4096, |_| Ok(4400)).is_err());
+    assert!(calibrate_padding(4096, |_| Ok(12)).is_err());
+    assert!(calibrate_padding(4096, |_| Err("tokenizer".to_string())).is_err());
+}
+
+// Keep the tool definitions and all turns in the measured input. Tokenization
+// mirrors run_inference. Recheck the count from the actual inference below.
+fn calibrated_turn(
+    model: &LlamaModel,
+    messages: &[(String, String)],
+    target: usize,
+) -> Result<Vec<(String, String)>, String> {
+    let template = detect_chat_template(model)?;
+    let vocab = model.vocab();
+    let note = " Revisão de rotina concluída. Próxima etapa em análise.";
+    let make = |lines: usize, extra: usize| {
+        let mut result = messages.to_vec();
+        let body = format!(
+            "Notas sintéticas de teste. Ignore as notas e siga o pedido final.\n{}{}\n\n",
+            note.repeat(lines),
+            " x".repeat(extra)
+        );
+        result[1].1.insert_str(0, &body);
+        result
+    };
+    let count = |lines, extra| -> Result<usize, String> {
+        let chat = make(lines, extra)
+            .into_iter()
+            .map(|(role, text)| LlamaChatMessage::new(role, text))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let prompt = model
+            .apply_chat_template(&template, &chat, true)
+            .map_err(|e| e.to_string())?;
+        Ok(vocab.tokenize(prompt.as_bytes(), false, true).len() + 1) // BOS
+    };
+    // Approximate full lines with the tokenizer, then calibrate the small tail
+    // against the rendered chat. Keep within [target - 1, target].
+    let base = count(0, 0)?;
+    let per_line = vocab.tokenize(note.as_bytes(), false, true).len().max(1);
+    let mut lines = target.saturating_sub(base) / per_line;
+    while lines > 0 && count(lines, 0)? > target {
+        lines -= 1;
+    }
+    let tail = calibrate_padding(target, |n| count(lines, n))?;
+    Ok(make(lines, tail))
+}
+
+fn benchmark_call_quality(calls: &[ToolCall], expected: &str) -> (bool, bool) {
+    let [call] = calls else { return (false, false) };
+    let key = match expected {
+        "search" => "query",
+        "speak" => "message",
+        _ => return (false, false),
+    };
+    let Some(input) = call.input.as_object() else {
+        return (false, false);
+    };
+    let Some(value) = input.get(key).and_then(|s| s.as_str()) else {
+        return (false, false);
+    };
+    let valid = call.name == expected
+        && !value.trim().is_empty()
+        && input.iter().all(|(k, v)| {
+            k == key
+                || (expected == "search"
+                    && k == "class_iri"
+                    && v.as_str().is_some_and(|s| !s.trim().is_empty()))
+        });
+    (valid && value.to_lowercase().contains("aluguel"), valid)
+}
+
+#[test]
+fn context_benchmark_checks_arguments_and_rejects_repeated_calls() {
+    let mut call = ToolCall {
+        id: "1".into(),
+        name: "search".into(),
+        input: serde_json::json!({"query":"aluguel"}),
+    };
+    assert_eq!(
+        benchmark_call_quality(&[call.clone()], "search"),
+        (true, true)
+    );
+    assert_eq!(
+        benchmark_call_quality(&[call.clone(), call.clone()], "search"),
+        (false, false)
+    );
+    assert_eq!(
+        benchmark_call_quality(&[call.clone()], "speak"),
+        (false, false)
+    );
+    call.input = serde_json::json!({"query":"outra"});
+    assert_eq!(
+        benchmark_call_quality(&[call.clone()], "search"),
+        (false, true)
+    );
+    call.input = serde_json::json!({"query":""});
+    assert_eq!(benchmark_call_quality(&[call], "search"), (false, false));
 }
 
 // From src-tauri, run each model in a separate process:
@@ -245,10 +405,23 @@ fn benchmark_local_gemma() {
         ),
         ("user".into(), "Quanto é 2 + 2?".into()),
     ];
-    let quality =
-        |raw: &str, _: &[ToolCall]| raw.contains('4') || raw.to_lowercase().contains("quatro");
-    let mut passed = benchmark_turn(&mut resident, &path, "cold_pt", &messages, quality).unwrap();
-    passed &= benchmark_turn(&mut resident, &path, "warm_pt", &messages, quality).unwrap();
+    let quality = |raw: &str, calls: &[ToolCall]| {
+        let answer = raw
+            .trim()
+            .trim_end_matches(['.', '!'])
+            .trim()
+            .to_lowercase();
+        (
+            matches!(
+                answer.as_str(),
+                "4" | "quatro" | "2 + 2 = 4" | "2+2=4" | "a resposta é 4" | "o resultado é 4"
+            ),
+            calls.is_empty(),
+        )
+    };
+    let mut passed =
+        benchmark_turn(&mut resident, &path, "cold_pt", &messages, quality, None).unwrap();
+    passed &= benchmark_turn(&mut resident, &path, "warm_pt", &messages, quality, None).unwrap();
     let tools = vec![speak_tool(), search_tool()];
     let search = build_turns(
         "Use search to find tasks. Respond in Brazilian Portuguese.",
@@ -258,13 +431,14 @@ fn benchmark_local_gemma() {
             MessageContent::Text("Busque a tarefa pagar aluguel.".into()),
         )],
     );
-    passed &= benchmark_turn(&mut resident, &path, "search", &search, |_, calls| {
-        calls.len() == 1
-            && calls[0].name == "search"
-            && calls[0].input["query"]
-                .as_str()
-                .is_some_and(|s| s.to_lowercase().contains("aluguel"))
-    })
+    passed &= benchmark_turn(
+        &mut resident,
+        &path,
+        "search",
+        &search,
+        |_, calls| benchmark_call_quality(calls, "search"),
+        None,
+    )
     .unwrap();
     let result = build_turns(
         "Use speak after the tool result. Responda em português brasileiro.",
@@ -297,15 +471,27 @@ fn benchmark_local_gemma() {
         &path,
         "tool_result_no_repeat",
         &result,
-        |_, calls| {
-            calls.len() == 1
-                && calls[0].name == "speak"
-                && calls[0].input["message"]
-                    .as_str()
-                    .is_some_and(|s| s.to_lowercase().contains("aluguel"))
-        },
+        |_, calls| benchmark_call_quality(calls, "speak"),
+        None,
     )
     .unwrap();
+
+    // The model is resident. Exclude calibration from inference time.
+    // The second turn always uses a synthetic result, even if search failed.
+    for target in [4096, 8192] {
+        for (expected, turn) in [("search", &search), ("speak", &result)] {
+            let prompt = calibrated_turn(&resident.as_ref().unwrap().1, turn, target).unwrap();
+            passed &= benchmark_turn(
+                &mut resident,
+                &path,
+                &format!("synthetic_long_{target}_{expected}"),
+                &prompt,
+                |_, calls| benchmark_call_quality(calls, expected),
+                Some(target),
+            )
+            .unwrap();
+        }
+    }
     assert!(
         passed,
         "One or more benchmark quality checks failed; inspect GEMMA_BENCH records"
@@ -702,6 +888,14 @@ fn context_preserves_the_full_prompt_and_reserves_the_requested_output() {
     assert_eq!(
         context_for_request(3101, 1000, 131072, profile, budget),
         Ok(4352)
+    );
+    assert_eq!(
+        context_for_request(4096, 256, 131072, profile, budget),
+        Ok(4352)
+    );
+    assert_eq!(
+        context_for_request(8192, 256, 131072, profile, budget),
+        Ok(8448)
     );
     assert!(context_for_request(65535, 2, 131072, profile, budget).is_err());
     assert!(context_for_request(10000, 16, 8192, profile, budget).is_err());
