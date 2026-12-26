@@ -13544,7 +13544,7 @@ mod tests {
             let i = 20 - index;
             let count = [1, 3, 12, 40, 100][i % 5];
             assert_eq!(item["iri"], format!("test:conversation-{i:02}"));
-            assert_eq!(item["importedMessageCount"], count);
+            assert!(item["importedMessageCount"].is_null());
             assert_eq!(item["latestMessage"]["preview"], format!("Synthetic {}", count - 1));
             assert_eq!(item["latestMessage"]["senderLabel"], "Synthetic sender");
         }
@@ -13559,6 +13559,10 @@ mod tests {
         ).unwrap();
         unsafe { rusqlite::ffi::sqlite3_progress_handler(conn.handle(), 0, None, std::ptr::null_mut()); }
         eprintln!("HUB_FANOUT latest parents={} returned={} counted={} progress_callbacks_1000_vm_steps={}", pages.len(), pages.iter().map(|p| p.items.len()).sum::<usize>(), pages.iter().map(|p| p.total_count).sum::<usize>(), steps.get());
+        for page in &pages {
+            let i: usize = page.parent_iri.strip_prefix("test:conversation-").unwrap().parse().unwrap();
+            assert_eq!(page.total_count, [1, 3, 12, 40, 100][i % 5]);
+        }
         let messages = pages.iter().flat_map(|p| p.items.iter().map(|m| m.related_entity_iri.clone())).collect::<Vec<_>>();
         steps.set(0);
         unsafe { rusqlite::ffi::sqlite3_progress_handler(conn.handle(), 1000, Some(progress), &steps as *const _ as *mut _); }
