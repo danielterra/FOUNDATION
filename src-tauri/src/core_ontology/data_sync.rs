@@ -1312,6 +1312,19 @@ pub(crate) fn list_eligible_raw_iris(
     now: chrono::DateTime<chrono::Utc>,
     attempted: &std::collections::HashSet<String>,
 ) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+    list_eligible_raw_iris_for_raws(conn, source, limit, now, attempted, None)
+}
+
+/// Select eligible RAWs for one explicit input set. `None` retains the normal
+/// source-wide DataSync behavior; a set restricts selection before the limit.
+pub(crate) fn list_eligible_raw_iris_for_raws(
+    conn: &Connection,
+    source: &str,
+    limit: usize,
+    now: chrono::DateTime<chrono::Utc>,
+    attempted: &std::collections::HashSet<String>,
+    allowed_raw_iris: Option<&std::collections::HashSet<String>>,
+) -> Result<(Vec<String>, Vec<(String, String)>), String> {
     if limit == 0 { return Ok((Vec::new(), Vec::new())); }
     let mut snapshot = None;
     let mut cursor = None;
@@ -1323,6 +1336,7 @@ pub(crate) fn list_eligible_raw_iris(
         ).map_err(|e| e.to_string())?;
         snapshot = Some(page.snapshot_tx);
         for item in &page.items {
+            if allowed_raw_iris.is_some_and(|allowed| !allowed.contains(&item.iri)) { continue; }
             if attempted.contains(&item.iri) { continue; }
             if optional_iri(conn, &item.iri, STATUS_PREDICATE)?.as_deref() != Some(STATUS_PENDING)
                 || optional_iri(conn, &item.iri, SOURCE_PREDICATE)?.as_deref() != Some(source) { continue; }
@@ -1350,6 +1364,16 @@ pub(crate) fn next_raw_retry_at(
     conn: &Connection, source: &str, now: chrono::DateTime<chrono::Utc>,
     attempted: &std::collections::HashSet<String>,
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
+    next_raw_retry_at_for_raws(conn, source, now, attempted, None)
+}
+
+pub(crate) fn next_raw_retry_at_for_raws(
+    conn: &Connection,
+    source: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    attempted: &std::collections::HashSet<String>,
+    allowed_raw_iris: Option<&std::collections::HashSet<String>>,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
     let mut snapshot = None;
     let mut cursor = None;
     let mut earliest = None;
@@ -1359,6 +1383,7 @@ pub(crate) fn next_raw_retry_at(
         ).map_err(|e| e.to_string())?;
         snapshot = Some(page.snapshot_tx);
         for item in &page.items {
+            if allowed_raw_iris.is_some_and(|allowed| !allowed.contains(&item.iri)) { continue; }
             if optional_iri(conn, &item.iri, STATUS_PREDICATE)?.as_deref() != Some(STATUS_PENDING)
                 || optional_iri(conn, &item.iri, SOURCE_PREDICATE)?.as_deref() != Some(source) { continue; }
             let reason = optional_literal(conn, &item.iri, "foundation:transformError")?;

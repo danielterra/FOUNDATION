@@ -42504,7 +42504,7 @@ mod tests {
             .is_complete());
     }
 
-    fn fixture_executor(path: &std::path::Path) -> DbExecutor {
+    pub(super) fn fixture_executor(path: &std::path::Path) -> DbExecutor {
         let mut conn = foundation_core::eavto::initialize_db(path)
             .expect("initialize isolated ontology database");
         foundation_core::owl::seed_icon_library(&mut conn);
@@ -44878,6 +44878,11 @@ mod tests {
             competing_write_p95.as_secs_f64() * 1000.0,
         );
     }
+}
+
+#[cfg(test)]
+pub(crate) fn synthetic_whatsapp_executor(path: &std::path::Path) -> DbExecutor {
+    tests::fixture_executor(path)
 }
 
 #[cfg(test)]

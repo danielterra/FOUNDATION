@@ -790,6 +790,18 @@ impl TransformRunGate {
         }
     }
 
+    /// Acquire without dirtying an active source run. Conversation-scoped
+    /// callers wait for the source gate so their RAW allowlist is not widened.
+    fn try_request(&self, data_source_iri: &str) -> bool {
+        let mut active = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if active.contains_key(data_source_iri) {
+            false
+        } else {
+            active.insert(data_source_iri.to_string(), false);
+            true
+        }
+    }
+
     /// Returns true when an event arrived during the run and one coalesced
     /// follow-up is required; false releases the source gate.
     fn finish_run(&self, data_source_iri: &str) -> bool {
@@ -853,6 +865,23 @@ fn schedule_datasync_retry(app: AppHandle, source: String, delay: std::time::Dur
     timers.insert(source, (deadline, generation, handle));
 }
 
+fn schedule_transform_retry(
+    app: AppHandle,
+    source: String,
+    target_raws: Option<Vec<String>>,
+    delay: std::time::Duration,
+) {
+    if let Some(raws) = target_raws {
+        if raws.is_empty() { return; }
+        tokio::spawn(async move {
+            tokio::time::sleep(delay.max(std::time::Duration::from_secs(1))).await;
+            let _ = trigger_transform_automation_for_raws(&app, &source, raws).await;
+        });
+    } else {
+        schedule_datasync_retry(app, source, delay);
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn retry_timer_generation_never_removes_a_replacement() {
@@ -873,6 +902,22 @@ fn trigger_transform_automation<'a>(
     app: &'a AppHandle,
     ds_iri: &'a str,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>> {
+    trigger_transform_automation_inner(app, ds_iri, None)
+}
+
+pub(crate) fn trigger_transform_automation_for_raws<'a>(
+    app: &'a AppHandle,
+    ds_iri: &'a str,
+    raw_iris: Vec<String>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>> {
+    trigger_transform_automation_inner(app, ds_iri, Some(raw_iris))
+}
+
+fn trigger_transform_automation_inner<'a>(
+    app: &'a AppHandle,
+    ds_iri: &'a str,
+    target_raws: Option<Vec<String>>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>> {
     Box::pin(async move {
     let executor = app.state::<crate::owl::DbExecutor>();
     let ds_iri_clone = ds_iri.to_string();
@@ -886,13 +931,20 @@ fn trigger_transform_automation<'a>(
         .flatten()?;
 
     let active_transforms = ACTIVE_TRANSFORMS.get_or_init(TransformRunGate::default);
-    if !active_transforms.request(ds_iri) {
+    if target_raws.as_ref().is_some_and(Vec::is_empty) { return None; }
+    if target_raws.is_none() && !active_transforms.request(ds_iri) {
         return Some("coalesced".to_string());
     }
 
     let app_clone = app.clone();
     let source_key = ds_iri.to_string();
+    let target_raw_set = target_raws.as_ref().map(|raws| raws.iter().cloned().collect::<std::collections::HashSet<_>>());
     tauri::async_runtime::spawn(async move {
+        if target_raws.is_some() {
+            while !active_transforms.try_request(&source_key) {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
         // Each invocation receives exactly one eligible RAW; keep the source
         // gate for the entire pass and coalesce events arriving during it.
         let mut attempted = std::collections::HashSet::new();
@@ -900,9 +952,11 @@ fn trigger_transform_automation<'a>(
             let executor = app_clone.state::<crate::owl::DbExecutor>();
             let source = source_key.clone();
             let previously_attempted = attempted.clone();
+            let allowed_raw_iris = target_raw_set.clone();
             let (items, invalid_deadlines) = match executor.read(move |conn| {
-                crate::core_ontology::data_sync::list_eligible_raw_iris(
+                crate::core_ontology::data_sync::list_eligible_raw_iris_for_raws(
                     conn, &source, 100, chrono::Utc::now(), &previously_attempted,
+                    allowed_raw_iris.as_ref(),
                 )
             }).await {
                 Ok(items) => items,
@@ -910,7 +964,7 @@ fn trigger_transform_automation<'a>(
                     crate::commands::log_backend("error", &format!("[datasync] DataSource {source_key}: cannot select eligible RAW records: {error}"));
                     let dirty = active_transforms.release(&source_key);
                     // Preserve a coalesced arrival; otherwise retry the read failure later.
-                    schedule_datasync_retry(app_clone.clone(), source_key.clone(), std::time::Duration::from_secs(if dirty { 1 } else { 60 }));
+                    schedule_transform_retry(app_clone.clone(), source_key.clone(), target_raws.clone(), std::time::Duration::from_secs(if dirty { 1 } else { 60 }));
                     return;
                 }
             };
@@ -918,12 +972,12 @@ fn trigger_transform_automation<'a>(
                 let _invalid_guard = match crate::process_automation::executor::try_acquire_datasync_raw_guard(&invalid_raw) {
                     Ok(Some(guard)) => guard,
                     Ok(None) => {
-                        schedule_datasync_retry(app_clone.clone(), source_key.clone(), std::time::Duration::from_secs(1));
+                        schedule_transform_retry(app_clone.clone(), source_key.clone(), target_raws.clone(), std::time::Duration::from_secs(1));
                         continue;
                     }
                     Err(error) => {
                         crate::commands::log_backend("error", &format!("[datasync] RAW {invalid_raw}: gate unavailable: {error}"));
-                        schedule_datasync_retry(app_clone.clone(), source_key.clone(), std::time::Duration::from_secs(60));
+                        schedule_transform_retry(app_clone.clone(), source_key.clone(), target_raws.clone(), std::time::Duration::from_secs(60));
                         continue;
                     }
                 };
@@ -938,30 +992,43 @@ fn trigger_transform_automation<'a>(
                 }).await;
                 if let Err(error) = result {
                     crate::commands::log_backend("error", &format!("[datasync] RAW {raw_for_log}: cannot record invalid retry deadline: {error}"));
-                    schedule_datasync_retry(app_clone.clone(), source_key.clone(), std::time::Duration::from_secs(60));
+                    schedule_transform_retry(app_clone.clone(), source_key.clone(), target_raws.clone(), std::time::Duration::from_secs(60));
                 }
             }
             if items.is_empty() {
-                if active_transforms.finish_run(&source_key) { attempted.clear(); continue; }
+                if active_transforms.finish_run(&source_key) {
+                    if target_raws.is_some() {
+                        active_transforms.release(&source_key);
+                        let _ = trigger_transform_automation(&app_clone, &source_key).await;
+                        return;
+                    }
+                    attempted.clear();
+                    continue;
+                }
                 let executor = app_clone.state::<crate::owl::DbExecutor>();
                 let source = source_key.clone();
                 let attempted_for_deadlines = attempted.clone();
+                let allowed_raw_iris = target_raw_set.clone();
                 match executor.read(move |conn| {
-                    crate::core_ontology::data_sync::next_raw_retry_at(conn, &source, chrono::Utc::now(), &attempted_for_deadlines)
+                    crate::core_ontology::data_sync::next_raw_retry_at_for_raws(
+                        conn, &source, chrono::Utc::now(), &attempted_for_deadlines,
+                        allowed_raw_iris.as_ref(),
+                    )
                 }).await {
                     Ok(Some(deadline)) => {
                         let delay = (deadline - chrono::Utc::now()).to_std().unwrap_or_default();
-                        schedule_datasync_retry(app_clone.clone(), source_key.clone(), delay);
+                        schedule_transform_retry(app_clone.clone(), source_key.clone(), target_raws.clone(), delay);
                     }
                     Ok(None) if !attempted.is_empty() => {
-                        schedule_datasync_retry(app_clone.clone(), source_key.clone(), std::time::Duration::from_secs(60));
+                        schedule_transform_retry(app_clone.clone(), source_key.clone(), target_raws.clone(), std::time::Duration::from_secs(60));
                     }
                     Ok(None) => {},
                     Err(error) => {
                         crate::commands::log_backend("error", &format!("[datasync] retry deadline lookup failed: {error}"));
-                        schedule_datasync_retry(app_clone.clone(), source_key.clone(), std::time::Duration::from_secs(60));
+                        schedule_transform_retry(app_clone.clone(), source_key.clone(), target_raws.clone(), std::time::Duration::from_secs(60));
                     }
                 }
+                if target_raws.is_some() { return; }
                 return;
             }
             for raw_iri in items {
@@ -1001,7 +1068,7 @@ fn trigger_transform_automation<'a>(
                 // mutate an item whose transformation was already in progress,
                 // even if its owner releases the gate before this task resumes.
                 if result.error.as_deref() == Some(crate::process_automation::executor::DATASYNC_RAW_BUSY_ERROR) {
-                    schedule_datasync_retry(app_clone.clone(), source_key.clone(), std::time::Duration::from_secs(30));
+                    schedule_transform_retry(app_clone.clone(), source_key.clone(), target_raws.clone(), std::time::Duration::from_secs(30));
                     continue;
                 }
                 // Reacquire the same per-RAW gate before inspecting or changing
@@ -1009,12 +1076,12 @@ fn trigger_transform_automation<'a>(
                 let _outcome_guard = match crate::process_automation::executor::try_acquire_datasync_raw_guard(&raw_iri) {
                     Ok(Some(guard)) => guard,
                     Ok(None) => {
-                        schedule_datasync_retry(app_clone.clone(), source_key.clone(), std::time::Duration::from_secs(30));
+                        schedule_transform_retry(app_clone.clone(), source_key.clone(), target_raws.clone(), std::time::Duration::from_secs(30));
                         continue;
                     }
                     Err(error) => {
                         crate::commands::log_backend("error", &format!("[datasync] RAW {raw_iri}: gate unavailable: {error}"));
-                        schedule_datasync_retry(app_clone.clone(), source_key.clone(), std::time::Duration::from_secs(60));
+                        schedule_transform_retry(app_clone.clone(), source_key.clone(), target_raws.clone(), std::time::Duration::from_secs(60));
                         continue;
                     }
                 };
@@ -1068,7 +1135,7 @@ fn trigger_transform_automation<'a>(
                 }).await;
                 if let Err(error) = outcome {
                     crate::commands::log_backend("error", &format!("[datasync] RAW {raw_iri}: outcome check failed: {error}"));
-                    schedule_datasync_retry(app_clone.clone(), source_key.clone(), std::time::Duration::from_secs(60));
+                    schedule_transform_retry(app_clone.clone(), source_key.clone(), target_raws.clone(), std::time::Duration::from_secs(60));
                 }
             }
         }
@@ -4653,6 +4720,30 @@ mod multi_entity_transform_tests {
             &conn, source, 100, chrono::Utc::now(), &std::collections::HashSet::new()
         ).unwrap().0;
         assert!(after.is_empty(), "deferred waits for deadline and unsupported is excluded");
+    }
+
+    #[test]
+    fn explicit_raw_selection_leaves_other_conversation_raw_pending() {
+        let (mut conn, source, selected) = setup();
+        let other_conversation = "test:raw-other-conversation";
+        add_source_raw(&mut conn, source, other_conversation);
+        let allowed = std::collections::HashSet::from([selected.to_string()]);
+        let (items, invalid) = crate::core_ontology::data_sync::list_eligible_raw_iris_for_raws(
+            &conn,
+            source,
+            100,
+            chrono::Utc::now(),
+            &std::collections::HashSet::new(),
+            Some(&allowed),
+        ).unwrap();
+        assert!(invalid.is_empty());
+        assert_eq!(items, vec![selected.to_string()]);
+        crate::core_ontology::data_sync::mark_raw_transformed(&mut conn, selected, &[]).unwrap();
+        assert_eq!(
+            crate::core_ontology::data_sync::inspect_raw_record(&conn, other_conversation)
+                .unwrap().transform_status.as_deref(),
+            Some(crate::core_ontology::data_sync::STATUS_PENDING),
+        );
     }
 
     #[test]
