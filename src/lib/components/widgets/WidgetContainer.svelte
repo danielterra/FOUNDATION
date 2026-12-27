@@ -29,6 +29,7 @@
     minHeight,
     heightMode = 'content',
     naturalSize = false,
+    compactHeader = false,
     footer,
     scrollBody = true,
     children,
@@ -55,6 +56,7 @@
     minHeight?: number
     heightMode?: 'content' | 'fixed-max'
     naturalSize?: boolean
+    compactHeader?: boolean
     footer?: Snippet
     scrollBody?: boolean
     children?: Snippet
@@ -145,7 +147,7 @@
   }
 </script>
 
-<div bind:this={widgetRoot} class="widget" class:natural-size={naturalSize} class:minimized={windowState === 'minimized'} class:fill-content={minHeight !== undefined} class:fixed-max-height={heightMode === 'fixed-max'} class:transcript-layout={!scrollBody} style:min-height={minHeight ? `min(${minHeight}px, var(--size-widget-max-height))` : null}>
+<div bind:this={widgetRoot} class="widget" class:natural-size={naturalSize} class:compact-header={compactHeader} class:minimized={windowState === 'minimized'} class:fill-content={minHeight !== undefined} class:fixed-max-height={heightMode === 'fixed-max'} class:transcript-layout={!scrollBody} style:min-height={minHeight ? `min(${minHeight}px, var(--size-widget-max-height))` : null}>
   <div class="widget-header">
     <div class="header-top">
       {#if headerLeading || (canClose && closePlacement === 'start')}
@@ -249,6 +251,39 @@
     border-radius: 0;
     overflow: visible;
     box-shadow: none;
+  }
+
+  .widget.compact-header { container-type: inline-size; }
+
+  @container (max-width: 420px) {
+    .widget.compact-header > .widget-header {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .widget.compact-header .header-top { display: contents; }
+    .widget.compact-header .header-left {
+      grid-row: 1;
+      justify-content: center;
+      width: 100%;
+      padding: var(--spacing-widget-header-block) var(--spacing-widget-header-inline) 0;
+      box-sizing: border-box;
+    }
+    .widget.compact-header .header-title-block { align-items: center; }
+    .widget.compact-header .header-title { text-align: center; }
+    .widget.compact-header .header-extra { display: none; }
+    .widget.compact-header .header-actions {
+      grid-row: 2;
+      justify-content: center;
+      padding: var(--spacing-inline-tight) var(--spacing-widget-header-inline) 0;
+      margin: 0;
+      border: 0;
+    }
+    .widget.compact-header .header-controls {
+      grid-row: 3;
+      justify-content: center;
+      padding: 0 var(--spacing-widget-header-inline) var(--spacing-inline-tight);
+    }
   }
 
   .widget.natural-size { max-height: none; }

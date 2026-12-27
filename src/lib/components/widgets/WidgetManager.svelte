@@ -1469,9 +1469,11 @@
     in:fly={{ x: -viewportWidth, duration: reducedMotion ? 0 : WIDGET_FLY_DURATION, opacity: 1, easing: cubicOut }}
     out:fly={{ x: -viewportWidth, duration: reducedMotion ? 0 : WIDGET_FLY_DURATION, opacity: 1, easing: cubicIn }}
   >
-    <button class="group-widget-action" type="button" aria-label="Agrupar widget" title="Agrupar widget" onclick={(event) => { event.stopPropagation(); openGroupDialog(widget.id); }}>
-      <span class="material-symbols-outlined" aria-hidden="true">group_work</span>
-    </button>
+    {#if widget.widget_type !== 'workflow_execution'}
+      <button class="group-widget-action" type="button" aria-label="Agrupar widget" title="Agrupar widget" onclick={(event) => { event.stopPropagation(); openGroupDialog(widget.id); }}>
+        <span class="material-symbols-outlined" aria-hidden="true">group_work</span>
+      </button>
+    {/if}
     {#if widget.widget_type === 'relationship_diagram'}
       <WidgetContainer naturalSize title={widget.title} icon="account_tree" entityId={widget.entity_id} canCopyId={false} closePlacement="start" windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)}>
         <RelationshipDiagram architecture={widget.architecture} title={widget.title} />

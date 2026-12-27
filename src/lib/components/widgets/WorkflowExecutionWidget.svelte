@@ -152,6 +152,7 @@
 <WidgetContainer
   icon="play_circle"
   title={detail?.processLabel ?? 'Execution'}
+  compactHeader
   {windowState}
   {onWindowStateChange}
   onClose={closeWidget}
