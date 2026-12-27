@@ -393,8 +393,8 @@ pub(crate) fn assert_objective_sequence(mut render: impl FnMut(GenerateRequest) 
         let payload = render(request);
         assert_eq!(payload.matches(INDEX_START.trim()).count(), 1);
         assert!(!payload.contains(SCOPE_REF));
-        for value in *expected { assert!(payload.contains(value), "missing {value}"); }
-        for value in *forbidden { assert!(!payload.contains(value), "cross-scope {value}"); }
+        for &value in *expected { assert!(payload.contains(value), "missing {value}"); }
+        for &value in *forbidden { assert!(!payload.contains(value), "cross-scope {value}"); }
         assert_eq!(payload.matches("shared-AB").count(), usize::from(ids.len() == 2));
         assert!(payload.contains("fresh result"));
         prefixes.push(payload.split(INDEX_START.trim()).next().unwrap().to_owned());
