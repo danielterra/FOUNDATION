@@ -77,7 +77,7 @@ mod tests {
         ]);
         prepare(&mut req, &["A".into()], "active", "agent").unwrap();
         assert_eq!(req.messages.len(), 3);
-        assert!(serde_json::to_string(&req.messages)
+        assert!(serde_json::to_string(&message_view(&req.messages))
             .unwrap()
             .contains("current"));
     }
