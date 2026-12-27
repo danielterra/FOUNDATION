@@ -4,6 +4,7 @@
 	import { createEntitySubscription } from '#lib/realtime/subscriptions';
 	import { chatPhaseStatusLabel } from '#lib/chatStatusPresentation.js';
 	import { pendingToolMessageIris, mergeRefreshedToolMessages } from '#lib/chatToolResultRefresh.js';
+	import { applyChatMessageEvent, removeMatchingOptimisticUserMessage } from '#lib/chatMessageEvents.js';
 	import { openEntity } from '#lib/blackboard';
 	import { marked } from 'marked';
 	import ChatAttachmentPreview from './ChatAttachmentPreview.svelte';
@@ -74,7 +75,10 @@
 		};
 	});
 
-	let visibleMessages = $derived(streamingMessage ? [...messages, streamingMessage] : messages);
+	let visibleMessages = $derived([
+		...messages.filter(message => message !== null && typeof message === 'object'),
+		...(streamingMessage ? [streamingMessage] : [])
+	]);
 
 	// Non-reactive buffers: chunks accumulate here from Tauri callbacks,
 	// then are flushed into $state in a single setTimeout tick to avoid
@@ -157,56 +161,63 @@
 	// and for updates to messages already in the displayed set (via exact IRI subscription).
 	// Falls back to full reload only for question-type messages that need the full tool_results map.
 	const conversationSub = createEntitySubscription(async (event) => {
-		if (!activeConversationIri) return;
+		const eventConversationIri = activeConversationIri;
+		if (!eventConversationIri) return;
 
 		if (event.type === 'joined-set') {
 			// A new message arrived for the active conversation.
 			if (
 				event.classIri !== 'foundation:AIConversationMessage' ||
-				event.objectValue !== activeConversationIri
+				event.objectValue !== eventConversationIri
 			) return;
 
 			const newIri = event.entityId;
 			// Skip if we already have it (idempotent).
-			if (messages.some(m => m.iri === newIri)) return;
+			if (messages.some(m => m?.iri === newIri)) return;
 
 			// Capture version before any await so a concurrent conversation switch
 			// can be detected; results from a stale conversation are discarded.
 			const joinedSetVersion = loadMessagesVersion;
-			const unit = await invoke('chat__get_message_by_iri', { messageIri: newIri }).catch(() => null);
-			if (loadMessagesVersion !== joinedSetVersion) return;
-			if (!unit) {
+			let previousLastMessage;
+			const outcome = await applyChatMessageEvent({
+				event,
+				conversationIri: eventConversationIri,
+				version: joinedSetVersion,
+				getConversationIri: () => activeConversationIri,
+				getVersion: () => loadMessagesVersion,
+				getMessages: () => messages,
+				setMessages: (next) => { messages = next; },
+				fetchMessage: (iri) => invoke('chat__get_message_by_iri', { messageIri: iri }).catch(() => null),
+				prepareCreate: (current, unit) => {
+					const base = removeMatchingOptimisticUserMessage(current, unit);
+					previousLastMessage = base.at(-1);
+					return base;
+				},
+			});
+			if (outcome === 'stale') return;
+			if (outcome === 'missing') {
 				// question or pure tool_result — reload the full set once to resolve the answer.
 				const version = ++loadMessagesVersion;
 				const result = await invoke('chat__get_recent_messages', {
 					limit: messageLimit,
-					conversationId: activeConversationIri
+					conversationId: eventConversationIri
 				}).catch(() => null);
-				if (!result || version !== loadMessagesVersion) return;
+				if (!result || version !== loadMessagesVersion || activeConversationIri !== eventConversationIri) return;
 				clearStreaming();
 				hasMoreMessages = result.messages.length === messageLimit;
 				messages = result.messages;
-			} else {
-				// The persisted user message replaces the optimistic placeholder added on
-				// send: the placeholder carries no real IRI, so the join-set idempotency
-				// check above cannot dedupe it — drop it before appending the real unit.
-				let base = messages;
-				if (unit.type === 'user') {
-					const optIdx = base.findIndex(m => m.iri?.startsWith('optimistic_') && m.text === unit.text);
-					if (optIdx !== -1) base = [...base.slice(0, optIdx), ...base.slice(optIdx + 1)];
-				}
-				const lastCurrent = base.at(-1);
-				const hasNewAssistantText = unit.type === 'text' && !!unit.text && unit.iri !== lastCurrent?.iri;
-				const hasNewToolUse = unit.type === 'tool_use' && unit.iri !== lastCurrent?.iri;
+			} else if (outcome === 'applied') {
+				const unit = messages.find(m => m?.iri === newIri);
+				const hasNewAssistantText = unit?.type === 'text' && !!unit.text && unit.iri !== previousLastMessage?.iri;
+				const hasNewToolUse = unit?.type === 'tool_use' && unit.iri !== previousLastMessage?.iri;
 				if (!streamingSpeak || hasNewAssistantText || hasNewToolUse) {
 					clearStreaming();
 				}
-				messages = [...base, unit];
-				if (unit.type === 'tool_use') void requestToolRefresh?.();
+				if (unit?.type === 'tool_use') void requestToolRefresh?.();
 				// Add new message IRI to subscription so future updates to it are received.
 				conversationSub.setIris([
-					activeConversationIri,
-					...messages.map(m => m.iri).filter(Boolean)
+					eventConversationIri,
+					...messages.map(m => m?.iri).filter(Boolean)
 				]);
 			}
 			scrollToBottom(false);
@@ -215,15 +226,18 @@
 
 		if (event.type === 'updated') {
 			// A message already in the displayed set was mutated — refetch only that unit.
-			const msgIndex = messages.findIndex(m => m.iri === event.entityId);
-			if (msgIndex === -1) return;
-
-			const unit = await invoke('chat__get_message_by_iri', { messageIri: event.entityId }).catch(() => null);
-			if (!unit) return;
-
-			const updated = [...messages];
-			updated[msgIndex] = unit;
-			messages = updated;
+			if (!messages.some(message => message?.iri === event.entityId)) return;
+			const version = loadMessagesVersion;
+			await applyChatMessageEvent({
+				event,
+				conversationIri: eventConversationIri,
+				version,
+				getConversationIri: () => activeConversationIri,
+				getVersion: () => loadMessagesVersion,
+				getMessages: () => messages,
+				setMessages: (next) => { messages = next; },
+				fetchMessage: (iri) => invoke('chat__get_message_by_iri', { messageIri: iri }).catch(() => null),
+			});
 			return;
 		}
 	});
@@ -485,7 +499,7 @@
 			const snapTx = await invoke('chat__get_conversation_snapshot_tx', {
 				conversationId: convIri,
 			}).catch(() => 0);
-			if (version !== loadMessagesVersion) return;
+			if (version !== loadMessagesVersion || activeConversationIri !== convIri) return;
 			hasMoreMessages = result.messages.length === messageLimit;
 			messages = result.messages;
 			snapshotTx = /** @type {number} */ (snapTx);
