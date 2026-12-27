@@ -22,7 +22,7 @@ use crate::commands::chat_storage::{
 use crate::owl::DbExecutor;
 use tauri::Emitter;
 
-const MAX_TOOL_LOOPS: usize = 20;
+const MAX_TOOL_LOOPS: usize = 200;
 
 /// Context injected only on the first API call of a new user turn.
 /// During recovery loops this is None — history already contains everything.
