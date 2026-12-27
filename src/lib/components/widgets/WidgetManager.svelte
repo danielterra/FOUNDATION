@@ -953,8 +953,8 @@
       event.preventDefault();
       const deltaX = wheelDeltaInPixels(event.deltaX, event.deltaMode, target);
       const deltaY = wheelDeltaInPixels(event.deltaY, event.deltaMode, target);
-      if (deltaX !== 0) camera = { ...camera, x: camera.x - deltaX };
       if (deltaY !== 0) scrollWidgetRegions(target, deltaY);
+      else if (deltaX !== 0) camera = { ...camera, x: camera.x - deltaX };
       return;
     }
     event.preventDefault();
