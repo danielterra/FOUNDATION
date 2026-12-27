@@ -50,7 +50,7 @@ mod tests {
             "agent",
         )
         .unwrap();
-        let first = serde_json::to_string(&req.messages).unwrap();
+        let first = serde_json::to_string(&message_view(&req.messages)).unwrap();
         prepare(
             &mut req,
             &["A".into(), "B".into()],
@@ -58,10 +58,10 @@ mod tests {
             "agent",
         )
         .unwrap();
-        assert_eq!(first, serde_json::to_string(&req.messages).unwrap());
+        assert_eq!(first, serde_json::to_string(&message_view(&req.messages)).unwrap());
         assert_eq!(first.matches("A active; B active").count(), 1);
         assert_eq!(req.messages.len(), 3);
-        assert!(serde_json::to_string(&req.messages[0])
+        assert!(serde_json::to_string(&message_view(&req.messages[..1]))
             .unwrap()
             .contains("request"));
     }
@@ -114,7 +114,7 @@ mod tests {
             "agent",
         )
         .unwrap();
-        let first = serde_json::to_string(&req.messages).unwrap();
+        let first = serde_json::to_string(&message_view(&req.messages)).unwrap();
         let scope = cache_scope(&req.messages).unwrap().1.to_owned();
         prepare(
             &mut req,
@@ -123,7 +123,7 @@ mod tests {
             "agent",
         )
         .unwrap();
-        assert_eq!(first, serde_json::to_string(&req.messages).unwrap());
+        assert_eq!(first, serde_json::to_string(&message_view(&req.messages)).unwrap());
         assert_eq!(scope, cache_scope(&req.messages).unwrap().1);
         assert!(first.contains("selectedObjectiveIds"));
         assert!(first.contains("activeObjectives"));
@@ -167,6 +167,12 @@ fn is_request(message: &ChatMessage) -> bool {
         }
 }
 
+// ChatMessage uses a flattened untagged content enum. Serialize the
+// provider-visible fields explicitly for estimates, without private metadata.
+fn message_view(messages: &[ChatMessage]) -> Vec<(&str, &MessageContent)> {
+    messages.iter().map(|m| (m.role.as_str(), &m.content)).collect()
+}
+
 // This is a conservative projection for providers without a local tokenizer.
 // The local adapter must also enforce its actual rendered-token and memory limits.
 fn estimate(request: &GenerateRequest) -> usize {
@@ -174,7 +180,7 @@ fn estimate(request: &GenerateRequest) -> usize {
         &request.system,
         &request.tools,
         &request.blackboard_context,
-        &request.messages,
+        message_view(&request.messages),
     ))
     .map_or(usize::MAX, |bytes| bytes.len());
     bytes.saturating_add(2) / 3 + 32usize.saturating_mul(request.messages.len().saturating_add(3))
@@ -293,7 +299,7 @@ pub(crate) fn prepare(
         {
             break;
         }
-        let removed = serde_json::to_vec(&request.messages[pair[0]..pair[1]])
+        let removed = serde_json::to_vec(&message_view(&request.messages[pair[0]..pair[1]]))
             .map_or(usize::MAX, |bytes| bytes.len());
         projected = projected
             .saturating_sub(removed / 3)
