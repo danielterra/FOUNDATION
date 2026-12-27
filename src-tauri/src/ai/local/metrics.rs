@@ -127,7 +127,7 @@ impl BridgeClock {
     }
 
     pub fn emitted(&mut self, text: &str) {
-        if !text.is_empty() && self.first_text.is_none() {
+        if !text.trim().is_empty() && self.first_text.is_none() {
             self.first_text = Some(self.started.elapsed());
         }
     }
@@ -188,6 +188,7 @@ mod tests {
     fn bridge_ignores_empty_and_tool_only_output() {
         let mut clock = BridgeClock::new();
         clock.emitted("");
+        clock.emitted(" \n\t");
         assert!(clock.first_text.is_none());
         clock.emitted("synthetic");
         let first = clock.first_text;
