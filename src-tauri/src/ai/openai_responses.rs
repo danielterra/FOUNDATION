@@ -921,3 +921,15 @@ mod tests {
         assert!(OpenAIResponsesProvider::parse_completed(&invalid).unwrap_err().contains("empty arguments"));
     }
 }
+
+#[cfg(test)]
+mod objective_provider_parity {
+    use super::*;
+    use crate::ai::objective_context::{assert_parity_payload, parity_fixture};
+
+    #[test]
+    fn responses_preserves_objective_context_and_tool_pairs() {
+        let provider = OpenAIResponsesProvider::new("fixture".into(), "fixture".into(), 30);
+        assert_parity_payload(&provider.request_body(&parity_fixture()).unwrap());
+    }
+}

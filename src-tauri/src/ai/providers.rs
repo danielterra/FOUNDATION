@@ -156,6 +156,17 @@ struct ClaudeMessage {
     content: serde_json::Value,
 }
 
+fn claude_messages(messages: Vec<crate::ai::ChatMessage>) -> Vec<ClaudeMessage> {
+    messages.into_iter().map(|message| {
+        let content = match message.content {
+            MessageContent::Text(text) => serde_json::Value::String(text),
+            MessageContent::ContentBlocks(blocks) => serde_json::to_value(blocks)
+                .unwrap_or(serde_json::Value::Null),
+        };
+        ClaudeMessage { role: message.role, content }
+    }).collect()
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct UsageInfo {
     pub input_tokens: u32,
@@ -237,22 +248,7 @@ impl ClaudeProvider {
     ) -> Result<GenerateResponse, String> {
         use tauri::Emitter;
 
-        let mut messages: Vec<ClaudeMessage> = request
-            .messages
-            .into_iter()
-            .map(|msg| {
-                let content = match msg.content {
-                    MessageContent::Text(text) => serde_json::Value::String(text),
-                    MessageContent::ContentBlocks(blocks) => {
-                        serde_json::to_value(&blocks).unwrap_or(serde_json::Value::Null)
-                    }
-                };
-                ClaudeMessage {
-                    role: msg.role,
-                    content,
-                }
-            })
-            .collect();
+        let mut messages = claude_messages(request.messages);
 
         // System prompt + tools use 2 of the 4 available cache slots, leaving 2 for messages.
         // Place breakpoints at the two highest multiples-of-20 positions (indices 19, 39, 59, …)
@@ -592,22 +588,7 @@ impl ClaudeProvider {
 
     /// Non-streaming request for integration tests and simple single-turn use cases.
     pub async fn generate(&self, request: GenerateRequest) -> Result<GenerateResponse, String> {
-        let messages: Vec<ClaudeMessage> = request
-            .messages
-            .into_iter()
-            .map(|msg| {
-                let content = match msg.content {
-                    MessageContent::Text(text) => serde_json::Value::String(text),
-                    MessageContent::ContentBlocks(blocks) => {
-                        serde_json::to_value(&blocks).unwrap_or(serde_json::Value::Null)
-                    }
-                };
-                ClaudeMessage {
-                    role: msg.role,
-                    content,
-                }
-            })
-            .collect();
+        let messages = claude_messages(request.messages);
 
         let model = self
             .model_identifier
@@ -1543,5 +1524,20 @@ mod tests {
         let (reason, branch) = infer_stop_reason(Some("length".to_string()), true, true);
         assert_eq!(reason, Some("length".to_string()));
         assert_eq!(branch, StopReasonInference::Passthrough);
+    }
+}
+
+#[cfg(test)]
+mod objective_provider_parity {
+    use super::*;
+    use crate::ai::objective_context::{assert_parity_payload, parity_fixture};
+
+    #[test]
+    fn claude_and_openrouter_preserve_objective_context_and_tool_pairs() {
+        let request = parity_fixture();
+        let claude = claude_messages(request.messages.clone());
+        assert_parity_payload(&claude);
+        let openrouter = build_openai_messages(request.system, request.blackboard_context, request.messages);
+        assert_parity_payload(&openrouter);
     }
 }

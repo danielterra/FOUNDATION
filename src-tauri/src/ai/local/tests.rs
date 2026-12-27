@@ -1737,3 +1737,16 @@ fn objective_cache_pressure_and_idle_evict_both_slots() {
     evict_context_slots(&mut active, &mut parked, |idle| should_evict_idle_context(*idle, false));
     assert!(active.is_none() && parked.is_none());
 }
+
+#[test]
+fn objective_local_render_preserves_index_and_tool_pairs() {
+    let request = crate::ai::objective_context::parity_fixture();
+    let history = LocalHistory::new(request.system, "", &request.messages);
+    let rendered = history.render(context_window::Window { start: 0, summary: false });
+    let text = serde_json::to_string(&rendered).unwrap();
+    assert_eq!(text.matches("[Current active objectives]").count(), 1);
+    for expected in ["selectedObjectiveIds", "activeObjectives", "Compare A and B", "call:read", "fresh result"] {
+        assert!(text.contains(expected), "missing {expected}");
+    }
+    assert!(!text.contains("__objective_context_scope_v1"));
+}

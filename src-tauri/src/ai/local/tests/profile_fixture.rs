@@ -176,17 +176,29 @@ fn nova_objective_cache_returns_to_prior_scope() {
         let label = if focus == "A" { "âmbar-731" } else { "cobalto-482" };
         // C is global, and changes only in the dynamic tail.
         let c_state = if round < 4 { "aguardando" } else { "concluído" };
+        let mut request = GenerateRequest {
+            messages: vec![ChatMessage::text("user", format!(
+                "Fato do objetivo {focus}: o rótulo é {label}. Qual é o rótulo do objetivo {focus}?"
+            ))],
+            max_tokens: Some(128), temperature: None,
+            system: Some("Responda em português usando somente o fato fornecido.".into()),
+            blackboard_context: None, tools: None, supports_web_tools: false,
+            thinking: None, tool_choice: None,
+        };
+        let index = serde_json::json!([
+            {"id":"A"}, {"id":"B"}, {"id":"C","state":c_state}
+        ]).to_string();
+        crate::ai::objective_context::prepare(&mut request, &[focus.into()], &index, "fixture:nova").unwrap();
+        let (policy, scope) = crate::ai::objective_context::cache_scope(&request.messages).unwrap();
         let session = SessionCacheKey {
             profile: "/synthetic/profile-fixture.sqlite".into(),
             agent_iri: "fixture:nova".into(),
             conversation_iri: "fixture:objective-cache".into(),
-            focus: Some(focus.into()),
-            policy: Some("fixture:policy".into()),
+            focus: Some(scope.into()),
+            policy: Some(policy.into()),
         };
-        let messages = vec![
-            ("system".into(), "Responda em português usando somente o fato fornecido.".into()),
-            ("user".into(), format!("Fato do objetivo {focus}: o rótulo é {label}.\n[Objetivos ativos: A, B, C; C: {c_state}]\nQual é o rótulo do objetivo {focus}?")),
-        ];
+        let history = LocalHistory::new(request.system, "", &request.messages);
+        let messages = history.render(context_window::Window { start: 0, summary: false });
         let started = Instant::now();
         let mut text = String::new();
         let stats = run_inference_for_session(

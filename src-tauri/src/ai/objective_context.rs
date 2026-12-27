@@ -320,3 +320,33 @@ pub(crate) fn prepare(
     // exceed the soft target; never silently truncate it to meet the target.
     Ok(())
 }
+
+#[cfg(test)]
+pub(crate) fn parity_fixture() -> GenerateRequest {
+    let mut request = GenerateRequest {
+        messages: vec![
+            ChatMessage::text("user", "Compare A and B"),
+            ChatMessage::with_blocks("assistant", vec![ContentBlock::ToolUse {
+                id: "call-1".into(), name: "read".into(), input: serde_json::json!({"id":"A"})
+            }]),
+            ChatMessage::with_blocks("user", vec![ContentBlock::ToolResult {
+                tool_use_id: "call-1".into(), content: "fresh result".into(), is_error: None
+            }]),
+        ],
+        max_tokens: Some(2048), temperature: None, system: Some("system".into()),
+        blackboard_context: None, tools: None, supports_web_tools: false,
+        thinking: None, tool_choice: None,
+    };
+    prepare(&mut request, &["B".into(), "A".into()], r#"[{"id":"A"},{"id":"B"},{"id":"C"}]"#, "nova").unwrap();
+    request
+}
+
+#[cfg(test)]
+pub(crate) fn assert_parity_payload(value: &impl serde::Serialize) {
+    let text = serde_json::to_string(value).unwrap();
+    assert_eq!(text.matches("[Current active objectives]").count(), 1);
+    for required in ["selectedObjectiveIds", "activeObjectives", "Compare A and B", "call-1", "fresh result"] {
+        assert!(text.contains(required), "missing {required}");
+    }
+    assert!(!text.contains(SCOPE_REF));
+}
