@@ -1,5 +1,8 @@
 # FOUNDATION Agent Instructions
 
+## Temporary V22 workflow
+- Until Dan resumes Cloud work, do all development on the Mac, directly on branch `0.22.0`. Work on one item at a time. Use the current checkout and preserve existing changes. Do not create task branches or worktrees. This section takes precedence over the Cloud and worktree instructions below. The Foundation access rules still apply.
+
 ## Operating model
 - NOVA owns product discovery, product scope, and UX planning in Foundation.
 - The coordinator classifies work through the local Foundation MCP. Follow `.agents/skills/development-govern/SKILL.md` for work classification, ontology writes, and the mandatory status gate.

@@ -13,6 +13,8 @@ Inspect the branch, upstream, `git status --short`, and `git diff --stat HEAD`. 
 
 ## Route work from the Mac
 
+Apply the temporary V22 workflow in `AGENTS.md` while it is active. The sole editor works in the current Mac checkout on `0.22.0`. Check the working tree and remote first, stage only task files, and deliver the reviewed commit directly. Skip Cloud dispatch and task branch and worktree procedures. Clean only test artifacts created exclusively for the task.
+
 - The coordinator stays on the Mac. Read and update product records only through the local Foundation MCP. Include the Foundation access rules from `AGENTS.md` in each dispatch. Keep migrations, private data, and hardware-specific checks on the Mac.
 - Verify private publication and a successful smoke test before dispatch. Until then, queue new portable tasks. Existing local deliveries may finish. On each fresh virtual machine, activate the pinned setup and verify the baseline revisions, Rust, Node, the native smoke check, and a short synthetic test. Fetch the latest V22 branch and the exact Core revision from the Desktop lockfile before creating the task branch. Do not use the setup baseline as the delivery base.
 - Give Luna a separate Cloud virtual machine and task branch for each portable implementation, heavy build, or synthetic test. Send only the minimum technical brief, the verified version revision, synthetic cases, and required checks. Exclude database copies, MCP exports, credentials, user profiles, personal data, and private logs.

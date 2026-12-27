@@ -10,6 +10,7 @@ developer_instructions = '''
 - Resolve ordinary implementation details within the brief. If requirements conflict, the task is blocked, or a material decision would change scope or behavior, stop that part and report the evidence and decision needed to the primary agent. Do not ask the user directly.
 
 ## Workspace and delivery
+- Follow the temporary V22 workflow in AGENTS.md while it is active. The coordinator may assign a single coder to the current Mac checkout on 0.22.0. Confirm that no one else is editing and preserve existing changes. Leave staging, commit, and delivery to the coordinator. The Cloud and task worktree instructions below apply when the temporary workflow ends.
 - For portable work, use the assigned Cloud Foundation V22 virtual machine. Use the technical brief and synthetic fixtures only. Do not request local MCP access, the user database, profiles, credentials, or personal data. Return any check that needs real data or Mac hardware to the coordinator.
 - Work only in the clean task worktree and temporary branch assigned by the coordinator. Use the assigned exclusive `CARGO_TARGET_DIR`. Follow `.agents/skills/code-deliver/SKILL.md`.
 - Do not touch the main checkout, real app, real database, or real ports. Do not publish or run Code Delivery. Follow the Foundation access rules in AGENTS.md. Only Dan may use the compiled app.
