@@ -2,6 +2,7 @@
 	import { invoke } from '@tauri-apps/api/core';
 	import { onMount, onDestroy } from 'svelte';
 	import { createEntitySubscription } from '#lib/realtime/subscriptions';
+	import { createChatEffectiveModelLoader } from '#lib/chatEffectiveModel.js';
 	import { chatPhaseStatusLabel } from '#lib/chatStatusPresentation.js';
 	import { pendingToolMessageIris, mergeRefreshedToolMessages } from '#lib/chatToolResultRefresh.js';
 	import {
@@ -64,6 +65,16 @@
 	let streamingReasoning = $state('');
 	let streamingSpeak = $state('');
 	let activeModelInfo = $state(null);
+	let activeModelError = $state(false);
+	const modelLoader = createChatEffectiveModelLoader({
+		invoke,
+		getConversationIri: () => activeConversationIri,
+		setAgent: (agent) => { conversationAgent = agent; },
+		setModel: (model) => { activeModelInfo = model; },
+		setError: (error) => { activeModelError = error; },
+		onError: (error) => console.warn('Could not load the conversation model:', error)
+	});
+	const onSettingsClosed = () => modelLoader.load(activeConversationIri);
 	const retryTraceStarts = new Map();
 	// Mutable ref kept in sync with the prop so streaming listener closures
 	// (registered once in onMount) always read the current conversation IRI.
@@ -117,6 +128,8 @@
 	let chatDestroyed = false;
 	onDestroy(() => {
 		chatDestroyed = true;
+		modelLoader.invalidate();
+		window.removeEventListener('foundation:settings-closed', onSettingsClosed);
 		unlistenToolRefresh?.();
 	});
 	let cameraEnabled = $state(localStorage.getItem('camera_vision_enabled') !== 'false');
@@ -150,11 +163,8 @@
 	});
 
 	$effect(() => {
-		if (activeConversationIri) {
-			loadConversationAgent(activeConversationIri);
-		} else {
-			conversationAgent = null;
-		}
+		const conversationIri = activeConversationIri;
+		void modelLoader.load(conversationIri);
 	});
 
 	// Per-conversation snapshot tx — the max(tx) at the time of the last full load.
@@ -281,7 +291,6 @@
 	onMount(async () => {
 		requestLocation();
 
-		const onSettingsClosed = () => loadActiveModelInfo();
 		window.addEventListener('foundation:settings-closed', onSettingsClosed);
 
 		const { listen } = await import('@tauri-apps/api/event');
@@ -289,7 +298,7 @@
 		const initializeApp = async () => {
 			const t0 = performance.now();
 			console.debug('[INIT] initializeApp start');
-			await loadActiveModelInfo();
+			await modelLoader.load(activeConversationIri);
 			console.debug(`[INIT] loadActiveModelInfo=${Math.round(performance.now() - t0)}ms`);
 			await initializeAI();
 			console.debug(`[INIT] initializeAI=${Math.round(performance.now() - t0)}ms`);
@@ -419,14 +428,6 @@
 		}
 	});
 
-	async function loadActiveModelInfo() {
-		try {
-			activeModelInfo = await invoke('setup__get_active_model_info');
-		} catch {
-			// non-fatal
-		}
-	}
-
 	async function initializeAI() {
 		try {
 			await invoke('ai__initialize');
@@ -450,17 +451,6 @@
 					console.warn('Failed to get location:', error.message);
 				}
 			);
-		}
-	}
-
-	async function loadConversationAgent(conversationIri) {
-		try {
-			const agent = await invoke('chat__get_conversation_agent', { conversationId: conversationIri });
-			conversationAgent = { iri: agent.iri, label: agent.label, icon: agent.icon };
-			const config = await invoke('agent__get_ai_config', { agentIri: agent.iri });
-			activeModelInfo = config;
-		} catch {
-			conversationAgent = null;
 		}
 	}
 
@@ -998,6 +988,7 @@
 		{thinkingEnabled}
 		onToggleThinking={toggleThinking}
 		{activeModelInfo}
+		{activeModelError}
 		{onCloseConversation}
 	/>
 	<div class="chat-content">

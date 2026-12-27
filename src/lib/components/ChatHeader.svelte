@@ -11,6 +11,7 @@
 		thinkingEnabled = true,
 		onToggleThinking = null,
 		activeModelInfo = null,
+		activeModelError = false,
 		onCloseConversation = null,
 	} = $props();
 
@@ -24,6 +25,8 @@
 				<span class="agent-name">NOVA</span>
 				{#if activeModelInfo?.modelLabel}
 					<span class="agent-model semantic-metadata">{activeModelInfo.modelLabel}</span>
+				{:else if activeModelError}
+					<span class="agent-model semantic-metadata">Model unavailable</span>
 				{/if}
 			</Button>
 		</div>
