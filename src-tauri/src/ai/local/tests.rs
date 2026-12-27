@@ -1726,3 +1726,14 @@ fn objective_cache_slots_return_ten_times_without_cross_domain_reuse() {
         |k| k.same_domain(&revoked), |k| k == &revoked);
     assert!(active.is_none() && parked.is_none());
 }
+
+#[test]
+fn objective_cache_pressure_and_idle_evict_both_slots() {
+    let mut active = Some(Duration::from_secs(1));
+    let mut parked = Some(SESSION_CACHE_IDLE_LIMIT);
+    evict_context_slots(&mut active, &mut parked, |idle| should_evict_idle_context(*idle, true));
+    assert!(active.is_some() && parked.is_none());
+    parked = Some(Duration::from_secs(1));
+    evict_context_slots(&mut active, &mut parked, |idle| should_evict_idle_context(*idle, false));
+    assert!(active.is_none() && parked.is_none());
+}

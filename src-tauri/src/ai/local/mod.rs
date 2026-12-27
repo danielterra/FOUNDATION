@@ -145,6 +145,11 @@ static PARKED_KV_CACHE: std::sync::Mutex<Option<SessionKvCache>> = std::sync::Mu
 static CACHE_MAINTENANCE_RUNNING: AtomicBool = AtomicBool::new(false);
 static METRIC_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+fn evict_context_slots<T>(active: &mut Option<T>, parked: &mut Option<T>, evict: impl Fn(&T) -> bool) {
+    if active.as_ref().is_some_and(&evict) { *active = None; }
+    if parked.as_ref().is_some_and(evict) { *parked = None; }
+}
+
 fn should_evict_idle_context(idle_for: Duration, normal_pressure: bool) -> bool {
     !normal_pressure || idle_for >= SESSION_CACHE_IDLE_LIMIT
 }
@@ -169,16 +174,9 @@ fn start_cache_maintenance() {
             };
             let mut parked = PARKED_KV_CACHE.lock().unwrap_or_else(|p| p.into_inner());
             let normal = memory_pressure_is_normal();
-            if cache.as_ref().is_some_and(|entry| {
+            evict_context_slots(&mut *cache, &mut *parked, |entry| {
                 should_evict_idle_context(entry.last_used.elapsed(), normal)
-            }) {
-                *cache = None;
-            }
-            if parked.as_ref().is_some_and(|entry| {
-                should_evict_idle_context(entry.last_used.elapsed(), normal)
-            }) {
-                *parked = None;
-            }
+            });
             if cache.is_none() && parked.is_none() {
                 CACHE_MAINTENANCE_RUNNING.store(false, Ordering::Release);
                 return;
