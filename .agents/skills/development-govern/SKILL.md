@@ -25,6 +25,11 @@ NOVA owns product discovery, product scope, and UX planning. Codex owns software
 
 ## Execution and evidence
 
+### Verify the worktree before writing
+
+- Immediately before each file edit, patch application, or Git mutation, verify that `git -C <absolute-worktree> rev-parse --show-toplevel` and `git -C <absolute-worktree> branch --show-current` match the assigned absolute worktree and expected branch. Stop if either differs. Run Git mutations with `git -C` using that verified absolute path, and use absolute paths for file edits and patch targets.
+- Mutate the checkout watched by the running app only during an intentional Code Delivery step for that checkout. Creating another worktree leaves the command’s working directory where it was.
+
 ### Ontology changes from Codex
 
 - Before any ontology write, consult the local Foundation MCP for the affected classes and inherited rules, each existing instance being changed, and the relevant property definitions. Follow the workflow and status rules from those records. Reuse the reads for the same change and refresh them when the scope or applicable rules change.
