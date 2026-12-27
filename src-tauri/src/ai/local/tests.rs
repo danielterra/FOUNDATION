@@ -1587,3 +1587,29 @@ async fn scenario_speak_without_system_artifacts() {
     assert!(!msg.contains("<result>"), "<result> tag leaked into speak");
     assert!(!msg.contains("<action>"), "<action> tag leaked into speak");
 }
+
+#[test]
+fn gemma_turn_frames_do_not_reach_the_public_stream() {
+    let raw = "<|turn>model\n<|channel>thought\nprivate<channel|>Resposta útil.<turn|>";
+    for split in raw.char_indices().map(|(i, _)| i).chain(std::iter::once(raw.len())) {
+        let mut channels = GemmaChannels::default();
+        let mut frames = super::turn_frames::TurnFrames::default();
+        let mut processor = StreamProcessor::new();
+        let mut visible = String::new();
+        for part in [&raw[..split], &raw[split..]] {
+            let public = frames.feed(&channels.feed(part));
+            if let Some(text) = processor.feed(&public).0 {
+                visible.push_str(&text);
+            }
+        }
+        let mut tail = frames.feed(&channels.finish());
+        tail.push_str(&frames.finish());
+        if let Some(text) = processor.feed(&tail).0 {
+            visible.push_str(&text);
+        }
+        if let Some(text) = processor.flush_pending_text() {
+            visible.push_str(&text);
+        }
+        assert_eq!(visible, "Resposta útil.", "split {split}");
+    }
+}

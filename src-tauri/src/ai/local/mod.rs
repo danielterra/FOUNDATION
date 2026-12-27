@@ -19,6 +19,7 @@ use crate::ai::providers::{MessageContent, ToolDefinition, UsageInfo};
 use crate::ai::{ChatMessage, GenerateRequest, GenerateResponse, ToolCall};
 
 mod context_window;
+mod turn_frames;
 use crate::commands::local_model::{resolve_local_model, LocalModelDescriptor};
 
 // The guard follows each blocking worker through context destruction, including cancellation.
@@ -1502,6 +1503,8 @@ where
         LlamaSampler::dist(seed),
     ]);
     let mut decoder = encoding_rs::UTF_8.new_decoder();
+    let mut turn_frames = identifier.to_ascii_lowercase().contains("gemma")
+        .then(turn_frames::TurnFrames::default);
     let n_input_i32 = n_input as i32;
     let mut n_cur = n_input_i32;
     let mut ttft = None;
@@ -1520,6 +1523,10 @@ where
         let (_, bytes_read, _) = decoder.decode_to_string(&piece_bytes, &mut piece, false);
         debug_assert_eq!(bytes_read, piece_bytes.len());
         let piece = channels.feed(&piece);
+        let piece = match turn_frames.as_mut() {
+            Some(frames) => frames.feed(&piece),
+            None => piece,
+        };
         if !on_token(piece) {
             // Caller requested stop (e.g. tool call complete, channel closed).
             n_cur += 1;
@@ -1548,6 +1555,14 @@ where
     }
 
     let pending = channels.finish();
+    let pending = match turn_frames.as_mut() {
+        Some(frames) => {
+            let mut text = frames.feed(&pending);
+            text.push_str(&frames.finish());
+            text
+        }
+        None => pending,
+    };
     if !pending.is_empty() {
         on_token(pending);
     }
