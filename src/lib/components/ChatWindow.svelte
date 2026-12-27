@@ -18,6 +18,7 @@
 	import ChatHeader from './ChatHeader.svelte';
 	import ChatErrorBanner from './ChatErrorBanner.svelte';
 	import ChatMessageList from './ChatMessageList.svelte';
+	import ChatFocusControl from './ChatFocusControl.svelte';
 
 	const SUPPORTED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
 	const SUPPORTED_TEXT_TYPES = ['text/csv', 'text/plain'];
@@ -38,6 +39,44 @@
 	// State
 	let messages = $state([]);
 	let inputText = $state('');
+	let focusState = $state(null);
+	let focusIds = $state(null);
+	let correctingMessage = $state(null);
+	let correctionIds = $state([]);
+	let focusLoadVersion = 0;
+	async function loadFocus(conversationId) {
+		if (!conversationId) return;
+		const version = ++focusLoadVersion;
+		try {
+			const state = await invoke('chat__focus_state', { conversationId });
+			if (version === focusLoadVersion && conversationId === activeConversationIri) focusState = state;
+		} catch (err) {
+			console.warn('Could not load conversation focus:', err);
+		}
+	}
+	$effect(() => {
+		const conversationId = activeConversationIri;
+		focusState = null;
+		focusIds = null;
+		correctingMessage = null;
+		focusLoadVersion++;
+		if (conversationId) void loadFocus(conversationId);
+	});
+	function correctFocus(messageId) {
+		correctingMessage = messageId;
+		correctionIds = [...(focusState?.links?.[messageId] ?? [])];
+	}
+	function insertMention(title) {
+		inputText = inputText.replace(/@[^\s@]*$/, '@' + title + ' ');
+		textareaElement?.focus();
+	}
+	// Refresh the links when persisted messages arrive, without reacting to streaming chunks.
+	let lastPersistedMessage = $derived(messages.filter(m => m?.iri && !m.iri.startsWith('optimistic_')).at(-1)?.iri);
+	$effect(() => {
+		const conversationId = activeConversationIri;
+		const last = lastPersistedMessage;
+		if (conversationId && last) void loadFocus(conversationId);
+	});
 	let convLoading = $state({}); // {[iri]: {isLoading, aiStatus, elapsedSeconds, elapsedInterval}}
 	let isLoading = $derived(convLoading[activeConversationIri]?.isLoading ?? false);
 	let compactions = $state({});
@@ -690,6 +729,7 @@
 			return;
 		}
 
+		const sentFocus = focusIds;
 		const attachmentIris = pendingAttachments.map(a => a.iri);
 		const optimisticAttachments = pendingAttachments.map(a => ({
 			fileName: a.fileName,
@@ -701,6 +741,7 @@
 		stopCapturing(false);
 
 		inputText = '';
+		focusIds = null;
 		pendingAttachments = [];
 
 		if (textareaElement) {
@@ -732,12 +773,15 @@
 			conversationId: convIri,
 			cameraImages: cameraImages.length > 0 ? cameraImages : null,
 			thinkingEnabled,
+			focusIds: sentFocus,
 		}).then(() => {
+			void loadFocus(convIri);
 			stopAIStatus(convIri);
 		}).catch(err => {
 			console.error('Failed to send message:', err);
 			messages = messages.filter(m => m?.iri !== optimisticIri);
 			inputText = content;
+			focusIds = sentFocus;
 			showError(err);
 			stopAIStatus(convIri);
 		});
@@ -1033,7 +1077,19 @@
 			onEdit={editMessage}
 			onRetry={retryMessage}
 			onEntityClick={openEntityInspector}
+			focusState={focusState}
+			onCorrectFocus={correctFocus}
 		/>
+		{#if correctingMessage}
+			<ChatFocusControl
+				conversationId={activeConversationIri}
+				state={focusState}
+				onState={(state) => { focusState = state; }}
+				bind:focusIds={correctionIds}
+				messageId={correctingMessage}
+				onClose={() => correctingMessage = null}
+			/>
+		{/if}
 
 		{#if activeConversationIri}
 			<ChatAttachmentPreview
@@ -1045,6 +1101,14 @@
 		{#if !activeConversationIri}
 			<div class="chat-no-conversation" role="status">Preparando a conversa com a NOVA…</div>
 		{:else if !hasPendingQuestion}
+			<ChatFocusControl
+				conversationId={activeConversationIri}
+				state={focusState}
+				onState={(state) => { focusState = state; }}
+				bind:focusIds
+				{inputText}
+				onMention={insertMention}
+			/>
 			<ChatInputArea
 				bind:inputText
 				{isLoading}

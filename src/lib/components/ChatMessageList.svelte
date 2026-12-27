@@ -10,7 +10,9 @@
 		onScroll,
 		onEdit,
 		onRetry,
-		onEntityClick = null
+		onEntityClick = null,
+		focusState = null,
+		onCorrectFocus = null
 	} = $props();
 
 	// In column-reverse layout the DOM order is inverted: newest message is first
@@ -53,6 +55,14 @@
 		{/if}
 		{#each reversedMessages as unit (unit.iri)}
 			<div class={isNewMessage(unit.iri) ? 'message-enter' : ''}>
+				{#if onCorrectFocus && unit.iri && !unit.iri.startsWith('optimistic_') && unit.iri !== '__streaming__'}
+					<div class="message-focus">
+						{#each (focusState?.links?.[unit.iri] ?? []) as id (id)}
+							<span class="focus-tag">{focusState?.objectives?.find(o => o.id === id)?.title ?? 'Objetivo'}</span>
+						{/each}
+						<button type="button" onclick={() => onCorrectFocus(unit.iri)} aria-label="Corrigir destino desta mensagem">Corrigir destino</button>
+					</div>
+				{/if}
 				<ChatMessageBubble
 					{unit}
 					isLast={unit.iri === lastMessageIri}
@@ -68,6 +78,10 @@
 </div>
 
 <style>
+	.message-focus { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; padding: 2px 8px; font-size: .7rem; }
+	.focus-tag { border: 1px solid var(--border); border-radius: 6px; padding: 2px 6px; color: var(--color-interactive); }
+	.message-focus button { background: transparent; color: inherit; border: 0; cursor: pointer; opacity: .65; font: inherit; }
+	.message-focus button:hover, .message-focus button:focus-visible { opacity: 1; text-decoration: underline; }
 	@keyframes message-enter {
 		from { opacity: 0; transform: translateY(8px); }
 		to   { opacity: 1; transform: translateY(0); }
