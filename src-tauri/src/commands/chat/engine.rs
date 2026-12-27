@@ -16,8 +16,8 @@ use crate::commands::chat::message_utils::{
 use crate::commands::chat::settings::AgentConfig;
 use crate::commands::chat::tool_execution::execute_tools_from_message;
 use crate::commands::chat_storage::{
-    create_assistant_message, load_conversation_history, log_api_call, AIConversationMessage,
-    ContentBlock,
+    create_assistant_message, load_conversation_history, load_conversation_history_preserving_turns,
+    log_api_call, AIConversationMessage, ContentBlock,
 };
 use crate::owl::DbExecutor;
 use tauri::Emitter;
@@ -138,8 +138,12 @@ pub async fn run_conversation_loop(
         .ok();
     }
     let history_start = std::time::Instant::now();
-    let (mut cached_history, mut cached_tokens) =
-        load_conversation_history(executor, conversation_id, agent_config.max_tokens).await?;
+    let (mut cached_history, mut cached_tokens) = if agent_config.is_local {
+        load_conversation_history_preserving_turns(executor, conversation_id, agent_config.max_tokens)
+            .await?
+    } else {
+        load_conversation_history(executor, conversation_id, agent_config.max_tokens).await?
+    };
     if let Some(trace) = super::retry_trace::current() {
         trace.mark("history", history_start);
     }

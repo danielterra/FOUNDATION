@@ -1546,6 +1546,24 @@ pub async fn load_conversation_history(
     conversation_id: &str,
     max_tokens: usize,
 ) -> Result<(Vec<AIConversationMessage>, usize), String> {
+    load_conversation_history_impl(executor, conversation_id, max_tokens, false).await
+}
+
+/// Keep user message boundaries for the local model's turn budget.
+pub async fn load_conversation_history_preserving_turns(
+    executor: &DbExecutor,
+    conversation_id: &str,
+    max_tokens: usize,
+) -> Result<(Vec<AIConversationMessage>, usize), String> {
+    load_conversation_history_impl(executor, conversation_id, max_tokens, true).await
+}
+
+async fn load_conversation_history_impl(
+    executor: &DbExecutor,
+    conversation_id: &str,
+    max_tokens: usize,
+    preserve_turns: bool,
+) -> Result<(Vec<AIConversationMessage>, usize), String> {
     super::log_backend(
         "info",
         &format!(
@@ -1804,7 +1822,7 @@ pub async fn load_conversation_history(
     let t_read_ms = t_read_start.elapsed().as_millis();
     let (mut selected, total_tokens) = selected;
     let t_sanitize_start = std::time::Instant::now();
-    let repaired_pairs = repair_missing_tool_result_pairs(&mut selected);
+    let repaired_pairs = repair_missing_tool_result_pairs(&mut selected, preserve_turns);
     if repaired_pairs > 0 {
         super::log_backend(
             "warn",
@@ -1823,7 +1841,7 @@ pub async fn load_conversation_history(
     let mut merged: Vec<AIConversationMessage> = Vec::new();
     for msg in final_cleaned {
         if let Some(prev) = merged.last_mut() {
-            if prev.role == msg.role {
+            if prev.role == msg.role && !(preserve_turns && msg.role == "user") {
                 super::log_backend(
                     "warn",
                     &format!(
@@ -1859,7 +1877,10 @@ pub async fn load_conversation_history(
 /// missing; forwarding that call to a provider without an output is rejected by APIs
 /// such as OpenAI Responses. The synthetic result explicitly records that execution
 /// could not be confirmed and uses the original call ID.
-fn repair_missing_tool_result_pairs(messages: &mut Vec<AIConversationMessage>) -> usize {
+fn repair_missing_tool_result_pairs(
+    messages: &mut Vec<AIConversationMessage>,
+    preserve_turns: bool,
+) -> usize {
     const RECOVERY_RESULT: &str = "Tool execution was interrupted before its result could be confirmed. Do not repeat the call if it may have changed data; explain that the result is unknown.";
 
     fn assistant_tool_ids(message: &AIConversationMessage) -> Vec<(String, bool)> {
@@ -1951,6 +1972,21 @@ fn repair_missing_tool_result_pairs(messages: &mut Vec<AIConversationMessage>) -
                 if !missing.is_empty() {
                     repaired_count += missing.len();
                     let results = synthetic_result_message(repaired.last().unwrap(), &missing);
+                    // Keep the synthetic result with the interrupted call.
+                    // Remote APIs retain their existing message layout.
+                    let has_user_content = message
+                        .content
+                        .iter()
+                        .any(|block| !matches!(block, ContentBlock::ToolResult { .. }));
+                    let has_result = message
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::ToolResult { .. }));
+                    if preserve_turns && has_user_content && !has_result {
+                        repaired.push(results);
+                        repaired.push(message);
+                        continue;
+                    }
                     let result_blocks = results.content;
                     let insert_at = message
                         .content
@@ -2279,7 +2315,7 @@ mod tool_result_recovery_tests {
             },
         ];
 
-        assert_eq!(repair_missing_tool_result_pairs(&mut history), 1);
+        assert_eq!(repair_missing_tool_result_pairs(&mut history, false), 1);
         assert_eq!(history.len(), 3);
         assert_eq!(history[1].role, "user");
         assert!(matches!(
@@ -2327,7 +2363,67 @@ mod tool_result_recovery_tests {
             },
         ];
 
-        assert_eq!(repair_missing_tool_result_pairs(&mut history), 0);
+        assert_eq!(repair_missing_tool_result_pairs(&mut history, false), 0);
         assert!(history[1].content.is_empty());
     }
+
+    #[test]
+    fn local_recovery_keeps_new_request_after_interrupted_call() {
+        fn message(iri: &str, role: &str, content: Vec<ContentBlock>) -> AIConversationMessage {
+            AIConversationMessage {
+                iri: iri.into(), role: role.into(), content, timestamp: 1,
+                token_count: None, model: None, stop_reason: None,
+                input_tokens: None, output_tokens: None,
+            }
+        }
+        let mut history = vec![
+            message("old", "user", vec![ContentBlock::Text { text: "x".repeat(190_000) }]),
+            message("call", "assistant", vec![ContentBlock::ToolUse {
+                id: "call-1".into(), name: "search".into(),
+                input: serde_json::json!({}), reason: None,
+            }]),
+            message("new", "user", vec![ContentBlock::Text { text: "new request".into() }]),
+        ];
+        assert_eq!(repair_missing_tool_result_pairs(&mut history, true), 1);
+        assert_eq!(history.len(), 4);
+        assert!(matches!(&history[2].content[0], ContentBlock::ToolResult {
+            tool_use_id, is_error: Some(true), ..
+        } if tool_use_id == "call-1"));
+        assert_eq!(history[3].iri, "new");
+        assert_eq!(history[3].content.len(), 1);
+        assert_eq!(repair_missing_tool_result_pairs(&mut history, true), 0);
+    }
+
+    #[test]
+    fn local_recovery_keeps_existing_result_separate_from_next_request() {
+        let mut history = vec![
+            AIConversationMessage {
+                iri: "call".into(), role: "assistant".into(),
+                content: vec![ContentBlock::ToolUse {
+                    id: "call-1".into(), name: "search".into(),
+                    input: serde_json::json!({}), reason: None,
+                }], timestamp: 1, token_count: None, model: None, stop_reason: None,
+                input_tokens: None, output_tokens: None,
+            },
+            AIConversationMessage {
+                iri: "result".into(), role: "user".into(),
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "call-1".into(), content: "result".into(),
+                    is_error: None, duration_ms: None,
+                }], timestamp: 2, token_count: None, model: None, stop_reason: None,
+                input_tokens: None, output_tokens: None,
+            },
+            AIConversationMessage {
+                iri: "new".into(), role: "user".into(),
+                content: vec![ContentBlock::Text { text: "new request".into() }],
+                timestamp: 3, token_count: None, model: None, stop_reason: None,
+                input_tokens: None, output_tokens: None,
+            },
+        ];
+        assert_eq!(repair_missing_tool_result_pairs(&mut history, true), 0);
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[1].iri, "result");
+        assert_eq!(history[2].iri, "new");
+    }
+
 }
