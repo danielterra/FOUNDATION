@@ -105,6 +105,20 @@ export function formatSemanticSpecLoadError(error: unknown) {
   return message;
 }
 
+export function formatSemanticRecordsPageError(error: unknown) {
+  const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  if (/no such index\b/.test(message)) {
+    return 'Consulta de registros semânticos indisponível: índice de leitura ausente.';
+  }
+  if (/bounded properties require an open transaction/.test(message)) {
+    return 'Consulta de registros semânticos indisponível: não foi possível abrir uma leitura consistente.';
+  }
+  if (/(?:timed? out|timeout|sqlite_busy|sqlite_locked|database is (?:locked|busy))/.test(message)) {
+    return 'Consulta de registros semânticos esgotou o tempo de espera. Tente novamente.';
+  }
+  return 'Não foi possível concluir a consulta de registros semânticos. Tente novamente.';
+}
+
 export type SemanticRefreshSnapshot =
   | { kind: 'ignore' }
   | { kind: 'event'; snapshotTx: number }

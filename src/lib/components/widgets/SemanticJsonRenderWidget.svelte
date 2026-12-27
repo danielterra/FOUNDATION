@@ -9,7 +9,7 @@
   import MessageComposer from './MessageComposer.svelte';
   import { Button } from '#lib/components/ui/button';
   import { registry } from '#lib/json-render/semantic/registry';
-import { semanticWidthLimit, addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalescedSnapshotRefresh, createSemanticLoadController, formatSemanticSpecLoadError, isSemanticRequestCurrent, matchesSemanticRecordCollectionMembership, mergeTranscriptionPage, partitionSemanticComponentCompatibility, resolveSemanticRefreshSnapshot, resolveSemanticWidgetSource, resolveTranscriptionPageSort, semanticComponentContractVersionMap, semanticPaginationAdvanced, semanticWidgetEventAction, semanticWidgetLoadIdentity, shouldContinueSemanticPagination, shouldRefreshSemanticRecordCollection, shouldReloadSemanticTemplate, SEMANTIC_COMPONENT_CONTRACT_VERSIONS, type SemanticComponentCompatibility } from '#lib/json-render/semantic/runtimeSpec';
+import { semanticWidthLimit, addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalescedSnapshotRefresh, createSemanticLoadController, formatSemanticRecordsPageError, formatSemanticSpecLoadError, isSemanticRequestCurrent, matchesSemanticRecordCollectionMembership, mergeTranscriptionPage, partitionSemanticComponentCompatibility, resolveSemanticRefreshSnapshot, resolveSemanticWidgetSource, resolveTranscriptionPageSort, semanticComponentContractVersionMap, semanticPaginationAdvanced, semanticWidgetEventAction, semanticWidgetLoadIdentity, shouldContinueSemanticPagination, shouldRefreshSemanticRecordCollection, shouldReloadSemanticTemplate, SEMANTIC_COMPONENT_CONTRACT_VERSIONS, type SemanticComponentCompatibility } from '#lib/json-render/semantic/runtimeSpec';
   import { validateSemanticSpec } from '#lib/json-render/semantic/spec';
   import type { SemanticBindingRequest } from '#lib/json-render/semantic/runtimeSpec';
   import { onDevInvokeReady } from '#lib/devInvokeReadiness';
@@ -589,7 +589,7 @@ import { semanticWidthLimit, addWhatsAppDeliveryProjection, buildRuntimeSemantic
       recordsStates[elementId] = {
         ...recordsStates[elementId],
         loading: false,
-        error: error instanceof Error ? error.message : 'Não foi possível carregar os registros.',
+        error: formatSemanticRecordsPageError(error),
       };
     }
   }

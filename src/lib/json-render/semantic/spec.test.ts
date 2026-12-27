@@ -24,7 +24,7 @@ const contractHashGolden = JSON.parse(
   await readFile(new URL('../../../../scripts/ontology-base-pipeline/contract-hash-golden.json', import.meta.url), 'utf8'),
 );
 const runtimeSpecModule: any = await jiti.import('./runtimeSpec.ts');
-const { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalescedSnapshotRefresh, createSemanticLoadController, formatSemanticSpecLoadError, informationFactLabelVisible, informationPrimaryChildSpans, informationSummaryVisible, isSemanticRequestCurrent, matchesSemanticRecordCollectionMembership, matchesSemanticRelatedRecordMembership, mergeTranscriptionPage, partitionSemanticComponentCompatibility, resolveSemanticRefreshSnapshot, resolveSemanticWidgetSource, resolveTranscriptionPageSort, semanticComponentContractVersionMap, semanticPaginationAdvanced, semanticWidgetEventAction, semanticWidgetLoadIdentity, shouldContinueSemanticPagination, shouldRefreshSemanticRecordCollection, shouldReloadSemanticTemplate } = runtimeSpecModule;
+const { addWhatsAppDeliveryProjection, buildRuntimeSemanticSpec, createCoalescedSnapshotRefresh, createSemanticLoadController, formatSemanticRecordsPageError, formatSemanticSpecLoadError, informationFactLabelVisible, informationPrimaryChildSpans, informationSummaryVisible, isSemanticRequestCurrent, matchesSemanticRecordCollectionMembership, matchesSemanticRelatedRecordMembership, mergeTranscriptionPage, partitionSemanticComponentCompatibility, resolveSemanticRefreshSnapshot, resolveSemanticWidgetSource, resolveTranscriptionPageSort, semanticComponentContractVersionMap, semanticPaginationAdvanced, semanticWidgetEventAction, semanticWidgetLoadIdentity, shouldContinueSemanticPagination, shouldRefreshSemanticRecordCollection, shouldReloadSemanticTemplate } = runtimeSpecModule;
 const domIdsModule: any = await jiti.import('./domIds.ts');
 const { createSemanticDomIds } = domIdsModule;
 const comparisonModule: any = await jiti.import('./comparison.ts');
@@ -74,6 +74,26 @@ test('known backend validation errors do not expose spec IRIs or technical detai
     'Não foi possível mostrar este widget porque a definição está incompleta. Peça ao agente para revisá-la.',
   );
   assert.equal(formatSemanticSpecLoadError(new Error('unavailable\n')), 'unavailable');
+});
+
+test('semantic records failures show a safe stage and category only', () => {
+  const missingIndex = formatSemanticRecordsPageError('no such index: idx_pos');
+  assert.match(missingIndex, /consulta de registros semânticos/i);
+  assert.match(missingIndex, /índice de leitura ausente/i);
+  assert.doesNotMatch(missingIndex, /idx_pos/i);
+
+  const timeout = formatSemanticRecordsPageError('database is locked');
+  assert.match(timeout, /consulta de registros semânticos/i);
+  assert.match(timeout, /tempo de espera/i);
+
+  const snapshot = formatSemanticRecordsPageError('bounded properties require an open transaction');
+  assert.match(snapshot, /consulta de registros semânticos/i);
+  assert.match(snapshot, /leitura consistente/i);
+  assert.doesNotMatch(snapshot, /bounded properties/i);
+
+  const unknown = formatSemanticRecordsPageError('opaque backend failure');
+  assert.match(unknown, /consulta de registros semânticos/i);
+  assert.doesNotMatch(unknown, /opaque backend failure/i);
 });
 
 test('semantic contract hash payload includes intent, actions, and examples and omits empty slots', () => {
