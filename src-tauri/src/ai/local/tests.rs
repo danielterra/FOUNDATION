@@ -1638,3 +1638,58 @@ fn legacy_tool_followup_through_actual_channels() {
         assert_eq!(visible, "Resposta. ", "split {split}");
     }
 }
+
+// Run with the existing explicit GGUF benchmark path. This measures prompt
+// preparation only. It does not open a profile or run generation.
+#[test]
+#[ignore = "opt-in: set V22_GEMMA_BENCH_MODEL to an existing absolute GGUF path"]
+fn benchmark_historical_projection_prompt() {
+    let path = std::env::var_os("V22_GEMMA_BENCH_MODEL").expect("Set V22_GEMMA_BENCH_MODEL");
+    let path = benchmark_model_path(std::path::Path::new(&path)).expect("Invalid benchmark model");
+    let profile = resolve_local_model(std::path::Path::new(&path).file_name().unwrap().to_str().unwrap()).unwrap();
+    let backend = get_or_init_backend().unwrap();
+    let model = LlamaModel::load_from_file(&backend, &path, &LlamaModelParams::default()).unwrap();
+    let template = detect_chat_template(&model).unwrap();
+    let mut messages = Vec::new();
+    for _ in 0..4 {
+        messages.push(ChatMessage::text("user", "Review synthetic context."));
+        messages.push(ChatMessage::text("assistant", "Synthetic context alpha beta gamma delta ".repeat(1250)));
+    }
+    messages.push(ChatMessage::text("user", "Inspect synthetic Task and Project records."));
+    for (id, class, bytes, iri) in [
+        ("task", "Task", 12_300, "anthropic:ToolResultBlock_1_0"),
+        ("project", "Project", 14_700, "anthropic:ToolResultBlock_2_0"),
+    ] {
+        messages.push(ChatMessage::with_blocks("assistant", vec![ContentBlock::ToolUse {
+            id: id.into(), name: "search".into(),
+            input: serde_json::json!({"class": class, "reason": "Inspect synthetic records"}),
+        }]));
+        let mut result = ChatMessage::with_blocks("user", vec![ContentBlock::ToolResult {
+            tool_use_id: id.into(), content: serde_json::json!("synthetic record ".repeat(bytes / 17)),
+            is_error: None,
+        }]);
+        result.tool_result_refs.push((id.into(), iri.into()));
+        messages.push(result);
+    }
+    messages.push(ChatMessage::text("user", "Summarize the current synthetic request."));
+    let baseline = LocalHistory::new(Some("Preserve instructions".into()), "tools", &messages);
+    let mut projected = baseline.clone();
+    projected.readable_results = true;
+    let measure = |history: &LocalHistory| {
+        let (prompt, _) = prepare_local_prompt(
+            &model, &template, &[], None, Some(history), 2048, profile, None, None,
+        ).unwrap();
+        let tokens = model.vocab().tokenize(prompt.as_bytes(), false, true).len() + 1;
+        let required = context_for_request(tokens, 2048, model.n_ctx_train(), profile, None).unwrap();
+        let kv_mib = u64::from(required) * profile.kv_bytes_per_token / (1024 * 1024);
+        (tokens, required, kv_mib, prompt.contains("anthropic:ToolResultBlock_1_0")
+            && prompt.contains("anthropic:ToolResultBlock_2_0"))
+    };
+    let before = measure(&baseline);
+    let after = measure(&projected);
+    eprintln!("HISTORY_PROMPT baseline_tokens={} baseline_required={} baseline_kv_mib={} projected_tokens={} projected_required={} projected_kv_mib={}",
+        before.0, before.1, before.2, after.0, after.1, after.2);
+    assert!(after.0 < before.0);
+    assert!(after.3, "Projected references must remain in the selected window");
+    assert!(after.1 <= context_window::HISTORY_TARGET_CONTEXT || after.1 <= before.1);
+}

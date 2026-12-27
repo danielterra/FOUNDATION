@@ -16,6 +16,7 @@ impl Section {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Sections {
+    pub history_target_ctx_tokens: u32,
     pub instructions: Section,
     pub tools: Section,
     pub summary: Section,
@@ -147,9 +148,9 @@ impl Metrics {
             .join(",");
         let s = self.sections;
         format!(
-            "ttft_ms={} first_text_ms={} cache_hit={} prompt_tokens={} cached_tokens={} processed_tokens={} required_ctx_tokens={} allocated_ctx_tokens={} reasons={} instructions_count={} instructions_bytes={} tools_count={} tools_bytes={} summary_count={} summary_bytes={} recent_count={} recent_bytes={} tool_messages_count={} tool_messages_bytes={} facts_count={} facts_bytes={}",
+            "ttft_ms={} first_text_ms={} cache_hit={} prompt_tokens={} cached_tokens={} processed_tokens={} required_ctx_tokens={} allocated_ctx_tokens={} history_target_ctx_tokens={} reasons={} instructions_count={} instructions_bytes={} tools_count={} tools_bytes={} summary_count={} summary_bytes={} recent_count={} recent_bytes={} tool_messages_count={} tool_messages_bytes={} facts_count={} facts_bytes={}",
             ms(self.ttft), ms(first_text), self.cached > 0, self.prompt, self.cached, self.processed,
-            self.required, self.allocated, reasons,
+            self.required, self.allocated, s.history_target_ctx_tokens, reasons,
             s.instructions.count, s.instructions.bytes, s.tools.count, s.tools.bytes,
             s.summary.count, s.summary.bytes, s.recent.count, s.recent.bytes,
             s.tool_messages.count, s.tool_messages.bytes, s.facts.count, s.facts.bytes,

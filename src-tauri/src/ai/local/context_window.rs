@@ -1,4 +1,12 @@
 //! Selection is based on complete turns. The caller measures the rendered template.
+// A soft target for projected history. At 56 KiB of KV per token this
+// corresponds to about 1792 MiB. The minimum window may exceed the target.
+pub(super) const HISTORY_TARGET_CONTEXT: u32 = 32_768;
+
+pub(super) fn within_history_target(context: Option<u32>, target: Option<u32>) -> bool {
+    context.is_some_and(|context| target.is_none_or(|target| context <= target))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Window {
     pub start: usize,
@@ -105,4 +113,34 @@ mod tests {
             }
         );
     }
+    #[test]
+    fn projected_history_reserves_output_and_rounded_context() {
+        let sizes = [14_000usize, 14_000, 14_000, 14_000, 4_000];
+        let rounded = |w: Window| {
+            let prompt = 1000 + sizes[w.start..].iter().sum::<usize>();
+            ((prompt as u32 + 2048 + 255) / 256 * 256).min(65_536)
+        };
+        let target = Some(HISTORY_TARGET_CONTEXT);
+        let selected = select_window(sizes.len(), true, |w|
+            within_history_target(Some(rounded(w)), target));
+        assert_eq!(selected.start, 3);
+        assert!(rounded(selected) <= HISTORY_TARGET_CONTEXT);
+        assert_eq!(selected, select_window(sizes.len(), true, |w|
+            within_history_target(Some(rounded(w)), target)));
+        let unbounded = select_window(sizes.len(), true, |w|
+            within_history_target(Some(rounded(w)), None));
+        assert_eq!(unbounded.start, 0);
+    }
+
+    #[test]
+    fn minimum_above_soft_target_remains_intact() {
+        let selected = select_window(3, true, |w| {
+            let required = 40_192 + (2 - w.start) as u32 * 256;
+            within_history_target(Some(required), Some(HISTORY_TARGET_CONTEXT))
+        });
+        assert_eq!(selected, Window { start: 2, summary: true });
+        assert!(within_history_target(Some(40_192), None));
+        assert!(!within_history_target(None, None));
+    }
+
 }

@@ -1283,16 +1283,18 @@ fn prepare_local_prompt(
     memory_budget: Option<u64>,
     mut sections: Option<&mut metrics::Sections>,
 ) -> Result<(String, usize), String> {
+    // Only projected history gets a soft target. The real budget remains
+    // authoritative for the indivisible current turn and for allocation.
+    let projected_history = history.and_then(LocalHistory::project_historical_results);
+    let history_target = projected_history.as_ref().map(|_| context_window::HISTORY_TARGET_CONTEXT);
+    let history = projected_history.as_ref().or(history);
     let fits = |candidate: &[(String, String)]| {
         render_local_prompt(model, template, candidate).is_ok_and(|prompt| {
             let tokens = model.vocab().tokenize(prompt.as_bytes(), false, true).len() + 1;
-            context_for_request(tokens, output_tokens, model.n_ctx_train(), profile, memory_budget).is_ok()
+            let context = context_for_request(tokens, output_tokens, model.n_ctx_train(), profile, memory_budget).ok();
+            context_window::within_history_target(context, history_target)
         })
     };
-    // Project old tool-heavy turns before selecting the window. The normal
-    // path performs no additional prompt tokenization.
-    let projected_history = history.and_then(LocalHistory::project_historical_results);
-    let history = projected_history.as_ref().or(history);
     let mut fitted = history.map(|history| history.fit_measured(fits, sections.as_deref_mut()));
     let mut messages = fitted.as_deref().unwrap_or(messages);
     // Measure the selected prompt once. Reuse this count for the projection gate.
@@ -1312,6 +1314,10 @@ fn prepare_local_prompt(
         context_for_request(tokens, output_tokens, model.n_ctx_train(), profile, memory_budget)?;
     } else {
         context_for_request(base_tokens, output_tokens, model.n_ctx_train(), profile, memory_budget)?;
+    }
+
+    if let Some(s) = sections.as_deref_mut() {
+        s.history_target_ctx_tokens = history_target.unwrap_or(0);
     }
 
     let Some(context) = blackboard_context
@@ -1362,7 +1368,9 @@ fn prepare_local_prompt(
         let mut candidate = messages.to_vec();
         append_blackboard_data(&mut candidate[user_index].1, &headers, &facts[..count]);
         let rendered = render_local_prompt(model, template, &candidate)?;
-        if fits(&rendered).is_ok() {
+        if fits(&rendered).is_ok_and(|context|
+            context_window::within_history_target(Some(context), history_target)
+        ) {
             selected = count;
             best = rendered;
             lower = count + 1;
@@ -2228,6 +2236,10 @@ mod context_history_tests {
         assert!(!reduced.contains("anthropic:ToolResultBlock_3_0"));
         assert!(reduced.contains(&"x".repeat(12_300)));
         assert_eq!(render(&history), original);
+        // A reload with the same persisted references produces the same prefix.
+        let mut reloaded = LocalHistory::new(Some("rules".into()), "tools", &messages);
+        reloaded.readable_results = true;
+        assert_eq!(render(&reloaded.project_historical_results().unwrap()), reduced);
     }
 
     #[test]
