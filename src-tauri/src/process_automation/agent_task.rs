@@ -14,6 +14,97 @@ use super::tool_loop::{run_tool_loop, CompletionToolConfig, ToolLoopConfig};
 
 type Result<T> = std::result::Result<T, String>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputPropertyKind {
+    Iri,
+    Text,
+}
+
+fn output_property_kind(conn: &rusqlite::Connection, property: &str) -> Result<OutputPropertyKind> {
+    let types = get_all_iri_properties(conn, property, "rdf:type")
+        .map_err(|_| format!("cannot read outputProperty type for {property}"))?;
+    match (
+        types.iter().any(|iri| iri == "owl:ObjectProperty"),
+        types.iter().any(|iri| iri == "owl:DatatypeProperty"),
+    ) {
+        (true, false) => Ok(OutputPropertyKind::Iri),
+        (false, true) => Ok(OutputPropertyKind::Text),
+        _ => Err(format!(
+            "outputProperty {property} must be exactly one of ObjectProperty or DatatypeProperty"
+        )),
+    }
+}
+
+fn valid_iri(value: &str) -> bool {
+    let Some((scheme, rest)) = value.split_once(':') else {
+        return false;
+    };
+    !scheme.is_empty()
+        && scheme
+            .chars()
+            .enumerate()
+            .all(|(index, ch)| ch.is_ascii_alphanumeric() || (index > 0 && matches!(ch, '+' | '-' | '.')))
+        && !rest.is_empty()
+        && !value.chars().any(char::is_whitespace)
+}
+
+fn persist_completion_output(
+    conn: &mut rusqlite::Connection,
+    control: &str,
+    property: &str,
+    output_iri: &str,
+    output_value: &str,
+) -> Result<String> {
+    let kind = output_property_kind(conn, property)?;
+    match (output_iri.is_empty(), output_value.is_empty(), kind) {
+        (false, true, OutputPropertyKind::Iri) if valid_iri(output_iri) => {
+            if !matches!(Individual::get(conn, output_iri), Ok(Some(_))) {
+                return Err(format!(
+                    "outputProperty {property} requires an existing IRI deliverable"
+                ));
+            }
+            crate::owl::with_transaction(conn, |conn| {
+                replace_all_property_iris(conn, control, property, &[output_iri], "process_automation")
+                    .map_err(|error| error.to_string())
+            })
+                .map_err(|_| {
+                    format!("failed to write outputProperty {property} on {control}")
+                })?;
+            Ok(output_iri.to_string())
+        }
+        (true, false, OutputPropertyKind::Text) => {
+            crate::owl::with_transaction(conn, |conn| {
+                replace_all_property_literals(conn, control, property, &[output_value], "process_automation")
+                    .map_err(|error| error.to_string())
+            })
+                .map_err(|_| {
+                    format!("failed to write outputProperty {property} on {control}")
+                })?;
+            Ok(output_value.to_string())
+        }
+        (true, true, _) => Err(format!(
+            "configured outputProperty {property} has no deliverable"
+        )),
+        _ => Err(format!(
+            "deliverable type does not match configured outputProperty {property}"
+        )),
+    }
+}
+
+fn persist_task_completion(
+    conn: &mut rusqlite::Connection,
+    control: &str,
+    property: &str,
+    completion: Option<(&str, &str)>,
+) -> Result<String> {
+    let Some((output_iri, output_value)) = completion else {
+        return Err(format!(
+            "AgentTask completed without a typed task_complete deliverable for outputProperty {property} on {control}"
+        ));
+    };
+    persist_completion_output(conn, control, property, output_iri, output_value)
+}
+
 pub(super) fn to_storage_blocks(
     content: &MessageContent,
 ) -> Vec<crate::commands::chat_storage::ContentBlock> {
@@ -371,72 +462,44 @@ pub async fn execute_agent_task(
     )
     .await?;
 
-    let deliverable_iri = output.completion.as_ref().and_then(|c| {
-        let s = c.output_iri.as_str();
-        if !s.is_empty() && s.contains(':') && !s.contains(' ') {
-            Some(s.to_string())
-        } else {
-            None
+    let (persisted_output, output_delivery_error) = if let Some(prop) = output_property_iri.as_deref() {
+        let control = ctx.get("self").cloned().ok_or_else(|| {
+            format!("AgentTask {} has outputProperty {} but no control instance", node_iri, prop)
+        })?;
+        let completion = output
+            .completion
+            .as_ref()
+            .map(|completion| (completion.output_iri.clone(), completion.output_value.clone()));
+        let control_for_write = control.clone();
+        let property_for_write = prop.to_string();
+        let delivery_result = executor
+            .write(move |conn| {
+                persist_task_completion(
+                    conn,
+                    &control_for_write,
+                    &property_for_write,
+                    completion
+                        .as_ref()
+                        .map(|(output_iri, output_value)| (output_iri.as_str(), output_value.as_str())),
+                )
+            })
+            .await;
+        match delivery_result {
+            Ok(delivery) => (Some(delivery), None),
+            Err(error) => {
+                crate::commands::log_backend(
+                    "error",
+                    &format!(
+                        "[agent_task] output delivery failed node={} control={} property={}: {}",
+                        node_iri, control, prop, error
+                    ),
+                );
+                (None, Some(error))
+            }
         }
-    });
-
-    let deliverable_text = output.completion.as_ref().and_then(|c| {
-        if !c.output_value.is_empty() {
-            Some(c.output_value.clone())
-        } else {
-            None
-        }
-    });
-
-    if let (Some(prop), Some(control)) = (output_property_iri, ctx.get("self").cloned()) {
-        let prop_log = prop.clone();
-        let control_log = control.clone();
-        if let Some(deliverable) = deliverable_iri {
-            let prop_clone = prop.clone();
-            let control_clone = control.clone();
-            executor
-                .write(move |conn| {
-                    replace_all_property_iris(
-                        conn,
-                        &control_clone,
-                        &prop_clone,
-                        &[deliverable.as_str()],
-                        "process_automation",
-                    )
-                    .map_err(|e| e.to_string())?;
-                    Ok(String::new())
-                })
-                .await
-                .unwrap_or_else(|e| {
-                    crate::commands::log_backend(
-                        "error",
-                        &format!(
-                            "[agent_task] failed to write deliverable IRI to outputProperty {}: {}",
-                            prop_log, e
-                        ),
-                    );
-                    String::new()
-                });
-        } else if let Some(text) = deliverable_text {
-            let prop_clone = prop.clone();
-            let control_clone = control.clone();
-            executor.write(move |conn| {
-                replace_all_property_literals(conn, &control_clone, &prop_clone, &[text.as_str()], "process_automation")
-                    .map_err(|e| e.to_string())?;
-                Ok(String::new())
-            }).await.unwrap_or_else(|e| {
-                crate::commands::log_backend("error", &format!(
-                    "[agent_task] failed to write deliverable text to outputProperty {}: {}", prop_log, e
-                ));
-                String::new()
-            });
-        } else {
-            crate::commands::log_backend("warn", &format!(
-                "[agent_task] outputProperty {} configured but no deliverable (output_iri/output_value) produced — controlInstance {} was not written",
-                prop_log, control_log
-            ));
-        }
-    }
+    } else {
+        (None, None)
+    };
 
     let conv_iri = create_conversation(
         &executor,
@@ -464,6 +527,12 @@ pub async fn execute_agent_task(
     )
     .ok();
 
+    if let Some(error) = output_delivery_error {
+        return Err(error);
+    }
+    if let Some(delivery) = persisted_output {
+        return Ok(delivery);
+    }
     match output.completion {
         Some(c) => Ok(if !c.output_iri.is_empty() {
             c.output_iri
@@ -473,5 +542,128 @@ pub async fn execute_agent_task(
             c.message
         }),
         None => Ok(output.last_text),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eavto::{store, test_helpers::setup_test_db, Triple};
+
+    fn seed_property(conn: &mut rusqlite::Connection, property: &str, kind: OutputPropertyKind) {
+        let class = match kind {
+            OutputPropertyKind::Iri => "owl:ObjectProperty",
+            OutputPropertyKind::Text => "owl:DatatypeProperty",
+        };
+        store::assert_triples(
+            conn,
+            &[Triple::new(property, "rdf:type", Object::Iri(class.to_string()))],
+            "test",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn fake_task_completion_persists_text_and_iri_to_matching_properties() {
+        let mut conn = setup_test_db();
+        seed_property(&mut conn, "test:textOutput", OutputPropertyKind::Text);
+        seed_property(&mut conn, "test:iriOutput", OutputPropertyKind::Iri);
+        store::assert_triples(
+            &mut conn,
+            &[
+                Triple::new("test:deliverable", "rdf:type", Object::Iri("test:Report".into())),
+                Triple::new("test:control", "rdf:type", Object::Iri("test:Control".into())),
+            ],
+            "test",
+        )
+        .unwrap();
+
+        let completion = |output_iri: &str, output_value: &str| super::super::tool_loop::CompletionResult {
+            output_iri: output_iri.into(),
+            output_value: output_value.into(),
+            message: "completed".into(),
+        };
+        assert_eq!(
+            persist_completion_output(&mut conn, "test:control", "test:textOutput", "", &completion("", "summary").output_value).unwrap(),
+            "summary"
+        );
+        assert_eq!(
+            persist_completion_output(&mut conn, "test:control", "test:iriOutput", &completion("test:deliverable", "").output_iri, "").unwrap(),
+            "test:deliverable"
+        );
+        assert_eq!(
+            crate::owl::get_literal_property(&conn, "test:control", "test:textOutput").unwrap().as_deref(),
+            Some("summary")
+        );
+        assert_eq!(
+            crate::owl::get_iri_property(&conn, "test:control", "test:iriOutput").unwrap().as_deref(),
+            Some("test:deliverable")
+        );
+    }
+
+    #[test]
+    fn configured_output_rejects_missing_invalid_and_mismatched_completion() {
+        let mut conn = setup_test_db();
+        seed_property(&mut conn, "test:textOutput", OutputPropertyKind::Text);
+        seed_property(&mut conn, "test:iriOutput", OutputPropertyKind::Iri);
+        assert!(persist_completion_output(&mut conn, "test:control", "test:textOutput", "", "").is_err());
+        assert!(persist_completion_output(&mut conn, "test:control", "test:textOutput", "bad iri", "").is_err());
+        assert!(persist_completion_output(&mut conn, "test:control", "test:textOutput", "", "text").is_ok());
+        assert!(persist_completion_output(&mut conn, "test:control", "test:iriOutput", "", "text").is_err());
+        assert!(persist_completion_output(&mut conn, "test:control", "test:iriOutput", "bad iri", "").is_err());
+    }
+
+    #[test]
+    fn missing_completion_fails_without_touching_preexisting_or_concurrent_output() {
+        let mut conn = setup_test_db();
+        seed_property(&mut conn, "test:textOutput", OutputPropertyKind::Text);
+        persist_completion_output(&mut conn, "test:control", "test:textOutput", "", "preexisting").unwrap();
+        persist_completion_output(&mut conn, "test:control", "test:textOutput", "", "concurrent").unwrap();
+
+        let error = persist_task_completion(&mut conn, "test:control", "test:textOutput", None)
+            .expect_err("a property change cannot substitute for task_complete from this run");
+        assert!(error.contains("task_complete") && error.contains("test:textOutput"));
+        assert!(!error.contains("concurrent"), "failure must not expose output content");
+        assert_eq!(
+            crate::owl::get_literal_property(&conn, "test:control", "test:textOutput").unwrap().as_deref(),
+            Some("concurrent"),
+            "missing completion must leave the concurrent value untouched",
+        );
+    }
+
+    #[test]
+    fn output_persistence_failure_is_propagated() {
+        let mut conn = setup_test_db();
+        seed_property(&mut conn, "test:textOutput", OutputPropertyKind::Text);
+        store::assert_triples(
+            &mut conn,
+            &[Triple::new(
+                "test:control",
+                "test:textOutput",
+                Object::Literal { value: "previous".into(), datatype: Some("xsd:string".into()), language: None },
+            )],
+            "test",
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_agent_task_output BEFORE INSERT ON triples
+             WHEN NEW.subject = 'test:control' AND NEW.predicate = 'test:textOutput'
+             BEGIN SELECT RAISE(ABORT, 'synthetic output write failure'); END;",
+        )
+        .unwrap();
+        let error = persist_completion_output(&mut conn, "test:control", "test:textOutput", "", "synthetic")
+            .expect_err("the synthetic trigger must reject the new output");
+        assert!(error.contains("test:textOutput") && error.contains("test:control"));
+        assert!(!error.contains("synthetic"), "failure should not include deliverable content");
+        assert_eq!(
+            crate::owl::get_literal_property(&conn, "test:control", "test:textOutput").unwrap().as_deref(),
+            Some("previous"),
+            "the failed replacement must roll back its retraction",
+        );
+
+        let mut read_only_conn = setup_test_db();
+        seed_property(&mut read_only_conn, "test:textOutput", OutputPropertyKind::Text);
+        read_only_conn.execute_batch("PRAGMA query_only = ON").unwrap();
+        assert!(persist_completion_output(&mut read_only_conn, "test:control", "test:textOutput", "", "synthetic").is_err());
     }
 }
