@@ -545,7 +545,12 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     .ok();
 
     if !delegated_conv_iri.is_empty() {
-        inject_and_trigger_conversation(app, &delegated_conv_iri, task_iri, &label, &result_text).await;
+        if let Err(error) = crate::commands::chat::focus::record_task_status(
+            executor.inner(), &delegated_conv_iri, task_iri, &status
+        ).await {
+            crate::commands::log_backend("warn", &format!("[task_manager] Could not update task focus: {error}"));
+        }
+        inject_and_trigger_conversation(app, &delegated_conv_iri, task_iri, start_tx, &label, &result_text).await;
     }
 
     Ok(result_text)
@@ -562,6 +567,7 @@ async fn inject_and_trigger_conversation(
     app: &AppHandle,
     conv_iri: &str,
     task_iri: &str,
+    run: i64,
     task_label: &str,
     result: &str,
 ) {
@@ -578,15 +584,15 @@ async fn inject_and_trigger_conversation(
     };
 
     let message = format_delegation_result(task_iri, task_label, result);
-    if let Err(e) = crate::commands::create_user_message(&executor, conv_iri, &message).await {
-        crate::commands::log_backend(
-            "error",
-            &format!(
-                "[task_manager] Failed to inject delegation result into {}: {}",
-                conv_iri, e
-            ),
-        );
-        return;
+    match crate::commands::chat_storage::create_delegated_result_message(
+        &executor, conv_iri, task_iri, run, &message
+    ).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return, // The same execution was already delivered.
+        Err(error) => {
+            crate::commands::log_backend("error", &format!("[task_manager] Failed to deliver result: {error}"));
+            return;
+        }
     }
 
     app.emit(

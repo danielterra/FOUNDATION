@@ -2,6 +2,7 @@ mod cancellation;
 pub mod compaction;
 pub mod conversation;
 mod engine;
+pub(crate) mod focus;
 mod foundation_context;
 pub(crate) mod loop_tools;
 mod message_utils;
@@ -174,6 +175,7 @@ pub async fn chat__send_and_reply(
     conversation_id: String,
     camera_images: Option<Vec<String>>,
     thinking_enabled: Option<bool>,
+    focus_ids: Option<Vec<String>>,
     app: tauri::AppHandle,
     executor: State<'_, DbExecutor>,
     cancellation: State<'_, CancellationState>,
@@ -189,6 +191,12 @@ pub async fn chat__send_and_reply(
     let agent_config = executor
         .read(move |conn| load_agent_config(conn, &conv_id, &app_for_config))
         .await?;
+
+    let focus_state = executor.read({
+        let conversation = conversation_id.clone();
+        move |conn| focus::load(conn, &conversation)
+    }).await?;
+    let selected_focus = focus_state.select(&content, focus_ids.as_deref())?;
 
     if latitude.is_some() || longitude.is_some() {
         super::log_backend(
@@ -297,6 +305,7 @@ pub async fn chat__send_and_reply(
     } else {
         create_user_message(&executor, &conversation_id, &content).await?
     };
+    focus::link_message(&executor, &conversation_id, &user_msg_iri, &selected_focus, true).await?;
     super::log_backend(
         "info",
         &format!("[CHAT] Created user message: {}", user_msg_iri),
@@ -364,16 +373,21 @@ pub async fn chat__send_and_reply(
 
     let content_for_subconscious = content.clone();
     let exclude_iri = user_msg_iri.clone();
-    let subconscious_entities = executor
-        .read(move |conn| {
-            Ok(subconscious::run_subconscious(
-                &content_for_subconscious,
-                Some(&exclude_iri),
-                conn,
-            ))
-        })
-        .await
-        .unwrap_or_default();
+    let scoped = !focus_state.objectives.is_empty() || focus_ids.is_some();
+    let subconscious_entities = if scoped {
+        Vec::new()
+    } else {
+        executor
+            .read(move |conn| {
+                Ok(subconscious::run_subconscious(
+                    &content_for_subconscious,
+                    Some(&exclude_iri),
+                    conn,
+                ))
+            })
+            .await
+            .unwrap_or_default()
+    };
 
     if !subconscious_entities.is_empty() {
         let msg_iri_sc = user_msg_iri.clone();
@@ -405,9 +419,18 @@ pub async fn chat__send_and_reply(
     }
 
     let subconscious_context = subconscious::format_context(&subconscious_entities);
-    let blackboard_context = build_blackboard_context(&executor, &conversation_id).await;
+    let blackboard_context = if scoped {
+        None
+    } else {
+        build_blackboard_context(&executor, &conversation_id).await
+    };
 
     let first_turn_ctx = engine::FirstTurnContext {
+        focus_ids: if focus_state.objectives.is_empty() && focus_ids.is_none() {
+            None
+        } else {
+            Some(selected_focus)
+        },
         camera_images,
         attachment_binaries,
         files_needing_summary,

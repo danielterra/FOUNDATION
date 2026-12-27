@@ -27,6 +27,7 @@ const MAX_TOOL_LOOPS: usize = 200;
 /// Context injected only on the first API call of a new user turn.
 /// During recovery loops this is None — history already contains everything.
 pub struct FirstTurnContext {
+    pub focus_ids: Option<Vec<String>>,
     pub camera_images: Option<Vec<String>>,
     pub attachment_binaries: Vec<(String, String)>,
     pub files_needing_summary: Vec<(String, String)>,
@@ -145,6 +146,26 @@ pub async fn run_conversation_loop(
     } else {
         load_conversation_history(executor, conversation_id, agent_config.max_tokens).await?
     };
+    let human_conversation = executor.read({
+        let conversation = conversation_id.to_owned();
+        move |conn| crate::core_ontology::conversation::is_human_conversation(conn, &conversation)
+            .map_err(|e| e.to_string())
+    }).await?;
+    let initial_focus = executor.read({
+        let conversation = conversation_id.to_owned();
+        move |conn| super::focus::load(conn, &conversation)
+    }).await?;
+    if !initial_focus.objectives.is_empty() {
+        let selected = first_turn_ctx.as_ref().and_then(|ctx| ctx.focus_ids.as_ref())
+            .or_else(|| cached_history.last().and_then(|m| initial_focus.links.get(&m.iri)))
+            .unwrap_or(&initial_focus.last_focus);
+        let ids: Vec<_> = initial_focus.links.keys()
+            .filter(|id| initial_focus.includes(id, selected)).cloned().collect();
+        let linked = crate::commands::chat_storage::load_focused_messages(executor, conversation_id, ids, agent_config.max_tokens).await?;
+        let mut seen: std::collections::HashSet<_> = cached_history.iter().map(|m| m.iri.clone()).collect();
+        cached_history.extend(linked.into_iter().filter(|m| seen.insert(m.iri.clone())));
+        cached_history.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then(a.iri.cmp(&b.iri)));
+    }
     if let Some(trace) = super::retry_trace::current() {
         trace.mark("history", history_start);
     }
@@ -187,8 +208,21 @@ pub async fn run_conversation_loop(
             break 'main;
         }
 
-        // Use the in-memory cache — no DB read needed.
-        let history = &cached_history;
+        // Refresh the index each generation, including asynchronous updates.
+        let focus_state = executor.read({
+            let conversation = conversation_id.to_owned();
+            move |conn| super::focus::load(conn, &conversation)
+        }).await?;
+        let selected_focus = first_turn_ctx.as_ref().and_then(|ctx| ctx.focus_ids.clone())
+            .or_else(|| cached_history.last().and_then(|m| focus_state.links.get(&m.iri).cloned()))
+            .unwrap_or_else(|| focus_state.last_focus.clone());
+        let scoped = !focus_state.objectives.is_empty() || !selected_focus.is_empty()
+            || first_turn_ctx.as_ref().is_some_and(|ctx| ctx.focus_ids.is_some());
+        let history: Vec<_> = if scoped {
+            super::focus::select_history(&cached_history, &focus_state, &selected_focus)
+        } else {
+            cached_history.iter().collect()
+        };
 
         {
             let mut pending_q: Option<(String, usize)> = None; // (tool_use_id, assistant_index)
@@ -260,7 +294,7 @@ pub async fn run_conversation_loop(
         }
 
         let mut api_messages: Vec<crate::ai::ChatMessage> =
-            history.iter().map(message_to_api_format).collect();
+            history.iter().map(|message| message_to_api_format(message)).collect();
 
         // File binaries: re-inject on every iteration. On iterations 2+ the history
         // is reloaded from DB (which only stores FileRef, not the binary), so
@@ -278,8 +312,10 @@ pub async fn run_conversation_loop(
                     ctx.camera_images.as_deref(),
                     &ctx.files_needing_summary,
                 );
-                if let Some(ref sc) = ctx.subconscious_context {
-                    inject_subconscious_context(&mut api_messages, sc);
+                if !scoped {
+                    if let Some(ref sc) = ctx.subconscious_context {
+                        inject_subconscious_context(&mut api_messages, sc);
+                    }
                 }
             }
         }
@@ -376,7 +412,10 @@ pub async fn run_conversation_loop(
             conversation_id,
         );
 
-        let blackboard_context = if is_first_iteration {
+        // The global blackboard summary can contain unrelated objectives.
+        let blackboard_context = if scoped {
+            None
+        } else if is_first_iteration {
             first_turn_ctx
                 .as_ref()
                 .and_then(|ctx| ctx.blackboard_context.clone())
@@ -390,7 +429,7 @@ pub async fn run_conversation_loop(
             trace.mark("prompt_and_tools", preparation_started);
         }
 
-        let request = crate::ai::GenerateRequest {
+        let mut request = crate::ai::GenerateRequest {
             messages: api_messages,
             max_tokens: Some(agent_config.max_output_tokens),
             temperature: None,
@@ -405,6 +444,11 @@ pub async fn run_conversation_loop(
             },
             tool_choice: None,
         };
+        if scoped || human_conversation {
+            crate::ai::objective_context::prepare(
+                &mut request, &selected_focus, &focus_state.index_text(), &agent_config.agent_iri
+            )?;
+        }
 
         let conversation_id_for_validation = conversation_id.to_string();
         let is_active = executor
@@ -645,6 +689,9 @@ pub async fn run_conversation_loop(
             });
         }
 
+        if scoped {
+            super::focus::link_message(executor, conversation_id, &assistant_msg_iri, &selected_focus, false).await?;
+        }
         // Build the assistant message in-memory and append to cache — no DB read needed.
         let assistant_msg = AIConversationMessage {
             tool_result_refs: Vec::new(),
@@ -695,6 +742,9 @@ pub async fn run_conversation_loop(
             let (tool_result_msg_iri, tool_result_msg, mut new_steps) =
                 execute_tools_from_message(executor, app, conversation_id, &assistant_msg, agent_config.is_local, &agent_config.tool_scope).await?;
 
+            if scoped && !tool_result_msg.content.is_empty() {
+                super::focus::link_message(executor, conversation_id, &tool_result_msg_iri, &selected_focus, false).await?;
+            }
             // Append tool result to cache so the next iteration sees it immediately.
             cached_tokens += tool_result_msg.token_count.unwrap_or(0);
             cached_history.push(tool_result_msg);

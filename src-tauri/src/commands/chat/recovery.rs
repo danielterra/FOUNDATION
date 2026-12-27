@@ -111,6 +111,11 @@ fn build_recovery_first_turn_ctx(
     conn: &Connection,
     conversation_id: &str,
 ) -> Option<super::engine::FirstTurnContext> {
+    // A scoped turn must not retrieve the global subconscious context.
+    if super::focus::load(conn, conversation_id).ok()
+        .is_some_and(|state| !state.objectives.is_empty()) {
+        return None;
+    }
     let last_user_msg: String = conn
         .query_row(
             "SELECT t_msg.subject FROM triples t_msg
@@ -143,6 +148,7 @@ fn build_recovery_first_turn_ctx(
     let formatted = super::subconscious::format_context(&entities)?;
 
     Some(super::engine::FirstTurnContext {
+        focus_ids: None,
         camera_images: None,
         attachment_binaries: vec![],
         files_needing_summary: vec![],

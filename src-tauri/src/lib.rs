@@ -264,6 +264,8 @@ pub fn run() {
             commands::chat__get_message_by_iri,
             commands::chat__get_conversation_snapshot_tx,
             commands::chat__send_and_reply,
+            commands::chat::focus::chat__focus_state,
+            commands::chat::focus::chat__focus_update,
             commands::chat__cancel,
             commands::chat__edit_and_retry,
             commands::chat__retry_from_message,

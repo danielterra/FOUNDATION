@@ -136,6 +136,18 @@ pub async fn execute_tools_from_message(
             );
             let (content, is_error) =
                 execute_tool(executor, app, conversation_id, name, input).await;
+            if name == "assert_individual" && !is_error {
+                if let Ok(result) = serde_json::from_str::<serde_json::Value>(&content) {
+                    for task in created_iris(&result) {
+                        if let Err(error) = super::focus::bind_task_origin(
+                            executor, conversation_id, task, &assistant_message.iri
+                        ).await {
+                            // The tool already ran. Never retry its effect for a metadata error.
+                            log_backend("warn", &format!("[CHAT] Could not link task focus: {error}"));
+                        }
+                    }
+                }
+            }
             let duration_ms = start.elapsed().as_millis() as u64;
             log_backend(
                 "info",
@@ -201,6 +213,26 @@ pub async fn execute_tools_from_message(
     )
     .ok();
     Ok((iri, tool_result_msg, trace_steps))
+}
+
+fn created_iris(result: &serde_json::Value) -> Vec<&str> {
+    if let Some(iri) = result.get("iri").and_then(|v| v.as_str()) {
+        return vec![iri];
+    }
+    result.get("results").and_then(|v| v.as_array()).into_iter().flatten()
+        .flat_map(created_iris).collect()
+}
+
+#[cfg(test)]
+mod created_iris_tests {
+    #[test]
+    fn batch_and_single_results_return_only_created_ids() {
+        let result = serde_json::json!({"operationsCompleted": 3, "results": [
+            {"iri": "test:one"}, null, {"results": [{"iri": "test:two"}]}
+        ]});
+        assert_eq!(super::created_iris(&result), ["test:one", "test:two"]);
+        assert!(super::created_iris(&serde_json::json!({"other": "test:unrelated"})).is_empty());
+    }
 }
 
 async fn execute_tool(

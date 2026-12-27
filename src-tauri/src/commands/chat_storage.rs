@@ -237,7 +237,21 @@ async fn create_message_with_priority(
     collect_result_refs: bool,
 ) -> Result<(String, Vec<(String, String)>), String> {
     create_message_with_cutoff(executor, conversation_id, role, blocks, model, stop_reason,
-        tokens, priority, collect_result_refs, None).await
+        tokens, priority, collect_result_refs, None, None).await
+}
+
+/// Deliver a delegated result once per task execution. A duplicate returns no new message.
+pub(crate) async fn create_delegated_result_message(
+    executor: &DbExecutor, conversation: &str, task: &str, run: i64, text: &str,
+) -> Result<Option<String>, String> {
+    use sha2::{Digest, Sha256};
+    let digest = hex::encode(Sha256::digest(text.as_bytes()));
+    let (iri, _) = create_message_with_cutoff(
+        executor, conversation, "user", vec![ContentBlock::Text { text: text.to_owned() }],
+        None, None, None, crate::write_priority::USER_ACTION, false, None,
+        Some((task.to_owned(), run, digest)),
+    ).await?;
+    Ok((!iri.is_empty()).then_some(iri))
 }
 
 /// Store the summary and its cutoff in one transaction.
@@ -246,7 +260,7 @@ pub(crate) async fn create_compaction_message(
 ) -> Result<String, String> {
     create_message_with_cutoff(executor, conversation_id, "compaction",
         vec![ContentBlock::CompactionSummary { text: summary }], None, None, None,
-        crate::write_priority::DEFAULT, false, Some(cutoff.to_owned()))
+        crate::write_priority::DEFAULT, false, Some(cutoff.to_owned()), None)
         .await.map(|(iri, _)| iri)
 }
 
@@ -261,6 +275,7 @@ async fn create_message_with_cutoff(
     priority: u8,
     collect_result_refs: bool,
     cutoff: Option<String>,
+    receipt: Option<(String, i64, String)>,
 ) -> Result<(String, Vec<(String, String)>), String> {
     let timestamp = chrono::Utc::now().timestamp_millis();
     let message_iri = format!("foundation:AIConversationMessage_{}", timestamp);
@@ -274,10 +289,16 @@ async fn create_message_with_cutoff(
     let stop_reason_opt = stop_reason.map(|s| s.to_string());
 
     let (refs_tx, refs_rx) = tokio::sync::oneshot::channel();
-    executor
+    let created_iri = executor
         .write_with_priority(priority, move |conn| {
-            let atomic = cutoff.is_some();
+            let atomic = cutoff.is_some() || receipt.is_some();
             let write_message = |conn: &mut Connection| {
+            if let Some((task, run, digest)) = &receipt {
+                if crate::commands::chat::focus::receipt_exists(conn, &conversation_iri, task, *run, digest)? {
+                    let _ = refs_tx.send(Vec::new());
+                    return Ok(String::new());
+                }
+            }
             // Build all triples in memory first, then insert in a single append_triples call.
             // This bypasses the OWL validation pipeline (has_prop + cardinality + domain/range
             // checks) that add_property runs per-property. For a brand-new IRI every check
@@ -453,6 +474,11 @@ async fn create_message_with_cutoff(
             } else {
                 Vec::new()
             };
+            if let Some((task, run, digest)) = &receipt {
+                crate::commands::chat::focus::record_receipt(
+                    conn, &conversation_iri, task, *run, digest, &msg_iri_clone
+                )?;
+            }
             let _ = refs_tx.send(refs);
             Ok(msg_iri_clone)
             };
@@ -462,9 +488,11 @@ async fn create_message_with_cutoff(
     // Consume provenance only after the writer reports success.
     let result_refs = refs_rx.await.map_err(|_| "Result references unavailable".to_string())?;
 
-    crate::search::enqueue_reindex_subjects(&[message_iri.clone()]);
+    if !created_iri.is_empty() {
+        crate::search::enqueue_reindex_subjects(&[created_iri.clone()]);
+    }
 
-    Ok((message_iri, result_refs))
+    Ok((created_iri, result_refs))
 }
 
 // Use the same property restrictions as read_property_page. Fail closed if
@@ -1770,6 +1798,79 @@ mod compaction_selection_tests {
 }
 
 /// Keep user message boundaries for the local model's turn budget.
+#[cfg(test)]
+mod focused_history_tests {
+    #[test]
+    fn focused_history_includes_bounding_user() {
+        // Each entry is (starts a user turn, tokens), in chronological order.
+        let cases = [(true, 4), (false, 4), (true, 4), (false, 4), (false, 4)];
+        let start = super::focused_history_start(&cases, 6);
+        assert_eq!(start, 2);
+    }
+}
+
+fn focused_history_start(metadata: &[(bool, usize)], max_tokens: usize) -> usize {
+    let mut start = metadata.len();
+    let mut tokens = 0usize;
+    for (i, (is_user_turn, count)) in metadata.iter().enumerate().rev() {
+        tokens = tokens.saturating_add(*count);
+        start = i;
+        if *is_user_turn && tokens >= max_tokens { break; }
+    }
+    start
+}
+
+/// Load linked messages even when a global compaction moved its cutoff past them.
+/// Only IDs owned by the requested conversation are accepted.
+pub async fn load_focused_messages(
+    executor: &DbExecutor, conversation: &str, ids: Vec<String>, max_tokens: usize,
+) -> Result<Vec<AIConversationMessage>, String> {
+    let conversation = conversation.to_owned();
+    executor.read(move |conn| {
+        let messages = crate::eavto::query::batch_load_triples_for_subjects(conn, &ids)
+            .map_err(|e| e.to_string())?;
+        let mut ids: Vec<_> = ids.into_iter().filter(|id| messages.get(id).is_some_and(|triples|
+            triple_iris(triples, "foundation:partOfConversation").iter().any(|c| c == &conversation)
+        )).collect();
+        ids.sort_by_key(|id| {
+            let time = messages.get(id).and_then(|triples| triples.iter().find_map(|t| {
+                if t.predicate == "foundation:sentAt" {
+                    if let Object::DateTime(value) = &t.object { return Some(value.clone()); }
+                }
+                None
+            })).unwrap_or_default();
+            (time, id.clone())
+        });
+        // Keep complete user turns, even when the most recent turn exceeds the budget.
+        let metadata: Vec<_> = ids.iter().map(|id| {
+            let triples = &messages[id];
+            let user = triple_str(triples, "foundation:role").as_deref() == Some("user")
+                && crate::core_ontology::chat::message_has_non_tool_result_block(conn, id);
+            let tokens = triple_int(triples, "foundation:tokenCount").unwrap_or(1).max(1) as usize;
+            (user, tokens)
+        }).collect();
+        let start = focused_history_start(&metadata, max_tokens);
+        let ids = &ids[start..];
+        let blocks: Vec<_> = ids.iter().filter_map(|id| messages.get(id))
+            .flat_map(|t| triple_iris(t, "foundation:hasContentBlock")).collect();
+        let block_map = crate::eavto::query::batch_load_triples_for_subjects(conn, &blocks)
+            .map_err(|e| e.to_string())?;
+        let uses: Vec<_> = block_map.values().flat_map(|t| t.iter()
+            .filter(|tr| tr.predicate == "anthropic:resultOf")
+            .filter_map(|tr| tr.object.as_iri().map(str::to_owned))).collect();
+        let use_map = crate::eavto::query::batch_load_triples_for_subjects(conn, &uses)
+            .map_err(|e| e.to_string())?;
+        let mut result = Vec::new();
+        for id in ids {
+            if let Some(triples) = messages.get(id) {
+                result.push(load_message_from_batch(id, triples, &block_map, &use_map, false)?);
+            }
+        }
+        result.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then(a.iri.cmp(&b.iri)));
+        Ok(result)
+    }).await
+}
+
 pub async fn load_conversation_history_preserving_turns(
     executor: &DbExecutor,
     conversation_id: &str,
