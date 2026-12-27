@@ -80,6 +80,8 @@ pub struct DocumentSource {
 /// A message in an AI conversation
 #[derive(Debug, Clone, Serialize)]
 pub struct AIConversationMessage {
+    #[serde(skip)]
+    pub(crate) tool_result_refs: Vec<(String, String)>,
     pub iri: String,
     pub role: String,
     pub content: Vec<ContentBlock>,
@@ -108,8 +110,10 @@ pub async fn create_user_message(
         None,
         None,
         crate::write_priority::USER_ACTION,
+        false,
     )
     .await
+    .map(|(iri, _)| iri)
 }
 
 pub async fn create_user_message_with_blocks(
@@ -126,8 +130,10 @@ pub async fn create_user_message_with_blocks(
         None,
         None,
         crate::write_priority::USER_ACTION,
+        false,
     )
     .await
+    .map(|(iri, _)| iri)
 }
 
 pub async fn create_user_message_raw(
@@ -146,8 +152,10 @@ pub async fn create_user_message_raw(
         None,
         None,
         crate::write_priority::USER_ACTION,
+        false,
     )
     .await
+    .map(|(iri, _)| iri)
 }
 
 pub async fn create_assistant_message(
@@ -198,8 +206,23 @@ pub(crate) async fn create_message(
         stop_reason,
         tokens,
         crate::write_priority::DEFAULT,
+        false,
     )
     .await
+    .map(|(iri, _)| iri)
+}
+
+pub(crate) async fn create_message_with_result_refs(
+    executor: &DbExecutor,
+    conversation_id: &str,
+    role: &str,
+    blocks: Vec<ContentBlock>,
+) -> Result<(String, Vec<(String, String)>), String> {
+    create_message_with_priority(
+        executor, conversation_id, role, blocks, None, None, None,
+        crate::write_priority::DEFAULT,
+        true,
+    ).await
 }
 
 async fn create_message_with_priority(
@@ -211,7 +234,8 @@ async fn create_message_with_priority(
     stop_reason: Option<&str>,
     tokens: Option<(usize, usize, usize, usize)>,
     priority: u8,
-) -> Result<String, String> {
+    collect_result_refs: bool,
+) -> Result<(String, Vec<(String, String)>), String> {
     let timestamp = chrono::Utc::now().timestamp_millis();
     let message_iri = format!("foundation:AIConversationMessage_{}", timestamp);
 
@@ -223,6 +247,7 @@ async fn create_message_with_priority(
     let model_opt = model.map(|s| s.to_string());
     let stop_reason_opt = stop_reason.map(|s| s.to_string());
 
+    let (refs_tx, refs_rx) = tokio::sync::oneshot::channel();
     executor
         .write_with_priority(priority, move |conn| {
             // Build all triples in memory first, then insert in a single append_triples call.
@@ -380,13 +405,38 @@ async fn create_message_with_priority(
 
             crate::owl::touch(conn, &conversation_iri);
 
+            let refs = if collect_result_refs
+                && blocks.iter().any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+                && result_refs_allowed(conn) {
+                block_iris.iter().zip(blocks.iter()).filter_map(|(iri, block)| {
+                    match block {
+                        ContentBlock::ToolResult { tool_use_id, .. } if !tool_use_id.is_empty() =>
+                            Some((tool_use_id.clone(), iri.clone())),
+                        _ => None,
+                    }
+                }).collect()
+            } else {
+                Vec::new()
+            };
+            let _ = refs_tx.send(refs);
             Ok(msg_iri_clone)
         })
         .await?;
+    // Consume provenance only after the writer reports success.
+    let result_refs = refs_rx.await.map_err(|_| "Result references unavailable".to_string())?;
 
     crate::search::enqueue_reindex_subjects(&[message_iri.clone()]);
 
-    Ok(message_iri)
+    Ok((message_iri, result_refs))
+}
+
+// Use the same property restrictions as read_property_page. Fail closed if
+// the secret configuration cannot be read.
+fn result_refs_allowed(conn: &Connection) -> bool {
+    let property = "anthropic:resultContent";
+    !crate::core_ontology::whatsapp::is_internal_payload_property(property)
+        && crate::core_ontology::property_configuration::secret_property_iris(conn)
+            .is_ok_and(|secrets| !secrets.contains(property))
 }
 
 /// Collect triples for all content blocks into `out`, returning the block IRIs.
@@ -1486,6 +1536,7 @@ fn load_message_from_batch(
     msg_triples: &[Triple],
     block_triples_map: &std::collections::HashMap<String, Vec<Triple>>,
     tool_use_triples_map: &std::collections::HashMap<String, Vec<Triple>>,
+    allow_result_refs: bool,
 ) -> Result<AIConversationMessage, String> {
     let role = triple_str(msg_triples, "foundation:role").ok_or("Missing role")?;
 
@@ -1510,18 +1561,32 @@ fn load_message_from_batch(
     let output_tokens = triple_int(msg_triples, "foundation:outputTokens").map(|n| n as usize);
 
     let block_iris = triple_iris(msg_triples, "foundation:hasContentBlock");
-    let mut indexed_blocks: Vec<(i64, ContentBlock)> = block_iris
+    let mut indexed_blocks: Vec<(i64, ContentBlock, String)> = block_iris
         .iter()
         .filter_map(|block_iri| {
-            block_triples_map
-                .get(block_iri)
+            block_triples_map.get(block_iri)
                 .and_then(|bt| parse_content_block_from_batch(bt, tool_use_triples_map))
+                .map(|(index, block)| (index, block, block_iri.clone()))
         })
         .collect();
-    indexed_blocks.sort_by_key(|(idx, _)| *idx);
-    let content = indexed_blocks.into_iter().map(|(_, b)| b).collect();
+    indexed_blocks.sort_by_key(|(idx, _, _)| *idx);
+    let tool_result_refs = if allow_result_refs {
+        indexed_blocks.iter().filter_map(|(_, block, block_iri)| match block {
+            ContentBlock::ToolResult { tool_use_id, .. } if !tool_use_id.is_empty()
+                && block_triples_map.get(block_iri).is_some_and(|triples|
+                    triples.iter().any(|triple| triple.predicate == "anthropic:resultContent"
+                        && matches!(&triple.object, Object::Literal { .. }))
+                ) =>
+                Some((tool_use_id.clone(), block_iri.clone())),
+            _ => None,
+        }).collect()
+    } else {
+        Vec::new()
+    };
+    let content = indexed_blocks.into_iter().map(|(_, b, _)| b).collect();
 
     Ok(AIConversationMessage {
+        tool_result_refs,
         iri: iri.to_string(),
         role,
         content,
@@ -1576,6 +1641,7 @@ async fn load_conversation_history_impl(
     let t_read_start = std::time::Instant::now();
     let selected = executor.read(move |conn| {
         let t0 = std::time::Instant::now();
+        let allow_result_refs = preserve_turns && result_refs_allowed(conn);
 
         // If a compaction exists, only load messages after the last summarized message.
         // The compaction message itself is included because its sentAt > summaryUpToMessage.sentAt.
@@ -1681,6 +1747,7 @@ async fn load_conversation_history_impl(
 
             let summary_ts = compaction_ts.saturating_sub(1);
             let summary_msg = AIConversationMessage {
+                tool_result_refs: Vec::new(),
                 iri: format!("synthetic:summary_{}", compaction_ts),
                 role: "user".to_string(),
                 content: vec![ContentBlock::Text {
@@ -1715,7 +1782,7 @@ async fn load_conversation_history_impl(
             let mut recent_msgs: Vec<AIConversationMessage> = recent_iris.iter()
                 .filter_map(|iri| {
                     msg_triples_map.get(iri.as_str()).and_then(|msg_triples| {
-                        load_message_from_batch(iri, msg_triples, &block_triples_map, &tool_use_triples_map).ok()
+                        load_message_from_batch(iri, msg_triples, &block_triples_map, &tool_use_triples_map, allow_result_refs).ok()
                     })
                 })
                 .collect();
@@ -1798,7 +1865,7 @@ async fn load_conversation_history_impl(
         let mut selected: Vec<AIConversationMessage> = selected_iris.iter()
             .filter_map(|iri| {
                 msg_triples_map.get(iri.as_str()).and_then(|msg_triples| {
-                    load_message_from_batch(iri, msg_triples, &block_triples_map, &tool_use_triples_map).ok()
+                    load_message_from_batch(iri, msg_triples, &block_triples_map, &tool_use_triples_map, allow_result_refs).ok()
                 })
             })
             .collect();
@@ -1849,6 +1916,7 @@ async fn load_conversation_history_impl(
                         msg.role, msg.iri, prev.iri
                     ),
                 );
+                prev.tool_result_refs.extend(msg.tool_result_refs);
                 prev.content.extend(msg.content);
                 continue;
             }
@@ -1911,6 +1979,7 @@ fn repair_missing_tool_result_pairs(
         call_ids: &[String],
     ) -> AIConversationMessage {
         AIConversationMessage {
+            tool_result_refs: Vec::new(),
             iri: format!("synthetic:tool_results_recovery:{}", assistant.iri),
             role: "user".to_string(),
             content: call_ids
@@ -2285,6 +2354,7 @@ mod tool_result_recovery_tests {
         let call_id = "call-invalid-describe-property";
         let mut history = vec![
             AIConversationMessage {
+                tool_result_refs: Vec::new(),
                 iri: "foundation:assistant-message".to_string(),
                 role: "assistant".to_string(),
                 content: vec![ContentBlock::ToolUse {
@@ -2301,6 +2371,7 @@ mod tool_result_recovery_tests {
                 output_tokens: None,
             },
             AIConversationMessage {
+                tool_result_refs: Vec::new(),
                 iri: "foundation:next-assistant-message".to_string(),
                 role: "assistant".to_string(),
                 content: vec![ContentBlock::Text {
@@ -2333,6 +2404,7 @@ mod tool_result_recovery_tests {
     fn orphan_tool_result_without_preceding_tool_call_is_removed() {
         let mut history = vec![
             AIConversationMessage {
+                tool_result_refs: Vec::new(),
                 iri: "foundation:assistant-message".to_string(),
                 role: "assistant".to_string(),
                 content: vec![ContentBlock::Text {
@@ -2346,6 +2418,7 @@ mod tool_result_recovery_tests {
                 output_tokens: None,
             },
             AIConversationMessage {
+                tool_result_refs: Vec::new(),
                 iri: "foundation:orphan-result-message".to_string(),
                 role: "user".to_string(),
                 content: vec![ContentBlock::ToolResult {
@@ -2371,6 +2444,7 @@ mod tool_result_recovery_tests {
     fn local_recovery_keeps_new_request_after_interrupted_call() {
         fn message(iri: &str, role: &str, content: Vec<ContentBlock>) -> AIConversationMessage {
             AIConversationMessage {
+                tool_result_refs: Vec::new(),
                 iri: iri.into(), role: role.into(), content, timestamp: 1,
                 token_count: None, model: None, stop_reason: None,
                 input_tokens: None, output_tokens: None,
@@ -2398,6 +2472,7 @@ mod tool_result_recovery_tests {
     fn local_recovery_keeps_existing_result_separate_from_next_request() {
         let mut history = vec![
             AIConversationMessage {
+                tool_result_refs: Vec::new(),
                 iri: "call".into(), role: "assistant".into(),
                 content: vec![ContentBlock::ToolUse {
                     id: "call-1".into(), name: "search".into(),
@@ -2406,6 +2481,7 @@ mod tool_result_recovery_tests {
                 input_tokens: None, output_tokens: None,
             },
             AIConversationMessage {
+                tool_result_refs: Vec::new(),
                 iri: "result".into(), role: "user".into(),
                 content: vec![ContentBlock::ToolResult {
                     tool_use_id: "call-1".into(), content: "result".into(),
@@ -2414,6 +2490,7 @@ mod tool_result_recovery_tests {
                 input_tokens: None, output_tokens: None,
             },
             AIConversationMessage {
+                tool_result_refs: Vec::new(),
                 iri: "new".into(), role: "user".into(),
                 content: vec![ContentBlock::Text { text: "new request".into() }],
                 timestamp: 3, token_count: None, model: None, stop_reason: None,

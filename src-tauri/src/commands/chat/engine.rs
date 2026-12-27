@@ -288,6 +288,7 @@ pub async fn run_conversation_loop(
 
         if empty_end_nudged {
             api_messages.push(crate::ai::ChatMessage {
+                tool_result_refs: Vec::new(),
                 is_context_summary: false,
                 is_context_continuation: true,
                 role: "user".to_string(),
@@ -644,6 +645,7 @@ pub async fn run_conversation_loop(
 
         // Build the assistant message in-memory and append to cache — no DB read needed.
         let assistant_msg = AIConversationMessage {
+            tool_result_refs: Vec::new(),
             iri: assistant_msg_iri.clone(),
             role: "assistant".to_string(),
             content: content_blocks.clone(),
@@ -689,7 +691,7 @@ pub async fn run_conversation_loop(
         {
             log_backend("info", "[ENGINE] Executing tools...");
             let (tool_result_msg_iri, tool_result_msg, mut new_steps) =
-                execute_tools_from_message(executor, app, conversation_id, &assistant_msg).await?;
+                execute_tools_from_message(executor, app, conversation_id, &assistant_msg, agent_config.is_local).await?;
 
             // Append tool result to cache so the next iteration sees it immediately.
             cached_tokens += tool_result_msg.token_count.unwrap_or(0);

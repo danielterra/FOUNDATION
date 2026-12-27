@@ -304,6 +304,7 @@ pub async fn run_tool_loop(
             });
         }
         let assistant_msg = ChatMessage {
+            tool_result_refs: Vec::new(),
             is_context_summary: false,
             is_context_continuation: false,
             role: "assistant".to_string(),
@@ -387,6 +388,7 @@ pub async fn run_tool_loop(
                         is_error: Some(false),
                     });
                     messages.push(ChatMessage {
+                        tool_result_refs: Vec::new(),
                         is_context_summary: false,
                         is_context_continuation: false,
                         role: "user".to_string(),
@@ -510,6 +512,7 @@ pub async fn run_tool_loop(
 
         if completion.is_none() {
             let tool_result_msg = ChatMessage {
+                tool_result_refs: Vec::new(),
                 is_context_summary: false,
                 is_context_continuation: false,
                 role: "user".to_string(),
@@ -869,6 +872,7 @@ async fn compact_messages(
 
     let req = GenerateRequest {
         messages: vec![ChatMessage {
+            tool_result_refs: Vec::new(),
             is_context_summary: false,
             is_context_continuation: false,
             role: "user".to_string(),
@@ -891,6 +895,7 @@ async fn compact_messages(
     }
 
     Some(vec![ChatMessage {
+        tool_result_refs: Vec::new(),
         is_context_summary: false,
         is_context_continuation: false,
         role: "user".to_string(),

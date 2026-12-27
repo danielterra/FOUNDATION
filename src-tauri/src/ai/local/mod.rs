@@ -20,6 +20,7 @@ use crate::ai::{ChatMessage, GenerateRequest, GenerateResponse, ToolCall};
 
 mod context_window;
 mod metrics;
+mod result_projection;
 mod turn_frames;
 use crate::commands::local_model::{resolve_local_model, LocalModelDescriptor};
 
@@ -222,6 +223,60 @@ impl LocalHistory {
             |window| fits(&self.render(window)),
         );
         self.render_measured(window, sections)
+    }
+
+    fn project_result(&self) -> Option<Self> {
+        // Only project one persisted, readable result in the current turn.
+        // The original history and the remote provider request stay unchanged.
+        let turn = self.turns.last()?;
+        let mut positions = Vec::new();
+        let mut candidates = Vec::new();
+        for (message_index, message) in turn.iter().enumerate() {
+            let MessageContent::ContentBlocks(blocks) = &message.content else { continue; };
+            for (block_index, block) in blocks.iter().enumerate() {
+                let crate::ai::providers::ContentBlock::ToolResult {
+                    tool_use_id, content, ..
+                } = block else { continue; };
+                let Some(text) = content.as_str() else { continue; };
+                // IDs must be unique in both the message and its provenance.
+                let occurrences = blocks.iter().filter(|block| matches!(block,
+                    crate::ai::providers::ContentBlock::ToolResult { tool_use_id: id, .. }
+                        if id == tool_use_id
+                )).count();
+                let mut refs = message.tool_result_refs.iter().filter(|(id, _)| id == tool_use_id);
+                let iri = refs.next().map(|(_, iri)| iri.as_str());
+                let matching_calls = turn.iter().filter_map(|m| match &m.content {
+                    MessageContent::ContentBlocks(blocks) => Some(blocks),
+                    _ => None,
+                }).flatten().filter(|b| matches!(b,
+                    crate::ai::providers::ContentBlock::ToolUse { id, .. } if id == tool_use_id
+                )).count();
+                let iri = if occurrences == 1 && matching_calls == 1 && refs.next().is_none() { iri } else { None };
+                let index = positions.len();
+                positions.push((message_index, block_index));
+                candidates.push((index, text, iri));
+            }
+        }
+        let (index, iri) = result_projection::largest_readable_result(candidates)?;
+        let iri = iri.to_owned();
+        let (message_index, block_index) = positions[index];
+        let mut projected = self.clone();
+        let message = &mut projected.turns.last_mut().unwrap()[message_index];
+        if let MessageContent::ContentBlocks(blocks) = &mut message.content {
+            if let crate::ai::providers::ContentBlock::ToolResult { content, .. } = &mut blocks[block_index] {
+                let args = serde_json::json!({
+                    "individual_iri": iri,
+                    "property_iri": "anthropic:resultContent",
+                    "page": 1,
+                    "page_size": 2000
+                });
+                *content = serde_json::Value::String(format!(
+                    "Tool result omitted from this local context because it is too large. The saved result is unchanged. To read a bounded page, use read_property_page with {}. Do not repeat the original tool call.",
+                    args
+                ));
+            }
+        }
+        Some(projected)
     }
 
     fn render(&self, window: context_window::Window) -> Vec<(String, String)> {
@@ -1165,23 +1220,32 @@ fn prepare_local_prompt(
     memory_budget: Option<u64>,
     mut sections: Option<&mut metrics::Sections>,
 ) -> Result<(String, usize), String> {
-    let fitted;
-    let messages = if let Some(history) = history {
-        fitted = history.fit_measured(|candidate| {
-            render_local_prompt(model, template, candidate).is_ok_and(|prompt| {
-                let tokens = model.vocab().tokenize(prompt.as_bytes(), false, true).len() + 1;
-                context_for_request(tokens, output_tokens, model.n_ctx_train(), profile, memory_budget).is_ok()
-            })
-        }, sections.as_deref_mut());
-        fitted.as_slice()
-    } else {
-        messages
+    let fits = |candidate: &[(String, String)]| {
+        render_local_prompt(model, template, candidate).is_ok_and(|prompt| {
+            let tokens = model.vocab().tokenize(prompt.as_bytes(), false, true).len() + 1;
+            context_for_request(tokens, output_tokens, model.n_ctx_train(), profile, memory_budget).is_ok()
+        })
     };
-    // Check the minimum selected prompt even when there is no board context.
-    // This returns the exact token count and the normal memory/limit error.
-    let base_prompt = render_local_prompt(model, template, messages)?;
+    let mut fitted = history.map(|history| history.fit_measured(fits, sections.as_deref_mut()));
+    let mut messages = fitted.as_deref().unwrap_or(messages);
+    // Measure the selected prompt once. Reuse this count for the projection gate.
+    let mut base_prompt = render_local_prompt(model, template, messages)?;
     let base_tokens = model.vocab().tokenize(base_prompt.as_bytes(), false, true).len() + 1;
-    context_for_request(base_tokens, output_tokens, model.n_ctx_train(), profile, memory_budget)?;
+    let overflow = output_tokens > 0
+        && structural_context(base_tokens, output_tokens, model.n_ctx_train()).is_none();
+    let projected = result_projection::on_overflow(overflow, || history.and_then(LocalHistory::project_result));
+    if let Some(projected) = projected {
+        if let Some(section_counts) = sections.as_deref_mut() {
+            *section_counts = metrics::Sections::default();
+        }
+        fitted = Some(projected.fit_measured(fits, sections.as_deref_mut()));
+        messages = fitted.as_deref().unwrap();
+        base_prompt = render_local_prompt(model, template, messages)?;
+        let tokens = model.vocab().tokenize(base_prompt.as_bytes(), false, true).len() + 1;
+        context_for_request(tokens, output_tokens, model.n_ctx_train(), profile, memory_budget)?;
+    } else {
+        context_for_request(base_tokens, output_tokens, model.n_ctx_train(), profile, memory_budget)?;
+    }
 
     let Some(context) = blackboard_context
         .map(str::trim)
@@ -1205,10 +1269,10 @@ fn prepare_local_prompt(
     }
     // Keep transient board facts after the stable instructions and prior turns.
     let Some(user_index) = messages.iter().rposition(|(role, _)| role == "user") else {
-        return render_local_prompt(model, template, messages).map(|prompt| (prompt, 0));
+        return Ok((base_prompt, 0));
     };
     let facts = rank_context_facts(&facts, &messages[user_index].1);
-    let prompt = render_local_prompt(model, template, messages)?;
+    let prompt = base_prompt;
     let fits = |text: &str| {
         let prompt_tokens = model.vocab().tokenize(text.as_bytes(), false, true).len() + 1;
         context_for_request(
@@ -1733,6 +1797,15 @@ fn load_model<'a, M>(
     Ok(&resident.as_ref().expect("model loaded above").1)
 }
 
+// Structural limits are independent of available memory and rendering errors.
+fn structural_context(prompt_tokens: usize, output_tokens: u32, training_limit: u32) -> Option<u32> {
+    let limit = training_limit.min(LOCAL_CONTEXT_WINDOW);
+    u32::try_from(prompt_tokens).ok()
+        .and_then(|n| n.checked_add(output_tokens))
+        .and_then(|n| n.checked_next_multiple_of(256))
+        .filter(|n| *n <= limit)
+}
+
 fn context_for_request(
     prompt_tokens: usize,
     output_tokens: u32,
@@ -1745,10 +1818,7 @@ fn context_for_request(
     }
     // llama.cpp pads context allocations to 256 cells per sequence.
     let limit = training_limit.min(LOCAL_CONTEXT_WINDOW);
-    let context = u32::try_from(prompt_tokens).ok()
-        .and_then(|n| n.checked_add(output_tokens))
-        .and_then(|n| n.checked_next_multiple_of(256))
-        .filter(|n| *n <= limit)
+    let context = structural_context(prompt_tokens, output_tokens, training_limit)
         .ok_or_else(|| format!("Local context limit is {limit} tokens; prompt has {prompt_tokens} and output reserves {output_tokens}"))?;
     let estimate = profile.estimated_memory_bytes(context);
     if let Some(bytes) = budget {
@@ -1934,8 +2004,108 @@ mod context_history_tests {
             }]),
         ];
         let history = LocalHistory::new(None, "", &messages);
-        let selected = history.fit(|candidate| candidate.iter().map(|(_, t)| t.len()).sum::<usize>() < 65_536);
+        let selected = history.fit(
+            |candidate| candidate.iter().map(|(_, t)| t.len()).sum::<usize>() < 65_536,
+        );
         assert!(selected.iter().map(|(_, t)| t.len()).sum::<usize>() > 65_536);
         assert_eq!(history.turns[0].len(), 3);
     }
+    fn result_message(text: &str, refs: Vec<(String, String)>) -> ChatMessage {
+        let mut message = ChatMessage::with_blocks("user", vec![ContentBlock::ToolResult {
+            tool_use_id: "call-1".into(),
+            content: serde_json::json!(text),
+            is_error: Some(true),
+        }]);
+        message.tool_result_refs = refs;
+        message
+    }
+
+    fn fit_by_size(history: &LocalHistory) -> Vec<(String, String)> {
+        let fits = |messages: &[(String, String)]|
+            messages.iter().map(|(_, text)| text.len()).sum::<usize>() < 65_536;
+        let selected = history.fit(fits);
+        if !fits(&selected) {
+            if let Some(projected) = history.project_result() { return projected.fit(fits); }
+        }
+        selected
+    }
+
+    #[test]
+    fn large_result_uses_readable_block_reference_only_in_local_projection() {
+        let original = "x".repeat(190_000);
+        let mut result = result_message(&original, vec![("call-1".into(), "anthropic:ToolResultBlock_1_0".into())]);
+        let wire_with_refs = serde_json::to_value(&result).unwrap();
+        let refs = std::mem::take(&mut result.tool_result_refs);
+        assert_eq!(wire_with_refs, serde_json::to_value(&result).unwrap());
+        result.tool_result_refs = refs;
+        let messages = vec![
+            ChatMessage::text("user", "current request"),
+            ChatMessage::with_blocks("assistant", vec![ContentBlock::ToolUse {
+                id: "call-1".into(), name: "search".into(), input: serde_json::json!({}),
+            }]),
+            result,
+        ];
+        let history = LocalHistory::new(Some("rules".into()), "", &messages);
+        for _ in 0..2 {
+            let rendered = fit_by_size(&history).iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n");
+            assert!(rendered.contains("current request"));
+            assert!(rendered.contains("search"));
+            assert!(rendered.contains("read_property_page"));
+            assert!(rendered.contains("anthropic:ToolResultBlock_1_0"));
+            assert!(!rendered.contains(&original));
+        }
+        let MessageContent::ContentBlocks(blocks) = &messages[2].content else { panic!() };
+        assert!(matches!(&blocks[0], ContentBlock::ToolResult {
+            tool_use_id, content, is_error: Some(true)
+        } if tool_use_id == "call-1" && content.as_str() == Some(original.as_str())));
+    }
+
+    #[test]
+    fn missing_or_ambiguous_reference_and_large_input_keep_explicit_budget_failure() {
+        for refs in [
+            vec![],
+            vec![("call-1".into(), "synthetic:1".into())],
+            vec![("call-1".into(), "block:1".into()), ("call-1".into(), "block:2".into())],
+        ] {
+            let messages = vec![ChatMessage::text("user", "request"), result_message(&"x".repeat(190_000), refs)];
+            let history = LocalHistory::new(None, "", &messages);
+            let selected = fit_by_size(&history);
+            assert!(selected.iter().map(|(_, text)| text.len()).sum::<usize>() > 65_536);
+        }
+        let messages = vec![
+            ChatMessage::text("user", &"x".repeat(190_000)),
+            result_message("small", vec![("call-1".into(), "block:1".into())]),
+        ];
+        let history = LocalHistory::new(None, "", &messages);
+        assert!(fit_by_size(&history).iter().map(|(_, text)| text.len()).sum::<usize>() > 65_536);
+    }
+
+    #[test]
+    fn non_structural_failure_never_projects() {
+        let messages = vec![
+            ChatMessage::text("user", "request"),
+            ChatMessage::with_blocks("assistant", vec![ContentBlock::ToolUse {
+                id: "call-1".into(), name: "search".into(), input: serde_json::json!({}),
+            }]),
+            result_message(&"x".repeat(190_000), vec![("call-1".into(), "anthropic:ToolResultBlock_1_0".into())]),
+        ];
+        let history = LocalHistory::new(None, "", &messages);
+        let selected = history.fit(|_| false);
+        assert!(selected.iter().any(|(_, text)| text.contains(&"x".repeat(190_000))));
+        assert!(structural_context(65_280, 256, 65_536).is_some());
+        assert!(structural_context(65_281, 256, 65_536).is_none());
+    }
+
+    #[test]
+    fn small_result_remains_visible() {
+        let messages = vec![
+            ChatMessage::text("user", "request"),
+            result_message("small result", vec![("call-1".into(), "block:1".into())]),
+        ];
+        let selected = fit_by_size(&LocalHistory::new(None, "", &messages));
+        let text = selected.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("small result"));
+        assert!(!text.contains("read_property_page"));
+    }
+
 }

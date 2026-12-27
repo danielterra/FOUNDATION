@@ -3,7 +3,7 @@ use super::trace::{make_step, TraceStep};
 use crate::ai::functions::{
     execute_async_tool, execute_read_only_tool, is_async_tool, is_read_only_tool, ToolCall,
 };
-use crate::commands::chat_storage::{create_message, AIConversationMessage, ContentBlock};
+use crate::commands::chat_storage::{create_message, create_message_with_result_refs, AIConversationMessage, ContentBlock};
 use crate::owl::DbExecutor;
 use tauri::Emitter;
 
@@ -15,6 +15,7 @@ pub async fn execute_tools_from_message(
     app: &tauri::AppHandle,
     conversation_id: &str,
     assistant_message: &AIConversationMessage,
+    collect_result_refs: bool,
 ) -> Result<(String, AIConversationMessage, Vec<TraceStep>), String> {
     // @story foundation:UserStory_1776116364666
     // @ac foundation:AcceptanceCriterion_1780780684036
@@ -59,6 +60,7 @@ pub async fn execute_tools_from_message(
             ),
         );
         let empty_msg = AIConversationMessage {
+            tool_result_refs: Vec::new(),
             iri: iri.clone(),
             role: "user".to_string(),
             content: Vec::new(),
@@ -145,6 +147,7 @@ pub async fn execute_tools_from_message(
 
     if tool_results.is_empty() {
         let empty_msg = AIConversationMessage {
+            tool_result_refs: Vec::new(),
             iri: assistant_message.iri.clone(),
             role: "user".to_string(),
             content: Vec::new(),
@@ -158,18 +161,15 @@ pub async fn execute_tools_from_message(
         return Ok((assistant_message.iri.clone(), empty_msg, trace_steps));
     }
 
-    let iri = create_message(
-        executor,
-        conversation_id,
-        "user",
-        tool_results.clone(),
-        None,
-        None,
-        None,
-    )
-    .await?;
+    let (iri, tool_result_refs) = if collect_result_refs {
+        create_message_with_result_refs(executor, conversation_id, "user", tool_results.clone()).await?
+    } else {
+        let iri = create_message(executor, conversation_id, "user", tool_results.clone(), None, None, None).await?;
+        (iri, Vec::new())
+    };
 
     let tool_result_msg = AIConversationMessage {
+        tool_result_refs,
         iri: iri.clone(),
         role: "user".to_string(),
         content: tool_results,

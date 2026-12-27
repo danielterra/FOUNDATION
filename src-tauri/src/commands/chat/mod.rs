@@ -1255,7 +1255,7 @@ pub async fn chat__recover_pending_tools(
             .ok();
         } else {
             let (tool_result_msg_iri, _, _) =
-                execute_tools_from_message(&executor, &app, &conv_id, last_msg).await?;
+                execute_tools_from_message(&executor, &app, &conv_id, last_msg, false).await?;
             super::log_backend(
                 "info",
                 &format!(

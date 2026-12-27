@@ -433,6 +433,7 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     );
 
     let initial_messages = vec![ChatMessage {
+        tool_result_refs: Vec::new(),
         is_context_summary: false,
         is_context_continuation: false,
         role: "user".to_string(),
@@ -482,6 +483,7 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
             if needs_task_explanation(has_result == "true", &output.last_text) {
                 let mut messages = output.messages;
                 messages.push(ChatMessage {
+                    tool_result_refs: Vec::new(),
                     is_context_summary: false,
                     is_context_continuation: false,
                     role: "user".to_string(),

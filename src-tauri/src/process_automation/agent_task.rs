@@ -438,6 +438,7 @@ pub async fn execute_agent_task(
     }
 
     let initial_messages = vec![ChatMessage {
+        tool_result_refs: Vec::new(),
         is_context_summary: false,
         is_context_continuation: false,
         role: "user".to_string(),

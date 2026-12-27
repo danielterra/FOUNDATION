@@ -111,6 +111,7 @@ pub fn message_to_api_format(msg: &AIConversationMessage) -> ChatMessage {
         .collect();
 
     ChatMessage {
+        tool_result_refs: msg.tool_result_refs.clone(),
         is_context_summary: msg.iri.starts_with("synthetic:summary_"),
         is_context_continuation: false,
         role: msg.role.clone(),

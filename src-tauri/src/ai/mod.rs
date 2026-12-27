@@ -69,6 +69,8 @@ pub use providers::UsageInfo;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     #[serde(skip)]
+    pub(crate) tool_result_refs: Vec<(String, String)>,
+    #[serde(skip)]
     pub(crate) is_context_summary: bool,
     #[serde(skip)]
     pub(crate) is_context_continuation: bool,
@@ -82,6 +84,7 @@ impl ChatMessage {
     #[allow(dead_code)]
     pub fn text(role: impl Into<String>, text: impl Into<String>) -> Self {
         Self {
+            tool_result_refs: Vec::new(),
             is_context_summary: false,
             is_context_continuation: false,
             role: role.into(),
@@ -93,6 +96,7 @@ impl ChatMessage {
     #[allow(dead_code)]
     pub fn with_blocks(role: impl Into<String>, blocks: Vec<ContentBlock>) -> Self {
         Self {
+            tool_result_refs: Vec::new(),
             is_context_summary: false,
             is_context_continuation: false,
             role: role.into(),

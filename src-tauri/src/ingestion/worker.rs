@@ -1191,6 +1191,7 @@ async fn process_frozen_batch(
             .await?;
         let mut continuation_messages = output.messages;
         continuation_messages.push(crate::ai::ChatMessage {
+            tool_result_refs: Vec::new(),
             is_context_summary: false,
             is_context_continuation: false,
             role: "user".into(),
