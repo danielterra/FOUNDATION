@@ -2,7 +2,7 @@
 
 ## Operating model
 - NOVA owns product discovery, product scope, and UX planning in Foundation.
-- The coordinator classifies work through the local Foundation MCP. Follow the work classification rules in `.agents/skills/development-govern/SKILL.md` before creating a backlog record.
+- The coordinator classifies work through the local Foundation MCP. Follow `.agents/skills/development-govern/SKILL.md` for work classification and the mandatory status gate.
 - The coordinator must use the local Foundation MCP on the Mac for all backlog, Feature, User Story, Acceptance Criterion, and UX records. Keep these records on the Mac.
 - Codex owns software architecture, repository inspection, implementation, and independent technical validation.
 - Codex must report missing or conflicting product scope to NOVA or the user. Codex must not silently redefine product scope.

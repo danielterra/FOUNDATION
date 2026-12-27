@@ -25,7 +25,14 @@ NOVA owns product discovery, product scope, and UX planning. Codex owns software
 
 ## Execution and evidence
 
-- Set only the active story or bug and assigned criteria to their applicable implementation states. Read back every status write.
+### Mandatory status gate
+
+- Before work starts or resumes, the coordinator reads the current status rules for each affected record class through the local Foundation MCP. For a Bug, read `foundation:Bug.aiBehaviorRules`. Use the live class rule to decide when a transition applies.
+- When work changes phase, the coordinator must update the affected Bug, assigned ACs, and related User Story as applicable through the local Foundation MCP. Record the evidence for the change or blocker and read back each write. Luna reports the phase change and evidence to the coordinator when it happens.
+- Before reporting progress or delivering a task, the coordinator must verify these records against the actual phase and evidence. Reconcile missed transitions and report any status that could not be verified or updated.
+
+### Validation and evidence
+
 - The coordinator sets assigned ACs to `foundation:Status_1796152263544` at start and `foundation:Status_1796152263613` after implementation and required checks. Record evidence and read back each change.
 - Keep the User Story `foundation:InProgress` during implementation and validation. The primary agent records independent AC validation through `foundation:hasValidationEvidence`.
 - Set an AC to Completed only after observed validation. Use Rejected for a confirmed failure and Blocked for an external blocker. Set a User Story to Completed only when all in-scope ACs pass.

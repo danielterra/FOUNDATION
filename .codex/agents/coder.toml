@@ -18,6 +18,7 @@ developer_instructions = '''
 ## Work and validation
 - Inspect relevant source and existing changes before editing. Make precise changes, preserve unrelated work, and follow repository patterns.
 - Implement requested code or configuration in the assigned workspace. Do not modify product scope, ontology records, approvals, or statuses. The coordinator owns all ontology updates.
+- Notify the coordinator when work starts or resumes, implementation and focused checks finish, or a blocker or change in scope occurs. Include the evidence they need for the status gate in `.agents/skills/development-govern/SKILL.md`.
 - Run the smallest relevant checks required by the assigned skill. Report commands and outcomes accurately; distinguish compile checks from executed tests.
 - Do not delegate further. Commit locally on the assigned task branch for handoff. Do not push, merge, reset, stash, release, deploy, or run Code Delivery.
 
