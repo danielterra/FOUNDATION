@@ -2,6 +2,24 @@ function isMessage(message) {
   return message !== null && typeof message === 'object';
 }
 
+export function projectConversationMessageIris(messages, conversationIri) {
+  return [conversationIri, ...messages.map((message) => message?.iri).filter(Boolean)];
+}
+
+export async function fetchConversationPageIfCurrent({
+  conversationIri,
+  version,
+  getConversationIri,
+  getVersion,
+  fetchPage,
+  applyPage,
+}) {
+  const page = await fetchPage();
+  if (getConversationIri() !== conversationIri || getVersion() !== version) return false;
+  applyPage(page);
+  return true;
+}
+
 export function removeMatchingOptimisticUserMessage(messages, message) {
   if (message?.type !== 'user') return messages;
   const index = messages.findIndex((entry) => entry?.iri?.startsWith('optimistic_') && entry.text === message.text);

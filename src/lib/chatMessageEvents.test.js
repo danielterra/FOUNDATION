@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { applyChatMessageEvent } from './chatMessageEvents.js';
+import {
+  applyChatMessageEvent,
+  fetchConversationPageIfCurrent,
+  projectConversationMessageIris,
+} from './chatMessageEvents.js';
 import { mergeRefreshedToolMessages, pendingToolMessageIris } from './chatToolResultRefresh.js';
 
 function deferred() {
@@ -41,6 +45,44 @@ const joined = (iri) => ({
   objectValue: 'conversation:a',
 });
 const updated = (iri) => ({ type: 'updated', entityId: iri });
+
+test('the subscription IRI projection keeps valid partial and optimistic messages and skips sparse entries', () => {
+  const messages = [
+    { iri: 'message:valid' },
+    null,
+    ,
+    { type: 'user', iri: 'optimistic_1' },
+    { type: 'text' },
+  ];
+  assert.deepEqual(projectConversationMessageIris(messages, 'conversation:a'), [
+    'conversation:a', 'message:valid', 'optimistic_1',
+  ]);
+});
+
+test('a delayed history page cannot overwrite messages after a conversation switch', async () => {
+  const deferredPage = deferred();
+  let conversation = 'conversation:a';
+  let version = 7;
+  let messages = [{ iri: 'message:a' }];
+  let applied = false;
+  const pending = fetchConversationPageIfCurrent({
+    conversationIri: conversation,
+    version,
+    getConversationIri: () => conversation,
+    getVersion: () => version,
+    fetchPage: () => deferredPage.promise,
+    applyPage: (page) => { messages = page.messages; applied = true; },
+  });
+
+  conversation = 'conversation:b';
+  version += 1;
+  messages = [{ iri: 'message:b' }];
+  deferredPage.resolve({ messages: [{ iri: 'message:old-page' }] });
+
+  assert.equal(await pending, false);
+  assert.equal(applied, false);
+  assert.deepEqual(messages, [{ iri: 'message:b' }]);
+});
 
 test('a delayed update replaces by stable IRI after list reorder and shortening, not by the stale index', async () => {
   const first = { iri: 'message:first', type: 'text', text: 'first' };
@@ -139,10 +181,11 @@ test('an unrelated conversation creation event does not fetch or append its mess
 test('optimistic reconciliation removes only the matching placeholder before appending the persisted unit', async () => {
   const optimistic = { iri: 'optimistic_1', type: 'user', text: 'hello' };
   const other = { iri: 'message:other', type: 'text', text: 'kept' };
-  const state = fixture([optimistic, other]);
+  const state = fixture([null, optimistic, , other]);
   const outcome = await state.apply(joined('message:persisted'), async () => ({
     iri: 'message:persisted', type: 'user', text: 'hello',
   }));
   assert.equal(outcome, 'applied');
-  assert.deepEqual(state.messages.map((message) => message.iri), [other.iri, 'message:persisted']);
+  assert.equal(state.messages[0], null);
+  assert.deepEqual(Array.from(state.messages, (message) => message?.iri), [undefined, undefined, other.iri, 'message:persisted']);
 });

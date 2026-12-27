@@ -4,7 +4,12 @@
 	import { createEntitySubscription } from '#lib/realtime/subscriptions';
 	import { chatPhaseStatusLabel } from '#lib/chatStatusPresentation.js';
 	import { pendingToolMessageIris, mergeRefreshedToolMessages } from '#lib/chatToolResultRefresh.js';
-	import { applyChatMessageEvent, removeMatchingOptimisticUserMessage } from '#lib/chatMessageEvents.js';
+	import {
+		applyChatMessageEvent,
+		fetchConversationPageIfCurrent,
+		projectConversationMessageIris,
+		removeMatchingOptimisticUserMessage
+	} from '#lib/chatMessageEvents.js';
 	import { openEntity } from '#lib/blackboard';
 	import { marked } from 'marked';
 	import ChatAttachmentPreview from './ChatAttachmentPreview.svelte';
@@ -106,6 +111,7 @@
 		streamingReasoning = streamingSpeak = '';
 	}
 	let loadMessagesVersion = 0;
+	let loadMoreMessagesVersion = 0;
 	let unlistenToolRefresh = null;
 	let requestToolRefresh = null;
 	let chatDestroyed = false;
@@ -194,10 +200,13 @@
 					return base;
 				},
 			});
+			if (activeConversationIri !== eventConversationIri || loadMessagesVersion !== joinedSetVersion) return;
 			if (outcome === 'stale') return;
 			if (outcome === 'missing') {
 				// question or pure tool_result — reload the full set once to resolve the answer.
 				const version = ++loadMessagesVersion;
+				loadMoreMessagesVersion++;
+				isLoadingMore = false;
 				const result = await invoke('chat__get_recent_messages', {
 					limit: messageLimit,
 					conversationId: eventConversationIri
@@ -215,10 +224,7 @@
 				}
 				if (unit?.type === 'tool_use') void requestToolRefresh?.();
 				// Add new message IRI to subscription so future updates to it are received.
-				conversationSub.setIris([
-					eventConversationIri,
-					...messages.map(m => m?.iri).filter(Boolean)
-				]);
+				conversationSub.setIris(projectConversationMessageIris(messages, eventConversationIri));
 			}
 			scrollToBottom(false);
 			return;
@@ -249,10 +255,7 @@
 			return;
 		}
 		// Declare the exact set of IRIs displayed plus a creation-query for new messages.
-		conversationSub.setIris([
-			activeConversationIri,
-			...messages.map(m => m.iri).filter(Boolean)
-		]);
+		conversationSub.setIris(projectConversationMessageIris(messages, activeConversationIri));
 		conversationSub.setCreationQueries([{
 			classIri: 'foundation:AIConversationMessage',
 			predicate: 'foundation:partOfConversation',
@@ -480,6 +483,8 @@
 	}
 
 	async function loadMessages() {
+		loadMoreMessagesVersion++;
+		isLoadingMore = false;
 		if (!activeConversationIri) {
 			isLoadingMessages = false;
 			messages = [];
@@ -518,24 +523,38 @@
 
 	async function loadMoreMessages() {
 		if (isLoadingMore || !hasMoreMessages) return;
+		const conversationIri = activeConversationIri;
+		if (!conversationIri) return;
+		const version = loadMessagesVersion;
+		const pageVersion = ++loadMoreMessagesVersion;
+		const pageLimit = messageLimit + MESSAGE_PAGE_SIZE;
 
 		isLoadingMore = true;
 
 		try {
-			messageLimit += MESSAGE_PAGE_SIZE;
-
-			const result = await invoke('chat__get_recent_messages', {
-				limit: messageLimit,
-				conversationId: activeConversationIri
+			messageLimit = pageLimit;
+			await fetchConversationPageIfCurrent({
+				conversationIri,
+				version,
+				getConversationIri: () => activeConversationIri,
+				getVersion: () => loadMessagesVersion,
+				fetchPage: () => invoke('chat__get_recent_messages', {
+					limit: pageLimit,
+					conversationId: conversationIri,
+				}),
+				applyPage: (result) => {
+					hasMoreMessages = result.messages.length === pageLimit;
+					messages = result.messages;
+				},
 			});
-			hasMoreMessages = result.messages.length === messageLimit;
-			messages = result.messages;
 			// column-reverse preserves the viewport position when content is added
 			// at the old-messages end (visually at the top), so no scrollTop adjustment needed.
 		} catch (err) {
-			console.error('Failed to load more messages:', err);
+			if (pageVersion === loadMoreMessagesVersion && version === loadMessagesVersion && conversationIri === activeConversationIri) {
+				console.error('Failed to load more messages:', err);
+			}
 		} finally {
-			isLoadingMore = false;
+			if (pageVersion === loadMoreMessagesVersion) isLoadingMore = false;
 		}
 	}
 
@@ -703,7 +722,7 @@
 			stopAIStatus(convIri);
 		}).catch(err => {
 			console.error('Failed to send message:', err);
-			messages = messages.filter(m => m.iri !== optimisticIri);
+			messages = messages.filter(m => m?.iri !== optimisticIri);
 			inputText = content;
 			showError(err);
 			stopAIStatus(convIri);
