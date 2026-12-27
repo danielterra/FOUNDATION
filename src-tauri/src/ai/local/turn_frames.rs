@@ -1,9 +1,13 @@
 // Remove Gemma turn framing from public text. Keep literal code and tool payloads intact.
+pub(super) const GEMMA_STR_DELIM: &str = "<|\"|>";
+
 #[derive(Default)]
 pub(super) struct TurnFrames {
     pending: String,
     code: bool,
     tool_close: Option<&'static str>,
+    tool_quoted: bool,
+    json_escape: bool,
     role: bool,
 }
 
@@ -33,14 +37,49 @@ impl TurnFrames {
                 self.role = false;
             }
             if let Some(close) = self.tool_close {
-                if rest.starts_with(close) {
-                    out.push_str(close);
-                    offset += close.len();
-                    self.tool_close = None;
-                    continue;
+                if close == "<tool_call|>" {
+                    // The native parser uses GEMMA_STR_DELIM around string values.
+                    if rest.starts_with(GEMMA_STR_DELIM) {
+                        out.push_str(GEMMA_STR_DELIM);
+                        offset += GEMMA_STR_DELIM.len();
+                        self.tool_quoted = !self.tool_quoted;
+                        continue;
+                    }
+                    if GEMMA_STR_DELIM.starts_with(rest) {
+                        break;
+                    }
+                } else {
+                    // Legacy XML wrappers contain JSON strings with backslash escapes.
+                    let ch = rest.chars().next().unwrap();
+                    if self.json_escape {
+                        self.json_escape = false;
+                        out.push(ch);
+                        offset += ch.len_utf8();
+                        continue;
+                    }
+                    if self.tool_quoted && ch == '\\' {
+                        self.json_escape = true;
+                        out.push(ch);
+                        offset += 1;
+                        continue;
+                    }
+                    if ch == '"' {
+                        self.tool_quoted = !self.tool_quoted;
+                        out.push(ch);
+                        offset += 1;
+                        continue;
+                    }
                 }
-                if close.starts_with(rest) {
-                    break;
+                if !self.tool_quoted {
+                    if rest.starts_with(close) {
+                        out.push_str(close);
+                        offset += close.len();
+                        self.tool_close = None;
+                        continue;
+                    }
+                    if close.starts_with(rest) {
+                        break;
+                    }
                 }
             } else if !self.code && rest.starts_with('<') {
                 if rest.starts_with(OPEN) {
@@ -111,6 +150,20 @@ mod tests {
         assert_eq!(output(&["<|turn>", "model\n", "<turn|>"]), "");
         assert_eq!(output(&["Resposta útil.<turn"]), "Resposta útil.");
         assert_eq!(output(&["<|tur"]), "");
+    }
+
+    #[test]
+    fn preserves_closing_wrappers_inside_quoted_tool_arguments() {
+        let native = r#"<|tool_call>call:speak{message:<|"|><tool_call|><|turn>model<turn|><|"|>}<tool_call|>"#;
+        let xml = r#"<tool_call>{"message":"escaped \" quote </tool_call><|turn>model<turn|>"}</tool_call>"#;
+        for raw in [native, xml] {
+            let parts: Vec<&str> = raw
+                .char_indices()
+                .map(|(i, c)| &raw[i..i + c.len_utf8()])
+                .collect();
+            assert_eq!(output(&parts), raw);
+            assert_eq!(output(&[raw, "<turn|>"]), raw);
+        }
     }
 
     #[test]

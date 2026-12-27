@@ -764,7 +764,7 @@ fn schema_params_signature(schema: &serde_json::Value) -> String {
 // ---------------------------------------------------------------------------
 
 /// Gemma 4 string delimiter token (rendered with special=true).
-const GEMMA_STR_DELIM: &str = "<|\"|>";
+use turn_frames::GEMMA_STR_DELIM;
 
 /// Parses Gemma 4 native tool call args: `{key:<|"|>val<|"|>,key2:42}` → JSON Value.
 fn parse_gemma_native_args(args_str: &str) -> serde_json::Value {
