@@ -373,7 +373,29 @@ mod tests {
                 None,
             ))
         };
-        let task = dispatch("assert_individual", serde_json::json!({"operations": [{
+        // The dispatcher accepts a reason only at the call boundary. Never
+        // recover a purported task from malformed keys or a nested reason.
+        let normalized = |input| {
+            let call = crate::ai::ToolCall {
+                id: "fixture:delegate".into(),
+                name: "assert_individual".into(),
+                input,
+            };
+            let blocks = crate::commands::chat::response_content_to_blocks("", &[call], &[]).unwrap();
+            let crate::commands::chat_storage::ContentBlock::ToolUse { input, reason, .. } =
+                blocks.into_iter().next().unwrap()
+            else {
+                panic!("expected a synthetic delegation");
+            };
+            (input, reason)
+        };
+        let (_, nested_reason) = normalized(serde_json::json!({
+            "operations": [{"\"class_iri\"": "foundation:Task", "reason": "Delegar revisão do painel"}]
+        }));
+        assert!(nested_reason.is_none());
+        let (input, reason) = normalized(serde_json::json!({
+            "reason": "Delegar revisão do painel",
+            "operations": [{
             "class_iri": "foundation:Task", "label": "Synthetic delegation", "icon": "data:image/svg+xml,fixture",
             "properties": [
                 {"property_iri": "foundation:taskObjective", "values": ["test:objective"]},
@@ -381,7 +403,10 @@ mod tests {
                 {"property_iri": "foundation:assignee", "values": ["test:agent"]},
                 {"property_iri": "foundation:delegatedFromConversation", "values": ["test:conversation"]}
             ]
-        }]})).unwrap();
+        }]}));
+        assert_eq!(reason.as_deref(), Some("Delegar revisão do painel"));
+        assert!(input.get("reason").is_none());
+        let task = dispatch("assert_individual", input).unwrap();
         assert!(task.success, "{:?}", task.error);
         let task_iri = task.result.as_ref().unwrap()["results"][0]["iri"]
             .as_str()
