@@ -11,9 +11,10 @@
 
 	marked.setOptions({ breaks: true, gfm: true });
 
-	let { unit, isLast = false, conversationId = '', isStreaming = false, onEdit = null, onRetry = null, onEntityClick = null } = $props();
+	let { unit, isLast = false, conversationId = '', isStreaming = false, onEdit = null, onRetry = null, onEntityClick = null, onCorrectFocus = null, focusLabels = [] } = $props();
 
 	let copySuccess = $state(false);
+	let touchActionsOpen = $state(false);
 	let copyTimeout = null;
 	let now = $state(Date.now());
 	let ticker;
@@ -302,6 +303,9 @@
 			{/if}
 
 			<div class="message-bubble-footer">
+				{#each focusLabels as label}
+					<span class="focus-label">{label}</span>
+				{/each}
 				<span class="message-time semantic-metadata" title={formatAbsoluteTime(unit.timestamp)}>{formatRelativeTime(unit.timestamp)}</span>
 				{#if unit.type === 'text' && unit.input_tokens != null}
 					<span class="token-pill semantic-metadata" title="Input tokens">
@@ -318,8 +322,14 @@
 						<span class="material-symbols-outlined token-pill-icon">attach_money</span>{unit.estimated_cost < 0.01 ? '<$0.01' : '$' + unit.estimated_cost.toFixed(2)}
 					</span>
 				{/if}
+				<button class="touch-actions-toggle" type="button" aria-label="Ações da mensagem" aria-expanded={touchActionsOpen} onclick={() => touchActionsOpen = !touchActionsOpen}>⋯</button>
 			</div>
-			<div class="message-action-bar">
+			<div class="message-action-bar" class:touch-open={touchActionsOpen}>
+				{#if onCorrectFocus}
+					<Button variant="ghost" size="icon-sm" onclick={() => { touchActionsOpen = false; onCorrectFocus(unit.iri); }} title="Corrigir destino" aria-label="Corrigir destino desta mensagem">
+						<span class="material-symbols-outlined">target</span>
+					</Button>
+				{/if}
 				<Button variant="ghost" size="icon-sm" onclick={copyMessage} title="Copy message" aria-label="Copy message">
 					<span class="material-symbols-outlined">{copySuccess ? 'check' : 'content_copy'}</span>
 				</Button>
@@ -369,9 +379,22 @@
 		padding: 2px;
 	}
 
-	.message:hover .message-action-bar {
+	.message:hover .message-action-bar,
+	.message:focus-within .message-action-bar {
 		opacity: 1;
 		pointer-events: auto;
+	}
+
+	.focus-label {
+		font-size: .7rem;
+		color: var(--color-interactive);
+		overflow-wrap: anywhere;
+	}
+	.touch-actions-toggle { display: none; }
+	@media (hover: none) {
+		.touch-actions-toggle { display: inline-block; border: 0; background: transparent; color: inherit; cursor: pointer; }
+		.message-action-bar { opacity: 0; pointer-events: none; }
+		.message-action-bar.touch-open { opacity: 1; pointer-events: auto; }
 	}
 
 	.message-content {

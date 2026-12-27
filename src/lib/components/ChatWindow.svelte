@@ -49,7 +49,7 @@
 		const version = ++focusLoadVersion;
 		try {
 			const state = await invoke('chat__focus_state', { conversationId });
-			if (version === focusLoadVersion && conversationId === activeConversationIri) focusState = state;
+			if (version === focusLoadVersion && conversationId === activeConversationIri) applyFocusState(conversationId, state);
 		} catch (err) {
 			console.warn('Could not load conversation focus:', err);
 		}
@@ -62,6 +62,15 @@
 		focusLoadVersion++;
 		if (conversationId) void loadFocus(conversationId);
 	});
+	function applyFocusState(conversationId, state) {
+		if (conversationId !== activeConversationIri) return;
+		focusLoadVersion++;
+		focusState = state;
+		if (focusIds !== null) {
+			const active = new Set((state?.objectives ?? []).filter(o => o.status === 'active').map(o => o.id));
+			focusIds = focusIds.filter(id => active.has(id));
+		}
+	}
 	function correctFocus(messageId) {
 		correctingMessage = messageId;
 		correctionIds = [...(focusState?.links?.[messageId] ?? [])];
@@ -1081,14 +1090,16 @@
 			onCorrectFocus={correctFocus}
 		/>
 		{#if correctingMessage}
+			{#key activeConversationIri}
 			<ChatFocusControl
 				conversationId={activeConversationIri}
 				state={focusState}
-				onState={(state) => { focusState = state; }}
+				onState={(state, conversationId) => applyFocusState(conversationId, state)}
 				bind:focusIds={correctionIds}
 				messageId={correctingMessage}
 				onClose={() => correctingMessage = null}
 			/>
+			{/key}
 		{/if}
 
 		{#if activeConversationIri}
@@ -1101,14 +1112,16 @@
 		{#if !activeConversationIri}
 			<div class="chat-no-conversation" role="status">Preparando a conversa com a NOVA…</div>
 		{:else if !hasPendingQuestion}
+			{#key activeConversationIri}
 			<ChatFocusControl
 				conversationId={activeConversationIri}
 				state={focusState}
-				onState={(state) => { focusState = state; }}
+				onState={(state, conversationId) => applyFocusState(conversationId, state)}
 				bind:focusIds
 				{inputText}
 				onMention={insertMention}
 			/>
+			{/key}
 			<ChatInputArea
 				bind:inputText
 				{isLoading}

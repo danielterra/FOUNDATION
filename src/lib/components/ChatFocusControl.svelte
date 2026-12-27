@@ -1,7 +1,8 @@
 <script>
 	import { invoke } from '@tauri-apps/api/core';
+	import { onDestroy } from 'svelte';
 
-	let { conversationId, state, onState, focusIds = $bindable(null), messageId = null,
+	let { conversationId, state: focusData, onState, focusIds = $bindable(null), messageId = null,
 		onClose = null, inputText = '', onMention = null } = $props();
 
 	let expanded = $state(false);
@@ -9,10 +10,12 @@
 	let title = $state('');
 	let summary = $state('');
 	let busy = $state(false);
+	let destroyed = false;
+	onDestroy(() => { destroyed = true; });
 	let error = $state('');
-	let objectives = $derived(state?.objectives ?? []);
+	let objectives = $derived(focusData?.objectives ?? []);
 	let active = $derived(objectives.filter(o => o.status === 'active'));
-	let selected = $derived(focusIds ?? state?.lastFocus ?? []);
+	let selected = $derived(focusIds ?? focusData?.lastFocus ?? []);
 	let selectedTitles = $derived(selected.map(id => objectives.find(o => o.id === id)?.title).filter(Boolean));
 	let mention = $derived(inputText.match(/(?:^|\s)@([^\s@]*)$/)?.[1] ?? null);
 	let matches = $derived(mention === null ? [] : active.filter(o => o.title.toLocaleLowerCase().includes(mention.toLocaleLowerCase())).slice(0, 8));
@@ -25,13 +28,20 @@
 		else if (!selected.includes(o.id)) focusIds = [...selected, o.id];
 		onMention?.(o.title);
 	}
+	function displayTitle(o) {
+		const peers = objectives.filter(x => x.title.trim().toLocaleLowerCase() === o.title.trim().toLocaleLowerCase())
+			.map(x => x.id).sort();
+		return peers.length > 1 ? o.title + ' · ' + (peers.indexOf(o.id) + 1) : o.title;
+	}
 	async function update(action, args = {}) {
 		if (!conversationId || busy) return;
+		const requestedConversation = conversationId;
 		busy = true;
 		error = '';
 		try {
 			const next = await invoke('chat__focus_update', { conversationId, action, ...args });
-			onState(next);
+			if (destroyed || requestedConversation !== conversationId) return;
+			onState(next, requestedConversation);
 			if (action === 'create' || action === 'update') {
 				editingId = null;
 				title = '';
@@ -68,19 +78,19 @@
 	{#if !messageId && matches.length}
 		<div class="mentions" aria-label="Sugestões de objetivos">
 			{#each matches as o (o.id)}
-				<button type="button" onclick={() => chooseMention(o)}>@{o.title}</button>
+				<button type="button" onclick={() => chooseMention(o)}>@{displayTitle(o)}</button>
 			{/each}
 		</div>
 	{/if}
 	{#if expanded || messageId}
-		<div class="focus-panel">
+		<div class="focus-panel hud-corners">
 			<div class="focus-heading">Objetivos <span>Selecione um ou mais destinos</span></div>
 			<div class="objective-list">
 				{#each objectives as o (o.id)}
 					<div class="objective">
 						<label>
 							<input type="checkbox" checked={selected.includes(o.id)} disabled={!messageId && o.status !== 'active'} onchange={() => toggle(o.id)} />
-							<span class="objective-info"><strong>{o.title}</strong><small>{({ active: 'Em andamento', paused: 'Pausado', completed: 'Concluído', abandoned: 'Abandonado' })[o.status] ?? o.status} · {o.summary || 'Sem resumo'}</small></span>
+							<span class="objective-info"><strong>{displayTitle(o)}</strong><small>{({ active: 'Em andamento', paused: 'Pausado', completed: 'Concluído', abandoned: 'Abandonado' })[o.status] ?? o.status} · {o.summary || 'Sem resumo'}</small></span>
 						</label>
 						<details>
 							<summary aria-label={'Ações para ' + o.title}>⋯</summary>
@@ -129,18 +139,19 @@
 <style>
 	.focus-control { color: var(--color-text, inherit); min-width: 0; font-size: .82rem; }
 	button, summary { cursor: pointer; font: inherit; color: inherit; }
-	button { border: 1px solid var(--border); border-radius: 6px; background: var(--color-surface-2, transparent); padding: 5px 9px; }
+	button { border: 1px solid var(--border); background: var(--color-surface-2, transparent); padding: 5px 9px; }
 	button:hover, summary:hover { background: color-mix(in srgb, var(--color-interactive) 14%, transparent); }
 	button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus-visible { outline: 2px solid var(--color-interactive); outline-offset: 2px; }
 	.focus-toggle { display: flex; align-items: center; gap: 7px; width: 100%; border: 0; text-align: left; }
 	.material-symbols-outlined { font-size: 18px; color: var(--color-interactive); }
 	.focus-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 	.count { opacity: .7; font-size: .75rem; white-space: nowrap; }
-	.focus-panel, .mentions { border: 1px solid var(--border); border-radius: 8px; padding: 8px; margin: 4px 0; }
+	.focus-panel { max-height: min(34vh, 280px); overflow: auto; overscroll-behavior: contain; }
+	.focus-panel, .mentions { border: 1px solid var(--border); padding: 8px; margin: 4px 0; }
 	.focus-heading { font-weight: 600; margin-bottom: 6px; }
 	.focus-heading span, small, .empty { font-weight: 400; opacity: .72; }
 	.focus-heading span { display: block; font-size: .75rem; }
-	.objective-list { max-height: 220px; overflow: auto; }
+	.objective-list { min-height: 0; }
 	.objective { display: flex; align-items: flex-start; gap: 6px; padding: 6px 0; border-bottom: 1px solid var(--border); }
 	.objective label { display: flex; gap: 8px; align-items: flex-start; flex: 1; min-width: 0; cursor: pointer; }
 	input[type=checkbox] { accent-color: var(--color-interactive); margin-top: 3px; }
@@ -151,7 +162,7 @@
 	.actions-inline { margin-top: 8px; }
 	.edit-form, .edit-form label { display: grid; gap: 4px; }
 	.edit-form { margin-top: 8px; }
-	.edit-form input, .edit-form textarea { background: transparent; border: 1px solid var(--border); border-radius: 5px; padding: 5px; color: inherit; font: inherit; width: 100%; }
+	.edit-form input, .edit-form textarea { background: transparent; border: 1px solid var(--border); padding: 5px; color: inherit; font: inherit; width: 100%; }
 	.error { color: var(--destructive, #e66); overflow-wrap: anywhere; }
 	@media (max-width: 420px) { .count { font-size: .65rem; } .focus-toggle { gap: 3px; } }
 </style>
