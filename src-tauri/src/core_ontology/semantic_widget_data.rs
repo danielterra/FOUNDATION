@@ -975,11 +975,24 @@ fn project_whatsapp_deletion_notices(
     let iris: Vec<_> = rows.iter().filter(|row| aliases.contains(row.source_alias.as_str()))
         .map(|row| row.entity_iri.clone()).collect();
     if iris.is_empty() { return Ok(()); }
-    let mut pages = Vec::new();
-    for subjects in iris.chunks(100) {
-        pages.extend(owl::bounded_property_values_as_of(conn, subjects, &["rdfs:comment".into()], tx)
+    let read_notices = |conn: &Connection| {
+        let mut pages = Vec::new();
+        for subjects in iris.chunks(100) {
+            pages.extend(owl::bounded_property_values_as_of(
+                conn,
+                subjects,
+                &["rdfs:comment".into()],
+                tx,
+            )
             .map_err(|error| error.to_string())?);
-    }
+        }
+        Ok(pages)
+    };
+    let pages = if conn.is_autocommit() {
+        owl::with_read_snapshot(conn, |conn, _| read_notices(conn))?
+    } else {
+        read_notices(conn)?
+    };
     let notices: HashMap<_, _> = pages.into_iter().map(|page| {
         let values = page.values.into_iter().filter(|value| value.object_type == "literal").filter_map(|value| value.value)
             .filter_map(|value| whatsapp_deletion_notice(&value))
@@ -1921,6 +1934,10 @@ mod tests {
     #[test]
     fn incoming_records_query_projects_and_pages_entities_linked_to_owner() {
         let mut conn = setup_test_db();
+        conn.execute_batch(
+            "CREATE INDEX idx_pos ON triples(predicate, object, object_value, subject, tx, origin_id)",
+        )
+        .unwrap();
         let triples = [
             Triple::new(
                 "test:message-a",

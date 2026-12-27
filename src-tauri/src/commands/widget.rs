@@ -1453,6 +1453,194 @@ mod tests {
         assert!(!response.contains("foundation:JsonRenderSpec"));
         assert!(!response.contains("invalid component references"));
     }
+
+    #[test]
+    fn conversation_inbox_selection_opens_reusable_widget_and_pages_existing_messages() {
+        use foundation_core::eavto::{store, Object, Triple};
+
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("conversation-inbox-selection.sqlite");
+        let mut conn = foundation_core::eavto::initialize_db(&db_path).unwrap();
+        foundation_core::owl::seed_icon_library(&mut conn);
+        crate::core_ontology::semantic_catalog::sync_schema(&mut conn).unwrap();
+        crate::owl::Class::new("foundation:SemanticComponentDefinition")
+            .assert(
+                &mut conn,
+                crate::owl::ClassType::OwlClass,
+                "Semantic component definition",
+                "schema",
+                Some("owl:Thing"),
+                WIDGET_ORIGIN,
+            )
+            .unwrap();
+        for pin in ["Information_v1", "Records_v4", "Transcription_v8"] {
+            Individual::new(&format!("foundation:SemanticComponentDefinition_{pin}"))
+                .assert_without_icon(&mut conn, "foundation:SemanticComponentDefinition", pin, WIDGET_ORIGIN)
+                .unwrap();
+        }
+        crate::core_ontology::shared_conversation::sync_schema(&mut conn).unwrap();
+
+        let conversation_iri = "test:Conversation_1798334397410";
+        let message_iri = "test:Message_1798334397410";
+        let inbox_iri = "foundation:ConversationInbox_1798113184080";
+        let string = |value: &str| Object::Literal {
+            value: value.into(),
+            datatype: Some("xsd:string".into()),
+            language: None,
+        };
+        let date = Object::Literal {
+            value: "2026-08-18T12:34:56Z".into(),
+            datatype: Some("xsd:dateTime".into()),
+            language: None,
+        };
+        store::assert_triples(
+            &mut conn,
+            &[
+                Triple::new(inbox_iri, "foundation:inboxConversations", Object::Iri(conversation_iri.into())),
+                Triple::new(conversation_iri, "rdf:type", Object::Iri("foundation:Conversation".into())),
+                Triple::new(conversation_iri, "rdfs:label", string("Synthetic inbox conversation")),
+                Triple::new(message_iri, "rdf:type", Object::Iri("foundation:Message".into())),
+                Triple::new(message_iri, "foundation:partOfConversation", Object::Iri(conversation_iri.into())),
+                Triple::new(message_iri, "foundation:sentAt", date),
+                Triple::new(message_iri, "foundation:content", string("Synthetic existing message")),
+            ],
+            "conversation-inbox-selection-regression",
+        )
+        .unwrap();
+
+        let inbox_spec: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../src/lib/json-render/semantic/conversation-inbox.json"
+        ))
+        .unwrap();
+        let conversation_spec: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../src/lib/json-render/semantic/conversation-view.json"
+        ))
+        .unwrap();
+
+        let inbox_element = &inbox_spec["elements"]["conversations"];
+        let inbox_source = serde_json::from_value(
+            inbox_element["bindings"]["records"]["sources"][0].clone(),
+        )
+        .unwrap();
+        let inbox_sort = &inbox_element["props"]["defaultSort"];
+        let inbox_page = crate::core_ontology::semantic_widget_data::get_entity_records_page(
+            &conn,
+            &crate::core_ontology::semantic_widget_data::EntityRecordsPageRequest {
+                entity_iri: inbox_iri.into(),
+                snapshot_tx: None,
+                sources: vec![inbox_source],
+                filters: Vec::new(),
+                sort: crate::core_ontology::semantic_widget_data::EntityRecordsSort {
+                    column_id: inbox_sort["columnId"].as_str().unwrap().into(),
+                    direction: inbox_sort["direction"].as_str().unwrap().into(),
+                },
+                page_size: Some(25),
+                cursor: None,
+            },
+        )
+        .unwrap();
+        let selected_entity = &inbox_page.rows[0].entity_iri;
+        assert_eq!(selected_entity, conversation_iri);
+
+        let resolved_type = resolve_widget_type(&conn, selected_entity, "");
+        assert_eq!(resolved_type, SEMANTIC_JSON_RENDERER_TYPE);
+        let template = resolve_widget_spec_template(&conn, selected_entity, &resolved_type).unwrap();
+        let position = Position { x: 321.0, y: 654.0 };
+        let board = "foundation:ConversationInboxRegressionBoard";
+        Individual::new(board)
+            .assert_without_icon(&mut conn, BLACKBOARD_CLASS, "Synthetic inbox board", WIDGET_ORIGIN)
+            .unwrap();
+        let widget = Widget {
+            id: format!(
+                "foundation:Widget_{}_{}_{}",
+                resolved_type,
+                sanitize_for_iri(selected_entity),
+                sanitize_for_iri(board),
+            ),
+            widget_type: resolved_type.clone(),
+            entity_id: selected_entity.clone(),
+            position: position.clone(),
+            width: 500.0,
+            default_width_role: "3/6".into(),
+            height: 500.0,
+            window_state: WindowState::Normal,
+            blackboard_iri: board.into(),
+            system_managed: false,
+            spec_template_iri: Some(template.clone()),
+            content: None,
+        };
+        owl_insert_widget(&mut conn, &widget).unwrap();
+
+        let dimensions = std::collections::HashMap::from([(
+            resolved_type.clone(),
+            (500.0, 500.0, "3/6".into()),
+        )]);
+        let repeated_selection = find_existing_widget_by_id(
+            &conn,
+            &widget.id,
+            selected_entity,
+            board,
+            &dimensions,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(repeated_selection.position.x, position.x);
+        assert_eq!(repeated_selection.position.y, position.y);
+        assert_eq!(repeated_selection.spec_template_iri.as_deref(), Some(template.as_str()));
+
+        let history = &conversation_spec["elements"]["history"];
+        let message_source = serde_json::from_value(
+            history["bindings"]["messages"]["sources"][0].clone(),
+        )
+        .unwrap();
+        let history_page = crate::core_ontology::semantic_widget_data::get_entity_records_page(
+            &conn,
+            &crate::core_ontology::semantic_widget_data::EntityRecordsPageRequest {
+                entity_iri: selected_entity.clone(),
+                snapshot_tx: Some(inbox_page.snapshot_tx),
+                sources: vec![message_source],
+                filters: Vec::new(),
+                sort: crate::core_ontology::semantic_widget_data::EntityRecordsSort {
+                    column_id: "timestamp".into(),
+                    direction: "desc".into(),
+                },
+                page_size: Some(25),
+                cursor: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(history_page.rows.len(), 1);
+        assert_eq!(history_page.rows[0].entity_iri, message_iri);
+        assert_eq!(history_page.rows[0].values["content"][0].value, "Synthetic existing message");
+
+        let spec_source_before = crate::owl::get_literal_property(
+            &conn,
+            &template,
+            "foundation:specSource",
+        )
+        .unwrap();
+        let snapshot_before_reselection = crate::owl::current_snapshot_tx(&conn).unwrap();
+        let repeated_selection = find_existing_widget_by_id(
+            &conn,
+            &widget.id,
+            selected_entity,
+            board,
+            &dimensions,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(repeated_selection.position.x, position.x);
+        assert_eq!(repeated_selection.position.y, position.y);
+        assert_eq!(
+            crate::owl::get_literal_property(&conn, &template, "foundation:specSource").unwrap(),
+            spec_source_before,
+        );
+        assert_eq!(
+            crate::owl::current_snapshot_tx(&conn).unwrap(),
+            snapshot_before_reselection,
+            "reselecting the existing widget must not write records or specs",
+        );
+    }
 }
 
 #[allow(non_snake_case)]
