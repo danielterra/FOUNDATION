@@ -16,7 +16,9 @@ use llama_cpp_2::model::{LlamaChatMessage, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 
 use crate::ai::providers::{MessageContent, ToolDefinition, UsageInfo};
-use crate::ai::{GenerateRequest, GenerateResponse, ToolCall};
+use crate::ai::{ChatMessage, GenerateRequest, GenerateResponse, ToolCall};
+
+mod context_window;
 use crate::commands::local_model::{resolve_local_model, LocalModelDescriptor};
 
 // The guard follows each blocking worker through context destruction, including cancellation.
@@ -100,6 +102,7 @@ impl SessionKvCache {
 struct InferenceOptions<'a> {
     cache_key: Option<&'a SessionCacheKey>,
     blackboard_context: Option<&'a str>,
+    history: Option<&'a LocalHistory>,
     #[cfg(test)]
     deterministic: bool,
 }
@@ -159,6 +162,92 @@ fn get_or_init_backend() -> Result<Arc<LlamaBackend>, String> {
     Ok(backend)
 }
 
+// Keep tool calls and results in their original turn until the context window
+// has been selected. This metadata never changes persisted conversation data.
+#[derive(Clone)]
+struct LocalHistory {
+    system: Option<String>,
+    summary: Option<ChatMessage>,
+    turns: Vec<Vec<ChatMessage>>,
+}
+
+impl LocalHistory {
+    fn new(system: Option<String>, tools: &str, messages: &[ChatMessage]) -> Self {
+        use crate::ai::providers::ContentBlock;
+        let system = if system.is_some() || !tools.is_empty() {
+            Some(format!("{}{}", system.unwrap_or_default(), tools))
+        } else {
+            None
+        };
+        let mut summary = None;
+        let mut turns: Vec<Vec<ChatMessage>> = Vec::new();
+        for message in messages {
+            if message.is_context_summary {
+                summary = Some(message.clone());
+                continue;
+            }
+            // Tool results have the user role but do not start a new turn.
+            let user_request = !message.is_context_continuation
+                && message.role == "user"
+                && match &message.content {
+                    MessageContent::Text(_) => true,
+                    MessageContent::ContentBlocks(blocks) => !blocks.is_empty()
+                        && !blocks.iter().any(|block| matches!(block, ContentBlock::ToolResult { .. })),
+                };
+            if turns.is_empty() || user_request {
+                turns.push(Vec::new());
+            }
+            turns.last_mut().unwrap().push(message.clone());
+        }
+        Self { system, summary, turns }
+    }
+
+    fn fit(&self, mut fits: impl FnMut(&[(String, String)]) -> bool) -> Vec<(String, String)> {
+        let select = |history: &Self, fits: &mut dyn FnMut(&[(String, String)]) -> bool| {
+            let window = context_window::select_window(
+                history.turns.len(),
+                history.summary.is_some(),
+                |window| fits(&history.render(window)),
+            );
+            history.render(window)
+        };
+        // The caller checks the selected minimum and returns an explicit
+        // budget error if it cannot fit. Never discard or rewrite tool results.
+        select(self, &mut fits)
+    }
+
+    fn render(&self, window: context_window::Window) -> Vec<(String, String)> {
+        let mut messages = Vec::new();
+        if let Some(system) = &self.system {
+            messages.push(("system".to_string(), system.clone()));
+        }
+        let mut append = |msg: &ChatMessage| {
+            if !matches!(msg.role.as_str(), "user" | "assistant") {
+                return;
+            }
+            let text = extract_text_content(&msg.content);
+            if text.is_empty() {
+                return;
+            }
+            if let Some((role, previous)) = messages.last_mut() {
+                if role == &msg.role {
+                    previous.push('\n');
+                    previous.push_str(&text);
+                    return;
+                }
+            }
+            messages.push((msg.role.clone(), text));
+        };
+        if window.summary {
+            if let Some(summary) = &self.summary { append(summary); }
+        }
+        for turn in self.turns.iter().skip(window.start) {
+            for message in turn { append(message); }
+        }
+        messages
+    }
+}
+
 pub struct LocalProvider {
     model_path: String,
     cache_identity: Option<(PathBuf, String)>,
@@ -188,34 +277,9 @@ impl LocalProvider {
         let tools = request.tools.as_deref().unwrap_or(&[]);
         let tool_injection = format_tools_for_prompt(tools);
 
-        let mut messages: Vec<(String, String)> = Vec::new();
-        if request.system.is_some() || !tool_injection.is_empty() {
-            let mut system = request.system.clone().unwrap_or_default();
-            system.push_str(&tool_injection);
-            messages.push(("system".to_string(), system));
-        }
-        for msg in &request.messages {
-            let role = match msg.role.as_str() {
-                "user" => "user",
-                "assistant" => "assistant",
-                _ => continue,
-            };
-            let text = extract_text_content(&msg.content);
-            if text.is_empty() {
-                continue;
-            }
-            // Merge consecutive same-role messages so tool results (which arrive as a
-            // separate user turn) are folded into the next real user message rather
-            // than creating a pattern the model might reproduce.
-            if let Some(last) = messages.last_mut() {
-                if last.0 == role && role != "system" {
-                    last.1.push('\n');
-                    last.1.push_str(&text);
-                    continue;
-                }
-            }
-            messages.push((role.to_string(), text));
-        }
+        let history = LocalHistory::new(request.system.clone(), &tool_injection, &request.messages);
+        // The typed history is rendered only after the model budget is known.
+        let messages = Vec::new();
 
         let model_path = self.model_path.clone();
         let output_tokens = request
@@ -248,6 +312,7 @@ impl LocalProvider {
                 InferenceOptions {
                     cache_key: cache_key.as_ref(),
                     blackboard_context: request.blackboard_context.as_deref(),
+                    history: Some(&history),
                     ..InferenceOptions::default()
                 },
                 || tx.is_closed(),
@@ -1052,15 +1117,34 @@ fn prepare_local_prompt(
     template: &llama_cpp_2::model::LlamaChatTemplate,
     messages: &[(String, String)],
     blackboard_context: Option<&str>,
+    history: Option<&LocalHistory>,
     output_tokens: u32,
     profile: LocalModelDescriptor,
     memory_budget: Option<u64>,
 ) -> Result<(String, usize), String> {
+    let fitted;
+    let messages = if let Some(history) = history {
+        fitted = history.fit(|candidate| {
+            render_local_prompt(model, template, candidate).is_ok_and(|prompt| {
+                let tokens = model.vocab().tokenize(prompt.as_bytes(), false, true).len() + 1;
+                context_for_request(tokens, output_tokens, model.n_ctx_train(), profile, memory_budget).is_ok()
+            })
+        });
+        fitted.as_slice()
+    } else {
+        messages
+    };
+    // Check the minimum selected prompt even when there is no board context.
+    // This returns the exact token count and the normal memory/limit error.
+    let base_prompt = render_local_prompt(model, template, messages)?;
+    let base_tokens = model.vocab().tokenize(base_prompt.as_bytes(), false, true).len() + 1;
+    context_for_request(base_tokens, output_tokens, model.n_ctx_train(), profile, memory_budget)?;
+
     let Some(context) = blackboard_context
         .map(str::trim)
         .filter(|text| !text.is_empty())
     else {
-        return render_local_prompt(model, template, messages).map(|prompt| (prompt, 0));
+        return Ok((base_prompt, 0));
     };
 
     let mut headers = Vec::new();
@@ -1255,6 +1339,7 @@ where
             &template,
             messages,
             options.blackboard_context,
+            options.history,
             output_tokens,
             profile,
             budget,
@@ -1693,3 +1778,60 @@ pub(crate) fn extract_text_content(content: &MessageContent) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod context_history_tests {
+    use super::*;
+    use crate::ai::providers::ContentBlock;
+
+    #[test]
+    fn window_keeps_summary_current_request_and_tool_pair() {
+        let mut summary = ChatMessage::text("user", "summary");
+        summary.is_context_summary = true;
+        let messages = vec![
+            summary,
+            ChatMessage::text("user", "old".repeat(70_000)),
+            ChatMessage::text("assistant", "old answer"),
+            ChatMessage::text("user", "current request"),
+            ChatMessage::with_blocks("assistant", vec![ContentBlock::ToolUse {
+                id: "call-1".into(), name: "search".into(), input: serde_json::json!({}),
+            }]),
+            ChatMessage::with_blocks("user", vec![ContentBlock::ToolResult {
+                tool_use_id: "call-1".into(), content: serde_json::json!("result"), is_error: None,
+            }, ContentBlock::Text { text: "auxiliary".into() }]),
+            {
+                let mut nudge = ChatMessage::text("user", "reply now");
+                nudge.is_context_continuation = true;
+                nudge
+            },
+        ];
+        let history = LocalHistory::new(Some("rules".into()), "tools", &messages);
+        assert_eq!(history.turns.len(), 2);
+        let selected = history.fit(|candidate| {
+            candidate.iter().map(|(_, text)| text.len()).sum::<usize>() + 2048 <= 65_536
+        });
+        let rendered = selected.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>().join("\n");
+        for expected in ["rules", "summary", "current request", "search", "result", "reply now"] {
+            assert!(rendered.contains(expected), "{expected}");
+        }
+        assert!(!rendered.contains("old answer"));
+        assert_eq!(messages.len(), 7);
+    }
+
+    #[test]
+    fn oversized_current_result_is_not_rewritten() {
+        let messages = vec![
+            ChatMessage::text("user", "current request"),
+            ChatMessage::with_blocks("assistant", vec![ContentBlock::ToolUse {
+                id: "call-1".into(), name: "search".into(), input: serde_json::json!({}),
+            }]),
+            ChatMessage::with_blocks("user", vec![ContentBlock::ToolResult {
+                tool_use_id: "call-1".into(), content: serde_json::json!("x".repeat(190_000)), is_error: None,
+            }]),
+        ];
+        let history = LocalHistory::new(None, "", &messages);
+        let selected = history.fit(|candidate| candidate.iter().map(|(_, t)| t.len()).sum::<usize>() < 65_536);
+        assert!(selected.iter().map(|(_, t)| t.len()).sum::<usize>() > 65_536);
+        assert_eq!(history.turns[0].len(), 3);
+    }
+}

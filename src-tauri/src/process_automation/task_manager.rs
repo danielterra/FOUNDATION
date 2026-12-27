@@ -433,6 +433,8 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     );
 
     let initial_messages = vec![ChatMessage {
+        is_context_summary: false,
+        is_context_continuation: false,
         role: "user".to_string(),
         content: MessageContent::ContentBlocks(vec![ContentBlock::Text { text: task_prompt }]),
     }];
@@ -480,6 +482,8 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
             if needs_task_explanation(has_result == "true", &output.last_text) {
                 let mut messages = output.messages;
                 messages.push(ChatMessage {
+                    is_context_summary: false,
+                    is_context_continuation: false,
                     role: "user".to_string(),
                     content: MessageContent::ContentBlocks(vec![ContentBlock::Text {
                         text: "The task ended without a recorded result. Without taking further actions, report what was accomplished and the specific dependency or evidence that prevented completion. If the cause is unknown, say so. Do not claim success.".to_string(),

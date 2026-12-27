@@ -304,6 +304,8 @@ pub async fn run_tool_loop(
             });
         }
         let assistant_msg = ChatMessage {
+            is_context_summary: false,
+            is_context_continuation: false,
             role: "assistant".to_string(),
             content: MessageContent::ContentBlocks(assistant_blocks),
         };
@@ -385,6 +387,8 @@ pub async fn run_tool_loop(
                         is_error: Some(false),
                     });
                     messages.push(ChatMessage {
+                        is_context_summary: false,
+                        is_context_continuation: false,
                         role: "user".to_string(),
                         content: MessageContent::ContentBlocks(result_blocks),
                     });
@@ -506,6 +510,8 @@ pub async fn run_tool_loop(
 
         if completion.is_none() {
             let tool_result_msg = ChatMessage {
+                is_context_summary: false,
+                is_context_continuation: false,
                 role: "user".to_string(),
                 content: MessageContent::ContentBlocks(result_blocks),
             };
@@ -863,6 +869,8 @@ async fn compact_messages(
 
     let req = GenerateRequest {
         messages: vec![ChatMessage {
+            is_context_summary: false,
+            is_context_continuation: false,
             role: "user".to_string(),
             content: MessageContent::Text(compaction_prompt),
         }],
@@ -883,6 +891,8 @@ async fn compact_messages(
     }
 
     Some(vec![ChatMessage {
+        is_context_summary: false,
+        is_context_continuation: false,
         role: "user".to_string(),
         content: MessageContent::Text(format!("[Resumo do progresso anterior]\n{}", summary)),
     }])

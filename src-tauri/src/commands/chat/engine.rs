@@ -284,6 +284,8 @@ pub async fn run_conversation_loop(
 
         if empty_end_nudged {
             api_messages.push(crate::ai::ChatMessage {
+                is_context_summary: false,
+                is_context_continuation: true,
                 role: "user".to_string(),
                 content: crate::ai::providers::MessageContent::Text(
                     "[System] You returned an empty response. You MUST reply to the user with text now — \

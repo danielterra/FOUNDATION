@@ -438,6 +438,8 @@ pub async fn execute_agent_task(
     }
 
     let initial_messages = vec![ChatMessage {
+        is_context_summary: false,
+        is_context_continuation: false,
         role: "user".to_string(),
         content: MessageContent::ContentBlocks(vec![ContentBlock::Text { text: task_prompt }]),
     }];
