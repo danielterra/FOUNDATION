@@ -184,10 +184,10 @@ pub fn set_pinned(
                 return Err("Widget shortcut type does not support this entity".into());
             }
         }
-        if !exists && Individual::get_from_retracted(conn, &iri).map_err(|e| e.to_string())?.is_some() {
-            Individual::restore(conn, &iri, ORIGIN).map_err(|e| e.to_string())?;
-            load_shortcut(conn, &iri, owner)?;
-        } else if !exists {
+        if !exists {
+            // A tombstone may only retain obsolete or incomplete historical facts.
+            // Explicit re-pin is a request to create the current shortcut, so
+            // assert its validated references directly instead of restoring history.
             let shortcut = Individual::new(&iri);
             shortcut.assert_without_icon(conn, CLASS, "Widget shortcut", ORIGIN)
                 .map_err(|e| e.to_string())?;
@@ -296,5 +296,86 @@ mod tests {
         assert!(list(&conn, "test:owner").unwrap().is_empty());
         Individual::restore(&mut conn, &iri, "test").unwrap();
         assert_eq!(list(&conn, "test:owner").unwrap()[0].iri, iri);
+    }
+
+    #[test]
+    fn explicit_repin_rebuilds_a_tombstoned_shortcut_from_current_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = owl::initialize_db(&dir.path().join("shortcut-repin.sqlite")).unwrap();
+        sync_schema(&mut conn).unwrap();
+
+        for class in ["foundation:Person", "foundation:ConversationInbox", "foundation:WidgetType"] {
+            if !Class::exists(&conn, class) {
+                Class::new(class)
+                    .assert(&mut conn, ClassType::OwlClass, class, "circle", Some("owl:Thing"), "test")
+                    .unwrap();
+            }
+        }
+        for (property, kind, range) in [
+            ("foundation:widgetTypeId", PropertyType::DatatypeProperty, "xsd:string"),
+            ("foundation:widgetSupportedClass", PropertyType::DatatypeProperty, "xsd:string"),
+            ("foundation:widgetDefaultWidthRole", PropertyType::DatatypeProperty, "xsd:string"),
+            ("foundation:widgetDefaultWidth", PropertyType::DatatypeProperty, "xsd:decimal"),
+            ("foundation:widgetDefaultHeight", PropertyType::DatatypeProperty, "xsd:decimal"),
+        ] {
+            if Property::get(&conn, property).unwrap().is_none() {
+                Property::new(property)
+                    .assert(&mut conn, kind, property, None, &["owl:Thing"], Some(range), None, "test")
+                    .unwrap();
+            }
+        }
+
+        let owner = "test:current-owner";
+        let entity = "test:current-inbox";
+        let widget_type = "repin_test";
+        for (iri, class) in [
+            (owner, "foundation:Person"),
+            (entity, "foundation:ConversationInbox"),
+            ("test:historical-owner", "foundation:Person"),
+            ("test:historical-entity", "foundation:Person"),
+            ("test:repin-widget", "foundation:WidgetType"),
+        ] {
+            Individual::new(iri)
+                .assert_without_icon(&mut conn, class, iri, "test")
+                .unwrap();
+        }
+        let definition = Individual::new("test:repin-widget");
+        for (property, value) in [
+            ("foundation:widgetTypeId", widget_type),
+            ("foundation:widgetSupportedClass", "foundation:ConversationInbox"),
+            ("foundation:widgetDefaultWidthRole", "3/6"),
+        ] {
+            definition.add_property(&mut conn, property, vec![literal(value)], "test").unwrap();
+        }
+        definition.add_property(&mut conn, "foundation:widgetDefaultWidth", vec![Object::Number(700.0)], "test").unwrap();
+        definition.add_property(&mut conn, "foundation:widgetDefaultHeight", vec![Object::Number(500.0)], "test").unwrap();
+
+        let iri = shortcut_iri(owner, entity, widget_type);
+        let stale = Individual::new(&iri);
+        stale.assert_without_icon(&mut conn, CLASS, "Old shortcut", "test").unwrap();
+        stale.add_properties(&mut conn, vec![
+            (OWNER.into(), vec![Object::Iri("test:historical-owner".into())]),
+            (ENTITY.into(), vec![Object::Iri("test:historical-entity".into())]),
+            (TYPE.into(), vec![literal("removed_widget_type")]),
+        ], "test").unwrap();
+        Individual::retract(&mut conn, &iri, "test").unwrap();
+
+        let repinned = set_pinned(&mut conn, owner, entity, widget_type, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(repinned.iri, iri);
+        assert_eq!(repinned.entity_id, entity);
+        assert_eq!(repinned.widget_type, widget_type);
+        assert_eq!(list(&conn, owner).unwrap().len(), 1);
+
+        set_pinned(&mut conn, owner, entity, widget_type, true).unwrap();
+        assert_eq!(list(&conn, owner).unwrap().len(), 1);
+        assert!(list(&conn, "test:historical-owner").unwrap().is_empty());
+
+        let invalid = shortcut_iri(owner, "test:historical-entity", widget_type);
+        let error = set_pinned(&mut conn, owner, "test:historical-entity", widget_type, true)
+            .unwrap_err();
+        assert_eq!(error, "Widget shortcut type does not support this entity");
+        assert!(!Individual::exists(&conn, &invalid).unwrap());
     }
 }
