@@ -1,0 +1,322 @@
+//! Provider-independent projection of the current objective context.
+use super::{
+    providers::{ContentBlock, MessageContent},
+    ChatMessage, GenerateRequest,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(messages: Vec<ChatMessage>) -> GenerateRequest {
+        GenerateRequest {
+            messages,
+            max_tokens: Some(2048),
+            temperature: None,
+            system: Some("system".into()),
+            blackboard_context: None,
+            tools: None,
+            supports_web_tools: false,
+            thinking: None,
+            tool_choice: None,
+        }
+    }
+
+    #[test]
+    fn index_is_once_before_open_tool_chain_and_focus_is_canonical() {
+        let mut req = request(vec![
+            ChatMessage::text("user", "request"),
+            ChatMessage::with_blocks(
+                "assistant",
+                vec![ContentBlock::ToolUse {
+                    id: "call".into(),
+                    name: "read".into(),
+                    input: serde_json::json!({}),
+                }],
+            ),
+            ChatMessage::with_blocks(
+                "user",
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: "call".into(),
+                    content: "value".into(),
+                    is_error: None,
+                }],
+            ),
+        ]);
+        prepare(
+            &mut req,
+            &["B".into(), "A".into()],
+            "A active; B active",
+            "agent",
+        )
+        .unwrap();
+        let first = serde_json::to_string(&req.messages).unwrap();
+        prepare(
+            &mut req,
+            &["A".into(), "B".into()],
+            "A active; B active",
+            "agent",
+        )
+        .unwrap();
+        assert_eq!(first, serde_json::to_string(&req.messages).unwrap());
+        assert_eq!(first.matches("A active; B active").count(), 1);
+        assert_eq!(req.messages.len(), 3);
+        assert!(serde_json::to_string(&req.messages[0])
+            .unwrap()
+            .contains("request"));
+    }
+
+    #[test]
+    fn removes_only_complete_old_turns_and_keeps_current_chain() {
+        let mut req = request(vec![
+            ChatMessage::text("user", "old ".repeat(6000)),
+            ChatMessage::text("assistant", "old reply"),
+            ChatMessage::text("user", "recent"),
+            ChatMessage::text("assistant", "recent reply"),
+            ChatMessage::text("user", "current"),
+        ]);
+        prepare(&mut req, &["A".into()], "active", "agent").unwrap();
+        assert_eq!(req.messages.len(), 3);
+        assert!(serde_json::to_string(&req.messages)
+            .unwrap()
+            .contains("current"));
+    }
+    #[test]
+    fn blocks_reprepare_without_duplicating_or_changing_tool_pairs() {
+        let mut req = request(vec![
+            ChatMessage::with_blocks(
+                "user",
+                vec![ContentBlock::Text {
+                    text: "question".into(),
+                }],
+            ),
+            ChatMessage::with_blocks(
+                "assistant",
+                vec![ContentBlock::ToolUse {
+                    id: "x".into(),
+                    name: "read".into(),
+                    input: serde_json::json!({}),
+                }],
+            ),
+            ChatMessage::with_blocks(
+                "user",
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: "x".into(),
+                    content: "result".into(),
+                    is_error: None,
+                }],
+            ),
+        ]);
+        prepare(
+            &mut req,
+            &["B".into(), "A".into()],
+            r#"[{"id":"C"}]"#,
+            "agent",
+        )
+        .unwrap();
+        let first = serde_json::to_string(&req.messages).unwrap();
+        let scope = cache_scope(&req.messages).unwrap().1.to_owned();
+        prepare(
+            &mut req,
+            &["A".into(), "B".into()],
+            r#"[{"id":"C"}]"#,
+            "agent",
+        )
+        .unwrap();
+        assert_eq!(first, serde_json::to_string(&req.messages).unwrap());
+        assert_eq!(scope, cache_scope(&req.messages).unwrap().1);
+        assert!(first.contains("selectedObjectiveIds"));
+        assert!(first.contains("activeObjectives"));
+    }
+
+    #[test]
+    fn policy_changes_invalidate_but_global_index_changes_do_not_change_scope() {
+        let mut req = request(vec![ChatMessage::text("user", "question")]);
+        prepare(&mut req, &["A".into()], "C pending", "agent").unwrap();
+        let (policy, focus) = cache_scope(&req.messages).unwrap();
+        let original = (policy.to_owned(), focus.to_owned());
+        prepare(&mut req, &["A".into()], "C complete", "agent").unwrap();
+        assert_eq!(
+            cache_scope(&req.messages).unwrap(),
+            (original.0.as_str(), original.1.as_str())
+        );
+        prepare(&mut req, &["A".into()], "C complete", "other-agent").unwrap();
+        assert_ne!(cache_scope(&req.messages).unwrap().0, original.0);
+    }
+}
+
+pub(crate) const INPUT_TARGET: usize = 5_000;
+// Internal metadata on a user message only. This sentinel is not a tool ID
+// or an ontology IRI and is never serialized to a provider.
+const SCOPE_REF: &str = "__objective_context_scope_v1";
+const INDEX_START: &str = "\n\n[Current active objectives]\n";
+const INDEX_END: &str = "\n[/Current active objectives]";
+
+fn is_request(message: &ChatMessage) -> bool {
+    !message.is_context_continuation
+        && !message.is_context_summary
+        && message.role == "user"
+        && match &message.content {
+            MessageContent::Text(_) => true,
+            MessageContent::ContentBlocks(blocks) => {
+                !blocks.is_empty()
+                    && !blocks
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
+            }
+        }
+}
+
+// This is a conservative projection for providers without a local tokenizer.
+// The local adapter must also enforce its actual rendered-token and memory limits.
+fn estimate(request: &GenerateRequest) -> usize {
+    let bytes = serde_json::to_vec(&(
+        &request.system,
+        &request.tools,
+        &request.blackboard_context,
+        &request.messages,
+    ))
+    .map_or(usize::MAX, |bytes| bytes.len());
+    bytes.saturating_add(2) / 3 + 32usize.saturating_mul(request.messages.len().saturating_add(3))
+}
+
+fn scope_digest(focus_ids: &[String], agent_id: &str, request: &GenerateRequest) -> String {
+    use sha2::{Digest, Sha256};
+    let mut ids = focus_ids.to_vec();
+    ids.sort();
+    ids.dedup();
+    // The rendered tool definitions are also the effective tool permission set.
+    let mut tools = request.tools.clone().unwrap_or_default();
+    tools.sort_by(|a, b| a.name.cmp(&b.name));
+    let hash = |bytes: Vec<u8>| hex::encode(Sha256::digest(bytes));
+    let policy = serde_json::to_vec(&(1u8, agent_id, &tools)).expect("serializable context policy");
+    let focus = serde_json::to_vec(&ids).expect("serializable focus");
+    format!("{}:{}", hash(policy), hash(focus))
+}
+
+pub(crate) fn cache_scope(messages: &[ChatMessage]) -> Option<(&str, &str)> {
+    messages.iter().rev().find_map(|message| {
+        message
+            .tool_result_refs
+            .iter()
+            .find(|(kind, _)| kind == SCOPE_REF)
+            .and_then(|(_, value)| value.split_once(':'))
+    })
+}
+
+fn remove_index(message: &mut ChatMessage) {
+    if !message
+        .tool_result_refs
+        .iter()
+        .any(|(kind, _)| kind == SCOPE_REF)
+    {
+        return;
+    }
+    let strip = |text: &mut String| {
+        if let Some(start) = text.rfind(INDEX_START) {
+            if text.ends_with(INDEX_END) {
+                text.truncate(start);
+            }
+        }
+    };
+    match &mut message.content {
+        MessageContent::Text(text) => strip(text),
+        MessageContent::ContentBlocks(blocks) => {
+            for block in blocks.iter_mut() {
+                if let ContentBlock::Text { text } = block {
+                    strip(text);
+                }
+            }
+            blocks.retain(|block| !matches!(block, ContentBlock::Text { text } if text.is_empty()));
+        }
+    }
+    message
+        .tool_result_refs
+        .retain(|(kind, _)| kind != SCOPE_REF);
+}
+
+/// Project only complete historical turns. The current request, open tool
+/// chain, instructions and complete active-objective index remain indivisible.
+pub(crate) fn prepare(
+    request: &mut GenerateRequest,
+    focus_ids: &[String],
+    index_text: &str,
+    agent_id: &str,
+) -> Result<(), String> {
+    for message in &mut request.messages {
+        remove_index(message);
+    }
+    let current = request
+        .messages
+        .iter()
+        .rposition(is_request)
+        .ok_or_else(|| "Objective context requires a current user request".to_string())?;
+    let digest = scope_digest(focus_ids, agent_id, request);
+    // Encode as data so an objective title cannot introduce template markers.
+    let mut selected = focus_ids.to_vec();
+    selected.sort();
+    selected.dedup();
+    let active = serde_json::from_str::<serde_json::Value>(index_text)
+        .unwrap_or_else(|_| serde_json::Value::String(index_text.to_owned()));
+    let index = serde_json::to_string(&serde_json::json!({
+        "selectedObjectiveIds": selected, "activeObjectives": active
+    }))
+    .map_err(|e| e.to_string())?
+    .replace('<', "\\u003c")
+    .replace('>', "\\u003e");
+    let suffix = format!("{INDEX_START}{index}{INDEX_END}");
+    match &mut request.messages[current].content {
+        MessageContent::Text(text) => text.push_str(&suffix),
+        MessageContent::ContentBlocks(blocks) => blocks.push(ContentBlock::Text { text: suffix }),
+    }
+    request.messages[current]
+        .tool_result_refs
+        .push((SCOPE_REF.into(), digest));
+
+    // Remove complete old turns in one pass. Preserve a recent turn for
+    // continuations, and retain any summary rather than splitting its scope.
+    let starts: Vec<usize> = request
+        .messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| is_request(m).then_some(i))
+        .collect();
+    let mut projected = estimate(request);
+    let mut end = starts.first().copied().unwrap_or(0);
+    for pair in starts.windows(2).take(starts.len().saturating_sub(2)) {
+        if projected <= INPUT_TARGET {
+            break;
+        }
+        if request.messages[pair[0]..pair[1]]
+            .iter()
+            .any(|m| m.is_context_summary)
+        {
+            break;
+        }
+        let removed = serde_json::to_vec(&request.messages[pair[0]..pair[1]])
+            .map_or(usize::MAX, |bytes| bytes.len());
+        projected = projected
+            .saturating_sub(removed / 3)
+            .saturating_sub(32 * (pair[1] - pair[0]));
+        end = pair[1];
+    }
+    if let Some(&start) = starts.first() {
+        if end > start {
+            request.messages.drain(start..end);
+        }
+    }
+    let estimated = estimate(request);
+    if estimated > INPUT_TARGET {
+        #[cfg(not(test))]
+        crate::commands::log_backend(
+            "info",
+            &format!(
+                "[AI CONTEXT] expanded target={} estimated={} reason=indivisible_required_context",
+                INPUT_TARGET, estimated
+            ),
+        );
+    }
+    // The adapter reports a hard model limit explicitly. Required context may
+    // exceed the soft target; never silently truncate it to meet the target.
+    Ok(())
+}

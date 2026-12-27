@@ -213,6 +213,8 @@ fn benchmark_turn_mode(
         profile: "/synthetic/benchmark.sqlite".into(),
         agent_iri: "synthetic:benchmark-agent".to_string(),
         conversation_iri: session.to_string(),
+            focus: None,
+            policy: None,
     });
     let stats = run_inference_for_session(
         resident,
@@ -1179,6 +1181,8 @@ fn session_cache_key_isolates_real_profile_agent_and_conversation() {
         profile: "/profile-a/store.sqlite".into(),
         agent_iri: "synthetic:agent-a".into(),
         conversation_iri: "synthetic:conversation-a".into(),
+            focus: None,
+            policy: None,
     };
     assert_ne!(
         key,
@@ -1198,6 +1202,8 @@ fn session_cache_key_isolates_real_profile_agent_and_conversation() {
         key,
         SessionCacheKey {
             conversation_iri: "synthetic:conversation-b".into(),
+            focus: None,
+            policy: None,
             ..key.clone()
         }
     );
@@ -1695,3 +1701,28 @@ fn benchmark_historical_projection_prompt() {
 }
 
 mod profile_fixture;
+
+#[test]
+fn objective_cache_slots_return_ten_times_without_cross_domain_reuse() {
+    let key = SessionCacheKey {
+        profile: "/synthetic/profile".into(), agent_iri: "agent".into(),
+        conversation_iri: "conversation".into(), focus: Some("A".into()),
+        policy: Some("policy".into()),
+    };
+    let mut active = Some(key.clone());
+    let mut parked = None;
+    let mut hits = 0;
+    for n in 0..20 {
+        let mut requested = key.clone();
+        requested.focus = Some(if n % 2 == 0 { "B" } else { "A" }.into());
+        select_context_slots(&mut active, &mut parked,
+            |k| k.same_domain(&requested), |k| k == &requested);
+        if active.is_some() { hits += 1; } else { active = Some(requested); }
+    }
+    assert_eq!(hits, 19);
+    let mut revoked = key.clone();
+    revoked.policy = Some("revoked".into());
+    select_context_slots(&mut active, &mut parked,
+        |k| k.same_domain(&revoked), |k| k == &revoked);
+    assert!(active.is_none() && parked.is_none());
+}

@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 pub mod chatgpt_auth;
 pub mod functions;
 pub mod local;
+pub mod objective_context;
 pub mod openai_responses;
 pub mod providers;
 pub mod tool_scope;

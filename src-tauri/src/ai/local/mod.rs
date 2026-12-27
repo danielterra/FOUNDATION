@@ -46,6 +46,33 @@ struct SessionCacheKey {
     profile: PathBuf,
     agent_iri: String,
     conversation_iri: String,
+    focus: Option<String>,
+    policy: Option<String>,
+}
+
+impl SessionCacheKey {
+    fn same_domain(&self, other: &Self) -> bool {
+        self.profile == other.profile && self.agent_iri == other.agent_iri
+            && self.conversation_iri == other.conversation_iri && self.policy == other.policy
+    }
+}
+
+// Keep one active and one most-recently-used inactive context. A domain
+// change discards both slots, even if a previous focus later returns.
+fn select_context_slots<T>(
+    active: &mut Option<T>, parked: &mut Option<T>,
+    same_domain: impl Fn(&T) -> bool, matches: impl Fn(&T) -> bool,
+) {
+    if active.as_ref().is_some_and(|entry| !same_domain(entry)) { *active = None; }
+    if parked.as_ref().is_some_and(|entry| !same_domain(entry)) { *parked = None; }
+    if active.as_ref().is_some_and(|entry| !matches(entry)) {
+        let previous = active.take();
+        let matching = parked.take();
+        if matching.as_ref().is_some_and(&matches) { *active = matching; }
+        *parked = previous;
+    } else if active.is_none() && parked.as_ref().is_some_and(matches) {
+        *active = parked.take();
+    }
 }
 
 struct OwnedLlamaContext {
@@ -112,6 +139,8 @@ struct InferenceOptions<'a> {
 }
 
 static SESSION_KV_CACHE: std::sync::Mutex<Option<SessionKvCache>> = std::sync::Mutex::new(None);
+// Access only while holding SESSION_KV_CACHE. At most one inactive context.
+static PARKED_KV_CACHE: std::sync::Mutex<Option<SessionKvCache>> = std::sync::Mutex::new(None);
 
 static CACHE_MAINTENANCE_RUNNING: AtomicBool = AtomicBool::new(false);
 static METRIC_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -138,12 +167,19 @@ fn start_cache_maintenance() {
                     return;
                 }
             };
+            let mut parked = PARKED_KV_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            let normal = memory_pressure_is_normal();
             if cache.as_ref().is_some_and(|entry| {
-                should_evict_idle_context(entry.last_used.elapsed(), memory_pressure_is_normal())
+                should_evict_idle_context(entry.last_used.elapsed(), normal)
             }) {
                 *cache = None;
             }
-            if cache.is_none() {
+            if parked.as_ref().is_some_and(|entry| {
+                should_evict_idle_context(entry.last_used.elapsed(), normal)
+            }) {
+                *parked = None;
+            }
+            if cache.is_none() && parked.is_none() {
                 CACHE_MAINTENANCE_RUNNING.store(false, Ordering::Release);
                 return;
             }
@@ -187,6 +223,7 @@ struct LocalHistory {
     system: Option<String>,
     tool_bytes: usize,
     readable_results: bool,
+    objective_budget: bool,
     summary: Option<ChatMessage>,
     turns: Vec<Vec<ChatMessage>>,
 }
@@ -219,7 +256,8 @@ impl LocalHistory {
             }
             turns.last_mut().unwrap().push(message.clone());
         }
-        Self { system, tool_bytes: tools.len(), readable_results: false, summary, turns }
+        let objective_budget = crate::ai::objective_context::cache_scope(messages).is_some();
+        Self { system, tool_bytes: tools.len(), readable_results: false, objective_budget, summary, turns }
     }
 
     fn fit(&self, fits: impl FnMut(&[(String, String)]) -> bool) -> Vec<(String, String)> {
@@ -236,6 +274,9 @@ impl LocalHistory {
             self.summary.is_some(),
             |window| fits(&self.render(window)),
         );
+        let window = if self.objective_budget && self.turns.len() >= 2 {
+            context_window::Window { start: window.start.min(self.turns.len() - 2), ..window }
+        } else { window };
         self.render_measured(window, sections)
     }
 
@@ -461,6 +502,8 @@ impl LocalProvider {
                 profile: profile.clone(),
                 agent_iri: agent_iri.clone(),
                 conversation_iri: conv_id.clone(),
+                focus: crate::ai::objective_context::cache_scope(&request.messages).map(|(_, f)| f.to_owned()),
+                policy: crate::ai::objective_context::cache_scope(&request.messages).map(|(p, _)| p.to_owned()),
             });
         let app_clone = app.clone();
 
@@ -1307,9 +1350,11 @@ fn prepare_local_prompt(
     let projected_history = history.and_then(LocalHistory::project_historical_results);
     let history_target = projected_history.as_ref().map(|_| context_window::HISTORY_TARGET_CONTEXT);
     let history = projected_history.as_ref().or(history);
+    let objective_budget = history.is_some_and(|h| h.objective_budget);
     let fits = |candidate: &[(String, String)]| {
         render_local_prompt(model, template, candidate).is_ok_and(|prompt| {
             let tokens = model.vocab().tokenize(prompt.as_bytes(), false, true).len() + 1;
+            if objective_budget && tokens > crate::ai::objective_context::INPUT_TARGET { return false; }
             let context = context_for_request(tokens, output_tokens, model.n_ctx_train(), profile, memory_budget).ok();
             context_window::within_history_target(context, history_target)
         })
@@ -1388,7 +1433,9 @@ fn prepare_local_prompt(
         append_blackboard_data(&mut candidate[user_index].1, &headers, &facts[..count]);
         let rendered = render_local_prompt(model, template, &candidate)?;
         if fits(&rendered).is_ok_and(|context|
-            context_window::within_history_target(Some(context), history_target)
+            (!objective_budget || model.vocab().tokenize(rendered.as_bytes(), false, true).len() + 1
+                <= crate::ai::objective_context::INPUT_TARGET)
+            && context_window::within_history_target(Some(context), history_target)
         ) {
             selected = count;
             best = rendered;
@@ -1520,25 +1567,31 @@ where
         if let Some(reason) = reason { m.reasons.push(reason); }
     }
     let active_model = resident.as_ref().filter(|(path, _)| path == model_path);
-    if !cache_allowed
-        || cache.as_ref().is_some_and(|entry| {
-            options.cache_key != Some(&entry.key)
-                || active_model.is_none_or(|(_, model)| !Arc::ptr_eq(model, &entry.owned.model))
-        })
     {
-        if let Some(m) = diagnostic.as_mut() {
-            if let Some(entry) = cache.as_ref() {
-                if options.cache_key != Some(&entry.key) {
+        let mut parked = PARKED_KV_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        let model_matches = |entry: &SessionKvCache| {
+            active_model.is_some_and(|(_, model)| Arc::ptr_eq(model, &entry.owned.model))
+        };
+        if !cache_allowed {
+            *cache = None;
+            *parked = None;
+        } else {
+            if parked.as_ref().is_some_and(|entry| !model_matches(entry)) {
+                *parked = None;
+            }
+            if cache.as_ref().is_some_and(|entry| !model_matches(entry)) {
+                *cache = None;
+            }
+            if cache.as_ref().is_some_and(|entry| options.cache_key != Some(&entry.key)) {
+                if let Some(m) = diagnostic.as_mut() {
                     m.reasons.push(metrics::CacheReason::SessionChanged);
-                } else if active_model.is_none_or(|(_, model)| !Arc::ptr_eq(model, &entry.owned.model)) {
-                    m.reasons.push(metrics::CacheReason::ModelChanged);
                 }
             }
+            select_context_slots(&mut *cache, &mut *parked,
+                |entry| options.cache_key.is_some_and(|key| key.same_domain(&entry.key)),
+                |entry| options.cache_key == Some(&entry.key));
         }
-        *cache = None;
-        if recovered {
-            SESSION_KV_CACHE.clear_poison();
-        }
+        if recovered { SESSION_KV_CACHE.clear_poison(); }
     }
     let model = load_model(resident, model_path, || {
         LlamaModel::load_from_file(&backend, path, &LlamaModelParams::default())
@@ -1587,6 +1640,15 @@ where
         result => result?,
     };
     let n_input = tokens.len();
+    #[cfg(not(test))]
+    if options.history.is_some_and(|history| history.objective_budget)
+        && n_input > crate::ai::objective_context::INPUT_TARGET
+    {
+        crate::commands::log_backend("info", &format!(
+            "[AI CONTEXT] expanded target={} actual={} reason=required_rendered_context",
+            crate::ai::objective_context::INPUT_TARGET, n_input
+        ));
+    }
     if let Some(m) = diagnostic.as_mut() {
         m.sections = sections;
         m.required = required_ctx;
@@ -1616,6 +1678,19 @@ where
             m.reasons.push(metrics::capacity_reason(entry.context_tokens, required_ctx));
         }
         *cache = None;
+    }
+    {
+        let mut parked = PARKED_KV_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        let active_capacity = cache.as_ref().map(|e| e.context_tokens).unwrap_or_else(|| {
+            cache_context_capacity(required_ctx, model.n_ctx_train().min(LOCAL_CONTEXT_WINDOW), profile, budget)
+        });
+        let combined = parked.as_ref().map(|e| {
+            profile.estimated_memory_bytes(active_capacity)
+                .saturating_add(profile.estimated_memory_bytes(e.context_tokens))
+        });
+        if combined.is_some_and(|bytes| budget.is_some_and(|limit| bytes > limit)) {
+            *parked = None;
+        }
     }
     if let Some(key) = options
         .cache_key
@@ -1870,6 +1945,7 @@ fn clear_session_kv_cache() {
         Ok(mut cache) => *cache = None,
         Err(poisoned) => *poisoned.into_inner() = None,
     }
+    *PARKED_KV_CACHE.lock().unwrap_or_else(|p| p.into_inner()) = None;
 }
 
 fn load_model<'a, M>(

@@ -43,6 +43,8 @@ fn nova_profile_fresh_class_reads() {
         profile: "/synthetic/profile-fixture.sqlite".into(),
         agent_iri: "fixture:nova".into(),
         conversation_iri: "fixture:profile-loop".into(),
+            focus: None,
+            policy: None,
     };
     let mut final_text = None;
     for round in 0..3 {
