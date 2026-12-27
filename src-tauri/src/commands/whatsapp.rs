@@ -6001,10 +6001,12 @@ pub(crate) fn start_explicit_conversation_recovery<R: tauri::Runtime + 'static>(
 async fn explicit_recovery_conversations(executor: &DbExecutor) -> Result<Vec<String>, String> {
     executor
         .read(|conn| {
-            recovery_selector::select_explicit_recovery_conversations(
-                conn,
-                crate::core_ontology::whatsapp::CONVERSATION_RECOVERING_MESSAGES_STATUS,
-            )
+            crate::owl::with_read_snapshot(conn, |conn, _| {
+                recovery_selector::select_explicit_recovery_conversations(
+                    conn,
+                    crate::core_ontology::whatsapp::CONVERSATION_RECOVERING_MESSAGES_STATUS,
+                )
+            })
         })
         .await
 }
@@ -12163,38 +12165,37 @@ mod tests {
         )
         .unwrap();
 
-        conn.execute_batch("BEGIN DEFERRED").unwrap();
-        assert_eq!(
-            foundation_core::owl::get_iri_property(
-                &conn,
-                "test:multi-target-first",
-                "foundation:hasStatus",
-            )
-            .unwrap()
-            .as_deref(),
-            Some(status),
-        );
-        assert_eq!(
-            foundation_core::owl::get_iri_property(
-                &conn,
-                "test:multi-other-first",
-                "foundation:hasStatus",
-            )
-            .unwrap()
-            .as_deref(),
-            Some("foundation:ConversationReady"),
-        );
-        let baseline = || {
+        let selected = crate::owl::with_read_snapshot(&conn, |snapshot_conn, _| {
+            assert_eq!(
+                foundation_core::owl::get_iri_property(
+                    snapshot_conn,
+                    "test:multi-target-first",
+                    "foundation:hasStatus",
+                )
+                .unwrap()
+                .as_deref(),
+                Some(status),
+            );
+            assert_eq!(
+                foundation_core::owl::get_iri_property(
+                    snapshot_conn,
+                    "test:multi-other-first",
+                    "foundation:hasStatus",
+                )
+                .unwrap()
+                .as_deref(),
+                Some("foundation:ConversationReady"),
+            );
             let candidates = foundation_core::owl::Class::get_instances(
-                &conn,
+                snapshot_conn,
                 "foundation:WhatsAppConversation",
             )
-            .unwrap();
-            candidates
+            .map_err(|error| error.to_string())?;
+            let expected = candidates
                 .into_iter()
                 .filter(|iri| {
                     foundation_core::owl::get_iri_property(
-                        &conn,
+                        snapshot_conn,
                         iri,
                         "foundation:hasStatus",
                     )
@@ -12202,36 +12203,46 @@ mod tests {
                     .as_deref()
                         == Some(status)
                 })
-                .collect::<Vec<_>>()
-        };
-        let expected = baseline();
-        let selected = super::recovery_selector::select_explicit_recovery_conversations(
-            &conn,
-            status,
-        ).unwrap();
-        assert_eq!(selected, expected);
-        let mut expected_set = expected.clone();
-        expected_set.sort();
-        assert_eq!(expected_set, vec![
-            "test:base".to_string(),
-            "test:multi-target-first".to_string(),
-            "test:subclass-multitype".to_string(),
-        ]);
-        assert_eq!(super::recovery_selector::select_explicit_recovery_conversations(
-            &conn,
-            status,
-        ).unwrap(), selected);
-        conn.execute_batch("ROLLBACK").unwrap();
+                .collect::<Vec<_>>();
+            let selected = super::recovery_selector::select_explicit_recovery_conversations(
+                snapshot_conn,
+                status,
+            )?;
+            assert_eq!(selected, expected);
+            let mut expected_set = expected.clone();
+            expected_set.sort();
+            assert_eq!(
+                expected_set,
+                vec![
+                    "test:base".to_string(),
+                    "test:multi-target-first".to_string(),
+                    "test:subclass-multitype".to_string(),
+                ]
+            );
+            assert_eq!(
+                super::recovery_selector::select_explicit_recovery_conversations(
+                    snapshot_conn,
+                    status,
+                )?,
+                selected,
+            );
+            Ok(selected)
+        })
+        .unwrap();
+        assert!(conn.is_autocommit());
+        let query_only: bool = conn
+            .pragma_query_value(None, "query_only", |row| row.get(0))
+            .unwrap();
+        assert!(!query_only);
 
         drop(conn);
         let reopened = eavto::initialize_db(&path).unwrap();
-        assert_eq!(
-            super::recovery_selector::select_explicit_recovery_conversations(
-                &reopened,
-                status,
-            ).unwrap(),
-            selected,
-        );
+        let reopened_selected = crate::owl::with_read_snapshot(&reopened, |snapshot_conn, _| {
+            super::recovery_selector::select_explicit_recovery_conversations(snapshot_conn, status)
+        })
+        .unwrap();
+        assert_eq!(reopened_selected, selected);
+        assert!(reopened.is_autocommit());
     }
 
     #[tokio::test]
