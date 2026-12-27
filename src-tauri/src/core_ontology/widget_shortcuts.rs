@@ -93,18 +93,25 @@ fn literal(value: &str) -> Object {
 }
 
 fn retracted_type_is_incompatible(conn: &Connection, iri: &str) -> Result<bool, String> {
-    let Some(historical) = Individual::get_from_retracted(conn, iri).map_err(|e| e.to_string())? else {
+    let Some(historical) = Individual::get_from_retracted(conn, iri).map_err(|e| e.to_string())?
+    else {
         return Ok(false);
     };
     let historical_types = historical
         .properties
         .iter()
-        .filter(|(property, _)| property == "rdf:type")
-        .collect::<Vec<_>>();
-    Ok(!historical_types.is_empty()
-        && !historical_types
-            .iter()
-            .any(|(_, value)| value.as_iri() == Some(CLASS)))
+        .zip(&historical.property_tx)
+        .filter(|((property, _), _)| property == "rdf:type");
+    let Some(latest_type_tx) = historical_types.clone().map(|(_, tx)| *tx).max() else {
+        return Ok(false);
+    };
+    Ok(!historical_types
+        .filter(|(_, tx)| **tx == latest_type_tx)
+        .any(|((_, value), _)| {
+            value
+                .as_iri()
+                .is_some_and(|class| class == CLASS || owl::is_subclass_of(conn, class, CLASS))
+        }))
 }
 
 fn load_shortcut(conn: &Connection, iri: &str, owner: &str) -> Result<WidgetShortcut, String> {
@@ -322,23 +329,63 @@ mod tests {
         let mut conn = owl::initialize_db(&dir.path().join("shortcut-repin.sqlite")).unwrap();
         sync_schema(&mut conn).unwrap();
 
-        for class in ["foundation:Person", "foundation:ConversationInbox", "foundation:WidgetType"] {
+        for class in [
+            "foundation:Person",
+            "foundation:ConversationInbox",
+            "foundation:WidgetType",
+        ] {
             if !Class::exists(&conn, class) {
                 Class::new(class)
-                    .assert(&mut conn, ClassType::OwlClass, class, "circle", Some("owl:Thing"), "test")
+                    .assert(
+                        &mut conn,
+                        ClassType::OwlClass,
+                        class,
+                        "circle",
+                        Some("owl:Thing"),
+                        "test",
+                    )
                     .unwrap();
             }
         }
         for (property, kind, range) in [
-            ("foundation:widgetTypeId", PropertyType::DatatypeProperty, "xsd:string"),
-            ("foundation:widgetSupportedClass", PropertyType::DatatypeProperty, "xsd:string"),
-            ("foundation:widgetDefaultWidthRole", PropertyType::DatatypeProperty, "xsd:string"),
-            ("foundation:widgetDefaultWidth", PropertyType::DatatypeProperty, "xsd:decimal"),
-            ("foundation:widgetDefaultHeight", PropertyType::DatatypeProperty, "xsd:decimal"),
+            (
+                "foundation:widgetTypeId",
+                PropertyType::DatatypeProperty,
+                "xsd:string",
+            ),
+            (
+                "foundation:widgetSupportedClass",
+                PropertyType::DatatypeProperty,
+                "xsd:string",
+            ),
+            (
+                "foundation:widgetDefaultWidthRole",
+                PropertyType::DatatypeProperty,
+                "xsd:string",
+            ),
+            (
+                "foundation:widgetDefaultWidth",
+                PropertyType::DatatypeProperty,
+                "xsd:decimal",
+            ),
+            (
+                "foundation:widgetDefaultHeight",
+                PropertyType::DatatypeProperty,
+                "xsd:decimal",
+            ),
         ] {
             if Property::get(&conn, property).unwrap().is_none() {
                 Property::new(property)
-                    .assert(&mut conn, kind, property, None, &["owl:Thing"], Some(range), None, "test")
+                    .assert(
+                        &mut conn,
+                        kind,
+                        property,
+                        None,
+                        &["owl:Thing"],
+                        Some(range),
+                        None,
+                        "test",
+                    )
                     .unwrap();
             }
         }
@@ -360,22 +407,66 @@ mod tests {
         let definition = Individual::new("test:repin-widget");
         for (property, value) in [
             ("foundation:widgetTypeId", widget_type),
-            ("foundation:widgetSupportedClass", "foundation:ConversationInbox"),
+            (
+                "foundation:widgetSupportedClass",
+                "foundation:ConversationInbox",
+            ),
             ("foundation:widgetDefaultWidthRole", "3/6"),
         ] {
-            definition.add_property(&mut conn, property, vec![literal(value)], "test").unwrap();
+            definition
+                .add_property(&mut conn, property, vec![literal(value)], "test")
+                .unwrap();
         }
-        definition.add_property(&mut conn, "foundation:widgetDefaultWidth", vec![Object::Number(700.0)], "test").unwrap();
-        definition.add_property(&mut conn, "foundation:widgetDefaultHeight", vec![Object::Number(500.0)], "test").unwrap();
+        definition
+            .add_property(
+                &mut conn,
+                "foundation:widgetDefaultWidth",
+                vec![Object::Number(700.0)],
+                "test",
+            )
+            .unwrap();
+        definition
+            .add_property(
+                &mut conn,
+                "foundation:widgetDefaultHeight",
+                vec![Object::Number(500.0)],
+                "test",
+            )
+            .unwrap();
 
         let iri = shortcut_iri(owner, entity, widget_type);
         let stale = Individual::new(&iri);
-        stale.assert_without_icon(&mut conn, CLASS, "Old shortcut", "test").unwrap();
-        stale.add_properties(&mut conn, vec![
-            (OWNER.into(), vec![Object::Iri("test:historical-owner".into())]),
-            (ENTITY.into(), vec![Object::Iri("test:historical-entity".into())]),
-            (TYPE.into(), vec![literal("removed_widget_type")]),
-        ], "test").unwrap();
+        let shortcut_subclass = "test:ShortcutSubtype";
+        Class::new(shortcut_subclass)
+            .assert(
+                &mut conn,
+                ClassType::OwlClass,
+                "Shortcut subtype",
+                "circle",
+                Some(CLASS),
+                "test",
+            )
+            .unwrap();
+        stale
+            .assert_without_icon(&mut conn, shortcut_subclass, "Old shortcut", "test")
+            .unwrap();
+        stale
+            .add_properties(
+                &mut conn,
+                vec![
+                    (
+                        OWNER.into(),
+                        vec![Object::Iri("test:historical-owner".into())],
+                    ),
+                    (
+                        ENTITY.into(),
+                        vec![Object::Iri("test:historical-entity".into())],
+                    ),
+                    (TYPE.into(), vec![literal("removed_widget_type")]),
+                ],
+                "test",
+            )
+            .unwrap();
         Individual::retract(&mut conn, &iri, "test").unwrap();
 
         let repinned = set_pinned(&mut conn, owner, entity, widget_type, true)
@@ -390,13 +481,36 @@ mod tests {
         assert_eq!(list(&conn, owner).unwrap().len(), 1);
         assert!(list(&conn, "test:historical-owner").unwrap().is_empty());
 
+        set_pinned(&mut conn, owner, entity, widget_type, false).unwrap();
+        conn.execute(
+            "DELETE FROM triples WHERE subject = ?1 AND predicate = 'rdf:type' AND retracted = 1",
+            [&iri],
+        )
+        .unwrap();
+        assert!(list(&conn, owner).unwrap().is_empty());
+        let after_history_expiry = set_pinned(&mut conn, owner, entity, widget_type, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_history_expiry.iri, iri);
+        assert_eq!(list(&conn, owner).unwrap().len(), 1);
+
         let invalid = shortcut_iri(owner, "test:historical-entity", widget_type);
-        let error = set_pinned(&mut conn, owner, "test:historical-entity", widget_type, true)
-            .unwrap_err();
+        let error = set_pinned(
+            &mut conn,
+            owner,
+            "test:historical-entity",
+            widget_type,
+            true,
+        )
+        .unwrap_err();
         assert_eq!(error, "Widget shortcut type does not support this entity");
         assert!(!Individual::exists(&conn, &invalid).unwrap());
 
         let foreign_iri = shortcut_iri("test:historical-owner", entity, widget_type);
+        Individual::new(&foreign_iri)
+            .assert_without_icon(&mut conn, CLASS, "Older shortcut", "test")
+            .unwrap();
+        Individual::retract(&mut conn, &foreign_iri, "test").unwrap();
         Individual::new(&foreign_iri)
             .assert_without_icon(&mut conn, "foundation:Person", "Foreign record", "test")
             .unwrap();
