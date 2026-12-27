@@ -25,6 +25,11 @@ NOVA owns product discovery, product scope, and UX planning. Codex owns software
 
 ## Execution and evidence
 
+### Ontology changes from Codex
+
+- Before any ontology write, consult the local Foundation MCP for the affected classes and inherited rules, each existing instance being changed, and the relevant property definitions. Follow the workflow and status rules from those records. Reuse the reads for the same change and refresh them when the scope or applicable rules change.
+- Include the relevant class, instance, and property IRIs in the handoff. Anyone authorized to continue the write must consult those MCP records before acting, then read back the result.
+
 ### Mandatory status gate
 
 - Before work starts or resumes, the coordinator reads the current status rules for each affected record class through the local Foundation MCP. For a Bug, read `foundation:Bug.aiBehaviorRules`. Use the live class rule to decide when a transition applies.
