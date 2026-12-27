@@ -19,6 +19,7 @@ use crate::ai::providers::{MessageContent, ToolDefinition, UsageInfo};
 use crate::ai::{ChatMessage, GenerateRequest, GenerateResponse, ToolCall};
 
 mod context_window;
+mod metrics;
 mod turn_frames;
 use crate::commands::local_model::{resolve_local_model, LocalModelDescriptor};
 
@@ -104,6 +105,7 @@ struct InferenceOptions<'a> {
     cache_key: Option<&'a SessionCacheKey>,
     blackboard_context: Option<&'a str>,
     history: Option<&'a LocalHistory>,
+    metrics_started: Option<Instant>,
     #[cfg(test)]
     deterministic: bool,
 }
@@ -111,6 +113,7 @@ struct InferenceOptions<'a> {
 static SESSION_KV_CACHE: std::sync::Mutex<Option<SessionKvCache>> = std::sync::Mutex::new(None);
 
 static CACHE_MAINTENANCE_RUNNING: AtomicBool = AtomicBool::new(false);
+static METRIC_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn should_evict_idle_context(idle_for: Duration, normal_pressure: bool) -> bool {
     !normal_pressure || idle_for >= SESSION_CACHE_IDLE_LIMIT
@@ -168,6 +171,7 @@ fn get_or_init_backend() -> Result<Arc<LlamaBackend>, String> {
 #[derive(Clone)]
 struct LocalHistory {
     system: Option<String>,
+    tool_bytes: usize,
     summary: Option<ChatMessage>,
     turns: Vec<Vec<ChatMessage>>,
 }
@@ -200,35 +204,54 @@ impl LocalHistory {
             }
             turns.last_mut().unwrap().push(message.clone());
         }
-        Self { system, summary, turns }
+        Self { system, tool_bytes: tools.len(), summary, turns }
     }
 
-    fn fit(&self, mut fits: impl FnMut(&[(String, String)]) -> bool) -> Vec<(String, String)> {
-        let select = |history: &Self, fits: &mut dyn FnMut(&[(String, String)]) -> bool| {
-            let window = context_window::select_window(
-                history.turns.len(),
-                history.summary.is_some(),
-                |window| fits(&history.render(window)),
-            );
-            history.render(window)
-        };
-        // The caller checks the selected minimum and returns an explicit
-        // budget error if it cannot fit. Never discard or rewrite tool results.
-        select(self, &mut fits)
+    fn fit(&self, fits: impl FnMut(&[(String, String)]) -> bool) -> Vec<(String, String)> {
+        self.fit_measured(fits, None)
+    }
+
+    fn fit_measured(
+        &self,
+        mut fits: impl FnMut(&[(String, String)]) -> bool,
+        sections: Option<&mut metrics::Sections>,
+    ) -> Vec<(String, String)> {
+        let window = context_window::select_window(
+            self.turns.len(),
+            self.summary.is_some(),
+            |window| fits(&self.render(window)),
+        );
+        self.render_measured(window, sections)
     }
 
     fn render(&self, window: context_window::Window) -> Vec<(String, String)> {
+        self.render_measured(window, None)
+    }
+
+    fn render_measured(
+        &self,
+        window: context_window::Window,
+        mut sections: Option<&mut metrics::Sections>,
+    ) -> Vec<(String, String)> {
+        use crate::ai::providers::ContentBlock;
         let mut messages = Vec::new();
         if let Some(system) = &self.system {
             messages.push(("system".to_string(), system.clone()));
-        }
-        let mut append = |msg: &ChatMessage| {
-            if !matches!(msg.role.as_str(), "user" | "assistant") {
-                return;
+            if let Some(s) = sections.as_deref_mut() {
+                if system.len() > self.tool_bytes { s.instructions.add(system.len() - self.tool_bytes); }
+                if self.tool_bytes > 0 { s.tools.add(self.tool_bytes); }
             }
+        }
+        let mut append = |msg: &ChatMessage, summary: bool| {
+            if !matches!(msg.role.as_str(), "user" | "assistant") { return; }
             let text = extract_text_content(&msg.content);
-            if text.is_empty() {
-                return;
+            if text.is_empty() { return; }
+            if let Some(s) = sections.as_deref_mut() {
+                let tool = matches!(&msg.content, MessageContent::ContentBlocks(blocks)
+                    if blocks.iter().any(|b| matches!(b, ContentBlock::ToolUse { .. } | ContentBlock::ToolResult { .. })));
+                if summary { s.summary.add(text.len()); }
+                else if tool { s.tool_messages.add(text.len()); }
+                else { s.recent.add(text.len()); }
             }
             if let Some((role, previous)) = messages.last_mut() {
                 if role == &msg.role {
@@ -240,10 +263,10 @@ impl LocalHistory {
             messages.push((msg.role.clone(), text));
         };
         if window.summary {
-            if let Some(summary) = &self.summary { append(summary); }
+            if let Some(summary) = &self.summary { append(summary, true); }
         }
         for turn in self.turns.iter().skip(window.start) {
-            for message in turn { append(message); }
+            for message in turn { append(message, false); }
         }
         messages
     }
@@ -275,6 +298,10 @@ impl LocalProvider {
         app: &tauri::AppHandle,
         conversation_id: &str,
     ) -> Result<GenerateResponse, String> {
+        let mut clock = (std::env::var_os("FOUNDATION_LOCAL_INFERENCE_METRICS").as_deref()
+            == Some(std::ffi::OsStr::new("1"))).then(metrics::BridgeClock::new);
+        let metric_id = clock.as_ref().map(|_| METRIC_SEQUENCE.fetch_add(1, Ordering::Relaxed));
+        let metrics_started = clock.as_ref().map(|c| c.started());
         let tools = request.tools.as_deref().unwrap_or(&[]);
         let tool_injection = format_tools_for_prompt(tools);
 
@@ -314,6 +341,7 @@ impl LocalProvider {
                     cache_key: cache_key.as_ref(),
                     blackboard_context: request.blackboard_context.as_deref(),
                     history: Some(&history),
+                    metrics_started,
                     ..InferenceOptions::default()
                 },
                 || tx.is_closed(),
@@ -334,16 +362,17 @@ impl LocalProvider {
                     let (to_emit, should_stop) = processor.feed(&piece);
                     if let Some(text) = to_emit {
                         response_text.push_str(&text);
-                        app_clone
-                            .emit(
-                                "chat-ai-delta",
-                                serde_json::json!({
-                                    "conversationId": conv_id,
-                                    "type": "text",
-                                    "text": text,
-                                }),
-                            )
-                            .ok();
+                        let emitted = app_clone.emit(
+                            "chat-ai-delta",
+                            serde_json::json!({
+                                "conversationId": conv_id,
+                                "type": "text",
+                                "text": text,
+                            }),
+                        ).is_ok();
+                        if emitted {
+                            if let Some(clock) = clock.as_mut() { clock.emitted(&text); }
+                        }
                     }
                     if should_stop {
                         drop(rx); // causes on_token to return false → inference loop breaks
@@ -357,23 +386,34 @@ impl LocalProvider {
         if let Some(remaining) = processor.flush_pending_text() {
             if !remaining.is_empty() {
                 response_text.push_str(&remaining);
-                app_clone
-                    .emit(
-                        "chat-ai-delta",
-                        serde_json::json!({
-                            "conversationId": conv_id,
-                            "type": "text",
-                            "text": remaining,
-                        }),
-                    )
-                    .ok();
+                let emitted = app_clone.emit(
+                    "chat-ai-delta",
+                    serde_json::json!({
+                        "conversationId": conv_id,
+                        "type": "text",
+                        "text": remaining,
+                    }),
+                ).is_ok();
+                if emitted {
+                    if let Some(clock) = clock.as_mut() { clock.emitted(&remaining); }
+                }
             }
         }
 
-        let stats = worker
-            .await
-            .map_err(|e| format!("Local inference worker failed: {e}"))?
-            .inspect_err(|e| crate::commands::log_backend("error", &format!("[LOCAL AI] {e}")))?;
+        let result = worker.await
+            .map_err(|e| format!("Local inference worker failed: {e}"))
+            .and_then(|result| result);
+        if result.is_err() {
+            if let Some(id) = metric_id {
+                crate::commands::log_backend("info", &format!("[LOCAL AI METRICS] call={id} status=failed"));
+            }
+        }
+        let stats = result.inspect_err(|e| crate::commands::log_backend("error", &format!("[LOCAL AI] {e}")))?;
+        if let (Some(id), Some(clock), Some(m)) = (metric_id, clock.as_ref(), stats.metrics.as_ref()) {
+            crate::commands::log_backend("info", &format!(
+                "[LOCAL AI METRICS] call={id} status=ok {}", m.line(clock.first_text)
+            ));
+        }
         let tool_calls = parse_all_tool_calls_from_output(&full_text);
         crate::commands::log_backend(
             "info",
@@ -655,6 +695,7 @@ struct InferenceStats {
     cached_prompt_tokens: usize,
     context_facts_selected: usize,
     ttft: Option<std::time::Duration>,
+    metrics: Option<metrics::Metrics>,
     #[cfg(test)]
     load_elapsed: std::time::Duration,
     #[cfg(test)]
@@ -1122,15 +1163,16 @@ fn prepare_local_prompt(
     output_tokens: u32,
     profile: LocalModelDescriptor,
     memory_budget: Option<u64>,
+    mut sections: Option<&mut metrics::Sections>,
 ) -> Result<(String, usize), String> {
     let fitted;
     let messages = if let Some(history) = history {
-        fitted = history.fit(|candidate| {
+        fitted = history.fit_measured(|candidate| {
             render_local_prompt(model, template, candidate).is_ok_and(|prompt| {
                 let tokens = model.vocab().tokenize(prompt.as_bytes(), false, true).len() + 1;
                 context_for_request(tokens, output_tokens, model.n_ctx_train(), profile, memory_budget).is_ok()
             })
-        });
+        }, sections.as_deref_mut());
         fitted.as_slice()
     } else {
         messages
@@ -1196,6 +1238,9 @@ fn prepare_local_prompt(
         } else {
             upper = count - 1;
         }
+    }
+    if let Some(s) = sections {
+        for fact in facts.iter().take(selected) { s.facts.add(fact.len()); }
     }
     Ok((best, selected))
 }
@@ -1291,7 +1336,8 @@ fn run_inference_for_session<F>(
 where
     F: FnMut(String) -> bool,
 {
-    let inference_started = std::time::Instant::now();
+    let inference_started = options.metrics_started.unwrap_or_else(Instant::now);
+    let mut diagnostic = options.metrics_started.map(|_| metrics::Metrics::default());
     let path = std::path::Path::new(model_path);
     if !path.is_file() {
         return Err(format!("Model file not found: {model_path}"));
@@ -1309,7 +1355,12 @@ where
         Ok(guard) => (guard, false),
         Err(poisoned) => (poisoned.into_inner(), true),
     };
-    let cache_allowed = options.cache_key.is_some() && !recovered && memory_pressure_is_normal();
+    let pressure_normal = options.cache_key.is_some() && !recovered && memory_pressure_is_normal();
+    let cache_allowed = options.cache_key.is_some() && !recovered && pressure_normal;
+    if let Some(m) = diagnostic.as_mut() {
+        let reason = metrics::admission_reason(options.cache_key.is_some(), recovered, pressure_normal);
+        if let Some(reason) = reason { m.reasons.push(reason); }
+    }
     let active_model = resident.as_ref().filter(|(path, _)| path == model_path);
     if !cache_allowed
         || cache.as_ref().is_some_and(|entry| {
@@ -1317,6 +1368,15 @@ where
                 || active_model.is_none_or(|(_, model)| !Arc::ptr_eq(model, &entry.owned.model))
         })
     {
+        if let Some(m) = diagnostic.as_mut() {
+            if let Some(entry) = cache.as_ref() {
+                if options.cache_key != Some(&entry.key) {
+                    m.reasons.push(metrics::CacheReason::SessionChanged);
+                } else if active_model.is_none_or(|(_, model)| !Arc::ptr_eq(model, &entry.owned.model)) {
+                    m.reasons.push(metrics::CacheReason::ModelChanged);
+                }
+            }
+        }
         *cache = None;
         if recovered {
             SESSION_KV_CACHE.clear_poison();
@@ -1335,6 +1395,7 @@ where
     let template = detect_chat_template(model)?;
     let vocab = model.vocab();
     let make_prompt = |budget| {
+        let mut sections = metrics::Sections::default();
         let (prompt, selected) = prepare_local_prompt(
             model,
             &template,
@@ -1344,6 +1405,7 @@ where
             output_tokens,
             profile,
             budget,
+            options.metrics_started.map(|_| &mut sections),
         )?;
         let mut tokens = vocab.tokenize(prompt.as_bytes(), false, true);
         tokens.insert(0, vocab.bos());
@@ -1354,11 +1416,12 @@ where
             profile,
             budget,
         )?;
-        Ok::<_, String>((prompt, selected, tokens, required))
+        Ok::<_, String>((prompt, selected, tokens, required, sections))
     };
     let mut budget = working_set_budget(&backend, profile);
-    let (prompt, selected_context_facts, tokens, required_ctx) = match make_prompt(budget) {
+    let (prompt, selected_context_facts, tokens, required_ctx, sections) = match make_prompt(budget) {
         Err(_) if cache.is_some() => {
+            if let Some(m) = diagnostic.as_mut() { m.reasons.push(metrics::CacheReason::Retry); }
             *cache = None;
             budget = working_set_budget(&backend, profile);
             make_prompt(budget)?
@@ -1366,6 +1429,11 @@ where
         result => result?,
     };
     let n_input = tokens.len();
+    if let Some(m) = diagnostic.as_mut() {
+        m.sections = sections;
+        m.required = required_ctx;
+        m.prompt = n_input;
+    }
     let mut channels = GemmaChannels {
         hidden: prompt.trim_end().ends_with("<|channel>thought"),
         ..GemmaChannels::default()
@@ -1386,6 +1454,9 @@ where
             budget,
         )
     }) {
+        if let (Some(m), Some(entry)) = (diagnostic.as_mut(), cache.as_ref()) {
+            m.reasons.push(metrics::capacity_reason(entry.context_tokens, required_ctx));
+        }
         *cache = None;
     }
     if let Some(key) = options
@@ -1409,6 +1480,7 @@ where
                 })
             }
             Err(error) => {
+                if let Some(m) = diagnostic.as_mut() { m.reasons.push(metrics::CacheReason::Allocation); }
                 #[cfg(not(test))]
                 crate::commands::log_backend(
                     "warn",
@@ -1427,7 +1499,13 @@ where
     let mut uncached;
     let (context, mut cached_tokens, mut cached_prompt_tokens, _n_ctx) = match cache.as_mut() {
         Some(entry) => {
+            let prior = diagnostic.as_ref().map(|_| (
+                reusable_prefix(&entry.tokens, &tokens) > 0, entry.tokens.is_empty()
+            ));
             let prefix = entry.rewind(&tokens);
+            if let (Some(m), Some((had_prefix, empty))) = (diagnostic.as_mut(), prior) {
+                m.reasons.push(metrics::prefix_reason(prefix, had_prefix, empty));
+            }
             (
                 &mut entry.owned.context,
                 Some(&mut entry.tokens),
@@ -1436,6 +1514,7 @@ where
             )
         }
         None => {
+            if let Some(m) = diagnostic.as_mut() { m.reasons.push(metrics::CacheReason::Cold); }
             uncached =
                 OwnedLlamaContext::new(Arc::clone(model), &backend, make_params(required_ctx))
                     .map_err(|e| {
@@ -1447,6 +1526,7 @@ where
         }
     };
     let mut batch = LlamaBatch::new(PROMPT_CHUNK, 1);
+    let mut processed_prompt = 0usize;
     let mut decode_prompt = |ctx: &mut LlamaContext<'_>, start: usize| {
         for chunk_start in (start..n_input).step_by(PROMPT_CHUNK) {
             if is_cancelled() {
@@ -1463,6 +1543,7 @@ where
             ctx.decode(&mut batch).map_err(|error| {
                 format!("Failed to decode prompt chunk {chunk_start}..{chunk_end}: {error}")
             })?;
+            processed_prompt += chunk_end - chunk_start;
         }
         Ok(())
     };
@@ -1475,6 +1556,7 @@ where
             return Err(error);
         }
         cached_prompt_tokens = 0;
+        if let Some(m) = diagnostic.as_mut() { m.reasons.push(metrics::CacheReason::Retry); }
         if let Err(error) = decode_prompt(context, 0) {
             context.clear_kv_cache();
             return Err(error);
@@ -1569,12 +1651,19 @@ where
     if let Some(entry) = cache.as_mut() {
         entry.last_used = Instant::now();
     }
+    if let Some(m) = diagnostic.as_mut() {
+        m.allocated = _n_ctx;
+        m.cached = cached_prompt_tokens;
+        m.processed = processed_prompt;
+        m.ttft = ttft;
+    }
     Ok(InferenceStats {
         prompt_tokens: n_input,
         completion_tokens: (n_cur - n_input_i32) as usize,
         cached_prompt_tokens,
         context_facts_selected: selected_context_facts,
         ttft,
+        metrics: diagnostic,
         #[cfg(test)]
         load_elapsed,
         #[cfg(test)]
