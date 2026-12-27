@@ -57,6 +57,7 @@ impl WhatsAppClientExt for whatsapp_rust::Client {
 pub(crate) mod capture_metrics;
 pub(crate) mod history_transform;
 pub(crate) mod live_transform;
+mod recovery_selector;
 
 
 
@@ -5998,21 +5999,14 @@ pub(crate) fn start_explicit_conversation_recovery<R: tauri::Runtime + 'static>(
 }
 
 async fn explicit_recovery_conversations(executor: &DbExecutor) -> Result<Vec<String>, String> {
-    executor.read(|conn| {
-        let recovering = crate::core_ontology::whatsapp::CONVERSATION_RECOVERING_MESSAGES_STATUS;
-        let candidates = crate::owl::Class::get_instances(conn, "foundation:WhatsAppConversation")
-            .map_err(|error| error.to_string())?;
-        let mut conversations = Vec::new();
-        for iri in candidates {
-            if crate::owl::get_iri_property(conn, &iri, "foundation:hasStatus")
-                .map_err(|error| error.to_string())?
-                .as_deref() == Some(recovering)
-            {
-                conversations.push(iri);
-            }
-        }
-        Ok(conversations)
-    }).await
+    executor
+        .read(|conn| {
+            recovery_selector::select_explicit_recovery_conversations(
+                conn,
+                crate::core_ontology::whatsapp::CONVERSATION_RECOVERING_MESSAGES_STATUS,
+            )
+        })
+        .await
 }
 
 async fn run_explicit_conversation_recovery(
@@ -12083,6 +12077,163 @@ fn message_extraction_status(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn explicit_recovery_selector_preserves_ordered_current_status_semantics() {
+        use foundation_core::eavto::{self, Object, Triple};
+
+        let directory = tempfile::Builder::new()
+            .prefix("v22-recovery-selector-")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .unwrap();
+        let path = directory.path().join("synthetic.sqlite");
+        let mut conn = eavto::initialize_db(&path).unwrap();
+        let status = crate::core_ontology::whatsapp::CONVERSATION_RECOVERING_MESSAGES_STATUS;
+        assert!(super::recovery_selector::select_explicit_recovery_conversations(
+            &conn,
+            status,
+        )
+            .unwrap()
+            .is_empty());
+
+        let iri = |subject: &str, predicate: &str, object: &str| {
+            Triple::new(subject, predicate, Object::Iri(object.to_string()))
+        };
+        let type_facts = [
+            iri("foundation:WhatsAppConversation", "rdf:type", "owl:Class"),
+            iri("foundation:WhatsAppGroupConversation", "rdf:type", "owl:Class"),
+            iri(
+                "foundation:WhatsAppGroupConversation",
+                "rdfs:subClassOf",
+                "foundation:WhatsAppConversation",
+            ),
+            iri("foundation:EmailConversation", "rdf:type", "owl:Class"),
+            iri("test:base", "rdf:type", "foundation:WhatsAppConversation"),
+            iri("test:subclass-multitype", "rdf:type", "foundation:WhatsAppGroupConversation"),
+            iri("test:subclass-multitype", "rdf:type", "foundation:OtherAuthorityType"),
+            iri("test:unrelated-channel", "rdf:type", "foundation:EmailConversation"),
+            iri("test:retracted-type", "rdf:type", "foundation:WhatsAppConversation"),
+            iri("test:retracted-status", "rdf:type", "foundation:WhatsAppConversation"),
+            iri("test:multi-other-first", "rdf:type", "foundation:WhatsAppConversation"),
+            iri("test:multi-target-first", "rdf:type", "foundation:WhatsAppGroupConversation"),
+        ];
+        eavto::store::assert_triples(&mut conn, &type_facts, "synthetic-selector-test").unwrap();
+        let status_facts = [
+            iri("test:base", "foundation:hasStatus", status),
+            iri("test:subclass-multitype", "foundation:hasStatus", status),
+            iri("test:unrelated-channel", "foundation:hasStatus", status),
+            iri("test:orphan-status", "foundation:hasStatus", status),
+            iri("test:retracted-type", "foundation:hasStatus", status),
+            iri("test:retracted-status", "foundation:hasStatus", status),
+        ];
+        eavto::store::assert_triples(&mut conn, &status_facts, "synthetic-selector-test").unwrap();
+        eavto::store::retract_triples(
+            &mut conn,
+            &[iri("test:retracted-type", "rdf:type", "foundation:WhatsAppConversation")],
+            "synthetic-selector-test",
+        )
+        .unwrap();
+        eavto::store::retract_triples(
+            &mut conn,
+            &[iri("test:retracted-status", "foundation:hasStatus", status)],
+            "synthetic-selector-test",
+        )
+        .unwrap();
+        eavto::store::append_triples(
+            &mut conn,
+            &[iri("test:multi-other-first", "foundation:hasStatus", "foundation:ConversationReady")],
+            "synthetic-selector-test",
+        )
+        .unwrap();
+        eavto::store::append_triples(
+            &mut conn,
+            &[iri("test:multi-other-first", "foundation:hasStatus", status)],
+            "synthetic-selector-test",
+        )
+        .unwrap();
+        eavto::store::append_triples(
+            &mut conn,
+            &[iri("test:multi-target-first", "foundation:hasStatus", status)],
+            "synthetic-selector-test",
+        )
+        .unwrap();
+        eavto::store::append_triples(
+            &mut conn,
+            &[iri("test:multi-target-first", "foundation:hasStatus", "foundation:ConversationReady")],
+            "synthetic-selector-test",
+        )
+        .unwrap();
+
+        conn.execute_batch("BEGIN DEFERRED").unwrap();
+        assert_eq!(
+            foundation_core::owl::get_iri_property(
+                &conn,
+                "test:multi-target-first",
+                "foundation:hasStatus",
+            )
+            .unwrap()
+            .as_deref(),
+            Some(status),
+        );
+        assert_eq!(
+            foundation_core::owl::get_iri_property(
+                &conn,
+                "test:multi-other-first",
+                "foundation:hasStatus",
+            )
+            .unwrap()
+            .as_deref(),
+            Some("foundation:ConversationReady"),
+        );
+        let baseline = || {
+            let candidates = foundation_core::owl::Class::get_instances(
+                &conn,
+                "foundation:WhatsAppConversation",
+            )
+            .unwrap();
+            candidates
+                .into_iter()
+                .filter(|iri| {
+                    foundation_core::owl::get_iri_property(
+                        &conn,
+                        iri,
+                        "foundation:hasStatus",
+                    )
+                    .unwrap()
+                    .as_deref()
+                        == Some(status)
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = baseline();
+        let selected = super::recovery_selector::select_explicit_recovery_conversations(
+            &conn,
+            status,
+        ).unwrap();
+        assert_eq!(selected, expected);
+        let mut expected_set = expected.clone();
+        expected_set.sort();
+        assert_eq!(expected_set, vec![
+            "test:base".to_string(),
+            "test:multi-target-first".to_string(),
+            "test:subclass-multitype".to_string(),
+        ]);
+        assert_eq!(super::recovery_selector::select_explicit_recovery_conversations(
+            &conn,
+            status,
+        ).unwrap(), selected);
+        conn.execute_batch("ROLLBACK").unwrap();
+
+        drop(conn);
+        let reopened = eavto::initialize_db(&path).unwrap();
+        assert_eq!(
+            super::recovery_selector::select_explicit_recovery_conversations(
+                &reopened,
+                status,
+            ).unwrap(),
+            selected,
+        );
+    }
+
     #[tokio::test]
     async fn hub_shares_only_overlapping_reads_at_the_same_snapshot() {
         let reads = super::HubConversationReads::default();
