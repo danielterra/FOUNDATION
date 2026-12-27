@@ -2034,9 +2034,16 @@ mod context_history_tests {
     fn large_result_uses_readable_block_reference_only_in_local_projection() {
         let original = "x".repeat(190_000);
         let mut result = result_message(&original, vec![("call-1".into(), "anthropic:ToolResultBlock_1_0".into())]);
-        let wire_with_refs = serde_json::to_value(&result).unwrap();
+        // The remote Claude provider serializes the content blocks, not ChatMessage.
+        let wire_content = |message: &ChatMessage| {
+            let MessageContent::ContentBlocks(blocks) = &message.content else {
+                panic!("expected tool result blocks");
+            };
+            serde_json::to_value(blocks).unwrap()
+        };
+        let wire_with_refs = wire_content(&result);
         let refs = std::mem::take(&mut result.tool_result_refs);
-        assert_eq!(wire_with_refs, serde_json::to_value(&result).unwrap());
+        assert_eq!(wire_with_refs, wire_content(&result));
         result.tool_result_refs = refs;
         let messages = vec![
             ChatMessage::text("user", "current request"),
@@ -2054,6 +2061,7 @@ mod context_history_tests {
             assert!(rendered.contains("anthropic:ToolResultBlock_1_0"));
             assert!(!rendered.contains(&original));
         }
+        assert_eq!(wire_with_refs, wire_content(&messages[2]));
         let MessageContent::ContentBlocks(blocks) = &messages[2].content else { panic!() };
         assert!(matches!(&blocks[0], ContentBlock::ToolResult {
             tool_use_id, content, is_error: Some(true)
