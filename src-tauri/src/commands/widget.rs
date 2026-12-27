@@ -1475,38 +1475,92 @@ mod tests {
             .unwrap();
         for pin in ["Information_v1", "Records_v4", "Transcription_v8"] {
             Individual::new(&format!("foundation:SemanticComponentDefinition_{pin}"))
-                .assert_without_icon(&mut conn, "foundation:SemanticComponentDefinition", pin, WIDGET_ORIGIN)
+                .assert_without_icon(
+                    &mut conn,
+                    "foundation:SemanticComponentDefinition",
+                    pin,
+                    WIDGET_ORIGIN,
+                )
                 .unwrap();
         }
         crate::core_ontology::shared_conversation::sync_schema(&mut conn).unwrap();
 
         let conversation_iri = "test:Conversation_1798334397410";
         let message_iri = "test:Message_1798334397410";
+        let older_message_iri = "test:OlderMessage_1798334397410";
+        let other_conversation_iri = "test:OtherConversation_1798334397410";
+        let sender_iri = "test:Sender_1798334397410";
         let inbox_iri = "foundation:ConversationInbox_1798113184080";
         let string = |value: &str| Object::Literal {
             value: value.into(),
             datatype: Some("xsd:string".into()),
             language: None,
         };
-        let date = Object::Literal {
-            value: "2026-08-18T12:34:56Z".into(),
+        let date = |value: &str| Object::Literal {
+            value: value.into(),
             datatype: Some("xsd:dateTime".into()),
             language: None,
         };
-        store::assert_triples(
-            &mut conn,
-            &[
-                Triple::new(inbox_iri, "foundation:inboxConversations", Object::Iri(conversation_iri.into())),
-                Triple::new(conversation_iri, "rdf:type", Object::Iri("foundation:Conversation".into())),
-                Triple::new(conversation_iri, "rdfs:label", string("Synthetic inbox conversation")),
-                Triple::new(message_iri, "rdf:type", Object::Iri("foundation:Message".into())),
-                Triple::new(message_iri, "foundation:partOfConversation", Object::Iri(conversation_iri.into())),
-                Triple::new(message_iri, "foundation:sentAt", date),
-                Triple::new(message_iri, "foundation:content", string("Synthetic existing message")),
-            ],
-            "conversation-inbox-selection-regression",
-        )
-        .unwrap();
+        let message_facts = |iri: &str, owner: &str, timestamp: &str, content: &str| {
+            [
+                Triple::new(iri, "rdf:type", Object::Iri("foundation:Message".into())),
+                Triple::new(
+                    iri,
+                    "foundation:partOfConversation",
+                    Object::Iri(owner.into()),
+                ),
+                Triple::new(iri, "foundation:sentAt", date(timestamp)),
+                Triple::new(iri, "foundation:content", string(content)),
+                Triple::new(iri, "foundation:sender", Object::Iri(sender_iri.into())),
+            ]
+        };
+        let mut facts = vec![
+            Triple::new(
+                inbox_iri,
+                "foundation:inboxConversations",
+                Object::Iri(conversation_iri.into()),
+            ),
+            Triple::new(
+                conversation_iri,
+                "rdf:type",
+                Object::Iri("foundation:Conversation".into()),
+            ),
+            Triple::new(
+                conversation_iri,
+                "rdfs:label",
+                string("Synthetic inbox conversation"),
+            ),
+            Triple::new(
+                other_conversation_iri,
+                "rdf:type",
+                Object::Iri("foundation:Conversation".into()),
+            ),
+            Triple::new(
+                sender_iri,
+                "rdf:type",
+                Object::Iri("foundation:Person".into()),
+            ),
+            Triple::new(sender_iri, "rdfs:label", string("Synthetic sender")),
+        ];
+        facts.extend(message_facts(
+            message_iri,
+            conversation_iri,
+            "2026-08-18T12:34:56Z",
+            "Synthetic existing message",
+        ));
+        facts.extend(message_facts(
+            older_message_iri,
+            conversation_iri,
+            "2026-08-18T12:30:00Z",
+            "Synthetic older message",
+        ));
+        facts.extend(message_facts(
+            "test:OtherMessage_1798334397410",
+            other_conversation_iri,
+            "2026-08-18T12:40:00Z",
+            "Unrelated synthetic message",
+        ));
+        store::assert_triples(&mut conn, &facts, "conversation-inbox-selection-regression").unwrap();
 
         let inbox_spec: serde_json::Value = serde_json::from_str(include_str!(
             "../../../src/lib/json-render/semantic/conversation-inbox.json"
@@ -1518,10 +1572,8 @@ mod tests {
         .unwrap();
 
         let inbox_element = &inbox_spec["elements"]["conversations"];
-        let inbox_source = serde_json::from_value(
-            inbox_element["bindings"]["records"]["sources"][0].clone(),
-        )
-        .unwrap();
+        let inbox_source =
+            serde_json::from_value(inbox_element["bindings"]["records"]["sources"][0].clone()).unwrap();
         let inbox_sort = &inbox_element["props"]["defaultSort"];
         let inbox_page = crate::core_ontology::semantic_widget_data::get_entity_records_page(
             &conn,
@@ -1541,6 +1593,10 @@ mod tests {
         .unwrap();
         let selected_entity = &inbox_page.rows[0].entity_iri;
         assert_eq!(selected_entity, conversation_iri);
+        assert_eq!(
+            inbox_page.rows[0].values["name"][0].value,
+            "Synthetic inbox conversation"
+        );
 
         let resolved_type = resolve_widget_type(&conn, selected_entity, "");
         assert_eq!(resolved_type, SEMANTIC_JSON_RENDERER_TYPE);
@@ -1548,7 +1604,12 @@ mod tests {
         let position = Position { x: 321.0, y: 654.0 };
         let board = "foundation:ConversationInboxRegressionBoard";
         Individual::new(board)
-            .assert_without_icon(&mut conn, BLACKBOARD_CLASS, "Synthetic inbox board", WIDGET_ORIGIN)
+            .assert_without_icon(
+                &mut conn,
+                BLACKBOARD_CLASS,
+                "Synthetic inbox board",
+                WIDGET_ORIGIN,
+            )
             .unwrap();
         let widget = Widget {
             id: format!(
@@ -1571,64 +1632,85 @@ mod tests {
         };
         owl_insert_widget(&mut conn, &widget).unwrap();
 
-        let dimensions = std::collections::HashMap::from([(
-            resolved_type.clone(),
-            (500.0, 500.0, "3/6".into()),
-        )]);
-        let repeated_selection = find_existing_widget_by_id(
-            &conn,
-            &widget.id,
-            selected_entity,
-            board,
-            &dimensions,
-        )
-        .unwrap()
-        .unwrap();
+        let dimensions =
+            std::collections::HashMap::from([(resolved_type.clone(), (500.0, 500.0, "3/6".into()))]);
+        let repeated_selection =
+            find_existing_widget_by_id(&conn, &widget.id, selected_entity, board, &dimensions)
+                .unwrap()
+                .unwrap();
         assert_eq!(repeated_selection.position.x, position.x);
         assert_eq!(repeated_selection.position.y, position.y);
-        assert_eq!(repeated_selection.spec_template_iri.as_deref(), Some(template.as_str()));
+        assert_eq!(
+            repeated_selection.spec_template_iri.as_deref(),
+            Some(template.as_str())
+        );
 
         let history = &conversation_spec["elements"]["history"];
-        let message_source = serde_json::from_value(
-            history["bindings"]["messages"]["sources"][0].clone(),
-        )
-        .unwrap();
+        let message_source =
+            serde_json::from_value(history["bindings"]["messages"]["sources"][0].clone()).unwrap();
+        let history_request = crate::core_ontology::semantic_widget_data::EntityRecordsPageRequest {
+            entity_iri: selected_entity.clone(),
+            snapshot_tx: Some(inbox_page.snapshot_tx),
+            sources: vec![message_source],
+            filters: Vec::new(),
+            sort: crate::core_ontology::semantic_widget_data::EntityRecordsSort {
+                column_id: "timestamp".into(),
+                direction: "desc".into(),
+            },
+            page_size: Some(1),
+            cursor: None,
+        };
         let history_page = crate::core_ontology::semantic_widget_data::get_entity_records_page(
             &conn,
-            &crate::core_ontology::semantic_widget_data::EntityRecordsPageRequest {
-                entity_iri: selected_entity.clone(),
-                snapshot_tx: Some(inbox_page.snapshot_tx),
-                sources: vec![message_source],
-                filters: Vec::new(),
-                sort: crate::core_ontology::semantic_widget_data::EntityRecordsSort {
-                    column_id: "timestamp".into(),
-                    direction: "desc".into(),
-                },
-                page_size: Some(25),
-                cursor: None,
-            },
+            &history_request,
         )
         .unwrap();
         assert_eq!(history_page.rows.len(), 1);
         assert_eq!(history_page.rows[0].entity_iri, message_iri);
-        assert_eq!(history_page.rows[0].values["content"][0].value, "Synthetic existing message");
+        assert_eq!(
+            history_page.rows[0].values["content"][0].value,
+            "Synthetic existing message"
+        );
+        assert_eq!(
+            history_page.rows[0].values["sender"][0].label.as_deref(),
+            Some("Synthetic sender")
+        );
+        assert_eq!(history_page.page_info.total_count, 2);
+        assert!(history_page.page_info.has_more);
+        assert!(conn.is_autocommit());
+        store::assert_triples(
+            &mut conn,
+            &message_facts(
+                "test:LaterMessage_1798334397410",
+                conversation_iri,
+                "2026-08-18T12:45:00Z",
+                "Outside the original snapshot",
+            ),
+            "conversation-inbox-selection-regression",
+        )
+        .unwrap();
+        let next_page = crate::core_ontology::semantic_widget_data::get_entity_records_page(
+            &conn,
+            &crate::core_ontology::semantic_widget_data::EntityRecordsPageRequest {
+                cursor: history_page.page_info.next_cursor,
+                ..history_request
+            },
+        )
+        .unwrap();
+        assert_eq!(next_page.snapshot_tx, inbox_page.snapshot_tx);
+        assert_eq!(next_page.page_info.total_count, 2);
+        assert!(!next_page.page_info.has_more);
+        assert_eq!(next_page.rows.len(), 1);
+        assert_eq!(next_page.rows[0].entity_iri, older_message_iri);
+        assert!(conn.is_autocommit());
 
-        let spec_source_before = crate::owl::get_literal_property(
-            &conn,
-            &template,
-            "foundation:specSource",
-        )
-        .unwrap();
+        let spec_source_before =
+            crate::owl::get_literal_property(&conn, &template, "foundation:specSource").unwrap();
         let snapshot_before_reselection = crate::owl::current_snapshot_tx(&conn).unwrap();
-        let repeated_selection = find_existing_widget_by_id(
-            &conn,
-            &widget.id,
-            selected_entity,
-            board,
-            &dimensions,
-        )
-        .unwrap()
-        .unwrap();
+        let repeated_selection =
+            find_existing_widget_by_id(&conn, &widget.id, selected_entity, board, &dimensions)
+                .unwrap()
+                .unwrap();
         assert_eq!(repeated_selection.position.x, position.x);
         assert_eq!(repeated_selection.position.y, position.y);
         assert_eq!(
