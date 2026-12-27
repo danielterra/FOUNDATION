@@ -41,7 +41,7 @@
 		<div class="ai-status-content">
 			{#if aiStatus.phase === 'tool'}
 				<span class="material-symbols-outlined phase-icon">build</span>
-			{:else if aiStatus.phase === 'prep'}
+			{:else if aiStatus.phase === 'prep' || aiStatus.phase === 'compaction'}
 				<span class="material-symbols-outlined phase-icon">schedule</span>
 			{:else}
 				<ThinkingDots />

@@ -40,7 +40,9 @@
 	let inputText = $state('');
 	let convLoading = $state({}); // {[iri]: {isLoading, aiStatus, elapsedSeconds, elapsedInterval}}
 	let isLoading = $derived(convLoading[activeConversationIri]?.isLoading ?? false);
-	let aiStatus = $derived(convLoading[activeConversationIri]?.aiStatus ?? null);
+	let compactions = $state({});
+	let aiStatus = $derived(convLoading[activeConversationIri]?.aiStatus ??
+		(compactions[activeConversationIri] ? { status: 'Compactando histórico...', phase: 'compaction', executionId: compactions[activeConversationIri].executionId } : null));
 	let hasPendingQuestion = $derived(
 		messages.length > 0 &&
 		messages[messages.length - 1]?.type === 'question' &&
@@ -57,7 +59,9 @@
 	let textareaElement = $state(null);
 	let pendingAttachments = $state([]);  // {iri, fileName, mimeType, fileSize, localPath}
 	let fileInputElement = $state(null);
-	let elapsedSeconds = $derived(convLoading[activeConversationIri]?.elapsedSeconds ?? 0);
+	let elapsedSeconds = $derived(convLoading[activeConversationIri]?.aiStatus
+		? (convLoading[activeConversationIri]?.elapsedSeconds ?? 0)
+		: (compactions[activeConversationIri]?.elapsedSeconds ?? 0));
 	let errorMessage = $state(null);
 	let editingMessageIri = $state(null);
 	let editingMessageText = $state('');
@@ -357,6 +361,24 @@
 			}
 		});
 
+		const unlistenCompaction = await listen('chat-compaction-status', (event) => {
+			const { conversationId, executionId, active } = event.payload ?? {};
+			if (!conversationId || executionId == null) return;
+			const old = compactions[conversationId];
+			if (active) {
+				if (old?.interval) clearInterval(old.interval);
+				const start = Date.now();
+				const interval = setInterval(() => {
+					if (compactions[conversationId]?.executionId !== executionId) return;
+					compactions[conversationId] = { ...compactions[conversationId], elapsedSeconds: Math.floor((Date.now() - start) / 1000) };
+				}, 1000);
+				compactions[conversationId] = { executionId, interval, elapsedSeconds: 0 };
+			} else if (old?.executionId === executionId) {
+				clearInterval(old.interval);
+				delete compactions[conversationId];
+			}
+		});
+
 		const unlistenAIStatus = await listen('ai-status', (event) => {
 			// @story foundation:UserStory_1780070472153
 			// @ac foundation:AcceptanceCriterion_1780782291065
@@ -397,6 +419,8 @@
 			unlistenImport();
 			unlistenDelta();
 			unlistenAIStatus();
+			unlistenCompaction();
+			for (const entry of Object.values(compactions)) clearInterval(entry.interval);
 			unlistenAIError();
 			unlistenRetryDispatch();
 			retryTraceStarts.clear();
@@ -729,6 +753,11 @@
 	// @story foundation:UserStory_1796701884929
 	// @ac foundation:AcceptanceCriterion_1796701856234
 	function cancelAI() {
+		if (!isLoading && aiStatus?.phase === 'compaction') {
+			invoke('chat__cancel', { conversationId: activeConversationIri, compactionExecutionId: aiStatus.executionId })
+				.catch(err => console.error('Failed to cancel compaction:', err));
+			return;
+		}
 		if (!isLoading) return;
 		const convIri = activeConversationIri;
 		stopAIStatus(convIri);

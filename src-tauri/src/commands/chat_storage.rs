@@ -236,6 +236,32 @@ async fn create_message_with_priority(
     priority: u8,
     collect_result_refs: bool,
 ) -> Result<(String, Vec<(String, String)>), String> {
+    create_message_with_cutoff(executor, conversation_id, role, blocks, model, stop_reason,
+        tokens, priority, collect_result_refs, None).await
+}
+
+/// Store the summary and its cutoff in one transaction.
+pub(crate) async fn create_compaction_message(
+    executor: &DbExecutor, conversation_id: &str, summary: String, cutoff: &str,
+) -> Result<String, String> {
+    create_message_with_cutoff(executor, conversation_id, "compaction",
+        vec![ContentBlock::CompactionSummary { text: summary }], None, None, None,
+        crate::write_priority::DEFAULT, false, Some(cutoff.to_owned()))
+        .await.map(|(iri, _)| iri)
+}
+
+async fn create_message_with_cutoff(
+    executor: &DbExecutor,
+    conversation_id: &str,
+    role: &str,
+    blocks: Vec<ContentBlock>,
+    model: Option<&str>,
+    stop_reason: Option<&str>,
+    tokens: Option<(usize, usize, usize, usize)>,
+    priority: u8,
+    collect_result_refs: bool,
+    cutoff: Option<String>,
+) -> Result<(String, Vec<(String, String)>), String> {
     let timestamp = chrono::Utc::now().timestamp_millis();
     let message_iri = format!("foundation:AIConversationMessage_{}", timestamp);
 
@@ -250,6 +276,8 @@ async fn create_message_with_priority(
     let (refs_tx, refs_rx) = tokio::sync::oneshot::channel();
     executor
         .write_with_priority(priority, move |conn| {
+            let atomic = cutoff.is_some();
+            let write_message = |conn: &mut Connection| {
             // Build all triples in memory first, then insert in a single append_triples call.
             // This bypasses the OWL validation pipeline (has_prop + cardinality + domain/range
             // checks) that add_property runs per-property. For a brand-new IRI every check
@@ -403,6 +431,13 @@ async fn create_message_with_priority(
                 )?;
             }
 
+            if let Some(cutoff) = cutoff {
+                Individual::clear_property(conn, &conversation_iri, "foundation:summaryUpToMessage", "ai")
+                    .map_err(|e| format!("Failed to clear summary cutoff: {e}"))?;
+                Individual::new(&conversation_iri).add_property(
+                    conn, "foundation:summaryUpToMessage", vec![Object::Iri(cutoff)], "ai",
+                ).map_err(|e| format!("Failed to set summary cutoff: {e}"))?;
+            }
             crate::owl::touch(conn, &conversation_iri);
 
             let refs = if collect_result_refs
@@ -420,6 +455,8 @@ async fn create_message_with_priority(
             };
             let _ = refs_tx.send(refs);
             Ok(msg_iri_clone)
+            };
+            if atomic { crate::owl::with_transaction(conn, write_message) } else { write_message(conn) }
         })
         .await?;
     // Consume provenance only after the writer reports success.
@@ -1612,6 +1649,124 @@ pub async fn load_conversation_history(
     max_tokens: usize,
 ) -> Result<(Vec<AIConversationMessage>, usize), String> {
     load_conversation_history_impl(executor, conversation_id, max_tokens, false).await
+}
+
+/// Load the oldest unsummarized messages in a bounded block. Keep the latest
+/// messages live. Only identifiers and message metadata are scanned outside
+/// the block, and the persisted originals are never changed.
+pub async fn load_compaction_block(
+    executor: &DbExecutor,
+    conversation_id: &str,
+) -> Result<(Option<String>, Vec<AIConversationMessage>), String> {
+    const BLOCK: usize = 32;
+    const LIVE_TAIL: usize = 10;
+    let conversation_id = conversation_id.to_owned();
+    executor.read(move |conn| {
+        let cutoff = crate::owl::get_iri_property(conn, &conversation_id, "foundation:summaryUpToMessage")
+            .map_err(|e| e.to_string())?
+            .and_then(|iri| crate::owl::get_literal_property(conn, &iri, "foundation:sentAt").ok().flatten());
+        let has_cutoff = cutoff.is_some();
+        let ids = match cutoff {
+            Some(since) => crate::core_ontology::chat::find_messages_by_conversation_since(conn, &conversation_id, &since),
+            None => crate::core_ontology::chat::find_messages_by_conversation(conn, &conversation_id, usize::MAX, 0),
+        }.map_err(|e| e.to_string())?;
+        let (summary, selected) = select_compaction_ids(&ids, |chunk| {
+            let triples = crate::eavto::query::batch_load_triples_for_subjects(conn, chunk)
+                .map_err(|e| e.to_string())?;
+            Ok(chunk.iter().map(|id| {
+                triples.get(id).and_then(|t| triple_str(t, "foundation:role"))
+            }).collect())
+        }, BLOCK, LIVE_TAIL, has_cutoff)?;
+        let mut selected_with_summary = selected.clone();
+        if let Some(ref id) = summary { selected_with_summary.push(id.clone()); }
+        let messages = crate::eavto::query::batch_load_triples_for_subjects(conn, &selected_with_summary)
+            .map_err(|e| e.to_string())?;
+        let blocks: Vec<String> = messages.values()
+            .flat_map(|t| triple_iris(t, "foundation:hasContentBlock")).collect();
+        let block_map = crate::eavto::query::batch_load_triples_for_subjects(conn, &blocks)
+            .map_err(|e| e.to_string())?;
+        let tool_uses: Vec<String> = block_map.values().flat_map(|t| t.iter()
+            .filter(|tr| tr.predicate == "anthropic:resultOf")
+            .filter_map(|tr| tr.object.as_iri().map(str::to_owned))).collect();
+        let tool_map = crate::eavto::query::batch_load_triples_for_subjects(conn, &tool_uses)
+            .map_err(|e| e.to_string())?;
+        let previous = summary.and_then(|id| messages.get(&id).and_then(|t|
+            triple_iris(t, "foundation:hasContentBlock").iter()
+                .find_map(|b| block_map.get(b).and_then(|t| triple_str(t, "foundation:summaryText")))));
+        let mut result = Vec::new();
+        for id in selected {
+            let triples = messages.get(&id).ok_or_else(|| "Missing compaction message".to_string())?;
+            result.push(load_message_from_batch(&id, triples, &block_map, &tool_map, false)?);
+        }
+        Ok((previous, result))
+    }).await
+}
+
+// IDs are newest first. Select the oldest complete prefix and leave a live tail.
+fn select_compaction_ids(
+    ids: &[String],
+    mut roles: impl FnMut(&[String]) -> Result<Vec<Option<String>>, String>,
+    block: usize,
+    tail: usize,
+    has_cutoff: bool,
+) -> Result<(Option<String>, Vec<String>), String> {
+    let mut summary = None;
+    let mut protected = std::collections::HashSet::new();
+    for chunk in ids.chunks(128) {
+        let chunk_roles = roles(chunk)?;
+        if chunk_roles.len() != chunk.len() { return Err("Invalid compaction metadata".into()); }
+        for (id, role) in chunk.iter().zip(chunk_roles) {
+            match role.as_deref() {
+                Some("compaction") => if has_cutoff && summary.is_none() { summary = Some(id.clone()); },
+                Some(_) => if protected.len() < tail { protected.insert(id.clone()); },
+                None => return Err("Missing compaction message role".into()),
+            }
+        }
+        if protected.len() >= tail && (!has_cutoff || summary.is_some()) { break; }
+    }
+    if has_cutoff && summary.is_none() {
+        return Err("Missing previous compaction summary".into());
+    }
+    let mut oldest = Vec::new();
+    let reverse: Vec<_> = ids.iter().rev().cloned().collect();
+    for chunk in reverse.chunks(128) {
+        let chunk_roles = roles(chunk)?;
+        if chunk_roles.len() != chunk.len() { return Err("Invalid compaction metadata".into()); }
+        for (id, role) in chunk.iter().zip(chunk_roles) {
+            match role.as_deref() {
+                Some("compaction") => {}
+                Some(_) if !protected.contains(id) => {
+                    oldest.push(id.clone());
+                    if oldest.len() == block { return Ok((summary, oldest)); }
+                }
+                Some(_) => {}
+                None => return Err("Missing compaction message role".into()),
+            }
+        }
+    }
+    Ok((summary, oldest))
+}
+
+#[cfg(test)]
+mod compaction_selection_tests {
+    use super::select_compaction_ids;
+
+    #[test]
+    fn selects_oldest_unsummarized_and_keeps_live_tail() {
+        let ids: Vec<_> = (0..8).rev().map(|i| i.to_string()).collect();
+        let (_, selected) = select_compaction_ids(&ids, |chunk| {
+            Ok(chunk.iter().map(|_| Some("user".into())).collect())
+        }, 3, 2, false).unwrap();
+        assert_eq!(selected, ["0", "1", "2"]);
+    }
+
+    #[test]
+    fn previous_summary_is_required_after_cutoff() {
+        let ids = vec!["a".into(), "b".into()];
+        assert!(select_compaction_ids(&ids, |chunk| {
+            Ok(chunk.iter().map(|_| Some("user".into())).collect())
+        }, 3, 1, true).is_err());
+    }
 }
 
 /// Keep user message boundaries for the local model's turn budget.

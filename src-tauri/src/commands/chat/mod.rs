@@ -151,9 +151,14 @@ pub(super) fn parse_timestamp(obj: &Object) -> Option<i64> {
 // @ac foundation:AcceptanceCriterion_1796701856234
 pub async fn chat__cancel(
     conversation_id: String,
+    compaction_execution_id: Option<u64>,
     cancellation: State<'_, CancellationState>,
 ) -> Result<(), String> {
-    cancellation.cancel(&conversation_id);
+    if let Some(id) = compaction_execution_id {
+        compaction::cancel_compaction_execution(&conversation_id, id);
+    } else {
+        cancellation.cancel(&conversation_id);
+    }
     Ok(())
 }
 

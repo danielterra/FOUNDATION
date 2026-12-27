@@ -50,6 +50,7 @@ pub async fn run_conversation_loop(
     thinking_enabled: bool,
     cancellation: &AiCancellationState,
 ) -> Result<(), String> {
+    super::compaction::cancel_compaction(conversation_id);
     let mut cancel_rx = cancellation.begin(conversation_id);
 
     let provider = if agent_config.is_local {

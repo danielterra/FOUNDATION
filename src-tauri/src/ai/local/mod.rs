@@ -415,6 +415,25 @@ impl LocalProvider {
         app: &tauri::AppHandle,
         conversation_id: &str,
     ) -> Result<GenerateResponse, String> {
+        self.generate_stream_inner(request, app, conversation_id, true).await
+    }
+
+    /// Collect a local response without publishing deltas to the conversation.
+    pub(crate) async fn generate_private(
+        &self,
+        request: GenerateRequest,
+        app: &tauri::AppHandle,
+    ) -> Result<GenerateResponse, String> {
+        self.generate_stream_inner(request, app, "", false).await
+    }
+
+    async fn generate_stream_inner(
+        &self,
+        request: GenerateRequest,
+        app: &tauri::AppHandle,
+        conversation_id: &str,
+        publish: bool,
+    ) -> Result<GenerateResponse, String> {
         let mut clock = (std::env::var_os("FOUNDATION_LOCAL_INFERENCE_METRICS").as_deref()
             == Some(std::ffi::OsStr::new("1"))).then(metrics::BridgeClock::new);
         let metric_id = clock.as_ref().map(|_| METRIC_SEQUENCE.fetch_add(1, Ordering::Relaxed));
@@ -480,7 +499,7 @@ impl LocalProvider {
                     let (to_emit, should_stop) = processor.feed(&piece);
                     if let Some(text) = to_emit {
                         response_text.push_str(&text);
-                        let emitted = app_clone.emit(
+                        let emitted = publish && app_clone.emit(
                             "chat-ai-delta",
                             serde_json::json!({
                                 "conversationId": conv_id,
@@ -504,7 +523,7 @@ impl LocalProvider {
         if let Some(remaining) = processor.flush_pending_text() {
             if !remaining.is_empty() {
                 response_text.push_str(&remaining);
-                let emitted = app_clone.emit(
+                let emitted = publish && app_clone.emit(
                     "chat-ai-delta",
                     serde_json::json!({
                         "conversationId": conv_id,
