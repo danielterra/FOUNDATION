@@ -11,6 +11,7 @@ pub(crate) static TEST_RESOLUTION_BARRIER: std::sync::Mutex<
 
 pub struct AgentConfig {
     pub provider: AiProvider,
+    pub tool_scope: crate::ai::tool_scope::Scope,
     pub model_identifier: String,
     pub system_prompt: String,
     pub max_input_tokens: usize,
@@ -53,6 +54,7 @@ async fn resolve_agent_config_inner(
         timeout_secs,
         system_prompt,
         max_input_tokens,
+        tool_scope,
     ) = executor
         .read(move |conn| {
             #[cfg(test)]
@@ -171,6 +173,7 @@ async fn resolve_agent_config_inner(
                 format!("{}\n\n{}", base_system_prompt, agent_base_prompt)
             };
 
+            let tool_scope = crate::ai::tool_scope::load_scope(conn, &agent_iri)?;
             Ok((
                 api_key,
                 authentication_mode,
@@ -180,6 +183,7 @@ async fn resolve_agent_config_inner(
                 timeout_secs,
                 system_prompt,
                 max_input_tokens,
+                tool_scope,
             ))
         })
         .await?;
@@ -204,6 +208,7 @@ async fn resolve_agent_config_inner(
     };
     Ok(AgentConfig {
         provider,
+        tool_scope,
         model_identifier,
         system_prompt,
         max_input_tokens,

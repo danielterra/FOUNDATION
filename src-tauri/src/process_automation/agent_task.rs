@@ -290,7 +290,7 @@ pub async fn execute_agent_task(
 ) -> Result<String> {
     let executor = app.state::<DbExecutor>();
 
-    let (label, instructions, agent_iri, allowed_tool_names, output_class, output_property_iri) =
+    let (label, instructions, agent_iri, node_scope, output_class, output_property_iri) =
         executor
             .read({
                 let node_iri = node_iri.to_string();
@@ -308,17 +308,7 @@ pub async fn execute_agent_task(
                         .map_err(|e| e.to_string())?
                         .unwrap_or_else(|| "foundation:LocalAIAssistant".to_string());
 
-                    let tool_iris =
-                        get_all_iri_properties(conn, &node_iri, "foundation:allowedTools")
-                            .unwrap_or_default();
-                    let allowed_tool_names: Vec<String> = tool_iris
-                        .iter()
-                        .filter_map(|iri| {
-                            get_literal_property(conn, iri, "foundation:functionName")
-                                .ok()
-                                .flatten()
-                        })
-                        .collect();
+                    let node_scope = crate::ai::tool_scope::load_scope(conn, &node_iri)?;
 
                     let output_class = get_iri_property(conn, &node_iri, "foundation:outputClass")
                         .map_err(|e| e.to_string())?;
@@ -331,7 +321,7 @@ pub async fn execute_agent_task(
                         label,
                         instructions,
                         agent_iri,
-                        allowed_tool_names,
+                        node_scope,
                         output_class,
                         output_property_iri,
                     ))
@@ -423,15 +413,11 @@ pub async fn execute_agent_task(
         current_datetime, label, ctx_section, resolved_instructions
     );
 
-    let mut tools: Vec<ToolDefinition> = if allowed_tool_names.is_empty() {
-        get_tool_definitions()
-    } else {
-        crate::ai::functions::get_available_tools()
-            .into_iter()
-            .filter(|t| allowed_tool_names.contains(&t.name))
-            .map(|t| t.to_tool_definition())
-            .collect()
-    };
+    let effective_scope = agent_config.tool_scope.intersect(&node_scope);
+    let mut tools: Vec<ToolDefinition> = get_tool_definitions()
+        .into_iter()
+        .filter(|tool| effective_scope.allows(&tool.name))
+        .collect();
     tools.push(task_complete_tool(output_class.as_deref()));
     for tool in tools.iter_mut() {
         crate::commands::chat::loop_tools::inject_reason_into_schema(&mut tool.input_schema);

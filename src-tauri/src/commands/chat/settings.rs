@@ -5,6 +5,7 @@ const DEFAULT_TIMEOUT_SECS: u64 = 900;
 
 pub struct AgentConfig {
     pub agent_iri: String,
+    pub tool_scope: crate::ai::tool_scope::Scope,
     pub local_profile: Option<std::path::PathBuf>,
     pub api_key: String,
     pub authentication_mode: String,
@@ -184,8 +185,10 @@ pub fn load_agent_config(
     } else {
         None
     };
+    let tool_scope = crate::ai::tool_scope::load_scope(conn, &agent_iri)?;
     Ok(AgentConfig {
         agent_iri,
+        tool_scope,
         local_profile,
         api_key,
         authentication_mode,

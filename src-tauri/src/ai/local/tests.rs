@@ -1693,3 +1693,5 @@ fn benchmark_historical_projection_prompt() {
     assert!(after.3, "Projected references must remain in the selected window");
     assert!(after.1 <= context_window::HISTORY_TARGET_CONTEXT || after.1 <= before.1);
 }
+
+mod profile_fixture;

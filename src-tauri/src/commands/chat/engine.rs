@@ -384,7 +384,8 @@ pub async fn run_conversation_loop(
             super::build_blackboard_context(executor, conversation_id).await
         };
 
-        let tools = build_conversation_tools();
+        let mut tools = build_conversation_tools();
+        tools.retain(|tool| agent_config.tool_scope.chat_allows(&tool.name));
         if let Some(trace) = super::retry_trace::current() {
             trace.mark("prompt_and_tools", preparation_started);
         }
@@ -674,7 +675,7 @@ pub async fn run_conversation_loop(
         if api_response
             .tool_calls
             .iter()
-            .any(|tc| tc.name == "ask_question")
+            .any(|tc| tc.name == "ask_question" && agent_config.tool_scope.chat_allows(&tc.name))
         {
             log_backend(
                 "info",
@@ -692,7 +693,7 @@ pub async fn run_conversation_loop(
         {
             log_backend("info", "[ENGINE] Executing tools...");
             let (tool_result_msg_iri, tool_result_msg, mut new_steps) =
-                execute_tools_from_message(executor, app, conversation_id, &assistant_msg, agent_config.is_local).await?;
+                execute_tools_from_message(executor, app, conversation_id, &assistant_msg, agent_config.is_local, &agent_config.tool_scope).await?;
 
             // Append tool result to cache so the next iteration sees it immediately.
             cached_tokens += tool_result_msg.token_count.unwrap_or(0);

@@ -1289,6 +1289,7 @@ fn ingestion_tool_loop_config(
     // application tool catalog. Keeping the request surface focused avoids
     // exhausting smaller model context windows before source content is read.
     let mut tools = ingestion_tool_definitions();
+    tools.retain(|tool| config.tool_scope.allows(&tool.name));
     tools.push(completion_tool());
     for tool in tools.iter_mut() {
         crate::commands::chat::loop_tools::inject_reason_into_schema(&mut tool.input_schema);
@@ -3263,6 +3264,7 @@ mod tests {
                 }
             });
             let config = AgentConfig {
+                tool_scope: crate::ai::tool_scope::Scope::legacy(),
                 provider: AiProvider::OpenRouter(OpenRouterProvider::with_model(
                     "fixture".into(),
                     format!("http://{address}"),

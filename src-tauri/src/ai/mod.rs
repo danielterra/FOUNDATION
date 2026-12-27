@@ -5,6 +5,7 @@ pub mod functions;
 pub mod local;
 pub mod openai_responses;
 pub mod providers;
+pub mod tool_scope;
 
 use providers::{ContentBlock, MessageContent};
 

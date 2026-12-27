@@ -441,6 +441,7 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     }];
 
     let mut task_mgr_tools = crate::ai::functions::get_tool_definitions();
+    task_mgr_tools.retain(|tool| agent_config.tool_scope.allows(&tool.name));
     for tool in task_mgr_tools.iter_mut() {
         crate::commands::chat::loop_tools::inject_reason_into_schema(&mut tool.input_schema);
     }

@@ -581,6 +581,11 @@ struct AutomationInvocation {
     dry_run: bool,
 }
 
+#[cfg(test)]
+pub(crate) fn validate_automation_fixture(conn: &Connection, args: &Value) -> Result<(), String> {
+    validate_automation_invocation(conn, args).map(|_| ())
+}
+
 fn validate_automation_invocation(
     conn: &Connection,
     args: &Value,

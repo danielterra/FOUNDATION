@@ -16,6 +16,8 @@ mod trace;
 
 pub use cancellation::{AiCancellationState, ConversationProcessingState};
 pub use message_utils::message_to_api_format;
+#[cfg(test)]
+pub(crate) use message_utils::response_content_to_blocks;
 pub use recovery::{process_conversation_queue, run_conversation_from_current_state};
 pub use tool_execution::execute_tools_from_message;
 
@@ -1259,8 +1261,15 @@ pub async fn chat__recover_pending_tools(
             )
             .ok();
         } else {
+            let scope_conv = conv_id.clone();
+            let scope = executor.read(move |conn| {
+                let agent = crate::owl::get_iri_property(conn, &scope_conv, "foundation:handledBy")
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "Conversation has no agent".to_string())?;
+                crate::ai::tool_scope::load_scope(conn, &agent)
+            }).await?;
             let (tool_result_msg_iri, _, _) =
-                execute_tools_from_message(&executor, &app, &conv_id, last_msg, false).await?;
+                execute_tools_from_message(&executor, &app, &conv_id, last_msg, false, &scope).await?;
             super::log_backend(
                 "info",
                 &format!(

@@ -16,6 +16,7 @@ pub async fn execute_tools_from_message(
     conversation_id: &str,
     assistant_message: &AIConversationMessage,
     collect_result_refs: bool,
+    scope: &crate::ai::tool_scope::Scope,
 ) -> Result<(String, AIConversationMessage, Vec<TraceStep>), String> {
     // @story foundation:UserStory_1776116364666
     // @ac foundation:AcceptanceCriterion_1780780684036
@@ -85,8 +86,21 @@ pub async fn execute_tools_from_message(
             reason,
         } = block
         {
+            if !scope.chat_allows(name)
+                || (name != "ask_question" && !scope.catalog_allows(name))
+            {
+                let error = "Tool is not available in this scope.";
+                trace_steps.push(make_step(0, name, input, error, true, 0));
+                tool_results.push(ContentBlock::ToolResult {
+                    tool_use_id: id.clone(),
+                    content: error.to_string(),
+                    is_error: Some(true),
+                    duration_ms: Some(0),
+                });
+                continue;
+            }
             if name == "ask_question" {
-                continue; // answered by user via UI — not executed automatically
+                continue; // answered by user via UI
             }
             if reason.is_none() {
                 let err_msg = "Missing required 'reason' field. Every tool call MUST include a 'reason' field with a ≤6 word PT-BR description of your intent. Retry the same tool call but include the 'reason' field this time.";

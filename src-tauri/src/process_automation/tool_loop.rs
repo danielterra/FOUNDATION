@@ -351,6 +351,16 @@ pub async fn run_tool_loop(
         let mut result_blocks: Vec<ContentBlock> = Vec::new();
 
         for tc in &response.tool_calls {
+            // The provider can return a tool that was not advertised. Reject it
+            // before completion handling or any tool dispatch.
+            if !config.tools.iter().any(|tool| tool.name == tc.name) {
+                result_blocks.push(ContentBlock::ToolResult {
+                    tool_use_id: tc.id.clone(),
+                    content: serde_json::Value::String("Tool is not available in this scope.".into()),
+                    is_error: Some(true),
+                });
+                continue;
+            }
             if let Some(ref ct) = config.completion_tool {
                 if tc.name == ct.tool_name {
                     let output_iri = tc
