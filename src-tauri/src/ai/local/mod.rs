@@ -167,12 +167,26 @@ fn get_or_init_backend() -> Result<Arc<LlamaBackend>, String> {
     Ok(backend)
 }
 
+fn result_reference_text(iri: &str) -> String {
+    let args = serde_json::json!({
+        "individual_iri": iri,
+        "property_iri": "anthropic:resultContent",
+        "page": 1,
+        "page_size": 2000
+    });
+    format!(
+        "Tool result omitted from this local context because it is too large. The saved result is unchanged. To read a bounded page, use read_property_page with {}. Do not repeat the original tool call.",
+        args
+    )
+}
+
 // Keep tool calls and results in their original turn until the context window
 // has been selected. This metadata never changes persisted conversation data.
 #[derive(Clone)]
 struct LocalHistory {
     system: Option<String>,
     tool_bytes: usize,
+    readable_results: bool,
     summary: Option<ChatMessage>,
     turns: Vec<Vec<ChatMessage>>,
 }
@@ -205,7 +219,7 @@ impl LocalHistory {
             }
             turns.last_mut().unwrap().push(message.clone());
         }
-        Self { system, tool_bytes: tools.len(), summary, turns }
+        Self { system, tool_bytes: tools.len(), readable_results: false, summary, turns }
     }
 
     fn fit(&self, fits: impl FnMut(&[(String, String)]) -> bool) -> Vec<(String, String)> {
@@ -223,6 +237,63 @@ impl LocalHistory {
             |window| fits(&self.render(window)),
         );
         self.render_measured(window, sections)
+    }
+
+    // Project only older turns. The current turn, including its latest tool
+    // results, remains intact. References are supplied by the permission-
+    // checked history loader. No tool is executed here.
+    fn project_historical_results(&self) -> Option<Self> {
+        use crate::ai::providers::ContentBlock;
+        if !self.readable_results || self.turns.len() < 2 {
+            return None;
+        }
+        let mut changes = Vec::new();
+        for (turn_index, turn) in self.turns.iter().enumerate().take(self.turns.len() - 1) {
+            let mut positions = Vec::new();
+            let mut candidates = Vec::new();
+            for (message_index, message) in turn.iter().enumerate() {
+                let MessageContent::ContentBlocks(blocks) = &message.content else { continue };
+                for (block_index, block) in blocks.iter().enumerate() {
+                    let ContentBlock::ToolResult { tool_use_id, content, .. } = block else { continue };
+                    let Some(text) = content.as_str() else { continue };
+                    if text.len() < 4096 { continue; }
+                    let results = turn.iter().filter_map(|m| match &m.content {
+                        MessageContent::ContentBlocks(blocks) => Some(blocks),
+                        _ => None,
+                    }).flatten().filter(|b| matches!(b,
+                        ContentBlock::ToolResult { tool_use_id: id, .. } if id == tool_use_id
+                    )).count();
+                    let calls = turn.iter().filter_map(|m| match &m.content {
+                        MessageContent::ContentBlocks(blocks) => Some(blocks),
+                        _ => None,
+                    }).flatten().filter(|b| matches!(b,
+                        ContentBlock::ToolUse { id, .. } if id == tool_use_id
+                    )).count();
+                    let mut refs = message.tool_result_refs.iter().filter(|(id, _)| id == tool_use_id);
+                    let iri = refs.next().map(|(_, iri)| iri.as_str());
+                    let iri = if !tool_use_id.is_empty() && results == 1 && calls == 1 && refs.next().is_none() {
+                        iri
+                    } else { None };
+                    let index = positions.len();
+                    positions.push((message_index, block_index));
+                    candidates.push((index, text, iri, true));
+                }
+            }
+            for (index, iri) in result_projection::historical_results(candidates) {
+                let (message, block) = positions[index];
+                changes.push((turn_index, message, block, iri.to_owned()));
+            }
+        }
+        if changes.is_empty() { return None; }
+        let mut projected = self.clone();
+        for (turn, message, block, iri) in changes {
+            if let MessageContent::ContentBlocks(blocks) = &mut projected.turns[turn][message].content {
+                if let ContentBlock::ToolResult { content, .. } = &mut blocks[block] {
+                    *content = serde_json::Value::String(result_reference_text(&iri));
+                }
+            }
+        }
+        Some(projected)
     }
 
     fn project_result(&self) -> Option<Self> {
@@ -264,16 +335,7 @@ impl LocalHistory {
         let message = &mut projected.turns.last_mut().unwrap()[message_index];
         if let MessageContent::ContentBlocks(blocks) = &mut message.content {
             if let crate::ai::providers::ContentBlock::ToolResult { content, .. } = &mut blocks[block_index] {
-                let args = serde_json::json!({
-                    "individual_iri": iri,
-                    "property_iri": "anthropic:resultContent",
-                    "page": 1,
-                    "page_size": 2000
-                });
-                *content = serde_json::Value::String(format!(
-                    "Tool result omitted from this local context because it is too large. The saved result is unchanged. To read a bounded page, use read_property_page with {}. Do not repeat the original tool call.",
-                    args
-                ));
+                *content = serde_json::Value::String(result_reference_text(&iri));
             }
         }
         Some(projected)
@@ -360,7 +422,8 @@ impl LocalProvider {
         let tools = request.tools.as_deref().unwrap_or(&[]);
         let tool_injection = format_tools_for_prompt(tools);
 
-        let history = LocalHistory::new(request.system.clone(), &tool_injection, &request.messages);
+        let mut history = LocalHistory::new(request.system.clone(), &tool_injection, &request.messages);
+        history.readable_results = tools.iter().any(|tool| tool.name == "read_property_page");
         // The typed history is rendered only after the model budget is known.
         let messages = Vec::new();
 
@@ -1226,6 +1289,10 @@ fn prepare_local_prompt(
             context_for_request(tokens, output_tokens, model.n_ctx_train(), profile, memory_budget).is_ok()
         })
     };
+    // Project old tool-heavy turns before selecting the window. The normal
+    // path performs no additional prompt tokenization.
+    let projected_history = history.and_then(LocalHistory::project_historical_results);
+    let history = projected_history.as_ref().or(history);
     let mut fitted = history.map(|history| history.fit_measured(fits, sections.as_deref_mut()));
     let mut messages = fitted.as_deref().unwrap_or(messages);
     // Measure the selected prompt once. Reuse this count for the projection gate.
@@ -2114,6 +2181,75 @@ mod context_history_tests {
         let text = selected.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n");
         assert!(text.contains("small result"));
         assert!(!text.contains("read_property_page"));
+    }
+
+
+    #[test]
+    fn historical_tool_results_project_only_authorized_old_pairs() {
+        let make_call = |id: &str, class: &str| ChatMessage::with_blocks("assistant", vec![
+            ContentBlock::ToolUse {
+                id: id.into(), name: "search".into(),
+                input: serde_json::json!({"class": class, "reason": "Find relevant records"}),
+            }
+        ]);
+        let make_result = |id: &str, size: usize, reference: Option<&str>| {
+            let mut message = ChatMessage::with_blocks("user", vec![ContentBlock::ToolResult {
+                tool_use_id: id.into(), content: serde_json::json!("x".repeat(size)), is_error: Some(true),
+            }]);
+            if let Some(reference) = reference {
+                message.tool_result_refs.push((id.into(), reference.into()));
+            }
+            message
+        };
+        let messages = vec![
+            ChatMessage::text("user", "old task request"),
+            make_call("task", "Task"),
+            make_result("task", 12_300, Some("anthropic:ToolResultBlock_1_0")),
+            make_call("project", "Project"),
+            make_result("project", 14_700, Some("anthropic:ToolResultBlock_2_0")),
+            ChatMessage::text("assistant", &"history ".repeat(3100)),
+            ChatMessage::text("user", "current request"),
+            make_call("current", "Task"),
+            make_result("current", 12_300, Some("anthropic:ToolResultBlock_3_0")),
+        ];
+        let mut history = LocalHistory::new(Some("rules".into()), "tools", &messages);
+        assert!(history.project_historical_results().is_none());
+        history.readable_results = true;
+        let projected = history.project_historical_results().unwrap();
+        let render = |h: &LocalHistory| h.render(context_window::Window { start: 0, summary: false })
+            .into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n");
+        let original = render(&history);
+        let reduced = render(&projected);
+        assert!(original.len() > reduced.len() + 26_000);
+        for expected in ["rules", "current request", "Find relevant records", "read_property_page",
+            "anthropic:ToolResultBlock_1_0", "anthropic:ToolResultBlock_2_0", "[error:"] {
+            assert!(reduced.contains(expected), "{expected}");
+        }
+        assert!(!reduced.contains("anthropic:ToolResultBlock_3_0"));
+        assert!(reduced.contains(&"x".repeat(12_300)));
+        assert_eq!(render(&history), original);
+    }
+
+    #[test]
+    fn historical_results_without_unambiguous_provenance_stay_intact() {
+        let call = ChatMessage::with_blocks("assistant", vec![ContentBlock::ToolUse {
+            id: "call-1".into(), name: "search".into(), input: serde_json::json!({"reason":"test"}),
+        }]);
+        for refs in [
+            vec![],
+            vec![("call-1".into(), "invalid:1".into())],
+            vec![("call-1".into(), "anthropic:ToolResultBlock_1_0".into()),
+                 ("call-1".into(), "anthropic:ToolResultBlock_2_0".into())],
+        ] {
+            let messages = vec![
+                ChatMessage::text("user", "old"), call.clone(),
+                result_message(&"x".repeat(14_700), refs),
+                ChatMessage::text("user", "current"),
+            ];
+            let mut history = LocalHistory::new(None, "", &messages);
+            history.readable_results = true;
+            assert!(history.project_historical_results().is_none());
+        }
     }
 
 }

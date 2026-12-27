@@ -94,3 +94,32 @@ mod tests {
         assert_eq!(large, before);
     }
 }
+
+// Historical results can be replaced only when their exact persisted reference
+// and a matching call are available. Keep small results and current turns.
+pub(super) fn historical_results<'a>(
+    candidates: impl IntoIterator<Item = (usize, &'a str, Option<&'a str>, bool)>,
+) -> Vec<(usize, &'a str)> {
+    candidates.into_iter().filter_map(|(index, text, iri, eligible)| {
+        let iri = iri.filter(|iri| eligible && is_result_block_iri(iri))?;
+        (text.len() >= 4096).then_some((index, iri))
+    }).collect()
+}
+
+#[cfg(test)]
+mod historical_tests {
+    use super::*;
+
+    #[test]
+    fn historical_projection_keeps_current_and_unreadable_results() {
+        let large = "x".repeat(14_700);
+        let selected = historical_results([
+            (0, large.as_str(), Some("anthropic:ToolResultBlock_1_0"), true),
+            (1, large.as_str(), Some("anthropic:ToolResultBlock_2_0"), true),
+            (2, large.as_str(), None, true),
+            (3, large.as_str(), Some("anthropic:ToolResultBlock_3_0"), false),
+            (4, "small", Some("anthropic:ToolResultBlock_4_0"), true),
+        ]);
+        assert_eq!(selected, vec![(0, "anthropic:ToolResultBlock_1_0"), (1, "anthropic:ToolResultBlock_2_0")]);
+    }
+}
