@@ -151,6 +151,8 @@ pub async fn run_conversation_loop(
         move |conn| crate::core_ontology::conversation::is_human_conversation(conn, &conversation)
             .map_err(|e| e.to_string())
     }).await?;
+    // @story foundation:UserStory_1798410400966
+    // @ac foundation:AcceptanceCriterion_1798410424410
     let initial_focus = executor.read({
         let conversation = conversation_id.to_owned();
         move |conn| super::focus::load(conn, &conversation)
@@ -208,6 +210,9 @@ pub async fn run_conversation_loop(
             break 'main;
         }
 
+        // @story foundation:UserStory_1798410400966
+        // @ac foundation:AcceptanceCriterion_1798410424422
+        // @ac foundation:AcceptanceCriterion_1798410424463
         // Refresh the index each generation, including asynchronous updates.
         let focus_state = executor.read({
             let conversation = conversation_id.to_owned();

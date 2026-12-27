@@ -111,6 +111,8 @@ fn build_recovery_first_turn_ctx(
     conn: &Connection,
     conversation_id: &str,
 ) -> Option<super::engine::FirstTurnContext> {
+    // @story foundation:UserStory_1798410400966
+    // @ac foundation:AcceptanceCriterion_1798410424410
     // A scoped turn must not retrieve the global subconscious context.
     if super::focus::load(conn, conversation_id).ok()
         .is_some_and(|state| !state.objectives.is_empty()) {

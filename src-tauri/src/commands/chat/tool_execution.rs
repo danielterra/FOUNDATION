@@ -215,6 +215,8 @@ pub async fn execute_tools_from_message(
     Ok((iri, tool_result_msg, trace_steps))
 }
 
+// @story foundation:UserStory_1798410400966
+// @ac foundation:AcceptanceCriterion_1798410424454
 fn created_iris(result: &serde_json::Value) -> Vec<&str> {
     if let Some(iri) = result.get("iri").and_then(|v| v.as_str()) {
         return vec![iri];

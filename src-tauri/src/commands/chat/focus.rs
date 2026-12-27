@@ -1,3 +1,9 @@
+// @story foundation:UserStory_1798410400966
+// @ac foundation:AcceptanceCriterion_1798410424410
+// @ac foundation:AcceptanceCriterion_1798410424422
+// @ac foundation:AcceptanceCriterion_1798410424454
+// @ac foundation:AcceptanceCriterion_1798410424472
+// @ac foundation:AcceptanceCriterion_1798410424482
 //! Conversation-local objective links. Messages remain single, immutable timeline entries.
 use crate::owl::{Connection, DbExecutor, Individual, Object};
 use serde::{Deserialize, Serialize};

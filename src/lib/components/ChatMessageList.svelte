@@ -11,6 +11,8 @@
 		onEdit,
 		onRetry,
 		onEntityClick = null,
+		// @story foundation:UserStory_1798410400966
+		// @ac foundation:AcceptanceCriterion_1798410424377
 		focusState = null,
 		onCorrectFocus = null
 	} = $props();

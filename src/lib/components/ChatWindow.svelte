@@ -39,6 +39,9 @@
 	// State
 	let messages = $state([]);
 	let inputText = $state('');
+	// @story foundation:UserStory_1798410400966
+	// @ac foundation:AcceptanceCriterion_1798410424377
+	// @ac foundation:AcceptanceCriterion_1798410424410
 	let focusState = $state(null);
 	let focusIds = $state(null);
 	let correctingMessage = $state(null);

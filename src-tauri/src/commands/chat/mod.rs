@@ -192,6 +192,9 @@ pub async fn chat__send_and_reply(
         .read(move |conn| load_agent_config(conn, &conv_id, &app_for_config))
         .await?;
 
+    // @story foundation:UserStory_1798410400966
+    // @ac foundation:AcceptanceCriterion_1798410424377
+    // @ac foundation:AcceptanceCriterion_1798410424482
     let focus_state = executor.read({
         let conversation = conversation_id.clone();
         move |conn| focus::load(conn, &conversation)

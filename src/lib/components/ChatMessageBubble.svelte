@@ -303,6 +303,8 @@
 			{/if}
 
 			<div class="message-bubble-footer">
+				<!-- @story foundation:UserStory_1798410400966 -->
+				<!-- @ac foundation:AcceptanceCriterion_1798410424377 -->
 				{#each focusLabels as label}
 					<span class="focus-label">{label}</span>
 				{/each}

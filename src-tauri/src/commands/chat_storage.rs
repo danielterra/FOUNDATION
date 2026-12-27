@@ -241,6 +241,8 @@ async fn create_message_with_priority(
 }
 
 /// Deliver a delegated result once per task execution. A duplicate returns no new message.
+// @story foundation:UserStory_1798410400966
+// @ac foundation:AcceptanceCriterion_1798410424454
 pub(crate) async fn create_delegated_result_message(
     executor: &DbExecutor, conversation: &str, task: &str, run: i64, text: &str,
 ) -> Result<Option<String>, String> {
@@ -1820,6 +1822,8 @@ fn focused_history_start(metadata: &[(bool, usize)], max_tokens: usize) -> usize
     start
 }
 
+// @story foundation:UserStory_1798410400966
+// @ac foundation:AcceptanceCriterion_1798410424410
 /// Load linked messages even when a global compaction moved its cutoff past them.
 /// Only IDs owned by the requested conversation are accepted.
 pub async fn load_focused_messages(

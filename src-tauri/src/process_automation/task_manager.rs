@@ -545,6 +545,8 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     .ok();
 
     if !delegated_conv_iri.is_empty() {
+        // @story foundation:UserStory_1798410400966
+        // @ac foundation:AcceptanceCriterion_1798410424454
         if let Err(error) = crate::commands::chat::focus::record_task_status(
             executor.inner(), &delegated_conv_iri, task_iri, &status
         ).await {
