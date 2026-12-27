@@ -9,6 +9,8 @@ pub(super) struct TurnFrames {
     started: bool,
     stopped: bool,
     awaiting_frame: bool,
+    legacy_followup: bool,
+    require_tool: bool,
     tool_close: Option<&'static str>,
     tool_quoted: bool,
     json_escape: bool,
@@ -38,9 +40,14 @@ impl TurnFrames {
                     offset += rest.chars().next().unwrap().len_utf8();
                     continue;
                 }
-                if OPENS.iter().any(|open| rest.starts_with(open)) {
+                let opens: &[&str] = if self.legacy_followup {
+                    &["<start_of_turn>"]
+                } else {
+                    OPENS
+                };
+                if opens.iter().any(|open| rest.starts_with(open)) {
                     self.awaiting_frame = false;
-                } else if OPENS.iter().any(|open| open.starts_with(rest)) {
+                } else if opens.iter().any(|open| open.starts_with(rest)) {
                     break;
                 } else {
                     self.stopped = true;
@@ -53,6 +60,9 @@ impl TurnFrames {
                 if let Some(role) = ROLES.iter().find(|role| rest.starts_with(**role)) {
                     offset += role.len();
                     self.role = false;
+                    if self.legacy_followup {
+                        self.require_tool = true;
+                    }
                     continue;
                 }
                 if ROLES.iter().any(|role| role.starts_with(rest)) {
@@ -62,6 +72,23 @@ impl TurnFrames {
                 self.stopped = true;
                 offset = self.pending.len();
                 break;
+            }
+            if self.require_tool {
+                let opens = ["<|tool_call>", "<tool_call>"];
+                if rest.chars().next().is_some_and(char::is_whitespace) {
+                    offset += rest.chars().next().unwrap().len_utf8();
+                    continue;
+                }
+                if opens.iter().any(|open| rest.starts_with(open)) {
+                    self.require_tool = false;
+                    self.legacy_followup = false;
+                } else if opens.iter().any(|open| open.starts_with(rest)) {
+                    break;
+                } else {
+                    self.stopped = true;
+                    offset = self.pending.len();
+                    break;
+                }
             }
             if self.tool_close.is_none() {
                 if rest.starts_with('`') {
@@ -129,7 +156,7 @@ impl TurnFrames {
                 }
             } else if self.code_ticks == 0 && rest.starts_with('<') {
                 if let Some(open) = OPENS.iter().find(|open| rest.starts_with(**open)) {
-                    if self.started {
+                    if self.started && !self.legacy_followup {
                         self.stopped = true;
                         offset = self.pending.len();
                         break;
@@ -140,12 +167,14 @@ impl TurnFrames {
                 }
                 if let Some(close) = CLOSES.iter().find(|close| rest.starts_with(**close)) {
                     offset += close.len();
-                    if self.started {
+                    if self.started && *close != "<end_of_turn>" {
                         self.stopped = true;
                         offset = self.pending.len();
                         break;
                     }
-                    // An empty frame may be followed by the actual model frame.
+                    // Legacy templates can close a frame immediately before a
+                    // model tool call. Only the explicit role and wrapper are accepted.
+                    self.legacy_followup = *close == "<end_of_turn>";
                     self.awaiting_frame = true;
                     continue;
                 }
@@ -181,7 +210,7 @@ impl TurnFrames {
 
     pub(super) fn finish(&mut self) -> String {
         // A partial control delimiter at end of generation is not an answer.
-        if self.role || self.stopped || self.awaiting_frame {
+        if self.role || self.stopped || self.awaiting_frame || self.require_tool {
             self.pending.clear();
         }
         if self.code_ticks == 0
@@ -221,6 +250,28 @@ mod tests {
         assert_eq!(output(&["<|turn>", "model\n", "<turn|>"]), "");
         assert_eq!(output(&["Resposta útil.<turn"]), "Resposta útil.");
         assert_eq!(output(&["<|tur"]), "");
+    }
+
+    #[test]
+    fn legacy_close_only_allows_explicit_model_tool_followup() {
+        let tool = r#"<|tool_call>call:search{query:<|"|>fixture<|"|>}<tool_call|>"#;
+        for (role, suffix, expected) in [
+            ("model", tool, format!("Resposta. {tool}")),
+            ("user", tool, "Resposta. ".into()),
+            ("system", tool, "Resposta. ".into()),
+            ("model", "arbitrary text", "Resposta. ".into()),
+        ] {
+            let raw = format!("Resposta. <end_of_turn>\n<start_of_turn>{role}\n{suffix}");
+            let parts: Vec<&str> = raw
+                .char_indices()
+                .map(|(i, c)| &raw[i..i + c.len_utf8()])
+                .collect();
+            assert_eq!(output(&parts), expected);
+        }
+        assert_eq!(
+            output(&[&format!("Resposta.<turn|><start_of_turn>model\n{tool}")]),
+            "Resposta."
+        );
     }
 
     #[test]

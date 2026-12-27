@@ -1613,3 +1613,28 @@ fn gemma_turn_frames_do_not_reach_the_public_stream() {
         assert_eq!(visible, "Resposta útil.", "split {split}");
     }
 }
+
+#[test]
+fn legacy_tool_followup_through_actual_channels() {
+    let tool = r#"<|tool_call>call:search{query:<|"|>fixture<|"|>}<tool_call|>"#;
+    let raw = format!("Resposta. <end_of_turn>\n<start_of_turn>model\n{tool}");
+    for split in raw.char_indices().map(|(i,_)|i).chain(std::iter::once(raw.len())) {
+        let mut channels = GemmaChannels::default();
+        let mut frames = super::turn_frames::TurnFrames::default();
+        let mut processor = StreamProcessor::new();
+        let mut full = String::new();
+        let mut visible = String::new();
+        for part in [&raw[..split], &raw[split..]] {
+            let public = frames.feed(&channels.feed(part));
+            full.push_str(&public);
+            if let Some(text) = processor.feed(&public).0 { visible.push_str(&text); }
+        }
+        let mut tail = frames.feed(&channels.finish());
+        tail.push_str(&frames.finish());
+        full.push_str(&tail);
+        if let Some(text) = processor.feed(&tail).0 { visible.push_str(&text); }
+        if let Some(text) = processor.flush_pending_text() { visible.push_str(&text); }
+        assert_eq!(full, format!("Resposta. {tool}"), "split {split}");
+        assert_eq!(visible, "Resposta. ", "split {split}");
+    }
+}
