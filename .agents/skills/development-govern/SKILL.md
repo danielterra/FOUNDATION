@@ -54,6 +54,15 @@ NOVA owns product discovery, product scope, and UX planning. Codex owns software
 - For the V22 campaign, check each report against its contract. Link Bugs to `foundation:Project_1797081541083` through `foundation:bugQueueProject`. Link new or revised stories and criteria through `foundation:relatedTo`. Read back links.
 - Distinguish implementation checks, delivery, and runtime validation. Do not call a Bug complete based only on a patch, build, or unit test.
 
+### Scheduled review of local logs
+
+- The coordinator reviews the logs on the Mac every 30 minutes from the existing scheduled Foundation task. Use the same task across turns and keep a single active check. Read the checkpoint from that task through MCP. Check the project in progress through MCP before reconciling Bugs.
+- Read only the official Foundation application log and its rotated archives from the directory used by `scripts/show-logs.js`. Use the frontend, backend, and runtime records in those files. Filter on the Mac before displaying or sharing results. Keep raw logs, message content, credentials, and personal data out of handoffs and the cloud.
+- Save the completed window's end in UTC and, for each source read, its file name, device and inode, last complete byte offset, and last record timestamp. Recheck two minutes before the prior window end to catch late entries. If a log rotates or is rewritten, use the saved file identity and timestamp to resume from available archives. Keep incomplete records for the next check. Count overlapping or copied records once. Report any gap or unread source.
+- Group events by source, stable error signature, relevant stack frames, and affected workflow. Record the observed build when verified, first and last occurrence, and count. Distinguish expected cancellations, retries, performance signals, and duplicate reporting from failures that violate an accepted behavior. Keep unresolved diagnoses separate from confirmed symptoms.
+- For an actionable defect, search the active project through MCP for the same symptom and related Bugs before writing. Append sanitized evidence to the existing Bug when it applies. Otherwise create a Bug with focused acceptance checks under the existing ontology and status gates. Keep the source path, frame, and diagnostic facts needed to reproduce the failure. Exclude raw payloads.
+- After the MCP changes are verified, save the checkpoint and a concise result in the same scheduled task. Report the number of new Bugs and relevant recurrences, or record a check with no new defect. If a read or write fails, report the gap and retain the last good checkpoint for the affected source.
+
 ## Scope and ownership
 
 - Product-flow Features and User Stories use `foundation:implementationScope=CORE`. Treat product ownership as a separate field. Route tenant configuration to ontology, automation, or widget workflows.
