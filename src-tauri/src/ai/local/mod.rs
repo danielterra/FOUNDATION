@@ -259,12 +259,16 @@ impl LocalHistory {
     }
 
     fn fit(&self, fits: impl FnMut(&[(String, String)]) -> bool) -> Vec<(String, String)> {
-        self.fit_measured(fits, None)
+        self.fit_measured(fits, |_| false, None)
     }
 
+    // @story foundation:UserStory_1798410400966
+    // @ac foundation:AcceptanceCriterion_1798410424432
+    // @ac foundation:AcceptanceCriterion_1798410424443
     fn fit_measured(
         &self,
         mut fits: impl FnMut(&[(String, String)]) -> bool,
+        mut physically_fits: impl FnMut(&[(String, String)]) -> bool,
         sections: Option<&mut metrics::Sections>,
     ) -> Vec<(String, String)> {
         let window = context_window::select_window(
@@ -272,9 +276,26 @@ impl LocalHistory {
             self.summary.is_some(),
             |window| fits(&self.render(window)),
         );
-        let window = if self.objective_budget && self.turns.len() >= 2 {
-            context_window::Window { start: window.start.min(self.turns.len() - 2), ..window }
-        } else { window };
+        // A small previous turn may preserve continuity when the mandatory
+        // current turn already exceeds the soft target. Never override the
+        // physical limit, and never force a large optional turn.
+        let mut window = window;
+        if self.objective_budget && self.turns.len() >= 2
+            && window.start == self.turns.len() - 1
+            && !fits(&self.render(window))
+        {
+            let current = self.render(window);
+            let mut previous = window;
+            previous.start -= 1;
+            let candidate = self.render(previous);
+            let bytes = |messages: &[(String, String)]| messages.iter().map(|(_, text)| text.len()).sum::<usize>();
+            if physically_fits(&current)
+                && bytes(&candidate).saturating_sub(bytes(&current)) <= 768
+                && physically_fits(&candidate)
+            {
+                window = previous;
+            }
+        }
         self.render_measured(window, sections)
     }
 
@@ -1349,6 +1370,12 @@ fn prepare_local_prompt(
     let history_target = projected_history.as_ref().map(|_| context_window::HISTORY_TARGET_CONTEXT);
     let history = projected_history.as_ref().or(history);
     let objective_budget = history.is_some_and(|h| h.objective_budget);
+    let physically_fits = |candidate: &[(String, String)]| {
+        render_local_prompt(model, template, candidate).is_ok_and(|prompt| {
+            let tokens = model.vocab().tokenize(prompt.as_bytes(), false, true).len() + 1;
+            context_for_request(tokens, output_tokens, model.n_ctx_train(), profile, memory_budget).is_ok()
+        })
+    };
     let fits = |candidate: &[(String, String)]| {
         render_local_prompt(model, template, candidate).is_ok_and(|prompt| {
             let tokens = model.vocab().tokenize(prompt.as_bytes(), false, true).len() + 1;
@@ -1357,7 +1384,7 @@ fn prepare_local_prompt(
             context_window::within_history_target(context, history_target)
         })
     };
-    let mut fitted = history.map(|history| history.fit_measured(fits, sections.as_deref_mut()));
+    let mut fitted = history.map(|history| history.fit_measured(fits, physically_fits, sections.as_deref_mut()));
     let mut messages = fitted.as_deref().unwrap_or(messages);
     // Measure the selected prompt once. Reuse this count for the projection gate.
     let mut base_prompt = render_local_prompt(model, template, messages)?;
@@ -1369,7 +1396,7 @@ fn prepare_local_prompt(
         if let Some(section_counts) = sections.as_deref_mut() {
             *section_counts = metrics::Sections::default();
         }
-        fitted = Some(projected.fit_measured(fits, sections.as_deref_mut()));
+        fitted = Some(projected.fit_measured(fits, physically_fits, sections.as_deref_mut()));
         messages = fitted.as_deref().unwrap();
         base_prompt = render_local_prompt(model, template, messages)?;
         let tokens = model.vocab().tokenize(base_prompt.as_bytes(), false, true).len() + 1;

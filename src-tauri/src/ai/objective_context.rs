@@ -1,4 +1,8 @@
 //! Provider-independent projection of the current objective context.
+// @story foundation:UserStory_1798410400966
+// @ac foundation:AcceptanceCriterion_1798410424443
+// @ac foundation:AcceptanceCriterion_1798410424422
+// @ac foundation:AcceptanceCriterion_1798410424463
 use super::{
     providers::{ContentBlock, MessageContent},
     ChatMessage, GenerateRequest,
@@ -279,31 +283,21 @@ pub(crate) fn prepare(
         .tool_result_refs
         .push((SCOPE_REF.into(), digest));
 
-    // Remove complete old turns in one pass. Preserve a recent turn for
-    // continuations, and retain any summary rather than splitting its scope.
-    let starts: Vec<usize> = request
-        .messages
-        .iter()
-        .enumerate()
-        .filter_map(|(i, m)| is_request(m).then_some(i))
-        .collect();
+    // Remove complete old turns in one pass. Keep a small prior turn only
+    // when the mandatory current context already exceeds the soft target.
+    let starts: Vec<usize> = request.messages.iter().enumerate()
+        .filter_map(|(i, m)| is_request(m).then_some(i)).collect();
     let mut projected = estimate(request);
     let mut end = starts.first().copied().unwrap_or(0);
-    for pair in starts.windows(2).take(starts.len().saturating_sub(2)) {
-        if projected <= INPUT_TARGET {
-            break;
-        }
-        if request.messages[pair[0]..pair[1]]
-            .iter()
-            .any(|m| m.is_context_summary)
-        {
-            break;
-        }
+    for pair in starts.windows(2) {
+        if projected <= INPUT_TARGET { break; }
+        if request.messages[pair[0]..pair[1]].iter().any(|m| m.is_context_summary) { break; }
         let removed = serde_json::to_vec(&message_view(&request.messages[pair[0]..pair[1]]))
             .map_or(usize::MAX, |bytes| bytes.len());
-        projected = projected
-            .saturating_sub(removed / 3)
-            .saturating_sub(32 * (pair[1] - pair[0]));
+        let cost = removed / 3 + 32 * (pair[1] - pair[0]);
+        let last_previous = pair[1] == *starts.last().unwrap_or(&0);
+        if last_previous && cost <= 256 && projected.saturating_sub(cost) > INPUT_TARGET { break; }
+        projected = projected.saturating_sub(cost);
         end = pair[1];
     }
     if let Some(&start) = starts.first() {

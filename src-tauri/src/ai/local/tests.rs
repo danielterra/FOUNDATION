@@ -1759,3 +1759,63 @@ fn objective_local_sequence() {
         serde_json::to_string(&history.render(context_window::Window { start: 0, summary: false })).unwrap()
     });
 }
+
+#[test]
+fn objective_window_drops_oversized_previous_turn_but_keeps_current_tool_chain() {
+    let mut request = GenerateRequest {
+        messages: vec![
+            ChatMessage::text("user", "oversized-history ".repeat(10_000)),
+            ChatMessage::text("assistant", "previous answer"),
+            ChatMessage::text("user", "current question"),
+            ChatMessage::with_blocks("assistant", vec![ContentBlock::ToolUse {
+                id: "call-1".into(), name: "read".into(), input: serde_json::json!({})
+            }]),
+            ChatMessage::with_blocks("user", vec![ContentBlock::ToolResult {
+                tool_use_id: "call-1".into(), content: "fresh result".into(), is_error: None
+            }]),
+        ],
+        max_tokens: Some(2048), temperature: None, system: Some("rules".into()),
+        blackboard_context: None, tools: None, supports_web_tools: false,
+        thinking: None, tool_choice: None,
+    };
+    crate::ai::objective_context::prepare(&mut request, &["A".into()], "A active", "agent").unwrap();
+    // Test the local selector independently of the common projection.
+    let mut messages = vec![
+        ChatMessage::text("user", "oversized-history ".repeat(10_000)),
+        ChatMessage::text("assistant", "previous answer"),
+    ];
+    messages.extend(request.messages);
+    let history = LocalHistory::new(request.system, "tools", &messages);
+    let rendered = history.fit(|turns| turns.iter().map(|(_, text)| text.len()).sum::<usize>() < 2000);
+    let text = rendered.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(!text.contains("oversized-history"));
+    for required in ["current question", "call:read", "fresh result", "Current active objectives"] {
+        assert!(text.contains(required), "missing {required}");
+    }
+}
+
+#[test]
+fn objective_common_projection_drops_oversized_previous_turn() {
+    let mut request = GenerateRequest {
+        messages: vec![
+            ChatMessage::text("user", "oversized-history ".repeat(10_000)),
+            ChatMessage::text("assistant", "previous answer"),
+            ChatMessage::text("user", "current question"),
+            ChatMessage::with_blocks("assistant", vec![ContentBlock::ToolUse {
+                id: "call-1".into(), name: "read".into(), input: serde_json::json!({})
+            }]),
+            ChatMessage::with_blocks("user", vec![ContentBlock::ToolResult {
+                tool_use_id: "call-1".into(), content: "fresh result".into(), is_error: None
+            }]),
+        ],
+        max_tokens: Some(2048), temperature: None, system: Some("rules".into()),
+        blackboard_context: None, tools: None, supports_web_tools: false,
+        thinking: None, tool_choice: None,
+    };
+    crate::ai::objective_context::prepare(&mut request, &["A".into()], "A active", "agent").unwrap();
+    let text = serde_json::to_string(&request.messages.iter().map(|m| &m.content).collect::<Vec<_>>()).unwrap();
+    assert!(!text.contains("oversized-history"));
+    for required in ["current question", "call-1", "fresh result", "Current active objectives"] {
+        assert!(text.contains(required), "missing {required}");
+    }
+}
