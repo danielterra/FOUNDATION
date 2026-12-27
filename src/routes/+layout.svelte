@@ -689,7 +689,7 @@
 <GlobalModal />
 
 {#if whatsappActivity || recalcToast || automationUpdates.length > 0 || retentionRunning || startupToast || taskNotifications.length > 0 || widgetOperationErrors.length > 0 || sourceSyncs.length > 0 || $activityPanelOpen}
-  <aside class="toast-stack" class:activity-hidden={!$activityPanelOpen} aria-label="Atividades" inert={!$activityPanelOpen}>
+  <aside class="toast-stack hud-corners" class:activity-hidden={!$activityPanelOpen} aria-label="Atividades" inert={!$activityPanelOpen}>
     <div class="activity-panel-heading">
       <strong>Atividades</strong>
       <Button variant="ghost" size="icon" aria-label="Fechar atividades" onclick={() => activityPanelOpen.set(false)}>
@@ -708,7 +708,7 @@
       {@const error = updateError(update)}
       {@const activeRun = update.runs.find(run => run.status === 'running')}
       <section
-        class="automation-toast"
+        class="automation-toast hud-corners"
         class:failed={status === 'failed'}
         class:cancelled={status === 'cancelled'}
         class:done={status === 'completed'}
@@ -764,7 +764,7 @@
 {#if recalcToast}
   {@const recalc = recalcToast}
       <section
-        class="automation-toast"
+        class="automation-toast hud-corners"
         class:running={recalc.status === 'running'}
         class:done={recalc.status === 'completed'}
         class:failed={recalc.status === 'failed'}
@@ -810,7 +810,7 @@
       </section>
 {/if}
     {#if retentionRunning}
-      <div class="system-toast">
+      <div class="system-toast hud-corners">
         <span class="material-symbols-outlined toast-icon">cleaning_services</span>
         <span>Aplicando política de retenção…</span>
       </div>
@@ -821,7 +821,7 @@
       && recalcToast?.startupBatchId
       && recalcToast?.status === 'running')}
       <section
-        class="automation-toast"
+        class="automation-toast hud-corners"
         class:running={startupMaintenanceStatus?.phase === 'running' || startupMaintenanceStatus?.stage === 'recalculation_scheduled'}
         class:failed={startupMaintenanceStatus?.phase === 'failed'}
         role={startupMaintenanceStatus?.phase === 'failed' ? 'alert' : 'status'}
@@ -849,7 +849,7 @@
     {/if}
 
     {#each taskNotifications as notif (notif.id)}
-      <div class="automation-toast done task-toast">
+      <div class="automation-toast hud-corners done task-toast">
         <span class="material-symbols-outlined toast-icon">task_alt</span>
         <div class="toast-body">
           <span class="toast-label"><strong>{notif.label}</strong> concluída</span>
@@ -867,7 +867,7 @@
     {/each}
 
     {#each widgetOperationErrors as error (error.id)}
-      <section class="automation-toast failed" role="alert" aria-live="assertive" aria-atomic="true">
+      <section class="automation-toast hud-corners failed" role="alert" aria-live="assertive" aria-atomic="true">
         <span class="material-symbols-outlined toast-icon">error</span>
         <div class="toast-body">
           <span class="toast-label">{error.title}</span>
@@ -880,7 +880,7 @@
     {/each}
 
     {#each sourceSyncs as sync (sync.dataSourceIri)}
-      <div class="automation-toast" class:failed={sync.status === 'error'} class:done={sync.status === 'done'} class:running={sync.status === 'running'}>
+      <div class="automation-toast hud-corners" class:failed={sync.status === 'error'} class:done={sync.status === 'done'} class:running={sync.status === 'running'}>
         {#if sync.status === 'running'}
           <div class="toast-thinking"><ThinkingDots /></div>
         {:else}
@@ -938,7 +938,7 @@
     padding: var(--space-1);
     z-index: var(--z-toast);
     background: var(--color-surface-1);
-    border: 1px solid var(--color-hud-line-subtle);
+    --corner-frame-color: var(--color-hud-line-subtle);
   }
 
   .app-shell.activity-open { padding-right: min(var(--size-toast-max-width), 45vw); box-sizing: border-box; }
@@ -949,7 +949,7 @@
   .automation-toast {
     position: relative;
     background: var(--color-toast-surface);
-    border-top: var(--size-toast-edge) solid var(--color-toast-edge);
+    --corner-frame-color: var(--color-toast-edge);
     color: var(--text-body);
     padding: var(--space-3) var(--space-4);
     display: flex;
@@ -974,19 +974,19 @@
   }
 
   .automation-toast.running {
-    border-top-color: var(--color-toast-running);
+    --corner-frame-color: var(--color-toast-running);
   }
 
   .automation-toast.failed {
-    border-top-color: var(--color-toast-error);
+    --corner-frame-color: var(--color-toast-error);
   }
 
   .automation-toast.cancelled {
-    border-top-color: var(--color-warning);
+    --corner-frame-color: var(--color-warning);
   }
 
   .automation-toast.done {
-    border-top-color: var(--color-toast-complete);
+    --corner-frame-color: var(--color-toast-complete);
   }
 
   .toast-icon {
@@ -1090,7 +1090,7 @@
 
   .system-toast {
     background: var(--color-toast-surface);
-    border-top: var(--size-toast-edge) solid var(--color-toast-edge);
+    --corner-frame-color: var(--color-toast-edge);
     color: var(--text-body);
     padding: var(--space-2) var(--space-4);
     display: flex;

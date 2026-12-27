@@ -15,7 +15,7 @@
   const whatsappIcon = `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#${siWhatsapp.hex}" d="${siWhatsapp.path}"/></svg>`)}`;
 </script>
 
-<section class="background-activity-toast" role="status" aria-live="polite" aria-atomic="true">
+<section class="background-activity-toast hud-corners" role="status" aria-live="polite" aria-atomic="true">
   <div class="activity-indicator" aria-hidden="true"><ThinkingDots /></div>
   <img class="activity-brand" src={whatsappIcon} alt="" />
   <div class="activity-copy">
@@ -34,7 +34,7 @@
     padding: var(--space-3) var(--space-4);
     color: var(--text-body);
     background: var(--color-toast-surface);
-    border-top: var(--size-toast-edge) solid var(--color-toast-running);
+    --corner-frame-color: var(--color-toast-running);
     backdrop-filter: blur(var(--blur-widget-surface));
     box-shadow: 0 var(--size-toast-shadow-y) var(--size-toast-shadow-blur) color-mix(in srgb, var(--color-black) 55%, transparent);
   }
