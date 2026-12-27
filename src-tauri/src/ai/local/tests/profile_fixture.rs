@@ -12,6 +12,16 @@ impl Drop for FixtureResident {
 #[test]
 #[ignore = "Opt-in E4B synthetic tool-loop benchmark; set V22_GEMMA_BENCH_MODEL"]
 fn nova_profile_fresh_class_reads() {
+    run_nova_profile_fresh_class_reads(false);
+}
+
+#[test]
+#[ignore = "Opt-in E4B objective-scoped tool-loop benchmark; set V22_GEMMA_BENCH_MODEL"]
+fn nova_objective_fresh_class_reads() {
+    run_nova_profile_fresh_class_reads(true);
+}
+
+fn run_nova_profile_fresh_class_reads(scoped: bool) {
     use std::collections::BTreeSet;
     let path = std::env::var("V22_GEMMA_BENCH_MODEL").expect("explicit model path required");
     let path = benchmark_model_path(std::path::Path::new(&path)).unwrap();
@@ -39,20 +49,40 @@ fn nova_profile_fresh_class_reads() {
     ))];
     let mut seen = BTreeSet::new();
     let mut resident = FixtureResident(None);
-    let session = SessionCacheKey {
-        profile: "/synthetic/profile-fixture.sqlite".into(),
-        agent_iri: "fixture:nova".into(),
-        conversation_iri: "fixture:profile-loop".into(),
-            focus: None,
-            policy: None,
-    };
     let mut final_text = None;
     for round in 0..3 {
-        let messages = build_turns(
-            "Responda em português brasileiro. Use resultados de ferramentas, sem inventar.",
-            &tools,
-            turns.clone(),
-        );
+        let system = "Responda em português brasileiro. Use resultados de ferramentas, sem inventar.";
+        let (messages, session) = if scoped {
+            let mut request = GenerateRequest {
+                messages: turns.iter().map(|(role, content)| match content {
+                    MessageContent::Text(text) => ChatMessage::text(*role, text.clone()),
+                    MessageContent::ContentBlocks(blocks) => ChatMessage::with_blocks(*role, blocks.clone()),
+                }).collect(),
+                max_tokens: Some(BENCH_OUTPUT_TOKENS), temperature: None,
+                system: Some(system.into()), blackboard_context: None, tools: Some(tools.clone()),
+                supports_web_tools: false, thinking: None, tool_choice: None,
+            };
+            crate::ai::objective_context::prepare(
+                &mut request, &["A".into(), "B".into()],
+                r#"[{"id":"A"},{"id":"B"},{"id":"C"}]"#, "fixture:nova",
+            ).unwrap();
+            let (policy, focus) = crate::ai::objective_context::cache_scope(&request.messages).unwrap();
+            let session = SessionCacheKey {
+                profile: "/synthetic/profile-fixture.sqlite".into(),
+                agent_iri: "fixture:nova".into(),
+                conversation_iri: "fixture:profile-loop".into(),
+                focus: Some(focus.into()), policy: Some(policy.into()),
+            };
+            let history = LocalHistory::new(request.system, &format_tools_for_prompt(&tools), &request.messages);
+            (history.render(context_window::Window { start: 0, summary: false }), session)
+        } else {
+            (build_turns(system, &tools, turns.clone()), SessionCacheKey {
+                profile: "/synthetic/profile-fixture.sqlite".into(),
+                agent_iri: "fixture:nova".into(),
+                conversation_iri: "fixture:profile-loop".into(),
+                focus: None, policy: None,
+            })
+        };
         let started = Instant::now();
         let mut raw = String::new();
         let mut stream = StreamProcessor::new();
