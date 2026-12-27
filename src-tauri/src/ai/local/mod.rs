@@ -1685,8 +1685,11 @@ where
             cache_context_capacity(required_ctx, model.n_ctx_train().min(LOCAL_CONTEXT_WINDOW), profile, budget)
         });
         let combined = parked.as_ref().map(|e| {
+            // Both contexts share the same model weights. Charge compute and
+            // KV buffers for each context, but the weights only once.
             profile.estimated_memory_bytes(active_capacity)
-                .saturating_add(profile.estimated_memory_bytes(e.context_tokens))
+                .saturating_add(profile.estimated_memory_bytes(e.context_tokens)
+                    .saturating_sub(profile.expected_size_bytes))
         });
         if combined.is_some_and(|bytes| budget.is_some_and(|limit| bytes > limit)) {
             *parked = None;

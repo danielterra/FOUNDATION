@@ -162,3 +162,50 @@ fn nova_profile_fresh_class_reads() {
             && !text.contains("<start_of_turn>")
     );
 }
+
+// This opt-in test does not use application data or a provider connection.
+#[test]
+#[ignore = "Opt-in E4B scoped-cache benchmark; set V22_GEMMA_BENCH_MODEL"]
+fn nova_objective_cache_returns_to_prior_scope() {
+    let path = std::env::var("V22_GEMMA_BENCH_MODEL").expect("explicit model path required");
+    let path = benchmark_model_path(std::path::Path::new(&path)).unwrap();
+    let mut resident = FixtureResident(None);
+    let mut prior_a_cached = false;
+    for round in 0..12 {
+        let focus = if round % 2 == 0 { "A" } else { "B" };
+        let label = if focus == "A" { "âmbar-731" } else { "cobalto-482" };
+        // C is global, and changes only in the dynamic tail.
+        let c_state = if round < 4 { "aguardando" } else { "concluído" };
+        let session = SessionCacheKey {
+            profile: "/synthetic/profile-fixture.sqlite".into(),
+            agent_iri: "fixture:nova".into(),
+            conversation_iri: "fixture:objective-cache".into(),
+            focus: Some(focus.into()),
+            policy: Some("fixture:policy".into()),
+        };
+        let messages = vec![
+            ("system".into(), "Responda em português usando somente o fato fornecido.".into()),
+            ("user".into(), format!("Fato do objetivo {focus}: o rótulo é {label}.\n[Objetivos ativos: A, B, C; C: {c_state}]\nQual é o rótulo do objetivo {focus}?")),
+        ];
+        let started = Instant::now();
+        let mut text = String::new();
+        let stats = run_inference_for_session(
+            &mut resident.0, &path, &messages, 128,
+            InferenceOptions { cache_key: Some(&session), deterministic: true, ..InferenceOptions::default() },
+            || false, |piece| { text.push_str(&piece); true },
+        ).unwrap();
+        let admitted = SESSION_KV_CACHE.lock().unwrap_or_else(|p| p.into_inner())
+            .as_ref().is_some_and(|entry| entry.key == session);
+        println!("OBJECTIVE_CACHE round={round} focus={focus} admitted={admitted} prompt={} reused={} new={} allocated={} elapsed_ms={} ttft_ms={:?}",
+            stats.prompt_tokens, stats.cached_prompt_tokens,
+            stats.prompt_tokens.saturating_sub(stats.cached_prompt_tokens),
+            stats.context_tokens, started.elapsed().as_millis(), stats.ttft.map(|t| t.as_millis()));
+        assert!(text.contains(label), "missing synthetic scoped value: {text}");
+        let other = if focus == "A" { "cobalto-482" } else { "âmbar-731" };
+        assert!(!text.contains(other), "cross-scope synthetic value");
+        if round >= 2 && admitted && (focus != "A" || prior_a_cached) {
+            assert!(stats.cached_prompt_tokens > 0, "resident scope did not reuse prefix");
+        }
+        if focus == "A" { prior_a_cached = admitted; }
+    }
+}
