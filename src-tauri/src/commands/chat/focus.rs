@@ -359,8 +359,10 @@ pub async fn bind_task_origin(
                 state.task_origins.insert(task, ids);
                 save(conn, &conversation, &state)
             })
+            .map(|()| String::new())
         })
         .await
+        .map(|_| ())
 }
 
 /// Update derived progress only for a task with a recorded origin. Never change objective status.
@@ -384,8 +386,10 @@ pub async fn record_task_status(
                 state.task_status.insert(task, status);
                 save(conn, &conversation, &state)
             })
+            .map(|()| String::new())
         })
         .await
+        .map(|_| ())
 }
 
 fn receipt_key(task: &str, run: i64) -> String {
@@ -471,8 +475,10 @@ pub async fn link_message(
                 }
                 save(conn, &conversation, &state)
             })
+            .map(|()| String::new())
         })
         .await
+        .map(|_| ())
 }
 
 #[tauri::command]
@@ -508,8 +514,10 @@ pub async fn chat__focus_update(
                 message_id,
                 objective_ids,
             )
+            .and_then(|state| serde_json::to_string(&state).map_err(|e| e.to_string()))
         })
         .await
+        .and_then(|json| serde_json::from_str(&json).map_err(|e| e.to_string()))
 }
 
 #[cfg(test)]
