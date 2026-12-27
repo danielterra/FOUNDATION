@@ -92,6 +92,21 @@ fn literal(value: &str) -> Object {
     }
 }
 
+fn retracted_type_is_incompatible(conn: &Connection, iri: &str) -> Result<bool, String> {
+    let Some(historical) = Individual::get_from_retracted(conn, iri).map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+    let historical_types = historical
+        .properties
+        .iter()
+        .filter(|(property, _)| property == "rdf:type")
+        .collect::<Vec<_>>();
+    Ok(!historical_types.is_empty()
+        && !historical_types
+            .iter()
+            .any(|(_, value)| value.as_iri() == Some(CLASS)))
+}
+
 fn load_shortcut(conn: &Connection, iri: &str, owner: &str) -> Result<WidgetShortcut, String> {
     if !owl::is_instance_of(conn, iri, CLASS) {
         return Err("Widget shortcut has an invalid type".into());
@@ -150,6 +165,9 @@ pub fn set_pinned(
                 Individual::retract(conn, &iri, ORIGIN).map_err(|e| e.to_string())?;
             }
             return Ok(None);
+        }
+        if !exists && retracted_type_is_incompatible(conn, &iri)? {
+            return Err("Widget shortcut has an invalid type".into());
         }
         if !Individual::exists(conn, owner).map_err(|e| e.to_string())?
             || !Individual::exists(conn, entity).map_err(|e| e.to_string())?
@@ -377,5 +395,22 @@ mod tests {
             .unwrap_err();
         assert_eq!(error, "Widget shortcut type does not support this entity");
         assert!(!Individual::exists(&conn, &invalid).unwrap());
+
+        let foreign_iri = shortcut_iri("test:historical-owner", entity, widget_type);
+        Individual::new(&foreign_iri)
+            .assert_without_icon(&mut conn, "foundation:Person", "Foreign record", "test")
+            .unwrap();
+        Individual::retract(&mut conn, &foreign_iri, "test").unwrap();
+        let error = set_pinned(
+            &mut conn,
+            "test:historical-owner",
+            entity,
+            widget_type,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(error, "Widget shortcut has an invalid type");
+        assert!(!Individual::exists(&conn, &foreign_iri).unwrap());
+        assert!(list(&conn, "test:historical-owner").unwrap().is_empty());
     }
 }
