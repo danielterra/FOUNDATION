@@ -350,3 +350,59 @@ pub(crate) fn assert_parity_payload(value: &impl serde::Serialize) {
     }
     assert!(!text.contains(SCOPE_REF));
 }
+
+// Exercise provider serializers with preselected histories. Routing and history
+// selection are tested separately by the coordinator after integration.
+#[cfg(test)]
+pub(crate) fn assert_objective_sequence(mut render: impl FnMut(GenerateRequest) -> String) {
+    use serde_json::json;
+    let cases: &[(&[&str], &str, &str, &[&str], &[&str])] = &[
+        (&["A"], "A-original", "C-old", &["A-original"], &["B-only", "A-delayed"]),
+        (&["B"], "B-only", "C-old", &["B-only"], &["A-original", "A-delayed"]),
+        (&["A"], "A-original", "C-new", &["A-original"], &["B-only", "A-delayed"]),
+        (&["A", "B"], "shared-AB A-original B-only", "C-new", &["shared-AB", "A-original", "B-only"], &["A-delayed"]),
+        (&["B", "A"], "shared-AB A-original B-only", "C-new", &["shared-AB", "A-original", "B-only"], &["A-delayed"]),
+        (&["A"], "A-corrected A-delayed", "C-new", &["A-corrected", "A-delayed"], &["A-original", "B-only"]),
+        (&["B"], "B-only", "C-new", &["B-only"], &["A-corrected", "A-delayed"]),
+    ];
+    let mut scopes = Vec::new();
+    let mut prefixes = Vec::new();
+    for (ids, history, c_state, expected, forbidden) in cases {
+        let mut request = GenerateRequest {
+            messages: vec![
+                ChatMessage::text("user", *history),
+                ChatMessage::with_blocks("assistant", vec![ContentBlock::ToolUse {
+                    id: "call-1".into(), name: "read".into(), input: json!({"id":"selected"})
+                }]),
+                ChatMessage::with_blocks("user", vec![ContentBlock::ToolResult {
+                    tool_use_id: "call-1".into(), content: "fresh result".into(), is_error: None
+                }]),
+            ],
+            max_tokens: Some(2048), temperature: None, system: Some("stable system".into()),
+            blackboard_context: None,
+            tools: Some(vec![crate::ai::providers::ToolDefinition {
+                name: "read".into(), description: "stable tool".into(), input_schema: json!({"type":"object"})
+            }]),
+            supports_web_tools: false, thinking: None, tool_choice: None,
+        };
+        let focus: Vec<String> = ids.iter().map(|s| (*s).to_owned()).collect();
+        let index = json!([{"id":"A"},{"id":"B"},{"id":"C","state":c_state}]).to_string();
+        prepare(&mut request, &focus, &index, "nova").unwrap();
+        let (policy, scope) = cache_scope(&request.messages).unwrap();
+        scopes.push((policy.to_owned(), scope.to_owned()));
+        let payload = render(request);
+        assert_eq!(payload.matches(INDEX_START.trim()).count(), 1);
+        assert!(!payload.contains(SCOPE_REF));
+        for value in *expected { assert!(payload.contains(value), "missing {value}"); }
+        for value in *forbidden { assert!(!payload.contains(value), "cross-scope {value}"); }
+        assert_eq!(payload.matches("shared-AB").count(), usize::from(ids.len() == 2));
+        assert!(payload.contains("fresh result"));
+        prefixes.push(payload.split(INDEX_START.trim()).next().unwrap().to_owned());
+    }
+    assert_eq!(scopes[0], scopes[2]); // C changes only the dynamic index.
+    assert_eq!(prefixes[0], prefixes[2]);
+    assert_eq!(scopes[3], scopes[4]); // A+B and B+A are the same scope.
+    assert_eq!(prefixes[3], prefixes[4]);
+    assert_eq!(scopes[1], scopes[6]); // Delayed A does not change B.
+    assert_eq!(prefixes[1], prefixes[6]);
+}

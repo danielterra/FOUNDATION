@@ -410,6 +410,17 @@ impl OpenAIResponsesProvider {
                 _ => {}
             }
         }
+        // OpenAI input_tokens includes cached tokens. Keep the existing
+        // accounting fields unchanged until the cost contract can represent
+        // inclusive input without charging cached tokens twice.
+        #[cfg(not(test))]
+        if let Some(usage) = response.get("usage").filter(|v| !v.is_null()) {
+            let cached = response_cached_tokens(usage);
+            crate::commands::log_backend("debug", &format!(
+                "[OPENAI RESPONSES] cached_input_tokens={}",
+                cached.map_or_else(|| "unavailable".to_string(), |n| n.to_string())
+            ));
+        }
         let usage = response
             .get("usage")
             .filter(|value| !value.is_null())
@@ -517,6 +528,12 @@ fn repair_missing_function_call_outputs(input: &mut Vec<Value>) -> Vec<String> {
     missing.into_iter().map(|(_, call_id)| call_id).collect()
 }
 
+// The documented count is a subset of input_tokens, not an additional
+// input total. Preserve the distinction between an absent field and zero.
+fn response_cached_tokens(usage: &Value) -> Option<u64> {
+    usage.get("input_tokens_details")?.get("cached_tokens")?.as_u64()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -525,6 +542,14 @@ mod tests {
     };
     use crate::ai::{ChatMessage, GenerateRequest};
     use serde_json::{json, Value};
+
+    #[test]
+    fn cached_input_count_distinguishes_missing_zero_and_nonzero() {
+        assert_eq!(super::response_cached_tokens(&json!({"input_tokens": 100})), None);
+        assert_eq!(super::response_cached_tokens(&json!({"input_tokens_details": {"cached_tokens": 0}})), Some(0));
+        assert_eq!(super::response_cached_tokens(&json!({"input_tokens": 100, "input_tokens_details": {"cached_tokens": 30}})), Some(30));
+        assert_eq!(super::response_cached_tokens(&json!({"input_tokens_details": {"cached_tokens": null}})), None);
+    }
 
     fn request() -> GenerateRequest {
         GenerateRequest {
@@ -926,6 +951,14 @@ mod tests {
 mod objective_provider_parity {
     use super::*;
     use crate::ai::objective_context::{assert_parity_payload, parity_fixture};
+
+    #[test]
+    fn responses_objective_sequence() {
+        let provider = OpenAIResponsesProvider::new("fixture".into(), "fixture".into(), 30);
+        crate::ai::objective_context::assert_objective_sequence(|request| {
+            serde_json::to_string(&provider.request_body(&request).unwrap()).unwrap()
+        });
+    }
 
     #[test]
     fn responses_preserves_objective_context_and_tool_pairs() {

@@ -1750,3 +1750,12 @@ fn objective_local_render_preserves_index_and_tool_pairs() {
     }
     assert!(!text.contains("__objective_context_scope_v1"));
 }
+
+#[test]
+fn objective_local_sequence() {
+    crate::ai::objective_context::assert_objective_sequence(|request| {
+        let tools = format_tools_for_prompt(request.tools.as_deref().unwrap_or(&[]));
+        let history = LocalHistory::new(request.system, &tools, &request.messages);
+        serde_json::to_string(&history.render(context_window::Window { start: 0, summary: false })).unwrap()
+    });
+}

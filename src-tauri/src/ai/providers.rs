@@ -1533,6 +1533,20 @@ mod objective_provider_parity {
     use crate::ai::objective_context::{assert_parity_payload, parity_fixture};
 
     #[test]
+    fn claude_objective_sequence() {
+        crate::ai::objective_context::assert_objective_sequence(|request| {
+            serde_json::to_string(&claude_messages(request.messages)).unwrap()
+        });
+    }
+
+    #[test]
+    fn openrouter_objective_sequence() {
+        crate::ai::objective_context::assert_objective_sequence(|request| {
+            serde_json::to_string(&build_openai_messages(request.system, request.blackboard_context, request.messages)).unwrap()
+        });
+    }
+
+    #[test]
     fn claude_and_openrouter_preserve_objective_context_and_tool_pairs() {
         let request = parity_fixture();
         let claude = claude_messages(request.messages.clone());
