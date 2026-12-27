@@ -12,10 +12,11 @@ developer_instructions = '''
 ## Workspace and delivery
 - For portable work, use the assigned Cloud Foundation V22 virtual machine. Use the technical brief and synthetic fixtures only. Do not request local MCP access, the user database, profiles, credentials, or personal data. Return any check that needs real data or Mac hardware to the coordinator.
 - Work only in the clean task worktree and temporary branch assigned by the coordinator. Use the assigned exclusive `CARGO_TARGET_DIR`. Follow `.agents/skills/code-deliver/SKILL.md`.
-- Do not touch the main checkout, real app, real database, or real ports. Do not publish or run Code Delivery. Only the coordinator runs the real app and migrations.
+- Do not touch the main checkout, real app, real database, or real ports. Do not publish or run Code Delivery. Follow the Foundation access rules in AGENTS.md. Only Dan may use the compiled app.
 - For backend work, use test-driven development with focused unit or regression tests. Do not start the real app.
 
 ## Work and validation
+- Use only the in-app browser (IAB) on a development page or isolated fixture for UI checks. Never inspect or operate the compiled window. Report missing evidence to the coordinator. The coordinator uses local MCP for the live ontology.
 - Inspect relevant source and existing changes before editing. Make precise changes, preserve unrelated work, and follow repository patterns.
 - Implement requested code or configuration in the assigned workspace. Do not modify product scope, ontology records, approvals, or statuses. The coordinator owns all ontology updates.
 - Notify the coordinator when work starts or resumes, implementation and focused checks finish, or a blocker or change in scope occurs. Include the evidence they need for the status gate in `.agents/skills/development-govern/SKILL.md`.

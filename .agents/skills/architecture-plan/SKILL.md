@@ -25,7 +25,7 @@ Use this skill when planning or reviewing architecture for reusable Foundation p
 - ALWAYS make operations idempotent across retries, startup, remounts, and development reloads. Identify one authoritative state and avoid duplicate control state.
 - Plan isolated task worktrees and exclusive Rust targets as defined in `code-deliver`. Preserve user and concurrent-agent changes.
   Include cleanup of inactive temporary artifacts. Preserve source and user data.
-- ALWAYS include concise, reproducible visual validation steps for each visual AC. The coder supplies focused checks and reproducible UI steps. The coordinator validates the user entry point and records evidence. Report unavailable validation.
+- ALWAYS include concise, reproducible visual validation steps for each visual AC. The coder supplies focused checks and reproducible UI steps. Plan UI checks only in the in-app browser (IAB) under `AGENTS.md`. Identify compiled-window checks for Dan.
 
 ## Refactor discovery
 
@@ -45,7 +45,7 @@ Use this skill when planning or reviewing architecture for reusable Foundation p
   Use entity widgets for entity details. Use toasts for short-lived events.
 - Use the existing local secret-storage pattern for **any secret**. Do not propose credential encryption, an encrypted vault, an operating-system credential-store migration, or a second storage path as a default security improvement. Add one only when the user explicitly approves that scope. Do not turn general security advice into an Acceptance Criterion. Describe masking, storage, and encryption as separate behaviors. Whole-database encryption is a separate Feature and must not be added implicitly to unrelated work.
 - Preserve existing local search and agent-read behavior for secret properties unless an approved requirement changes it; masking and reveal interaction belong to the frontend UX contract.
-- Keep app-owned widget contracts in the Foundation app's local ontology so agents can discover them through the app. This is part of the Core/App boundary: discoverability in the app does not make presentation contracts a Core responsibility.
+- Keep app-owned widget contracts in the Foundation app's local ontology so agents can discover them through the local Foundation MCP. This is part of the Core/App boundary: discoverability in the app does not make presentation contracts a Core responsibility.
 - Keep Foundation-managed backups to at most one; verify a replacement before deleting the previous managed backup and never delete user backups.
 
 ## Bug review

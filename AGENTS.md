@@ -7,7 +7,7 @@
 - Codex owns software architecture, repository inspection, implementation, and independent technical validation.
 - Codex must report missing or conflicting product scope to NOVA or the user. Codex must not silently redefine product scope.
 - Iaia coordinates with the local engineering coordinator, GPT-6.2 Sol with medium reasoning. The coordinator runs on the Mac and owns engineering planning, dispatch, independent review, quality assurance, integration, Code Delivery, and development communications. Use this coordinator for the daily 23:00 bug routine in America/Sao_Paulo. Assign portable development and tests to GPT-6 Luna in Cloud Foundation V22. Follow the readiness checks in Code Delivery.
-- Follow `.agents/skills/code-deliver/SKILL.md` for the canonical worktree, integration, and cleanup procedure. Only the coordinator integrates, runs Code Delivery, and operates the real app and data migrations.
+- Follow `.agents/skills/code-deliver/SKILL.md` for the canonical worktree, integration, and cleanup procedure. Only the coordinator integrates, runs Code Delivery, and manages authorized updates and migrations.
 - A `coder` must work within the assigned scope. It must report blockers and results to the primary agent.
 - Keep task-specific procedures in self-contained skills.
 - Write technical documentation in English.
@@ -16,6 +16,11 @@
 - For complex decisions, save the draft in the ontology and set its review status. Show and verify the actual records on the default Foundation blackboard. Reuse widgets. Keep chat short. Apply edits to the same records. Remove a rejected draft only on request.
 - Name skills with the `entity-action` pattern.
 - Do not use project memory files (`memory/`, `MEMORY.md`); durable knowledge belongs in this file only when it is generic, otherwise in the relevant skill.
+
+## Foundation access for all agents
+- Only Dan may use the compiled Foundation app. Never open, inspect, capture, control, or test its window. This includes a managed development build. Do not select the app by name or bundle ID. A lookup can launch another instance.
+- For user interface (UI) checks, use only the in-app browser (IAB) with a development page or an isolated fixture. If IAB cannot verify a behavior, record the gap. Leave checks that require the compiled window pending for Dan.
+- Access the live ontology only through the local Foundation Model Context Protocol (MCP) service. The coordinator may check service health through MCP and local logs. An authorized managed install, update, or restart for Dan does not permit window access.
 
 ## Change and delivery safety
 - Make precise changes within the requested scope and preserve unrelated user work.

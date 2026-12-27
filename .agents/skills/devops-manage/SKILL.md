@@ -13,7 +13,7 @@ For product changes, follow `.agents/skills/development-govern/SKILL.md` for Fea
 - ALWAYS choose the shortest practical path that preserves required checks for this local, single-user app. Reuse existing builds and test binaries when they still apply. Present the fastest viable option first when offering choices.
 - Use the task worktree and integration procedure in `.agents/skills/code-deliver/SKILL.md`. Preserve source, user data, and concurrent changes.
 - The local engineering coordinator manages builds for each active delivery. Use exclusive task Rust targets and limit concurrency by RAM and CPU. Batch edits before compilation, inspect the managed rebuild and active Cargo jobs, then sequence the necessary build and tests to avoid lock contention and redundant recompilation. Let independent, non-conflicting work proceed; rerun checks only when relevant changes invalidate their evidence. Record real failures and preserve required validation.
-- For visual Acceptance Criteria, the coder supplies reproducible steps. The coordinator validates through the user entry point and records any unavailable checks.
+- For visual Acceptance Criteria, the coder supplies reproducible steps. The coordinator uses only the in-app browser (IAB) for UI checks in development or an isolated fixture. Follow `AGENTS.md`.
 - ALWAYS let Codex manage `foundation-dev` through PM2 and `.agents/skills/server-start`, `server-stop`, or `server-restart`; NEVER launch `npm run tauri dev` directly or run `pm2 restart`.
 - ALWAYS inspect recent logs and process state before restarting; restart only when evidence shows the server is failed, stuck, or unable to serve local app/MCP work.
 - ALWAYS kill processes only through managed skills and targeted orphan cleanup of `FOUNDATION.exe`; NEVER kill unrelated node or cargo processes.
@@ -25,7 +25,7 @@ For product changes, follow `.agents/skills/development-govern/SKILL.md` for Fea
 - Rust changes can restart the Tauri backend and interrupt Foundation MCP.
 - Inspect the logs. Wait 1–3 minutes from rebuild start before retrying MCP.
 - Avoid frequent polling. Do not restart a healthy app for this expected interruption.
-- ALWAYS start the desktop app maximized to the available display bounds.
+- Only Dan may use the compiled window. After an authorized managed update or restart, check logs and local MCP without opening, inspecting, or changing the window.
 
 ## Release and delivery
 

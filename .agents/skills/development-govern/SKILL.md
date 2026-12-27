@@ -48,7 +48,8 @@ NOVA owns product discovery, product scope, and UX planning. Codex owns software
 - Set an AC to Completed only after observed validation. Use Rejected for a confirmed failure and Blocked for an external blocker. Set a User Story to Completed only when all in-scope ACs pass.
 - Read back the Feature, affected stories, all linked ACs, and evidence before handoff. Report partial or inconsistent writes.
 - Validate the main user-visible outcome with a focused smoke check or targeted test. Add depth for data integrity, security, migration, persistence, and observed failures.
-- For UI work, the coordinator checks the main visual AC through the real user entry point. The coder supplies focused checks and reproducible steps. Follow the ownership rules in `code-deliver`.
+- Apply the Foundation access rules in `AGENTS.md` to every assignment and handoff. Use only the in-app browser (IAB) for UI checks in development or an isolated fixture. Use only local Foundation MCP for the live ontology.
+- The coder supplies reproducible steps. The coordinator records the IAB result and any simulated dependencies. Keep a compiled-window check in QA for Dan. Record the exact action and expected result. Never use a fixture pass as evidence of that check.
 - After validation, use `code-deliver` for an approved Bug or User Story package. Merges into `main`, pull-request merges, and deployment require an explicit user command.
 
 ## Refactors and defects

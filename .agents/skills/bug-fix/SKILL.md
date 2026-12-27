@@ -20,7 +20,7 @@ Bug identified → evidence → approved scope → implementation/checks → cod
 3. Check the approved Feature records and affected User Story ACs. If the current plan covers the correction, use it as-is. The primary agent prepares and obtains approval for any material scope or contract changes before marking the Bug Ready for Development.
 4. Apply the status gate in `.agents/skills/development-govern/SKILL.md` at start and as work changes phase. Assign the complete in-scope fix once to a coder. For portable work, use Luna in Cloud Foundation V22 as specified in `code-deliver`.
 5. The primary agent reviews the diff and focused evidence, then invokes `$code-deliver` for the reviewed package under its standing authorization. Do not wait for runtime QA before delivery when QA requires the integrated build. Record the delivered revision and keep the Bug open until validation passes.
-6. The primary agent checks the symptom and expected behavior through the user's normal entry point or an authorized integrated environment. Record the observed result on each affected AC and apply the status gate to the outcome.
+6. The primary agent checks the symptom and expected behavior. For UI checks, use only the in-app browser (IAB) under `AGENTS.md`. Record the observed result on each affected AC and apply the status gate to the outcome.
 7. Never call a Bug “resolved,” “fixed,” or “done” based only on a local patch, passing unit tests, or a successful code-deliver. Report the exact stage instead: implementation checked, delivered, runtime validation pending, or validated and closed.
 
 ## Rules

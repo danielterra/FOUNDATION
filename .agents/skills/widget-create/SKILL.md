@@ -16,6 +16,6 @@ description: "Create a configured semantic widget in an application's ontology, 
 2. Inspect the target entity/class and the semantic catalog. Bind only ontology properties or supported native query/aggregation sources. The widget presents supplied values; it does not become a separate data-processing layer.
 3. If a semantic type is missing, first confirm that it is reusable presentation behavior. Only then route that renderer through CORE planning and implementation.
 4. Create or update the tenant's ontology configuration through Foundation MCP, using supported semantic component contracts and a live entity IRI. Keep `WidgetType.widgetUsageNote` concise: purpose first, then how to open it.
-5. Read back the exact records and verify the widget through the integrated browser when UI validation is needed.
+5. Read back the exact records and use only the in-app browser (IAB) for widget UI checks under `AGENTS.md`.
 
 Do not add a component dispatch branch to `WidgetManager.svelte` for a semantic widget. Dedicated Svelte widgets are reserved for an approved reusable CORE renderer that cannot be expressed by the semantic catalog.

@@ -13,7 +13,7 @@ Inspect the branch, upstream, `git status --short`, and `git diff --stat HEAD`. 
 
 ## Route work from the Mac
 
-- The coordinator stays on the Mac. Read and update product records only through the local Foundation MCP. Keep the real app, migrations, private data, and hardware-specific checks on the Mac under the coordinator.
+- The coordinator stays on the Mac. Read and update product records only through the local Foundation MCP. Include the Foundation access rules from `AGENTS.md` in each dispatch. Keep migrations, private data, and hardware-specific checks on the Mac.
 - Verify private publication and a successful smoke test before dispatch. Until then, queue new portable tasks. Existing local deliveries may finish. On each fresh virtual machine, activate the pinned setup and verify the baseline revisions, Rust, Node, the native smoke check, and a short synthetic test. Fetch the latest V22 branch and the exact Core revision from the Desktop lockfile before creating the task branch. Do not use the setup baseline as the delivery base.
 - Give Luna a separate Cloud virtual machine and task branch for each portable implementation, heavy build, or synthetic test. Send only the minimum technical brief, the verified version revision, synthetic cases, and required checks. Exclude database copies, MCP exports, credentials, user profiles, personal data, and private logs.
 - If a Cloud assignment cannot start or its approved worktree is read-only, keep the task queued while the coordinator resolves provisioning. Run new portable implementations and Linux tests only with Luna in a writable Cloud VM. The coordinator continues integration and hardware-specific validation on the Mac for work already delivered.
@@ -53,8 +53,9 @@ The coordinator creates a clean worktree and temporary branch per task from the 
 ## Integrate one task at a time
 
 - The coordinator checks scope, task evidence, and uncommitted or unintegrated work. Update the version base from the verified remote. Rebase the task branch in its worktree onto the current version branch. Resolve conflicts without discarding user work; stop for a material conflict.
-- Revalidate checks affected by the rebase. Only the coordinator may run the real app or migrations. Validate the user entry point when the change affects it. Record the exact approved SHA.
+- Revalidate checks affected by the rebase. Use only the in-app browser (IAB) for UI checks on a development page or isolated fixture. Leave compiled-window checks in QA for Dan. Record the exact approved SHA.
 - Deliver only that SHA to the version branch by fast-forward or an appropriate merge. Never force-push the version branch. Verify the remote result and return the main checkout to a clean version branch without overwriting existing work. If it is dirty, preserve the work and report the blocker.
+- Only the coordinator may perform authorized managed updates, restarts, and migrations for Dan. Verify startup through local logs and MCP. Never open, inspect, or interact with the compiled window. Do not start a second instance for QA.
 
 ## Review and correct
 

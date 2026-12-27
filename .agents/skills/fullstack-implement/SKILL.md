@@ -37,7 +37,7 @@ Execute approved Foundation User Stories, Bugs, and `SoftwareRefactoring` slices
 - After implementation and required checks, set the AC to `foundation:Status_1796152263613` (Implementado). Record evidence and read back this change too.
 - Behavior-preserving `SoftwareRefactoring` work uses its own lifecycle. Leave product story and AC statuses unchanged. Do not set parent or final outcome statuses.
 - Coordinate builds with the coordinator using the exclusive task target in `code-deliver`. Batch edits and use `cargo check` or build as appropriate, `npm run check` for frontend, and focused meaningful tests. Follow the referenced technical guides for conditions.
-- The coder provides UI validation steps and focused check results. The coordinator validates the main user outcome through the user entry point and reports unavailable checks.
+- The coder provides UI validation steps and focused check results. The coordinator verifies UI behavior only in the in-app browser (IAB) under `AGENTS.md` and reports unavailable checks.
 - Implement the assigned requirements together and return one coherent handoff. Report the changed production paths by repository, affected plan IRIs, delivered signatures or removals, story and AC IRIs, checks, visual observations, remaining limitations, and reproducible validation steps directly to the primary agent. The primary agent reconciles delivery with the structured Feature records and source inventory, and owns final outcomes.
 
 ## Source traceability
