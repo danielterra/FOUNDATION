@@ -199,7 +199,9 @@ pub async fn chat__send_and_reply(
         let conversation = conversation_id.clone();
         move |conn| focus::load(conn, &conversation)
     }).await?;
-    let selected_focus = focus_state.select(&content, focus_ids.as_deref())?;
+    let (selected_focus, new_objective) =
+        focus_state.plan_user_focus(&content, focus_ids.as_deref())?;
+    let scoped = !focus_state.objectives.is_empty() || focus_ids.is_some() || new_objective.is_some();
 
     if latitude.is_some() || longitude.is_some() {
         super::log_backend(
@@ -308,7 +310,15 @@ pub async fn chat__send_and_reply(
     } else {
         create_user_message(&executor, &conversation_id, &content).await?
     };
-    focus::link_message(&executor, &conversation_id, &user_msg_iri, &selected_focus, true).await?;
+    focus::link_message(
+        &executor,
+        &conversation_id,
+        &user_msg_iri,
+        &selected_focus,
+        true,
+        new_objective,
+    )
+    .await?;
     super::log_backend(
         "info",
         &format!("[CHAT] Created user message: {}", user_msg_iri),
@@ -370,7 +380,6 @@ pub async fn chat__send_and_reply(
     )
     .ok();
 
-    let scoped = !focus_state.objectives.is_empty() || focus_ids.is_some();
     let subconscious_entities = if scoped || subconscious::is_plain_continuation(&content) {
         Vec::new()
     } else {
@@ -429,11 +438,7 @@ pub async fn chat__send_and_reply(
     };
 
     let first_turn_ctx = engine::FirstTurnContext {
-        focus_ids: if focus_state.objectives.is_empty() && focus_ids.is_none() {
-            None
-        } else {
-            Some(selected_focus)
-        },
+        focus_ids: scoped.then_some(selected_focus),
         camera_images,
         attachment_binaries,
         files_needing_summary,

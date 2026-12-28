@@ -43,6 +43,26 @@ fn contains_name(text: &str, name: &str) -> bool {
     })
 }
 
+fn explicit_new_topic(text: &str) -> Option<&str> {
+    let text = text.trim_start();
+    let lower = text.to_lowercase();
+    let is_separator = |c: char| c.is_whitespace() || "….,:;!?—–-".contains(c);
+    for cue in [
+        "mudando de assunto",
+        "mudando o assunto",
+        "novo assunto",
+        "changing the subject",
+        "switching topics",
+        "new topic",
+    ] {
+        if lower.strip_prefix(cue).is_some_and(|tail| tail.starts_with(is_separator)) {
+            let topic = text.get(cue.len()..)?.trim_start_matches(is_separator).trim_end();
+            return (!topic.is_empty()).then_some(topic);
+        }
+    }
+    None
+}
+
 fn normalize_ids(ids: &[String]) -> Vec<String> {
     ids.iter()
         .cloned()
@@ -90,6 +110,28 @@ impl FocusState {
         }
         // An unrecognized request is standalone. Do not silently mix unrelated work.
         Ok(Vec::new())
+    }
+
+    // @ac foundation:AcceptanceCriterion_1798424593715
+    pub fn plan_user_focus(
+        &self,
+        text: &str,
+        explicit: Option<&[String]>,
+    ) -> Result<(Vec<String>, Option<FocusObjective>), String> {
+        let selected = self.select(text, explicit)?;
+        if explicit.is_some() || !selected.is_empty() {
+            return Ok((selected, None));
+        }
+        let Some(topic) = explicit_new_topic(text) else {
+            return Ok((selected, None));
+        };
+        let objective = FocusObjective {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: topic.lines().next().unwrap_or(topic).chars().take(96).collect(),
+            summary: topic.chars().take(240).collect(),
+            status: "active".into(),
+        };
+        Ok((vec![objective.id.clone()], Some(objective)))
     }
 
     pub fn index_text(&self) -> String {
@@ -441,41 +483,58 @@ pub fn record_receipt(
     save(conn, conversation, &state)
 }
 
+// @ac foundation:AcceptanceCriterion_1798424593792
+fn store_message_link(
+    conn: &mut Connection,
+    conversation: &str,
+    message: &str,
+    ids: &[String],
+    set_focus: bool,
+    new_objective: Option<FocusObjective>,
+) -> Result<(), String> {
+    let mut state = load(conn, conversation)?;
+    let belongs = crate::owl::get_iri_property(conn, message, "foundation:partOfConversation")
+        .map_err(|e| e.to_string())?
+        .as_deref()
+        == Some(conversation);
+    if !belongs {
+        return Err("Message does not belong to this conversation".into());
+    }
+    if let Some(objective) = new_objective {
+        if !state.objectives.iter().any(|o| o.id == objective.id) {
+            state.objectives.push(objective);
+        }
+    }
+    let ids = normalize_ids(ids);
+    if ids
+        .iter()
+        .any(|id| !state.objectives.iter().any(|o| &o.id == id))
+    {
+        return Err("Unknown objective".into());
+    }
+    if state.objectives.is_empty() && ids.is_empty() {
+        return Ok(());
+    }
+    state.links.insert(message.to_owned(), ids.clone());
+    if set_focus {
+        state.last_focus = ids;
+    }
+    save(conn, conversation, &state)
+}
+
 pub async fn link_message(
     executor: &DbExecutor,
     conversation: &str,
     message: &str,
     ids: &[String],
     set_focus: bool,
+    new_objective: Option<FocusObjective>,
 ) -> Result<(), String> {
     let (conversation, message, ids) = (conversation.to_owned(), message.to_owned(), ids.to_vec());
     executor
         .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             crate::owl::with_transaction(conn, |conn| {
-                let mut state = load(conn, &conversation)?;
-                let ids = normalize_ids(&ids);
-                if ids
-                    .iter()
-                    .any(|id| !state.objectives.iter().any(|o| &o.id == id))
-                {
-                    return Err("Unknown objective".into());
-                }
-                let belongs =
-                    crate::owl::get_iri_property(conn, &message, "foundation:partOfConversation")
-                        .map_err(|e| e.to_string())?
-                        .as_deref()
-                        == Some(conversation.as_str());
-                if !belongs {
-                    return Err("Message does not belong to this conversation".into());
-                }
-                if state.objectives.is_empty() && ids.is_empty() {
-                    return Ok(());
-                }
-                state.links.insert(message, ids.clone());
-                if set_focus {
-                    state.last_focus = ids;
-                }
-                save(conn, &conversation, &state)
+                store_message_link(conn, &conversation, &message, &ids, set_focus, new_objective)
             })
             .map(|()| String::new())
         })
@@ -626,6 +685,70 @@ mod tests {
         assert_eq!(s.select("@A", None).unwrap(), ["A"]);
         s.objectives[1].title = "A".into();
         assert!(s.select("@A", None).is_err());
+    }
+
+    #[test]
+    fn explicit_subject_change_creates_and_links_a_single_new_objective() {
+        use crate::eavto::{store, test_helpers::setup_test_db, Triple};
+        let mut conn = setup_test_db();
+        let iri = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        store::assert_triples(
+            &mut conn,
+            &[
+                iri("test:conv", "rdf:type", "foundation:AIConversation"),
+                iri(PROPERTY, "rdf:type", "owl:DatatypeProperty"),
+                iri(PROPERTY, "rdfs:domain", "foundation:AIConversation"),
+                iri(PROPERTY, "rdfs:range", "xsd:string"),
+                iri("test:user", "foundation:partOfConversation", "test:conv"),
+                iri("test:assistant", "foundation:partOfConversation", "test:conv"),
+            ],
+            "test",
+        )
+        .unwrap();
+        let previous = state();
+        save(&mut conn, "test:conv", &previous).unwrap();
+        let prompt = "Mudando de assunto… revisar o Kanban do projeto.";
+        let (ids, new) = previous.plan_user_focus(prompt, None).unwrap();
+        assert_eq!(new.as_ref().unwrap().title, "revisar o Kanban do projeto.");
+        assert!(!previous.last_focus.contains(&ids[0]));
+        for _ in 0..2 {
+            crate::owl::with_transaction(&mut conn, |conn| {
+                store_message_link(conn, "test:conv", "test:user", &ids, true, new.clone())
+            })
+            .unwrap();
+        }
+        crate::owl::with_transaction(&mut conn, |conn| {
+            store_message_link(conn, "test:conv", "test:assistant", &ids, false, None)
+        })
+        .unwrap();
+
+        let restored = load(&conn, "test:conv").unwrap();
+        assert_eq!(restored.objectives.len(), previous.objectives.len() + 1);
+        assert_eq!(&restored.objectives[..previous.objectives.len()], previous.objectives);
+        assert_eq!(restored.links["test:user"], ids);
+        assert_eq!(restored.links["test:assistant"], ids);
+        assert_eq!(restored.last_focus, ids);
+        assert_eq!(restored.plan_user_focus("continue", None).unwrap(), (ids.clone(), None));
+        assert_eq!(restored.plan_user_focus(prompt, None).unwrap(), (ids, None));
+    }
+
+    #[test]
+    fn explicit_selection_and_standalone_requests_maintain_their_route() {
+        let state = state();
+        let cue = "Mudando de assunto: revisar o Kanban.";
+        assert_eq!(state.plan_user_focus(cue, Some(&[])).unwrap(), (vec![], None));
+        assert_eq!(
+            state.plan_user_focus(cue, Some(&["A".into()])).unwrap(),
+            (vec!["A".into()], None)
+        );
+        for prompt in ["revisar o Kanban", "mudando de assunto…", "novo assuntos"] {
+            assert_eq!(state.plan_user_focus(prompt, None).unwrap(), (vec![], None), "{prompt}");
+        }
+        assert_eq!(
+            state.plan_user_focus("Changing the subject — review the board.", None)
+                .unwrap().1.unwrap().title,
+            "review the board."
+        );
     }
 
     #[test]

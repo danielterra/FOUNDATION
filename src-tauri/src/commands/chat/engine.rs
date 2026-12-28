@@ -695,7 +695,7 @@ pub async fn run_conversation_loop(
         }
 
         if scoped {
-            super::focus::link_message(executor, conversation_id, &assistant_msg_iri, &selected_focus, false).await?;
+            super::focus::link_message(executor, conversation_id, &assistant_msg_iri, &selected_focus, false, None).await?;
         }
         // Build the assistant message in-memory and append to cache — no DB read needed.
         let assistant_msg = AIConversationMessage {
@@ -748,7 +748,7 @@ pub async fn run_conversation_loop(
                 execute_tools_from_message(executor, app, conversation_id, &assistant_msg, agent_config.is_local, &agent_config.tool_scope).await?;
 
             if scoped && !tool_result_msg.content.is_empty() {
-                super::focus::link_message(executor, conversation_id, &tool_result_msg_iri, &selected_focus, false).await?;
+                super::focus::link_message(executor, conversation_id, &tool_result_msg_iri, &selected_focus, false, None).await?;
             }
             // Append tool result to cache so the next iteration sees it immediately.
             cached_tokens += tool_result_msg.token_count.unwrap_or(0);
