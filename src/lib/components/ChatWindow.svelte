@@ -93,10 +93,11 @@
 		if (conversationId && last) void loadFocus(conversationId);
 	});
 	let convLoading = $state({}); // {[iri]: {isLoading, aiStatus, elapsedSeconds, elapsedInterval}}
-	let isLoading = $derived(convLoading[activeConversationIri]?.isLoading ?? false);
 	let compactions = $state({});
-	let aiStatus = $derived(convLoading[activeConversationIri]?.aiStatus ??
-		(compactions[activeConversationIri] ? { status: 'Compactando histórico...', phase: 'compaction', executionId: compactions[activeConversationIri].executionId } : null));
+	let activeOperation = $derived(convLoading[activeConversationIri]?.isLoading
+		? convLoading[activeConversationIri] : compactions[activeConversationIri]);
+	let aiStatus = $derived(activeOperation?.aiStatus ??
+		(activeOperation ? { status: 'Compactando histórico...', phase: 'compaction' } : null));
 	let avatarSignals = $state({});
 	let avatarPhase = $derived(
 		aiStatus?.phase === 'compaction' ? 'thinking' :
@@ -148,9 +149,7 @@
 	let textareaElement = $state(null);
 	let pendingAttachments = $state([]);  // {iri, fileName, mimeType, fileSize, localPath}
 	let fileInputElement = $state(null);
-	let elapsedSeconds = $derived(convLoading[activeConversationIri]?.aiStatus
-		? (convLoading[activeConversationIri]?.elapsedSeconds ?? 0)
-		: (compactions[activeConversationIri]?.elapsedSeconds ?? 0));
+	let elapsedSeconds = $derived(activeOperation?.elapsedSeconds ?? 0);
 	let errorMessage = $state(null);
 	let editingMessageIri = $state(null);
 	let editingMessageText = $state('');
@@ -440,10 +439,11 @@
 			const { conversationId, type, text } = event.payload;
 			if (chatDestroyed || conversationId !== activeConvIriRef) return;
 			const state = convLoading[conversationId];
+			if (state?.cancelPending) return;
 			if (state?.aiStatus?.phase === 'llm' && (type === 'text' || type === 'thinking') && text?.trim()) {
 				const avatarPhase = type === 'thinking' ? 'thinking' : 'typing';
 				if (state.aiStatus.avatarPhase !== avatarPhase) {
-					convLoading[conversationId] = { ...state, aiStatus: { ...state.aiStatus, avatarPhase } };
+					state.aiStatus.avatarPhase = avatarPhase;
 				}
 			}
 			// Text deltas can precede a tool call. Ordinary answers are displayed
@@ -461,7 +461,7 @@
 				const start = Date.now();
 				const interval = setInterval(() => {
 					if (compactions[conversationId]?.executionId !== executionId) return;
-					compactions[conversationId] = { ...compactions[conversationId], elapsedSeconds: Math.floor((Date.now() - start) / 1000) };
+					compactions[conversationId].elapsedSeconds = Math.floor((Date.now() - start) / 1000);
 				}, 1000);
 				compactions[conversationId] = { executionId, interval, elapsedSeconds: 0 };
 			} else if (old?.executionId === executionId) {
@@ -686,10 +686,20 @@
 		const elapsedInterval = setInterval(() => {
 			const s = convLoading[iri];
 			if (s?.aiStatus) {
-				convLoading[iri] = { ...s, elapsedSeconds: Math.floor((Date.now() - s.aiStatus.phaseStart) / 1000) };
+				s.elapsedSeconds = Math.floor((Date.now() - s.aiStatus.phaseStart) / 1000);
 			}
 		}, 1000);
-		convLoading[iri] = { isLoading: true, aiStatus: { status, phase, phaseStart, avatarPhase }, elapsedSeconds: 0, elapsedInterval };
+		const wasPreparing = existing?.aiStatus?.phase === 'prep';
+		const aiStatus = { status, phase, phaseStart, avatarPhase };
+		if (!existing?.isLoading) {
+			convLoading[iri] = { isLoading: true, aiStatus, elapsedSeconds: 0, elapsedInterval };
+			return;
+		}
+		Object.assign(existing, { aiStatus, elapsedSeconds: 0, elapsedInterval });
+		// Preparation can start before the engine has registered its cancellation token.
+		if (existing.cancelPending && wasPreparing && phase !== 'prep') {
+			void requestCancellation(iri, existing);
+		}
 	}
 
 	function stopAIStatus(iri = activeConversationIri) {
@@ -761,7 +771,7 @@
 	async function sendMessage() {
 		const convIri = activeConversationIri;
 		if (!convIri) return;
-		if ((!inputText.trim() && pendingAttachments.length === 0) || (convLoading[convIri]?.isLoading ?? false) || !isInitialized) return;
+		if ((!inputText.trim() && pendingAttachments.length === 0) || activeOperation || !isInitialized) return;
 
 		const content = inputText.trim();
 
@@ -818,6 +828,7 @@
 		// @story foundation:UserStory_1780070472153
 		// @ac foundation:AcceptanceCriterion_1780782291026
 		startAIStatus('Preparando...', convIri, 'prep');
+		const turn = convLoading[convIri];
 
 		invoke('chat__send_and_reply', {
 			content,
@@ -829,11 +840,12 @@
 			thinkingEnabled,
 		}).then(() => {
 			void loadFocus(convIri);
-			stopAIStatus(convIri);
+			if (convLoading[convIri] === turn) stopAIStatus(convIri);
 		}).catch(err => {
 			console.error('Failed to send message:', err);
 			messages = messages.filter(m => m?.iri !== optimisticIri);
-			inputText = content;
+			if (convLoading[convIri]?.isLoading && convLoading[convIri] !== turn) return;
+			if (!inputText) inputText = content;
 			showError(err);
 			stopAIStatus(convIri);
 		});
@@ -848,20 +860,24 @@
 
 	// @story foundation:UserStory_1796701884929
 	// @ac foundation:AcceptanceCriterion_1796701856234
-	function cancelAI() {
-		if (!isLoading && aiStatus?.phase === 'compaction') {
-			invoke('chat__cancel', { conversationId: activeConversationIri, compactionExecutionId: aiStatus.executionId })
-				.catch(err => console.error('Failed to cancel compaction:', err));
-			return;
+	async function requestCancellation(conversationId, operation) {
+		// Only a terminal event or the settled turn can enable sending again.
+		operation.cancelPending = true;
+		try {
+			await invoke('chat__cancel', { conversationId, compactionExecutionId: operation.executionId });
+		} catch (err) {
+			operation.cancelPending = false;
+			if (conversationId === activeConversationIri) showError(err);
 		}
-		if (!isLoading) return;
-		const convIri = activeConversationIri;
-		stopAIStatus(convIri);
-		invoke('chat__cancel', { conversationId: convIri }).catch(err => console.error('Failed to cancel AI:', err));
+	}
+
+	function cancelAI() {
+		if (!activeOperation || activeOperation.cancelPending) return;
+		void requestCancellation(activeConversationIri, activeOperation);
 	}
 
 	function handleKeydown(e) {
-		if (e.key === 'Escape' && isLoading) {
+		if (e.key === 'Escape' && activeOperation) {
 			e.preventDefault();
 			cancelAI();
 			return;
@@ -1118,7 +1134,7 @@
 	/>
 	{#key activeConversationIri}
 		<ChatOverview {focusState} {avatarPhase} avatarSignal={avatarSignals[activeConversationIri]}
-			{aiStatus} {elapsedSeconds} onCancelAI={cancelAI} />
+			{aiStatus} {elapsedSeconds} />
 	{/key}
 	<!-- @ac foundation:AcceptanceCriterion_1798485736830 -->
 	<div class="chat-content">
@@ -1146,10 +1162,11 @@
 
 		{#if !activeConversationIri}
 			<div class="chat-no-conversation" role="status">Preparando a conversa com a NOVA…</div>
-		{:else if !hasPendingQuestion}
+		{:else if !hasPendingQuestion || activeOperation}
 			<ChatInputArea
 				bind:inputText
-				{isLoading}
+				onCancelAI={activeOperation ? cancelAI : null}
+				cancelPending={activeOperation?.cancelPending}
 				hasPendingAttachments={pendingAttachments.length > 0}
 				onSend={sendMessage}
 				onKeydown={handleKeydown}

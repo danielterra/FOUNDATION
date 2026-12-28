@@ -4,7 +4,8 @@
 
 	let {
 		inputText = $bindable(''),
-		isLoading,
+		onCancelAI = null,
+		cancelPending = false,
 		hasPendingAttachments,
 		onSend,
 		onKeydown,
@@ -19,6 +20,13 @@
 
 	function openFilePicker() {
 		fileInputElement?.click();
+	}
+
+	function handleAction(event) {
+		// A double-click must not trigger the opposite action when the button changes.
+		if (event.detail > 1) return;
+		if (onCancelAI) onCancelAI();
+		else onSend();
 	}
 </script>
 
@@ -58,15 +66,20 @@
 		aria-label="Mensagem para a NOVA"
 		rows={1}
 	/>
+	<!-- @story foundation:UserStory_1796701884929 -->
+	<!-- @ac foundation:AcceptanceCriterion_1796701856234 -->
 	<Button
-		onclick={onSend}
-		disabled={!inputText.trim() && !hasPendingAttachments}
-		aria-label="Enviar"
-		class={isLoading ? 'send-action send-btn-loading' : 'send-action'}
+		onclick={handleAction}
+		disabled={onCancelAI ? cancelPending : !inputText.trim() && !hasPendingAttachments}
+		aria-label={onCancelAI ? 'Parar geração' : 'Enviar'}
+		title={onCancelAI ? 'Parar geração (Esc)' : 'Enviar'}
+		class="send-action"
 	>
-		<span class="material-symbols-outlined">
-			{isLoading ? 'hourglass_empty' : 'send'}
-		</span>
+		<span
+			class="material-symbols-outlined"
+			aria-hidden="true"
+			style:font-variation-settings={onCancelAI ? "'FILL' 1" : undefined}
+		>{onCancelAI ? 'stop' : 'send'}</span>
 	</Button>
 </div>
 
@@ -154,18 +167,5 @@
 		background: var(--input);
 		cursor: not-allowed;
 		opacity: 0.5;
-	}
-
-	:global(.send-btn-loading) {
-		background: var(--color-transition) !important;
-	}
-
-	:global(.send-btn-loading .material-symbols-outlined) {
-		animation: pulse 1.5s ease-in-out infinite;
-	}
-
-	@keyframes pulse {
-		0%, 100% { opacity: 1; }
-		50% { opacity: 0.5; }
 	}
 </style>

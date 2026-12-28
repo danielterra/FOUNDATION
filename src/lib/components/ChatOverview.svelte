@@ -1,9 +1,8 @@
 <script>
 	import ChatAvatar from './ChatAvatar.svelte';
-	import { Button } from '#lib/components/ui/button';
 	import { getFocusedObjectives } from '#lib/chatObjectivePresentation.js';
 
-	let { focusState = null, avatarPhase = null, avatarSignal = null, aiStatus = null, elapsedSeconds = 0, onCancelAI = null } = $props();
+	let { focusState = null, avatarPhase = null, avatarSignal = null, aiStatus = null, elapsedSeconds = 0 } = $props();
 	let stageHeight = $state(0);
 	let avatarSize = $derived(Math.max(42, Math.min(174, Math.round(stageHeight * 0.91))));
 	let objectives = $derived(getFocusedObjectives(focusState));
@@ -19,17 +18,8 @@
 	<!-- @ac foundation:AcceptanceCriterion_1798491596337 -->
 	{#if aiStatus}
 		<div class="avatar-status">
-			{#if onCancelAI}
-				<!-- @story foundation:UserStory_1796701884929 -->
-				<!-- @ac foundation:AcceptanceCriterion_1796701856234 -->
-				<Button variant="ghost" size="icon-xs" onclick={onCancelAI} title="Stop (ESC)" aria-label="Stop AI">
-					<span class="material-symbols-outlined">stop_circle</span>
-				</Button>
-			{/if}
-			<div class="avatar-caption">
-				<span role="status">{aiStatus.status}</span>
-				<span aria-hidden="true"> ({elapsedSeconds}s)</span>
-			</div>
+			<span role="status" title={aiStatus.status}>{aiStatus.status}</span>
+			<span aria-hidden="true">({elapsedSeconds}s)</span>
 		</div>
 	{/if}
 </div>
@@ -74,28 +64,26 @@
 		position: absolute;
 		inset-inline-end: 8px;
 		inset-block-end: 5px;
-		inline-size: min(13rem, calc((100% - var(--nova-avatar-size)) / 2 - 12px));
-		display: grid;
-		justify-items: end;
-		gap: 2px;
+		max-inline-size: calc((100% - var(--nova-avatar-size)) / 2 - 12px);
+		display: flex;
+		align-items: baseline;
+		gap: .5ch;
 		color: #aee0d8;
-		text-align: end;
-	}
-
-	.avatar-caption {
-		max-inline-size: 100%;
 		font-family: 'Kode Mono', var(--font-mono);
 		font-size: 10px;
 		line-height: 1.25;
-		overflow-wrap: anywhere;
+		white-space: nowrap;
 	}
 
-	.avatar-status :global([data-slot="button"]) {
-		color: var(--color-transition);
+	.avatar-status [role="status"] {
+		min-inline-size: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
 	}
 
-	.avatar-status .material-symbols-outlined {
-		font-size: 15px;
+	.avatar-status [aria-hidden] {
+		flex: none;
+		font-variant-numeric: tabular-nums;
 	}
 
 	.objective-panel {
