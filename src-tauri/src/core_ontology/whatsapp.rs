@@ -4491,6 +4491,53 @@ pub(crate) fn hub_ordered_relationships() -> Vec<crate::owl::OrderedRelationship
     }]
 }
 
+// @story foundation:UserStory_1794857495179
+// @ac foundation:AcceptanceCriterion_1798429482810
+// @ac foundation:AcceptanceCriterion_1798429482879
+pub(crate) fn persist_session_source_state(
+    conn: &mut Connection,
+    state: &str,
+    authenticated_source: Option<&str>,
+) -> Result<bool, String> {
+    let connected_source = if state == "connected" {
+        authenticated_source
+    } else {
+        None
+    };
+    owl::with_transaction(conn, |conn| {
+        set_session_state(conn, state)?;
+        let sources = owl::query_by_predicate_literal_value(
+            conn, "foundation:integratedLibraryProvider", "whatsapp",
+        ).map_err(|error| error.to_string())?.triples
+            .into_iter().map(|triple| triple.subject).collect::<std::collections::BTreeSet<_>>();
+
+        let mut published_connection = false;
+        for source in sources {
+            let literal = |conn: &Connection, predicate| {
+                owl::get_literal_property(conn, &source, predicate).map_err(|error| error.to_string())
+            };
+            let account = literal(conn, "foundation:sourceAccountIdentifier")?;
+            if !owl::is_instance_of(conn, &source, "foundation:DataSource")
+                || literal(conn, "foundation:transportKind")?.as_deref()
+                    != Some(crate::data_sync::integrated_library::TRANSPORT_INTEGRATED_LIBRARY)
+                || !account.is_some_and(|account| {
+                    crate::data_sync::integrated_library::data_source_iri("whatsapp", &account) == source
+                })
+            {
+                continue;
+            }
+            let connected = connected_source == Some(source.as_str());
+            if (literal(conn, "foundation:isConnected")?.as_deref() == Some("true")) != connected {
+                owl::Individual::new(&source).add_property(
+                    conn, "foundation:isConnected", vec![Object::Boolean(connected)], ORIGIN,
+                ).map_err(|error| error.to_string())?;
+            }
+            published_connection |= connected;
+        }
+        Ok(published_connection)
+    })
+}
+
 pub fn set_session_state(conn: &mut Connection, state: &str) -> Result<(), String> {
     let session = crate::owl::Individual::new(SESSION_IRI);
     let exists =
@@ -4553,6 +4600,62 @@ mod tests {
     fn sync_test_schema(conn: &mut Connection) -> Result<(), String> {
         foundation_core::owl::seed_icon_library(conn);
         sync_schema(conn)
+    }
+
+    #[tokio::test]
+    async fn datasync_connection_follows_authenticated_whatsapp_session_transitions() {
+        use crate::core_ontology::data_sync::{get_data_source_status, list_data_source_statuses};
+        use crate::data_sync::source::ensure_integrated_library_data_source;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("whatsapp-connection-state.sqlite");
+        let mut conn = crate::eavto::initialize_db(&path).unwrap();
+        sync_test_schema(&mut conn).unwrap();
+        crate::core_ontology::data_sync::sync_schema(&mut conn).unwrap();
+        let executor = crate::owl::DbExecutor::new(conn, path);
+        let first = ensure_integrated_library_data_source(&executor, "whatsapp", "test-account-a")
+            .await.unwrap();
+        let second = ensure_integrated_library_data_source(&executor, "whatsapp", "test-account-b")
+            .await.unwrap();
+        let imap = ensure_integrated_library_data_source(&executor, "imap", "test-mail")
+            .await.unwrap();
+        executor.write(move |conn| {
+            let counts = [&first, &second, &imap].into_iter().flat_map(|source| {
+                [
+                    "foundation:dataSourcePendingRawRecordCount",
+                    "foundation:dataSourceTransformedRawRecordCount",
+                    "foundation:dataSourceErrorRawRecordCount",
+                    "foundation:dataSourceSkippedRawRecordCount",
+                ].into_iter().map(move |predicate| Triple::new(source, predicate, Object::Integer(0)))
+            }).collect::<Vec<_>>();
+            owl::assert_raw_triples_with_tx(conn, &counts, "test").map_err(|error| error.to_string())?;
+            crate::core_ontology::data_sync::update_datasource_connection(conn, &imap, true, None)?;
+            let check = |conn: &Connection, state, a, b| -> Result<(), String> {
+                assert_eq!(session_state(conn)?.as_deref(), Some(state));
+                assert_eq!(get_data_source_status(conn, &first)?.is_connected, a);
+                assert_eq!(get_data_source_status(conn, &second)?.is_connected, b);
+                assert!(get_data_source_status(conn, &imap)?.is_connected);
+                let page = list_data_source_statuses(conn, 20, None)?;
+                for (iri, expected) in [(&first, a), (&second, b), (&imap, true)] {
+                    assert_eq!(page.items.iter().find(|row| &row.data_source_iri == iri).unwrap().is_connected, expected);
+                }
+                Ok(())
+            };
+            persist_session_source_state(conn, "connected", Some(&first))?;
+            check(conn, "connected", true, false)?;
+            persist_session_source_state(conn, "reconnecting", None)?;
+            check(conn, "reconnecting", false, false)?;
+            persist_session_source_state(conn, "connected", None)?;
+            check(conn, "connected", false, false)?;
+            persist_session_source_state(conn, "connected", Some(&imap))?;
+            check(conn, "connected", false, false)?;
+            persist_session_source_state(conn, "connected", Some(&first))?;
+            check(conn, "connected", true, false)?;
+            persist_session_source_state(conn, "connected", Some(&second))?;
+            check(conn, "connected", false, true)?;
+            persist_session_source_state(conn, "disconnected", None)?;
+            check(conn, "disconnected", false, false)?;
+            Ok(String::new())
+        }).await.unwrap();
     }
 
     #[test]

@@ -5801,6 +5801,7 @@ struct SessionState {
     qr_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     reconnect_progress: Option<ReconnectProgressView>,
     lifecycle_id: Option<String>,
+    connected_data_source: Option<String>,
     lifecycle_sequence: u64,
     cancel_intent: bool,
     disconnect_intent: bool,
@@ -5814,6 +5815,7 @@ impl Default for SessionState {
             qr_expires_at: None,
             reconnect_progress: None,
             lifecycle_id: None,
+            connected_data_source: None,
             lifecycle_sequence: 0,
             cancel_intent: false,
             disconnect_intent: false,
@@ -7180,7 +7182,17 @@ impl WhatsAppService {
         executor: &DbExecutor,
         state_name: &str,
     ) -> Result<(), String> {
-        {
+        self.transition_with_source(app, executor, state_name, None).await
+    }
+
+    async fn transition_with_source(
+        &self,
+        app: &AppHandle,
+        executor: &DbExecutor,
+        state_name: &str,
+        authenticated_source: Option<String>,
+    ) -> Result<(), String> {
+        let lifecycle_id = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             if !may_publish_connection_state(&state, state_name) {
                 return Ok(());
@@ -7190,14 +7202,33 @@ impl WhatsAppService {
                 state.qr_code = None;
                 state.qr_expires_at = None;
             }
-        }
+            if state_name != "connected" {
+                state.connected_data_source = None;
+            }
+            state.lifecycle_id.clone()
+        };
         let state_name = state_name.to_string();
-        executor
-            .write(move |conn| {
-                crate::core_ontology::whatsapp::set_session_state(conn, &state_name)?;
-                Ok(String::new())
-            })
-            .await?;
+        let state_for_write = state_name.clone();
+        let lifecycle_for_write = lifecycle_id.clone();
+        let shared_state = self.state.clone();
+        let published = executor.write(move |conn| {
+            {
+                let state = shared_state.lock().unwrap_or_else(|error| error.into_inner());
+                if state.state != state_for_write || state.lifecycle_id != lifecycle_for_write {
+                    return Ok(String::new());
+                }
+            }
+            let connected = crate::core_ontology::whatsapp::persist_session_source_state(
+                conn, &state_for_write, authenticated_source.as_deref(),
+            )?;
+            Ok(if connected { authenticated_source.unwrap_or_default() } else { String::new() })
+        }).await?;
+        {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if state.state == state_name && state.lifecycle_id == lifecycle_id {
+                state.connected_data_source = (!published.is_empty()).then_some(published);
+            }
+        }
         let _ = app.emit("whatsapp:status", self.connection_status_snapshot());
         Ok(())
     }
@@ -7359,6 +7390,13 @@ impl WhatsAppService {
                 let event_attempt_id = event_attempt_id.clone();
                 async move {
                     let account_binding = official_capture.observe_authenticated_client(&client).await;
+                    let authenticated_source = if account_binding.is_ok() && client.is_connected() {
+                        client.pn().and_then(normalized_phone_from_pn_jid).map(|account| {
+                            crate::data_sync::source::integrated_library_data_source_iri("whatsapp", &account)
+                        })
+                    } else {
+                        None
+                    };
                     if let Err(error) = account_binding {
                         if matches!(&*event, Event::Connected(_)) {
                             crate::commands::log_backend(
@@ -7465,7 +7503,11 @@ impl WhatsAppService {
                             crate::commands::log_backend("info", &format!("[whatsapp] lifecycle stage=connected attempt={event_attempt_id} elapsed_ms={}", attempt_started.elapsed().as_millis()));
                             event_raw_wake.notify_one();
                             crate::commands::log_backend("info", "[whatsapp] client connection established");
-                            let _ = service.transition(&app, &executor, "connected").await;
+                            if let Err(error) = service.transition_with_source(
+                                &app, &executor, "connected", authenticated_source.clone(),
+                            ).await {
+                                crate::commands::log_backend("error", &format!("[whatsapp] connection status persistence failed: {error}"));
+                            }
                             request_whatsapp_group_title_sync(
                                 service.clone(),
                                 executor.clone(),
@@ -7671,6 +7713,31 @@ impl WhatsAppService {
                             event_raw_wake.notify_one();
                         }
                         _ => {}
+                    }
+                    // A Connected event can precede successful binding. Retry on a later
+                    // authenticated observation without invoking any additional sync action.
+                    if !matches!(&*event, Event::Connected(_)) {
+                        if let Some(source) = authenticated_source {
+                            let needs_publish = {
+                                let state = service.state.lock().unwrap_or_else(|error| error.into_inner());
+                                state.state == "connected" && state.connected_data_source.as_deref() != Some(source.as_str())
+                            };
+                            if needs_publish {
+                                let _transition = service.reconnect_transition.lock().await;
+                                let should_publish = {
+                                    let state = service.state.lock().unwrap_or_else(|error| error.into_inner());
+                                    client.is_connected()
+                                        && is_current_attempt(&state, &event_attempt_id)
+                                        && state.state == "connected"
+                                        && state.connected_data_source.as_deref() != Some(source.as_str())
+                                };
+                                if should_publish {
+                                    if let Err(error) = service.transition_with_source(&app, &executor, "connected", Some(source)).await {
+                                        crate::commands::log_backend("warn", &format!("[whatsapp] authenticated source status retry failed: {error}"));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             })
