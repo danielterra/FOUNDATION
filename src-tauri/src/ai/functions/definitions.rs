@@ -260,7 +260,7 @@ Example — find all active Tasks whose due date is before this Project's deadli
                 Parameter {
                     name: "icon".to_string(),
                     param_type: "string".to_string(),
-                    description: "Icon for this entity. Accepts: (1) Material Symbols name (e.g. 'person', 'home', 'star'); (2) local file URL (e.g. 'file:///Users/alice/Pictures/logo.png'); (3) web URL ('https://example.com/icon.svg'); (4) data URI ('data:image/png;base64,...'). Inherits from class if omitted.".to_string(),
+                    description: "Optional icon. Omit this field unless the user asked for an icon or a known icon is part of the requested design. The instance inherits the class icon when omitted. Accepts an exact Material Symbols identifier, a local file URL, a web URL, or a data URI. Do not guess an identifier.".to_string(),
                     required: false,
                     schema: None,
                 },

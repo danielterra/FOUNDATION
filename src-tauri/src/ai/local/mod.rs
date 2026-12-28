@@ -21,6 +21,9 @@ use crate::ai::{ChatMessage, GenerateRequest, GenerateResponse, ToolCall};
 mod context_window;
 mod gemma_thinking;
 mod metrics;
+mod native_chat;
+mod native_runtime;
+mod structured_exchange;
 mod protocol;
 pub(crate) use protocol::LocalChatProtocol;
 use protocol::{LoadedChatProtocol, ProtocolCacheIdentity};
@@ -139,6 +142,7 @@ struct InferenceOptions<'a> {
     cache_key: Option<&'a SessionCacheKey>,
     blackboard_context: Option<&'a str>,
     history: Option<&'a LocalHistory>,
+    native: Option<&'a native_runtime::Exchange>,
     metrics_started: Option<Instant>,
     #[cfg(test)]
     deterministic: bool,
@@ -200,8 +204,10 @@ fn get_or_init_backend() -> Result<Arc<LlamaBackend>, String> {
     if let Some(b) = guard.as_ref() {
         return Ok(Arc::clone(b));
     }
-    let backend =
+    let mut backend =
         LlamaBackend::init().map_err(|e| format!("Failed to init llama backend: {}", e))?;
+    // Lazy grammar diagnostics can contain sampled token text.
+    backend.void_logs();
     let backend = Arc::new(backend);
     *guard = Some(Arc::clone(&backend));
     Ok(backend)
@@ -527,9 +533,7 @@ impl LocalProvider {
         let metric_id = clock.as_ref().map(|_| METRIC_SEQUENCE.fetch_add(1, Ordering::Relaxed));
         let metrics_started = clock.as_ref().map(|c| c.started());
         let tools = request.tools.as_deref().unwrap_or(&[]);
-        let tool_injection = format_tools_for_prompt(tools);
-
-        let mut history = LocalHistory::new(request.system.clone(), &tool_injection, &request.messages);
+        let mut history = LocalHistory::new(request.system.clone(), "", &request.messages);
         history.readable_results = tools.iter().any(|tool| tool.name == "read_property_page");
         let supports_thinking = std::path::Path::new(&self.model_path)
             .file_name()
@@ -537,17 +541,14 @@ impl LocalProvider {
             .and_then(|identifier| resolve_local_model(identifier).ok())
             .is_some_and(|model| model.protocol.supports_thinking());
         let thinking = request.thinking.is_some() && supports_thinking;
-        // Only the current request's tool calls can retrieve thoughts. The
-        // provider owns this memory, so it never enters persisted history.
-        let thoughts = {
+        let mut thoughts = {
             let mut previous = self.thoughts.lock().await;
             let thoughts = previous.for_turn(conversation_id, history.turns.last());
             *previous = gemma_thinking::CurrentThoughts::default();
             thoughts
         };
-        if thinking {
-            history.thinking = Some(thoughts.clone());
-        }
+        if thinking { history.thinking = Some(thoughts.clone()); }
+        let exchange = native_runtime::Exchange::new(&request, thinking);
 
         // The typed history is rendered only after the model budget is known.
         let messages = Vec::new();
@@ -586,6 +587,7 @@ impl LocalProvider {
                     cache_key: cache_key.as_ref(),
                     blackboard_context: request.blackboard_context.as_deref(),
                     history: Some(&history),
+                    native: Some(&exchange),
                     metrics_started,
                     ..InferenceOptions::default()
                 },
@@ -594,55 +596,17 @@ impl LocalProvider {
             )
         });
 
-        let mut full_text = String::new();
         let mut response_text = String::new();
-        let mut processor = StreamProcessor::new();
 
-        loop {
-            match rx.recv().await {
-                None => break,
-                Some(piece) if piece.is_empty() => {}
-                Some(piece) => {
-                    full_text.push_str(&piece);
-                    let (to_emit, should_stop) = processor.feed(&piece);
-                    if let Some(text) = to_emit {
-                        response_text.push_str(&text);
-                        let emitted = app.is_some_and(|app| app.emit(
-                            "chat-ai-delta",
-                            serde_json::json!({
-                                "conversationId": conv_id,
-                                "type": "text",
-                                "text": text,
-                            }),
-                        ).is_ok());
-                        if emitted {
-                            if let Some(clock) = clock.as_mut() { clock.emitted(&text); }
-                        }
-                    }
-                    if should_stop {
-                        drop(rx); // causes on_token to return false → inference loop breaks
-                        break;
-                    }
-                }
+        while let Some(text) = rx.recv().await {
+            let emitted = app.is_some_and(|app| app.emit(
+                "chat-ai-delta",
+                serde_json::json!({"conversationId": conv_id, "type": "text", "text": text}),
+            ).is_ok());
+            if emitted {
+                if let Some(clock) = clock.as_mut() { clock.emitted(&text); }
             }
-        }
-
-        // Flush any buffered lookahead that turned out not to be a tool call.
-        if let Some(remaining) = processor.flush_pending_text() {
-            if !remaining.is_empty() {
-                response_text.push_str(&remaining);
-                let emitted = app.is_some_and(|app| app.emit(
-                    "chat-ai-delta",
-                    serde_json::json!({
-                        "conversationId": conv_id,
-                        "type": "text",
-                        "text": remaining,
-                    }),
-                ).is_ok());
-                if emitted {
-                    if let Some(clock) = clock.as_mut() { clock.emitted(&remaining); }
-                }
-            }
+            response_text.push_str(&text);
         }
 
         let result = worker.await
@@ -659,12 +623,25 @@ impl LocalProvider {
                 "[LOCAL AI METRICS] call={id} status=ok {}", m.line(clock.first_text)
             ));
         }
-        let tool_calls = parse_all_tool_calls_from_output(&full_text);
+        let native = stats.native.ok_or("The local provider returned no native chat frame.")?;
+        let tool_calls = native.calls.into_iter().map(|call| ToolCall {
+            id: format!("local_{}", uuid::Uuid::new_v4()),
+            name: call.name,
+            input: call.arguments,
+        }).collect::<Vec<_>>();
         if thinking && !tool_calls.is_empty() {
-            let mut thoughts = thoughts;
-            thoughts.record(&tool_calls, stats.thoughts);
-            *self.thoughts.lock().await = thoughts;
+            if let Some(reasoning) = native.reasoning.clone() {
+                thoughts.record(&tool_calls, reasoning);
+                *self.thoughts.lock().await = thoughts;
+            }
         }
+        let thinking_blocks = if thinking {
+            native.reasoning.map(|thinking| crate::ai::ThinkingBlock::Thinking {
+                thinking, signature: String::new(),
+            }).into_iter().collect()
+        } else {
+            Vec::new()
+        };
         crate::commands::log_backend(
             "info",
             &format!(
@@ -703,7 +680,7 @@ impl LocalProvider {
         Ok(GenerateResponse {
             content: response_text,
             tool_calls,
-            thinking_blocks: vec![],
+            thinking_blocks,
             stop_reason: Some(stop_reason.to_string()),
             usage,
             model_used: None,
@@ -964,6 +941,7 @@ struct InferenceStats {
     ttft: Option<std::time::Duration>,
     metrics: Option<metrics::Metrics>,
     thoughts: String,
+    native: Option<native_chat::Output>,
     #[cfg(test)]
     load_elapsed: std::time::Duration,
     #[cfg(test)]
@@ -1724,33 +1702,57 @@ where
     if is_cancelled() {
         return Err("Local generation cancelled".to_string());
     }
-    let loaded = LoadedChatProtocol::load(model, profile.protocol)?;
     let vocab = model.vocab();
+    let mut native_profile = options.native.map(|_| native_runtime::load_profile(model)).transpose()?;
+    let legacy = if native_profile.is_none() {
+        Some(LoadedChatProtocol::load(model, profile.protocol)?)
+    } else {
+        None
+    };
+    let protocol_identity = if let (Some(native), Some(exchange)) = (&native_profile, options.native) {
+        profile.protocol.validate_architecture(&model.meta_val_str("general.architecture")
+            .map_err(|_| "The GGUF has no readable chat architecture.")?)?;
+        let identity = native.identity.cache_identity(identifier, exchange.thinking, &exchange.tools)?;
+        ProtocolCacheIdentity::new(profile.protocol, b"", vocab.bos().0, vocab.eos().0)
+            .with_native(identity)
+    } else {
+        legacy.as_ref().unwrap().cache_identity.clone()
+    };
     {
         let mut parked = PARKED_KV_CACHE.lock().unwrap_or_else(|p| p.into_inner());
-        if parked.as_ref().is_some_and(|entry| entry.protocol_identity != loaded.cache_identity) {
+        if parked.as_ref().is_some_and(|entry| entry.protocol_identity != protocol_identity) {
             *parked = None;
         }
-        if cache.as_ref().is_some_and(|entry| entry.protocol_identity != loaded.cache_identity) {
+        if cache.as_ref().is_some_and(|entry| entry.protocol_identity != protocol_identity) {
             *cache = None;
             if let Some(m) = diagnostic.as_mut() { m.reasons.push(metrics::CacheReason::SessionChanged); }
         }
     }
-    let make_prompt = |budget| {
+    let mut make_prompt = |budget| {
         let mut sections = metrics::Sections::default();
-        let (prompt, selected) = prepare_local_prompt(
-            model,
-            &loaded.template,
-            messages,
-            options.blackboard_context,
-            options.history,
-            output_tokens,
-            profile,
-            budget,
-            options.metrics_started.map(|_| &mut sections),
-        )?;
+        let (prompt, frame, selected) = if let (Some(native), Some(exchange), Some(history)) =
+            (native_profile.as_mut(), options.native, options.history)
+        {
+            let (frame, selected) = native_runtime::prepare(
+                model, native, &options, history, exchange, output_tokens, profile, budget,
+            )?;
+            (frame.prompt.clone(), Some(frame), selected)
+        } else {
+            let (prompt, selected) = prepare_local_prompt(
+                model,
+                &legacy.as_ref().ok_or("The request needs a complete native history.")?.template,
+                messages,
+                options.blackboard_context,
+                options.history,
+                output_tokens,
+                profile,
+                budget,
+                options.metrics_started.map(|_| &mut sections),
+            )?;
+            (prompt, None, selected)
+        };
         let mut tokens = vocab.tokenize(prompt.as_bytes(), false, true);
-        tokens.insert(0, vocab.bos());
+        if frame.is_none() { tokens.insert(0, vocab.bos()); }
         let required = context_for_request(
             tokens.len(),
             output_tokens,
@@ -1758,10 +1760,10 @@ where
             profile,
             budget,
         )?;
-        Ok::<_, String>((prompt, selected, tokens, required, sections))
+        Ok::<_, String>((prompt, frame, selected, tokens, required, sections))
     };
     let mut budget = working_set_budget(&backend, profile);
-    let (prompt, selected_context_facts, tokens, required_ctx, sections) = match make_prompt(budget) {
+    let (prompt, frame, selected_context_facts, tokens, required_ctx, sections) = match make_prompt(budget) {
         Err(_) if cache.is_some() => {
             if let Some(m) = diagnostic.as_mut() { m.reasons.push(metrics::CacheReason::Retry); }
             *cache = None;
@@ -1844,7 +1846,7 @@ where
                 *cache = Some(SessionKvCache {
                     owned,
                     key: key.clone(),
-                    protocol_identity: loaded.cache_identity.clone(),
+                    protocol_identity: protocol_identity.clone(),
                     tokens: Vec::new(),
                     context_tokens: allocation,
                     last_used: Instant::now(),
@@ -1949,12 +1951,20 @@ where
     } else {
         (seed, temperature)
     };
-    let mut sampler = LlamaSampler::chain_simple([
+    let mut samplers = Vec::new();
+    if let Some(frame) = &frame {
+        samplers.extend(native_runtime::grammar(model, frame)?);
+    }
+    samplers.extend([
         LlamaSampler::penalties(model.n_vocab(), 64, 1.1, 0.0, 0.0),
         LlamaSampler::temp(temperature),
         LlamaSampler::top_p(0.95, 1),
         LlamaSampler::dist(seed),
     ]);
+    let mut sampler = LlamaSampler::chain_simple(samplers);
+    let mut stream = native_profile.as_ref().zip(frame.as_ref())
+        .map(|(profile, frame)| native_runtime::Stream::new(profile, frame));
+    let mut complete = false;
     let mut decoder = encoding_rs::UTF_8.new_decoder();
     let mut turn_frames = identifier.to_ascii_lowercase().contains("gemma")
         .then(turn_frames::TurnFrames::default);
@@ -1962,12 +1972,14 @@ where
     let mut n_cur = n_input_i32;
     let mut ttft = None;
 
-    loop {
+    while n_cur - n_input_i32 < output_tokens as i32 {
+        if is_cancelled() { return Err("Local generation cancelled".into()); }
         let token = sampler.sample(context, batch.n_tokens() - 1);
         ttft.get_or_insert_with(|| inference_started.elapsed());
-        sampler.accept(token);
+        if stream.is_none() { sampler.accept(token); }
 
         if vocab.is_eog(token) {
+            complete = true;
             break;
         }
 
@@ -1975,15 +1987,26 @@ where
         let mut piece = String::with_capacity(piece_bytes.len().saturating_mul(3));
         let (_, bytes_read, _) = decoder.decode_to_string(&piece_bytes, &mut piece, false);
         debug_assert_eq!(bytes_read, piece_bytes.len());
-        let piece = channels.feed(&piece);
-        let piece = match turn_frames.as_mut() {
-            Some(frames) => frames.feed(&piece),
-            None => piece,
-        };
-        if !on_token(piece) {
-            // Caller requested stop (e.g. tool call complete, channel closed).
-            n_cur += 1;
-            break;
+        if let Some(stream) = stream.as_mut() {
+            let (delta, stop) = stream.push(&piece);
+            if delta.is_some_and(|text| !on_token(text)) {
+                return Err("Local generation cancelled".into());
+            }
+            if stop {
+                complete = true;
+                n_cur += 1;
+                break;
+            }
+        } else {
+            let piece = channels.feed(&piece);
+            let piece = match turn_frames.as_mut() {
+                Some(frames) => frames.feed(&piece),
+                None => piece,
+            };
+            if !on_token(piece) {
+                n_cur += 1;
+                break;
+            }
         }
 
         batch.clear();
@@ -2007,18 +2030,25 @@ where
         }
     }
 
-    let pending = channels.finish();
-    let pending = match turn_frames.as_mut() {
-        Some(frames) => {
-            let mut text = frames.feed(&pending);
-            text.push_str(&frames.finish());
-            text
+    let native = if let (Some(stream), Some(exchange)) = (stream.as_mut(), options.native) {
+        let (output, delta) = stream.finish(complete, exchange)?;
+        if delta.is_some_and(|text| !on_token(text)) {
+            return Err("Local generation cancelled".into());
         }
-        None => pending,
+        Some(output)
+    } else {
+        let pending = channels.finish();
+        let pending = match turn_frames.as_mut() {
+            Some(frames) => {
+                let mut text = frames.feed(&pending);
+                text.push_str(&frames.finish());
+                text
+            }
+            None => pending,
+        };
+        if !pending.is_empty() { on_token(pending); }
+        None
     };
-    if !pending.is_empty() {
-        on_token(pending);
-    }
     if let Some(entry) = cache.as_mut() {
         entry.last_used = Instant::now();
     }
@@ -2036,6 +2066,7 @@ where
         ttft,
         metrics: diagnostic,
         thoughts: channels.completed_thoughts,
+        native,
         #[cfg(test)]
         load_elapsed,
         #[cfg(test)]

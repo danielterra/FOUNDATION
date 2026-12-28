@@ -1,4 +1,5 @@
 fn main() {
+    compile_native_chat();
     verify_waproto_descriptor();
     println!("cargo:rerun-if-changed=../core-ontology");
     println!("cargo:rerun-if-changed=../node_modules/material-symbols/index.d.ts");
@@ -108,4 +109,46 @@ fn generate_material_symbols_list() {
     writeln!(buf, "];").unwrap();
 
     std::fs::write(&out_path, buf).unwrap();
+}
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+fn llama_source() -> Result<PathBuf, String> {
+    let cmake_dir = PathBuf::from(env::var_os("DEP_LLAMA_GGML_CMAKE_DIR")
+        .ok_or("The linked llama.cpp build did not publish its CMake package directory.")?);
+    let install_root = cmake_dir.parent().and_then(|lib| lib.parent())
+        .ok_or("The linked llama.cpp installation has an unexpected directory layout.")?;
+    let cache = install_root.join("build").join("CMakeCache.txt");
+    let configuration = fs::read_to_string(&cache)
+        .map_err(|error| format!("Cannot inspect linked llama.cpp source provenance: {error}"))?;
+    let source = configuration.lines()
+        .find_map(|line| line.strip_prefix("CMAKE_HOME_DIRECTORY:INTERNAL="))
+        .map(PathBuf::from)
+        .ok_or("The linked CMake build does not identify its source directory.")?;
+    if !source.join("common/chat.h").is_file() || !source.join("include/llama.h").is_file() {
+        return Err("The linked llama.cpp revision is missing its structured-chat headers.".into());
+    }
+    Ok(source)
+}
+
+fn compile_native_chat() {
+    println!("cargo:rerun-if-changed=src/ai/local/native_chat.cpp");
+    println!("cargo:rerun-if-env-changed=DEP_LLAMA_GGML_CMAKE_DIR");
+    let source = llama_source().expect("Matching llama.cpp headers required by the native chat bridge");
+    let mut compiler = cc::Build::new();
+    compiler.cpp(true)
+        .std("c++17")
+        .include(source.join("common"))
+        .include(source.join("include"))
+        .include(source.join("ggml/include"))
+        .include(source.join("vendor"))
+        .file("src/ai/local/native_chat.cpp");
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        compiler.flag("/EHsc");
+    }
+    // Platform dependencies and C++ standard library come from the same
+    // llama-cpp-sys-2 package and compiler used by the Foundation provider.
+    compiler.compile("foundation_native_chat");
 }

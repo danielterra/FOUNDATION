@@ -38,6 +38,10 @@ impl CurrentThoughts {
         current
     }
 
+    pub(super) fn get(&self, call_id: &str) -> Option<&str> {
+        self.by_call.get(call_id).map(String::as_str)
+    }
+
     pub(super) fn record(&mut self, calls: &[ToolCall], thought: String) {
         if let Some(call) = calls.first().filter(|_| !thought.is_empty()) {
             // All calls in one generation share the same thought. Put it

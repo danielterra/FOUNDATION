@@ -2023,8 +2023,23 @@ async fn thinking_e4b_completes_native_tool_round_trip() {
         }]));
         let mut captured = LocalHistory::new(None, "", &messages);
         captured.thinking = Some(provider.thoughts.lock().await.for_turn("qa", captured.turns.last()));
-        let prompt = gemma_thinking::render(&captured.fit(|_| true));
-        let thought_seen = prompt.contains("<|channel>thought\n") && prompt.contains("<channel|>");
+        let moment = RESIDENT_MODEL.lock().await;
+        let model = &moment.as_ref().unwrap().1;
+        let mut profile = native_runtime::load_profile(model)?;
+        let exchange = native_runtime::Exchange::new(
+            &request(messages.clone(), true, Some(vec![tool.clone()])), true,
+        );
+        let frame = exchange.render(
+            &mut profile, &captured, context_window::Window { start: 0, summary: false }, None,
+        )?;
+        let thought_seen = match first.thinking_blocks.as_slice() {
+            [crate::ai::ThinkingBlock::Thinking { thinking, .. }] => {
+                !thinking.is_empty() && frame.prompt.contains(&format!("<|channel>thought\n{thinking}"))
+            }
+            _ => false,
+        };
+        assert!(frame.prompt.contains("cobalt-73") && frame.prompt.contains("read_fixture"));
+        drop(moment);
         let final_answer = provider.generate_stream_inner(request(messages.clone(), true, Some(vec![tool.clone()])), None, "qa").await?;
         let arithmetic = vec![ChatMessage::text("user", "Quanto é 5 + 6?")];
         let off = provider.generate_stream_inner(request(arithmetic, false, Some(vec![tool.clone()])), None, "qa").await?;
@@ -2049,9 +2064,11 @@ async fn thinking_e4b_completes_native_tool_round_trip() {
     assert!(back_on.tool_calls.is_empty());
     assert!(back_on.content.contains("15") || back_on.content.to_lowercase().contains("quinze"));
     assert_eq!(usage(&off).cache_read_input_tokens, 0);
+    assert!(usage(&final_answer).cache_read_input_tokens > 0);
+    assert!(off.thinking_blocks.is_empty());
     for response in [first, final_answer, off, back_on] {
-        assert!(response.thinking_blocks.is_empty());
         assert!(!response.content.contains("<|") && !response.content.contains("|>"));
+        assert!(!response.content.contains("<channel|>"));
     }
 }
 

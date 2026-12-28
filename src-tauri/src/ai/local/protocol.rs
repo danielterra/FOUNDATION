@@ -15,7 +15,7 @@ impl LocalChatProtocol {
         }
     }
 
-    fn validate_architecture(self, architecture: &str) -> Result<(), String> {
+    pub(super) fn validate_architecture(self, architecture: &str) -> Result<(), String> {
         match self {
             Self::Gemma4V1 { .. } if architecture == "gemma4" => Ok(()),
             _ => Err("The GGUF architecture is incompatible with the configured chat protocol.".into()),
@@ -29,16 +29,22 @@ pub(super) struct ProtocolCacheIdentity {
     template_sha256: [u8; 32],
     bos: i32,
     eos: i32,
+    native: Option<String>,
 }
 
 impl ProtocolCacheIdentity {
-    fn new(protocol: LocalChatProtocol, template: &[u8], bos: i32, eos: i32) -> Self {
+    pub(super) fn new(protocol: LocalChatProtocol, template: &[u8], bos: i32, eos: i32) -> Self {
         Self {
             protocol,
             template_sha256: Sha256::digest(template).into(),
             bos,
             eos,
+            native: None,
         }
+    }
+    pub(super) fn with_native(mut self, identity: String) -> Self {
+        self.native = Some(identity);
+        self
     }
 }
 
