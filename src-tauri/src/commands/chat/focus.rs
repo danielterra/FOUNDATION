@@ -36,7 +36,7 @@ pub struct FocusState {
     pub task_receipts: BTreeMap<String, (String, String)>,
 }
 
-fn contains_name(text: &str, name: &str) -> bool {
+pub(super) fn contains_name(text: &str, name: &str) -> bool {
     text.match_indices(name).any(|(start, _)| {
         let end = start + name.len();
         let before = text[..start].chars().next_back();
@@ -123,13 +123,18 @@ impl FocusState {
         let Some(topic) = explicit_new_topic(text).filter(|_| explicit.is_none()) else {
             return Ok((self.select(text, explicit)?, None));
         };
+        Ok(self.plan_work_focus(topic))
+    }
+
+    pub(super) fn plan_work_focus(&self, topic: &str) -> (Vec<String>, Option<FocusObjective>) {
+        let topic = topic.trim();
         let title: String = topic.lines().next().unwrap_or(topic).chars().take(96).collect();
         let summary: String = topic.chars().take(240).collect();
         if let Some(existing) = self.objectives.iter().find(|objective| {
             objective.status == "active" && objective.title == title
                 && objective.summary == summary
         }) {
-            return Ok((vec![existing.id.clone()], None));
+            return (vec![existing.id.clone()], None);
         }
         let objective = FocusObjective {
             id: uuid::Uuid::new_v4().to_string(),
@@ -137,7 +142,7 @@ impl FocusState {
             summary,
             status: "active".into(),
         };
-        Ok((vec![objective.id.clone()], Some(objective)))
+        (vec![objective.id.clone()], Some(objective))
     }
 
     pub fn index_text(&self) -> String {
@@ -490,7 +495,7 @@ pub fn record_receipt(
 }
 
 // @ac foundation:AcceptanceCriterion_1798424593792
-fn store_message_link(
+pub(super) fn store_message_link(
     conn: &mut Connection,
     conversation: &str,
     message: &str,

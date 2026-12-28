@@ -28,7 +28,7 @@ const MAX_TOOL_LOOPS: usize = 200;
 /// During recovery loops this is None — history already contains everything.
 pub struct FirstTurnContext {
     pub focus_ids: Option<Vec<String>>,
-    pub widget_call: Option<(ToolCall, String)>,
+    pub routed_delegation: Option<(ToolCall, String)>,
     pub camera_images: Option<Vec<String>>,
     pub attachment_binaries: Vec<(String, String)>,
     pub files_needing_summary: Vec<(String, String)>,
@@ -419,7 +419,7 @@ pub async fn run_conversation_loop(
         );
 
         // The global blackboard summary can contain unrelated objectives.
-        let blackboard_context = if scoped || first_turn_ctx.as_ref().is_some_and(|ctx| ctx.widget_call.is_some()) {
+        let blackboard_context = if scoped || first_turn_ctx.as_ref().is_some_and(|ctx| ctx.routed_delegation.is_some()) {
             None
         } else if is_first_iteration {
             first_turn_ctx
@@ -478,22 +478,22 @@ pub async fn run_conversation_loop(
         }
 
         let llm_start = std::time::Instant::now();
-        let widget_call = first_turn_ctx.as_ref()
+        let routed_delegation = first_turn_ctx.as_ref()
             .filter(|_| is_first_iteration && loop_count == 1)
-            .and_then(|ctx| ctx.widget_call.as_ref());
-        let has_direct_call = widget_call.is_some();
-        let widget_receipt = if has_direct_call {
+            .and_then(|ctx| ctx.routed_delegation.as_ref());
+        let has_direct_call = routed_delegation.is_some();
+        let delegation_receipt = if has_direct_call {
             None
         } else {
-            super::widget_delegation::latest_receipt(&cached_history)
+            super::delegation_routing::latest_receipt(&cached_history)
         };
-        let deterministic = has_direct_call || widget_receipt.is_some();
+        let deterministic = has_direct_call || delegation_receipt.is_some();
 
         let api_result = if deterministic {
-            let content = widget_receipt.unwrap_or_default();
+            let content = delegation_receipt.unwrap_or_default();
             let response = GenerateResponse {
                 content,
-                tool_calls: widget_call.map(|(call, _)| call.clone()).into_iter().collect(),
+                tool_calls: routed_delegation.map(|(call, _)| call.clone()).into_iter().collect(),
                 thinking_blocks: Vec::new(),
                 stop_reason: Some(if has_direct_call { "tool_use" } else { "end_turn" }.into()),
                 usage: None,
@@ -502,7 +502,7 @@ pub async fn run_conversation_loop(
             tokio::select! {
                 biased;
                 _ = &mut cancel_rx => {
-                    log_backend("info", "[ENGINE] Cancelled before widget dispatch or receipt");
+                    log_backend("info", "[ENGINE] Cancelled before specialist dispatch or receipt");
                     termination_reason = "cancelled";
                     break 'main;
                 }
@@ -668,7 +668,7 @@ pub async fn run_conversation_loop(
         }
 
         let model = if deterministic {
-            super::widget_delegation::ROUTING_MODEL
+            super::delegation_routing::ROUTING_MODEL
         } else {
             agent_config.model_identifier.as_str()
         };
@@ -783,7 +783,7 @@ pub async fn run_conversation_loop(
             log_backend("info", "[ENGINE] Executing tools...");
             let (tool_result_msg_iri, tool_result_msg, mut new_steps) =
                 execute_tools_from_message(executor, app, conversation_id, &assistant_msg,
-                    widget_call.map(|(_, origin)| origin.as_str())
+                    routed_delegation.map(|(_, origin)| origin.as_str())
                         .or_else(|| super::tool_execution::initiating_user_message(&cached_history)),
                     agent_config.is_local, &agent_config.tool_scope).await?;
 

@@ -1,0 +1,623 @@
+use crate::ai::{functions::ToolResult, ToolCall};
+use crate::commands::chat_storage::{AIConversationMessage, ContentBlock};
+use crate::owl::{get_iri_property, get_literal_property, is_instance_of, Connection};
+use serde::Deserialize;
+use serde_json::json;
+
+use super::focus::{FocusObjective, FocusState};
+
+pub(super) const ROUTING_MODEL: &str = "foundation-routing";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpecialistRoute {
+    agent_iri: String,
+    request_starts: Vec<String>,
+    required_terms: Vec<Vec<String>>,
+}
+
+pub(super) struct TurnPlan {
+    pub focus_ids: Vec<String>,
+    pub new_objective: Option<FocusObjective>,
+    pub delegation: Option<ToolCall>,
+}
+
+// @story foundation:UserStory_1798410400966
+// @ac foundation:AcceptanceCriterion_1798459940925
+// @ac foundation:AcceptanceCriterion_1798459940940
+pub(super) fn plan_turn(
+    conn: &Connection,
+    agent: &str,
+    text: &str,
+    explicit: Option<&[String]>,
+    allow_delegation: bool,
+    focus: &FocusState,
+) -> Result<TurnPlan, String> {
+    let (mut focus_ids, mut new_objective) = focus.plan_user_focus(text, explicit)?;
+    let delegation = if allow_delegation && focus_ids.len() <= 1 {
+        match plan_widget(conn, agent, text)? {
+            Some(call) => Some(call),
+            None => plan_specialist(conn, agent, text)?,
+        }
+    } else {
+        None
+    };
+
+    // The route is an explicit product configuration for work requests.
+    // Ordinary unmatched conversation remains standalone. Respect a manual
+    // choice even when the user deliberately selected no objective.
+    if delegation.is_some() && explicit.is_none() && focus_ids.is_empty() {
+        (focus_ids, new_objective) = focus.plan_work_focus(text);
+    }
+    Ok(TurnPlan {
+        focus_ids,
+        new_objective,
+        delegation,
+    })
+}
+
+fn plan_specialist(conn: &Connection, agent: &str, text: &str) -> Result<Option<ToolCall>, String> {
+    let request = super::focus::explicit_new_topic(text)
+        .unwrap_or(text)
+        .trim();
+    let words = words(request);
+    if words.is_empty() || no_delegation(&words) {
+        return Ok(None);
+    }
+    let setting =
+        completed_setting(conn, &format!("specialistDelegationRoutes:{agent}")).and_then(|value| {
+            value
+                .map(|raw| {
+                    serde_json::from_str::<Vec<SpecialistRoute>>(&raw)
+                        .map_err(|_| "Invalid specialist route configuration.".to_string())
+                })
+                .transpose()
+        });
+    let routes = match setting {
+        Ok(Some(routes)) => routes,
+        Ok(None) => return Ok(None),
+        Err(_) => {
+            crate::commands::log_backend(
+                "warn",
+                "[CHAT] Specialist route configuration unavailable",
+            );
+            return Ok(None);
+        }
+    };
+    let mut targets = std::collections::BTreeSet::new();
+    for route in routes {
+        let starts = route.request_starts.iter().any(|prefix| {
+            let prefix = self::words(prefix);
+            !prefix.is_empty() && (words == prefix || words.starts_with(&format!("{prefix} ")))
+        });
+        let terms_match = !route.required_terms.is_empty()
+            && route.required_terms.iter().all(|terms| {
+                terms.iter().any(|term| {
+                    let term = self::words(term);
+                    !term.is_empty() && super::focus::contains_name(&words, &term)
+                })
+            });
+        if starts && terms_match {
+            targets.insert(route.agent_iri);
+        }
+    }
+    if targets.len() != 1 {
+        return Ok(None);
+    }
+    let Some(target) = targets.into_iter().next() else {
+        return Ok(None);
+    };
+    if !is_instance_of(conn, &target, "foundation:SoftwareAgent")
+        || target == agent
+        || get_iri_property(conn, &target, "foundation:hasStatus")
+            .map_err(|error| error.to_string())?
+            .as_deref()
+            != Some("foundation:Status_1773183515321")
+    {
+        return Ok(None);
+    }
+    let title = request.lines().next().unwrap_or(request);
+    Ok(Some(ToolCall {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: "delegate_task".into(),
+        input: json!({
+            "agent_iri": target,
+            "objective_iri": null,
+            "reason": "Delegar ao especialista configurado",
+            "instruction": text.trim(),
+            "expected_result": format!("{title}\n\nEntregue a análise ou o resultado solicitado com as fontes que o sustentam. Preserve o escopo e as autorizações do pedido.")
+        }),
+    }))
+}
+
+fn words(text: &str) -> String {
+    text.to_lowercase()
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn no_delegation(text: &str) -> bool {
+    [
+        "sem delegar",
+        "sem encaminhar",
+        "não encaminhe",
+        "não delegue",
+        "não delegar",
+        "do not delegate",
+        "without delegating",
+    ]
+    .iter()
+    .any(|phrase| super::focus::contains_name(text, phrase))
+}
+
+fn completed_setting(conn: &Connection, key: &str) -> Result<Option<String>, String> {
+    let settings =
+        crate::eavto::query::get_by_predicate_literal_value(conn, "foundation:settingKey", key)
+            .map_err(|error| error.to_string())?;
+    let mut matching = settings
+        .triples
+        .iter()
+        .filter(|triple| is_instance_of(conn, &triple.subject, "foundation:SoftwareSetting"));
+    let Some(setting) = matching.next() else {
+        return Ok(None);
+    };
+    if matching.next().is_some() {
+        return Err("Há mais de uma configuração de delegação para este agente.".into());
+    }
+    if get_iri_property(conn, &setting.subject, "foundation:hasStatus")
+        .map_err(|error| error.to_string())?
+        .as_deref()
+        != Some("foundation:Completed")
+    {
+        return Ok(None);
+    }
+    get_literal_property(conn, &setting.subject, "foundation:settingValue")
+        .map_err(|error| error.to_string())
+}
+
+// @story foundation:UserStory_1798410400966
+// @ac foundation:AcceptanceCriterion_1798424593827
+fn plan_widget(conn: &Connection, agent: &str, text: &str) -> Result<Option<ToolCall>, String> {
+    if !is_direct_widget_request(text) {
+        return Ok(None);
+    }
+
+    let Some(target) = completed_setting(conn, &format!("widgetDesignDelegate:{agent}"))? else {
+        return Ok(None);
+    };
+    if target.trim().is_empty() {
+        return Err("A configuração do especialista de widgets não tem um IRI.".into());
+    }
+    let request = super::focus::explicit_new_topic(text)
+        .unwrap_or(text)
+        .trim();
+    let title = request.lines().next().unwrap_or(request);
+
+    Ok(Some(ToolCall {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: "delegate_task".into(),
+        input: json!({
+            "agent_iri": target,
+            "objective_iri": null,
+            "reason": "Delegar revisão do widget",
+            "instruction": text.trim(),
+            "expected_result": format!("{title}\n\nApresente evidência para cada entrega solicitada e preserve quantidade, agrupamento, autorização e dados existentes.")
+        }),
+    }))
+}
+
+fn is_direct_widget_request(text: &str) -> bool {
+    let request = super::focus::explicit_new_topic(text)
+        .unwrap_or(text)
+        .trim();
+    let lower = request.to_lowercase();
+    let mut tokens = lower
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| !word.is_empty());
+    let Some(action) = tokens.next() else {
+        return false;
+    };
+    if !matches!(
+        action,
+        "ajusta"
+            | "ajuste"
+            | "aplica"
+            | "aplique"
+            | "atualiza"
+            | "atualize"
+            | "cria"
+            | "crie"
+            | "muda"
+            | "mude"
+            | "reorganiza"
+            | "reorganize"
+            | "revisa"
+            | "revise"
+            | "troca"
+            | "troque"
+    ) {
+        return false;
+    }
+    // Keep requests with an implicit target or advisory wording in the normal chat path.
+    !request.contains('?')
+        && !no_delegation(&words(request))
+        && tokens
+            .take(4)
+            .any(|word| matches!(word, "widget" | "widgets"))
+        && request.split_whitespace().any(|word| {
+            let candidate = word.trim_matches(|character: char| {
+                !character.is_alphanumeric() && character != '_' && character != '-'
+            });
+            candidate.split_once(':').is_some_and(|(prefix, suffix)| {
+                !prefix.is_empty() && suffix.starts_with(char::is_alphanumeric)
+            })
+        })
+}
+
+pub(super) fn latest_receipt(history: &[AIConversationMessage]) -> Option<String> {
+    let [.., sender, result] = history else {
+        return None;
+    };
+    if sender.role != "assistant"
+        || sender.model.as_deref() != Some(ROUTING_MODEL)
+        || result.role != "user"
+    {
+        return None;
+    }
+    let [ContentBlock::ToolUse { id, name, .. }] = sender.content.as_slice() else {
+        return None;
+    };
+    if name != "delegate_task" {
+        return None;
+    }
+    result.content.iter().any(|block| {
+        matches!(block, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id)
+    }).then(|| receipt(&result.content, id))
+}
+
+fn receipt(blocks: &[ContentBlock], call_id: &str) -> String {
+    for block in blocks {
+        let ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+            ..
+        } = block
+        else {
+            continue;
+        };
+        if tool_use_id != call_id {
+            continue;
+        }
+        if let Ok(result) = serde_json::from_str::<ToolResult>(content) {
+            if result.success && *is_error == Some(false) {
+                if let Some(task) = result
+                    .result
+                    .as_ref()
+                    .and_then(|value| value["results"][0]["iri"].as_str())
+                    .filter(|iri| !iri.is_empty())
+                {
+                    return format!("Encaminhei a tarefa `{task}` ao especialista. O resultado volta nesta conversa.");
+                }
+            }
+        }
+        break;
+    }
+    "A ferramenta não confirmou o envio da tarefa ao especialista. Consulte o resultado da chamada para verificar o motivo.".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eavto::{Object, Triple};
+
+    const REQUEST: &str = "mudando de assunto… aplica kanban no widget do foundation:Project ao invés destas listas, vai ficar mais claro. Um kanban para cada classe";
+
+    fn configure_specialist(conn: &mut Connection) {
+        let iri = |s, p, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        let literal = |s, p, value: &str| {
+            Triple::new(
+                s,
+                p,
+                Object::Literal {
+                    value: value.into(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                },
+            )
+        };
+        crate::owl::assert_raw_triples_with_tx(
+            conn,
+            &[
+                iri(
+                    "test:specialist-route",
+                    "rdf:type",
+                    "foundation:SoftwareSetting",
+                ),
+                iri(
+                    "test:specialist-route",
+                    "foundation:hasStatus",
+                    "foundation:Completed",
+                ),
+                literal(
+                    "test:specialist-route",
+                    "foundation:settingKey",
+                    "specialistDelegationRoutes:test:nova",
+                ),
+                literal(
+                    "test:specialist-route",
+                    "foundation:settingValue",
+                    r#"[{"agent_iri":"test:widget-designer","request_starts":["analise","preciso de uma análise"],
+                "required_terms":[["obrigações"],["cobrança"]]}]"#,
+                ),
+            ],
+            "test",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn configured_specialist_request_routes_without_an_explicit_new_topic() {
+        use super::super::focus::{load, store_message_link};
+        let mut conn = crate::ai::functions::delegation::fixture();
+        const TEXT: &str =
+            "Analise as obrigações atuais e cruze com os e-mails de cobrança de novembro.";
+        let state = load(&conn, "test:conversation").unwrap();
+        let original = plan_turn(&conn, "test:nova", TEXT, None, true, &state).unwrap();
+        assert!(original.delegation.is_none() && original.focus_ids.is_empty());
+
+        configure_specialist(&mut conn);
+        let route = plan_turn(&conn, "test:nova", TEXT, None, true, &state).unwrap();
+        assert_eq!(route.focus_ids.len(), 1);
+        assert_eq!(route.focus_ids[0], route.new_objective.as_ref().unwrap().id);
+        let call = route.delegation.unwrap();
+        assert_eq!(call.input["agent_iri"], "test:widget-designer");
+        assert_eq!(call.input["instruction"], TEXT);
+        let ids = route.focus_ids;
+        crate::owl::with_transaction(&mut conn, |conn| {
+            store_message_link(
+                conn,
+                "test:conversation",
+                "test:user",
+                &ids,
+                true,
+                route.new_objective,
+            )?;
+            store_message_link(
+                conn,
+                "test:conversation",
+                "test:assistant",
+                &ids,
+                false,
+                None,
+            )
+        })
+        .unwrap();
+
+        let blocks = crate::commands::chat::response_content_to_blocks("", &[call], &[]).unwrap();
+        let [ContentBlock::ToolUse { id, input, .. }] = blocks.as_slice() else {
+            panic!("Expected delegation");
+        };
+        let invoke = |conn: &mut Connection| {
+            crate::ai::functions::delegation::create(
+                conn,
+                "test:conversation",
+                "test:assistant",
+                "test:user",
+                input,
+                None,
+            )
+        };
+        let sent = invoke(&mut conn);
+        assert!(sent.success, "{:?}", sent.error);
+        let outcome = &sent.result.as_ref().unwrap()["results"][0];
+        let task = outcome["iri"].as_str().unwrap();
+        assert!(is_instance_of(
+            &conn,
+            outcome["objective_iri"].as_str().unwrap(),
+            "foundation:Objective"
+        ));
+        let repeated = invoke(&mut conn);
+        assert_eq!(repeated.result.unwrap()["results"][0]["iri"], task);
+        let persisted = load(&conn, "test:conversation").unwrap();
+        assert_eq!(persisted.links["test:user"], ids);
+        assert_eq!(persisted.links["test:assistant"], ids);
+        assert_eq!(persisted.task_origins[task], ids);
+        crate::owl::with_transaction(&mut conn, |conn| {
+            super::super::focus::record_receipt(
+                conn,
+                "test:conversation",
+                task,
+                1,
+                "fixture",
+                "test:receipt",
+            )
+        })
+        .unwrap();
+        let persisted = load(&conn, "test:conversation").unwrap();
+        assert_eq!(persisted.links["test:receipt"], ids);
+        let followup = plan_turn(
+            &conn,
+            "test:nova",
+            "Pode continuar.",
+            None,
+            true,
+            &persisted,
+        )
+        .unwrap();
+        assert_eq!(followup.focus_ids, ids);
+        assert!(followup.delegation.is_none());
+
+        let mut multiple = persisted.clone();
+        multiple.objectives.push(FocusObjective {
+            id: "second".into(),
+            title: "Outro trabalho".into(),
+            summary: "Uma análise separada".into(),
+            status: "active".into(),
+        });
+        let selected = vec!["second".into(), ids[0].clone()];
+        let combined =
+            plan_turn(&conn, "test:nova", TEXT, Some(&selected), true, &multiple).unwrap();
+        assert_eq!(combined.focus_ids.len(), 2);
+        assert!(combined.delegation.is_none() && combined.new_objective.is_none());
+
+        for ignored in [
+            "Analise as obrigações atuais.",
+            "O que significa cobrança de obrigações?",
+            "Não analise as obrigações de cobrança.",
+            "Analise as obrigações de cobrança sem delegar.",
+        ] {
+            let plan = plan_turn(&conn, "test:nova", ignored, None, true, &state).unwrap();
+            assert!(
+                plan.delegation.is_none() && plan.focus_ids.is_empty(),
+                "{ignored}"
+            );
+        }
+        assert!(plan_turn(&conn, "test:nova", TEXT, None, false, &state)
+            .unwrap()
+            .delegation
+            .is_none());
+        let rejected = ContentBlock::ToolResult {
+            tool_use_id: id.to_owned(),
+            content: "rejected".into(),
+            is_error: Some(true),
+            duration_ms: None,
+        };
+        assert!(receipt(&[rejected], id).contains("não confirmou"));
+    }
+
+    #[test]
+    fn opted_in_widget_request_creates_one_task_and_preserves_each_class() {
+        let mut conn = crate::ai::functions::delegation::fixture();
+        assert!(plan_widget(&conn, "test:nova", REQUEST).unwrap().is_none());
+        let iri = |s, p, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        let literal = |s, p, value: &str| {
+            Triple::new(
+                s,
+                p,
+                Object::Literal {
+                    value: value.into(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                },
+            )
+        };
+        crate::owl::assert_raw_triples_with_tx(
+            &mut conn,
+            &[
+                iri(
+                    "test:widget-route",
+                    "rdf:type",
+                    "foundation:SoftwareSetting",
+                ),
+                iri(
+                    "test:widget-route",
+                    "foundation:hasStatus",
+                    "foundation:Completed",
+                ),
+                literal(
+                    "test:widget-route",
+                    "foundation:settingKey",
+                    "widgetDesignDelegate:test:nova",
+                ),
+                literal(
+                    "test:widget-route",
+                    "foundation:settingValue",
+                    "test:widget-designer",
+                ),
+            ],
+            "test",
+        )
+        .unwrap();
+
+        for ignored in [
+            "O widget tem Kanban?",
+            "Não aplique Kanban no widget.",
+            "Aplique Kanban no widget sem delegar.",
+            "Revise a feature do projeto.",
+            "Aplique Kanban no widget aberto.",
+            "Revise a resposta que falava sobre o widget de foundation:Project.",
+        ] {
+            assert!(
+                plan_widget(&conn, "test:nova", ignored).unwrap().is_none(),
+                "{ignored}"
+            );
+        }
+        let started = std::time::Instant::now();
+        let call = plan_widget(&conn, "test:nova", REQUEST).unwrap().unwrap();
+        let planned = started.elapsed();
+        assert_eq!(call.input["instruction"], REQUEST);
+        assert_eq!(call.input["agent_iri"], "test:widget-designer");
+        assert!(call.input["objective_iri"].is_null());
+        let id = call.id.clone();
+        let blocks = crate::commands::chat::response_content_to_blocks("", &[call], &[]).unwrap();
+        let [ContentBlock::ToolUse { input, reason, .. }] = blocks.as_slice() else {
+            panic!("expected one delegation");
+        };
+        assert!(reason.is_some());
+        let invoke = |conn: &mut Connection| {
+            crate::ai::functions::delegation::create(
+                conn,
+                "test:conversation",
+                "test:assistant",
+                "test:user",
+                input,
+                None,
+            )
+        };
+        let result = invoke(&mut conn);
+        let delegated = started.elapsed();
+        assert!(result.success, "{:?}", result.error);
+        let task = result.result.as_ref().unwrap()["results"][0]["iri"]
+            .as_str()
+            .unwrap();
+        let repeated = invoke(&mut conn);
+        let repeated = &repeated.result.as_ref().unwrap()["results"][0];
+        assert_eq!(repeated["iri"], task);
+        assert_eq!(repeated["reused"], true);
+
+        let result_block = |content, is_error| ContentBlock::ToolResult {
+            tool_use_id: id.clone(),
+            content,
+            is_error: Some(is_error),
+            duration_ms: None,
+        };
+        let message = |role: &str, model: Option<&str>, content| AIConversationMessage {
+            iri: format!("test:{role}"),
+            role: role.into(),
+            content,
+            timestamp: 0,
+            token_count: None,
+            model: model.map(str::to_owned),
+            stop_reason: None,
+            input_tokens: None,
+            output_tokens: None,
+            tool_result_refs: Vec::new(),
+        };
+        let sender = message("assistant", Some(ROUTING_MODEL), blocks);
+        let success = message(
+            "user",
+            None,
+            vec![result_block(serde_json::to_string(&result).unwrap(), false)],
+        );
+        let failed = message(
+            "user",
+            None,
+            vec![result_block("tool rejected".into(), true)],
+        );
+        assert!(latest_receipt(&[sender.clone(), success])
+            .unwrap()
+            .contains(task));
+        eprintln!(
+            "widget fixture: plan_ms={:.2} task_ms={:.2} receipt_ms={:.2}",
+            planned.as_secs_f64() * 1000.0,
+            delegated.as_secs_f64() * 1000.0,
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        assert!(latest_receipt(&[sender, failed])
+            .unwrap()
+            .contains("não confirmou"));
+    }
+}

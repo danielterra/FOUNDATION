@@ -151,7 +151,7 @@ fn build_recovery_first_turn_ctx(
 
     Some(super::engine::FirstTurnContext {
         focus_ids: None,
-        widget_call: None,
+        routed_delegation: None,
         camera_images: None,
         attachment_binaries: vec![],
         files_needing_summary: vec![],

@@ -14,7 +14,7 @@ mod stopwords;
 mod subconscious;
 mod tool_execution;
 mod trace;
-mod widget_delegation;
+mod delegation_routing;
 
 pub use cancellation::{AiCancellationState, ConversationProcessingState};
 pub use message_utils::message_to_api_format;
@@ -196,13 +196,22 @@ pub async fn chat__send_and_reply(
     // @story foundation:UserStory_1798410400966
     // @ac foundation:AcceptanceCriterion_1798410424377
     // @ac foundation:AcceptanceCriterion_1798410424482
-    let focus_state = executor.read({
+    let allow_delegation = agent_config.tool_scope.chat_allows("delegate_task")
+        && attachment_iris.as_ref().is_none_or(Vec::is_empty)
+        && camera_images.as_ref().is_none_or(Vec::is_empty);
+    let (scoped, selected_focus, new_objective, routed_delegation) = executor.read({
         let conversation = conversation_id.clone();
-        move |conn| focus::load(conn, &conversation)
+        let agent = agent_config.agent_iri.clone();
+        let text = content.clone();
+        move |conn| {
+            let state = focus::load(conn, &conversation)?;
+            let plan = delegation_routing::plan_turn(
+                conn, &agent, &text, focus_ids.as_deref(), allow_delegation, &state,
+            )?;
+            let scoped = !state.objectives.is_empty() || focus_ids.is_some() || plan.new_objective.is_some();
+            Ok((scoped, plan.focus_ids, plan.new_objective, plan.delegation))
+        }
     }).await?;
-    let (selected_focus, new_objective) =
-        focus_state.plan_user_focus(&content, focus_ids.as_deref())?;
-    let scoped = !focus_state.objectives.is_empty() || focus_ids.is_some() || new_objective.is_some();
 
     if latitude.is_some() || longitude.is_some() {
         super::log_backend(
@@ -320,16 +329,6 @@ pub async fn chat__send_and_reply(
         new_objective,
     )
     .await?;
-    let widget_call = if agent_config.tool_scope.chat_allows("delegate_task")
-        && attachment_iris.as_ref().is_none_or(Vec::is_empty)
-        && camera_images.as_ref().is_none_or(Vec::is_empty)
-    {
-        let agent = agent_config.agent_iri.clone();
-        let request = content.clone();
-        executor.read(move |conn| widget_delegation::plan(conn, &agent, &request)).await?
-    } else {
-        None
-    };
     super::log_backend(
         "info",
         &format!("[CHAT] Created user message: {}", user_msg_iri),
@@ -391,7 +390,7 @@ pub async fn chat__send_and_reply(
     )
     .ok();
 
-    let subconscious_entities = if scoped || widget_call.is_some() || subconscious::is_plain_continuation(&content) {
+    let subconscious_entities = if scoped || routed_delegation.is_some() || subconscious::is_plain_continuation(&content) {
         Vec::new()
     } else {
         app.emit("ai-status", serde_json::json!({
@@ -442,7 +441,7 @@ pub async fn chat__send_and_reply(
     }
 
     let subconscious_context = subconscious::format_context(&subconscious_entities);
-    let blackboard_context = if scoped || widget_call.is_some() {
+    let blackboard_context = if scoped || routed_delegation.is_some() {
         None
     } else {
         build_blackboard_context(&executor, &conversation_id).await
@@ -450,7 +449,7 @@ pub async fn chat__send_and_reply(
 
     let first_turn_ctx = engine::FirstTurnContext {
         focus_ids: scoped.then_some(selected_focus),
-        widget_call: widget_call.map(|call| (call, user_msg_iri.clone())),
+        routed_delegation: routed_delegation.map(|call| (call, user_msg_iri.clone())),
         camera_images,
         attachment_binaries,
         files_needing_summary,

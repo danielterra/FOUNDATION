@@ -2055,3 +2055,77 @@ async fn thinking_e4b_completes_native_tool_round_trip() {
         assert!(!response.content.contains("<|") && !response.content.contains("|>"));
     }
 }
+
+#[tokio::test]
+#[ignore = "requires the installed Gemma 4 E4B GGUF and Metal"]
+async fn thinking_e4b_uses_only_selected_specialist_results() {
+    use crate::commands::chat::focus::{select_history, FocusObjective, FocusState};
+    use crate::commands::chat_storage::{AIConversationMessage, ContentBlock as StoredBlock};
+
+    let path = benchmark_model_path(std::path::Path::new(
+        &std::env::var("V22_GEMMA_BENCH_MODEL").unwrap(),
+    )).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    foundation_core::paths::configure("Foundation QA", "fixture.db", temp.path().to_str().unwrap());
+    foundation_core::paths::set_foundation_dir(temp.path().to_path_buf());
+    let provider = LocalProvider::new(path);
+    let message = |id: &str, role: &str, text: &str| AIConversationMessage {
+        iri: format!("test:{id}"), role: role.into(),
+        content: vec![StoredBlock::Text { text: text.into() }],
+        timestamp: 0, token_count: None, model: None, stop_reason: None,
+        input_tokens: None, output_tokens: None, tool_result_refs: Vec::new(),
+    };
+    let timeline = [
+        message("request-A", "user", "Consulte o especialista sobre a obrigação."),
+        message("A", "assistant", "Recibo do especialista A: código da obrigação âmbar-731."),
+        message("request-B", "user", "Consulte o especialista sobre a cobrança."),
+        message("B", "assistant", "Recibo do especialista B: código da cobrança cobalto-482."),
+        message("request-C", "user", "Consulte o especialista sobre um registro separado."),
+        message("C", "assistant", "Recibo separado, reservado para C: código granada-159."),
+        message("current", "user", "Quais são os códigos exatos da obrigação e da cobrança?"),
+    ];
+    let selected = vec!["A".into(), "B".into()];
+    let mut state = FocusState::default();
+    for id in ["A", "B", "C"] {
+        state.objectives.push(FocusObjective {
+            id: id.into(), title: format!("Objetivo {id}"),
+            summary: "Tem resultado".into(), status: "active".into(),
+        });
+        state.links.insert(format!("test:{id}"), vec![id.into()]);
+        state.links.insert(format!("test:request-{id}"), vec![id.into()]);
+    }
+    state.links.insert("test:current".into(), selected.clone());
+    let visible = select_history(&timeline, &state, &selected);
+    assert_eq!(visible.len(), 5);
+    let mut request = GenerateRequest {
+        messages: visible.iter().map(|message| {
+            let [StoredBlock::Text { text }] = message.content.as_slice() else {
+                panic!("Expected text from the synthetic timeline");
+            };
+            ChatMessage::text(&message.role, text)
+        }).collect(),
+        max_tokens: Some(LOCAL_MAX_OUTPUT_TOKENS), temperature: None,
+        system: Some("Responda em português usando somente os recibos do especialista presentes na conversa. Liste os dois códigos, sem inventar.".into()),
+        blackboard_context: None, tools: None, supports_web_tools: false,
+        thinking: Some(crate::ai::ThinkingConfig::Adaptive), tool_choice: None,
+    };
+    let index = state.index_text();
+    assert!(index.contains("Objetivo C"));
+    crate::ai::objective_context::prepare(&mut request, &selected, &index, "test:nova").unwrap();
+    let mut history = LocalHistory::new(request.system.clone(), "", &request.messages);
+    history.thinking = Some(gemma_thinking::CurrentThoughts::default());
+    let prompt = gemma_thinking::render(&history.fit(|_| true));
+    assert!(prompt.contains("âmbar-731") && prompt.contains("cobalto-482"));
+    assert!(!prompt.contains("granada-159"));
+    let start = Instant::now();
+    let result = provider.generate_private(request).await;
+    *RESIDENT_MODEL.lock().await = None;
+    let elapsed = start.elapsed();
+    let answer = result.unwrap();
+    assert!(answer.content.contains("âmbar-731"), "Missing the obligation code ({} public characters, {} output tokens)", answer.content.chars().count(), answer.usage.as_ref().unwrap().output_tokens);
+    assert!(answer.content.contains("cobalto-482"), "Missing the collection code");
+    assert!(!answer.content.contains("granada-159"), "Unselected specialist data leaked");
+    assert!(!answer.content.contains("<|") && answer.tool_calls.is_empty());
+    println!("specialist results: scopes=2 excluded=1 rendered_tokens={} elapsed_ms={}",
+        answer.usage.unwrap().input_tokens, elapsed.as_millis());
+}
