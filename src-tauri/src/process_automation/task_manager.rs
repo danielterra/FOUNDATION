@@ -373,12 +373,70 @@ struct TaskReport {
     result: String,
 }
 
-fn parse_task_report(text: &str) -> Option<TaskReport> {
+const SUBMIT_TASK_REPORT: &str = "submit_task_report";
+
+fn task_report_tool() -> crate::ai::providers::ToolDefinition {
+    crate::ai::providers::ToolDefinition {
+        name: SUBMIT_TASK_REPORT.into(),
+        description: "Submit the verified report and outcome for the current task. This tool cannot take any other action.".into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status", "result"],
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "enum": ["completed", "rejected"],
+                    "description": "Use completed for a deliverable that satisfies the request, including a valid partial report when requested. Use rejected if an essential part cannot be delivered."
+                },
+                "result": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "The report with verified findings, coverage and any remaining gaps."
+                }
+            }
+        }),
+    }
+}
+
+fn classify_report_error(error: serde_json::Error) -> &'static str {
+    use serde_json::error::Category;
+    match error.classify() {
+        Category::Data => "invalid_report_fields",
+        Category::Syntax => "malformed_report_json",
+        Category::Eof => "incomplete_report_json",
+        Category::Io => "report_read_error",
+    }
+}
+
+fn validate_task_report(report: TaskReport) -> std::result::Result<TaskReport, &'static str> {
+    if report.result.trim().is_empty() {
+        return Err("empty_report_result");
+    }
+    Ok(report)
+}
+
+fn parse_task_report(text: &str) -> std::result::Result<TaskReport, &'static str> {
     let text = text.trim();
+    if text.is_empty() {
+        return Err("empty_report_response");
+    }
     let text = text.strip_prefix("```json").and_then(|text| text.strip_suffix("```"))
         .unwrap_or(text);
-    let report: TaskReport = serde_json::from_str(text).ok()?;
-    (!report.result.trim().is_empty()).then_some(report)
+    validate_task_report(serde_json::from_str(text).map_err(classify_report_error)?)
+}
+
+fn task_report_from_response(response: crate::ai::GenerateResponse)
+    -> std::result::Result<TaskReport, &'static str>
+{
+    let mut calls = response.tool_calls.into_iter();
+    match (calls.next(), calls.next()) {
+        (None, None) => parse_task_report(&response.content),
+        (Some(call), None) if call.name == SUBMIT_TASK_REPORT => {
+            validate_task_report(serde_json::from_value(call.input).map_err(classify_report_error)?)
+        }
+        _ => Err("unexpected_report_tool_calls"),
+    }
 }
 
 fn store_task_report(
@@ -530,10 +588,11 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
                 messages.push(ChatMessage::text("user",
                     concat!(
                         "Finalize the current task using verified observations in this conversation. ",
-                        r#"Return only JSON in this form: {"status":"completed","result":"Your detailed report"}. "#,
-                        "Use completed only when the requested result is ready. Otherwise use rejected. ",
-                        "Write a useful report that separates observed findings from missing evidence. ",
-                        "Use the original request's language. This step reports the outcome without tools or additional actions.",
+                        "Call submit_task_report exactly once to record your outcome. ",
+                        "Use completed only when the requested deliverable is ready, including a partial report when the request allows one. ",
+                        "Use rejected if an essential part cannot be delivered. ",
+                        "Write a useful report separating verified findings from missing evidence. ",
+                        "Use the original request's language. Only submit the report; take no other action.",
                     )));
                 let response = agent_config.provider.generate(crate::ai::GenerateRequest {
                     messages,
@@ -541,13 +600,23 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
                     temperature: Some(0.0),
                     system: Some(agent_config.system_prompt.clone()),
                     blackboard_context: None,
-                    tools: None,
+                    tools: Some(vec![task_report_tool()]),
                     supports_web_tools: false,
                     thinking: None,
                     tool_choice: None,
-                }).await.ok();
-                response.filter(|response| response.tool_calls.is_empty())
-                    .and_then(|response| parse_task_report(&response.content))
+                }).await;
+                let submission = response.map_err(|_| "report_provider_error")
+                    .and_then(task_report_from_response);
+                match submission {
+                    Ok(report) => Some(report),
+                    Err(reason) => {
+                        crate::commands::log_backend(
+                            "warn",
+                            &format!("[task_manager] Task report submission failed: {reason}"),
+                        );
+                        None
+                    }
+                }
             };
             (output.last_text, None, report)
         }
@@ -964,9 +1033,9 @@ mod tests {
 
     #[test]
     fn delegated_task_without_result_preserves_report_and_does_not_complete() {
-        assert!(parse_task_report("  ").is_none());
-        assert!(parse_task_report("Missing source").is_none());
-        assert!(parse_task_report(r#"{"status":"completed","result":" "}"#).is_none());
+        assert!(parse_task_report("  ").is_err());
+        assert!(parse_task_report("Missing source").is_err());
+        assert!(parse_task_report(r#"{"status":"completed","result":" "}"#).is_err());
         let mut conn = result_fixture();
         let start = crate::owl::current_snapshot_tx(&conn).unwrap();
         let (result, status) = finalize_task_result(
@@ -994,6 +1063,36 @@ mod tests {
         store_task_report(&mut conn, "test:task", retry, &late).unwrap();
         assert_eq!(finalize_task_result(&mut conn, "test:task", retry, "", None).unwrap(),
             ("Older failure.".into(), "foundation:Rejected".into()));
+    }
+
+    #[test]
+    fn finalizer_submits_one_typed_report_and_rejects_other_actions() {
+        let response = |name: &str, args: serde_json::Value| crate::ai::GenerateResponse {
+            content: String::new(),
+            tool_calls: vec![crate::ai::ToolCall {
+                id: "fixture-report".into(), name: name.into(), input: args,
+            }],
+            thinking_blocks: vec![], stop_reason: Some("tool_use".into()),
+            usage: None, model_used: None,
+        };
+        let payload = serde_json::json!({"status":"completed","result":"Verified findings and gaps."});
+        let tool = task_report_tool();
+        assert_eq!(tool.name, SUBMIT_TASK_REPORT);
+        assert_eq!(tool.input_schema["required"], serde_json::json!(["status","result"]));
+        let submitted = task_report_from_response(response(SUBMIT_TASK_REPORT, payload.clone())).unwrap();
+        assert!(matches!(submitted.status, ReportStatus::Completed));
+        assert_eq!(submitted.result, "Verified findings and gaps.");
+        assert_eq!(task_report_from_response(response("replace_property_values", payload.clone())).unwrap_err(),
+            "unexpected_report_tool_calls");
+        assert_eq!(task_report_from_response(response(SUBMIT_TASK_REPORT,
+            serde_json::json!({"status":"completed","result":" "}))).unwrap_err(), "empty_report_result");
+        let mut duplicate = response(SUBMIT_TASK_REPORT, payload);
+        duplicate.tool_calls.push(duplicate.tool_calls[0].clone());
+        assert_eq!(task_report_from_response(duplicate).unwrap_err(), "unexpected_report_tool_calls");
+        assert!(matches!(parse_task_report(r#"```json
+{"status":"rejected","result":"Missing source."}
+```"#).unwrap().status, ReportStatus::Rejected));
+        assert_eq!(parse_task_report("Unstructured report.").unwrap_err(), "malformed_report_json");
     }
 
     #[test]
