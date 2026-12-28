@@ -2,14 +2,13 @@
 	import { convertFileSrc } from '@tauri-apps/api/core';
 	import ChatQuestionBlock from './ChatQuestionBlock.svelte';
 	import { openPath } from '@tauri-apps/plugin-opener';
-	import { marked } from 'marked';
 	import { onMount, onDestroy } from 'svelte';
 	import { formatLocalizedDateTime, formatRelativeTime as formatLocalizedRelativeTime } from '#lib/utils/dateFormatters';
 	import { modal } from '#lib/stores/modal';
 	import MarkdownValue from './widgets/inspector/MarkdownValue.svelte';
 	import { Button } from '#lib/components/ui/button';
 
-	marked.setOptions({ breaks: true, gfm: true });
+	import * as Popover from '#lib/components/ui/popover';
 
 	let { unit, isLast = false, conversationId = '', isStreaming = false, onEdit = null, onRetry = null, onEntityClick = null, onCorrectFocus = null, focusLabels = [] } = $props();
 
@@ -33,13 +32,6 @@
 	onDestroy(() => {
 		clearInterval(ticker);
 	});
-
-	function renderMarkdown(text) {
-		if (!text) return '';
-		return marked.parse(text)
-			.replace(/<table>/g, '<div class="table-wrapper"><table>')
-			.replace(/<\/table>/g, '</table></div>');
-	}
 
 	function formatJson(content) {
 		if (typeof content === 'object') return JSON.stringify(content, null, 2);
@@ -102,18 +94,12 @@
 		});
 	}
 
-	function openReasoningModal() {
-		if (!unit.reasoning) return;
-		modal.set({ title: 'Pensamentos', html: renderMarkdown(unit.reasoning) });
-	}
-
 	async function copyMessage() {
 		let text = '';
 		if (unit.type === 'user') {
 			text = unit.text ?? '';
 		} else if (unit.type === 'text') {
-			const parts = [unit.reasoning, unit.text].filter(Boolean);
-			text = parts.join('\n\n');
+			text = unit.text ?? '';
 		} else if (unit.type === 'question') {
 			text = unit.question ?? '';
 		}
@@ -237,17 +223,12 @@
 					</div>
 				{/if}
 			{:else if unit.type === 'text'}
-				{#if unit.reasoning && !isStreaming}
-					<Button variant="ghost" class="tool-chip-summary success" onclick={openReasoningModal}>
-						<span class="material-symbols-outlined tool-chip-icon">psychology</span>
-						<span class="tool-chip-name">Pensamentos</span>
-					</Button>
-				{/if}
+				{@render thoughtDetails()}
 				{#if unit.text || isStreaming}
 					{#if isStreaming}
 						<div class="streaming-header">
 							<span class="material-symbols-outlined streaming-header-icon">psychology</span>
-							<span>Pensando...</span>
+							<span>Respondendo...</span>
 						</div>
 						<div bind:this={streamingTextEl} class="message-text streaming-text">{unit.text}<span class="stream-cursor">▋</span></div>
 					{:else}
@@ -255,15 +236,7 @@
 					{/if}
 				{/if}
 			{:else if unit.type === 'tool_use'}
-				{#if unit.reasoning}
-					<Button variant="ghost" class="tool-chip-summary success" onclick={openReasoningModal}>
-						<span class="material-symbols-outlined tool-chip-icon">psychology</span>
-						<span class="tool-chip-name">Pensamentos</span>
-					</Button>
-				{/if}
-				{#if unit.text}
-					<div class="message-text"><MarkdownValue value={unit.text} openEntityInspector={onEntityClick} /></div>
-				{/if}
+				{@render thoughtDetails()}
 				{#if unit.tool_calls?.length > 0}
 					<div class="tool-chips">
 						{#each unit.tool_calls as tc}
@@ -276,7 +249,7 @@
 								<span class="material-symbols-outlined tool-chip-icon">
 									{hasResult ? (tc.is_error ? 'error' : 'check_circle') : 'pending'}
 								</span>
-								<span class="tool-chip-name">{tc.reason ?? tc.name}</span>
+								<span class="tool-chip-name">{tc.name}</span>
 								{#if tc.duration_ms != null}
 									<span class="tool-chip-duration semantic-metadata">{(tc.duration_ms / 1000).toFixed(1)}s</span>
 								{/if}
@@ -305,9 +278,21 @@
 			<div class="message-bubble-footer">
 				<!-- @story foundation:UserStory_1798410400966 -->
 				<!-- @ac foundation:AcceptanceCriterion_1798410424377 -->
-				{#each focusLabels as label}
-					<span class="focus-label">{label}</span>
-				{/each}
+				<!-- @ac foundation:AcceptanceCriterion_1798470077980 -->
+				{#if focusLabels.length}
+					<Popover.Root>
+						<Popover.Trigger class="objective-indicator" aria-label="Objetivos desta mensagem" title={focusLabels.join('\n')}>
+							<span aria-hidden="true" class="material-symbols-outlined">target</span>
+						</Popover.Trigger>
+						<Popover.Content side="top" align="start" aria-label="Objetivos desta mensagem" class="max-w-72 p-2">
+							<ul class="objective-list">
+								{#each focusLabels as label}
+									<li>{label}</li>
+								{/each}
+							</ul>
+						</Popover.Content>
+					</Popover.Root>
+				{/if}
 				<span class="message-time semantic-metadata" title={formatAbsoluteTime(unit.timestamp)}>{formatRelativeTime(unit.timestamp)}</span>
 				{#if unit.type === 'text' && unit.input_tokens != null}
 					<span class="token-pill semantic-metadata" title="Input tokens">
@@ -315,7 +300,7 @@
 					</span>
 				{/if}
 				{#if unit.type === 'text' && unit.output_tokens != null}
-					<span class="token-pill semantic-metadata" title="Output tokens">
+					<span class="token-pill semantic-metadata" title="Total de tokens gerados pelo provedor">
 						<span class="material-symbols-outlined token-pill-icon">arrow_downward</span>{unit.output_tokens.toLocaleString()}
 					</span>
 				{/if}
@@ -332,15 +317,17 @@
 						<span class="material-symbols-outlined">target</span>
 					</Button>
 				{/if}
-				<Button variant="ghost" size="icon-sm" onclick={copyMessage} title="Copy message" aria-label="Copy message">
-					<span class="material-symbols-outlined">{copySuccess ? 'check' : 'content_copy'}</span>
-				</Button>
+				{#if unit.text || unit.question}
+					<Button variant="ghost" size="icon-sm" onclick={copyMessage} title="Copiar mensagem" aria-label="Copiar mensagem">
+						<span class="material-symbols-outlined">{copySuccess ? 'check' : 'content_copy'}</span>
+					</Button>
+				{/if}
 				{#if unit.type === 'user' && onEdit}
 					<Button variant="ghost" size="icon-sm" onclick={handleEdit} title="Edit message" aria-label="Edit message">
 						<span class="material-symbols-outlined">edit</span>
 					</Button>
 				{/if}
-				{#if onRetry}
+				{#if onRetry && !unit.is_task_receipt}
 					<Button variant="ghost" size="icon-sm" onclick={handleRetry} title="Retry" aria-label="Retry">
 						<span class="material-symbols-outlined">refresh</span>
 					</Button>
@@ -349,6 +336,19 @@
 		</div>
 	</div>
 </div>
+
+<!-- @ac foundation:AcceptanceCriterion_1798470077954 -->
+{#snippet thoughtDetails()}
+	{#if unit.reasoning && !isStreaming}
+		<details class="thought-details">
+			<summary>
+				<span aria-hidden="true" class="material-symbols-outlined">psychology</span>
+				Pensamento
+			</summary>
+			<MarkdownValue value={unit.reasoning} openEntityInspector={onEntityClick} />
+		</details>
+	{/if}
+{/snippet}
 
 <style>
 	.message {
@@ -387,10 +387,34 @@
 		pointer-events: auto;
 	}
 
-	.focus-label {
-		font-size: .7rem;
+	.objective-indicator {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 26px;
+		height: 26px;
+		border: 0;
+		border-radius: var(--radius);
+		background: transparent;
 		color: var(--color-interactive);
+		cursor: pointer;
+	}
+	.objective-indicator .material-symbols-outlined,
+	.thought-details .material-symbols-outlined { font-size: 15px; }
+	.objective-indicator:hover,
+	.objective-indicator:focus-visible { background: var(--color-surface-2); }
+	.objective-list {
+		list-style: disc;
+		margin: 0;
+		padding-left: 1.2rem;
 		overflow-wrap: anywhere;
+		font-size: .8rem;
+	}
+	.thought-details { color: var(--color-text-muted, currentColor); font-size: .8rem; }
+	.thought-details > summary { position: relative; z-index: 2; width: fit-content; cursor: pointer; }
+	.thought-details > summary .material-symbols-outlined { vertical-align: middle; }
+	@media (pointer: coarse) {
+		.objective-indicator { width: 44px; height: 44px; }
 	}
 	.touch-actions-toggle { display: none; }
 	@media (hover: none) {

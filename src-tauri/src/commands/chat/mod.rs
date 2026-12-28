@@ -750,19 +750,11 @@ pub async fn chat__get_recent_messages(
                             if parts.is_empty() { None } else { Some(parts.join("\n\n")) }
                         };
 
-                        let text: Option<String> = {
-                            let parts: Vec<&str> = blocks.iter().filter_map(|b| {
-                                if let ContentBlock::Text { text } = b { Some(text.as_str()) } else { None }
-                            }).collect();
-                            if parts.is_empty() { None } else { Some(parts.join("\n\n")) }
-                        };
-
                         if !tool_calls.is_empty() {
                             units.push(serde_json::json!({
                                 "type": "tool_use",
                                 "iri": iri,
                                 "tool_calls": tool_calls,
-                                "text": text,
                                 "reasoning": reasoning,
                                 "timestamp": timestamp,
                             }));
@@ -797,6 +789,8 @@ pub async fn chat__get_recent_messages(
                                 "text": text,
                                 "reasoning": reasoning,
                                 "timestamp": timestamp,
+                                "is_task_receipt": super::chat_storage::triple_str(msg_triples, "foundation:stopReason")
+                                    .as_deref() == Some(super::chat_storage::TASK_RECEIPT_STOP_REASON),
                                 "input_tokens": input_tokens,
                                 "output_tokens": output_tokens,
                                 "estimated_cost": estimated_cost,
@@ -1629,18 +1623,11 @@ pub async fn chat__get_message_by_iri(
                         }).collect();
                         if parts.is_empty() { None } else { Some(parts.join("\n\n")) }
                     };
-                    let text = {
-                        let parts: Vec<&str> = blocks.iter().filter_map(|b| {
-                            if let ContentBlock::Text { text } = b { Some(text.as_str()) } else { None }
-                        }).collect();
-                        if parts.is_empty() { None } else { Some(parts.join("\n\n")) }
-                    };
                     if tool_calls.is_empty() { None } else {
                         Some(serde_json::json!({
                             "type": "tool_use",
                             "iri": message_iri,
                             "tool_calls": tool_calls,
-                            "text": text,
                             "reasoning": reasoning,
                             "timestamp": timestamp,
                         }))
@@ -1671,6 +1658,8 @@ pub async fn chat__get_message_by_iri(
                             "text": text,
                             "reasoning": reasoning,
                             "timestamp": timestamp,
+                            "is_task_receipt": super::chat_storage::triple_str(msg_triples, "foundation:stopReason")
+                                .as_deref() == Some(super::chat_storage::TASK_RECEIPT_STOP_REASON),
                             "input_tokens": input_tokens,
                             "output_tokens": output_tokens,
                             "estimated_cost": estimated_cost,

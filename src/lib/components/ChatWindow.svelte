@@ -117,7 +117,6 @@
 	let editingMessageIri = $state(null);
 	let editingMessageText = $state('');
 	let conversationAgent = $state(null);
-	let streamingReasoning = $state('');
 	let streamingSpeak = $state('');
 	let activeModelInfo = $state(null);
 	let activeModelError = $state(false);
@@ -136,12 +135,11 @@
 	let activeConvIriRef = $state(activeConversationIri);
 
 	let streamingMessage = $derived.by(() => {
-		if (!streamingReasoning && !streamingSpeak) return null;
+		if (!streamingSpeak) return null;
 		return {
 			type: 'text',
 			iri: '__streaming__',
 			text: streamingSpeak,
-			reasoning: streamingReasoning || null,
 			tool_calls: [],
 		};
 	});
@@ -154,27 +152,23 @@
 	// Non-reactive buffers: chunks accumulate here from Tauri callbacks,
 	// then are flushed into $state in a single setTimeout tick to avoid
 	// per-chunk re-renders while preserving Svelte 5 reactivity guarantees.
-	let reasoningBuf = '';
 	let speakBuf = '';
 	let flushTimer = null;
 
-	function onStreamChunk(type, text) {
-		if (type === 'thinking') reasoningBuf += text;
-		else speakBuf += text;
+	function onConfirmedAnswerChunk(text) {
+		speakBuf += text;
 		if (!flushTimer) flushTimer = setTimeout(flushStream, 0);
 	}
 
 	function flushStream() {
 		flushTimer = null;
-		if (reasoningBuf) { streamingReasoning += reasoningBuf; reasoningBuf = ''; }
 		if (speakBuf) { streamingSpeak += speakBuf; speakBuf = ''; }
 		scrollToBottom(false);
 	}
 
 	function clearStreaming() {
 		if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
-		reasoningBuf = speakBuf = '';
-		streamingReasoning = streamingSpeak = '';
+		speakBuf = streamingSpeak = '';
 	}
 	let loadMessagesVersion = 0;
 	let loadMoreMessagesVersion = 0;
@@ -405,11 +399,9 @@
 		const unlistenDelta = await listen('chat-ai-delta', (event) => {
 			const { conversationId, type, text } = event.payload;
 			if (conversationId !== activeConvIriRef) return;
-			if (type === 'thinking') {
-				onStreamChunk('thinking', text);
-			} else if (type === 'speak' || type === 'text') {
-				onStreamChunk('speak', text);
-			}
+			// Text deltas can precede a tool call. Ordinary answers are displayed
+			// only after the backend commits the response to the timeline.
+			if (type === 'speak' && typeof text === 'string') onConfirmedAnswerChunk(text);
 		});
 
 		const unlistenCompaction = await listen('chat-compaction-status', (event) => {
