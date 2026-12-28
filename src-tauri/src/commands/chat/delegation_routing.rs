@@ -14,6 +14,10 @@ struct SpecialistRoute {
     agent_iri: String,
     request_starts: Vec<String>,
     required_terms: Vec<Vec<String>>,
+    #[serde(default)]
+    expected_guidance: Option<String>,
+    #[serde(default)]
+    verify_entity_class: Option<String>,
 }
 
 pub(super) struct TurnPlan {
@@ -110,7 +114,7 @@ fn plan_specialist(conn: &Connection, agent: &str, text: &str) -> Result<Option<
             return Ok(None);
         }
     };
-    let mut targets = std::collections::BTreeSet::new();
+    let mut matching = Vec::new();
     for route in routes {
         let starts = route.request_starts.iter().any(|prefix| {
             let prefix = self::words(prefix);
@@ -124,18 +128,19 @@ fn plan_specialist(conn: &Connection, agent: &str, text: &str) -> Result<Option<
                 })
             });
         if starts && terms_match {
-            targets.insert(route.agent_iri);
+            matching.push(route);
         }
     }
-    if targets.len() != 1 {
-        return Ok(None);
-    }
-    let Some(target) = targets.into_iter().next() else {
+    let Some(route) = matching.first() else {
         return Ok(None);
     };
-    if !is_instance_of(conn, &target, "foundation:SoftwareAgent")
+    let target = route.agent_iri.as_str();
+    if matching.iter().any(|candidate| candidate.agent_iri != target) {
+        return Ok(None);
+    }
+    if !is_instance_of(conn, target, "foundation:SoftwareAgent")
         || target == agent
-        || get_iri_property(conn, &target, "foundation:hasStatus")
+        || get_iri_property(conn, target, "foundation:hasStatus")
             .map_err(|error| error.to_string())?
             .as_deref()
             != Some("foundation:Status_1773183515321")
@@ -143,6 +148,22 @@ fn plan_specialist(conn: &Connection, agent: &str, text: &str) -> Result<Option<
         return Ok(None);
     }
     let title = request.lines().next().unwrap_or(request);
+    let mut expected = format!("{title}\n\nEntregue a análise ou o resultado solicitado com as fontes que o sustentam. Preserve o escopo e as autorizações do pedido.");
+    if let Some(guidance) = &route.expected_guidance {
+        expected.push_str("\n\n");
+        expected.push_str(guidance);
+    }
+    if let Some(class) = &route.verify_entity_class {
+        let candidates = referenced_entities(request);
+        for iri in candidates {
+            let status = if is_instance_of(conn, iri, class) {
+                "instância vigente verificada"
+            } else {
+                "IRI não verificado para esta classe; não usar em gravações"
+            };
+            expected.push_str(&format!("\n- {iri}: {status} ({class})."));
+        }
+    }
     Ok(Some(ToolCall {
         id: uuid::Uuid::new_v4().to_string(),
         name: "delegate_task".into(),
@@ -151,9 +172,19 @@ fn plan_specialist(conn: &Connection, agent: &str, text: &str) -> Result<Option<
             "objective_iri": null,
             "reason": "Delegar ao especialista configurado",
             "instruction": text.trim(),
-            "expected_result": format!("{title}\n\nEntregue a análise ou o resultado solicitado com as fontes que o sustentam. Preserve o escopo e as autorizações do pedido.")
+            "expected_result": expected
         }),
     }))
+}
+
+fn referenced_entities(text: &str) -> std::collections::BTreeSet<&str> {
+    text.split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, ':' | '_' | '-')))
+        .filter(|token| {
+            token.split_once(':').is_some_and(|(namespace, local)| {
+                !namespace.is_empty() && !local.is_empty() && !local.contains(':')
+            })
+        })
+        .collect()
 }
 
 fn words(text: &str) -> String {
@@ -646,4 +677,50 @@ mod tests {
             .unwrap()
             .contains("não confirmou"));
     }
+    #[test]
+    fn person_merge_plan_routes_one_read_only_evaluation_and_checks_iris() {
+        use crate::eavto::{Object, Triple};
+        let mut conn = crate::ai::functions::delegation::fixture();
+        configure_specialist(&mut conn);
+        let iri = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        crate::owl::assert_raw_triples_with_tx(&mut conn, &[
+            iri("foundation:Person", "rdf:type", "owl:Class"),
+            iri("test:person-a", "rdf:type", "foundation:Person"),
+            iri("test:ontologist", "rdf:type", "foundation:SoftwareAgent"),
+            iri("test:ontologist", "foundation:hasStatus", "foundation:Status_1773183515321"),
+        ], "test").unwrap();
+        let value = crate::eavto::query::get_by_entity_predicate(
+            &conn, "test:specialist-route", "foundation:settingValue"
+        ).unwrap().triples;
+        crate::eavto::store::retract_triples(&mut conn, &value, "test").unwrap();
+        let routes = json!([{
+            "agent_iri":"test:ontologist",
+            "request_starts":["avalie","compare"],
+            "required_terms":[["mesclagem","fusão"],["pessoas","registros de pessoa"]],
+            "verify_entity_class":"foundation:Person",
+            "expected_guidance":"Avalie somente por leitura. Peça confirmação antes de editar."
+        }]);
+        crate::owl::assert_raw_triples_with_tx(&mut conn, &[Triple::new(
+            "test:specialist-route", "foundation:settingValue", Object::Literal {
+                value: routes.to_string(), datatype: Some("xsd:string".into()), language: None
+            }
+        )], "test").unwrap();
+        let state = super::super::focus::load(&conn, "test:conversation").unwrap();
+        let tx = crate::owl::current_snapshot_tx(&conn).unwrap();
+        let plan = plan_turn(&conn, "test:nova",
+            "Avalie a mesclagem das pessoas test:person-a e test:person-missing.",
+            None, true, &state).unwrap();
+        let call = plan.delegation.unwrap();
+        assert_eq!(call.name, "delegate_task");
+        assert_eq!(call.input["agent_iri"], "test:ontologist");
+        assert_eq!(call.input["objective_iri"], plan.focus_ids[0]);
+        let expected = call.input["expected_result"].as_str().unwrap();
+        assert!(expected.contains("Avalie somente por leitura"));
+        assert!(expected.contains("test:person-a: instância vigente verificada"));
+        assert!(expected.contains("test:person-missing: IRI não verificado"));
+        assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), tx);
+        assert!(plan_turn(&conn, "test:nova", "Avalie este resumo sobre pessoas.", None, true, &state)
+            .unwrap().delegation.is_none());
+    }
+
 }

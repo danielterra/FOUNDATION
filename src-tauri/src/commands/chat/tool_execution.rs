@@ -109,7 +109,17 @@ pub async fn execute_tools_from_message(
                 continue;
             }
             if name == "ask_question" {
-                continue; // answered by user via UI
+                if !super::structured_question::valid(input) {
+                    let error = super::structured_question::INVALID_QUESTION;
+                    trace_steps.push(make_step(0, name, input, error, true, 0));
+                    tool_results.push(ContentBlock::ToolResult {
+                        tool_use_id: id.clone(),
+                        content: error.into(),
+                        is_error: Some(true),
+                        duration_ms: Some(0),
+                    });
+                }
+                continue; // a valid question is answered via UI
             }
             if reason.is_none() {
                 let err_msg = "Missing required 'reason' field. Every tool call MUST include a 'reason' field with a ≤6 word PT-BR description of your intent. Retry the same tool call but include the 'reason' field this time.";

@@ -577,6 +577,11 @@ pub fn response_content_to_blocks(
 
     for tool_call in tool_calls {
         let mut input = tool_call.input.clone();
+        if tool_call.name == "ask_question" {
+            if let Some(canonical) = super::structured_question::normalize(&input) {
+                input = canonical;
+            }
+        }
         let raw = input
             .as_object_mut()
             .and_then(|obj| obj.remove("reason"))

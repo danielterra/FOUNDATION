@@ -12,6 +12,7 @@ pub mod retention;
 mod retry_trace;
 pub mod settings;
 mod stopwords;
+mod structured_question;
 mod subconscious;
 mod tool_execution;
 mod trace;
@@ -652,12 +653,10 @@ pub async fn chat__get_recent_messages(
             }
 
             let has_text = blocks.iter().any(|b| matches!(b, ContentBlock::Text { .. }));
-            let has_question = blocks.iter().any(|b| match b {
-                ContentBlock::QuestionOutput { .. } => true,
-                ContentBlock::ToolUse { name, .. } => name == "ask_question",
-                _ => false,
+            let has_question = blocks.iter().any(structured_question::is_question);
+            let has_tool_use = blocks.iter().any(|b| {
+                matches!(b, ContentBlock::ToolUse { .. }) && !structured_question::is_question(b)
             });
-            let has_tool_use = blocks.iter().any(|b| matches!(b, ContentBlock::ToolUse { name, .. } if name != "ask_question"));
             let has_thinking = blocks.iter().any(|b| matches!(b, ContentBlock::Thinking { .. }));
             let only_tool_results = blocks.iter().all(|b| matches!(b, ContentBlock::ToolResult { .. }));
 
@@ -698,7 +697,7 @@ pub async fn chat__get_recent_messages(
                 "assistant" => {
                     if has_question {
                         let question_block = blocks.iter().find_map(|b| match b {
-                            ContentBlock::ToolUse { id, name, input, .. } if name == "ask_question" => {
+                            ContentBlock::ToolUse { id, name, input, .. } if name == "ask_question" && structured_question::valid(input) => {
                                 let question = input.get("question").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                 let qtype = input.get("type").and_then(|v| v.as_str()).unwrap_or("text").to_string();
                                 let options: Vec<String> = input.get("options")
@@ -730,7 +729,7 @@ pub async fn chat__get_recent_messages(
                     } else if has_tool_use {
                         let tool_calls: Vec<serde_json::Value> = blocks.iter().filter_map(|b| {
                             let ContentBlock::ToolUse { id, name, input, reason } = b else { return None; };
-                            if name == "ask_question" { return None; }
+                            if structured_question::is_question(b) { return None; }
                             let (result, is_error, duration_ms) = all_tool_results.get(id)
                                 .map(|(c, e, d)| (Some(c.clone()), *e, *d))
                                 .unwrap_or((None, false, None));
@@ -1593,12 +1592,10 @@ pub async fn chat__get_message_by_iri(
                 }))
             }
             "assistant" => {
-                let has_question = blocks.iter().any(|b| match b {
-                    ContentBlock::QuestionOutput { .. } => true,
-                    ContentBlock::ToolUse { name, .. } => name == "ask_question",
-                    _ => false,
+                let has_question = blocks.iter().any(structured_question::is_question);
+                let has_tool_use = blocks.iter().any(|b| {
+                    matches!(b, ContentBlock::ToolUse { .. }) && !structured_question::is_question(b)
                 });
-                let has_tool_use = blocks.iter().any(|b| matches!(b, ContentBlock::ToolUse { name, .. } if name != "ask_question"));
                 let has_text = blocks.iter().any(|b| matches!(b, ContentBlock::Text { .. }));
                 let has_thinking = blocks.iter().any(|b| matches!(b, ContentBlock::Thinking { .. }));
 
@@ -1607,7 +1604,7 @@ pub async fn chat__get_message_by_iri(
                 } else if has_tool_use {
                     let tool_calls: Vec<serde_json::Value> = blocks.iter().filter_map(|b| {
                         let ContentBlock::ToolUse { id, name, input, reason } = b else { return None; };
-                        if name == "ask_question" { return None; }
+                        if structured_question::is_question(b) { return None; }
                         let (result, is_error, duration_ms) = resolved_tool_results.get(id)
                             .map(|(content, error, duration)| (Some(content), *error, *duration))
                             .unwrap_or((None, false, None));

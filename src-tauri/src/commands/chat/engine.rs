@@ -250,7 +250,7 @@ pub async fn run_conversation_loop(
                 }
                 if msg.role == "assistant" {
                     let q_id = msg.content.iter().find_map(|b| match b {
-                        ContentBlock::ToolUse { id, name, .. } if name == "ask_question" => {
+                        ContentBlock::ToolUse { id, name, input, .. } if name == "ask_question" && super::structured_question::valid(input) => {
                             Some(id.clone())
                         }
                         ContentBlock::QuestionOutput { id, .. } => Some(id.clone()),
@@ -672,7 +672,7 @@ pub async fn run_conversation_loop(
 
         // Loop detection must run before saving the assistant message to avoid orphaned ToolUseBlocks.
         for tc in &api_response.tool_calls {
-            if tc.name == "ask_question" {
+            if tc.name == "ask_question" && super::structured_question::normalize(&tc.input).is_some() {
                 continue;
             }
             let fingerprint = format!("{}:{}", tc.name, tc.input);
@@ -799,10 +799,8 @@ pub async fn run_conversation_loop(
         .ok();
 
         // ask_question pauses the loop — user must answer via the UI before we continue
-        if api_response
-            .tool_calls
-            .iter()
-            .any(|tc| tc.name == "ask_question" && agent_config.tool_scope.chat_allows(&tc.name))
+        if agent_config.tool_scope.chat_allows("ask_question")
+            && assistant_msg.content.iter().any(super::structured_question::is_question)
         {
             log_backend(
                 "info",
