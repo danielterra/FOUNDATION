@@ -53,7 +53,7 @@ pub struct Widget {
     pub content: Option<String>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OpenWidgetResult {
     #[serde(flatten)]
     widget: Widget,
@@ -648,9 +648,9 @@ pub fn owl_find_widgets_for_entity(
 }
 
 pub fn owl_delete_widget(conn: &mut Connection, widget_id: &str) -> Result<(), String> {
-    let widget = Individual::get(conn, widget_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("Widget not found: {}", widget_id))?;
+    let Some(widget) = Individual::get(conn, widget_id).map_err(|e| e.to_string())? else {
+        return Ok(());
+    };
     if prop_bool(&widget, PRED_SYSTEM_MANAGED)
         || prop_str(&widget, PRED_WIDGET_TYPE).as_deref() == Some("whatsapp_hub")
     {
@@ -697,11 +697,16 @@ fn ensure_whatsapp_hub_widget_in_transaction(
     owl_insert_widget(conn, &widget)
 }
 
+// @ac foundation:AcceptanceCriterion_1798412114924
 fn owl_update_widget_position(
     conn: &mut Connection,
     widget_id: &str,
     position: &Position,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    if !Individual::exists(conn, widget_id).map_err(|e| e.to_string())? {
+        return Ok(false);
+    }
+
     let ind = Individual::new(widget_id);
     ind.add_property(
         conn,
@@ -716,7 +721,8 @@ fn owl_update_widget_position(
         vec![Object::Number(position.y)],
         WIDGET_ORIGIN,
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 fn owl_update_widget_window_state(
@@ -822,6 +828,57 @@ mod tests {
             (PRED_BLACKBOARD.into(), Object::Iri(board.into())),
         ];
         widget
+    }
+
+    #[test]
+    fn stale_graph_widget_commands_leave_the_persisted_inspector_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = crate::eavto::initialize_db(&dir.path().join("stale-widget.sqlite"))
+            .unwrap();
+        foundation_core::owl::seed_icon_library(&mut conn);
+        let board = "foundation:fixture_board";
+        Individual::new(board)
+            .assert(&mut conn, BLACKBOARD_CLASS, board, BLACKBOARD_ICON, WIDGET_ORIGIN)
+            .unwrap();
+        let widget = Widget {
+            id: "foundation:Widget_inspector_fixture_diagram_fixture_board".into(),
+            widget_type: "inspector".into(),
+            entity_id: "foundation:target".into(),
+            position: Position { x: 24.0, y: 48.0 },
+            width: 500.0,
+            default_width_role: "3/6".into(),
+            height: 500.0,
+            window_state: WindowState::Normal,
+            blackboard_iri: board.into(),
+            system_managed: false,
+            spec_template_iri: None,
+            content: None,
+        };
+        owl_insert_widget(&mut conn, &widget).unwrap();
+
+        for stale in [
+            "foundation:Widget_graph_fixture_diagram_fixture_board",
+            "foundation:Widget_missing_fixture_board",
+        ] {
+            assert!(!owl_update_widget_position(&mut conn, stale, &Position { x: 100.0, y: 200.0 })
+                .expect("a delayed move for an absent widget is harmless"));
+            owl_delete_widget(&mut conn, stale)
+                .expect("closing a widget already absent is harmless");
+            assert!(!Individual::exists(&conn, stale).unwrap());
+        }
+
+        let dimensions =
+            std::collections::HashMap::from([("inspector".into(), (500.0, 500.0, "3/6".into()))]);
+        let load = |conn: &Connection| {
+            find_existing_widget_by_id(conn, &widget.id, &widget.entity_id, board, &dimensions)
+                .unwrap().unwrap()
+        };
+        let found = load(&conn);
+        assert_eq!((found.position.x, found.position.y), (24.0, 48.0));
+        owl_update_widget_position(&mut conn, &widget.id, &Position { x: 72.0, y: 96.0 })
+            .unwrap();
+        let moved = load(&conn);
+        assert_eq!((moved.position.x, moved.position.y), (72.0, 96.0));
     }
 
     #[test]
@@ -2199,29 +2256,30 @@ pub async fn widget_blackboard__add_widget(
         content: None,
     };
 
-    let result = OpenWidgetResult {
-        widget: widget.clone(),
-        already_existed: false,
-    };
-    app.emit("widget-added", result.clone()).ok();
-
-    let widget_clone = widget.clone();
+    // @ac foundation:AcceptanceCriterion_1798412114808
     let persisted = executor
         .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
-            // Concurrent opens can both resolve before either write commits.
-            // Never overwrite the first widget's persisted position or state.
-            if !Individual::exists(conn, &widget_clone.id).map_err(|error| error.to_string())? {
-                owl_insert_widget(conn, &widget_clone)?;
-            }
-            Ok(widget_clone.id.clone())
+            crate::owl::with_transaction(conn, |conn| {
+                // Two opens may resolve before either commits. Return the placement
+                // that actually owns this IRI, including its existing position.
+                let dimensions = std::collections::HashMap::from([(
+                    widget.widget_type.clone(),
+                    (widget.width, widget.height, widget.default_width_role.clone()),
+                )]);
+                let existing = find_existing_widget_by_id(
+                    conn, &widget.id, &widget.entity_id, &widget.blackboard_iri, &dimensions,
+                )?;
+                let result = if let Some(widget) = existing {
+                    OpenWidgetResult { widget, already_existed: true }
+                } else {
+                    owl_insert_widget(conn, &widget)?;
+                    OpenWidgetResult { widget, already_existed: false }
+                };
+                serde_json::to_string(&result).map_err(|err| err.to_string())
+            })
         })
-        .await;
-    if let Err(error) = persisted {
-        app.emit("widget-add-failed", widget.id.clone()).ok();
-        return Err(error);
-    }
-    // A concurrent failed attempt may have rolled back its optimistic event.
-    // Repeat the event after the durable write so the successful attempt wins.
+        .await?;
+    let result: OpenWidgetResult = serde_json::from_str(&persisted).map_err(|err| err.to_string())?;
     app.emit("widget-added", result.clone()).ok();
 
     Ok(result)
@@ -2256,16 +2314,24 @@ pub async fn widget_blackboard__remove_widget(
 #[tauri::command]
 #[allow(non_snake_case)]
 pub async fn widget_blackboard__update_widget_position(
+    app: AppHandle,
     widget_id: String,
     position: Position,
     executor: State<'_, DbExecutor>,
 ) -> Result<(), String> {
-    executor
+    let id_for_write = widget_id.clone();
+    let updated = executor
         .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
-            owl_update_widget_position(conn, &widget_id, &position)?;
-            Ok("updated".to_string())
+            Ok(if owl_update_widget_position(conn, &id_for_write, &position)? {
+                "updated".to_owned()
+            } else {
+                "absent".to_owned()
+            })
         })
         .await?;
+    if updated == "absent" {
+        app.emit("widget-removed", widget_id).ok();
+    }
     Ok(())
 }
 
