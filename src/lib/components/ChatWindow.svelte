@@ -2,6 +2,7 @@
 	import { invoke } from '@tauri-apps/api/core';
 	import { onMount, onDestroy } from 'svelte';
 	import { createEntitySubscription } from '#lib/realtime/subscriptions';
+	import { OBJECTIVE_OWNER, readPersonalObjectiveIds } from '#lib/chatObjectivePresentation.js';
 	import { createChatEffectiveModelLoader } from '#lib/chatEffectiveModel.js';
 	import { avatarFeedback } from '#lib/chatAvatarPresentation.js';
 	import { chatPhaseStatusLabel } from '#lib/chatStatusPresentation.js';
@@ -35,48 +36,79 @@
 	// @story foundation:UserStory_1798410400966
 	// @ac foundation:AcceptanceCriterion_1798410424377
 	// @ac foundation:AcceptanceCriterion_1798410424410
+	// @ac foundation:AcceptanceCriterion_1798501810187
+	// @ac foundation:AcceptanceCriterion_1798501810218
 	let focusState = $state(null);
 	let focusLoadVersion = 0;
-	async function loadFocus(conversationId) {
+	const NOVA_CONVERSATION = 'foundation:UserNovaConversation';
+	let ownerSnapshot = null;
+	let focusRefreshTimer;
+	const objectiveSub = createEntitySubscription(event => {
+		const conversationId = activeConversationIri;
 		if (!conversationId) return;
+		const changed = event.changedPredicates;
+		const reconcile = event.replayRequired || event.connectionReset;
+		if (!reconcile && event.type !== 'deleted' && (event.type !== 'updated' ||
+			(changed?.length && !changed.some(predicate => [
+				OBJECTIVE_OWNER, 'foundation:hasStatus', 'rdfs:label', 'foundation:hasParentObjective',
+				'rdfs:comment', 'foundation:conversationFocusState', 'rdf:type'
+			].includes(predicate))))) return;
+		if (reconcile || event.type === 'deleted' || !changed?.length ||
+			changed.includes(OBJECTIVE_OWNER) || changed.includes('rdf:type')) ownerSnapshot = null;
+		// An ownership write can arrive as both an entity update and a predicate invalidation.
+		focusLoadVersion++;
+		clearTimeout(focusRefreshTimer);
+		focusRefreshTimer = setTimeout(() => void loadFocus(conversationId), 25);
+	});
+
+	async function loadFocus(conversationId) {
+		if (!conversationId || chatDestroyed || conversationId !== activeConversationIri) return;
+		clearTimeout(focusRefreshTimer);
 		const version = ++focusLoadVersion;
+		const current = () => version === focusLoadVersion && conversationId === activeConversationIri;
 		try {
+			let personalObjectiveIds;
+			if (conversationId === NOVA_CONVERSATION) {
+				try {
+					// Subscribe before reading so an assignment during the read invalidates it.
+					if (!ownerSnapshot) {
+						await objectiveSub.synchronize();
+						if (!current()) return;
+						ownerSnapshot = readPersonalObjectiveIds(invoke);
+					}
+					personalObjectiveIds = await ownerSnapshot;
+					if (!current()) return;
+					objectiveSub.setIris([conversationId, ...personalObjectiveIds,
+						...(focusState?.objectives ?? []).map(objective => objective.id)]);
+					await objectiveSub.synchronize();
+				} catch (err) {
+					if (!current()) return;
+					// Still load the canonical chat projection if the subscription bridge is reconnecting.
+					ownerSnapshot = null;
+					console.warn('Could not synchronize objective membership:', err);
+				}
+				if (!current()) return;
+			}
 			const state = await invoke('chat__focus_state', { conversationId });
-			if (version === focusLoadVersion && conversationId === activeConversationIri) applyFocusState(conversationId, state);
+			if (!current()) return;
+			focusState = { ...state, personalObjectiveIds };
+			objectiveSub.setIris([conversationId, ...(personalObjectiveIds ?? []),
+				...(state?.objectives ?? []).map(objective => objective.id)]);
 		} catch (err) {
+			if (!current()) return;
+			ownerSnapshot = null;
 			console.warn('Could not load conversation focus:', err);
 		}
 	}
 	$effect(() => {
 		const conversationId = activeConversationIri;
 		focusState = null;
+		ownerSnapshot = null;
 		focusLoadVersion++;
+		clearTimeout(focusRefreshTimer);
+		objectiveSub.setIris(conversationId ? [conversationId] : []);
+		objectiveSub.setPredicates(conversationId === NOVA_CONVERSATION ? [OBJECTIVE_OWNER] : []);
 		if (conversationId) void loadFocus(conversationId);
-	});
-	function applyFocusState(conversationId, state) {
-		if (conversationId !== activeConversationIri) return;
-		focusLoadVersion++;
-		focusState = state;
-	}
-	const objectiveSub = createEntitySubscription(event => {
-		const conversationId = activeConversationIri;
-		if (!conversationId) return;
-		if (event.replayRequired || event.type === 'deleted'
-			|| (event.type === 'updated' && (
-				!event.changedPredicates?.length || event.changedPredicates.some(predicate =>
-					predicate === 'foundation:hasStatus' || predicate === 'rdfs:label'
-					|| predicate === 'foundation:objectiveOwner' || predicate === 'foundation:hasParentObjective'
-					|| predicate === 'rdfs:comment' || predicate === 'foundation:conversationFocusState'
-				)
-			))) {
-			void loadFocus(conversationId);
-		}
-	});
-	$effect(() => {
-		const conversationId = activeConversationIri;
-		objectiveSub.setIris(conversationId
-			? [conversationId, ...(focusState?.objectives ?? []).map(objective => objective.id)]
-			: []);
 	});
 	// Refresh the links when persisted messages arrive, without reacting to streaming chunks.
 	let lastPersistedMessage = $derived(messages.filter(m => m?.iri && !m.iri.startsWith('optimistic_')).at(-1)?.iri);
@@ -209,6 +241,7 @@
 	onDestroy(() => {
 		chatDestroyed = true;
 		focusLoadVersion++;
+		clearTimeout(focusRefreshTimer);
 		objectiveSub.destroy();
 		modelLoader.invalidate();
 		window.removeEventListener('foundation:settings-closed', onSettingsClosed);
