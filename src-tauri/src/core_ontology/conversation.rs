@@ -1,6 +1,7 @@
 use crate::owl::{
-    get_all_iri_properties, get_literal_property, is_instance_of, Connection, Individual, Result,
+    get_all_iri_properties, is_instance_of, Connection, Individual, OwlError, Result,
 };
+use rusqlite::OptionalExtension;
 
 const CONVERSATION_CLASS: &str = "foundation:AIConversation";
 const PARTICIPANT_PROPERTY: &str = "foundation:hasParticipant";
@@ -18,49 +19,41 @@ pub fn is_human_conversation(conn: &Connection, conversation_iri: &str) -> Resul
     )
 }
 
-/// Returns the active, agent-backed conversation containing the newest current message.
+/// Select the most recent conversation owned by chat recovery. Task and
+/// step conversations are resumed by their respective executors.
 pub fn find_most_recent_active_conversation(conn: &Connection) -> Result<Option<String>> {
-    let candidates = ["user", "assistant"]
-        .into_iter()
-        .map(|role| {
-            Individual::find_class_instance_ordered_by_child_timestamp(
-                conn,
-                CONVERSATION_CLASS,
-                "foundation:handledBy",
-                "foundation:partOfConversation",
-                "foundation:sentAt",
-                "foundation:role",
-                role,
-            )
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let mut most_recent: Option<(i64, String)> = None;
-    for conversation_iri in candidates.into_iter().flatten() {
-        let Some(message_iri) =
-            super::chat::find_messages_by_conversation(conn, &conversation_iri, 1, 0)?
-                .into_iter()
-                .next()
-        else {
-            continue;
-        };
-        let Some(sent_at) = get_literal_property(conn, &message_iri, "foundation:sentAt")? else {
-            continue;
-        };
-        let Ok(timestamp) = chrono::DateTime::parse_from_rfc3339(&sent_at) else {
-            continue;
-        };
-        let timestamp_ms = timestamp.timestamp_millis();
-
-        if most_recent
-            .as_ref()
-            .is_none_or(|(current_ms, _)| timestamp_ms > *current_ms)
-        {
-            most_recent = Some((timestamp_ms, conversation_iri));
-        }
-    }
-
-    Ok(most_recent.map(|(_, iri)| iri))
+    conn.query_row(
+        "WITH candidates AS (
+             SELECT conv.subject, (
+                 SELECT MAX(sent.object_value)
+                 FROM triples_current link
+                 JOIN triples_current sent ON sent.subject = link.subject
+                   AND sent.predicate = 'foundation:sentAt'
+                 JOIN triples_current role ON role.subject = link.subject
+                   AND role.predicate = 'foundation:role'
+                   AND role.object_value IN ('user', 'assistant')
+                 WHERE link.predicate = 'foundation:partOfConversation'
+                   AND link.object = conv.subject
+             ) AS last_message
+             FROM triples_current conv
+             WHERE conv.predicate = 'rdf:type' AND conv.object = ?1
+               AND EXISTS (
+                   SELECT 1 FROM triples_current agent
+                   WHERE agent.subject = conv.subject AND agent.predicate = 'foundation:handledBy'
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM triples_current origin
+                   WHERE origin.subject = conv.subject
+                     AND origin.predicate IN ('foundation:generatedByTask', 'foundation:generatedByStep')
+               )
+         )
+         SELECT subject FROM candidates WHERE last_message IS NOT NULL
+         ORDER BY last_message DESC, subject ASC LIMIT 1",
+        [CONVERSATION_CLASS],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|error| OwlError::DatabaseError(error.to_string()))
 }
 
 /// Returns the IRI of the conversation with the most recent user message
@@ -223,6 +216,24 @@ mod tests {
         .unwrap();
 
         assert_eq!(find_most_recent_active_conversation(&conn).unwrap(), None);
+    }
+
+    #[test]
+    fn most_recent_active_conversation_skips_sources_owned_by_workers() {
+        let mut conn = setup_test_db();
+        insert_conversation(&mut conn, "test:chat");
+        insert_message(&mut conn, "test:human-msg", "test:chat", 1_000);
+        for (conversation, message, predicate, timestamp) in [
+            ("test:task-conversation", "test:task-msg", "foundation:generatedByTask", 2_000),
+            ("test:step-conversation", "test:step-msg", "foundation:generatedByStep", 3_000),
+        ] {
+            insert_conversation(&mut conn, conversation);
+            insert_message(&mut conn, message, conversation, timestamp);
+            store::assert_triples(&mut conn, &[Triple::new(
+                conversation, predicate, Object::Iri("test:worker-owner".into()),
+            )], "test").unwrap();
+        }
+        assert_eq!(find_most_recent_active_conversation(&conn).unwrap().as_deref(), Some("test:chat"));
     }
 
     #[test]

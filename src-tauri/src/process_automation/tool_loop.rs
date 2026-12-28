@@ -843,16 +843,8 @@ fn compact_tool_result_content(content: &serde_json::Value) -> Option<String> {
     (!descriptions.is_empty()).then(|| descriptions.join(" "))
 }
 
-/// Summarise the message history into a single user message so the loop can continue
-/// without hitting the context limit. Returns None if the compaction call itself fails,
-/// leaving the original messages intact so the loop can still attempt one more iteration.
-async fn compact_messages(
-    provider: &AiProvider,
-    messages: &[ChatMessage],
-    system: Option<&str>,
-    max_tokens: u32,
-) -> Option<Vec<ChatMessage>> {
-    let history: String = messages
+fn compaction_history(messages: &[ChatMessage]) -> String {
+    messages
         .iter()
         .map(|m| {
             let role = &m.role;
@@ -868,10 +860,23 @@ async fn compact_messages(
                     .collect::<Vec<_>>()
                     .join(" "),
             };
-            format!("[{}]: {}", role, &text[..text.len().min(500)])
+            let end = text.floor_char_boundary(500);
+            format!("[{role}]: {}", &text[..end])
         })
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n")
+}
+
+/// Summarise the message history into a single user message so the loop can continue
+/// without hitting the context limit. Returns None if the compaction call itself fails,
+/// leaving the original messages intact so the loop can still attempt one more iteration.
+async fn compact_messages(
+    provider: &AiProvider,
+    messages: &[ChatMessage],
+    system: Option<&str>,
+    max_tokens: u32,
+) -> Option<Vec<ChatMessage>> {
+    let history = compaction_history(messages);
 
     let compaction_prompt = format!(
         "Summarise the following task execution history. Preserve: the original task objective, \
@@ -1578,6 +1583,24 @@ mod tests {
 
 #[cfg(test)]
 mod compaction_policy_tests {
+    #[test]
+    fn task_compaction_snippet_preserves_utf8_when_byte_limit_splits_a_character() {
+        use crate::ai::{ChatMessage, providers::ContentBlock};
+        let prefix = "a".repeat(499);
+        let text = format!("{prefix}ó saldo");
+        let messages = [
+            ChatMessage::text("assistant", &text),
+            ChatMessage::with_blocks("user", vec![ContentBlock::ToolResult {
+                tool_use_id: "fixture-tool".into(), content: serde_json::Value::String(text), is_error: None,
+            }]),
+            ChatMessage::text("assistant", format!("{}ó fora", "a".repeat(498))),
+        ];
+        let history = super::compaction_history(&messages);
+        assert_eq!(history.lines().next(), Some(format!("[assistant]: {prefix}").as_str()));
+        assert_eq!(history.lines().nth(1), Some(format!("[user]: {prefix}").as_str()));
+        assert!(history.lines().nth(2).unwrap().ends_with('ó'));
+    }
+
     #[test]
     fn pairs_next_input_usage_once_and_preserves_unknown() {
         let mut before = Some(120);
