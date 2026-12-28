@@ -1,5 +1,4 @@
 <script>
-	import ThinkingDots from './ThinkingDots.svelte';
 	import { Button } from '#lib/components/ui/button';
 	import { Textarea } from '#lib/components/ui/textarea';
 
@@ -7,8 +6,6 @@
 		inputText = $bindable(''),
 		isLoading,
 		hasPendingAttachments,
-		aiStatus,
-		elapsedSeconds,
 		onSend,
 		onKeydown,
 		onInput,
@@ -18,7 +15,6 @@
 		fileInputElement = $bindable(null),
 		editingMessageIri = null,
 		onCancelEdit = null,
-		onCancelAI = null,
 	} = $props();
 
 	function openFilePicker() {
@@ -35,29 +31,6 @@
 	multiple
 	style="display: none;"
 />
-
-<!-- AI Status Indicator -->
-{#if aiStatus}
-	<div class="ai-status-indicator">
-		<div class="ai-status-content">
-			{#if aiStatus.phase === 'tool'}
-				<span class="material-symbols-outlined phase-icon">build</span>
-			{:else if aiStatus.phase === 'prep' || aiStatus.phase === 'compaction'}
-				<span class="material-symbols-outlined phase-icon">schedule</span>
-			{:else}
-				<ThinkingDots />
-			{/if}
-			<span class="ai-status-text">{aiStatus.status} ({elapsedSeconds}s)</span>
-		</div>
-		{#if onCancelAI}
-			<!-- @story foundation:UserStory_1796701884929 -->
-			<!-- @ac foundation:AcceptanceCriterion_1796701856234 -->
-			<Button variant="ghost" size="icon" onclick={onCancelAI} title="Stop (ESC)" aria-label="Stop AI">
-				<span class="material-symbols-outlined">stop_circle</span>
-			</Button>
-		{/if}
-	</div>
-{/if}
 
 <!-- Edit mode banner -->
 {#if editingMessageIri}
@@ -98,56 +71,6 @@
 </div>
 
 <style>
-	/* AI Status Indicator */
-	.ai-status-indicator {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		padding: 12px 16px;
-		margin-bottom: 12px;
-		background: color-mix(in srgb, var(--color-transition) 10%, transparent);
-		border-radius: var(--radius);
-		animation: fadeIn 0.3s;
-	}
-
-	.ai-status-content {
-		display: flex;
-		align-items: center;
-		gap: 12px;
-	}
-
-	.phase-icon {
-		font-size: 18px;
-		color: var(--color-transition);
-		animation: thinking-pulse 1.5s ease-in-out infinite;
-	}
-
-	@keyframes thinking-pulse {
-		0%, 100% { opacity: 0.7; }
-		50% { opacity: 1; }
-	}
-
-	.ai-status-text {
-		font-size: 14px;
-		color: var(--color-transition);
-		font-weight: 500;
-		animation: pulse-opacity 1.5s ease-in-out infinite;
-	}
-
-	@keyframes pulse-opacity {
-		0%, 100% {
-			opacity: 0.7;
-		}
-		50% {
-			opacity: 1;
-		}
-	}
-
-	@keyframes fadeIn {
-		from { opacity: 0; }
-		to { opacity: 1; }
-	}
-
 	/* Edit banner */
 	.edit-banner {
 		display: flex;

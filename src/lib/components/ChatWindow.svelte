@@ -1117,7 +1117,8 @@
 		{onCloseConversation}
 	/>
 	{#key activeConversationIri}
-		<ChatOverview {focusState} {avatarPhase} avatarSignal={avatarSignals[activeConversationIri]} />
+		<ChatOverview {focusState} {avatarPhase} avatarSignal={avatarSignals[activeConversationIri]}
+			{aiStatus} {elapsedSeconds} onCancelAI={cancelAI} />
 	{/key}
 	<!-- @ac foundation:AcceptanceCriterion_1798485736830 -->
 	<div class="chat-content">
@@ -1150,8 +1151,6 @@
 				bind:inputText
 				{isLoading}
 				hasPendingAttachments={pendingAttachments.length > 0}
-				{aiStatus}
-				{elapsedSeconds}
 				onSend={sendMessage}
 				onKeydown={handleKeydown}
 				onInput={() => noteAvatarActivity(activeConversationIri)}
@@ -1161,7 +1160,6 @@
 				bind:fileInputElement
 				{editingMessageIri}
 				onCancelEdit={cancelEdit}
-				onCancelAI={cancelAI}
 			/>
 		{/if}
 	</div>

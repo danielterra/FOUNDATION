@@ -43,24 +43,31 @@
 		const element = avatar;
 		const desired = action;
 		let cancelled = false;
-		let repeat;
-		// Clearing the preceding action also clears the input/waiting hold.
+		let frame;
 		element.reset();
-		const play = () => {
-			if (!cancelled) void Promise.resolve(element.play(desired))
-				.catch(error => console.warn('[Chat] Could not animate BoopFace:', error));
-		};
-		function repeatInspect(event) {
-			if (desired === 'inspect' && event.detail?.action === 'inspect' && event.detail?.phase === 'end') {
-				repeat = setTimeout(play, 120);
+
+		async function animate() {
+			if (cancelled) return;
+			try {
+				if (desired === 'waiting-bloom') {
+					await element.startWaiting({ variant: 'bloom' });
+				} else if (desired === 'input') {
+					await element.input(true);
+				} else {
+					await element.play(desired);
+					if (desired === 'inspect' && !cancelled) {
+						frame = requestAnimationFrame(animate);
+					}
+				}
+			} catch (error) {
+				if (!cancelled) console.warn('[Chat] Could not animate BoopFace:', error);
 			}
 		}
-		element.addEventListener('action-state', repeatInspect);
-		play();
+
+		void animate();
 		return () => {
 			cancelled = true;
-			clearTimeout(repeat);
-			element.removeEventListener('action-state', repeatInspect);
+			if (frame !== undefined) cancelAnimationFrame(frame);
 		};
 	});
 </script>
