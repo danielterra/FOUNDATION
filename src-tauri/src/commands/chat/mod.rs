@@ -467,6 +467,7 @@ pub async fn chat__send_and_reply(
         Some(first_turn_ctx),
         false,
         thinking_enabled.unwrap_or(false),
+        true,
         &cancellation,
     )
     .await?;
@@ -794,6 +795,7 @@ pub async fn chat__get_recent_messages(
                                     .as_deref() == Some(super::chat_storage::TASK_RECEIPT_STOP_REASON),
                                 "input_tokens": input_tokens,
                                 "output_tokens": output_tokens,
+                                "generation_duration_ms": super::chat_storage::response_generation_duration_ms(msg_triples),
                                 "estimated_cost": estimated_cost,
                             }));
                         }
@@ -1663,6 +1665,7 @@ pub async fn chat__get_message_by_iri(
                                 .as_deref() == Some(super::chat_storage::TASK_RECEIPT_STOP_REASON),
                             "input_tokens": input_tokens,
                             "output_tokens": output_tokens,
+                            "generation_duration_ms": super::chat_storage::response_generation_duration_ms(msg_triples),
                             "estimated_cost": estimated_cost,
                         }))
                     } else {

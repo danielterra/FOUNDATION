@@ -409,6 +409,9 @@ async fn run_with_optional_replay(
     // Re-inject stored subconscious context so retry/recovery behaves like a fresh send.
     let conv_id_for_sc = conversation_id.clone();
     let context_started = std::time::Instant::now();
+    // An automatic recovery can start after completed provider or tool rounds.
+    // Only an explicit retry can measure a whole new generation.
+    let measure_generation = replay.is_some();
     let thinking = replay.as_ref().is_some_and(|options| options.thinking);
     let first_turn_ctx = if let Some(replay) = replay {
         let agent = agent_config.agent_iri.clone();
@@ -435,6 +438,7 @@ async fn run_with_optional_replay(
         first_turn_ctx,
         silent,
         thinking,
+        measure_generation,
         cancellation,
     )
     .await

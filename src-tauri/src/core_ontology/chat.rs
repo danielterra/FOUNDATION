@@ -1,4 +1,24 @@
-use crate::owl::{Connection, Individual, OwlError};
+use crate::owl::{Connection, Individual, OwlError, Property, PropertyType};
+
+pub(crate) const RESPONSE_GENERATION_DURATION_MS: &str = "foundation:responseGenerationDurationMs";
+
+pub(crate) fn sync_response_duration_property(conn: &mut Connection) -> Result<(), String> {
+    if Property::get(conn, RESPONSE_GENERATION_DURATION_MS).map_err(|error| error.to_string())?.is_none() {
+        Property::new(RESPONSE_GENERATION_DURATION_MS)
+            .assert(
+                conn,
+                PropertyType::DatatypeProperty,
+                "Response generation duration (ms)",
+                Some("Elapsed time from the first model request to the final generated response, including tool rounds."),
+                &["foundation:AIConversationMessage"],
+                Some("xsd:integer"),
+                Some("unit:MilliSEC"),
+                "chat_response_metrics",
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
 
 /// Returns IRIs of messages in `conversation_iri` with sentAt > `since_rfc3339`, ordered
 /// newest-first. The compaction message (if any) is included because its sentAt is always

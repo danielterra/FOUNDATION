@@ -168,10 +168,11 @@ pub async fn create_assistant_message(
     output_tokens: usize,
     cache_creation_tokens: usize,
     cache_read_tokens: usize,
+    generation_duration_ms: Option<i64>,
 ) -> Result<String, String> {
     let blocks: Vec<ContentBlock> = serde_json::from_str(content_json)
         .map_err(|e| format!("Failed to parse content JSON: {}", e))?;
-    create_message(
+    create_message_with_cutoff(
         executor,
         conversation_id,
         "assistant",
@@ -184,8 +185,14 @@ pub async fn create_assistant_message(
             cache_creation_tokens,
             cache_read_tokens,
         )),
+        crate::write_priority::DEFAULT,
+        false,
+        None,
+        None,
+        generation_duration_ms,
     )
     .await
+    .map(|(iri, _)| iri)
 }
 
 pub(crate) async fn create_message(
@@ -237,7 +244,7 @@ async fn create_message_with_priority(
     collect_result_refs: bool,
 ) -> Result<(String, Vec<(String, String)>), String> {
     create_message_with_cutoff(executor, conversation_id, role, blocks, model, stop_reason,
-        tokens, priority, collect_result_refs, None, None).await
+        tokens, priority, collect_result_refs, None, None, None).await
 }
 
 pub(crate) const TASK_RECEIPT_STOP_REASON: &str = "task_receipt";
@@ -253,7 +260,7 @@ pub(crate) async fn create_delegated_result_message(
     let (iri, _) = create_message_with_cutoff(
         executor, conversation, "assistant", vec![ContentBlock::Text { text: text.to_owned() }],
         None, Some(TASK_RECEIPT_STOP_REASON), None, crate::write_priority::USER_ACTION, false, None,
-        Some((task.to_owned(), run, digest, status.to_owned())),
+        Some((task.to_owned(), run, digest, status.to_owned())), None,
     ).await?;
     Ok((!iri.is_empty()).then_some(iri))
 }
@@ -264,7 +271,7 @@ pub(crate) async fn create_compaction_message(
 ) -> Result<String, String> {
     create_message_with_cutoff(executor, conversation_id, "compaction",
         vec![ContentBlock::CompactionSummary { text: summary }], None, None, None,
-        crate::write_priority::DEFAULT, false, Some(cutoff.to_owned()), None)
+        crate::write_priority::DEFAULT, false, Some(cutoff.to_owned()), None, None)
         .await.map(|(iri, _)| iri)
 }
 
@@ -280,6 +287,7 @@ async fn create_message_with_cutoff(
     collect_result_refs: bool,
     cutoff: Option<String>,
     receipt: Option<(String, i64, String, String)>,
+    generation_duration_ms: Option<i64>,
 ) -> Result<(String, Vec<(String, String)>), String> {
     let timestamp = chrono::Utc::now().timestamp_millis();
     let message_iri = if let Some((task, run, _, _)) = &receipt {
@@ -376,6 +384,14 @@ async fn create_message_with_cutoff(
                     &msg_iri_clone,
                     "foundation:receiver",
                     Object::Iri("foundation:ThisUser".to_string()),
+                ));
+            }
+
+            if let Some(duration) = generation_duration_ms {
+                triples.push(Triple::new(
+                    &msg_iri_clone,
+                    crate::core_ontology::chat::RESPONSE_GENERATION_DURATION_MS,
+                    Object::Integer(duration),
                 ));
             }
 
@@ -1488,6 +1504,11 @@ pub fn triple_int(triples: &[Triple], predicate: &str) -> Option<i64> {
                 None
             }
         })
+}
+
+pub(crate) fn response_generation_duration_ms(triples: &[Triple]) -> Option<i64> {
+    triple_int(triples, crate::core_ontology::chat::RESPONSE_GENERATION_DURATION_MS)
+        .filter(|duration| *duration >= 0)
 }
 
 fn triple_iri<'a>(triples: &'a [Triple], predicate: &str) -> Option<&'a str> {
@@ -2882,6 +2903,44 @@ mod delegated_receipt_tests {
                 assert_eq!(crate::owl::get_literal_property(conn, &iri, "foundation:stopReason")
                     .unwrap().as_deref(), Some(TASK_RECEIPT_STOP_REASON));
             }
+            Ok(String::new())
+        }).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod response_duration_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn response_duration_persists_with_tokens_and_is_absent_for_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = crate::owl::initialize_db(&dir.path().join("response-duration.sqlite")).unwrap();
+        crate::core_ontology::chat::sync_response_duration_property(&mut conn).unwrap();
+        crate::core_ontology::chat::sync_response_duration_property(&mut conn).unwrap();
+        let executor = DbExecutor::new_in_memory(conn);
+        let conversation = "test:ResponseDurationConversation";
+        let content = r#"[{"type":"text","text":"Resposta sintética."}]"#;
+        let measured = create_assistant_message(
+            &executor, conversation, content, "fixture", "end_turn", 42, 10, 0, 0, Some(7250),
+        ).await.unwrap();
+        let check = executor.write(move |conn| {
+            let triples = crate::eavto::query::get_by_entity(conn, &measured)
+                .map_err(|error| error.to_string())?.triples;
+            assert_eq!(response_generation_duration_ms(&triples), Some(7250));
+            assert_eq!(triple_int(&triples, "foundation:inputTokens"), Some(42));
+            assert_eq!(triple_int(&triples, "foundation:outputTokens"), Some(10));
+            Ok(String::new())
+        }).await;
+        check.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        let legacy = create_assistant_message(
+            &executor, conversation, content, "fixture", "end_turn", 32, 12, 0, 0, None,
+        ).await.unwrap();
+        executor.write(move |conn| {
+            let triples = crate::eavto::query::get_by_entity(conn, &legacy)
+                .map_err(|error| error.to_string())?.triples;
+            assert_eq!(response_generation_duration_ms(&triples), None);
             Ok(String::new())
         }).await.unwrap();
     }

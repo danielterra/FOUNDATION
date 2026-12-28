@@ -33,6 +33,15 @@
 		clearInterval(ticker);
 	});
 
+	const durationSeconds = new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 1 });
+
+	function formatGenerationDuration(ms) {
+		if (ms < 100) return `${ms} ms`;
+		if (ms < 60000) return `${durationSeconds.format(ms / 1000)} s`;
+		const seconds = Math.floor(ms / 1000);
+		return `${Math.floor(seconds / 60)} min ${seconds % 60} s`;
+	}
+
 	function formatJson(content) {
 		if (typeof content === 'object') return JSON.stringify(content, null, 2);
 		if (typeof content === 'string') {
@@ -302,6 +311,14 @@
 				{#if unit.type === 'text' && unit.output_tokens != null}
 					<span class="token-pill semantic-metadata" title="Total de tokens gerados pelo provedor">
 						<span class="material-symbols-outlined token-pill-icon">arrow_downward</span>{unit.output_tokens.toLocaleString()}
+					</span>
+				{/if}
+				<!-- @story foundation:UserStory_1774441958106 -->
+				<!-- @ac foundation:AcceptanceCriterion_1798474235791 -->
+				{#if unit.type === 'text' && !isStreaming && Number.isFinite(unit.generation_duration_ms) && unit.generation_duration_ms >= 0}
+					<span class="token-pill semantic-metadata" title="Duração total da geração, incluindo ferramentas"
+						aria-label={`Duração total da geração: ${formatGenerationDuration(unit.generation_duration_ms)}`}>
+						<span class="material-symbols-outlined token-pill-icon" aria-hidden="true">timer</span>{formatGenerationDuration(unit.generation_duration_ms)}
 					</span>
 				{/if}
 				{#if unit.type === 'text' && unit.estimated_cost != null}
