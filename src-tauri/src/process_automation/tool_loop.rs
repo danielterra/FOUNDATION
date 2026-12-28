@@ -42,6 +42,8 @@ pub struct ToolLoopConfig {
     pub progress_event: Option<ProgressEventConfig>,
     /// Offer one discovery hint after repeated empty searches in delegated tasks.
     pub task_search_recovery_hint: bool,
+    /// Preserve the authoritative task instructions when replacing dynamic history.
+    pub task_prompt_after_compaction: Option<String>,
     /// Enables durable idempotency for ontology write tools within one ingestion batch.
     pub idempotency_scope: Option<String>,
     /// Compact the in-memory message history when input_tokens / max_tokens reaches this ratio.
@@ -94,6 +96,7 @@ impl Default for ToolLoopConfig {
             completion_tool: None,
             progress_event: None,
             task_search_recovery_hint: false,
+            task_prompt_after_compaction: None,
             idempotency_scope: None,
             compaction_threshold: 0.80,
             context_window: 180_000,
@@ -271,6 +274,7 @@ pub async fn run_tool_loop(
                     &messages,
                     config.system.as_deref(),
                     config.max_tokens,
+                    config.task_prompt_after_compaction.as_deref(),
                 )
                 .await
                 {
@@ -867,6 +871,15 @@ fn compaction_history(messages: &[ChatMessage]) -> String {
         .join("\n")
 }
 
+fn compacted_progress(summary: &str, task_prompt: Option<&str>) -> String {
+    let mut progress = format!("[Resumo do progresso anterior]\n{summary}");
+    if let Some(task_prompt) = task_prompt {
+        progress.push_str("\n\n[Instruções originais da tarefa]\n");
+        progress.push_str(task_prompt);
+    }
+    progress
+}
+
 /// Summarise the message history into a single user message so the loop can continue
 /// without hitting the context limit. Returns None if the compaction call itself fails,
 /// leaving the original messages intact so the loop can still attempt one more iteration.
@@ -875,6 +888,7 @@ async fn compact_messages(
     messages: &[ChatMessage],
     system: Option<&str>,
     max_tokens: u32,
+    task_prompt: Option<&str>,
 ) -> Option<Vec<ChatMessage>> {
     let history = compaction_history(messages);
 
@@ -914,7 +928,7 @@ async fn compact_messages(
         is_context_summary: false,
         is_context_continuation: false,
         role: "user".to_string(),
-        content: MessageContent::Text(format!("[Resumo do progresso anterior]\n{}", summary)),
+        content: MessageContent::Text(compacted_progress(&summary, task_prompt)),
     }])
 }
 
@@ -1583,6 +1597,18 @@ mod tests {
 
 #[cfg(test)]
 mod compaction_policy_tests {
+    #[test]
+    fn preserves_the_authoritative_task_across_repeated_compaction() {
+        let instruction = "Pedido original: verificar novembro. Antes de encerrar, grave foundation:result.";
+        let first = super::compacted_progress("Uma consulta concluída.", Some(instruction));
+        assert!(first.ends_with(instruction));
+        let second = super::compacted_progress("Duas consultas concluídas.", Some(instruction));
+        assert!(second.ends_with(instruction));
+        assert_eq!(second.matches(instruction).count(), 1);
+        assert!(second.contains("Duas consultas concluídas."));
+        assert!(!second.contains("Uma consulta concluída."));
+    }
+
     #[test]
     fn task_compaction_snippet_preserves_utf8_when_byte_limit_splits_a_character() {
         use crate::ai::{ChatMessage, providers::ContentBlock};

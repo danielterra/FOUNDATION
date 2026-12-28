@@ -440,7 +440,7 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
         is_context_summary: false,
         is_context_continuation: false,
         role: "user".to_string(),
-        content: MessageContent::ContentBlocks(vec![ContentBlock::Text { text: task_prompt }]),
+        content: MessageContent::ContentBlocks(vec![ContentBlock::Text { text: task_prompt.clone() }]),
     }];
 
     let mut task_mgr_tools = crate::ai::functions::get_tool_definitions();
@@ -454,6 +454,7 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
         tools: task_mgr_tools,
         max_iterations: MAX_TOOL_LOOPS,
         task_search_recovery_hint: true,
+        task_prompt_after_compaction: Some(task_prompt),
         persist_to: Some(super::tool_loop::PersistConfig {
             conv_iri: conv_iri.clone(),
             model_identifier: agent_config.model_identifier.clone(),
