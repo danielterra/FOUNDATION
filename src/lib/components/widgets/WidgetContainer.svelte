@@ -17,6 +17,7 @@
     canClose = true,
     closePlacement = 'end',
     entityId,
+    representedEntityId,
     canOpenInspector = true,
     canCopyId = true,
     conversationIri = null,
@@ -44,6 +45,7 @@
     canClose?: boolean
     closePlacement?: 'start' | 'end'
     entityId?: string
+    representedEntityId?: string | null
     canOpenInspector?: boolean
     canCopyId?: boolean
     conversationIri?: string | null
@@ -106,11 +108,18 @@
     onClose?.();
   }
 
+  // @story foundation:UserStory_1780787350379
+  // @ac foundation:AcceptanceCriterion_1798414888850
+  // @ac foundation:AcceptanceCriterion_1798414888902
+  // Undefined means the widget directly represents entityId. Null means the
+  // represented entity is not resolved, so do not fall back to the spec IRI.
+  let inspectorTarget = $derived(representedEntityId === undefined ? entityId : representedEntityId);
+
   function openInspector() {
-    if (!entityId) return;
+    if (!inspectorTarget) return;
     invoke('widget_blackboard__add_widget', {
       widgetType: 'inspector',
-      entityId,
+      entityId: inspectorTarget,
       position: null,
       conversationId: conversationIri ?? null,
     }).catch(() => {});
@@ -204,10 +213,11 @@
           ><span class="material-symbols-outlined">{copyState === 'copied' ? 'done' : copyState === 'error' ? 'error' : 'content_copy'}</span></Button>
           <span class="sr-only" aria-live="polite">{copyState === 'copied' ? 'ID copiado' : copyState === 'error' ? 'Não foi possível copiar o ID' : ''}</span>
         {/if}
-        {#if entityId && canOpenInspector}
+        {#if canOpenInspector && (entityId || representedEntityId !== undefined)}
           <Button variant="ghost" size="icon-touch"
             aria-label="Abrir no inspetor"
-            title="Abrir no inspetor"
+            title={inspectorTarget ? 'Abrir no inspetor' : 'Entidade representada indisponível'}
+            disabled={!inspectorTarget}
             onclick={openInspector}
           ><span class="material-symbols-outlined">info</span></Button>
         {/if}

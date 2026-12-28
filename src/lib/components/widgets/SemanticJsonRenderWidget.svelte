@@ -1003,7 +1003,11 @@ import { semanticWidthLimit, addWhatsAppDeliveryProjection, buildRuntimeSemantic
   });
 </script>
 
-<WidgetContainer icon={displayIcon && !isIconUrl(displayIcon) ? displayIcon : 'schema'} iconSrc={displayIcon && isIconUrl(displayIcon) ? displayIcon : null} title={loading || !spec ? displayTitle || 'Widget' : conversationIdentity ? identityLabel(conversationIdentity) : label} {windowState} {onWindowStateChange} onClose={closeWidget} {entityId} {conversationIri} heightMode={isWhatsAppConversation ? 'fixed-max' : 'content'} scrollBody={!isWhatsAppConversation}>
+<WidgetContainer icon={displayIcon && !isIconUrl(displayIcon) ? displayIcon : 'schema'} iconSrc={displayIcon && isIconUrl(displayIcon) ? displayIcon : null} title={loading || !spec ? displayTitle || 'Widget' : conversationIdentity ? identityLabel(conversationIdentity) : label} {windowState} {onWindowStateChange} onClose={closeWidget} {entityId}
+  representedEntityId={!loading && activeLoadIdentity === semanticWidgetLoadIdentity(entityId, specTemplateIri)
+    ? sourceEntityIri || null
+    : null}
+  {conversationIri} heightMode={isWhatsAppConversation ? 'fixed-max' : 'content'} scrollBody={!isWhatsAppConversation}>
   {#snippet footer()}
     {#if isWhatsAppConversation}<div class="conversation-composer"><MessageComposer widgetId={widgetId} onsend={sendWhatsAppText} /></div>{/if}
   {/snippet}
