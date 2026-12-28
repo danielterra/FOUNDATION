@@ -1692,14 +1692,15 @@ pub async fn load_compaction_block(
     const LIVE_TAIL: usize = 10;
     let conversation_id = conversation_id.to_owned();
     executor.read(move |conn| {
+        let snapshot = conn.unchecked_transaction().map_err(|error| error.to_string())?;
+        let conn = &*snapshot;
         let cutoff = crate::owl::get_iri_property(conn, &conversation_id, "foundation:summaryUpToMessage")
             .map_err(|e| e.to_string())?
             .and_then(|iri| crate::owl::get_literal_property(conn, &iri, "foundation:sentAt").ok().flatten());
         let has_cutoff = cutoff.is_some();
-        let ids = match cutoff {
-            Some(since) => crate::core_ontology::chat::find_messages_by_conversation_since(conn, &conversation_id, &since),
-            None => crate::core_ontology::chat::find_messages_by_conversation(conn, &conversation_id, usize::MAX, 0),
-        }.map_err(|e| e.to_string())?;
+        // @ac foundation:AcceptanceCriterion_1798406795248
+        let ids = crate::core_ontology::chat::find_compaction_messages(conn, &conversation_id, cutoff.as_deref())
+            .map_err(|e| e.to_string())?;
         let (summary, selected) = select_compaction_ids(&ids, |chunk| {
             let triples = crate::eavto::query::batch_load_triples_for_subjects(conn, chunk)
                 .map_err(|e| e.to_string())?;
@@ -1779,7 +1780,86 @@ fn select_compaction_ids(
 
 #[cfg(test)]
 mod compaction_selection_tests {
-    use super::select_compaction_ids;
+    use super::{load_compaction_block, select_compaction_ids};
+
+    #[tokio::test]
+    async fn compaction_selects_only_chat_messages_linked_to_the_conversation() {
+        use crate::eavto::{Object, Triple, store};
+        use crate::owl::DbExecutor;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("compaction-roles.sqlite");
+        let mut conn = crate::eavto::initialize_db(&path).unwrap();
+        let conversation = "test:CompactionChat";
+        let iri = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        let at = |subject: &str, sec: usize| Triple::new(
+            subject, "foundation:sentAt", Object::DateTime(format!("2026-01-01T00:00:{sec:02}Z")),
+        );
+        let literal = |s: &str, p: &str, text: &str| Triple::new(s, p, Object::Literal {
+            value: text.into(), datatype: Some("xsd:string".into()), language: None,
+        });
+        let mut facts = Vec::new();
+        for n in 0..14 {
+            let subject = format!("test:Message{n:02}");
+            facts.extend([
+                iri(&subject, "rdf:type", "foundation:AIConversationMessage"),
+                iri(&subject, "foundation:partOfConversation", conversation),
+                at(&subject, n + 1),
+                literal(&subject, "foundation:role", if n % 2 == 0 { "user" } else { "assistant" }),
+            ]);
+        }
+        for (subject, kind, sec) in [
+            ("test:AgentTrace", "foundation:AgentTrace", 20),
+            ("test:AttachedWidget", "foundation:Widget", 4),
+        ] {
+            facts.extend([
+                iri(subject, "rdf:type", kind),
+                iri(subject, "foundation:partOfConversation", conversation),
+                at(subject, sec),
+            ]);
+        }
+        store::assert_triples(&mut conn, &facts, "test").unwrap();
+        let executor = DbExecutor::new(conn, path);
+        let (summary, messages) = load_compaction_block(&executor, conversation).await.unwrap();
+        assert!(summary.is_none());
+        assert_eq!(
+            messages.iter().map(|msg| msg.iri.as_str()).collect::<Vec<_>>(),
+            ["test:Message00", "test:Message01", "test:Message02", "test:Message03"],
+        );
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[1].role, "assistant");
+
+        executor.write(move |conn| {
+            let summary = "test:Summary";
+            let block = "test:SummaryBlock";
+            store::assert_triples(conn, &[
+                iri(conversation, "foundation:summaryUpToMessage", "test:Message02"),
+                iri(summary, "rdf:type", "foundation:AIConversationMessage"),
+                iri(summary, "foundation:partOfConversation", conversation),
+                literal(summary, "foundation:role", "compaction"),
+                iri(summary, "foundation:hasContentBlock", block),
+                literal(block, "foundation:summaryText", "previous synthetic summary"),
+                at(summary, 21),
+            ], "test").map_err(|err| err.to_string())?;
+            Ok(String::new())
+        }).await.unwrap();
+        let (previous, messages) = load_compaction_block(&executor, conversation).await.unwrap();
+        assert_eq!(previous.as_deref(), Some("previous synthetic summary"));
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].iri, "test:Message03");
+
+        executor.write(move |conn| {
+            let malformed = "test:MalformedMessage";
+            store::assert_triples(conn, &[
+                iri(malformed, "rdf:type", "foundation:AIConversationMessage"),
+                iri(malformed, "foundation:partOfConversation", conversation),
+                at(malformed, 22),
+            ], "test").map_err(|err| err.to_string())?;
+            Ok(String::new())
+        }).await.unwrap();
+        let err = load_compaction_block(&executor, conversation).await.unwrap_err();
+        assert_eq!(err, "Missing compaction message role");
+    }
 
     #[test]
     fn selects_oldest_unsummarized_and_keeps_live_tail() {

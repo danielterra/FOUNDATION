@@ -59,6 +59,37 @@ pub fn find_messages_by_conversation(
     )
 }
 
+/// List current chat messages for compaction in reverse chronological order.
+pub fn find_compaction_messages(
+    conn: &Connection,
+    conversation_iri: &str,
+    since: Option<&str>,
+) -> rusqlite::Result<Vec<String>> {
+    // Agent traces and widgets can also link to a conversation. Their records
+    // are distinct from the message stream and need no chat role.
+    let mut stmt = conn.prepare(
+        "WITH linked(subject) AS (
+             SELECT subject FROM triples_current
+             WHERE predicate = 'foundation:partOfConversation' AND object = ?1
+             UNION
+             SELECT subject FROM triples_current
+             WHERE predicate = 'foundation:partOfConversation' AND object IS NULL AND object_value = ?1
+         )
+         SELECT linked.subject FROM linked
+         JOIN triples_current sent ON sent.subject = linked.subject
+             AND sent.predicate = 'foundation:sentAt'
+         WHERE EXISTS (
+             SELECT 1 FROM triples_current kind WHERE kind.subject = linked.subject
+             AND kind.predicate = 'rdf:type' AND kind.object = 'foundation:AIConversationMessage'
+         )
+         GROUP BY linked.subject
+         HAVING ?2 IS NULL OR MAX(sent.object_value) > ?2
+         ORDER BY MAX(sent.object_value) DESC, linked.subject DESC",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![conversation_iri, since], |row| row.get(0))?;
+    rows.collect()
+}
+
 /// Returns the IRI of the first message in `conversation_iri` whose tool result
 /// corresponds to `tool_use_id`. Used to detect duplicate tool-result storage on recovery.
 pub fn find_tool_result_message_iri(
