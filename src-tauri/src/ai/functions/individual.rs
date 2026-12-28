@@ -1093,13 +1093,21 @@ fn describe_individual_one(conn: &Connection, args: &Value) -> ToolResult {
                 }
             }
 
-            if let Ok(Some(class)) = crate::owl::Class::get(conn, class_iri) {
-                for (pred, val) in &class.concept_properties {
-                    if pred == "foundation:aiBehaviorRules" {
-                        if let Some(rule) = val.as_literal() {
-                            class_ai_behavior_rules.push(rule);
-                        }
-                    }
+            // @story foundation:UserStory_1797091002343
+            // @ac foundation:AcceptanceCriterion_1798423317320
+            if crate::owl::Class::exists(conn, class_iri) {
+                if let Ok(rules) = crate::eavto::query::get_by_entity_predicate_internal(
+                    conn,
+                    class_iri,
+                    "foundation:aiBehaviorRules",
+                    false,
+                ) {
+                    class_ai_behavior_rules.extend(
+                        rules
+                            .triples
+                            .into_iter()
+                            .filter_map(|triple| triple.object.as_literal()),
+                    );
                 }
             }
         }
@@ -2085,6 +2093,105 @@ mod property_page_tests {
             .find(|entry| entry["property"] == property_iri)
             .unwrap()
             .clone()
+    }
+
+    #[test]
+    fn describe_individual_reads_class_rules_without_enumerating_instances() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::sync::{Arc, Mutex};
+
+        let mut conn = setup_test_db();
+        let class_iri = "foundation:PopularFixtureClass";
+        let rule_predicate = "foundation:aiBehaviorRules";
+        let literal = |subject: &str, predicate: &str, value: &str| {
+            Triple::new(
+                subject,
+                predicate,
+                Object::Literal {
+                    value: value.to_owned(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                },
+            )
+        };
+        let old = literal(class_iri, rule_predicate, "Removed rule");
+        let mut facts = vec![
+            Triple::new(class_iri, "rdf:type", Object::Iri("owl:Class".into())),
+            literal(class_iri, rule_predicate, "First rule"),
+            literal(class_iri, rule_predicate, "Second rule"),
+            old.clone(),
+            Triple::new(SUBJECT, "rdf:type", Object::Iri(class_iri.into())),
+            literal(SUBJECT, "rdfs:label", "Selected individual"),
+        ];
+        facts.extend((0..3000).map(|i| {
+            Triple::new(
+                format!("test:peer-{i}"),
+                "rdf:type",
+                Object::Iri(class_iri.into()),
+            )
+        }));
+        store::assert_triples(&mut conn, &facts, "test").unwrap();
+        store::retract_triples(&mut conn, &[old], "test").unwrap();
+        conn.execute_batch(
+            "CREATE INDEX fixture_current_rule ON triples(subject, predicate)
+             WHERE is_current=1 AND retracted=0",
+        )
+        .unwrap();
+        let plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT object_value FROM triples_current
+             WHERE subject=?1 AND predicate=?2",
+            )
+            .unwrap()
+            .query_map([class_iri, rule_predicate], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(plan.iter().any(|step| step.contains("SEARCH")), "{plan:?}");
+
+        let stats = Arc::new(Mutex::new([(0usize, 0u128); 4]));
+        let captured = Arc::clone(&stats);
+        conn.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(move |event: TraceEvent<'_>| {
+                if let TraceEvent::Profile(statement, duration) = event {
+                    let sql = statement.expanded_sql().unwrap_or_default();
+                    let stage = if sql.contains("MAX(tx) OVER")
+                        && sql.contains("predicate = 'rdf:type' AND object =")
+                        && sql.contains(class_iri)
+                    {
+                        0
+                    } else if sql.contains("idx_backlinks_active")
+                        || sql.contains("grouped_backlinks")
+                    {
+                        1
+                    } else if sql.contains(rule_predicate) && sql.contains(class_iri) {
+                        2
+                    } else {
+                        3
+                    };
+                    let mut stats = captured.lock().unwrap();
+                    stats[stage].0 += 1;
+                    stats[stage].1 += duration.as_micros();
+                }
+            }),
+        )
+        .unwrap();
+        let start = std::time::Instant::now();
+        let response = describe_individual(&conn, &serde_json::json!({ "iris": [SUBJECT] }));
+        let stats = *stats.lock().unwrap();
+        eprintln!(
+            "describe synthetic: wall_us={} instance_scan={:?} backlinks={:?} rules={:?} other={:?} rule_plan={:?}",
+            start.elapsed().as_micros(), stats[0], stats[1], stats[2], stats[3], plan,
+        );
+        assert!(response.success, "{:?}", response.error);
+        let mut rules = response.result.unwrap()["individuals"][0]["classAiBehaviorRules"]
+            .as_array()
+            .unwrap()
+            .clone();
+        rules.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        assert_eq!(rules, ["First rule", "Second rule"]);
+        assert_eq!(stats[0].0, 0, "description enumerated the class instances");
     }
 
     #[test]
