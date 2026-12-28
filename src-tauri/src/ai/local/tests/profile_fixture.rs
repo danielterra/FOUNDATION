@@ -71,7 +71,7 @@ fn run_nova_profile_fresh_class_reads(scoped: bool) {
                 profile: "/synthetic/profile-fixture.sqlite".into(),
                 agent_iri: "fixture:nova".into(),
                 conversation_iri: "fixture:profile-loop".into(),
-                focus: Some(focus.into()), policy: Some(policy.into()),
+                focus: Some(focus.into()), policy: Some(policy.into()), thinking: false,
             };
             let history = LocalHistory::new(request.system, &format_tools_for_prompt(&tools), &request.messages);
             (history.render(context_window::Window { start: 0, summary: false }), session)
@@ -80,7 +80,7 @@ fn run_nova_profile_fresh_class_reads(scoped: bool) {
                 profile: "/synthetic/profile-fixture.sqlite".into(),
                 agent_iri: "fixture:nova".into(),
                 conversation_iri: "fixture:profile-loop".into(),
-                focus: None, policy: None,
+                focus: None, policy: None, thinking: false,
             })
         };
         let started = Instant::now();
@@ -225,7 +225,7 @@ fn nova_objective_cache_returns_to_prior_scope() {
             agent_iri: "fixture:nova".into(),
             conversation_iri: "fixture:objective-cache".into(),
             focus: Some(scope.into()),
-            policy: Some(policy.into()),
+            policy: Some(policy.into()), thinking: false,
         };
         let history = LocalHistory::new(request.system, "", &request.messages);
         let messages = history.render(context_window::Window { start: 0, summary: false });

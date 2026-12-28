@@ -19,6 +19,7 @@ use crate::ai::providers::{MessageContent, ToolDefinition, UsageInfo};
 use crate::ai::{ChatMessage, GenerateRequest, GenerateResponse, ToolCall};
 
 mod context_window;
+mod gemma_thinking;
 mod metrics;
 mod result_projection;
 mod turn_frames;
@@ -48,6 +49,7 @@ struct SessionCacheKey {
     conversation_iri: String,
     focus: Option<String>,
     policy: Option<String>,
+    thinking: bool,
 }
 
 impl SessionCacheKey {
@@ -222,6 +224,7 @@ struct LocalHistory {
     tool_bytes: usize,
     readable_results: bool,
     objective_budget: bool,
+    thinking: Option<gemma_thinking::CurrentThoughts>,
     summary: Option<ChatMessage>,
     turns: Vec<Vec<ChatMessage>>,
 }
@@ -255,7 +258,7 @@ impl LocalHistory {
             turns.last_mut().unwrap().push(message.clone());
         }
         let objective_budget = crate::ai::objective_context::cache_scope(messages).is_some();
-        Self { system, tool_bytes: tools.len(), readable_results: false, objective_budget, summary, turns }
+        Self { system, tool_bytes: tools.len(), readable_results: false, objective_budget, thinking: None, summary, turns }
     }
 
     fn fit(&self, fits: impl FnMut(&[(String, String)]) -> bool) -> Vec<(String, String)> {
@@ -423,9 +426,7 @@ impl LocalHistory {
                 if self.tool_bytes > 0 { s.tools.add(self.tool_bytes); }
             }
         }
-        let mut append = |msg: &ChatMessage, summary: bool| {
-            if !matches!(msg.role.as_str(), "user" | "assistant") { return; }
-            let text = extract_text_content(&msg.content);
+        let mut append = |msg: &ChatMessage, role: &str, text: String, summary: bool| {
             if text.is_empty() { return; }
             if let Some(s) = sections.as_deref_mut() {
                 let tool = matches!(&msg.content, MessageContent::ContentBlocks(blocks)
@@ -434,20 +435,39 @@ impl LocalHistory {
                 else if tool { s.tool_messages.add(text.len()); }
                 else { s.recent.add(text.len()); }
             }
-            if let Some((role, previous)) = messages.last_mut() {
-                if role == &msg.role {
-                    previous.push('\n');
+            if let Some((previous_role, previous)) = messages.last_mut() {
+                if previous_role == role {
+                    if self.thinking.is_none() || role == "user" { previous.push('\n'); }
                     previous.push_str(&text);
                     return;
                 }
             }
-            messages.push((msg.role.clone(), text));
+            messages.push((role.to_owned(), text));
         };
         if window.summary {
-            if let Some(summary) = &self.summary { append(summary, true); }
+            if let Some(summary) = &self.summary {
+                if self.thinking.is_some() {
+                    for (message, role, text) in gemma_thinking::project_turn(std::slice::from_ref(summary), None) {
+                        append(message, role, text, true);
+                    }
+                } else {
+                    append(summary, &summary.role, extract_text_content(&summary.content), true);
+                }
+            }
         }
-        for turn in self.turns.iter().skip(window.start) {
-            for message in turn { append(message, false); }
+        for (index, turn) in self.turns.iter().enumerate().skip(window.start) {
+            if let Some(thoughts) = &self.thinking {
+                let current = (index + 1 == self.turns.len()).then_some(thoughts);
+                for (message, role, text) in gemma_thinking::project_turn(turn, current) {
+                    append(message, role, text, false);
+                }
+            } else {
+                for message in turn {
+                    if matches!(message.role.as_str(), "user" | "assistant") {
+                        append(message, &message.role, extract_text_content(&message.content), false);
+                    }
+                }
+            }
         }
         messages
     }
@@ -456,6 +476,7 @@ impl LocalHistory {
 pub struct LocalProvider {
     model_path: String,
     cache_identity: Option<(PathBuf, String)>,
+    thoughts: Mutex<gemma_thinking::CurrentThoughts>,
 }
 
 impl LocalProvider {
@@ -463,6 +484,7 @@ impl LocalProvider {
         Self {
             model_path,
             cache_identity: None,
+            thoughts: Mutex::new(gemma_thinking::CurrentThoughts::default()),
         }
     }
 
@@ -505,6 +527,21 @@ impl LocalProvider {
 
         let mut history = LocalHistory::new(request.system.clone(), &tool_injection, &request.messages);
         history.readable_results = tools.iter().any(|tool| tool.name == "read_property_page");
+        let thinking = request.thinking.is_some()
+            && std::path::Path::new(&self.model_path).file_name()
+                .is_some_and(|name| name == crate::commands::local_model::MODEL_IDENTIFIER);
+        // Only the current request's tool calls can retrieve thoughts. The
+        // provider owns this memory, so it never enters persisted history.
+        let thoughts = {
+            let mut previous = self.thoughts.lock().await;
+            let thoughts = previous.for_turn(conversation_id, history.turns.last());
+            *previous = gemma_thinking::CurrentThoughts::default();
+            thoughts
+        };
+        if thinking {
+            history.thinking = Some(thoughts.clone());
+        }
+
         // The typed history is rendered only after the model budget is known.
         let messages = Vec::new();
 
@@ -525,6 +562,7 @@ impl LocalProvider {
                 conversation_iri: conv_id.clone(),
                 focus: crate::ai::objective_context::cache_scope(&request.messages).map(|(_, f)| f.to_owned()),
                 policy: crate::ai::objective_context::cache_scope(&request.messages).map(|(p, _)| p.to_owned()),
+                thinking,
             });
 
         crate::commands::log_backend("info", "[LOCAL AI] Starting inference...");
@@ -615,6 +653,11 @@ impl LocalProvider {
             ));
         }
         let tool_calls = parse_all_tool_calls_from_output(&full_text);
+        if thinking && !tool_calls.is_empty() {
+            let mut thoughts = thoughts;
+            thoughts.record(&tool_calls, stats.thoughts);
+            *self.thoughts.lock().await = thoughts;
+        }
         crate::commands::log_backend(
             "info",
             &format!(
@@ -675,6 +718,8 @@ fn local_stop_reason(tool_calls: &[crate::ai::ToolCall]) -> &'static str {
 pub(crate) struct GemmaChannels {
     hidden: bool,
     pending: String,
+    thought: Option<String>,
+    completed_thoughts: String,
 }
 
 impl GemmaChannels {
@@ -688,19 +733,34 @@ impl GemmaChannels {
             let index = rest.find('<').unwrap_or(rest.len());
             if !self.hidden {
                 visible.push_str(&rest[..index]);
+            } else if let Some(thought) = self.thought.as_mut() {
+                thought.push_str(&rest[..index]);
             }
             rest = &rest[index..];
             if let Some(after) = rest.strip_prefix(OPEN) {
                 self.hidden = true;
+                if let Some(thought) = self.thought.as_mut() {
+                    thought.clear();
+                    thought.push_str(OPEN);
+                }
                 rest = after;
             } else if let Some(after) = rest.strip_prefix(CLOSE) {
                 self.hidden = false;
+                if let Some(thought) = self.thought.as_mut() {
+                    if thought.starts_with(gemma_thinking::THOUGHT) {
+                        self.completed_thoughts.push_str(thought);
+                        self.completed_thoughts.push_str(CLOSE);
+                    }
+                    thought.clear();
+                }
                 rest = after;
             } else if OPEN.starts_with(rest) || CLOSE.starts_with(rest) {
                 break;
             } else {
                 if !self.hidden {
                     visible.push('<');
+                } else if let Some(thought) = self.thought.as_mut() {
+                    thought.push('<');
                 }
                 rest = &rest[1..];
             }
@@ -896,6 +956,7 @@ struct InferenceStats {
     context_facts_selected: usize,
     ttft: Option<std::time::Duration>,
     metrics: Option<metrics::Metrics>,
+    thoughts: String,
     #[cfg(test)]
     load_elapsed: std::time::Duration,
     #[cfg(test)]
@@ -1384,14 +1445,21 @@ fn prepare_local_prompt(
     let history_target = projected_history.as_ref().map(|_| context_window::HISTORY_TARGET_CONTEXT);
     let history = projected_history.as_ref().or(history);
     let objective_budget = history.is_some_and(|h| h.objective_budget);
+    let render = |messages: &[(String, String)]| {
+        if history.is_some_and(|h| h.thinking.is_some()) {
+            Ok(gemma_thinking::render(messages))
+        } else {
+            render_local_prompt(model, template, messages)
+        }
+    };
     let physically_fits = |candidate: &[(String, String)]| {
-        render_local_prompt(model, template, candidate).is_ok_and(|prompt| {
+        render(candidate).is_ok_and(|prompt| {
             let tokens = model.vocab().tokenize(prompt.as_bytes(), false, true).len() + 1;
             context_for_request(tokens, output_tokens, model.n_ctx_train(), profile, memory_budget).is_ok()
         })
     };
     let fits = |candidate: &[(String, String)]| {
-        render_local_prompt(model, template, candidate).is_ok_and(|prompt| {
+        render(candidate).is_ok_and(|prompt| {
             let tokens = model.vocab().tokenize(prompt.as_bytes(), false, true).len() + 1;
             if objective_budget && tokens > crate::ai::objective_context::INPUT_TARGET { return false; }
             let context = context_for_request(tokens, output_tokens, model.n_ctx_train(), profile, memory_budget).ok();
@@ -1401,7 +1469,7 @@ fn prepare_local_prompt(
     let mut fitted = history.map(|history| history.fit_measured(fits, physically_fits, sections.as_deref_mut()));
     let mut messages = fitted.as_deref().unwrap_or(messages);
     // Measure the selected prompt once. Reuse this count for the projection gate.
-    let mut base_prompt = render_local_prompt(model, template, messages)?;
+    let mut base_prompt = render(messages)?;
     let base_tokens = model.vocab().tokenize(base_prompt.as_bytes(), false, true).len() + 1;
     let overflow = output_tokens > 0
         && structural_context(base_tokens, output_tokens, model.n_ctx_train()).is_none();
@@ -1412,7 +1480,7 @@ fn prepare_local_prompt(
         }
         fitted = Some(projected.fit_measured(fits, physically_fits, sections.as_deref_mut()));
         messages = fitted.as_deref().unwrap();
-        base_prompt = render_local_prompt(model, template, messages)?;
+        base_prompt = render(messages)?;
         let tokens = model.vocab().tokenize(base_prompt.as_bytes(), false, true).len() + 1;
         context_for_request(tokens, output_tokens, model.n_ctx_train(), profile, memory_budget)?;
     } else {
@@ -1470,7 +1538,7 @@ fn prepare_local_prompt(
         let count = lower + (upper - lower) / 2;
         let mut candidate = messages.to_vec();
         append_blackboard_data(&mut candidate[user_index].1, &headers, &facts[..count]);
-        let rendered = render_local_prompt(model, template, &candidate)?;
+        let rendered = render(&candidate)?;
         if fits(&rendered).is_ok_and(|context|
             (!objective_budget || model.vocab().tokenize(rendered.as_bytes(), false, true).len() + 1
                 <= crate::ai::objective_context::INPUT_TARGET)
@@ -1693,8 +1761,11 @@ where
         m.required = required_ctx;
         m.prompt = n_input;
     }
+    let hidden = prompt.trim_end().ends_with("<|channel>thought");
     let mut channels = GemmaChannels {
-        hidden: prompt.trim_end().ends_with("<|channel>thought"),
+        hidden,
+        thought: options.history.is_some_and(|h| h.thinking.is_some())
+            .then(|| if hidden { gemma_thinking::THOUGHT.to_owned() } else { String::new() }),
         ..GemmaChannels::default()
     };
     const PROMPT_CHUNK: usize = 512;
@@ -1939,6 +2010,7 @@ where
         context_facts_selected: selected_context_facts,
         ttft,
         metrics: diagnostic,
+        thoughts: channels.completed_thoughts,
         #[cfg(test)]
         load_elapsed,
         #[cfg(test)]

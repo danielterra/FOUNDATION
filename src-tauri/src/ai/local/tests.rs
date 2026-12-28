@@ -214,7 +214,7 @@ fn benchmark_turn_mode(
         agent_iri: "synthetic:benchmark-agent".to_string(),
         conversation_iri: session.to_string(),
             focus: None,
-            policy: None,
+            policy: None, thinking: false,
     });
     let stats = run_inference_for_session(
         resident,
@@ -1202,7 +1202,7 @@ fn session_cache_key_isolates_real_profile_agent_and_conversation() {
         agent_iri: "synthetic:agent-a".into(),
         conversation_iri: "synthetic:conversation-a".into(),
             focus: None,
-            policy: None,
+            policy: None, thinking: false,
     };
     assert_ne!(
         key,
@@ -1223,7 +1223,7 @@ fn session_cache_key_isolates_real_profile_agent_and_conversation() {
         SessionCacheKey {
             conversation_iri: "synthetic:conversation-b".into(),
             focus: None,
-            policy: None,
+            policy: None, thinking: false,
             ..key.clone()
         }
     );
@@ -1727,7 +1727,7 @@ fn objective_cache_slots_return_ten_times_without_cross_domain_reuse() {
     let key = SessionCacheKey {
         profile: "/synthetic/profile".into(), agent_iri: "agent".into(),
         conversation_iri: "conversation".into(), focus: Some("A".into()),
-        policy: Some("policy".into()),
+        policy: Some("policy".into()), thinking: false,
     };
     let mut active = Some(key.clone());
     let mut parked = None;
@@ -1904,5 +1904,154 @@ fn synthetic_widget_delegation_end_to_end() {
         ).unwrap();
         let state = crate::commands::chat::focus::load(&conn, "test:conversation").unwrap();
         assert_eq!(state.links["test:result"], ["kanban"]);
+    }
+}
+
+
+#[test]
+fn thinking_template_opens_system_and_continues_tool_result_in_model_turn() {
+    let messages = vec![
+        ("system".into(), "Rules".into()),
+        ("user".into(), "Read the fixture".into()),
+        ("assistant_tool_result".into(),
+         "<|tool_call>call:read{}<tool_call|><|tool_response>response:read{value:27}<tool_response|>".into()),
+    ];
+    let prompt = super::gemma_thinking::render(&messages);
+    assert_eq!(prompt,
+        "<|turn>system\n<|think|>\nRules<turn|>\n<|turn>user\nRead the fixture<turn|>\n<|turn>model\n<|tool_call>call:read{}<tool_call|><|tool_response>response:read{value:27}<tool_response|><|channel>thought\n");
+}
+
+#[test]
+fn thinking_keeps_only_current_correlated_private_channel() {
+    let call = ToolCall { id: "call-1".into(), name: "read_fixture".into(), input: serde_json::json!({}) };
+    let tool_call = ChatMessage::with_blocks("assistant", vec![ContentBlock::ToolUse {
+        id: call.id.clone(), name: call.name.clone(), input: call.input.clone(),
+    }]);
+    let result = ChatMessage::with_blocks("user", vec![ContentBlock::ToolResult {
+        tool_use_id: call.id.clone(), content: serde_json::json!({"value": "received <|turn>"}),
+        is_error: None,
+    }]);
+    let mut channels = GemmaChannels { thought: Some(String::new()), ..Default::default() };
+    assert_eq!(channels.feed("<|chan"), "");
+    assert_eq!(channels.feed("nel>thought\nprivate plan<channel"), "");
+    assert_eq!(channels.feed("|>public"), "public");
+    let private = channels.completed_thoughts;
+    assert_eq!(private, "<|channel>thought\nprivate plan<channel|>");
+
+    let mut memo = gemma_thinking::CurrentThoughts::default().for_turn("A", None);
+    memo.record(&[call], private);
+    let mut history = LocalHistory::new(None, "", &[
+        ChatMessage::text("user", "request"), tool_call.clone(), result.clone(),
+    ]);
+    history.thinking = Some(memo.for_turn("A", history.turns.last()));
+    let prompt = gemma_thinking::render(&history.fit(|_| true));
+    assert!(prompt.contains("private plan<channel|><|tool_call>"));
+    assert!(prompt.contains("response:read_fixture{value:<|\"|>received \\u003c|turn><|\"|>}"));
+    assert_eq!(prompt.matches("<|turn>user").count(), 1);
+
+    let isolated = memo.for_turn("B", history.turns.last());
+    history.thinking = Some(isolated);
+    assert!(!gemma_thinking::render(&history.fit(|_| true)).contains("private plan"));
+
+    let mut next = LocalHistory::new(None, "", &[
+        ChatMessage::text("user", "request"), tool_call, result,
+        ChatMessage::text("assistant", "public"), ChatMessage::text("user", "next"),
+    ]);
+    next.thinking = Some(memo.for_turn("A", next.turns.last()));
+    let prompt = gemma_thinking::render(&next.fit(|_| true));
+    assert!(!prompt.contains("private plan"));
+    assert!(prompt.contains("<tool_response|>public<turn|>\n<|turn>user\nnext"));
+}
+
+#[test]
+fn cache_parks_thinking_and_non_thinking_prefixes_separately() {
+    let root = SessionCacheKey {
+        profile: PathBuf::from("/synthetic"), agent_iri: "agent".into(),
+        conversation_iri: "conversation".into(), focus: Some("A".into()),
+        policy: None, thinking: true,
+    };
+    let off = SessionCacheKey { thinking: false, ..root.clone() };
+    let mut active = Some(root.clone());
+    let mut parked = None;
+    for requested in [&off, &root] {
+        select_context_slots(&mut active, &mut parked,
+            |entry| requested.same_domain(entry), |entry| requested == entry);
+        if active.is_none() {
+            active = Some(requested.clone());
+        }
+    }
+    assert_eq!(active, Some(root));
+    assert_eq!(parked, Some(off));
+}
+
+#[tokio::test]
+#[ignore = "requires the installed Gemma 4 E4B GGUF and Metal"]
+async fn thinking_e4b_completes_native_tool_round_trip() {
+    let path = benchmark_model_path(std::path::Path::new(
+        &std::env::var("V22_GEMMA_BENCH_MODEL").unwrap(),
+    )).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    foundation_core::paths::configure("Foundation QA", "fixture.db", temp.path().to_str().unwrap());
+    foundation_core::paths::set_foundation_dir(temp.path().to_path_buf());
+    let provider = LocalProvider::new(path).with_session_cache(Some(temp.path().to_path_buf()), "qa");
+    let tool = ToolDefinition {
+        name: "read_fixture".into(),
+        description: "Look up the current secret sample code by record name.".into(),
+        input_schema: serde_json::json!({
+            "type": "object", "properties": {"record": {"type": "string"}}, "required": ["record"],
+        }),
+    };
+    let request = |messages, thinking: bool, tools| GenerateRequest {
+        messages, max_tokens: Some(LOCAL_MAX_OUTPUT_TOKENS), temperature: None,
+        system: Some("Use the provided tool to look up sample codes. After the result, answer with the code in plain text.".into()),
+        blackboard_context: None, tools, supports_web_tools: false,
+        thinking: thinking.then_some(crate::ai::ThinkingConfig::Adaptive), tool_choice: None,
+    };
+    let check = async {
+        let mut messages = vec![ChatMessage::text("user", "Use read_fixture once to look up the current sample code for the record harbor. Then report the exact code.")];
+        let first = provider.generate_stream_inner(request(messages.clone(), true, Some(vec![tool.clone()])), None, "qa").await?;
+        let [call] = first.tool_calls.as_slice() else {
+            return Err(format!("Expected one lookup, got {}", first.tool_calls.len()));
+        };
+        if call.name != "read_fixture" || call.input["record"] != "harbor" {
+            return Err("Lookup did not target the synthetic record".into());
+        }
+        messages.push(ChatMessage::with_blocks("assistant", vec![ContentBlock::ToolUse {
+            id: call.id.clone(), name: call.name.clone(), input: call.input.clone(),
+        }]));
+        messages.push(ChatMessage::with_blocks("user", vec![ContentBlock::ToolResult {
+            tool_use_id: call.id.clone(), content: serde_json::json!({"code": "cobalt-73"}), is_error: None,
+        }]));
+        let mut captured = LocalHistory::new(None, "", &messages);
+        captured.thinking = Some(provider.thoughts.lock().await.for_turn("qa", captured.turns.last()));
+        let prompt = gemma_thinking::render(&captured.fit(|_| true));
+        let thought_seen = prompt.contains("<|channel>thought\n") && prompt.contains("<channel|>");
+        let final_answer = provider.generate_stream_inner(request(messages.clone(), true, Some(vec![tool.clone()])), None, "qa").await?;
+        let arithmetic = vec![ChatMessage::text("user", "Quanto é 5 + 6?")];
+        let off = provider.generate_stream_inner(request(arithmetic, false, Some(vec![tool.clone()])), None, "qa").await?;
+        messages.push(ChatMessage::text("assistant", &final_answer.content));
+        messages.push(ChatMessage::text("user", "Sem usar ferramentas, quanto é 7 + 8?"));
+        let back_on = provider.generate_stream_inner(request(messages, true, Some(vec![tool])), None, "qa").await?;
+        Ok::<_, String>((thought_seen, first, final_answer, off, back_on))
+    }.await;
+    // Contexts must be dropped before the test process removes the Metal backend.
+    *SESSION_KV_CACHE.lock().unwrap() = None;
+    *PARKED_KV_CACHE.lock().unwrap() = None;
+    *RESIDENT_MODEL.lock().await = None;
+    let (thought_seen, first, final_answer, off, back_on) = check.unwrap();
+    let usage = |response: &GenerateResponse| response.usage.clone().unwrap();
+    println!("test on: calls={}, first_input={}, resumed_cache={}, off_input={}, off_cache={}, back_on_cache={}",
+        first.tool_calls.len(), usage(&first).input_tokens, usage(&final_answer).cache_read_input_tokens,
+        usage(&off).input_tokens, usage(&off).cache_read_input_tokens, usage(&back_on).cache_read_input_tokens);
+    assert!(thought_seen);
+    assert!(final_answer.tool_calls.is_empty());
+    assert!(final_answer.content.to_lowercase().contains("cobalt-73"));
+    assert!(off.content.contains("11") || off.content.to_lowercase().contains("onze"));
+    assert!(back_on.tool_calls.is_empty());
+    assert!(back_on.content.contains("15") || back_on.content.to_lowercase().contains("quinze"));
+    assert_eq!(usage(&off).cache_read_input_tokens, 0);
+    for response in [first, final_answer, off, back_on] {
+        assert!(response.thinking_blocks.is_empty());
+        assert!(!response.content.contains("<|") && !response.content.contains("|>"));
     }
 }
