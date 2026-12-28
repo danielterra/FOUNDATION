@@ -220,9 +220,11 @@ pub async fn run_conversation_loop(
         // @ac foundation:AcceptanceCriterion_1798410424422
         // @ac foundation:AcceptanceCriterion_1798410424463
         // Refresh the index each generation, including asynchronous updates.
-        let focus_state = executor.read({
+        let (focus_state, personal) = executor.read({
             let conversation = conversation_id.to_owned();
-            move |conn| super::focus::load(conn, &conversation)
+            // @ac foundation:AcceptanceCriterion_1798497907957
+            move |conn| Ok((super::focus::load(conn, &conversation)?,
+                super::focus::load_personal(conn, &conversation)?))
         }).await?;
         let selected_focus = first_turn_ctx.as_ref().and_then(|ctx| ctx.focus_ids.clone())
             .or_else(|| cached_history.iter().rev().find(|m| !is_task_receipt(m, &focus_state))
@@ -479,7 +481,7 @@ pub async fn run_conversation_loop(
         };
         if scoped || human_conversation {
             crate::ai::objective_context::prepare(
-                &mut request, &selected_focus, &focus_state.index_text(), &agent_config.agent_iri
+                &mut request, &selected_focus, &focus_state.index_with_personal(&personal), &agent_config.agent_iri
             )?;
         }
 

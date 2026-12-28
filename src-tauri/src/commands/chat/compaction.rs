@@ -26,6 +26,10 @@ fn active_compactions(
     ACTIVE.get_or_init(Default::default)
 }
 
+pub(super) fn is_compacting(conversation: &str) -> bool {
+    active_compactions().lock().unwrap_or_else(|e| e.into_inner()).contains_key(conversation)
+}
+
 struct CompactionGuard {
     conversation: String,
     id: u64,

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use tauri::State;
 
-const PROPERTY: &str = "foundation:conversationFocusState";
+use crate::core_ontology::chat::{stored_focus, CONVERSATION_FOCUS as PROPERTY};
 
 pub use super::focus_identity::FocusObjective;
 use super::focus_identity::{create_objective, new_objective, read_objective, update_objective};
@@ -33,6 +33,8 @@ impl DelegationOrigin {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct FocusState {
+    #[serde(default)]
+    pub(crate) history_through_tx: i64,
     pub objectives: Vec<FocusObjective>,
     pub links: BTreeMap<String, Vec<String>>,
     pub last_focus: Vec<String>,
@@ -164,12 +166,20 @@ impl FocusState {
         (vec![objective.id.clone()], Some(objective))
     }
 
+    #[cfg(test)]
     pub fn index_text(&self) -> String {
+        self.index_with_personal(&[])
+    }
+
+    pub(super) fn index_with_personal(&self, personal: &[FocusObjective]) -> String {
         let mut active: Vec<_> = self
             .objectives
             .iter()
             .filter(|o| o.status == "active")
             .collect();
+        let owned = personal.iter().map(|o| o.id.as_str()).collect::<BTreeSet<_>>();
+        active.retain(|o| !owned.contains(o.id.as_str()));
+        active.extend(personal);
         active.sort_by(|a, b| a.id.cmp(&b.id));
         let entries: Vec<_> = active
             .into_iter()
@@ -185,8 +195,14 @@ impl FocusState {
                         *counts.entry(status).or_default() += 1;
                     }
                 }
-                serde_json::json!({"iri": objective.id, "title": objective.title,
-                "summary": objective.summary, "status": objective.status, "parentObjectiveIri": objective.parent_iri, "tasks": counts})
+                let mut entry = serde_json::json!({"iri": objective.id, "title": objective.title,
+                "summary": objective.summary, "status": objective.status, "parentObjectiveIri": objective.parent_iri, "tasks": counts});
+                entry["owner"] = if owned.contains(objective.id.as_str()) {
+                    serde_json::json!("foundation:ThisUser")
+                } else {
+                    serde_json::Value::Null
+                };
+                entry
             })
             .collect();
         serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into())
@@ -253,15 +269,6 @@ pub fn select_history<'a>(
             }
         })
         .collect()
-}
-
-fn stored_focus(conn: &Connection, conversation: &str) -> Result<Option<serde_json::Value>, String> {
-    crate::owl::get_literal_property(conn, conversation, PROPERTY)
-        .map_err(|error| error.to_string())?
-        .filter(|value| !value.is_empty())
-        .map(|value| serde_json::from_str(&value)
-            .map_err(|error| format!("Invalid conversation focus state: {error}")))
-        .transpose()
 }
 
 fn project_focus(conn: &Connection, mut state: FocusState) -> Result<(FocusState, bool), String> {
@@ -647,7 +654,15 @@ pub async fn chat__focus_state(
     executor: State<'_, DbExecutor>,
 ) -> Result<FocusState, String> {
     executor
-        .read(move |conn| load(conn, &conversation_id))
+        .read(move |conn| {
+            let mut view = load(conn, &conversation_id)?;
+            for objective in load_personal(conn, &conversation_id)? {
+                if !view.objectives.iter().any(|o| o.id == objective.id) {
+                    view.objectives.push(objective);
+                }
+            }
+            Ok(view)
+        })
         .await
 }
 
@@ -704,6 +719,7 @@ mod tests {
 
     fn state() -> FocusState {
         FocusState {
+            history_through_tx: 0,
             objectives: ["A", "B", "C"]
                 .iter()
                 .map(|id| FocusObjective {
@@ -1104,5 +1120,224 @@ mod widget_focus_regression {
             let projected = select_history(history, &state, &ids);
             assert_eq!(projected.iter().map(|msg| msg.iri.as_str()).collect::<Vec<_>>(), ["test:new"]);
         }
+    }
+}
+
+// @story foundation:UserStory_1798410400966
+// @ac foundation:AcceptanceCriterion_1798497907957
+/// An explicit ownership edge is the only evidence of personal ownership.
+/// Resolve it at read time. Neither conversation links nor parents grant it.
+pub(super) fn load_personal(
+    conn: &Connection,
+    conversation: &str,
+) -> Result<Vec<FocusObjective>, String> {
+    if conversation != super::conversation::NOVA_CONVERSATION
+        || !crate::core_ontology::conversation::is_human_conversation(conn, conversation)
+            .map_err(|e| e.to_string())?
+    {
+        return Ok(Vec::new());
+    }
+    let ids: BTreeSet<_> = crate::owl::query_by_predicate_object(
+        conn,
+        "foundation:objectiveOwner",
+        "foundation:ThisUser",
+    )
+    .map_err(|e| e.to_string())?
+    .triples
+    .into_iter()
+    .map(|t| t.subject)
+    .collect();
+    let mut result = Vec::new();
+    for id in ids {
+        if let Some(mut objective) = read_objective(conn, &id)?.filter(|o| o.status == "active") {
+            objective.summary = objective.summary.chars().take(120).collect();
+            result.push(objective);
+        }
+    }
+    Ok(result)
+}
+
+pub(super) fn personal_listing(text: &str, personal: &[FocusObjective]) -> Option<String> {
+    let question = text
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let question = question.strip_prefix("nova ").unwrap_or(&question);
+    let question = question.strip_suffix(" por favor").unwrap_or(question);
+    let question = question.strip_suffix(" ativos").unwrap_or(question);
+    if !matches!(
+        question,
+        "quais meus objetivos"
+            | "quais são meus objetivos"
+            | "quais são os meus objetivos"
+            | "liste meus objetivos"
+            | "mostre meus objetivos"
+            | "what are my goals"
+            | "what are my objectives"
+    ) {
+        return None;
+    }
+    if personal.is_empty() {
+        return Some("Não encontrei objetivos ativos com você como titular explícito. Os objetivos sem titular ainda precisam de revisão.".into());
+    }
+    let mut lines = vec!["Seus objetivos pessoais em andamento".to_owned()];
+    for child in [false, true] {
+        for o in personal.iter().filter(|o| o.parent_iri.is_some() == child) {
+            let title = o.title.split_whitespace().collect::<Vec<_>>().join(" ");
+            let title = title.replace(['[', ']', '<', '>', '*', '\u{60}'], "");
+            let parent = o
+                .parent_iri
+                .as_ref()
+                .and_then(|id| personal.iter().find(|p| &p.id == id));
+            let detail = match parent {
+                Some(p) => format!(
+                    " (subobjetivo de {})",
+                    p.title
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .replace(['[', ']', '<', '>', '*', '\u{60}'], "")
+                ),
+                None if child => " (subobjetivo)".to_string(),
+                None => String::new(),
+            };
+            lines.push(format!("- {title}{detail}"));
+        }
+    }
+    Some(lines.join("\n"))
+}
+
+// @story foundation:UserStory_1798410400966
+// @ac foundation:AcceptanceCriterion_1798497907957
+#[cfg(test)]
+mod owner_tests {
+    use super::super::conversation::NOVA_CONVERSATION as NOVA;
+    use super::*;
+    use crate::eavto::{store, Object, Triple};
+
+    #[test]
+    fn personal_index_is_independent_of_the_history_and_never_infers_ownership() {
+        let mut conn = crate::eavto::test_helpers::setup_test_db();
+        let iri = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.to_owned()));
+        let mut rows = vec![
+            iri(NOVA, "rdf:type", "foundation:AIConversation"),
+            iri(NOVA, "foundation:hasParticipant", "foundation:ThisUser"),
+        ];
+        for (id, title, owner, active, parent) in [
+            (
+                "test:a",
+                "Curso de música",
+                "foundation:ThisUser",
+                true,
+                None,
+            ),
+            (
+                "test:b",
+                "Horta comunitária",
+                "foundation:ThisUser",
+                true,
+                None,
+            ),
+            (
+                "test:c",
+                "Plantar ervas",
+                "foundation:ThisUser",
+                true,
+                Some("test:b"),
+            ),
+            ("test:child", "Outro filho", "", true, Some("test:b")),
+            ("test:other", "Outra pessoa", "test:another", true, None),
+            ("test:project", "Projeto", "test:projectOwner", true, None),
+            ("test:old", "Histórico", "foundation:ThisUser", false, None),
+            ("test:ref", "Mera referência", "", true, None),
+        ] {
+            rows.push(iri(id, "rdf:type", "foundation:Objective"));
+            rows.push(iri(
+                id,
+                "foundation:hasStatus",
+                if active {
+                    "foundation:InProgress"
+                } else {
+                    "foundation:Completed"
+                },
+            ));
+            rows.push(Triple::new(
+                id,
+                "rdfs:label",
+                Object::Literal {
+                    value: title.into(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                },
+            ));
+            if let Some(parent) = parent {
+                rows.push(iri(id, "foundation:hasParentObjective", parent));
+            }
+            if !owner.is_empty() {
+                rows.push(iri(id, "foundation:objectiveOwner", owner));
+            } else {
+                rows.push(iri(id, "foundation:relatedTo", "foundation:ThisUser"));
+            }
+        }
+        store::assert_triples(&mut conn, &rows, "test").unwrap();
+        let mut state = FocusState::default();
+        let plan = super::super::delegation_routing::plan_conversation_turn(
+            &conn,
+            NOVA,
+            "test:nova",
+            "Quais meus objetivos?",
+            None,
+            true,
+            &state,
+        )
+        .unwrap();
+        assert!(plan.status_reply.unwrap().contains("Horta comunitária"));
+        assert!(
+            plan.delegation.is_none() && plan.new_objective.is_none() && plan.focus_ids.is_empty()
+        );
+        let first = load_personal(&conn, NOVA).unwrap();
+        let index = state.index_with_personal(&first);
+        let entries: Vec<serde_json::Value> = serde_json::from_str(&index).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[2]["parentObjectiveIri"], "test:b");
+        assert_eq!(entries[0]["owner"], "foundation:ThisUser");
+        let answer = personal_listing("Quais meus objetivos?", &first).unwrap();
+        assert!(
+            answer.contains("Horta comunitária")
+                && answer.contains("Plantar ervas")
+                && answer.contains("Curso de música")
+        );
+        assert!(!answer.contains("Projeto") && !answer.contains("Outro filho"));
+        assert!(personal_listing("Quais meus objetivos? E crie uma tarefa.", &first).is_none());
+        assert!(load_personal(&conn, "test:otherConversation")
+            .unwrap()
+            .is_empty());
+        state.objectives.push(first[0].clone());
+        state.history_through_tx = 999;
+        assert_eq!(
+            state.index_with_personal(&load_personal(&conn, NOVA).unwrap()),
+            index
+        );
+        assert!(state.last_focus.is_empty());
+        assert!(state.task_origins.is_empty());
+        store::retract_triples(
+            &mut conn,
+            &[iri(
+                "test:b",
+                "foundation:objectiveOwner",
+                "foundation:ThisUser",
+            )],
+            "test",
+        )
+        .unwrap();
+        let updated = load_personal(&conn, NOVA).unwrap();
+        assert_eq!(updated.len(), 2);
+        assert!(!state
+            .index_with_personal(&updated)
+            .contains("Horta comunitária"));
+        let answer = personal_listing("Quais são os meus objetivos?", &updated).unwrap();
+        assert!(answer.contains("Plantar ervas") && !answer.contains("Horta comunitária"));
     }
 }

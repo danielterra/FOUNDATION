@@ -28,6 +28,38 @@ pub(super) struct TurnPlan {
 }
 
 // @story foundation:UserStory_1798410400966
+// @ac foundation:AcceptanceCriterion_1798497907957
+pub(super) fn plan_conversation_turn(
+    conn: &Connection,
+    conversation: &str,
+    agent: &str,
+    text: &str,
+    explicit: Option<&[String]>,
+    allow_delegation: bool,
+    state: &FocusState,
+) -> Result<TurnPlan, String> {
+    if conversation != super::conversation::NOVA_CONVERSATION {
+        return plan_turn(conn, agent, text, explicit, allow_delegation, state);
+    }
+    let personal = super::focus::load_personal(conn, conversation)?;
+    if let Some(reply) = super::focus::personal_listing(text, &personal) {
+        return Ok(TurnPlan {
+            focus_ids: vec![],
+            new_objective: None,
+            delegation: None,
+            status_reply: Some(reply),
+        });
+    }
+    let mut available = state.clone();
+    for objective in personal {
+        if !available.objectives.iter().any(|o| o.id == objective.id) {
+            available.objectives.push(objective);
+        }
+    }
+    plan_turn(conn, agent, text, explicit, allow_delegation, &available)
+}
+
+// @story foundation:UserStory_1798410400966
 // @ac foundation:AcceptanceCriterion_1798459940925
 // @ac foundation:AcceptanceCriterion_1798459940940
 pub(super) fn plan_turn(

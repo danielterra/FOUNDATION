@@ -13,7 +13,6 @@
 		removeMatchingOptimisticUserMessage
 	} from '#lib/chatMessageEvents.js';
 	import { openEntity } from '#lib/blackboard';
-	import { marked } from 'marked';
 	import ChatAttachmentPreview from './ChatAttachmentPreview.svelte';
 	import ChatInputArea from './ChatInputArea.svelte';
 	import ChatHeader from './ChatHeader.svelte';
@@ -26,16 +25,9 @@
 	const MESSAGE_PAGE_SIZE = 50;
 	const TEXTAREA_MAX_HEIGHT = 300;
 	const SCROLL_LOAD_THRESHOLD = 100;
-	const MAX_CAMERA_FRAMES_PER_MESSAGE = 4;
 	const MAX_FILE_SIZE_BYTES = 30 * 1024 * 1024;
-	const CAMERA_FRAME_WIDTH = 320;
-	const CAMERA_FRAME_HEIGHT = 240;
-	const JPEG_QUALITY = 0.6;
-	const MAX_CAPTURED_FRAMES = 60;
-	const CAMERA_INACTIVITY_TIMEOUT_MS = 3000;
-
 	// Props
-	let { isOpen = $bindable(false), activeConversationIri = $bindable(null), activeBoardConversationIri = null, onCloseConversation = null } = $props();
+	let { isOpen = $bindable(false), activeConversationIri = $bindable(null), activeBoardConversationIri = null } = $props();
 
 	// State
 	let messages = $state([]);
@@ -73,6 +65,7 @@
 			|| (event.type === 'updated' && (
 				!event.changedPredicates?.length || event.changedPredicates.some(predicate =>
 					predicate === 'foundation:hasStatus' || predicate === 'rdfs:label'
+					|| predicate === 'foundation:objectiveOwner' || predicate === 'foundation:hasParentObjective'
 					|| predicate === 'rdfs:comment' || predicate === 'foundation:conversationFocusState'
 				)
 			))) {
@@ -210,6 +203,7 @@
 	let loadMessagesVersion = 0;
 	let loadMoreMessagesVersion = 0;
 	let unlistenToolRefresh = null;
+	let unlistenHistoryReset = null;
 	let requestToolRefresh = null;
 	let chatDestroyed = false;
 	onDestroy(() => {
@@ -219,28 +213,12 @@
 		modelLoader.invalidate();
 		window.removeEventListener('foundation:settings-closed', onSettingsClosed);
 		unlistenToolRefresh?.();
+		unlistenHistoryReset?.();
 	});
-	let cameraEnabled = $state(localStorage.getItem('camera_vision_enabled') !== 'false');
 	let thinkingEnabled = $state(localStorage.getItem('thinking_enabled') !== 'false');
-	let cameraStream = null;
-	let cameraVideoEl = null;
-	let capturedFrames = [];
-	let captureTimer = null;
-	let captureStarted = false;
-	let inactivityTimer = null;
-
-	$effect(() => {
-		localStorage.setItem('camera_vision_enabled', String(cameraEnabled));
-		if (!cameraEnabled) stopCapturing(false);
-	});
-
 	$effect(() => {
 		localStorage.setItem('thinking_enabled', String(thinkingEnabled));
 	});
-
-	function toggleCamera() {
-		cameraEnabled = !cameraEnabled;
-	}
 
 	function toggleThinking() {
 		thinkingEnabled = !thinkingEnabled;
@@ -366,6 +344,7 @@
 	$effect(() => {
 		const conversationIri = activeConversationIri;
 		if (!isInitialized || conversationIri === loadedConversationIri) return;
+		if (clearDialog?.open) clearDialog.close();
 		loadedConversationIri = conversationIri;
 		clearStreaming();
 		inputText = conversationIri ? localStorage.getItem(`draft_${conversationIri}`) ?? '' : '';
@@ -393,6 +372,11 @@
 			await loadMessages();
 		};
 
+		const unlistenClear = await listen('chat-history-cleared', ({ payload }) => {
+			if (!clearing) resetTimeline(payload.conversationId);
+		});
+		if (chatDestroyed) unlistenClear();
+		else unlistenHistoryReset = unlistenClear;
 		const unlistenImport = await listen('import-complete', async () => {
 			await initializeApp();
 		});
@@ -522,11 +506,6 @@
 			}
 		};
 	});
-
-	function renderMarkdown(text) {
-		if (!text) return '';
-		return marked.parse(text, { breaks: true, gfm: true });
-	}
 
 	function autoResizeTextarea() {
 		if (!textareaElement) return;
@@ -748,7 +727,7 @@
 
 	async function retryMessage(iri) {
 		const convIri = activeConversationIri;
-		if ((convLoading[convIri]?.isLoading ?? false) || !isInitialized) return;
+		if (clearing || (convLoading[convIri]?.isLoading ?? false) || !isInitialized) return;
 		if (iri.startsWith('optimistic_')) return;
 
 		const attemptId = crypto.randomUUID();
@@ -771,7 +750,7 @@
 	async function sendMessage() {
 		const convIri = activeConversationIri;
 		if (!convIri) return;
-		if ((!inputText.trim() && pendingAttachments.length === 0) || activeOperation || !isInitialized) return;
+		if (clearing || (!inputText.trim() && pendingAttachments.length === 0) || activeOperation || !isInitialized) return;
 
 		const content = inputText.trim();
 
@@ -802,9 +781,6 @@
 			fileSize: a.fileSize,
 			mimeType: a.mimeType,
 		}));
-		const cameraImages = cameraEnabled ? selectEvenly(capturedFrames, MAX_CAMERA_FRAMES_PER_MESSAGE) : [];
-		stopCapturing(false);
-
 		inputText = '';
 		pendingAttachments = [];
 
@@ -836,7 +812,7 @@
 			longitude: userLocation?.longitude ?? null,
 			attachmentIris: attachmentIris.length > 0 ? attachmentIris : null,
 			conversationId: convIri,
-			cameraImages: cameraImages.length > 0 ? cameraImages : null,
+			cameraImages: null,
 			thinkingEnabled,
 		}).then(() => {
 			void loadFocus(convIri);
@@ -888,62 +864,46 @@
 		}
 	}
 
-	function downloadChat() {
+	// @story foundation:UserStory_1798410400966
+	// @ac foundation:AcceptanceCriterion_1798497907947
+	let clearDialog;
+	let clearTarget = $state(null);
+	let clearing = $state(false);
+	const clearDisabled = $derived(!activeConversationIri || !isInitialized || isLoadingMessages ||
+		!!activeOperation || clearing || messages.some(message => message?.iri?.startsWith('optimistic_')));
+
+	function requestClearHistory() {
+		if (clearDisabled) return;
+		clearTarget = activeConversationIri;
+		clearDialog.showModal();
+	}
+
+	function resetTimeline(conversationId) {
+		if (activeConversationIri !== conversationId) return;
+		loadMessagesVersion++;
+		loadMoreMessagesVersion++;
+		messageLimit = MESSAGE_PAGE_SIZE;
+		isLoadingMore = hasMoreMessages = false;
+		messages = [];
+		clearStreaming();
+		if (editingMessageIri) cancelEdit();
+		dismissError();
+		void loadFocus(conversationId);
+		void loadMessages();
+	}
+
+	async function confirmClearHistory() {
+		const conversationId = clearTarget;
+		if (clearDisabled || !conversationId || conversationId !== activeConversationIri) return;
+		clearing = true;
 		try {
-			if (messages.length === 0) {
-				alert('No messages to export');
-				return;
-			}
-
-			let text = '# Chat Export\n\n';
-
-			for (const msg of messages) {
-				text += `## Message: ${msg.iri}\n`;
-				text += `**From:** ${msg.senderLabel} (${msg.senderIri})\n`;
-				text += `**To:** ${msg.receiverLabel} (${msg.receiverIri})\n`;
-				text += `**Time:** ${msg.sentAt}\n\n`;
-
-				if (msg.content) {
-					text += `**Content:**\n${msg.content}\n\n`;
-				}
-
-				if (msg.toolUses && msg.toolUses.length > 0) {
-					text += `**Tool Uses:**\n`;
-					for (const toolUse of msg.toolUses) {
-						text += `  - IRI: ${toolUse.iri}\n`;
-						text += `    Tool: ${toolUse.toolName}\n`;
-						text += `    Tool Use ID: ${toolUse.toolUseId}\n`;
-						text += `    Input: ${toolUse.input}\n`;
-					}
-					text += '\n';
-				}
-
-				if (msg.toolResults && msg.toolResults.length > 0) {
-					text += `**Tool Results:**\n`;
-					for (const result of msg.toolResults) {
-						text += `  - IRI: ${result.iri}\n`;
-						text += `    Result of: ${result.resultOfIri}\n`;
-						text += `    Success: ${result.isSuccess}\n`;
-						text += `    Content: ${result.resultContent}\n`;
-					}
-					text += '\n';
-				}
-
-				text += '---\n\n';
-			}
-
-			const blob = new Blob([text], { type: 'text/plain' });
-			const url = URL.createObjectURL(blob);
-			const a = document.createElement('a');
-			a.href = url;
-			a.download = `chat-export-${new Date().toISOString()}.txt`;
-			document.body.appendChild(a);
-			a.click();
-			document.body.removeChild(a);
-			URL.revokeObjectURL(url);
+			await invoke('chat__clear_history', { conversationId });
+			resetTimeline(conversationId);
 		} catch (err) {
-			console.error('Download error:', err);
-			alert('Failed to download: ' + err.message);
+			if (conversationId === activeConversationIri) showError(err);
+		} finally {
+			clearing = false;
+			clearDialog.close();
 		}
 	}
 
@@ -1039,99 +999,30 @@
 		pendingAttachments = pendingAttachments.filter(a => a.iri !== iri);
 	}
 
-	async function initCamera() {
-		if (cameraStream) return;
-		try {
-			cameraStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-			cameraVideoEl = document.createElement('video');
-			cameraVideoEl.srcObject = cameraStream;
-			cameraVideoEl.muted = true;
-			cameraVideoEl.autoplay = true;
-			await cameraVideoEl.play();
-		} catch {
-			cameraStream = null;
-			cameraVideoEl = null;
-		}
-	}
-
-	function captureFrame() {
-		if (!cameraVideoEl || cameraVideoEl.readyState < 2) return null;
-		try {
-			const canvas = document.createElement('canvas');
-			canvas.width = CAMERA_FRAME_WIDTH;
-			canvas.height = CAMERA_FRAME_HEIGHT;
-			canvas.getContext('2d').drawImage(cameraVideoEl, 0, 0, CAMERA_FRAME_WIDTH, CAMERA_FRAME_HEIGHT);
-			return canvas.toDataURL('image/jpeg', JPEG_QUALITY).split(',')[1];
-		} catch {
-			return null;
-		}
-	}
-
-	function startCapturing() {
-		captureStarted = true;
-		initCamera().then(() => {
-			if (!captureStarted) return;
-			captureTimer = setInterval(() => {
-				if (capturedFrames.length >= MAX_CAPTURED_FRAMES) return;
-				const frame = captureFrame();
-				if (frame) capturedFrames.push(frame);
-			}, 1000);
-		});
-	}
-
-	function stopCapturing(keepFrames) {
-		captureStarted = false;
-		clearInterval(captureTimer);
-		captureTimer = null;
-		clearTimeout(inactivityTimer);
-		inactivityTimer = null;
-		if (!keepFrames) capturedFrames = [];
-		if (cameraStream) {
-			cameraStream.getTracks().forEach(t => t.stop());
-			cameraStream = null;
-			cameraVideoEl = null;
-		}
-	}
-
-	function resetCaptureInactivityTimer() {
-		clearTimeout(inactivityTimer);
-		inactivityTimer = setTimeout(() => stopCapturing(true), CAMERA_INACTIVITY_TIMEOUT_MS);
-	}
-
-	function selectEvenly(arr, n) {
-		if (arr.length === 0) return [];
-		if (arr.length <= n) return arr;
-		const result = [];
-		for (let i = 0; i < n; i++) {
-			result.push(arr[Math.round(i * (arr.length - 1) / (n - 1))]);
-		}
-		return result;
-	}
-
-	$effect(() => {
-		if (inputText.length > 0 && cameraEnabled) {
-			if (!captureStarted) startCapturing();
-			resetCaptureInactivityTimer();
-		} else {
-			stopCapturing(false);
-		}
-	});
-
 </script>
 
 <div class="chat-panel">
 	<ChatHeader
 		{conversationAgent}
 		onOpenAgentInspector={openAgentInspector}
-		onDownloadChat={downloadChat}
-		{cameraEnabled}
-		onToggleCamera={toggleCamera}
+		onClearHistory={requestClearHistory}
+		{clearDisabled}
 		{thinkingEnabled}
 		onToggleThinking={toggleThinking}
 		{activeModelInfo}
 		{activeModelError}
-		{onCloseConversation}
 	/>
+	<!-- @ac foundation:AcceptanceCriterion_1798497907921 -->
+	<dialog class="clear-history" bind:this={clearDialog} aria-labelledby="clear-chat-title"
+		aria-describedby="clear-chat-description" onclose={() => { clearTarget = null; }}>
+		<h2 id="clear-chat-title">Limpar este chat?</h2>
+		<p id="clear-chat-description">A conversa vai recomeçar sem as mensagens anteriores. Os objetivos, as tarefas e as outras conversas serão mantidos.</p>
+		<div>
+			<button disabled={clearing} onclick={() => clearDialog.close()}>Cancelar</button>
+			<button disabled={clearDisabled || clearTarget !== activeConversationIri}
+				onclick={confirmClearHistory}>{clearing ? 'Limpando…' : 'Limpar chat'}</button>
+		</div>
+	</dialog>
 	{#key activeConversationIri}
 		<ChatOverview {focusState} {avatarPhase} avatarSignal={avatarSignals[activeConversationIri]}
 			{aiStatus} {elapsedSeconds} />
@@ -1183,6 +1074,23 @@
 </div>
 
 <style>
+	.clear-history {
+		margin: auto;
+		width: min(25rem, calc(100vw - 2rem));
+		padding: 1.25rem;
+		border: 1px solid var(--color-interactive);
+		background: #0b1920;
+		color: var(--color-neutral);
+		font: inherit;
+	}
+	.clear-history::backdrop { background: #0009; }
+	.clear-history h2 { font-weight: 600; }
+	.clear-history p { margin: 1rem 0; line-height: 1.5; font-size: var(--type-body); }
+	.clear-history div { display: flex; gap: .75rem; justify-content: end; flex-wrap: wrap; }
+	.clear-history button { padding: .5rem .75rem; cursor: pointer; border: 1px solid currentColor; }
+	.clear-history button:last-child { color: #f39b60; }
+	.clear-history button:disabled { opacity: .5; cursor: default; }
+
 	.chat-panel {
 		position: relative;
 		font-family: var(--font-body);

@@ -37,9 +37,10 @@ pub(super) fn delete_messages_from_timestamp_traced(
         trace.mark("scan_conversation_messages", scan_started);
     }
 
+    let window = super::history_reset::load_window(conn, conversation_iri)?;
     let retract_started = std::time::Instant::now();
     for iri in message_iris {
-        if is_task_receipt(conn, &focus, &iri) {
+        if !window.visible(&iri) || is_task_receipt(conn, &focus, &iri) {
             continue;
         }
         let ind = match Individual::get(conn, &iri) {
@@ -186,8 +187,9 @@ fn latest_non_receipt(
     let mut offset = 0;
     let mut page_size = 1;
     loop {
-        let page = crate::core_ontology::chat::find_messages_by_conversation(conn, conversation, page_size, offset)
-            .map_err(|error| error.to_string())?;
+        let page = crate::core_ontology::chat::recent_in_window(
+            conn, conversation, focus.history_through_tx, page_size, offset,
+        )?;
         if let Some(iri) = page.iter().find(|iri| !is_task_receipt(conn, focus, iri)) {
             return Ok(Some(iri.clone()));
         }
@@ -211,7 +213,7 @@ fn latest_human_message(conn: &Connection, conversation: &str) -> Result<Option<
          JOIN triples_current sent ON sent.subject = msg.subject AND sent.predicate = 'foundation:sentAt'
          WHERE msg.predicate = 'foundation:partOfConversation'
            AND (msg.object = ?1 OR (msg.object IS NULL AND msg.object_value = ?1))
-           AND msg.subject NOT IN (SELECT value FROM json_each(?2))
+           AND msg.tx > ?3 AND msg.subject NOT IN (SELECT value FROM json_each(?2))
            AND EXISTS (
              SELECT 1 FROM triples_current block
              JOIN triples_current kind ON kind.subject = block.object AND kind.predicate = 'rdf:type'
@@ -219,7 +221,7 @@ fn latest_human_message(conn: &Connection, conversation: &str) -> Result<Option<
                AND kind.object <> 'anthropic:ToolResultBlock'
            )
          ORDER BY sent.object_value DESC, msg.subject DESC LIMIT 1",
-        rusqlite::params![conversation, receipts], |row| row.get(0),
+        rusqlite::params![conversation, receipts, focus.history_through_tx], |row| row.get(0),
     ).optional().map_err(|error| error.to_string())
 }
 
@@ -246,7 +248,7 @@ fn plan_replay(
     let selected = options.focus_ids.as_deref().or_else(|| {
         (!options.editing).then(|| state.links.get(&user).map(Vec::as_slice)).flatten()
     });
-    let mut plan = delegation_routing::plan_turn(conn, agent, &text, selected, allow_delegation, &state)?;
+    let mut plan = delegation_routing::plan_conversation_turn(conn, conversation, agent, &text, selected, allow_delegation, &state)?;
 
     let origin = focus::DelegationOrigin::load(conn, &user)?;
     let mut tasks = Vec::new();

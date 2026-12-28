@@ -3,6 +3,7 @@ pub mod compaction;
 pub mod conversation;
 mod avatar;
 mod engine;
+pub(crate) mod history_reset;
 pub(crate) mod focus;
 pub(crate) mod focus_identity;
 mod foundation_context;
@@ -184,6 +185,7 @@ pub async fn chat__send_and_reply(
     executor: State<'_, DbExecutor>,
     cancellation: State<'_, CancellationState>,
 ) -> Result<Vec<serde_json::Value>, String> {
+    let _action = history_reset::reserve(&conversation_id, false)?;
     crate::commands::openai_model_catalog::ensure_fresh_for_conversation(
         app.clone(),
         executor.inner(),
@@ -208,10 +210,11 @@ pub async fn chat__send_and_reply(
         let text = content.clone();
         move |conn| {
             let state = focus::load(conn, &conversation)?;
-            let plan = delegation_routing::plan_turn(
-                conn, &agent, &text, focus_ids.as_deref(), allow_delegation, &state,
+            let plan = delegation_routing::plan_conversation_turn(
+                conn, &conversation, &agent, &text, focus_ids.as_deref(), allow_delegation, &state,
             )?;
-            let scoped = state.has_objective_context() || focus_ids.is_some() || plan.new_objective.is_some();
+            let scoped = state.has_objective_context() || focus_ids.is_some() || plan.new_objective.is_some()
+                || !plan.focus_ids.is_empty() || plan.status_reply.is_some();
             Ok((scoped, plan.focus_ids, plan.new_objective, plan.delegation, plan.status_reply))
         }
     }).await?;
@@ -491,10 +494,9 @@ pub async fn chat__get_recent_messages(
         // Over-fetch raw messages to account for intermediate tool_result / tool_use messages
         // that will be folded into display units and not counted toward `limit`.
         let fetch_count = limit * 5 + 10;
-        let message_iris = crate::core_ontology::chat::find_messages_by_conversation(conn, &conv_id, fetch_count, 0)
-            .map_err(|e| format!("Failed to query messages: {}", e))?;
-
-        // `find_messages_by_conversation` returns newest-first; reverse to chronological order.
+        let after = history_reset::boundary(conn, &conv_id)?;
+        let message_iris = crate::core_ontology::chat::recent_in_window(conn, &conv_id, after, fetch_count, 0)?;
+        // The query returns newest first. Display units are chronological.
         let message_iris: Vec<String> = message_iris.into_iter().rev().collect();
 
         // --- batch load all data (4 queries instead of O(messages × blocks × 10)) ---
@@ -891,6 +893,7 @@ pub async fn chat__edit_and_retry(
     executor: State<'_, DbExecutor>,
     cancellation: State<'_, CancellationState>,
 ) -> Result<Vec<serde_json::Value>, String> {
+    let _action = history_reset::reserve(&conversation_id, false)?;
     if cancellation.has_running_turn(&conversation_id) {
         return Err("A NOVA ainda está respondendo nesta conversa.".into());
     }
@@ -916,6 +919,7 @@ pub async fn chat__edit_and_retry(
             {
                 return Err("A mensagem não pertence a esta conversa.".into());
             }
+            history_reset::load_window(conn, &selected_conversation)?.require(&message_iri)?;
             let focus_state = focus::load(conn, &selected_conversation)?;
             if recovery::is_task_receipt(conn, &focus_state, &message_iri) {
                 return Err("Um recibo de tarefa não é um pedido para repetir.".into());
@@ -1035,6 +1039,7 @@ pub async fn chat__retry_from_message(
     executor: State<'_, DbExecutor>,
     cancellation: State<'_, CancellationState>,
 ) -> Result<Vec<serde_json::Value>, String> {
+    let _action = history_reset::reserve(&conversation_id, false)?;
     let trace = retry_trace::RetryTrace::new(
         attempt_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
     );
@@ -1067,6 +1072,7 @@ pub async fn chat__retry_from_message(
                     {
                         return Err("A mensagem não pertence a esta conversa.".into());
                     }
+                    history_reset::load_window(conn, &selected_conversation)?.require(&message_iri)?;
                     let focus_state = focus::load(conn, &selected_conversation)?;
                     if recovery::is_task_receipt(conn, &focus_state, &message_iri) {
                         return Err("Um recibo de tarefa não é um pedido para repetir.".into());
@@ -1187,6 +1193,7 @@ pub async fn chat__recover_pending_tools(
         &format!("[RECOVERY] Most recent conversation: {}", conv_id),
     );
 
+    let _action = history_reset::reserve(&conv_id, false)?;
     let (history, _) = load_conversation_history(&executor, &conv_id, max_tokens).await?;
 
     super::log_backend(
@@ -1370,6 +1377,8 @@ pub async fn chat__dismiss_question(
     app: tauri::AppHandle,
     executor: State<'_, DbExecutor>,
 ) -> Result<(), String> {
+    let _action = history_reset::reserve(&conversation_id, true)?;
+    history_reset::question(&executor, &conversation_id, &tool_use_id).await?;
     let result_blocks = vec![ContentBlock::ToolResult {
         tool_use_id: tool_use_id.clone(),
         content: "[Question dismissed by user]".to_string(),
@@ -1398,6 +1407,8 @@ pub async fn chat__answer_question(
     app: tauri::AppHandle,
     executor: State<'_, DbExecutor>,
 ) -> Result<(), String> {
+    let _action = history_reset::reserve(&conversation_id, true)?;
+    history_reset::question(&executor, &conversation_id, &tool_use_id).await?;
     let answer_str = match &answer {
         serde_json::Value::String(s) => s.clone(),
         other => serde_json::to_string(other).unwrap_or_default(),
@@ -1423,6 +1434,7 @@ pub async fn chat__answer_question(
     let executor_clone = executor.inner().clone();
     let conv_id = conversation_id.clone();
     tauri::async_runtime::spawn(async move {
+        let _reservation = _action;
         let cancellation = app_clone.state::<CancellationState>();
         if let Err(e) = recovery::run_conversation_from_current_state(
             app_clone.clone(),
@@ -1451,6 +1463,13 @@ pub async fn chat__get_message_by_iri(
     executor: State<'_, DbExecutor>,
 ) -> Result<Option<serde_json::Value>, String> {
     executor.read(move |conn| {
+        if let Some(id) = crate::owl::get_iri_property(conn, &message_iri, "foundation:partOfConversation")
+            .map_err(|e| e.to_string())?
+        {
+            if !history_reset::load_window(conn, &id)?.visible(&message_iri) {
+                return Ok(None);
+            }
+        }
         let message_iris = vec![message_iri.clone()];
 
         let msg_triples_map = Individual::batch_load_triples(conn, &message_iris)

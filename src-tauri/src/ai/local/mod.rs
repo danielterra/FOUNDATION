@@ -2118,6 +2118,17 @@ fn cache_context_fits(
         && memory_budget.is_none_or(|budget| estimated_bytes <= budget)
 }
 
+// @ac foundation:AcceptanceCriterion_1798497907947
+pub(crate) fn forget_conversation(conversation: &str) {
+    let mut active = SESSION_KV_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut parked = PARKED_KV_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    for slot in [&mut *active, &mut *parked] {
+        if slot.as_ref().is_some_and(|entry| entry.key.conversation_iri == conversation) {
+            *slot = None;
+        }
+    }
+}
+
 #[cfg(test)]
 fn clear_session_kv_cache() {
     match SESSION_KV_CACHE.lock() {

@@ -5,14 +5,12 @@
 	let {
 		conversationAgent = null,
 		onOpenAgentInspector,
-		onDownloadChat,
-		cameraEnabled = true,
-		onToggleCamera = null,
+		onClearHistory,
+		clearDisabled = false,
 		thinkingEnabled = true,
 		onToggleThinking = null,
 		activeModelInfo = null,
 		activeModelError = false,
-		onCloseConversation = null,
 	} = $props();
 
 </script>
@@ -24,41 +22,32 @@
 	<div class="chat-header-left">
 		<div class="agent-area">
 			<span class="nova-signal" aria-hidden="true"></span>
-			<Button variant="ghost" class="agent-name-btn" onclick={onOpenAgentInspector} title="Open in inspector">
+			<a class="agent-name-btn" href={conversationAgent?.iri || '#agent'} title="Abrir agente no inspetor"
+				onclick={(event) => { event.preventDefault(); onOpenAgentInspector(); }}>
 				<span class="agent-name">{conversationAgent?.label || 'NOVA'}</span>
 				{#if activeModelInfo?.modelLabel}
 					<span class="agent-model semantic-metadata">{activeModelInfo.modelLabel}</span>
 				{:else if activeModelError}
 					<span class="agent-model semantic-metadata">Model unavailable</span>
 				{/if}
-			</Button>
+			</a>
 		</div>
 	</div>
 	<div class="chat-header-right">
-		{#if onToggleCamera}
-			<span class:toggle-off={!cameraEnabled}>
-				<Button variant="ghost" size="icon"
-					title={cameraEnabled ? 'Camera vision on' : 'Camera vision off'}
-					aria-label="Camera vision" aria-pressed={cameraEnabled}
-					onclick={onToggleCamera}
-				><span class="material-symbols-outlined">{cameraEnabled ? 'videocam' : 'videocam_off'}</span></Button>
-			</span>
-		{/if}
 		{#if onToggleThinking}
 			<span class:toggle-off={!thinkingEnabled}>
 				<Button variant="ghost" size="icon"
-					title={thinkingEnabled ? 'Extended thinking on' : 'Extended thinking off'}
-					aria-label="Extended thinking" aria-pressed={thinkingEnabled}
+					title={thinkingEnabled ? 'Pensamento ligado' : 'Pensamento desligado'}
+					aria-label="Pensamento" aria-pressed={thinkingEnabled}
 					onclick={onToggleThinking}
 				><span class="material-symbols-outlined">{thinkingEnabled ? 'psychology' : 'psychology_alt'}</span></Button>
 			</span>
 		{/if}
-		<Button variant="ghost" size="icon" title="Download chat" aria-label="Download chat" onclick={onDownloadChat}><span class="material-symbols-outlined">download</span></Button>
-		{#if onCloseConversation}
-			<!-- @story foundation:UserStory_1793817924820 -->
-			<!-- @ac foundation:AcceptanceCriterion_1793817916310 -->
-			<Button variant="ghost" size="icon" title="Fechar conversa e voltar à lousa padrão" aria-label="Fechar conversa e voltar à lousa padrão" onclick={onCloseConversation}><span class="material-symbols-outlined">close</span></Button>
-		{/if}
+		<!-- @ac foundation:AcceptanceCriterion_1798497907921 -->
+		<Button variant="ghost" size="icon" aria-label="Limpar chat" title="Limpar chat"
+			disabled={clearDisabled} onclick={onClearHistory}>
+			<span class="material-symbols-outlined" aria-hidden="true">ink_eraser</span>
+		</Button>
 	</div>
 </div>
 
@@ -89,7 +78,8 @@
 		gap: var(--spacing-control-internal);
 	}
 
-	:global([data-slot="button"].agent-name-btn) {
+	.agent-name-btn {
+		text-decoration: none;
 		padding: 0;
 		min-width: 0;
 		flex: 1;
@@ -101,7 +91,7 @@
 		text-align: start;
 	}
 
-	:global([data-slot="button"].agent-name-btn:hover) {
+	.agent-name-btn:hover {
 		background: transparent;
 	}
 
@@ -131,7 +121,7 @@
 		color: #f39b60;
 	}
 
-	:global([data-slot="button"].agent-name-btn:hover) .agent-name {
+	.agent-name-btn:hover .agent-name {
 		color: var(--color-interactive);
 	}
 

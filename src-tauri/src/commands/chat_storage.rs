@@ -449,7 +449,7 @@ async fn create_message_with_cutoff(
             }
 
             let block_identity = msg_iri_clone.trim_start_matches("foundation:AIConversationMessage_");
-            let block_iris = collect_block_triples(conn, &blocks, block_identity, &mut triples)?;
+            let block_iris = collect_block_triples(conn, &conversation_iri, &blocks, block_identity, &mut triples)?;
             for block_iri in &block_iris {
                 triples.push(Triple::new(
                     &msg_iri_clone,
@@ -536,6 +536,7 @@ fn result_refs_allowed(conn: &Connection) -> bool {
 /// Used by `create_message` to batch all writes into a single `append_triples` call.
 fn collect_block_triples(
     conn: &Connection,
+    conversation: &str,
     blocks: &[ContentBlock],
     message_identity: &str,
     out: &mut Vec<Triple>,
@@ -657,22 +658,10 @@ fn collect_block_triples(
                     ));
                 }
                 if !tool_use_id.is_empty() {
-                    let found = Individual::find_by_class_and_properties(
-                        conn,
-                        "anthropic:ToolUseBlock",
-                        &[("anthropic:toolUseId", tool_use_id.as_str())],
-                    )
-                    .ok()
-                    .and_then(|v| v.into_iter().next())
-                    .or_else(|| {
-                        Individual::find_by_class_and_properties(
-                            conn,
-                            "foundation:QuestionOutputBlock",
-                            &[("foundation:questionToolUseId", tool_use_id.as_str())],
-                        )
-                        .ok()
-                        .and_then(|v| v.into_iter().next())
-                    });
+                    let after = super::chat::history_reset::boundary(conn, conversation)?;
+                    let found = crate::core_ontology::chat::current_tool_use(
+                        conn, conversation, after, tool_use_id,
+                    ).map_err(|error| error.to_string())?;
                     if let Some(ref_iri) = found {
                         out.push(Triple::new(
                             &block_iri,
@@ -1724,13 +1713,16 @@ pub async fn load_compaction_block(
     executor.read(move |conn| {
         let snapshot = conn.unchecked_transaction().map_err(|error| error.to_string())?;
         let conn = &*snapshot;
+        let window = super::chat::history_reset::load_window(conn, &conversation_id)?;
         let cutoff = crate::owl::get_iri_property(conn, &conversation_id, "foundation:summaryUpToMessage")
             .map_err(|e| e.to_string())?
+            .filter(|iri| window.visible(iri))
             .and_then(|iri| crate::owl::get_literal_property(conn, &iri, "foundation:sentAt").ok().flatten());
         let has_cutoff = cutoff.is_some();
         // @ac foundation:AcceptanceCriterion_1798406795248
-        let ids = crate::core_ontology::chat::find_compaction_messages(conn, &conversation_id, cutoff.as_deref())
+        let mut ids = crate::core_ontology::chat::find_compaction_messages(conn, &conversation_id, cutoff.as_deref())
             .map_err(|e| e.to_string())?;
+        window.retain(&mut ids);
         let (summary, selected) = select_compaction_ids(&ids, |chunk| {
             let triples = crate::eavto::query::batch_load_triples_for_subjects(conn, chunk)
                 .map_err(|e| e.to_string())?;
@@ -1941,6 +1933,8 @@ pub async fn load_focused_messages(
 ) -> Result<Vec<AIConversationMessage>, String> {
     let conversation = conversation.to_owned();
     executor.read(move |conn| {
+        let mut ids = ids;
+        super::chat::history_reset::load_window(conn, &conversation)?.retain(&mut ids);
         let messages = crate::eavto::query::batch_load_triples_for_subjects(conn, &ids)
             .map_err(|e| e.to_string())?;
         let mut ids: Vec<_> = ids.into_iter().filter(|id| messages.get(id).is_some_and(|triples|
@@ -2016,17 +2010,20 @@ async fn load_conversation_history_impl(
         // If a compaction exists, only load messages after the last summarized message.
         // The compaction message itself is included because its sentAt > summaryUpToMessage.sentAt.
         // This avoids batch-loading thousands of already-summarized messages.
+        let window = super::chat::history_reset::load_window(conn, &conversation_id)?;
         let since_rfc = crate::owl::get_iri_property(conn, &conversation_id, "foundation:summaryUpToMessage")
             .ok()
             .flatten()
+            .filter(|iri| window.visible(iri))
             .and_then(|iri| crate::owl::get_literal_property(conn, &iri, "foundation:sentAt").ok().flatten());
 
-        let iris_desc = match since_rfc.as_deref() {
+        let mut iris_desc = match since_rfc.as_deref() {
             Some(since) => crate::core_ontology::chat::find_messages_by_conversation_since(conn, &conversation_id, since)
                 .map_err(|e| format!("Failed to query messages since cutoff: {}", e))?,
             None => crate::core_ontology::chat::find_messages_by_conversation(conn, &conversation_id, usize::MAX, 0)
                 .map_err(|e| format!("Failed to query messages: {}", e))?,
         };
+        window.retain(&mut iris_desc);
         let t1 = std::time::Instant::now();
 
         if iris_desc.is_empty() {
