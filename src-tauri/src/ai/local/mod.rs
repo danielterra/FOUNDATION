@@ -21,6 +21,9 @@ use crate::ai::{ChatMessage, GenerateRequest, GenerateResponse, ToolCall};
 mod context_window;
 mod gemma_thinking;
 mod metrics;
+mod protocol;
+pub(crate) use protocol::LocalChatProtocol;
+use protocol::{LoadedChatProtocol, ProtocolCacheIdentity};
 mod result_projection;
 mod turn_frames;
 use crate::commands::local_model::{resolve_local_model, LocalModelDescriptor};
@@ -104,6 +107,7 @@ impl OwnedLlamaContext {
 struct SessionKvCache {
     owned: OwnedLlamaContext,
     key: SessionCacheKey,
+    protocol_identity: ProtocolCacheIdentity,
     tokens: Vec<llama_cpp_2::token::LlamaToken>,
     context_tokens: u32,
     last_used: Instant,
@@ -527,9 +531,12 @@ impl LocalProvider {
 
         let mut history = LocalHistory::new(request.system.clone(), &tool_injection, &request.messages);
         history.readable_results = tools.iter().any(|tool| tool.name == "read_property_page");
-        let thinking = request.thinking.is_some()
-            && std::path::Path::new(&self.model_path).file_name()
-                .is_some_and(|name| name == crate::commands::local_model::MODEL_IDENTIFIER);
+        let supports_thinking = std::path::Path::new(&self.model_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|identifier| resolve_local_model(identifier).ok())
+            .is_some_and(|model| model.protocol.supports_thinking());
+        let thinking = request.thinking.is_some() && supports_thinking;
         // Only the current request's tool calls can retrieve thoughts. The
         // provider owns this memory, so it never enters persisted history.
         let thoughts = {
@@ -1427,18 +1434,12 @@ fn extract_quoted_arg(args: &str, key: &str) -> Option<String> {
 // llama.cpp core
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 fn detect_chat_template(
     model: &LlamaModel,
 ) -> Result<llama_cpp_2::model::LlamaChatTemplate, String> {
-    if let Ok(tmpl) = model.chat_template(None) {
-        let test_msg = vec![LlamaChatMessage::new("user".to_string(), "hi".to_string())
-            .map_err(|e| format!("Failed to create test message: {}", e))?];
-        if model.apply_chat_template(&tmpl, &test_msg, true).is_ok() {
-            return Ok(tmpl);
-        }
-    }
-    llama_cpp_2::model::LlamaChatTemplate::new("gemma")
-        .map_err(|e| format!("Failed to create gemma template: {}", e))
+    LoadedChatProtocol::load(model, LocalChatProtocol::Gemma4V1 { supports_thinking: true })
+        .map(|loaded| loaded.template)
 }
 
 fn prepare_local_prompt(
@@ -1723,13 +1724,23 @@ where
     if is_cancelled() {
         return Err("Local generation cancelled".to_string());
     }
-    let template = detect_chat_template(model)?;
+    let loaded = LoadedChatProtocol::load(model, profile.protocol)?;
     let vocab = model.vocab();
+    {
+        let mut parked = PARKED_KV_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        if parked.as_ref().is_some_and(|entry| entry.protocol_identity != loaded.cache_identity) {
+            *parked = None;
+        }
+        if cache.as_ref().is_some_and(|entry| entry.protocol_identity != loaded.cache_identity) {
+            *cache = None;
+            if let Some(m) = diagnostic.as_mut() { m.reasons.push(metrics::CacheReason::SessionChanged); }
+        }
+    }
     let make_prompt = |budget| {
         let mut sections = metrics::Sections::default();
         let (prompt, selected) = prepare_local_prompt(
             model,
-            &template,
+            &loaded.template,
             messages,
             options.blackboard_context,
             options.history,
@@ -1833,6 +1844,7 @@ where
                 *cache = Some(SessionKvCache {
                     owned,
                     key: key.clone(),
+                    protocol_identity: loaded.cache_identity.clone(),
                     tokens: Vec::new(),
                     context_tokens: allocation,
                     last_used: Instant::now(),

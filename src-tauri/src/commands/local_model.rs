@@ -1,3 +1,4 @@
+use crate::ai::local::LocalChatProtocol;
 use futures_util::StreamExt;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -19,6 +20,7 @@ const MODEL_EXPECTED_SHA256: &str =
 #[derive(Clone, Copy)]
 pub(crate) struct LocalModelDescriptor {
     pub identifier: &'static str,
+    pub protocol: LocalChatProtocol,
     pub download_url: &'static str,
     pub expected_size_bytes: u64,
     pub expected_sha256: &'static str,
@@ -48,6 +50,7 @@ pub(crate) fn resolve_local_model(identifier: &str) -> Result<LocalModelDescript
     match identifier {
         MODEL_IDENTIFIER => Ok(LocalModelDescriptor {
             identifier: MODEL_IDENTIFIER,
+            protocol: LocalChatProtocol::Gemma4V1 { supports_thinking: true },
             download_url: "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_K_M.gguf",
             expected_size_bytes: MODEL_EXPECTED_SIZE,
             expected_sha256: MODEL_EXPECTED_SHA256,
@@ -55,6 +58,7 @@ pub(crate) fn resolve_local_model(identifier: &str) -> Result<LocalModelDescript
         }),
         MODEL_12B_IDENTIFIER => Ok(LocalModelDescriptor {
             identifier: MODEL_12B_IDENTIFIER,
+            protocol: LocalChatProtocol::Gemma4V1 { supports_thinking: false },
             download_url: "https://huggingface.co/unsloth/gemma-4-12B-it-GGUF/resolve/main/gemma-4-12b-it-Q4_K_M.gguf",
             expected_size_bytes: 7_121_861_440,
             expected_sha256: "0a270ec9fe6b34f4a0d33992b6135117b484ebc4766ab76b51d4ae8c457e4c42",
