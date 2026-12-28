@@ -42,6 +42,8 @@ pub struct ToolLoopConfig {
     pub progress_event: Option<ProgressEventConfig>,
     /// Offer one discovery hint after repeated empty searches in delegated tasks.
     pub task_search_recovery_hint: bool,
+    /// A restricted child-task capability supplied only by the task executor.
+    pub(crate) task_delegation: Option<crate::ai::functions::delegation::TaskDelegation>,
     /// Preserve the authoritative task instructions when replacing dynamic history.
     pub task_prompt_after_compaction: Option<String>,
     /// Enables durable idempotency for ontology write tools within one ingestion batch.
@@ -96,6 +98,7 @@ impl Default for ToolLoopConfig {
             completion_tool: None,
             progress_event: None,
             task_search_recovery_hint: false,
+            task_delegation: None,
             task_prompt_after_compaction: None,
             idempotency_scope: None,
             compaction_threshold: 0.80,
@@ -436,7 +439,13 @@ pub async fn run_tool_loop(
             )
             .await?;
             let tc_id = tc.id.clone();
-            let result_json = if is_async_tool(&call.name) {
+            let result_json = if call.name == super::task_delegation::TOOL_NAME {
+                let delegation = config.task_delegation.as_ref().ok_or(
+                    "Specialist delegation is unavailable in this task."
+                )?;
+                let result = super::task_delegation::execute(delegation, executor, app, &call.arguments).await;
+                serde_json::to_string(&result).map_err(|error| error.to_string())?
+            } else if is_async_tool(&call.name) {
                 let idempotency_scope = config.idempotency_scope.as_deref();
                 let r = Box::pin(crate::ai::functions::execute_async_tool_with_idempotency(
                     &call,

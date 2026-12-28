@@ -471,7 +471,15 @@ mod tests {
 
     #[test]
     fn catalog_profile_counts_and_capabilities() {
-        let tools = crate::commands::chat::loop_tools::build_conversation_tools();
+        let tools = crate::ai::functions::get_tool_definitions();
+        let chat_tools = crate::commands::chat::loop_tools::build_conversation_tools();
+        let chat_only = chat_tools.iter().filter(|chat| {
+            !tools.iter().any(|catalog| catalog.name == chat.name)
+        }).map(|tool| tool.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(chat_only, ["ask_question", "delegate_task"]);
+        assert!(!chat_tools.iter().any(|tool| {
+            tool.name == "delegate_subtask"
+        }));
         let ontology = [
             "define_class",
             "define_property",

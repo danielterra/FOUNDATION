@@ -184,6 +184,166 @@ pub(crate) fn create(
     })
 }
 
+pub(crate) const SUBTASK_TOOL: &str = "delegate_subtask";
+const ACTIVE_AGENT: &str = "foundation:Status_1773183515321";
+
+#[derive(Clone)]
+pub(crate) struct TaskDelegation {
+    parent: String,
+    sender: String,
+    objective: String,
+    recipients: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubtaskRequest {
+    agent_iri: String,
+    instruction: String,
+    expected_result: String,
+    reason: String,
+}
+
+impl TaskDelegation {
+    pub(crate) fn load(
+        conn: &Connection,
+        parent: &str,
+        sender: &str,
+    ) -> Result<Option<Self>, String> {
+        let link = |subject: &str, property: &str|
+            get_iri_property(conn, subject, property).map_err(|error| error.to_string());
+        if !is_instance_of(conn, parent, "foundation:Task")
+            || !is_instance_of(conn, sender, "foundation:SoftwareAgent")
+            || link(parent, "foundation:assignee")?.as_deref() != Some(sender)
+            || link(sender, "foundation:hasStatus")?.as_deref() != Some(ACTIVE_AGENT)
+        {
+            return Ok(None);
+        }
+        let Some(origin) = link(parent, "foundation:delegatedFromConversation")? else {
+            return Ok(None);
+        };
+        if !is_instance_of(conn, &origin, "foundation:AIConversation") {
+            return Ok(None);
+        }
+        let Some(objective) = link(parent, "foundation:taskObjective")? else {
+            return Ok(None);
+        };
+        if !is_instance_of(conn, &objective, "foundation:Objective") {
+            return Ok(None);
+        }
+        let mut recipients = crate::owl::get_all_iri_properties(conn, sender, "foundation:delegates")
+            .map_err(|error| error.to_string())?;
+        recipients.sort();
+        recipients.dedup();
+        let mut active = Vec::new();
+        for recipient in recipients {
+            if recipient != sender
+                && is_instance_of(conn, &recipient, "foundation:SoftwareAgent")
+                && link(&recipient, "foundation:hasStatus")?.as_deref() == Some(ACTIVE_AGENT)
+            {
+                active.push(recipient);
+            }
+        }
+        Ok((!active.is_empty()).then(|| Self {
+            parent: parent.to_owned(),
+            sender: sender.to_owned(),
+            objective,
+            recipients: active,
+        }))
+    }
+
+    pub(crate) fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: SUBTASK_TOOL.into(),
+            description: "Ask one configured specialist for a focused contribution to this task. Foundation keeps the objective and returns the specialist's result.".into(),
+            input_schema: json!({
+                "type":"object",
+                "properties": {
+                    "agent_iri": {"type":"string","enum":self.recipients},
+                    "instruction": {"type":"string","description":"Requirements and constraints for this specialist."},
+                    "expected_result": {"type":"string","description":"The exact contribution needed."}
+                },
+                "required":["agent_iri","instruction","expected_result"],
+                "additionalProperties":false
+            }),
+        }
+    }
+
+    // @story foundation:UserStory_1776084579676
+    // @ac foundation:AcceptanceCriterion_1798484524880
+    pub(crate) fn create(
+        &self,
+        conn: &mut Connection,
+        input: &Value,
+        app: Option<&tauri::AppHandle>,
+    ) -> ToolResult {
+        let request: SubtaskRequest = match serde_json::from_value(input.clone()) {
+            Ok(request) => request,
+            Err(error) => return failure(format!("Invalid specialist delegation arguments: {error}")),
+        };
+        let (recipient, instruction, expected) = (
+            request.agent_iri.trim(), request.instruction.trim(), request.expected_result.trim()
+        );
+        if instruction.is_empty() || expected.is_empty() || request.reason.trim().is_empty() {
+            return failure("Specialist delegation requires an instruction, expected result and reason.");
+        }
+        if !self.recipients.iter().any(|agent| agent == recipient) {
+            return failure("The requested specialist is outside this task's delegation profile.");
+        }
+
+        batch::run_atomic(conn, &json!([null]), app, |conn, _| {
+            let outcome = (|| -> Result<Value, String> {
+                // Re-read the scope even for an identical retry. A removed edge
+                // must not authorize creating a task or reading its old result.
+                let current = Self::load(conn, &self.parent, &self.sender)?
+                    .ok_or("This task no longer has a specialist delegation profile.")?;
+                let property = |subject, predicate|
+                    get_iri_property(conn, subject, predicate).map_err(|error| error.to_string());
+                if current.objective != self.objective
+                    || !current.recipients.iter().any(|agent| agent == recipient)
+                    || property(&self.parent, "foundation:hasStatus")?.as_deref() != Some("foundation:InProgress")
+                {
+                    return Err("The parent objective, task state or specialist permission changed.".into());
+                }
+                let identity = json!([self.parent, recipient, self.objective, instruction, expected]);
+                let digest = hex::encode(Sha256::digest(identity.to_string().as_bytes()));
+                let child = format!("foundation:Task_DelegatedSubtask_{digest}");
+                if is_instance_of(conn, &child, "foundation:Task") {
+                    if property(&child, "foundation:assignee")?.as_deref() != Some(recipient)
+                        || property(&child, "foundation:taskObjective")?.as_deref() != Some(self.objective.as_str())
+                        || !crate::owl::has_property_iri(conn, &child, "foundation:relatedTo", &self.parent)
+                    {
+                        return Err("The existing specialist task no longer matches this request.".into());
+                    }
+                    return Ok(json!({"iri":child,"objective_iri":self.objective,"reused":true}));
+                }
+                // No delegatedFromConversation: the caller resumes with the structured
+                // tool result, rather than receiving a second, standalone chat receipt.
+                let title: String = expected.lines().next().unwrap_or(expected).chars().take(96).collect();
+                asserted_iri(individual::assert_individual_at(conn, &json!({
+                    "class_iri":"foundation:Task",
+                    "label":title,
+                    "comment":format!("{instruction}
+
+Expected result
+{expected}"),
+                    "properties":[
+                        {"property_iri":"foundation:assignee","values":[recipient]},
+                        {"property_iri":"foundation:taskObjective","values":[self.objective]},
+                        {"property_iri":"foundation:relatedTo","values":[self.parent]},
+                        {"property_iri":"foundation:hasStatus","values":["foundation:InProgress"]}
+                    ]
+                }), Some(&child)))?;
+                Ok(json!({"iri":child,"objective_iri":self.objective,"reused":false}))
+            })();
+            match outcome {
+                Ok(result) => ToolResult { success: true, result: Some(result), error: None, concept: None },
+                Err(error) => failure(error),
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn fixture() -> Connection {
     use crate::eavto::{test_helpers::setup_test_db, Triple};
@@ -391,6 +551,93 @@ mod tests {
         let state = focus::load(&conn, "test:conversation").unwrap();
         assert_eq!(state.task_origins[task], ["test:objective"]);
         assert_eq!(state.links["test:result"], ["test:objective"]);
+    }
+
+    #[test]
+    fn nova_to_read_only_analyst_to_configured_specialists_reuses_tasks_and_inherits_the_objective() {
+        use crate::eavto::{Object, Triple};
+        let mut conn = fixture();
+        let iri = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        let mut facts = vec![
+            iri("foundation:relatedTo", "rdf:type", "owl:ObjectProperty"),
+            iri("foundation:relatedTo", "rdfs:domain", "owl:Thing"),
+            iri("foundation:relatedTo", "rdfs:range", "owl:Thing"),
+            iri("test:analyst", "foundation:delegates", "test:widget-designer"),
+            iri("test:analyst", "foundation:delegates", "test:ontologist"),
+            iri("test:analyst", "foundation:delegates", "test:automator"),
+            iri("test:analyst", "foundation:delegates", "test:analyst"),
+            iri("test:analyst", "foundation:delegates", "test:inactive"),
+        ];
+        for agent in ["test:analyst", "test:ontologist", "test:automator", "test:outsider", "test:inactive"] {
+            facts.push(iri(agent, "rdf:type", "foundation:SoftwareAgent"));
+            if agent != "test:inactive" {
+                facts.push(iri(agent, "foundation:hasStatus", ACTIVE_AGENT));
+            }
+        }
+        crate::owl::assert_raw_triples_with_tx(&mut conn, &facts, "test").unwrap();
+        let request = json!({
+            "agent_iri":"test:analyst", "objective_iri":"test:objective",
+            "instruction":"Coordinate a synthetic report",
+            "expected_result":"Validated live report"
+        });
+        let first = create(&mut conn, "test:conversation", "test:assistant", "test:user", &request, None);
+        assert!(first.success, "{:?}", first.error);
+        let parent = first.result.unwrap()["results"][0]["iri"].as_str().unwrap().to_owned();
+        let scope = crate::ai::tool_scope::Scope::from_names(true, vec!["search".into()]);
+        assert!(!scope.catalog_allows("assert_individual"));
+        assert!(!scope.catalog_allows(SUBTASK_TOOL));
+        let capability = TaskDelegation::load(&conn, &parent, "test:analyst").unwrap().unwrap();
+        assert_eq!(capability.definition().input_schema["properties"]["agent_iri"]["enum"],
+                   json!(["test:automator", "test:ontologist", "test:widget-designer"]));
+
+        let select = |agent| json!({
+            "agent_iri": agent, "instruction":"Use synthetic inputs only",
+            "expected_result":"Return an evidence-backed contribution", "reason":"Apoiar relatório"
+        });
+        let before = crate::owl::current_snapshot_tx(&conn).unwrap();
+        for target in ["test:outsider", "test:analyst", "test:inactive"] {
+            assert!(!capability.create(&mut conn, &select(target), None).success);
+        }
+        let mut forged = select("test:ontologist");
+        forged["objective_iri"] = json!("test:other_objective");
+        assert!(!capability.create(&mut conn, &forged, None).success);
+        assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), before);
+
+        let mut child_ids = std::collections::BTreeSet::new();
+        for target in ["test:automator", "test:ontologist", "test:widget-designer"] {
+            let input = select(target);
+            let first = capability.create(&mut conn, &input, None);
+            assert!(first.success, "{:?}", first.error);
+            let first = first.result.unwrap();
+            let child = first["results"][0]["iri"].as_str().unwrap().to_owned();
+            assert!(child_ids.insert(child.clone()));
+            assert_eq!(get_iri_property(&conn, &child, "foundation:assignee").unwrap().as_deref(), Some(target));
+            assert_eq!(get_iri_property(&conn, &child, "foundation:taskObjective").unwrap().as_deref(), Some("test:objective"));
+            assert!(crate::owl::has_property_iri(&conn, &child, "foundation:relatedTo", &parent));
+            assert!(get_iri_property(&conn, &child, "foundation:delegatedFromConversation").unwrap().is_none());
+
+            let before_retry = crate::owl::current_snapshot_tx(&conn).unwrap();
+            let retry = capability.create(&mut conn, &input, None).result.unwrap();
+            assert_eq!(retry["results"][0]["iri"], child);
+            assert_eq!(retry["results"][0]["reused"], true);
+            assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), before_retry);
+        }
+
+        let removed = crate::eavto::query::get_by_entity_predicate(&conn, "test:analyst", "foundation:delegates")
+            .unwrap().triples.into_iter().filter(|triple| triple.object.as_iri() == Some("test:ontologist"))
+            .collect::<Vec<_>>();
+        crate::eavto::store::retract_triples(&mut conn, &removed, "test").unwrap();
+        let before_revoked = crate::owl::current_snapshot_tx(&conn).unwrap();
+        assert!(!capability.create(&mut conn, &select("test:ontologist"), None).success);
+        assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), before_revoked);
+
+        let report = "Sandbox totals: BRL 30; USD 7";
+        focus::record_receipt(&mut conn, "test:conversation", &parent, 1, report, "test:result",
+            Some("foundation:Completed")).unwrap();
+        assert!(focus::receipt_exists(&conn, "test:conversation", &parent, 1, report).unwrap());
+        let state = focus::load(&conn, "test:conversation").unwrap();
+        assert_eq!(state.links["test:result"], ["test:objective"]);
+        assert_eq!(state.task_receipts.len(), 1);
     }
 
     #[test]

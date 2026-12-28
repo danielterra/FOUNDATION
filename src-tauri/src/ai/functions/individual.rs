@@ -1295,6 +1295,15 @@ fn initial_status_error(conn: &Connection, class_iri: &str) -> crate::owl::Resul
 }
 
 pub(crate) fn assert_individual_one(conn: &mut Connection, args: &Value) -> ToolResult {
+    assert_individual_at(conn, args, None)
+}
+
+/// An explicit IRI is only supplied by internal callers with a stable identity.
+pub(crate) fn assert_individual_at(
+    conn: &mut Connection,
+    args: &Value,
+    iri: Option<&str>,
+) -> ToolResult {
     if let Some(result) = reserved_mutation(args) {
         return result;
     }
@@ -1361,8 +1370,10 @@ pub(crate) fn assert_individual_one(conn: &mut Connection, args: &Value) -> Tool
     let properties = args.get("properties").and_then(Value::as_array);
     match (|| {
         validate_initial_properties(conn, class_iri, properties, comment.is_some())?;
-        let class_name = class_iri.split(':').last().unwrap_or("Thing");
-        let generated_iri = format!("foundation:{}_{}", class_name, next_iri_id());
+        let generated_iri = iri.map(str::to_owned).unwrap_or_else(|| {
+            let class_name = class_iri.split(':').last().unwrap_or("Thing");
+            format!("foundation:{}_{}", class_name, next_iri_id())
+        });
         let individual = Individual::new(&generated_iri);
         individual.assert(conn, class_iri, label, &icon, "ai")?;
 

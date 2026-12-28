@@ -541,6 +541,14 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
 
     let mut task_mgr_tools = crate::ai::functions::get_tool_definitions();
     task_mgr_tools.retain(|tool| agent_config.tool_scope.allows(&tool.name));
+    let delegation = executor.read({
+        let parent = task_iri.to_owned();
+        let sender = agent_iri.clone();
+        move |conn| crate::ai::functions::delegation::TaskDelegation::load(conn, &parent, &sender)
+    }).await?;
+    if let Some(delegation) = &delegation {
+        task_mgr_tools.push(delegation.definition());
+    }
     for tool in task_mgr_tools.iter_mut() {
         crate::commands::chat::loop_tools::inject_reason_into_schema(&mut tool.input_schema);
     }
@@ -550,6 +558,7 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
         tools: task_mgr_tools,
         max_iterations: MAX_TOOL_LOOPS,
         task_search_recovery_hint: true,
+        task_delegation: delegation,
         task_prompt_after_compaction: Some(task_prompt),
         persist_to: Some(super::tool_loop::PersistConfig {
             conv_iri: conv_iri.clone(),

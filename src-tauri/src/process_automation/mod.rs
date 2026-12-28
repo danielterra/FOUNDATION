@@ -9,6 +9,7 @@ pub mod request_task;
 pub mod scheduler;
 pub mod script_validator;
 pub mod task_blocker;
+mod task_delegation;
 pub mod task_manager;
 pub mod task_scheduler;
 pub mod template_render;
