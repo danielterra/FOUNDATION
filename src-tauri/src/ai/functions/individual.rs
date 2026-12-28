@@ -249,6 +249,46 @@ fn parse_search_filters(value: Option<&Value>) -> Result<Option<Vec<(String, Str
     Ok((!filters.is_empty()).then_some(filters))
 }
 
+// @story foundation:UserStory_1797102992859
+// @ac foundation:AcceptanceCriterion_1798483500320
+// @ac foundation:AcceptanceCriterion_1798483500353
+fn validate_search_filters(
+    conn: &Connection,
+    filters: &[(String, String, String)],
+) -> Result<(), String> {
+    let properties: Vec<_> = filters.iter().map(|(property, _, _)| property.as_str()).collect();
+    for (index, property) in properties.iter().enumerate() {
+        if !property.split_once(':').is_some_and(|(namespace, local)| {
+            !namespace.is_empty() && !local.is_empty() && !property.chars().any(char::is_whitespace)
+        }) {
+            return Err(format!(
+                "Invalid search filter {} detail. Use the full property IRI from describe_class, for example foundation:hasStatus.",
+                index + 1
+            ));
+        }
+    }
+    let declared = Property::get_batch(conn, &properties)
+        .map_err(|error| format!("Could not validate search filter properties: {error}"))?;
+    for (index, (property, value, operator)) in filters.iter().enumerate() {
+        if !declared.contains_key(property) {
+            return Err(format!(
+                "Unknown search filter {} property. Confirm the full property IRI with describe_class or describe_property.",
+                index + 1
+            ));
+        }
+        if property == "foundation:hasStatus"
+            && !matches!(operator.as_str(), "exists" | "not_exists")
+            && !crate::owl::is_instance_of(conn, value, "foundation:Status")
+        {
+            return Err(format!(
+                "Invalid status in search filter {}. Copy an existing Status IRI from the allowed statuses returned by describe_class.",
+                index + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn search_with_candidates(
     conn: &Connection,
     args: &Value,
@@ -318,6 +358,15 @@ pub(crate) fn search_with_candidates(
             success: false,
             result: None,
             error: Some("Secret properties are unavailable as search filters".into()),
+            concept: None,
+        };
+    }
+
+    if let Err(error) = validate_search_filters(conn, filters_ref.unwrap_or_default()) {
+        return ToolResult {
+            success: false,
+            result: None,
+            error: Some(error),
             concept: None,
         };
     }

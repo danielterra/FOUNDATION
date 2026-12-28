@@ -1266,3 +1266,61 @@ fn perf_search_things_with_class_iri() {
     }
     println!("[concept query] average: {:?}", total / runs);
 }
+
+#[test]
+fn rejects_unqualified_and_unknown_search_filter_properties() {
+    let mut conn = setup_test_db();
+    setup_task_class_with_statuses(&mut conn);
+
+    for (detail, error) in [
+        ("priority", "full property IRI"),
+        ("foundation:unknownPriority", "Unknown search filter"),
+    ] {
+        let result = search(&conn, &serde_json::json!({
+            "class_iri": "foundation:Task",
+            "filters": [{ "detail": detail, "operator": "not_exists" }]
+        }));
+        assert!(!result.success, "{detail} must fail");
+        assert!(result.result.is_none());
+        assert!(result.error.unwrap().contains(error));
+    }
+
+    let result = search(&conn, &serde_json::json!({
+        "class_iri": "foundation:Task",
+        "filters": [{ "detail": "foundation:priority", "value": "absent" }]
+    }));
+    assert!(result.success);
+    assert_eq!(result.result.unwrap()["total"], 0);
+}
+
+#[test]
+fn rejects_unknown_and_non_status_values_without_hiding_valid_empty_results() {
+    let mut conn = setup_test_db();
+    setup_task_class_with_statuses(&mut conn);
+    let task = Individual::new("foundation:Task_SearchFilter");
+    task.assert(&mut conn, "foundation:Task", "Synthetic task", ICON_URL, "test").unwrap();
+    task.add_property(
+        &mut conn,
+        "foundation:hasStatus",
+        vec![Object::Iri("foundation:ActiveStatus".to_string())],
+        "test",
+    ).unwrap();
+
+    let get = |status: &str| search(&conn, &serde_json::json!({
+        "class_iri": "foundation:Task",
+        "filters": [{ "detail": "foundation:hasStatus", "value": status }]
+    }));
+    for status in ["foundation:UnexpectedReviewStatus", "foundation:Task_SearchFilter"] {
+        let result = get(status);
+        assert!(!result.success, "{status} is not a valid Status");
+        assert!(result.result.is_none());
+        assert!(result.error.unwrap().contains("Invalid status"));
+    }
+
+    let matching = get("foundation:ActiveStatus");
+    assert!(matching.success);
+    assert_eq!(matching.result.unwrap()["total"], 1);
+    let empty = get("foundation:DoneStatus");
+    assert!(empty.success);
+    assert_eq!(empty.result.unwrap()["total"], 0);
+}
