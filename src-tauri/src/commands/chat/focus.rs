@@ -20,6 +20,21 @@ pub struct FocusObjective {
     pub status: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegationOrigin {
+    pub user_message: String,
+    pub content_blocks: Vec<String>,
+}
+
+impl DelegationOrigin {
+    pub(crate) fn load(conn: &Connection, user_message: &str) -> Result<Self, String> {
+        let blocks = crate::owl::get_all_iri_properties(conn, user_message, "foundation:hasContentBlock")
+            .map_err(|error| error.to_string())?;
+        Ok(Self { user_message: user_message.to_owned(), content_blocks: normalize_ids(&blocks) })
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct FocusState {
@@ -30,6 +45,8 @@ pub struct FocusState {
     pub task_origins: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub delegation_requests: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub delegation_origins: BTreeMap<String, DelegationOrigin>,
     #[serde(default)]
     pub task_status: BTreeMap<String, String>,
     #[serde(default)]
@@ -613,6 +630,7 @@ mod tests {
             last_focus: vec!["B".into()],
             task_origins: BTreeMap::new(),
             delegation_requests: BTreeMap::new(),
+            delegation_origins: BTreeMap::new(),
             task_status: BTreeMap::new(),
             task_receipts: BTreeMap::new(),
         }

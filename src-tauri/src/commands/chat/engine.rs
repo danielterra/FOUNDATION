@@ -28,6 +28,7 @@ const MAX_TOOL_LOOPS: usize = 200;
 /// During recovery loops this is None — history already contains everything.
 pub struct FirstTurnContext {
     pub focus_ids: Option<Vec<String>>,
+    pub confirmed_delegation: Option<String>,
     pub routed_delegation: Option<(ToolCall, String)>,
     pub camera_images: Option<Vec<String>>,
     pub attachment_binaries: Vec<(String, String)>,
@@ -485,7 +486,10 @@ pub async fn run_conversation_loop(
         let delegation_receipt = if has_direct_call {
             None
         } else {
-            super::delegation_routing::latest_receipt(&cached_history)
+            first_turn_ctx.as_ref()
+                .filter(|_| is_first_iteration && loop_count == 1)
+                .and_then(|ctx| ctx.confirmed_delegation.clone())
+                .or_else(|| super::delegation_routing::latest_receipt(&cached_history))
         };
         let deterministic = has_direct_call || delegation_receipt.is_some();
 

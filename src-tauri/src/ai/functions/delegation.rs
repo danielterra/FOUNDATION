@@ -122,6 +122,9 @@ pub(crate) fn create(
                 return Err("Delegation is unavailable in this scope.".into());
             }
             let agent = resolve_specialist(conn, request.agent_iri.trim(), &sender)?;
+            let origin = focus::DelegationOrigin::load(conn, user_message)?;
+            let ids = state.links.get(assistant_message)
+                .or_else(|| state.links.get(user_message)).cloned().unwrap_or_default();
             let identity = json!([
                 user_message,
                 agent,
@@ -130,7 +133,14 @@ pub(crate) fn create(
                 expected
             ]);
             let key = hex::encode(Sha256::digest(identity.to_string().as_bytes()));
-            if let Some(task) = state.delegation_requests.get(&key) {
+            if let Some(task) = state.delegation_requests.get(&key).cloned() {
+                if state.delegation_origins.get(&task) != Some(&origin)
+                    || state.task_origins.get(&task) != Some(&ids)
+                {
+                    state.delegation_origins.insert(task.clone(), origin);
+                    state.task_origins.insert(task.clone(), ids);
+                    focus::save(conn, conversation, &state)?;
+                }
                 return Ok(json!({"iri":task,"reused":true}));
             }
             let title: String = expected
@@ -169,12 +179,7 @@ pub(crate) fn create(
                     ],
                 }),
             ))?;
-            let ids = state
-                .links
-                .get(assistant_message)
-                .cloned()
-                .or_else(|| state.links.get(user_message).cloned())
-                .unwrap_or_default();
+            state.delegation_origins.insert(task.clone(), origin);
             state.task_origins.insert(task.clone(), ids.clone());
             state.delegation_requests.insert(key.clone(), task.clone());
             focus::save(conn, conversation, &state)?;

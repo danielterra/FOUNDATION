@@ -51,6 +51,12 @@ impl AiCancellationState {
         }
     }
 
+    pub fn has_running_turn(&self, conv_id: &str) -> bool {
+        self.convs.lock().unwrap().get(conv_id)
+            .and_then(|state| state.tx.as_ref())
+            .is_some_and(|sender| !sender.is_closed())
+    }
+
     pub fn is_cancelled(&self, conv_id: &str) -> bool {
         self.convs
             .lock()

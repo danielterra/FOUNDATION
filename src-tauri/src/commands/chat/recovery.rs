@@ -1,6 +1,6 @@
 use super::cancellation::{AiCancellationState, ConversationProcessingState};
 use super::settings::load_agent_config;
-use crate::owl::{get_literal_property, Connection, DbExecutor, Individual};
+use crate::owl::{get_iri_property, get_literal_property, Connection, DbExecutor, Individual};
 use tauri::Manager;
 
 pub fn delete_messages_from_timestamp(
@@ -151,6 +151,7 @@ fn build_recovery_first_turn_ctx(
 
     Some(super::engine::FirstTurnContext {
         focus_ids: None,
+        confirmed_delegation: None,
         routed_delegation: None,
         camera_images: None,
         attachment_binaries: vec![],
@@ -160,12 +161,190 @@ fn build_recovery_first_turn_ctx(
     })
 }
 
+pub(super) struct ReplayOptions {
+    pub editing: bool,
+    pub thinking: bool,
+    pub focus_ids: Option<Vec<String>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ReplayPlan {
+    focus_ids: Option<Vec<String>>,
+    routed_delegation: Option<(crate::ai::ToolCall, String)>,
+    confirmed_delegation: Option<String>,
+    subconscious_context: Option<String>,
+}
+
+impl ReplayPlan {
+    fn into_context(self) -> super::engine::FirstTurnContext {
+        super::engine::FirstTurnContext {
+            focus_ids: self.focus_ids,
+            routed_delegation: self.routed_delegation,
+            confirmed_delegation: self.confirmed_delegation,
+            subconscious_context: self.subconscious_context,
+            camera_images: None,
+            attachment_binaries: Vec::new(),
+            files_needing_summary: Vec::new(),
+            blackboard_context: None,
+        }
+    }
+}
+
+const LATEST_REPLAY_USER: &str = "
+    SELECT msg.subject FROM triples_current msg
+    JOIN triples_current role ON role.subject = msg.subject
+        AND role.predicate = 'foundation:role' AND role.object_value = 'user'
+    JOIN triples_current sent ON sent.subject = msg.subject AND sent.predicate = 'foundation:sentAt'
+    WHERE msg.predicate = 'foundation:partOfConversation' AND msg.object = ?1
+      AND EXISTS (
+        SELECT 1 FROM triples_current block
+        JOIN triples_current kind ON kind.subject = block.object AND kind.predicate = 'rdf:type'
+        WHERE block.subject = msg.subject AND block.predicate = 'foundation:hasContentBlock'
+          AND kind.object <> 'anthropic:ToolResultBlock'
+      )
+    ORDER BY sent.object_value DESC, msg.subject DESC LIMIT 1";
+
+fn plan_replay(
+    conn: &mut Connection,
+    conversation: &str,
+    agent: &str,
+    allow_delegation: bool,
+    options: &ReplayOptions,
+) -> Result<ReplayPlan, String> {
+    use crate::commands::chat_storage::{load_content_blocks, ContentBlock};
+    use super::{delegation_routing, focus};
+
+    let user: String = conn.query_row(LATEST_REPLAY_USER, [conversation], |row| row.get(0))
+        .map_err(|error| format!("Não foi possível localizar o pedido humano do retry: {error}"))?;
+    let blocks = load_content_blocks(conn, &user)?;
+    let text = blocks.iter().filter_map(|block| match block {
+        ContentBlock::Text { text } => Some(text.as_str()),
+        _ => None,
+    }).collect::<Vec<_>>().join(" ");
+    let allow_delegation = allow_delegation
+        && blocks.iter().all(|block| matches!(block, ContentBlock::Text { .. }));
+    let state = focus::load(conn, conversation)?;
+    let selected = options.focus_ids.as_deref().or_else(|| {
+        (!options.editing).then(|| state.links.get(&user).map(Vec::as_slice)).flatten()
+    });
+    let mut plan = delegation_routing::plan_turn(conn, agent, &text, selected, allow_delegation, &state)?;
+
+    let origin = focus::DelegationOrigin::load(conn, &user)?;
+    let mut tasks = Vec::new();
+    if allow_delegation {
+        for (task, saved) in &state.delegation_origins {
+            if saved != &origin {
+                continue;
+            }
+            let owner = get_iri_property(conn, task, "foundation:delegatedFromConversation")
+                .map_err(|error| error.to_string())?;
+            let target = plan.delegation.as_ref().and_then(|call| call.input["agent_iri"].as_str());
+            let assignee = get_iri_property(conn, task, "foundation:assignee")
+                .map_err(|error| error.to_string())?;
+            if owner.as_deref() == Some(conversation)
+                && assignee.is_some() && target.is_none_or(|target| assignee.as_deref() == Some(target))
+                && crate::owl::is_instance_of(conn, task, "foundation:Task")
+            {
+                tasks.push(task.clone());
+            }
+        }
+    }
+
+    let confirmed_delegation = if tasks.is_empty() {
+        // An older or edited request may leave a task without comparable
+        // provenance. A replay must not dispatch a second task to its assignee.
+        if let Some(target) = plan.delegation.as_ref().and_then(|call| call.input["agent_iri"].as_str()) {
+            let mut conflicting_task = None;
+            for task in state.delegation_requests.values() {
+                let prior = state.delegation_origins.get(task);
+                if prior.is_some_and(|prior| prior.user_message != user) {
+                    continue;
+                }
+                if get_iri_property(conn, task, "foundation:delegatedFromConversation")
+                    .map_err(|error| error.to_string())?.as_deref() == Some(conversation)
+                    && get_iri_property(conn, task, "foundation:assignee")
+                        .map_err(|error| error.to_string())?.as_deref() == Some(target)
+                {
+                    conflicting_task = Some(task);
+                    break;
+                }
+            }
+            if let Some(task) = conflicting_task {
+                plan.delegation = None;
+                Some(format!("A tarefa `{task}` já existe para este especialista, mas o vínculo com o pedido atual precisa ser confirmado antes de repetir o encaminhamento."))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        plan.delegation = None;
+        if plan.focus_ids.is_empty() && selected.is_none() && !text.trim().is_empty() {
+            (plan.focus_ids, plan.new_objective) = state.plan_work_focus(&text);
+        }
+        Some(format!("Tarefa já encaminhada para este pedido: {}. Reutilizei o encaminhamento.",
+            tasks.iter().map(|task| format!("`{task}`")).collect::<Vec<_>>().join(", ")))
+    };
+    let scoped = !state.objectives.is_empty() || selected.is_some() || plan.new_objective.is_some();
+    crate::owl::with_transaction(conn, |conn| {
+        focus::store_message_link(conn, conversation, &user, &plan.focus_ids, true, plan.new_objective)?;
+        if !tasks.is_empty() {
+            let mut state = focus::load(conn, conversation)?;
+            for task in &tasks {
+                state.task_origins.insert(task.clone(), plan.focus_ids.clone());
+            }
+            focus::save(conn, conversation, &state)?;
+        }
+        Ok::<(), String>(())
+    })?;
+
+    let delegated = confirmed_delegation.is_some() || plan.delegation.is_some();
+    if options.editing {
+        if let Err(error) = super::recompute_subconscious_for_message(conn, &user, &text, scoped || delegated) {
+            crate::commands::log_backend("warn", &format!("[CHAT] Could not refresh replay memory: {error}"));
+        }
+    }
+    let subconscious_context = if !scoped && !delegated {
+        build_recovery_first_turn_ctx(conn, conversation).and_then(|ctx| ctx.subconscious_context)
+    } else {
+        None
+    };
+    Ok(ReplayPlan {
+        focus_ids: scoped.then_some(plan.focus_ids),
+        routed_delegation: plan.delegation.map(|call| (call, user)),
+        confirmed_delegation,
+        subconscious_context,
+    })
+}
+
 pub async fn run_conversation_from_current_state(
     app: tauri::AppHandle,
     executor: DbExecutor,
     conversation_id: String,
     cancellation: &AiCancellationState,
     silent: bool,
+) -> Result<(), String> {
+    run_with_optional_replay(app, executor, conversation_id, cancellation, silent, None).await
+}
+
+pub(super) async fn run_conversation_after_replay(
+    app: tauri::AppHandle,
+    executor: DbExecutor,
+    conversation_id: String,
+    cancellation: &AiCancellationState,
+    replay: ReplayOptions,
+) -> Result<(), String> {
+    run_with_optional_replay(app, executor, conversation_id, cancellation, false, Some(replay)).await
+}
+
+async fn run_with_optional_replay(
+    app: tauri::AppHandle,
+    executor: DbExecutor,
+    conversation_id: String,
+    cancellation: &AiCancellationState,
+    silent: bool,
+    replay: Option<ReplayOptions>,
 ) -> Result<(), String> {
     let validation_started = std::time::Instant::now();
     let conv_id_for_validation = conversation_id.clone();
@@ -215,11 +394,20 @@ pub async fn run_conversation_from_current_state(
     // Re-inject stored subconscious context so retry/recovery behaves like a fresh send.
     let conv_id_for_sc = conversation_id.clone();
     let context_started = std::time::Instant::now();
-    let first_turn_ctx = executor
-        .read(move |conn| Ok(build_recovery_first_turn_ctx(conn, &conv_id_for_sc)))
-        .await
-        .ok()
-        .flatten();
+    let thinking = replay.as_ref().is_some_and(|options| options.thinking);
+    let first_turn_ctx = if let Some(replay) = replay {
+        let agent = agent_config.agent_iri.clone();
+        let allow = agent_config.tool_scope.chat_allows("delegate_task");
+        let plan = executor.write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
+            let plan = plan_replay(conn, &conv_id_for_sc, &agent, allow, &replay)?;
+            serde_json::to_string(&plan).map_err(|error| error.to_string())
+        }).await?;
+        let plan: ReplayPlan = serde_json::from_str(&plan).map_err(|error| error.to_string())?;
+        Some(plan.into_context())
+    } else {
+        executor.read(move |conn| Ok(build_recovery_first_turn_ctx(conn, &conv_id_for_sc)))
+            .await.ok().flatten()
+    };
     if let Some(trace) = super::retry_trace::current() {
         trace.mark("recovery_context", context_started);
     }
@@ -231,7 +419,7 @@ pub async fn run_conversation_from_current_state(
         &agent_config,
         first_turn_ctx,
         silent,
-        false,
+        thinking,
         cancellation,
     )
     .await
@@ -376,6 +564,78 @@ mod tests {
             "test",
         )
         .unwrap();
+    }
+
+    fn replay_fixture() -> rusqlite::Connection {
+        let mut conn = crate::ai::functions::delegation::fixture();
+        let message = "test:replay-origin";
+        insert_msg(&mut conn, message, "test:conversation", "user", 2_000);
+        attach_text_block(&mut conn, message, "anthropic:ReplayOrigin");
+        insert_msg(&mut conn, "test:tool-reply", "test:conversation", "user", 3_000);
+        attach_tool_result_block(&mut conn, "test:tool-reply", "anthropic:ReplayToolResult");
+        let iri = |s, p, value: &str| Triple::new(s, p, Object::Iri(value.into()));
+        let lit = |s, p, value: &str| Triple::new(s, p, Object::Literal {
+            value: value.into(), datatype: Some("xsd:string".into()), language: None,
+        });
+        crate::owl::assert_raw_triples_with_tx(&mut conn, &[
+            iri("test:replay-route", "rdf:type", "foundation:SoftwareSetting"),
+            iri("test:replay-route", "foundation:hasStatus", "foundation:Completed"),
+            lit("test:replay-route", "foundation:settingKey", "specialistDelegationRoutes:test:nova"),
+            lit("test:replay-route", "foundation:settingValue",
+                r#"[{"agent_iri":"test:widget-designer","request_starts":["analise"],"required_terms":[["orçamento"]]}]"#),
+            lit("anthropic:ReplayOrigin", "anthropic:text", "Analise o orçamento do projeto sintético."),
+        ], "test").unwrap();
+        conn
+    }
+
+    #[test]
+    fn replay_uses_shared_planning_and_reuses_task_for_the_original_blocks() {
+        let mut conn = replay_fixture();
+        let replay = ReplayOptions { editing: false, thinking: true, focus_ids: None };
+        let first = plan_replay(&mut conn, "test:conversation", "test:nova", true, &replay).unwrap();
+        let focus = first.focus_ids.unwrap();
+        assert_eq!(focus.len(), 1);
+        let (call, origin) = first.routed_delegation.unwrap();
+        assert_eq!(origin, "test:replay-origin");
+        assert!(first.confirmed_delegation.is_none());
+
+        let blocks = super::super::response_content_to_blocks("", &[call], &[]).unwrap();
+        let [crate::commands::chat_storage::ContentBlock::ToolUse { input, reason, .. }] = blocks.as_slice() else {
+            panic!("Expected one valid delegation");
+        };
+        assert!(reason.is_some());
+        let outcome = crate::ai::functions::delegation::create(
+            &mut conn, "test:conversation", "test:assistant", &origin, input, None,
+        );
+        assert!(outcome.success, "{:?}", outcome.error);
+        let result = outcome.result.unwrap();
+        let task = result["results"][0]["iri"].as_str().unwrap();
+        let retry = plan_replay(&mut conn, "test:conversation", "test:nova", true, &replay).unwrap();
+        assert_eq!(retry.focus_ids, Some(focus.clone()));
+        assert!(retry.routed_delegation.is_none());
+        assert!(retry.confirmed_delegation.unwrap().contains(task));
+        let state = super::super::focus::load(&conn, "test:conversation").unwrap();
+        assert_eq!(state.task_origins[task], focus);
+        assert_eq!(state.delegation_requests.len(), 1);
+        crate::owl::with_transaction(&mut conn, |conn| {
+            super::super::focus::record_receipt(conn, "test:conversation", task, 1, "fixture", "test:later")
+        }).unwrap();
+        let state = super::super::focus::load(&conn, "test:conversation").unwrap();
+        assert_eq!(state.links["test:later"], focus);
+
+        Individual::clear_property(&mut conn, &origin, "foundation:hasContentBlock", "test").unwrap();
+        attach_text_block(&mut conn, &origin, "anthropic:EditedReplayOrigin");
+        store::assert_triples(&mut conn, &[Triple::new("anthropic:EditedReplayOrigin", "anthropic:text",
+            Object::Literal {
+                value: "Analise o orçamento do outro projeto.".into(),
+                datatype: Some("xsd:string".into()), language: None,
+            })], "test").unwrap();
+        let edit = ReplayOptions { editing: true, thinking: true, focus_ids: Some(vec!["kanban".into()]) };
+        let edited = plan_replay(&mut conn, "test:conversation", "test:nova", true, &edit).unwrap();
+        assert_eq!(edited.focus_ids, Some(vec!["kanban".into()]));
+        assert!(edited.routed_delegation.is_none());
+        assert!(edited.confirmed_delegation.unwrap().contains("precisa ser confirmado"));
+        assert_eq!(super::super::focus::load(&conn, "test:conversation").unwrap().task_origins[task], focus);
     }
 
     #[test]

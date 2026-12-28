@@ -702,9 +702,10 @@
 		const attemptId = crypto.randomUUID();
 		retryTraceStarts.set(attemptId, performance.now());
 		console.info(`[RETRY_TRACE] id=${attemptId} stage=invoke_start wall_ms=${Date.now()}`);
-		const invoked = invoke('chat__retry_from_message', { messageIri: iri, conversationId: convIri, attemptId });
+		const invoked = invoke('chat__retry_from_message', { messageIri: iri, conversationId: convIri, attemptId, thinkingEnabled });
 		console.info(`[RETRY_TRACE] id=${attemptId} stage=invoke_return duration_ms=${Math.round(performance.now() - retryTraceStarts.get(attemptId))} wall_ms=${Date.now()}`);
 		invoked.then(() => {
+			void loadFocus(convIri);
 			retryTraceStarts.delete(attemptId);
 			stopAIStatus(convIri);
 		}).catch(err => {
@@ -731,7 +732,8 @@
 				textareaElement.style.height = 'auto';
 			}
 
-			invoke('chat__edit_and_retry', { messageIri: iri, newContent: content, conversationId: convIri }).then(() => {
+			invoke('chat__edit_and_retry', { messageIri: iri, newContent: content, conversationId: convIri, thinkingEnabled, focusIds }).then(() => {
+				void loadFocus(convIri);
 				stopAIStatus(convIri);
 			}).catch(err => {
 				console.error('Failed to edit message:', err);

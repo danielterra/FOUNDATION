@@ -449,6 +449,7 @@ pub async fn chat__send_and_reply(
 
     let first_turn_ctx = engine::FirstTurnContext {
         focus_ids: scoped.then_some(selected_focus),
+        confirmed_delegation: None,
         routed_delegation: routed_delegation.map(|call| (call, user_msg_iri.clone())),
         camera_images,
         attachment_binaries,
@@ -887,10 +888,15 @@ pub async fn chat__edit_and_retry(
     message_iri: String,
     new_content: String,
     conversation_id: String,
+    thinking_enabled: Option<bool>,
+    focus_ids: Option<Vec<String>>,
     app: tauri::AppHandle,
     executor: State<'_, DbExecutor>,
     cancellation: State<'_, CancellationState>,
 ) -> Result<Vec<serde_json::Value>, String> {
+    if cancellation.has_running_turn(&conversation_id) {
+        return Err("A NOVA ainda está respondendo nesta conversa.".into());
+    }
     let _cancel_rx = cancellation.begin(&conversation_id);
 
     app.emit(
@@ -901,12 +907,18 @@ pub async fn chat__edit_and_retry(
     )
     .ok();
 
+    let selected_conversation = conversation_id.clone();
     let msg_timestamp = executor
         .read(move |conn| {
             let ind = Individual::get(conn, &message_iri)
                 .map_err(|e| format!("Failed to load message: {}", e))?
                 .ok_or_else(|| format!("Message {} not found", message_iri))?;
 
+            if crate::owl::get_iri_property(conn, &message_iri, "foundation:partOfConversation")
+                .map_err(|error| error.to_string())?.as_deref() != Some(selected_conversation.as_str())
+            {
+                return Err("A mensagem não pertence a esta conversa.".into());
+            }
             let role = ind
                 .properties
                 .iter()
@@ -973,12 +985,6 @@ pub async fn chat__edit_and_retry(
             let new_ts = chrono::Utc::now().timestamp_millis();
             super::chat_storage::save_content_blocks(conn, &iri_clone, new_ts, &new_blocks)?;
 
-            let scoped = focus::load(conn, &conv_id_for_write)
-                .map_or(true, |state| !state.objectives.is_empty());
-            if let Err(error) = recompute_subconscious_for_message(conn, &iri_clone, &new_content, scoped) {
-                super::log_backend("warn", &format!("[CHAT] Could not refresh edited message memory: {error}"));
-            }
-
             Ok(String::new())
         })
         .await?;
@@ -992,12 +998,12 @@ pub async fn chat__edit_and_retry(
     let app_clone = app.clone();
     let executor_clone = executor.inner().clone();
     let mut response_messages = Vec::new();
-    run_conversation_from_current_state(
+    recovery::run_conversation_after_replay(
         app_clone,
         executor_clone,
         conversation_id.clone(),
         &cancellation,
-        false,
+        recovery::ReplayOptions { editing: true, thinking: thinking_enabled.unwrap_or(false), focus_ids },
     )
     .await?;
 
@@ -1023,6 +1029,7 @@ pub async fn chat__retry_from_message(
     message_iri: String,
     conversation_id: String,
     attempt_id: Option<String>,
+    thinking_enabled: Option<bool>,
     app: tauri::AppHandle,
     executor: State<'_, DbExecutor>,
     cancellation: State<'_, CancellationState>,
@@ -1033,6 +1040,9 @@ pub async fn chat__retry_from_message(
     retry_trace::RETRY_TRACE
         .scope(trace.clone(), async move {
             trace.mark("backend_start", std::time::Instant::now());
+            if cancellation.has_running_turn(&conversation_id) {
+                return Err("A NOVA ainda está respondendo nesta conversa.".into());
+            }
             let _cancel_rx = cancellation.begin(&conversation_id);
 
             app.emit(
@@ -1044,12 +1054,18 @@ pub async fn chat__retry_from_message(
     .ok();
 
             let read_started = std::time::Instant::now();
+            let selected_conversation = conversation_id.clone();
             let (msg_timestamp, is_user_message) = executor
                 .read(move |conn| {
                     let ind = Individual::get(conn, &message_iri)
                         .map_err(|e| format!("Failed to load message: {}", e))?
                         .ok_or_else(|| format!("Message {} not found", message_iri))?;
 
+                    if crate::owl::get_iri_property(conn, &message_iri, "foundation:partOfConversation")
+                        .map_err(|error| error.to_string())?.as_deref() != Some(selected_conversation.as_str())
+                    {
+                        return Err("A mensagem não pertence a esta conversa.".into());
+                    }
                     let role = ind
                         .properties
                         .iter()
@@ -1112,12 +1128,12 @@ pub async fn chat__retry_from_message(
 
             let app_clone = app.clone();
             let executor_clone = executor.inner().clone();
-            run_conversation_from_current_state(
+            recovery::run_conversation_after_replay(
                 app_clone,
                 executor_clone,
                 conversation_id.clone(),
                 &cancellation,
-                false,
+                recovery::ReplayOptions { editing: false, thinking: thinking_enabled.unwrap_or(false), focus_ids: None },
             )
             .await?;
 
