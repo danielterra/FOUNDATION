@@ -240,18 +240,20 @@ async fn create_message_with_priority(
         tokens, priority, collect_result_refs, None, None).await
 }
 
+pub(crate) const TASK_RECEIPT_STOP_REASON: &str = "task_receipt";
+
 /// Deliver a delegated result once per task execution. A duplicate returns no new message.
 // @story foundation:UserStory_1798410400966
 // @ac foundation:AcceptanceCriterion_1798410424454
 pub(crate) async fn create_delegated_result_message(
-    executor: &DbExecutor, conversation: &str, task: &str, run: i64, text: &str,
+    executor: &DbExecutor, conversation: &str, task: &str, run: i64, status: &str, text: &str,
 ) -> Result<Option<String>, String> {
     use sha2::{Digest, Sha256};
     let digest = hex::encode(Sha256::digest(text.as_bytes()));
     let (iri, _) = create_message_with_cutoff(
-        executor, conversation, "user", vec![ContentBlock::Text { text: text.to_owned() }],
-        None, None, None, crate::write_priority::USER_ACTION, false, None,
-        Some((task.to_owned(), run, digest)),
+        executor, conversation, "assistant", vec![ContentBlock::Text { text: text.to_owned() }],
+        None, Some(TASK_RECEIPT_STOP_REASON), None, crate::write_priority::USER_ACTION, false, None,
+        Some((task.to_owned(), run, digest, status.to_owned())),
     ).await?;
     Ok((!iri.is_empty()).then_some(iri))
 }
@@ -277,10 +279,16 @@ async fn create_message_with_cutoff(
     priority: u8,
     collect_result_refs: bool,
     cutoff: Option<String>,
-    receipt: Option<(String, i64, String)>,
+    receipt: Option<(String, i64, String, String)>,
 ) -> Result<(String, Vec<(String, String)>), String> {
     let timestamp = chrono::Utc::now().timestamp_millis();
-    let message_iri = format!("foundation:AIConversationMessage_{}", timestamp);
+    let message_iri = if let Some((task, run, _, _)) = &receipt {
+        use sha2::{Digest, Sha256};
+        let key = serde_json::to_vec(&(conversation_id, task, run)).map_err(|error| error.to_string())?;
+        format!("foundation:AIConversationMessage_TaskReceipt_{}", hex::encode(Sha256::digest(key)))
+    } else {
+        format!("foundation:AIConversationMessage_{}", timestamp)
+    };
 
     let token_count = calculate_content_tokens(&blocks);
 
@@ -295,7 +303,7 @@ async fn create_message_with_cutoff(
         .write_with_priority(priority, move |conn| {
             let atomic = cutoff.is_some() || receipt.is_some();
             let write_message = |conn: &mut Connection| {
-            if let Some((task, run, digest)) = &receipt {
+            if let Some((task, run, digest, _)) = &receipt {
                 if crate::commands::chat::focus::receipt_exists(conn, &conversation_iri, task, *run, digest)? {
                     let _ = refs_tx.send(Vec::new());
                     return Ok(String::new());
@@ -424,7 +432,8 @@ async fn create_message_with_cutoff(
                 ));
             }
 
-            let block_iris = collect_block_triples(conn, &blocks, timestamp, &mut triples)?;
+            let block_identity = msg_iri_clone.trim_start_matches("foundation:AIConversationMessage_");
+            let block_iris = collect_block_triples(conn, &blocks, block_identity, &mut triples)?;
             for block_iri in &block_iris {
                 triples.push(Triple::new(
                     &msg_iri_clone,
@@ -476,9 +485,9 @@ async fn create_message_with_cutoff(
             } else {
                 Vec::new()
             };
-            if let Some((task, run, digest)) = &receipt {
+            if let Some((task, run, digest, status)) = &receipt {
                 crate::commands::chat::focus::record_receipt(
-                    conn, &conversation_iri, task, *run, digest, &msg_iri_clone
+                    conn, &conversation_iri, task, *run, digest, &msg_iri_clone, Some(status)
                 )?;
             }
             let _ = refs_tx.send(refs);
@@ -512,7 +521,7 @@ fn result_refs_allowed(conn: &Connection) -> bool {
 fn collect_block_triples(
     conn: &Connection,
     blocks: &[ContentBlock],
-    message_timestamp: i64,
+    message_identity: &str,
     out: &mut Vec<Triple>,
 ) -> Result<Vec<String>, String> {
     let lit = |value: String, datatype: &str| Object::Literal {
@@ -548,7 +557,7 @@ fn collect_block_triples(
             "{}{}_{}_{}",
             &class_iri[..prefix_end],
             suffix,
-            message_timestamp,
+            message_identity,
             index
         );
 
@@ -2843,4 +2852,37 @@ mod tool_result_recovery_tests {
         assert_eq!(history[2].iri, "new");
     }
 
+}
+
+#[cfg(test)]
+mod delegated_receipt_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn terminal_updates_are_assistant_receipts_and_replay_is_idempotent() {
+        let conversation = "test:conversation";
+        let task = "test:task";
+        let executor = DbExecutor::new_in_memory(crate::ai::functions::delegation::fixture());
+        let old = create_delegated_result_message(
+            &executor, conversation, task, 41, "foundation:Rejected", "Missing records.",
+        ).await.unwrap().unwrap();
+        assert!(create_delegated_result_message(
+            &executor, conversation, task, 41, "foundation:Rejected", "Missing records.",
+        ).await.unwrap().is_none());
+        let new = create_delegated_result_message(
+            &executor, conversation, task, 42, "foundation:Completed", "Verified report.",
+        ).await.unwrap().unwrap();
+        assert_ne!(old, new);
+        executor.write(move |conn| {
+            for (iri, expected) in [(old, "Missing records."), (new, "Verified report.")] {
+                let blocks = load_content_blocks(conn, &iri)?;
+                assert!(matches!(blocks.as_slice(), [ContentBlock::Text { text }] if text == expected));
+                assert_eq!(crate::owl::get_literal_property(conn, &iri, "foundation:role")
+                    .unwrap().as_deref(), Some("assistant"));
+                assert_eq!(crate::owl::get_literal_property(conn, &iri, "foundation:stopReason")
+                    .unwrap().as_deref(), Some(TASK_RECEIPT_STOP_REASON));
+            }
+            Ok(String::new())
+        }).await.unwrap();
+    }
 }

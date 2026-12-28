@@ -432,8 +432,7 @@ mod tests {
                 task,
                 1,
                 "fixture",
-                "test:receipt",
-            )
+                "test:receipt", None)
         })
         .unwrap();
         let persisted = load(&conn, "test:conversation").unwrap();

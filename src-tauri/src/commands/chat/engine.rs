@@ -161,7 +161,8 @@ pub async fn run_conversation_loop(
     }).await?;
     if !initial_focus.objectives.is_empty() {
         let selected = first_turn_ctx.as_ref().and_then(|ctx| ctx.focus_ids.as_ref())
-            .or_else(|| cached_history.last().and_then(|m| initial_focus.links.get(&m.iri)))
+            .or_else(|| cached_history.iter().rev().find(|m| !is_task_receipt(m, &initial_focus))
+                .and_then(|m| initial_focus.links.get(&m.iri)))
             .unwrap_or(&initial_focus.last_focus);
         let ids: Vec<_> = initial_focus.links.keys()
             .filter(|id| initial_focus.includes(id, selected)).cloned().collect();
@@ -221,19 +222,28 @@ pub async fn run_conversation_loop(
             move |conn| super::focus::load(conn, &conversation)
         }).await?;
         let selected_focus = first_turn_ctx.as_ref().and_then(|ctx| ctx.focus_ids.clone())
-            .or_else(|| cached_history.last().and_then(|m| focus_state.links.get(&m.iri).cloned()))
+            .or_else(|| cached_history.iter().rev().find(|m| !is_task_receipt(m, &focus_state))
+                .and_then(|m| focus_state.links.get(&m.iri).cloned()))
             .unwrap_or_else(|| focus_state.last_focus.clone());
         let scoped = !focus_state.objectives.is_empty() || !selected_focus.is_empty()
             || first_turn_ctx.as_ref().is_some_and(|ctx| ctx.focus_ids.is_some());
-        let history: Vec<_> = if scoped {
+        let mut history: Vec<_> = if scoped {
             super::focus::select_history(&cached_history, &focus_state, &selected_focus)
         } else {
             cached_history.iter().collect()
         };
 
+        // A late update must not replace the newest human request or a pending tool result.
+        while history.last().is_some_and(|m| is_task_receipt(m, &focus_state)) {
+            history.pop();
+        }
+
         {
             let mut pending_q: Option<(String, usize)> = None; // (tool_use_id, assistant_index)
             for (i, msg) in history.iter().enumerate().rev() {
+                if is_task_receipt(msg, &focus_state) {
+                    continue;
+                }
                 if msg.role == "assistant" {
                     let q_id = msg.content.iter().find_map(|b| match b {
                         ContentBlock::ToolUse { id, name, .. } if name == "ask_question" => {
@@ -261,7 +271,7 @@ pub async fn run_conversation_loop(
 
             if let Some((_q_id, q_idx)) = pending_q {
                 let user_message_after = history.iter().skip(q_idx + 1).any(|m| {
-                    m.role == "user"
+                    !is_task_receipt(m, &focus_state) && m.role == "user"
                         && m.content
                             .iter()
                             .any(|b| !matches!(b, ContentBlock::ToolResult { .. }))
@@ -301,7 +311,13 @@ pub async fn run_conversation_loop(
         }
 
         let mut api_messages: Vec<crate::ai::ChatMessage> =
-            history.iter().map(|message| message_to_api_format(message)).collect();
+            history.iter().map(|message| {
+                let mut api_message = message_to_api_format(message);
+                if is_task_receipt(message, &focus_state) {
+                    api_message.role = "assistant".to_owned();
+                }
+                api_message
+            }).collect();
 
         // File binaries: re-inject on every iteration. On iterations 2+ the history
         // is reloaded from DB (which only stores FileRef, not the binary), so
@@ -860,4 +876,11 @@ pub async fn run_conversation_loop(
         Some(err) => Err(err),
         None => Ok(()),
     }
+}
+
+fn is_task_receipt(
+    message: &crate::commands::chat_storage::AIConversationMessage, focus: &super::focus::FocusState,
+) -> bool {
+    message.stop_reason.as_deref() == Some(crate::commands::chat_storage::TASK_RECEIPT_STOP_REASON)
+        || focus.is_task_receipt(&message.iri)
 }

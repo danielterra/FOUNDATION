@@ -561,7 +561,7 @@ Example — find all active Tasks whose due date is before this Project's deadli
                 Parameter {
                     name: "filters".to_string(),
                     param_type: "array".to_string(),
-                    description: "Property filters. Each: {detail, value, operator?}. operator: '='|'!='|'>='|'<='|'>'|'<'|'exists'|'not_exists' (default '='). 'exists'/'not_exists' ignore the value field. ISO date for xsd:date, RFC3339 for xsd:dateTime.".to_string(),
+                    description: "Property filters. Each: {detail, value, operator?}. Use a full property IRI in detail, such as foundation:budgetStartDate. operator: '='|'!='|'>='|'<='|'>'|'<'|'exists'|'not_exists' (default '='). 'exists'/'not_exists' ignore the value field. ISO date for xsd:date, RFC3339 for xsd:dateTime.".to_string(),
                     required: false,
                     schema: Some(serde_json::json!({
                         "type": "array",

@@ -359,8 +359,45 @@ fn finalize_task_result(
     Ok((result, status.to_string()))
 }
 
-fn needs_task_explanation(has_result: bool, last_text: &str) -> bool {
-    !has_result && last_text.trim().is_empty()
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ReportStatus {
+    Completed,
+    Rejected,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskReport {
+    status: ReportStatus,
+    result: String,
+}
+
+fn parse_task_report(text: &str) -> Option<TaskReport> {
+    let text = text.trim();
+    let text = text.strip_prefix("```json").and_then(|text| text.strip_suffix("```"))
+        .unwrap_or(text);
+    let report: TaskReport = serde_json::from_str(text).ok()?;
+    (!report.result.trim().is_empty()).then_some(report)
+}
+
+fn store_task_report(
+    conn: &mut rusqlite::Connection, task: &str, start_tx: i64, report: &TaskReport,
+) -> Result<()> {
+    let snapshot = crate::owl::current_snapshot_tx(conn)?;
+    let is_newer = |predicate| {
+        crate::eavto::query::first_by_entity_predicate_as_of(conn, task, predicate, snapshot)
+            .map(|value| value.is_some_and(|triple| triple.tx > start_tx))
+            .map_err(|error| error.to_string())
+    };
+    if is_newer("foundation:startedAt")? || is_newer("foundation:result")? {
+        return Ok(());
+    }
+    set_result(conn, task, report.result.trim())?;
+    if matches!(report.status, ReportStatus::Rejected) {
+        set_status(conn, task, "foundation:Rejected")?;
+    }
+    Ok(())
 }
 
 async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
@@ -420,19 +457,20 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     } else {
         format!("\n\n## Behavior Rules\n{}", ai_behavior_rules)
     };
+
+    let final_step = if agent_config.tool_scope.allows("replace_property_values") {
+        format!(concat!(
+            "When the outcome is ready, call replace_property_values on {} ",
+            "with property_iri foundation:result and values containing the detailed report. ",
+            "If the task could not be completed, record the missing evidence in that report ",
+            "and set the task status to foundation:Rejected.",
+        ), task_iri)
+    } else {
+        "Finish the investigation by presenting a report of verified findings and missing evidence. The executor collects the final report in a separate, read-only step.".to_owned()
+    };
     let task_prompt = format!(
-        "currentDateTime: {}\n\n\
-         You are executing the task: **{}**\n\n\
-         ## Task Description\n{}{}\n\n\
-         ## Required Final Step\n\
-         After completing the task, you MUST call `replace_property_values` with:\n\
-         - iri: `{}`\n\
-         - property_iri: `foundation:result`\n\
-         - values: [your detailed result]\n\n\
-         If you cannot complete the task, record the specific dependency or evidence missing in the result, \
-         then set foundation:hasStatus to foundation:Rejected. Do not claim completion.\n\n\
-         Do NOT modify `rdfs:comment` — that field contains the original instructions.",
-        current_datetime, label, description, behavior_section, task_iri
+        "currentDateTime: {}\n\nYou are executing the task: **{}**\n\n## Task Description\n{}{}\n\n## Required Final Step\n{}\n\nPreserve the original task instructions.",
+        current_datetime, label, description, behavior_section, final_step
     );
 
     let initial_messages = vec![ChatMessage {
@@ -471,10 +509,8 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     )
     .await;
 
-    let (last_text, loop_error) = match output {
+    let (last_text, loop_error, report) = match output {
         Ok(output) => {
-            // If the model stopped without a result or a final explanation, give it
-            // one tool-free turn to report the blocker. Never rerun task actions.
             let task = task_iri.to_string();
             let has_result = executor.read(move |conn| {
                 let tx = crate::owl::current_snapshot_tx(conn)?;
@@ -485,42 +521,47 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
                     .and_then(|t| t.object.as_literal())
                     .is_some_and(|s| !s.trim().is_empty()).to_string())
             }).await?;
-            if needs_task_explanation(has_result == "true", &output.last_text) {
-                let mut messages = output.messages;
-                messages.push(ChatMessage {
-                    tool_result_refs: Vec::new(),
-                    is_context_summary: false,
-                    is_context_continuation: false,
-                    role: "user".to_string(),
-                    content: MessageContent::ContentBlocks(vec![ContentBlock::Text {
-                        text: "The task ended without a recorded result. Without taking further actions, report what was accomplished and the specific dependency or evidence that prevented completion. If the cause is unknown, say so. Do not claim success.".to_string(),
-                    }]),
-                });
-                let config = super::tool_loop::ToolLoopConfig {
-                    system: Some(agent_config.system_prompt.clone()),
-                    max_iterations: 1,
-                    persist_to: Some(super::tool_loop::PersistConfig {
-                        conv_iri: conv_iri.clone(),
-                        model_identifier: agent_config.model_identifier.clone(),
-                    }),
-                    ..super::tool_loop::ToolLoopConfig::default()
-                };
-                match super::tool_loop::run_tool_loop(&executor, Some(app), &agent_config.provider, messages, config).await {
-                    Ok(report) => (report.last_text, None),
-                    Err(error) => (String::new(), Some(error)),
-                }
+            let report = if has_result == "true" {
+                None
             } else {
-                (output.last_text, None)
-            }
+                // Commit is a separate read-only model turn. Never rerun task actions or
+                // interpret ordinary text as success. The executor writes the explicit report.
+                let mut messages = output.messages;
+                messages.push(ChatMessage::text("user",
+                    concat!(
+                        "Finalize the current task using verified observations in this conversation. ",
+                        r#"Return only JSON in this form: {"status":"completed","result":"Your detailed report"}. "#,
+                        "Use completed only when the requested result is ready. Otherwise use rejected. ",
+                        "Write a useful report that separates observed findings from missing evidence. ",
+                        "Use the original request's language. This step reports the outcome without tools or additional actions.",
+                    )));
+                let response = agent_config.provider.generate(crate::ai::GenerateRequest {
+                    messages,
+                    max_tokens: Some(2048),
+                    temperature: Some(0.0),
+                    system: Some(agent_config.system_prompt.clone()),
+                    blackboard_context: None,
+                    tools: None,
+                    supports_web_tools: false,
+                    thinking: None,
+                    tool_choice: None,
+                }).await.ok();
+                response.filter(|response| response.tool_calls.is_empty())
+                    .and_then(|response| parse_task_report(&response.content))
+            };
+            (output.last_text, None, report)
         }
-        Err(error) => (String::new(), Some(error)),
+        Err(error) => (String::new(), Some(error), None),
     };
     let task_iri_done = task_iri.to_string();
     let outcome = executor
         .write(move |conn| -> Result<String> {
-            let (result_text, status) = finalize_task_result(
-                conn, &task_iri_done, start_tx, &last_text, loop_error.as_deref(),
-            )?;
+            let (result_text, status) = crate::owl::with_transaction(conn, |conn| {
+                if let Some(report) = &report {
+                    store_task_report(conn, &task_iri_done, start_tx, report)?;
+                }
+                finalize_task_result(conn, &task_iri_done, start_tx, &last_text, loop_error.as_deref())
+            })?;
             if status == "foundation:Completed" {
                 super::task_blocker::check_and_unblock(conn, &task_iri_done);
                 // The result may have been written while this run was still active.
@@ -549,14 +590,7 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     .ok();
 
     if !delegated_conv_iri.is_empty() {
-        // @story foundation:UserStory_1798410400966
-        // @ac foundation:AcceptanceCriterion_1798410424454
-        if let Err(error) = crate::commands::chat::focus::record_task_status(
-            executor.inner(), &delegated_conv_iri, task_iri, &status
-        ).await {
-            crate::commands::log_backend("warn", &format!("[task_manager] Could not update task focus: {error}"));
-        }
-        inject_and_trigger_conversation(app, &delegated_conv_iri, task_iri, start_tx, &label, &result_text).await;
+        deliver_task_receipt(app, &delegated_conv_iri, task_iri, start_tx, &label, &status, &result_text).await;
     }
 
     Ok(result_text)
@@ -569,52 +603,30 @@ fn format_delegation_result(task_iri: &str, label: &str, result: &str) -> String
     )
 }
 
-async fn inject_and_trigger_conversation(
+// @story foundation:UserStory_1798410400966
+// @ac foundation:AcceptanceCriterion_1798466907156
+async fn deliver_task_receipt(
     app: &AppHandle,
     conv_iri: &str,
     task_iri: &str,
     run: i64,
     task_label: &str,
+    status: &str,
     result: &str,
 ) {
     let executor = app.state::<DbExecutor>();
-    let queue_state = match app.try_state::<crate::commands::ConversationProcessingState>() {
-        Some(s) => s,
-        None => {
-            crate::commands::log_backend(
-                "warn",
-                "[task_manager] ConversationProcessingState not registered",
-            );
-            return;
-        }
-    };
-
-    let message = format_delegation_result(task_iri, task_label, result);
+    let outcome = if status == "foundation:Completed" { "concluída" } else { "rejeitada" };
+    let message = format!("[Tarefa {outcome}]\n\n{}", format_delegation_result(task_iri, task_label, result));
     match crate::commands::chat_storage::create_delegated_result_message(
-        &executor, conv_iri, task_iri, run, &message
+        &executor, conv_iri, task_iri, run, status, &message
     ).await {
-        Ok(Some(_)) => {}
-        Ok(None) => return, // The same execution was already delivered.
+        Ok(Some(_)) => {
+            app.emit("chat-message-added", serde_json::json!({ "conversationId": conv_iri })).ok();
+        }
+        Ok(None) => {}
         Err(error) => {
             crate::commands::log_backend("error", &format!("[task_manager] Failed to deliver result: {error}"));
-            return;
         }
-    }
-
-    app.emit(
-        "chat-message-added",
-        serde_json::json!({ "conversationId": conv_iri }),
-    )
-    .ok();
-
-    if queue_state.try_acquire(conv_iri) {
-        let app_clone = app.clone();
-        let executor_clone = executor.inner().clone();
-        let conv_iri_owned = conv_iri.to_string();
-        tokio::spawn(async move {
-            crate::commands::process_conversation_queue(app_clone, executor_clone, conv_iri_owned)
-                .await;
-        });
     }
 }
 
@@ -952,9 +964,9 @@ mod tests {
 
     #[test]
     fn delegated_task_without_result_preserves_report_and_does_not_complete() {
-        assert!(needs_task_explanation(false, "  "));
-        assert!(!needs_task_explanation(true, ""));
-        assert!(!needs_task_explanation(false, "Missing source"));
+        assert!(parse_task_report("  ").is_none());
+        assert!(parse_task_report("Missing source").is_none());
+        assert!(parse_task_report(r#"{"status":"completed","result":" "}"#).is_none());
         let mut conn = result_fixture();
         let start = crate::owl::current_snapshot_tx(&conn).unwrap();
         let (result, status) = finalize_task_result(
@@ -964,6 +976,24 @@ mod tests {
         assert_eq!(status, "foundation:Rejected");
         assert!(result.contains("source schema is unavailable"));
         assert_eq!(get_literal_property(&conn, "test:task", "foundation:result").unwrap().as_deref(), Some(result.as_str()));
+    }
+
+    #[test]
+    fn explicit_report_writes_the_current_attempt_once_and_preserves_later_results() {
+        let mut conn = result_fixture();
+        let run = crate::owl::current_snapshot_tx(&conn).unwrap();
+        let report = parse_task_report(r#"{"status":"completed","result":"Verified report."}"#).unwrap();
+        store_task_report(&mut conn, "test:task", run, &report).unwrap();
+        assert_eq!(finalize_task_result(&mut conn, "test:task", run, "", None).unwrap(),
+            ("Verified report.".into(), "foundation:Completed".into()));
+        let late = parse_task_report(r#"{"status":"rejected","result":"Older failure."}"#).unwrap();
+        store_task_report(&mut conn, "test:task", run, &late).unwrap();
+        assert_eq!(get_literal_property(&conn, "test:task", "foundation:result").unwrap().as_deref(),
+            Some("Verified report."));
+        let retry = crate::owl::current_snapshot_tx(&conn).unwrap();
+        store_task_report(&mut conn, "test:task", retry, &late).unwrap();
+        assert_eq!(finalize_task_result(&mut conn, "test:task", retry, "", None).unwrap(),
+            ("Older failure.".into(), "foundation:Rejected".into()));
     }
 
     #[test]

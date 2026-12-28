@@ -919,6 +919,10 @@ pub async fn chat__edit_and_retry(
             {
                 return Err("A mensagem não pertence a esta conversa.".into());
             }
+            let focus_state = focus::load(conn, &selected_conversation)?;
+            if recovery::is_task_receipt(conn, &focus_state, &message_iri) {
+                return Err("Um recibo de tarefa não é um pedido para repetir.".into());
+            }
             let role = ind
                 .properties
                 .iter()
@@ -1066,6 +1070,10 @@ pub async fn chat__retry_from_message(
                     {
                         return Err("A mensagem não pertence a esta conversa.".into());
                     }
+                    let focus_state = focus::load(conn, &selected_conversation)?;
+                    if recovery::is_task_receipt(conn, &focus_state, &message_iri) {
+                        return Err("Um recibo de tarefa não é um pedido para repetir.".into());
+                    }
                     let role = ind
                         .properties
                         .iter()
@@ -1194,7 +1202,14 @@ pub async fn chat__recover_pending_tools(
         return Ok(0);
     }
 
-    let Some(last_msg) = history.last() else {
+    let receipt_state = executor.read({
+        let conv_id = conv_id.clone();
+        move |conn| focus::load(conn, &conv_id)
+    }).await?;
+    let Some(last_msg) = history.iter().rev().find(|message| {
+        message.stop_reason.as_deref() != Some(super::chat_storage::TASK_RECEIPT_STOP_REASON)
+            && !receipt_state.is_task_receipt(&message.iri)
+    }) else {
         return Ok(0);
     };
 

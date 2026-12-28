@@ -437,31 +437,10 @@ pub async fn bind_task_origin(
         .map(|_| ())
 }
 
-/// Update derived progress only for a task with a recorded origin. Never change objective status.
-pub async fn record_task_status(
-    executor: &DbExecutor,
-    conversation: &str,
-    task: &str,
-    status: &str,
-) -> Result<(), String> {
-    let (conversation, task, status) =
-        (conversation.to_owned(), task.to_owned(), status.to_owned());
-    executor
-        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
-            crate::owl::with_transaction(conn, |conn| {
-                let mut state = load(conn, &conversation)?;
-                if !state.task_origins.contains_key(&task)
-                    || state.task_status.get(&task) == Some(&status)
-                {
-                    return Ok(());
-                }
-                state.task_status.insert(task, status);
-                save(conn, &conversation, &state)
-            })
-            .map(|()| String::new())
-        })
-        .await
-        .map(|_| ())
+impl FocusState {
+    pub(crate) fn is_task_receipt(&self, message_iri: &str) -> bool {
+        self.task_receipts.values().any(|(message, _)| message == message_iri)
+    }
 }
 
 fn receipt_key(task: &str, run: i64) -> String {
@@ -477,9 +456,6 @@ pub fn receipt_exists(
     digest: &str,
 ) -> Result<bool, String> {
     let state = load(conn, conversation)?;
-    if state.objectives.is_empty() {
-        return Ok(false);
-    }
     match state.task_receipts.get(&receipt_key(task, run)) {
         Some((_, previous)) if previous != digest => {
             Err("Conflicting result for task execution".into())
@@ -497,10 +473,17 @@ pub fn record_receipt(
     run: i64,
     digest: &str,
     message: &str,
+    status: Option<&str>,
 ) -> Result<(), String> {
     let mut state = load(conn, conversation)?;
-    if state.objectives.is_empty() {
-        return Ok(());
+    if let Some(status) = status.filter(|_| state.task_origins.contains_key(task)) {
+        let superseded = state.task_receipts.keys().any(|key| {
+            serde_json::from_str::<(String, i64)>(key)
+                .is_ok_and(|(recorded_task, recorded_run)| recorded_task == task && recorded_run >= run)
+        });
+        if !superseded {
+            state.task_status.insert(task.to_owned(), status.to_owned());
+        }
     }
     let ids = state.task_origins.get(task).cloned().unwrap_or_default();
     state.links.insert(message.to_owned(), ids);
@@ -867,13 +850,18 @@ mod tests {
         save(&mut conn, "test:conv", &s).unwrap();
         assert!(!receipt_exists(&conn, "test:conv", "test:task", 42, "digest").unwrap());
         crate::owl::with_transaction(&mut conn, |conn| {
-            record_receipt(conn, "test:conv", "test:task", 42, "digest", "test:result")
+            record_receipt(conn, "test:conv", "test:task", 42, "digest", "test:result", Some("foundation:Completed"))
         })
         .unwrap();
         let s = load(&conn, "test:conv").unwrap();
         assert_eq!(s.links["test:result"], ["A"]);
         assert_eq!(s.last_focus, ["B"]);
         assert_eq!(s.objectives[0].status, "paused");
+        record_receipt(&mut conn, "test:conv", "test:task", 41, "failure",
+            "test:old-result", Some("foundation:Rejected")).unwrap();
+        let s = load(&conn, "test:conv").unwrap();
+        assert_eq!(s.links["test:old-result"], ["A"]);
+        assert_eq!(s.task_status["test:task"], "foundation:Completed");
         assert!(receipt_exists(&conn, "test:conv", "test:task", 42, "digest").unwrap());
         assert!(receipt_exists(&conn, "test:conv", "test:task", 42, "different").is_err());
         record_receipt(
@@ -883,6 +871,7 @@ mod tests {
             43,
             "other",
             "test:orphan",
+            Some("foundation:Rejected"),
         )
         .unwrap();
         assert!(load(&conn, "test:conv").unwrap().links["test:orphan"].is_empty());

@@ -16,7 +16,7 @@ pub(crate) fn definition() -> ToolDefinition {
             "type": "object",
             "properties": {
                 "agent_iri": {"type": "string", "description": "IRI or unique exact label of the selected active SoftwareAgent."},
-                "objective_iri": {"type": ["string", "null"], "description": "Existing foundation:Objective IRI; use null or omit it to create the objective automatically."},
+                "objective_iri": {"type": ["string", "null"], "description": "Full IRI of an existing foundation:Objective. When you only have a chat focus UUID, omit this field or use null."},
                 "instruction": {"type": "string", "description": "Complete requirements, target and constraints for the specialist."},
                 "expected_result": {"type": "string", "description": "Observable deliverable and acceptance conditions."}
             },
@@ -398,8 +398,7 @@ mod tests {
             task,
             1,
             "fixture-result",
-            "test:result",
-        )
+            "test:result", None)
         .unwrap();
         let state = focus::load(&conn, "test:conversation").unwrap();
         assert_eq!(state.task_origins[task], ["kanban"]);

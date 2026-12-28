@@ -1900,8 +1900,7 @@ fn synthetic_widget_delegation_end_to_end() {
         assert_eq!(result["results"][0]["objective_iri"], "test:objective");
         assert_eq!(result["results"][0]["focus_ids"], serde_json::json!(["kanban"]));
         crate::commands::chat::focus::record_receipt(
-            &mut conn, "test:conversation", task, 1, "fixture-result", "test:result",
-        ).unwrap();
+            &mut conn, "test:conversation", task, 1, "fixture-result", "test:result", None).unwrap();
         let state = crate::commands::chat::focus::load(&conn, "test:conversation").unwrap();
         assert_eq!(state.links["test:result"], ["kanban"]);
     }

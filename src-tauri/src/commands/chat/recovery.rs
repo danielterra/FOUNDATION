@@ -26,6 +26,7 @@ pub(super) fn delete_messages_from_timestamp_traced(
     trace: Option<&super::retry_trace::RetryTrace>,
 ) -> Result<(), String> {
     let scan_started = std::time::Instant::now();
+    let focus = super::focus::load(conn, conversation_iri)?;
     let message_iris = Individual::find_by_class_and_properties(
         conn,
         "foundation:AIConversationMessage",
@@ -38,6 +39,9 @@ pub(super) fn delete_messages_from_timestamp_traced(
 
     let retract_started = std::time::Instant::now();
     for iri in message_iris {
+        if is_task_receipt(conn, &focus, &iri) {
+            continue;
+        }
         let ind = match Individual::get(conn, &iri) {
             Ok(Some(i)) => i,
             _ => continue,
@@ -80,22 +84,15 @@ pub(super) fn delete_messages_from_timestamp_traced(
 /// stop after executing tools (engine terminates → last message is tool result →
 /// has_pending_user_message=true → engine starts again → repeat forever).
 pub fn has_pending_user_message(conn: &Connection, conversation_iri: &str) -> bool {
-    let iris = match crate::core_ontology::chat::find_messages_by_conversation(
-        conn,
-        conversation_iri,
-        1,
-        0,
-    ) {
-        Ok(v) => v,
-        Err(_) => return false,
+    let Ok(focus) = super::focus::load(conn, conversation_iri) else {
+        return false;
     };
-    let newest_iri = match iris.first() {
-        Some(iri) => iri,
-        None => return false,
+    let Ok(Some(newest_iri)) = latest_non_receipt(conn, conversation_iri, &focus) else {
+        return false;
     };
 
     let role_ok = matches!(
-        get_literal_property(conn, newest_iri, "foundation:role"),
+        get_literal_property(conn, &newest_iri, "foundation:role"),
         Ok(Some(role)) if role == "user"
     );
     if !role_ok {
@@ -118,20 +115,7 @@ fn build_recovery_first_turn_ctx(
         .is_some_and(|state| !state.objectives.is_empty()) {
         return None;
     }
-    let last_user_msg: String = conn
-        .query_row(
-            "SELECT message.subject FROM triples_current message
-             JOIN triples_current role ON role.subject = message.subject
-               AND role.predicate = 'foundation:role' AND role.object_value = 'user'
-             JOIN triples_current sent ON sent.subject = message.subject
-               AND sent.predicate = 'foundation:sentAt'
-             WHERE message.predicate = 'foundation:partOfConversation'
-               AND (message.object = ?1 OR (message.object IS NULL AND message.object_value = ?1))
-             ORDER BY sent.object_value DESC, message.subject DESC LIMIT 1",
-            [conversation_id],
-            |row| row.get(0),
-        )
-        .ok()?;
+    let last_user_msg = latest_human_message(conn, conversation_id).ok()??;
 
     let json = get_literal_property(conn, &last_user_msg, "foundation:subconsciousContext")
         .ok()??;
@@ -190,19 +174,54 @@ impl ReplayPlan {
     }
 }
 
-const LATEST_REPLAY_USER: &str = "
-    SELECT msg.subject FROM triples_current msg
-    JOIN triples_current role ON role.subject = msg.subject
-        AND role.predicate = 'foundation:role' AND role.object_value = 'user'
-    JOIN triples_current sent ON sent.subject = msg.subject AND sent.predicate = 'foundation:sentAt'
-    WHERE msg.predicate = 'foundation:partOfConversation' AND msg.object = ?1
-      AND EXISTS (
-        SELECT 1 FROM triples_current block
-        JOIN triples_current kind ON kind.subject = block.object AND kind.predicate = 'rdf:type'
-        WHERE block.subject = msg.subject AND block.predicate = 'foundation:hasContentBlock'
-          AND kind.object <> 'anthropic:ToolResultBlock'
-      )
-    ORDER BY sent.object_value DESC, msg.subject DESC LIMIT 1";
+pub(super) fn is_task_receipt(conn: &Connection, focus: &super::focus::FocusState, iri: &str) -> bool {
+    focus.is_task_receipt(iri)
+        || get_literal_property(conn, iri, "foundation:stopReason").ok().flatten().as_deref()
+            == Some(crate::commands::chat_storage::TASK_RECEIPT_STOP_REASON)
+}
+
+fn latest_non_receipt(
+    conn: &Connection, conversation: &str, focus: &super::focus::FocusState,
+) -> Result<Option<String>, String> {
+    let mut offset = 0;
+    let mut page_size = 1;
+    loop {
+        let page = crate::core_ontology::chat::find_messages_by_conversation(conn, conversation, page_size, offset)
+            .map_err(|error| error.to_string())?;
+        if let Some(iri) = page.iter().find(|iri| !is_task_receipt(conn, focus, iri)) {
+            return Ok(Some(iri.clone()));
+        }
+        if page.len() < page_size {
+            return Ok(None);
+        }
+        offset += page.len();
+        page_size = 16;
+    }
+}
+
+fn latest_human_message(conn: &Connection, conversation: &str) -> Result<Option<String>, String> {
+    use rusqlite::OptionalExtension;
+    let focus = super::focus::load(conn, conversation)?;
+    let receipts: Vec<_> = focus.task_receipts.values().map(|(message, _)| message.as_str()).collect();
+    let receipts = serde_json::to_string(&receipts).map_err(|error| error.to_string())?;
+    conn.query_row(
+        "SELECT msg.subject FROM triples_current msg
+         JOIN triples_current role ON role.subject = msg.subject
+             AND role.predicate = 'foundation:role' AND role.object_value = 'user'
+         JOIN triples_current sent ON sent.subject = msg.subject AND sent.predicate = 'foundation:sentAt'
+         WHERE msg.predicate = 'foundation:partOfConversation'
+           AND (msg.object = ?1 OR (msg.object IS NULL AND msg.object_value = ?1))
+           AND msg.subject NOT IN (SELECT value FROM json_each(?2))
+           AND EXISTS (
+             SELECT 1 FROM triples_current block
+             JOIN triples_current kind ON kind.subject = block.object AND kind.predicate = 'rdf:type'
+             WHERE block.subject = msg.subject AND block.predicate = 'foundation:hasContentBlock'
+               AND kind.object <> 'anthropic:ToolResultBlock'
+           )
+         ORDER BY sent.object_value DESC, msg.subject DESC LIMIT 1",
+        rusqlite::params![conversation, receipts], |row| row.get(0),
+    ).optional().map_err(|error| error.to_string())
+}
 
 fn plan_replay(
     conn: &mut Connection,
@@ -214,8 +233,8 @@ fn plan_replay(
     use crate::commands::chat_storage::{load_content_blocks, ContentBlock};
     use super::{delegation_routing, focus};
 
-    let user: String = conn.query_row(LATEST_REPLAY_USER, [conversation], |row| row.get(0))
-        .map_err(|error| format!("Não foi possível localizar o pedido humano do retry: {error}"))?;
+    let user = latest_human_message(conn, conversation)?
+        .ok_or("Não foi possível localizar o pedido humano do retry.")?;
     let blocks = load_content_blocks(conn, &user)?;
     let text = blocks.iter().filter_map(|block| match block {
         ContentBlock::Text { text } => Some(text.as_str()),
@@ -500,6 +519,7 @@ mod tests {
         store::assert_triples(
             conn,
             &[
+                Triple::new(conv, "rdf:type", Object::Iri("foundation:AIConversation".to_string())),
                 Triple::new(
                     iri,
                     "rdf:type",
@@ -618,10 +638,22 @@ mod tests {
         assert_eq!(state.task_origins[task], focus);
         assert_eq!(state.delegation_requests.len(), 1);
         crate::owl::with_transaction(&mut conn, |conn| {
-            super::super::focus::record_receipt(conn, "test:conversation", task, 1, "fixture", "test:later")
+            super::super::focus::record_receipt(conn, "test:conversation", task, 1, "fixture", "test:later", Some("foundation:Rejected"))
         }).unwrap();
         let state = super::super::focus::load(&conn, "test:conversation").unwrap();
         assert_eq!(state.links["test:later"], focus);
+
+        insert_msg(&mut conn, "test:later", "test:conversation", "user", 4_000);
+        attach_text_block(&mut conn, "test:later", "anthropic:LegacyReceipt");
+        // Legacy receipts have the same stored role as a human request.
+        assert_eq!(latest_human_message(&conn, "test:conversation").unwrap().as_deref(), Some(origin.as_str()));
+        assert!(!has_pending_user_message(&conn, "test:conversation"));
+        delete_messages_from_timestamp(&mut conn, "test:conversation", 2_000, true).unwrap();
+        assert!(Individual::get(&conn, "test:later").unwrap().is_some());
+        assert!(has_pending_user_message(&conn, "test:conversation"));
+        let replay_with_receipt = plan_replay(&mut conn, "test:conversation", "test:nova", true, &replay).unwrap();
+        assert!(replay_with_receipt.confirmed_delegation.unwrap().contains(task));
+        assert!(replay_with_receipt.routed_delegation.is_none());
 
         Individual::clear_property(&mut conn, &origin, "foundation:hasContentBlock", "test").unwrap();
         attach_text_block(&mut conn, &origin, "anthropic:EditedReplayOrigin");
