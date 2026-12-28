@@ -206,16 +206,36 @@ pub fn select_history<'a>(
     ids: &[String],
 ) -> Vec<&'a crate::commands::chat_storage::AIConversationMessage> {
     // Legacy messages and summaries are never implicitly assigned to an objective.
-    let current = history.iter().rposition(|message| {
+    use crate::commands::chat_storage::ContentBlock;
+    let human = |message: &crate::commands::chat_storage::AIConversationMessage| {
         message.role == "user"
             && !message.iri.starts_with("synthetic:")
-            && message.content.iter().any(|block| {
-                !matches!(
-                    block,
-                    crate::commands::chat_storage::ContentBlock::ToolResult { .. }
-                )
-            })
-    });
+            && !state.is_task_receipt(&message.iri)
+            && message.stop_reason.as_deref() != Some(crate::commands::chat_storage::TASK_RECEIPT_STOP_REASON)
+            && message.content.iter().any(|block| !matches!(block, ContentBlock::ToolResult { .. }))
+    };
+    let standalone = |iri: &str| {
+        !state.is_quarantined(iri)
+            && (state.links.get(iri).is_some_and(Vec::is_empty)
+                || (state.objectives.is_empty() && !state.links.contains_key(iri)))
+    };
+    let mut current = history.iter().rposition(human);
+    // @ac foundation:AcceptanceCriterion_1798410424443
+    // Follow only an adjacent standalone exchange. Never jump over a different
+    // objective, a quarantined message or a summary to find an older request.
+    if ids.is_empty() {
+        while let Some(start) = current {
+            let [ContentBlock::Text { text }] = history[start].content.as_slice() else { break };
+            if !super::subconscious::is_plain_continuation(text) { break; }
+            let Some(prior) = history[..start].iter().rposition(human) else { break };
+            if !history[prior..=start].iter().all(|m| standalone(&m.iri)
+                && !m.iri.starts_with("synthetic:") && !state.is_task_receipt(&m.iri)
+                && m.stop_reason.as_deref() != Some(crate::commands::chat_storage::TASK_RECEIPT_STOP_REASON)) {
+                break;
+            }
+            current = Some(prior);
+        }
+    }
     history
         .iter()
         .enumerate()
@@ -225,8 +245,7 @@ pub fn select_history<'a>(
             }
             let standalone = ids.is_empty()
                 && current.is_some_and(|start| index >= start)
-                && (state.links.get(&message.iri).is_some_and(Vec::is_empty)
-                    || (state.objectives.is_empty() && !state.links.contains_key(&message.iri)));
+                && standalone(&message.iri);
             if state.includes(&message.iri, ids) || standalone {
                 Some(message)
             } else {
@@ -779,6 +798,53 @@ mod tests {
         assert_eq!(selected, ["new", "reply", "result"]);
         assert!(!s.includes("shared", &["A".into()]));
         assert!(s.includes("shared", &["A".into(), "B".into()]));
+    }
+
+
+    // @ac foundation:AcceptanceCriterion_1798410424443
+    #[test]
+    fn standalone_confirmation_keeps_the_pending_pair_above_the_soft_target() {
+        use crate::commands::chat_storage::{AIConversationMessage, ContentBlock};
+        let msg = |id: &str, role: &str, text: &str| AIConversationMessage {
+            iri: id.into(), role: role.into(), content: vec![ContentBlock::Text { text: text.into() }],
+            timestamp: 0, token_count: None, model: None, stop_reason: None,
+            input_tokens: None, output_tokens: None, tool_result_refs: vec![],
+        };
+        let mut s = FocusState::default();
+        s.quarantined_messages.insert("unresolved".into());
+        let mut history = vec![
+            msg("unresolved", "user", "isolated"),
+            msg("old", "user", "different subject"),
+            msg("prior", "user", "Review synthetic duplicates"),
+            msg("question", "assistant", "Retry the evaluation?"),
+            msg("confirmation", "user", "Ok!"),
+        ];
+        for id in ["old", "prior", "question", "confirmation"] {
+            s.links.insert(id.into(), vec![]);
+        }
+        let selected = select_history(&history, &s, &[]);
+        assert_eq!(selected.iter().map(|m| m.iri.as_str()).collect::<Vec<_>>(),
+                   ["prior", "question", "confirmation"]);
+        let mut req = crate::ai::GenerateRequest {
+            messages: selected.iter().map(|m| super::super::message_to_api_format(m)).collect(),
+            max_tokens: Some(2048), temperature: None, system: Some("required ".repeat(2500)),
+            blackboard_context: None, tools: None, supports_web_tools: false,
+            thinking: None, tool_choice: None,
+        };
+        crate::ai::objective_context::prepare(&mut req, &[], "[]", "test").unwrap();
+        assert_eq!(req.messages.len(), 3);
+        assert!(req.messages[2].is_context_continuation);
+        assert!(req.messages[0].tool_result_refs.iter().any(|(_, s)| !s.is_empty()));
+        assert_eq!(req.max_tokens, Some(2048));
+
+        s.links.insert("prior".into(), vec!["elsewhere".into()]);
+        assert_eq!(select_history(&history, &s, &[]).len(), 1);
+        s.links.insert("prior".into(), vec![]);
+        s.quarantined_messages.insert("question".into());
+        assert_eq!(select_history(&history, &s, &[]).len(), 1);
+        s.quarantined_messages.remove("question");
+        history[4] = msg("confirmation", "user", "Ok, outro assunto.");
+        assert_eq!(select_history(&history, &s, &[]).len(), 1);
     }
 
     #[test]

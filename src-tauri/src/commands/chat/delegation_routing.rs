@@ -24,6 +24,7 @@ pub(super) struct TurnPlan {
     pub focus_ids: Vec<String>,
     pub new_objective: Option<FocusObjective>,
     pub delegation: Option<ToolCall>,
+    pub status_reply: Option<String>,
 }
 
 // @story foundation:UserStory_1798410400966
@@ -57,6 +58,17 @@ pub(super) fn plan_turn(
     let selection = explicit.or_else(|| (!mentioned.is_empty()).then_some(mentioned.as_slice()));
     let (mut focus_ids, mut new_objective) = current.plan_user_focus(text, selection)?;
 
+    // @ac foundation:AcceptanceCriterion_1798495035981
+    if allow_delegation && new_objective.is_none() && asks_for_progress(text) {
+        if focus_ids.is_empty() && explicit.is_none() {
+            focus_ids = current.validate_ids(&current.last_focus)?;
+        }
+        let reply = task_progress(conn, &current, &focus_ids)?;
+        return Ok(TurnPlan {
+            focus_ids, new_objective: None, delegation: None, status_reply: Some(reply),
+        });
+    }
+
     let mut delegation = if allow_delegation && focus_ids.len() <= 1 {
         match plan_widget(conn, agent, text)? {
             Some(call) => Some(call),
@@ -83,7 +95,73 @@ pub(super) fn plan_turn(
         focus_ids,
         new_objective,
         delegation,
+        status_reply: None,
     })
+}
+
+// Match a request for a progress report, never a general "pode verificar..."
+// work request. No model or mutating tools are needed to read this state.
+fn asks_for_progress(text: &str) -> bool {
+    let normalized = words(text);
+    let last = trailing_request(text);
+    [normalized.as_str(), last.as_deref().unwrap_or("")].iter().any(|part| {
+        matches!(*part,
+        "e aí conseguiu" | "conseguiu" | "alguma novidade" | "como ficou"
+        | "qual o andamento" | "como está a tarefa" | "qual o status da tarefa")
+        || ["pode verificar o andamento", "pode ver o andamento", "como está o andamento",
+            "qual o andamento", "qual o status da tarefa", "como está a tarefa"]
+            .iter().any(|prefix| part.strip_prefix(prefix).is_some_and(|tail| {
+                tail.is_empty() || [" de ", " da ", " das ", " do ", " dos "]
+                    .iter().any(|prep| tail.starts_with(prep))
+            }))
+    })
+}
+
+fn task_progress(conn: &Connection, state: &FocusState, ids: &[String]) -> Result<String, String> {
+    let mut lines = Vec::new();
+    for (task, origin) in &state.task_origins {
+        if origin.is_empty() || !origin.iter().all(|id| ids.contains(id))
+            || !is_instance_of(conn, task, "foundation:Task")
+        {
+            continue;
+        }
+        let get = |p| get_iri_property(conn, task, p).map_err(|error| error.to_string());
+        if !get("foundation:taskObjective")?.is_some_and(|id| origin.contains(&id)) {
+            continue;
+        }
+        let Some(status) = get("foundation:hasStatus")? else { continue };
+        let label = match status.as_str() {
+            "foundation:InProgress" => "em andamento",
+            "foundation:Pending" => "pendente",
+            "foundation:Completed" => "concluída",
+            "foundation:Rejected" => "rejeitada",
+            "foundation:Blocked" => "bloqueada",
+            _ => &status,
+        };
+        lines.push(format!("Tarefa `{task}` — {label}."));
+    }
+    Ok(if lines.is_empty() {
+        "Não identifiquei uma tarefa vinculada. De qual pedido você quer saber o andamento?".into()
+    } else {
+        lines.join("\n")
+    })
+}
+
+fn trailing_request(request: &str) -> Option<String> {
+    let (_, tail) = request.trim_end_matches(['.', '!', '?', ' ', '\n'])
+        .rsplit_once([',', '.', ';', '!', '\n'])?;
+    let tail = tail.trim();
+    if tail.starts_with(['"', '\'', '“', '`']) { return None; }
+    let clause = words(tail);
+    // Only an explicit request may follow the preamble. Quoted examples
+    // and requests for an explanation must not schedule a task.
+    let action = clause.strip_prefix("pode ").or_else(|| clause.strip_prefix("por favor "))?;
+    match action.split_whitespace().next()? {
+        "ver" | "verificar" | "conferir" | "comparar" | "organizar" | "avaliar"
+        | "analisar" | "identificar" | "revisar" | "deduplicar" | "verifique"
+        | "confira" | "compare" | "organize" | "avalie" | "analise" | "revise" => Some(clause),
+        _ => None,
+    }
 }
 
 fn plan_specialist(conn: &Connection, agent: &str, text: &str) -> Result<Option<ToolCall>, String> {
@@ -114,11 +192,14 @@ fn plan_specialist(conn: &Connection, agent: &str, text: &str) -> Result<Option<
             return Ok(None);
         }
     };
+    let clause = trailing_request(request);
     let mut matching = Vec::new();
     for route in routes {
         let starts = route.request_starts.iter().any(|prefix| {
             let prefix = self::words(prefix);
-            !prefix.is_empty() && (words == prefix || words.starts_with(&format!("{prefix} ")))
+            let matches = |part: &str| !prefix.is_empty()
+                && (part == prefix || part.starts_with(&format!("{prefix} ")));
+            matches(&words) || clause.as_deref().is_some_and(matches)
         });
         let terms_match = !route.required_terms.is_empty()
             && route.required_terms.iter().all(|terms| {
@@ -197,6 +278,7 @@ fn words(text: &str) -> String {
 
 fn no_delegation(text: &str) -> bool {
     [
+        "não faça nada",
         "sem delegar",
         "sem encaminhar",
         "não encaminhe",
@@ -317,16 +399,18 @@ pub(super) fn latest_receipt(history: &[AIConversationMessage]) -> Option<String
     let [.., sender, result] = history else {
         return None;
     };
-    if sender.role != "assistant"
-        || sender.model.as_deref() != Some(ROUTING_MODEL)
-        || result.role != "user"
-    {
+    if sender.role != "assistant" || result.role != "user" {
         return None;
     }
-    let [ContentBlock::ToolUse { id, name, .. }] = sender.content.as_slice() else {
-        return None;
-    };
-    if name != "delegate_task" {
+    // Verify a single delegation by the actual receipt, regardless of who
+    // proposed it. Pre-tool text or reasoning is not a receipt. Leave mixed
+    // tool batches to the normal loop.
+    let mut calls = sender.content.iter().filter_map(|block| match block {
+        ContentBlock::ToolUse { id, name, .. } => Some((id, name)),
+        _ => None,
+    });
+    let (id, name) = calls.next()?;
+    if name != "delegate_task" || calls.next().is_some() {
         return None;
     }
     result.content.iter().any(|block| {
@@ -673,12 +757,15 @@ mod tests {
             delegated.as_secs_f64() * 1000.0,
             started.elapsed().as_secs_f64() * 1000.0
         );
+        let mut generated = sender.clone();
+        generated.model = Some("test:provider".into());
+        generated.content.insert(0, ContentBlock::Text { text: "Delegado".into() });
+        assert!(latest_receipt(&[generated, failed.clone()]).unwrap().contains("não confirmou"));
         assert!(latest_receipt(&[sender, failed])
             .unwrap()
             .contains("não confirmou"));
     }
-    #[test]
-    fn person_merge_plan_routes_one_read_only_evaluation_and_checks_iris() {
+    fn people_fixture() -> Connection {
         use crate::eavto::{Object, Triple};
         let mut conn = crate::ai::functions::delegation::fixture();
         configure_specialist(&mut conn);
@@ -695,8 +782,8 @@ mod tests {
         crate::eavto::store::retract_triples(&mut conn, &value, "test").unwrap();
         let routes = json!([{
             "agent_iri":"test:ontologist",
-            "request_starts":["avalie","compare"],
-            "required_terms":[["mesclagem","fusão"],["pessoas","registros de pessoa"]],
+            "request_starts":["avalie","compare","pode","deduplique","verifique"],
+            "required_terms":[["mesclagem","fusão","duplicadas","duplicatas","deduplique"],["pessoas","registros de pessoa"]],
             "verify_entity_class":"foundation:Person",
             "expected_guidance":"Avalie somente por leitura. Peça confirmação antes de editar."
         }]);
@@ -705,6 +792,12 @@ mod tests {
                 value: routes.to_string(), datatype: Some("xsd:string".into()), language: None
             }
         )], "test").unwrap();
+        conn
+    }
+
+    #[test]
+    fn person_merge_plan_routes_one_read_only_evaluation_and_checks_iris() {
+        let conn = people_fixture();
         let state = super::super::focus::load(&conn, "test:conversation").unwrap();
         let tx = crate::owl::current_snapshot_tx(&conn).unwrap();
         let plan = plan_turn(&conn, "test:nova",
@@ -721,6 +814,86 @@ mod tests {
         assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), tx);
         assert!(plan_turn(&conn, "test:nova", "Avalie este resumo sobre pessoas.", None, true, &state)
             .unwrap().delegation.is_none());
+    }
+
+    // @ac foundation:AcceptanceCriterion_1798459940925
+    // @ac foundation:AcceptanceCriterion_1798459940940
+    #[test]
+    fn preamble_followed_by_a_request_routes_once_with_verified_objective() {
+        use super::super::focus::{load, store_message_link};
+        let mut conn = people_fixture();
+        let initial = load(&conn, "test:conversation").unwrap();
+        let request = "Eu notei que algumas pessoas estão duplicadas, pode ver se consegue organizar os cadastros?";
+        let plan = plan_turn(&conn, "test:nova", request, None, true, &initial).unwrap();
+        let call = plan.delegation.expect("missing configured route");
+        assert_eq!(call.input["agent_iri"], "test:ontologist");
+        assert_eq!(call.input["instruction"], request);
+        let ids = plan.focus_ids;
+        assert_eq!(ids.len(), 1);
+        assert_eq!(call.input["objective_iri"], ids[0]);
+        crate::owl::with_transaction(&mut conn, |conn| {
+            store_message_link(conn, "test:conversation", "test:user", &ids, true, plan.new_objective)?;
+            store_message_link(conn, "test:conversation", "test:assistant", &ids, false, None)
+        }).unwrap();
+        assert!(is_instance_of(&conn, &ids[0], "foundation:Objective"));
+        let blocks = crate::commands::chat::response_content_to_blocks("", &[call], &[]).unwrap();
+        let [ContentBlock::ToolUse { input, .. }] = blocks.as_slice() else { panic!() };
+        let mut wrong = input.clone();
+        wrong["objective_iri"] = json!("foundation:Objective_not_verified");
+        let invoke = |conn: &mut Connection, args: &serde_json::Value| {
+            crate::ai::functions::delegation::create(
+                conn, "test:conversation", "test:assistant", "test:user", args, None)
+        };
+        assert!(!invoke(&mut conn, &wrong).success);
+        assert!(load(&conn, "test:conversation").unwrap().task_origins.is_empty());
+        let first = invoke(&mut conn, input);
+        assert!(first.success, "{:?}", first.error);
+        let task = first.result.unwrap()["results"][0]["iri"].as_str().unwrap().to_owned();
+        let retry = invoke(&mut conn, input).result.unwrap();
+        assert_eq!(retry["results"][0]["iri"], task);
+        assert_eq!(retry["results"][0]["reused"], true);
+        let state = load(&conn, "test:conversation").unwrap();
+        assert_eq!(state.task_origins.len(), 1);
+        assert_eq!(state.task_origins[&task], ids);
+        assert_eq!(state.links["test:user"], ids);
+        assert_eq!(state.links["test:assistant"], ids);
+        assert_eq!(state.objectives.len(), initial.objectives.len() + 1);
+        let status = plan_turn(&conn, "test:nova", "Como está a tarefa?", None, true, &state).unwrap();
+        assert_eq!(status.focus_ids, ids);
+        assert!(status.delegation.is_none() && status.new_objective.is_none());
+        let reply = status.status_reply.unwrap();
+        assert!(reply.contains(&task) && reply.contains("em andamento"));
+        assert_eq!(load(&conn, "test:conversation").unwrap(), state);
+    }
+
+    // @ac foundation:AcceptanceCriterion_1798495035981
+    #[test]
+    fn progress_question_is_read_only_and_keeps_the_active_selection() {
+        let conn = people_fixture();
+        let mut state = super::super::focus::load(&conn, "test:conversation").unwrap();
+        let (ids, objective) = state.plan_work_focus("Revisar cadastros");
+        state.objectives.push(objective.unwrap());
+        state.last_focus = ids.clone();
+        for question in [
+            "Pode verificar o andamento das pessoas duplicadas?",
+            "Pessoas duplicadas, pode verificar o andamento?",
+            "Como está a tarefa?",
+            "E aí, conseguiu?",
+        ] {
+            let plan = plan_turn(&conn, "test:nova", question, None, true, &state).unwrap();
+            assert!(plan.delegation.is_none() && plan.new_objective.is_none(), "{question}");
+            assert_eq!(plan.focus_ids, ids, "{question}");
+        }
+        for text in [
+            "Há pessoas duplicadas, não delegue.",
+            "Há pessoas duplicadas, pode explicar o que isso significa?",
+            "Há pessoas duplicadas, pode buscar outro assunto?",
+            "O exemplo diz: “pode organizar as pessoas duplicadas?”",
+            "Não faça nada, avalie apenas se há pessoas duplicadas.",
+        ] {
+            assert!(plan_turn(&conn, "test:nova", text, None, true, &state)
+                .unwrap().delegation.is_none(), "{text}");
+        }
     }
 
 }

@@ -202,7 +202,7 @@ pub async fn chat__send_and_reply(
     let allow_delegation = agent_config.tool_scope.chat_allows("delegate_task")
         && attachment_iris.as_ref().is_none_or(Vec::is_empty)
         && camera_images.as_ref().is_none_or(Vec::is_empty);
-    let (scoped, selected_focus, new_objective, routed_delegation) = executor.read({
+    let (scoped, selected_focus, new_objective, routed_delegation, status_reply) = executor.read({
         let conversation = conversation_id.clone();
         let agent = agent_config.agent_iri.clone();
         let text = content.clone();
@@ -212,7 +212,7 @@ pub async fn chat__send_and_reply(
                 conn, &agent, &text, focus_ids.as_deref(), allow_delegation, &state,
             )?;
             let scoped = state.has_objective_context() || focus_ids.is_some() || plan.new_objective.is_some();
-            Ok((scoped, plan.focus_ids, plan.new_objective, plan.delegation))
+            Ok((scoped, plan.focus_ids, plan.new_objective, plan.delegation, plan.status_reply))
         }
     }).await?;
 
@@ -452,7 +452,7 @@ pub async fn chat__send_and_reply(
 
     let first_turn_ctx = engine::FirstTurnContext {
         focus_ids: scoped.then_some(selected_focus),
-        confirmed_delegation: None,
+        confirmed_delegation: status_reply,
         routed_delegation: routed_delegation.map(|call| (call, user_msg_iri.clone())),
         camera_images,
         attachment_binaries,

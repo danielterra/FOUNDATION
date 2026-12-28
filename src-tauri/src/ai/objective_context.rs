@@ -156,6 +156,49 @@ const SCOPE_REF: &str = "__objective_context_scope_v1";
 const INDEX_START: &str = "\n\n[Current active objectives]\n";
 const INDEX_END: &str = "\n[/Current active objectives]";
 
+pub(crate) fn is_plain_continuation(content: &str) -> bool {
+    let normalized = content
+        .split_whitespace()
+        .map(|word| word.trim_matches(|ch: char| matches!(ch, '.' | ',' | '!' | '?' | '…')))
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let mut request = normalized.as_str();
+    for phrase in ["por favor ", "please "] {
+        if let Some(rest) = request.strip_prefix(phrase) {
+            request = rest;
+            break;
+        }
+    }
+    for phrase in [" por favor", " please"] {
+        if let Some(rest) = request.strip_suffix(phrase) {
+            request = rest;
+            break;
+        }
+    }
+    matches!(
+        request,
+        "ok" | "sim" | "pode sim" | "pode tentar novamente" | "pode tentar de novo"
+            | "continue" | "continua" | "continuar" | "pode continuar" | "vamos continuar"
+            | "prossiga" | "siga em frente" | "go on" | "carry on" | "keep going"
+    )
+}
+
+// A short confirmation is part of its preceding request. Keep the complete
+// exchange together when the local adapter measures the actual model template.
+pub(super) fn continuation(message: &ChatMessage) -> bool {
+    match &message.content {
+        MessageContent::Text(text) => is_plain_continuation(text),
+        MessageContent::ContentBlocks(blocks) => match blocks.as_slice() {
+            [ContentBlock::Text { text }] => is_plain_continuation(text),
+            [ContentBlock::Text { text: clock }, ContentBlock::Text { text }]
+                if clock.starts_with("Current date/time: ") => is_plain_continuation(text),
+            _ => false,
+        },
+    }
+}
+
 fn is_request(message: &ChatMessage) -> bool {
     !message.is_context_continuation
         && !message.is_context_summary
@@ -255,6 +298,14 @@ pub(crate) fn prepare(
 ) -> Result<(), String> {
     for message in &mut request.messages {
         remove_index(message);
+    }
+    // @ac foundation:AcceptanceCriterion_1798410424443
+    let mut seen_request = false;
+    for message in &mut request.messages {
+        if is_request(message) {
+            message.is_context_continuation = seen_request && continuation(message);
+            seen_request = true;
+        }
     }
     let current = request
         .messages

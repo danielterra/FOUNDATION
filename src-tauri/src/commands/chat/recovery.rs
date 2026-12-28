@@ -269,7 +269,9 @@ fn plan_replay(
         }
     }
 
-    let confirmed_delegation = if tasks.is_empty() {
+    let confirmed_delegation = if let Some(reply) = plan.status_reply {
+        Some(reply)
+    } else if tasks.is_empty() {
         // An older or edited request may leave a task without comparable
         // provenance. A replay must not dispatch a second task to its assignee.
         if let Some(target) = plan.delegation.as_ref().and_then(|call| call.input["agent_iri"].as_str()) {
@@ -331,6 +333,19 @@ fn plan_replay(
         confirmed_delegation,
         subconscious_context,
     })
+}
+
+// @ac foundation:AcceptanceCriterion_1798459940940
+fn plan_pending_request(
+    conn: &mut Connection,
+    conversation: &str,
+    agent: &str,
+) -> Result<Option<ReplayPlan>, String> {
+    if !has_pending_user_message(conn, conversation) {
+        return Ok(None);
+    }
+    let options = ReplayOptions { editing: false, thinking: false, focus_ids: None };
+    plan_replay(conn, conversation, agent, true, &options).map(Some)
 }
 
 pub async fn run_conversation_from_current_state(
@@ -413,15 +428,25 @@ async fn run_with_optional_replay(
     // Only an explicit retry can measure a whole new generation.
     let measure_generation = replay.is_some();
     let thinking = replay.as_ref().is_some_and(|options| options.thinking);
-    let first_turn_ctx = if let Some(replay) = replay {
+    // A restart can occur after persisting the human message and before
+    // dispatch. Never feed an outstanding tool result back into the planner.
+    let allow = agent_config.tool_scope.chat_allows("delegate_task");
+    let pending = replay.is_none() && allow && executor.read({
+        let conversation = conversation_id.clone();
+        move |conn| Ok(has_pending_user_message(conn, &conversation))
+    }).await?;
+    let first_turn_ctx = if replay.is_some() || pending {
         let agent = agent_config.agent_iri.clone();
-        let allow = agent_config.tool_scope.chat_allows("delegate_task");
         let plan = executor.write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
-            let plan = plan_replay(conn, &conv_id_for_sc, &agent, allow, &replay)?;
+            let plan = if let Some(replay) = replay {
+                Some(plan_replay(conn, &conv_id_for_sc, &agent, allow, &replay)?)
+            } else {
+                plan_pending_request(conn, &conv_id_for_sc, &agent)?
+            };
             serde_json::to_string(&plan).map_err(|error| error.to_string())
         }).await?;
-        let plan: ReplayPlan = serde_json::from_str(&plan).map_err(|error| error.to_string())?;
-        Some(plan.into_context())
+        let plan: Option<ReplayPlan> = serde_json::from_str(&plan).map_err(|error| error.to_string())?;
+        plan.map(ReplayPlan::into_context)
     } else {
         executor.read(move |conn| Ok(build_recovery_first_turn_ctx(conn, &conv_id_for_sc)))
             .await.ok().flatten()
@@ -606,6 +631,33 @@ mod tests {
             lit("anthropic:ReplayOrigin", "anthropic:text", "Analise o orçamento do projeto sintético."),
         ], "test").unwrap();
         conn
+    }
+
+    #[test]
+    fn recovery_only_plans_an_unanswered_human_request() {
+        let mut conn = replay_fixture();
+        let plan = |conn: &mut Connection| {
+            plan_pending_request(conn, "test:conversation", "test:nova").unwrap()
+        };
+        assert!(plan(&mut conn).is_none(), "tool result must not dispatch");
+        delete_messages_from_timestamp(&mut conn, "test:conversation", 2_000, true).unwrap();
+        let first = plan(&mut conn).unwrap();
+        let resumed = plan(&mut conn).unwrap();
+        assert_eq!(first.focus_ids, resumed.focus_ids);
+        let (call, origin) = resumed.routed_delegation.unwrap();
+        assert_eq!(call.input["objective_iri"], first.focus_ids.unwrap()[0]);
+        let blocks = super::super::response_content_to_blocks("", &[call], &[]).unwrap();
+        let [crate::commands::chat_storage::ContentBlock::ToolUse { input, .. }] = blocks.as_slice()
+            else { panic!() };
+        let result = crate::ai::functions::delegation::create(
+            &mut conn, "test:conversation", "test:assistant", &origin, input, None,
+        );
+        assert!(result.success);
+        let prior = plan(&mut conn).unwrap();
+        assert!(prior.routed_delegation.is_none());
+        assert!(prior.confirmed_delegation.unwrap()
+            .contains(result.result.unwrap()["results"][0]["iri"].as_str().unwrap()));
+        assert_eq!(super::super::focus::load(&conn, "test:conversation").unwrap().task_origins.len(), 1);
     }
 
     #[test]

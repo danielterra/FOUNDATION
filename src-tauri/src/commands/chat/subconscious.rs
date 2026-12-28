@@ -144,33 +144,7 @@ fn derive_query_terms(content: &str) -> Vec<String> {
 // @story foundation:UserStory_1773680943014
 // @ac foundation:AcceptanceCriterion_1798382530761
 // @ac foundation:AcceptanceCriterion_1798382530791
-pub(super) fn is_plain_continuation(content: &str) -> bool {
-    let normalized = content
-        .split_whitespace()
-        .map(|word| word.trim_matches(|ch: char| matches!(ch, '.' | ',' | '!' | '?' | '…')))
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
-    let mut request = normalized.as_str();
-    for phrase in ["por favor ", "please "] {
-        if let Some(rest) = request.strip_prefix(phrase) {
-            request = rest;
-            break;
-        }
-    }
-    for phrase in [" por favor", " please"] {
-        if let Some(rest) = request.strip_suffix(phrase) {
-            request = rest;
-            break;
-        }
-    }
-    matches!(
-        request,
-        "continue" | "continua" | "continuar" | "pode continuar" | "vamos continuar"
-            | "prossiga" | "siga em frente" | "go on" | "carry on" | "keep going"
-    )
-}
+pub(super) use crate::ai::objective_context::is_plain_continuation;
 
 pub(super) fn should_retrieve(content: &str, scoped: bool, delegated: bool) -> bool {
     !scoped && !delegated && !content.trim().is_empty() && !is_plain_continuation(content)

@@ -317,14 +317,23 @@ impl LocalHistory {
     // checked history loader. No tool is executed here.
     fn project_historical_results(&self) -> Option<Self> {
         use crate::ai::providers::ContentBlock;
-        if !self.readable_results || self.turns.len() < 2 {
+        if !self.readable_results {
             return None;
         }
         let mut changes = Vec::new();
-        for (turn_index, turn) in self.turns.iter().enumerate().take(self.turns.len() - 1) {
+        for (turn_index, turn) in self.turns.iter().enumerate() {
+            // A confirmation stays with the pending turn. Large, persisted
+            // results before it are historical. Keep the current suffix intact.
+            let historical_end = if turn_index + 1 == self.turns.len() {
+                let Some(index) = turn.iter().rposition(|m| m.is_context_continuation
+                    && crate::ai::objective_context::continuation(m)) else { continue };
+                index
+            } else {
+                turn.len()
+            };
             let mut positions = Vec::new();
             let mut candidates = Vec::new();
-            for (message_index, message) in turn.iter().enumerate() {
+            for (message_index, message) in turn.iter().take(historical_end).enumerate() {
                 let MessageContent::ContentBlocks(blocks) = &message.content else { continue };
                 for (block_index, block) in blocks.iter().enumerate() {
                     let ContentBlock::ToolResult { tool_use_id, content, .. } = block else { continue };
@@ -2508,6 +2517,21 @@ mod context_history_tests {
         let mut reloaded = LocalHistory::new(Some("rules".into()), "tools", &messages);
         reloaded.readable_results = true;
         assert_eq!(render(&reloaded.project_historical_results().unwrap()), reduced);
+
+        // @ac foundation:AcceptanceCriterion_1798410424443
+        let mut linked = messages.clone();
+        linked[6] = ChatMessage::text("user", "ok");
+        linked[6].is_context_continuation = true;
+        let mut follow_up = LocalHistory::new(None, "", &linked);
+        assert_eq!(follow_up.turns.len(), 1);
+        assert!(follow_up.project_historical_results().is_none());
+        follow_up.readable_results = true;
+        let continued = render(&follow_up.project_historical_results().unwrap());
+        assert!(continued.contains("old task request") && continued.contains("ok"));
+        assert!(continued.contains("anthropic:ToolResultBlock_1_0"));
+        assert!(continued.contains("anthropic:ToolResultBlock_2_0"));
+        assert!(!continued.contains("anthropic:ToolResultBlock_3_0"));
+        assert!(continued.contains(&"x".repeat(12_300)));
     }
 
     #[test]
