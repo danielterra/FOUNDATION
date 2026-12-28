@@ -1164,3 +1164,108 @@ fn test_describe_class_property_type_query() {
     assert_eq!(prop["propertyType"], "query",
         "ObjectProperty with queryConfig must yield propertyType='query'");
 }
+
+#[test]
+fn test_allowed_statuses_does_not_scan_backlinks_of_popular_status() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let mut conn = setup_test_db();
+    conn.execute_batch(
+        "CREATE INDEX idx_cur_spo ON triples(subject, predicate)
+             WHERE is_current = 1 AND retracted = 0;
+         CREATE INDEX idx_cur_pos ON triples(predicate, object, object_value)
+             WHERE is_current = 1 AND retracted = 0;",
+    ).unwrap();
+    let status_iri = "test:PopularStatus";
+    let class_iri = "test:Recipe";
+    let mut facts = vec![
+        Triple::new(class_iri, "rdf:type", Object::Iri("owl:Class".into())),
+        Triple::new(
+            status_iri, "foundation:hasIcon",
+            Object::Iri(crate::owl::icon_name_to_iri("check_circle")),
+        ),
+    ];
+    facts.extend((0..3000).map(|index| Triple::new(
+        format!("test:Record{index}"), "foundation:hasStatus", Object::Iri(status_iri.into()),
+    )));
+    store::assert_triples(&mut conn, &facts, "test").unwrap();
+
+    let scanned = Arc::new(AtomicBool::new(false));
+    let captured = Arc::clone(&scanned);
+    conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(move |event: TraceEvent<'_>| {
+        if let TraceEvent::Stmt(statement, sql) = event {
+            if sql.contains("idx_backlinks_active")
+                && statement.expanded_sql().is_some_and(|sql| sql.contains(status_iri))
+            {
+                captured.store(true, Ordering::Relaxed);
+            }
+        }
+    })).unwrap();
+    let result = define_class_one(&mut conn, &serde_json::json!({
+        "iri": class_iri, "allowed_statuses": [status_iri]
+    }));
+    assert!(result.success, "class update failed: {:?}", result.error);
+    assert!(!scanned.load(Ordering::Relaxed), "validation scanned the status backlinks");
+    assert_eq!(
+        crate::owl::get_iri_property(&conn, class_iri, "foundation:allowedStatus").unwrap().as_deref(),
+        Some(status_iri),
+    );
+}
+
+#[tokio::test]
+async fn test_allowed_statuses_reconcile_a_write_after_client_timeout() {
+    use crate::ai::functions::{ToolCall, execute_tool};
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    let executor = crate::owl::DbExecutor::new_in_memory(setup_test_db());
+    let class_iri = "foundation:SyntheticRecipeAfterTimeout";
+    let call = ToolCall {
+        name: "define_class".into(),
+        arguments: serde_json::json!({
+            "operations": [{
+                "iri": class_iri, "label": "Synthetic recipe", "icon": "star",
+                "super_classes": ["owl:Thing"]
+            }]
+        }),
+    };
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    {
+        let request = executor.write(move |conn| {
+            started_tx.send(()).map_err(|_| "test receiver closed".to_owned())?;
+            release_rx.blocking_recv().map_err(|e| e.to_string())?;
+            let result = execute_tool(conn, &call, None, None);
+            if !result.success {
+                return Err(format!("synthetic class creation failed: {:?}", result.error));
+            }
+            Ok(String::new())
+        });
+        tokio::pin!(request);
+        tokio::select! {
+            result = &mut request => panic!("write completed before the client deadline: {result:?}"),
+            started = started_rx => started.unwrap(),
+        }
+        assert!(tokio::time::timeout(Duration::ZERO, &mut request).await.is_err());
+    }
+    release_tx.send(()).unwrap();
+
+    // The write connection is the only connection in this in-memory fixture.
+    // A later read on the same queue reconciles the original operation by its IRI.
+    let observed = executor.write(move |conn| {
+        let classes = crate::owl::get_iri_property(conn, class_iri, "rdf:type")
+            .map_err(|e| e.to_string())?;
+        assert_eq!(classes.as_deref(), Some("owl:Class"));
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM triples WHERE subject=?1 AND predicate='rdf:type'
+             AND object='owl:Class' AND is_current=1 AND retracted=0",
+            [class_iri], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        Ok(count.to_string())
+    }).await.unwrap();
+    assert_eq!(observed, "1");
+}

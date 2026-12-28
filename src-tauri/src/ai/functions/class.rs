@@ -485,8 +485,11 @@ fn define_class_one(conn: &mut Connection, args: &Value) -> ToolResult {
                 allowed_statuses.iter().filter_map(|v| v.as_str()).collect();
 
             for status_iri in &status_iris {
-                let individual = crate::owl::Individual::get(conn, *status_iri)?;
-                if individual.is_none() {
+                // This guard runs on the writer. Only current direct facts
+                // are needed to establish whether the status exists.
+                // @story foundation:UserStory_1797091002343
+                // @ac foundation:AcceptanceCriterion_1798412401093
+                if !crate::owl::Individual::exists(conn, status_iri)? {
                     return Err(crate::owl::OwlError::ValidationError(format!(
                         "Status '{}' does not exist. \
                          Use search to query existing Status instances \
