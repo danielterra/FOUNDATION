@@ -141,6 +141,37 @@ fn derive_query_terms(content: &str) -> Vec<String> {
     terms.into_iter().collect()
 }
 
+// @story foundation:UserStory_1773680943014
+// @ac foundation:AcceptanceCriterion_1798382530761
+// @ac foundation:AcceptanceCriterion_1798382530791
+pub(super) fn is_plain_continuation(content: &str) -> bool {
+    let normalized = content
+        .split_whitespace()
+        .map(|word| word.trim_matches(|ch: char| matches!(ch, '.' | ',' | '!' | '?' | '…')))
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let mut request = normalized.as_str();
+    for phrase in ["por favor ", "please "] {
+        if let Some(rest) = request.strip_prefix(phrase) {
+            request = rest;
+            break;
+        }
+    }
+    for phrase in [" por favor", " please"] {
+        if let Some(rest) = request.strip_suffix(phrase) {
+            request = rest;
+            break;
+        }
+    }
+    matches!(
+        request,
+        "continue" | "continua" | "continuar" | "pode continuar" | "vamos continuar"
+            | "prossiga" | "siga em frente" | "go on" | "carry on" | "keep going"
+    )
+}
+
 pub fn run_subconscious(
     content: &str,
     exclude_iri: Option<&str>,
@@ -148,6 +179,9 @@ pub fn run_subconscious(
 ) -> Vec<SubconsciousEntity> {
     // @story foundation:UserStory_1773680943014
     // @ac foundation:AcceptanceCriterion_1780671086088
+    if is_plain_continuation(content) {
+        return Vec::new();
+    }
     let mut entities: Vec<SubconsciousEntity> = Vec::new();
     let mut seen_iris: std::collections::HashSet<String> = std::collections::HashSet::new();
 

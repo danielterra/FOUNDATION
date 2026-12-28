@@ -85,11 +85,7 @@ impl FocusState {
         if !matches.is_empty() {
             return Ok(normalize_ids(&matches));
         }
-        let continuation = matches!(
-            text.trim(),
-            "continue" | "continua" | "continue." | "continua." | "prossiga" | "go on"
-        );
-        if continuation {
+        if super::subconscious::is_plain_continuation(&text) {
             return self.validate_ids(&self.last_focus);
         }
         // An unrecognized request is standalone. Do not silently mix unrelated work.
@@ -550,6 +546,20 @@ mod tests {
             task_receipts: BTreeMap::new(),
         }
     }
+    #[test]
+    fn continuation_without_new_subject_keeps_the_last_focus() {
+        let mut state = state();
+        state.objectives[0].title = "Project Continue".into();
+
+        for prompt in ["Continue.", "Por favor, continue!", "PROSSIGA…", "Go on, please.", "Keep going!"] {
+            assert_eq!(state.select(prompt, None).unwrap(), ["B"], "{prompt}");
+        }
+        for prompt in ["Continue com WA.", "Continue Task_123.", "Please continue: foundation:Task"] {
+            assert!(state.select(prompt, None).unwrap().is_empty(), "{prompt}");
+        }
+        assert_eq!(state.select("Continue Project Continue", None).unwrap(), ["A"]);
+    }
+
     #[test]
     fn multiple_focus_is_stable_and_deduplicated() {
         let s = state();

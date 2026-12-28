@@ -370,16 +370,16 @@ pub async fn chat__send_and_reply(
     )
     .ok();
 
-    app.emit("ai-status", serde_json::json!({
-        "status": "Consultando subconsciente...", "phase": "prep", "conversationId": conversation_id
-    })).ok();
-
-    let content_for_subconscious = content.clone();
-    let exclude_iri = user_msg_iri.clone();
     let scoped = !focus_state.objectives.is_empty() || focus_ids.is_some();
-    let subconscious_entities = if scoped {
+    let subconscious_entities = if scoped || subconscious::is_plain_continuation(&content) {
         Vec::new()
     } else {
+        app.emit("ai-status", serde_json::json!({
+            "status": "Consultando subconsciente...", "phase": "prep", "conversationId": conversation_id
+        })).ok();
+
+        let content_for_subconscious = content.clone();
+        let exclude_iri = user_msg_iri.clone();
         executor
             .read(move |conn| {
                 Ok(subconscious::run_subconscious(
