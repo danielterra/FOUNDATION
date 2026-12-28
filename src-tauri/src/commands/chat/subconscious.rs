@@ -172,6 +172,15 @@ pub(super) fn is_plain_continuation(content: &str) -> bool {
     )
 }
 
+pub(super) fn should_retrieve(content: &str, scoped: bool, delegated: bool) -> bool {
+    !scoped && !delegated && !content.trim().is_empty() && !is_plain_continuation(content)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static MEMORY_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn run_subconscious(
     content: &str,
     exclude_iri: Option<&str>,
@@ -179,7 +188,7 @@ pub fn run_subconscious(
 ) -> Vec<SubconsciousEntity> {
     // @story foundation:UserStory_1773680943014
     // @ac foundation:AcceptanceCriterion_1780671086088
-    if is_plain_continuation(content) {
+    if !should_retrieve(content, false, false) {
         return Vec::new();
     }
     let mut entities: Vec<SubconsciousEntity> = Vec::new();
@@ -187,6 +196,32 @@ pub fn run_subconscious(
 
     // Derive query term set once — reused by all enrich calls for property re-match.
     let query_terms = derive_query_terms(content);
+
+    // The text index searches labels and content, not exact entity IRIs.
+    // Resolve only the identifiers the user supplied, using current facts.
+    let explicit_iris = content
+        .split_whitespace()
+        .map(|word| word.trim_matches(|ch: char| matches!(
+            ch, '`' | '“' | '”' | '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | ',' | '.' | '!' | '?'
+        )))
+        .filter(|word| word.split_once(':').is_some_and(|(prefix, name)| {
+            prefix.starts_with(char::is_alphabetic)
+                && prefix.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+                && name.starts_with(char::is_alphanumeric)
+        }))
+        .take(INSTANCE_SEARCH_LIMIT);
+    for iri in explicit_iris {
+        if exclude_iri == Some(iri) || !seen_iris.insert(iri.to_owned()) {
+            continue;
+        }
+        #[cfg(test)]
+        MEMORY_SEARCHES.with(|calls| calls.set(calls.get() + 1));
+        if let Some(entity) = enrich(conn, iri, 1.0, &query_terms) {
+            if !matches!(entity.type_iri.as_str(), "foundation:AIConversationMessage" | "anthropic:TextBlock") {
+                entities.push(entity);
+            }
+        }
+    }
 
     // Resolve possessive pronouns → ThisUser properties (e.g. "my mother" → Andrea Terra)
     for (iri, score, rel_label) in resolve_possessive_entities(content, conn) {
@@ -223,6 +258,8 @@ pub fn run_subconscious(
         &full_query
     };
 
+    #[cfg(test)]
+    MEMORY_SEARCHES.with(|calls| calls.set(calls.get() + 1));
     let concept_hits =
         crate::search::search_concepts_with_scores(concept_query, CONCEPT_SEARCH_LIMIT);
     crate::commands::log_backend(
@@ -267,6 +304,8 @@ pub fn run_subconscious(
         if query.is_empty() {
             continue;
         }
+        #[cfg(test)]
+        MEMORY_SEARCHES.with(|calls| calls.set(calls.get() + 1));
         for (iri, score) in
             crate::search::search_with_scores(&query, None, INSTANCE_SEARCH_LIMIT * 3)
         {
@@ -567,6 +606,63 @@ mod tests {
         any_term_matches, derive_query_terms, extract_chunk_query, format_context,
         normalize_for_match, split_into_chunks, PropertyHit, SubconsciousEntity,
     };
+
+    #[test]
+    #[ignore = "Initializes a temporary Tantivy index; run in a dedicated test process"]
+    fn continuation_memory_searches_only_when_needed() {
+        use super::{run_subconscious, should_retrieve, MEMORY_SEARCHES};
+        use crate::commands::chat::focus::{FocusObjective, FocusState};
+        use crate::eavto::{store, test_helpers::setup_test_db, Object, Triple};
+
+        let temp = tempfile::tempdir().unwrap();
+        foundation_core::paths::configure("Foundation QA", "fixture.db", temp.path().to_str().unwrap());
+        foundation_core::paths::set_foundation_dir(temp.path().to_path_buf());
+        let mut conn = setup_test_db();
+        let literal = |value: &str| Object::Literal {
+            value: value.into(), datatype: Some("xsd:string".into()), language: None,
+        };
+        let record = "test:Project_QA731";
+        store::assert_triples(&mut conn, &[
+            Triple::new("test:Project", "rdf:type", Object::Iri("owl:Class".into())),
+            Triple::new("test:Project", "rdfs:label", literal("Project")),
+            Triple::new(record, "rdf:type", Object::Iri("test:Project".into())),
+            Triple::new(record, "rdfs:label", literal("Projeto Continue QA731")),
+        ], "test").unwrap();
+        crate::search::init(&temp.path().join("index"), &conn);
+        let mut focus = FocusState::default();
+        focus.objectives.push(FocusObjective {
+            id: "A".into(), title: "Objetivo anterior".into(),
+            summary: "O plano está salvo".into(), status: "active".into(),
+        });
+        focus.last_focus = vec!["A".into()];
+
+        for prompt in [
+            "continue", "Por favor, continue!", "pode continuar?", "PROSSIGA…",
+            "Continue, please.", "Go on, please.", "Keep going!",
+        ] {
+            MEMORY_SEARCHES.with(|calls| calls.set(0));
+            assert!(!should_retrieve(prompt, false, false), "send gate: {prompt}");
+            let (selected, new) = focus.plan_user_focus(prompt, None).unwrap();
+            assert_eq!(selected, ["A"]);
+            assert!(new.is_none());
+            // Recovery/edit callers use this same guarded lookup directly.
+            assert!(run_subconscious(prompt, None, &conn).is_empty());
+            assert_eq!(MEMORY_SEARCHES.with(|calls| calls.get()), 0, "{prompt}");
+        }
+        for prompt in ["Consulte Projeto Continue", "Consulte QA731", "Consulte `test:Project_QA731`"] {
+            MEMORY_SEARCHES.with(|calls| calls.set(0));
+            assert!(should_retrieve(prompt, false, false));
+            let started = std::time::Instant::now();
+            let hits = run_subconscious(prompt, None, &conn);
+            let queries = MEMORY_SEARCHES.with(|calls| calls.get());
+            assert!(queries >= 2);
+            assert!(hits.iter().any(|hit| hit.iri == record), "{prompt}: {hits:?}");
+            assert!(format_context(&hits).unwrap().contains("Projeto Continue QA731"));
+            println!("topical fixture: searches={queries}, ms={:.2}", started.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert!(!should_retrieve("Consulte QA731", true, false));
+        assert!(!should_retrieve("Consulte QA731", false, true));
+    }
 
     #[test]
     fn automatic_context_skips_internal_whatsapp_protocol_data() {

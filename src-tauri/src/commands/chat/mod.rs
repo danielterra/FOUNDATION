@@ -390,7 +390,7 @@ pub async fn chat__send_and_reply(
     )
     .ok();
 
-    let subconscious_entities = if scoped || routed_delegation.is_some() || subconscious::is_plain_continuation(&content) {
+    let subconscious_entities = if !subconscious::should_retrieve(&content, scoped, routed_delegation.is_some()) {
         Vec::new()
     } else {
         app.emit("ai-status", serde_json::json!({
@@ -853,57 +853,31 @@ pub async fn chat__get_recent_messages(
     Ok(result)
 }
 
-fn compute_subconscious_for_message(
-    conn: &rusqlite::Connection,
-    message_iri: &str,
-) -> Option<String> {
-    let blocks = super::chat_storage::load_content_blocks(conn, message_iri).unwrap_or_default();
-    let text: String = blocks
-        .iter()
-        .filter_map(|b| {
-            if let ContentBlock::Text { text } = b {
-                Some(text.as_str())
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    if text.is_empty() {
-        return None;
-    }
-
-    let entities = subconscious::run_subconscious(&text, Some(message_iri), conn);
-    if entities.is_empty() {
-        return None;
-    }
-
-    Some(serde_json::to_string(&entities).unwrap_or_else(|_| "[]".to_string()))
-}
-
-fn persist_subconscious_for_message(
+fn recompute_subconscious_for_message(
     conn: &mut rusqlite::Connection,
     message_iri: &str,
-    json: String,
-) {
-    let msg = Individual::new(message_iri);
-    msg.add_property(
-        conn,
-        "foundation:subconsciousContext",
+    content: &str,
+    scoped: bool,
+) -> Result<(), String> {
+    let entities = if subconscious::should_retrieve(content, scoped, false) {
+        subconscious::run_subconscious(content, Some(message_iri), conn)
+    } else {
+        Vec::new()
+    };
+    let values = if entities.is_empty() {
+        Vec::new()
+    } else {
         vec![Object::Literal {
-            value: json,
-            datatype: Some("xsd:string".to_string()),
+            value: serde_json::to_string(&entities).map_err(|e| e.to_string())?,
+            datatype: Some("xsd:string".into()),
             language: None,
-        }],
-        "chat",
-    )
-    .ok();
-}
-
-fn recompute_subconscious_for_message(conn: &mut rusqlite::Connection, message_iri: &str) {
-    if let Some(json) = compute_subconscious_for_message(conn, message_iri) {
-        persist_subconscious_for_message(conn, message_iri, json);
-    }
+        }]
+    };
+    // Editing replaces the retrieval result even when the new text needs
+    // no lookup or the lookup found nothing.
+    Individual::new(message_iri)
+        .replace_property_literals(conn, "foundation:subconsciousContext", values, "chat")
+        .map_err(|e| e.to_string())
 }
 
 /// Edit a user message and re-run the conversation from that point.
@@ -999,7 +973,11 @@ pub async fn chat__edit_and_retry(
             let new_ts = chrono::Utc::now().timestamp_millis();
             super::chat_storage::save_content_blocks(conn, &iri_clone, new_ts, &new_blocks)?;
 
-            recompute_subconscious_for_message(conn, &iri_clone);
+            let scoped = focus::load(conn, &conv_id_for_write)
+                .map_or(true, |state| !state.objectives.is_empty());
+            if let Err(error) = recompute_subconscious_for_message(conn, &iri_clone, &new_content, scoped) {
+                super::log_backend("warn", &format!("[CHAT] Could not refresh edited message memory: {error}"));
+            }
 
             Ok(String::new())
         })

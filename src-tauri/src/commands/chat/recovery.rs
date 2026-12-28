@@ -120,30 +120,30 @@ fn build_recovery_first_turn_ctx(
     }
     let last_user_msg: String = conn
         .query_row(
-            "SELECT t_msg.subject FROM triples t_msg
-         JOIN triples t_role ON t_role.subject = t_msg.subject
-             AND t_role.predicate = 'foundation:role'
-             AND t_role.object_value = 'user' AND t_role.retracted = 0
-         JOIN triples t_ts ON t_ts.subject = t_msg.subject
-             AND t_ts.predicate = 'foundation:sentAt' AND t_ts.retracted = 0
-         WHERE t_msg.predicate = 'foundation:partOfConversation'
-             AND t_msg.object = ?1 AND t_msg.retracted = 0
-         ORDER BY t_ts.object_datetime DESC LIMIT 1",
+            "SELECT message.subject FROM triples_current message
+             JOIN triples_current role ON role.subject = message.subject
+               AND role.predicate = 'foundation:role' AND role.object_value = 'user'
+             JOIN triples_current sent ON sent.subject = message.subject
+               AND sent.predicate = 'foundation:sentAt'
+             WHERE message.predicate = 'foundation:partOfConversation'
+               AND (message.object = ?1 OR (message.object IS NULL AND message.object_value = ?1))
+             ORDER BY sent.object_value DESC, message.subject DESC LIMIT 1",
             [conversation_id],
             |row| row.get(0),
         )
         .ok()?;
 
-    let json: String = conn
-        .query_row(
-            "SELECT object_value FROM triples
-         WHERE subject = ?1 AND predicate = 'foundation:subconsciousContext'
-           AND retracted = 0
-         ORDER BY tx DESC LIMIT 1",
-            [last_user_msg.as_str()],
-            |row| row.get(0),
-        )
-        .ok()?;
+    let json = get_literal_property(conn, &last_user_msg, "foundation:subconsciousContext")
+        .ok()??;
+    let blocks = crate::commands::chat_storage::load_content_blocks(conn, &last_user_msg).ok()?;
+    let text = blocks.iter().filter_map(|block| match block {
+        crate::commands::chat_storage::ContentBlock::Text { text } => Some(text.as_str()),
+        _ => None,
+    }).collect::<Vec<_>>().join(" ");
+    // Older turns may have cached memory from before their message was edited.
+    if !super::subconscious::should_retrieve(&text, false, false) {
+        return None;
+    }
 
     let entities: Vec<super::subconscious::SubconsciousEntity> =
         serde_json::from_str(&json).ok()?;
@@ -376,6 +376,48 @@ mod tests {
             "test",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn recovery_keeps_memory_for_a_current_topical_request() {
+        let mut conn = setup_test_db();
+        insert_msg(&mut conn, "test:topic-message", "test:memory-chat", "user", 2_000);
+        attach_text_block(&mut conn, "test:topic-message", "anthropic:TopicFixture");
+        let literal = |text: &str| Object::Literal {
+            value: text.into(), datatype: Some("xsd:string".into()), language: None,
+        };
+        let memory = r#"[{"iri":"test:project","label":"Projeto Continue QA731","type_iri":"test:Project","type_label":"Project","score":1.0}]"#;
+        store::assert_triples(&mut conn, &[
+            Triple::new("anthropic:TopicFixture", "anthropic:text", literal("Consulte Projeto Continue QA731")),
+            Triple::new("test:topic-message", "foundation:subconsciousContext", literal(memory)),
+        ], "test").unwrap();
+
+        let recovered = build_recovery_first_turn_ctx(&conn, "test:memory-chat").unwrap();
+        assert!(recovered.subconscious_context.unwrap().contains("Projeto Continue QA731"));
+    }
+
+    #[test]
+    fn plain_continuation_ignores_stale_memory_when_recovered() {
+        let mut conn = setup_test_db();
+        insert_msg(&mut conn, "test:memory-message", "test:memory-chat", "user", 2_000);
+        attach_text_block(&mut conn, "test:memory-message", "anthropic:MemoryFixture");
+        let literal = |text: &str| Object::Literal {
+            value: text.into(), datatype: Some("xsd:string".into()), language: None,
+        };
+        let memory = r#"[{"iri":"test:old-project","label":"Previous project","type_iri":"test:Project","type_label":"Project","score":1.0}]"#;
+        store::assert_triples(&mut conn, &[
+            Triple::new("anthropic:MemoryFixture", "anthropic:text", literal("Por favor, continue!")),
+            Triple::new("test:memory-message", "foundation:subconsciousContext", literal(memory)),
+        ], "test").unwrap();
+        assert_eq!(crate::commands::chat_storage::load_content_blocks(&conn, "test:memory-message").unwrap().len(), 1);
+        assert!(build_recovery_first_turn_ctx(&conn, "test:memory-chat").is_none());
+        super::super::recompute_subconscious_for_message(
+            &mut conn, "test:memory-message", "Por favor, continue!", false,
+        ).unwrap();
+        assert_eq!(
+            crate::owl::get_literal_property(&conn, "test:memory-message", "foundation:subconsciousContext").unwrap(),
+            None,
+        );
     }
 
     #[test]
