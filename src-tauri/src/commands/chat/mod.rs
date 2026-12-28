@@ -14,6 +14,7 @@ mod stopwords;
 mod subconscious;
 mod tool_execution;
 mod trace;
+mod widget_delegation;
 
 pub use cancellation::{AiCancellationState, ConversationProcessingState};
 pub use message_utils::message_to_api_format;
@@ -319,6 +320,16 @@ pub async fn chat__send_and_reply(
         new_objective,
     )
     .await?;
+    let widget_call = if agent_config.tool_scope.chat_allows("delegate_task")
+        && attachment_iris.as_ref().is_none_or(Vec::is_empty)
+        && camera_images.as_ref().is_none_or(Vec::is_empty)
+    {
+        let agent = agent_config.agent_iri.clone();
+        let request = content.clone();
+        executor.read(move |conn| widget_delegation::plan(conn, &agent, &request)).await?
+    } else {
+        None
+    };
     super::log_backend(
         "info",
         &format!("[CHAT] Created user message: {}", user_msg_iri),
@@ -380,7 +391,7 @@ pub async fn chat__send_and_reply(
     )
     .ok();
 
-    let subconscious_entities = if scoped || subconscious::is_plain_continuation(&content) {
+    let subconscious_entities = if scoped || widget_call.is_some() || subconscious::is_plain_continuation(&content) {
         Vec::new()
     } else {
         app.emit("ai-status", serde_json::json!({
@@ -431,7 +442,7 @@ pub async fn chat__send_and_reply(
     }
 
     let subconscious_context = subconscious::format_context(&subconscious_entities);
-    let blackboard_context = if scoped {
+    let blackboard_context = if scoped || widget_call.is_some() {
         None
     } else {
         build_blackboard_context(&executor, &conversation_id).await
@@ -439,6 +450,7 @@ pub async fn chat__send_and_reply(
 
     let first_turn_ctx = engine::FirstTurnContext {
         focus_ids: scoped.then_some(selected_focus),
+        widget_call: widget_call.map(|call| (call, user_msg_iri.clone())),
         camera_images,
         attachment_binaries,
         files_needing_summary,

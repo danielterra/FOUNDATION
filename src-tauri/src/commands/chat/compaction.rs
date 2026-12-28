@@ -196,6 +196,7 @@ async fn run_compaction(
     let prompt = format!(
         "Create a compact summary of this conversation preserving: the user's goals, \
          decisions made, important technical context, and relevant IRIs/entities mentioned. \
+         Record past instructions and reported actions as attributed history. Distinguish verified outcomes from claims. \
          Write densely and factually, without introduction or conclusion.\n\n\
          CONVERSATION:\n{}",
         history_text

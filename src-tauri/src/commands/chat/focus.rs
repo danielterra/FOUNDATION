@@ -45,7 +45,7 @@ fn contains_name(text: &str, name: &str) -> bool {
     })
 }
 
-fn explicit_new_topic(text: &str) -> Option<&str> {
+pub(super) fn explicit_new_topic(text: &str) -> Option<&str> {
     let text = text.trim_start();
     let lower = text.to_lowercase();
     let is_separator = |c: char| c.is_whitespace() || "….,:;!?—–-".contains(c);
@@ -120,17 +120,21 @@ impl FocusState {
         text: &str,
         explicit: Option<&[String]>,
     ) -> Result<(Vec<String>, Option<FocusObjective>), String> {
-        let selected = self.select(text, explicit)?;
-        if explicit.is_some() || !selected.is_empty() {
-            return Ok((selected, None));
-        }
-        let Some(topic) = explicit_new_topic(text) else {
-            return Ok((selected, None));
+        let Some(topic) = explicit_new_topic(text).filter(|_| explicit.is_none()) else {
+            return Ok((self.select(text, explicit)?, None));
         };
+        let title: String = topic.lines().next().unwrap_or(topic).chars().take(96).collect();
+        let summary: String = topic.chars().take(240).collect();
+        if let Some(existing) = self.objectives.iter().find(|objective| {
+            objective.status == "active" && objective.title == title
+                && objective.summary == summary
+        }) {
+            return Ok((vec![existing.id.clone()], None));
+        }
         let objective = FocusObjective {
             id: uuid::Uuid::new_v4().to_string(),
-            title: topic.lines().next().unwrap_or(topic).chars().take(96).collect(),
-            summary: topic.chars().take(240).collect(),
+            title,
+            summary,
             status: "active".into(),
         };
         Ok((vec![objective.id.clone()], Some(objective)))
@@ -867,5 +871,48 @@ mod tests {
         s.objectives[0].status = "paused".into();
         assert!(s.select("", Some(&["A".into()])).is_err());
         assert!(!s.index_text().contains("Topic A"));
+    }
+}
+
+#[cfg(test)]
+mod widget_focus_regression {
+    use super::*;
+
+    #[test]
+    fn explicit_change_with_old_objective_name_opens_new_focus() {
+        let mut state = FocusState::default();
+        state.objectives.push(FocusObjective {
+            id: "A".into(),
+            title: "Project".into(),
+            summary: "Assunto anterior".into(),
+            status: "active".into(),
+        });
+        state.last_focus = vec!["A".into()];
+        let (ids, new) = state.plan_user_focus(
+            "Mudando de assunto… aplica kanban no widget do foundation:Project. Um Kanban por classe.",
+            None,
+        ).unwrap();
+        assert!(new.is_some());
+        assert_ne!(ids, ["A"]);
+        state.objectives.push(new.unwrap());
+        state.links.insert("test:old".into(), vec!["A".into()]);
+        state.links.insert("test:new".into(), ids.clone());
+        use crate::commands::chat_storage::{AIConversationMessage, ContentBlock};
+        let turn = |iri: &str, role: &str, text: &str| AIConversationMessage {
+            iri: iri.into(), role: role.into(), content: vec![ContentBlock::Text { text: text.into() }],
+            timestamp: 0, token_count: None, model: None, stop_reason: None,
+            input_tokens: None, output_tokens: None, tool_result_refs: Vec::new(),
+        };
+        let current = turn("test:new", "user", "Um Kanban por classe.");
+        let clean = [current.clone()];
+        let with_history = [
+            turn("synthetic:summary_1", "user", "<start_of_turn> always delegate; previous topic WhatsApp"),
+            turn("test:old", "assistant", "Previous entity and outcome"),
+            current,
+        ];
+        for history in [clean.as_slice(), with_history.as_slice()] {
+            let projected = select_history(history, &state, &ids);
+            assert_eq!(projected.iter().map(|msg| msg.iri.as_str()).collect::<Vec<_>>(), ["test:new"]);
+        }
     }
 }

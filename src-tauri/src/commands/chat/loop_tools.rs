@@ -158,7 +158,7 @@ pub fn build_system_prompt(
 ) -> String {
     let delegation_section = if agent_config.tool_scope.chat_allows("delegate_task") {
         "## Delegating Tasks
-Use delegate_task for specialist work. Choose the specialist by the requested deliverable, including when the target is a class used by another specialty. Preserve the user's requirements, quantities and grouping. Use a known foundation:Objective IRI or omit objective_iri. The Foundation creates the objective when needed, links the Task to this conversation and routes back the result.".to_string()
+Use delegate_task for specialist work. Choose by deliverable: widget layout belongs to widget design, including widgets that display product entities. Preserve quantities and grouping. Use IRIs verified by current data. Omit objective_iri when unknown. Report a delegation as queued only after a successful Task receipt, and report completion only after its result.".to_string()
     } else {
         format!(
         "## Delegating Tasks\n\
