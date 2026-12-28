@@ -209,7 +209,7 @@ fn result_reference_text(iri: &str) -> String {
         "page_size": 2000
     });
     format!(
-        "Tool result omitted from this local context because it is too large. The saved result is unchanged. To read a bounded page, use read_property_page with {}. Do not repeat the original tool call.",
+        "Tool result omitted from this local context because it is too large. To read a bounded page, use read_property_page with {}. Do not repeat the original tool call. If has_next_page is true and you need more data, advance page using the same block and page size. Stop at the last page. Report an unavailable page if the read fails.",
         args
     )
 }
@@ -359,6 +359,10 @@ impl LocalHistory {
     fn project_result(&self) -> Option<Self> {
         // Only project one persisted, readable result in the current turn.
         // The original history and the remote provider request stay unchanged.
+        // @ac foundation:AcceptanceCriterion_1798384693871
+        if !self.readable_results {
+            return None;
+        }
         let turn = self.turns.last()?;
         let mut positions = Vec::new();
         let mut candidates = Vec::new();
@@ -2260,7 +2264,9 @@ mod context_history_tests {
             }]),
             result,
         ];
-        let history = LocalHistory::new(Some("rules".into()), "", &messages);
+        let mut history = LocalHistory::new(Some("rules".into()), "", &messages);
+        assert!(history.project_result().is_none());
+        history.readable_results = true;
         for _ in 0..2 {
             let rendered = fit_by_size(&history).iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n");
             assert!(rendered.contains("current request"));
@@ -2284,7 +2290,8 @@ mod context_history_tests {
             vec![("call-1".into(), "block:1".into()), ("call-1".into(), "block:2".into())],
         ] {
             let messages = vec![ChatMessage::text("user", "request"), result_message(&"x".repeat(190_000), refs)];
-            let history = LocalHistory::new(None, "", &messages);
+            let mut history = LocalHistory::new(None, "", &messages);
+            history.readable_results = true;
             let selected = fit_by_size(&history);
             assert!(selected.iter().map(|(_, text)| text.len()).sum::<usize>() > 65_536);
         }
