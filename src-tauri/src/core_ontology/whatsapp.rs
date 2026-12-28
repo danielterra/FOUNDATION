@@ -16,20 +16,22 @@ const PENDING_COUNT_AGGREGATION: &str = "CONTAR({{foundation:whatsappRawEventSco
 pub const CONVERSATION_RECOVERING_MESSAGES_STATUS: &str =
     "foundation:WhatsAppConversationRecoveringMessages";
 
+// @ac foundation:AcceptanceCriterion_1798422123972
+fn has_direct_schema_parent(conn: &Connection, class: &str, parent: &str) -> Result<bool, String> {
+    // Startup runs on the writer. Read only the structural fact needed for
+    // validation, even when the class has many RAW or protocol instances.
+    let parents = owl::get_all_iri_properties(conn, class, "rdfs:subClassOf")
+        .map_err(|error| error.to_string())?;
+    Ok(parents.iter().any(|current| current == parent))
+}
+
 fn sync_import_scope_schema(conn: &mut Connection) -> Result<(), String> {
     const CLASS: &str = "foundation:WhatsAppImportScope";
     const PARENT: &str = "foundation:AbstractContinuant";
     const KIND: &str = "foundation:whatsappImportScopeKind";
     crate::owl::with_transaction(conn, |conn| {
         if Class::exists(conn, CLASS) {
-            let class = Class::get(conn, CLASS)
-                .map_err(|e| e.to_string())?
-                .ok_or("Import scope class unavailable")?;
-            if !class
-                .super_classes
-                .iter()
-                .any(|parent| parent.iri == PARENT)
-            {
+            if !has_direct_schema_parent(conn, CLASS, PARENT)? {
                 return Err("Incompatible import scope class".into());
             }
         } else {
@@ -156,14 +158,7 @@ fn sync_raw_event_schema(conn: &mut Connection) -> Result<(), String> {
     const PARENT: &str = "foundation:RawDataRecord";
     crate::owl::with_transaction(conn, |conn| {
         if Class::exists(conn, CLASS) {
-            let class = Class::get(conn, CLASS)
-                .map_err(|e| e.to_string())?
-                .ok_or("RAW event class unavailable")?;
-            if !class
-                .super_classes
-                .iter()
-                .any(|parent| parent.iri == PARENT)
-            {
+            if !has_direct_schema_parent(conn, CLASS, PARENT)? {
                 return Err("Incompatible RAW event class".into());
             }
         } else {
@@ -329,14 +324,7 @@ fn sync_raw_recovery_schema(conn: &mut Connection) -> Result<(), String> {
     const SLOT: &str = "foundation:WhatsAppRawTransportSlot";
     crate::owl::with_transaction(conn, |conn| {
         if Class::exists(conn, CLASS) {
-            let class = Class::get(conn, CLASS)
-                .map_err(|e| e.to_string())?
-                .ok_or("RAW recovery class unavailable")?;
-            if !class
-                .super_classes
-                .iter()
-                .any(|parent| parent.iri == PARENT)
-            {
+            if !has_direct_schema_parent(conn, CLASS, PARENT)? {
                 return Err("Incompatible RAW recovery class".into());
             }
         } else {
@@ -353,14 +341,7 @@ fn sync_raw_recovery_schema(conn: &mut Connection) -> Result<(), String> {
         }
         for class in [REQUEST, ATTEMPT, DELIVERY, SLOT] {
             if Class::exists(conn, class) {
-                let existing = Class::get(conn, class)
-                    .map_err(|e| e.to_string())?
-                    .ok_or("RAW recovery transport class unavailable")?;
-                if !existing
-                    .super_classes
-                    .iter()
-                    .any(|parent| parent.iri == PARENT)
-                {
+                if !has_direct_schema_parent(conn, class, PARENT)? {
                     return Err("Incompatible RAW recovery transport class".into());
                 }
             } else {
@@ -1143,14 +1124,7 @@ fn sync_structured_message_schema(conn: &mut Connection) -> Result<(), String> {
             ),
         ] {
             if Class::exists(conn, class) {
-                let existing = Class::get(conn, class)
-                    .map_err(|e| e.to_string())?
-                    .ok_or("Structured WhatsApp class missing")?;
-                if !existing
-                    .super_classes
-                    .iter()
-                    .any(|value| value.iri == PARENT)
-                {
+                if !has_direct_schema_parent(conn, class, PARENT)? {
                     return Err(format!("Incompatible structured WhatsApp class: {class}"));
                 }
             } else {
@@ -1537,14 +1511,7 @@ fn sync_media_part_schema(conn: &mut Connection) -> Result<(), String> {
     const PARENT: &str = "foundation:AbstractContinuant";
     crate::owl::with_transaction(conn, |conn| {
         if Class::exists(conn, CLASS) {
-            let class = Class::get(conn, CLASS)
-                .map_err(|error| error.to_string())?
-                .ok_or("WhatsApp media part class unavailable")?;
-            if !class
-                .super_classes
-                .iter()
-                .any(|parent| parent.iri == PARENT)
-            {
+            if !has_direct_schema_parent(conn, CLASS, PARENT)? {
                 return Err("Incompatible WhatsApp media part class".into());
             }
         } else {
@@ -1641,10 +1608,7 @@ fn sync_history_notification_schema(conn: &mut Connection) -> Result<(), String>
     const PARENT: &str = "foundation:AbstractContinuant";
     crate::owl::with_transaction(conn, |conn| {
         if Class::exists(conn, CLASS) {
-            let class = Class::get(conn, CLASS)
-                .map_err(|e| e.to_string())?
-                .ok_or("History notification class unavailable")?;
-            if !class.super_classes.iter().any(|value| value.iri == PARENT) {
+            if !has_direct_schema_parent(conn, CLASS, PARENT)? {
                 return Err("Incompatible history notification class".into());
             }
         } else {
@@ -1746,14 +1710,7 @@ fn sync_inbound_envelope_schema(conn: &mut Connection) -> Result<(), String> {
     const PARENT: &str = "foundation:AbstractContinuant";
     crate::owl::with_transaction(conn, |conn| {
         if Class::exists(conn, CLASS) {
-            let class = Class::get(conn, CLASS)
-                .map_err(|error| error.to_string())?
-                .ok_or("Inbound envelope class unavailable")?;
-            if !class
-                .super_classes
-                .iter()
-                .any(|parent| parent.iri == PARENT)
-            {
+            if !has_direct_schema_parent(conn, CLASS, PARENT)? {
                 return Err("Incompatible inbound envelope class".into());
             }
         } else {
@@ -1957,14 +1914,7 @@ fn sync_inbound_stanza_output_schema(conn: &mut Connection) -> Result<(), String
     const PARENT: &str = "foundation:AbstractContinuant";
     crate::owl::with_transaction(conn, |conn| {
         if Class::exists(conn, CLASS) {
-            let class = Class::get(conn, CLASS)
-                .map_err(|e| e.to_string())?
-                .ok_or("Inbound output class unavailable")?;
-            if !class
-                .super_classes
-                .iter()
-                .any(|parent| parent.iri == PARENT)
-            {
+            if !has_direct_schema_parent(conn, CLASS, PARENT)? {
                 return Err("Incompatible inbound output class".into());
             }
         } else {
@@ -2122,14 +2072,7 @@ fn sync_history_occurrence_schema(conn: &mut Connection) -> Result<(), String> {
     const PARENT: &str = "foundation:AbstractContinuant";
     crate::owl::with_transaction(conn, |conn| {
         if Class::exists(conn, CLASS) {
-            let class = Class::get(conn, CLASS)
-                .map_err(|e| e.to_string())?
-                .ok_or("History occurrence class unavailable")?;
-            if !class
-                .super_classes
-                .iter()
-                .any(|parent| parent.iri == PARENT)
-            {
+            if !has_direct_schema_parent(conn, CLASS, PARENT)? {
                 return Err("Incompatible history occurrence class".into());
             }
         } else {
@@ -2347,14 +2290,7 @@ fn sync_inbound_stanza_schema(conn: &mut Connection) -> Result<(), String> {
     const PARENT: &str = "foundation:AbstractContinuant";
     crate::owl::with_transaction(conn, |conn| {
         if Class::exists(conn, CLASS) {
-            let class = Class::get(conn, CLASS)
-                .map_err(|error| error.to_string())?
-                .ok_or("Inbound stanza class unavailable")?;
-            if !class
-                .super_classes
-                .iter()
-                .any(|parent| parent.iri == PARENT)
-            {
+            if !has_direct_schema_parent(conn, CLASS, PARENT)? {
                 return Err("Incompatible inbound stanza class".into());
             }
         } else {
@@ -2540,10 +2476,7 @@ fn sync_history_event_schema(conn: &mut Connection) -> Result<(), String> {
             ),
         ] {
             if Class::exists(conn, iri) {
-                let class = Class::get(conn, iri)
-                    .map_err(|e| e.to_string())?
-                    .ok_or("History event class unavailable")?;
-                if !class.super_classes.iter().any(|value| value.iri == parent) {
+                if !has_direct_schema_parent(conn, iri, parent)? {
                     return Err(format!("Incompatible history event class: {iri}"));
                 }
             } else {
@@ -4620,6 +4553,49 @@ mod tests {
     fn sync_test_schema(conn: &mut Connection) -> Result<(), String> {
         foundation_core::owl::seed_icon_library(conn);
         sync_schema(conn)
+    }
+
+    #[test]
+    fn startup_schema_validation_does_not_enumerate_whatsapp_instances() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = crate::eavto::initialize_db(&dir.path().join("startup-whatsapp.sqlite")).unwrap();
+        sync_test_schema(&mut conn).unwrap();
+        let event_class = "foundation:WhatsAppRawEvent";
+        let stanza_class = "foundation:WhatsAppInboundStanzaRecord";
+        let facts: Vec<_> = (0..3000).map(|n| {
+            let class = if n % 2 == 0 { event_class } else { stanza_class };
+            Triple::new(format!("test:startup-record-{n}"), "rdf:type", Object::Iri(class.into()))
+        }).collect();
+        crate::eavto::store::assert_triples(&mut conn, &facts, "test").unwrap();
+
+        let scanned = Arc::new(AtomicBool::new(false));
+        let capture = Arc::clone(&scanned);
+        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(move |event: TraceEvent<'_>| {
+            if let TraceEvent::Stmt(statement, sql) = event {
+                if sql.contains("MAX(tx) OVER")
+                    && sql.contains("predicate = 'rdf:type' AND object =")
+                    && statement.expanded_sql().is_some_and(|sql| {
+                        sql.contains(event_class) || sql.contains(stanza_class)
+                    })
+                {
+                    capture.store(true, Ordering::Relaxed);
+                }
+            }
+        })).unwrap();
+        sync_schema(&mut conn).unwrap();
+        assert!(!scanned.load(Ordering::Relaxed), "schema validation enumerated WhatsApp instances");
+        assert!(owl::Individual::exists(&conn, "test:startup-record-0").unwrap());
+        assert!(owl::Individual::exists(&conn, "test:startup-record-2999").unwrap());
+
+        Class::set_super_class(&mut conn, event_class, "foundation:AbstractContinuant", "test").unwrap();
+        let error = sync_raw_event_schema(&mut conn).expect_err("wrong direct superclass");
+        assert!(error.contains("Incompatible RAW event class"), "{error}");
     }
 
     #[test]
