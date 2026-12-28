@@ -17,12 +17,15 @@
 
 </script>
 
+<!-- @story foundation:UserStory_1798410400966 -->
+<!-- @ac foundation:AcceptanceCriterion_1798491238017 -->
+<!-- @ac foundation:AcceptanceCriterion_1798491238053 -->
 <div class="chat-header">
 	<div class="chat-header-left">
 		<div class="agent-area">
 			<span class="nova-signal" aria-hidden="true"></span>
 			<Button variant="ghost" class="agent-name-btn" onclick={onOpenAgentInspector} title="Open in inspector">
-				<span class="agent-name">NOVA</span>
+				<span class="agent-name">{conversationAgent?.label || 'NOVA'}</span>
 				{#if activeModelInfo?.modelLabel}
 					<span class="agent-model semantic-metadata">{activeModelInfo.modelLabel}</span>
 				{:else if activeModelError}
@@ -36,6 +39,7 @@
 			<span class:toggle-off={!cameraEnabled}>
 				<Button variant="ghost" size="icon"
 					title={cameraEnabled ? 'Camera vision on' : 'Camera vision off'}
+					aria-label="Camera vision" aria-pressed={cameraEnabled}
 					onclick={onToggleCamera}
 				><span class="material-symbols-outlined">{cameraEnabled ? 'videocam' : 'videocam_off'}</span></Button>
 			</span>
@@ -44,11 +48,12 @@
 			<span class:toggle-off={!thinkingEnabled}>
 				<Button variant="ghost" size="icon"
 					title={thinkingEnabled ? 'Extended thinking on' : 'Extended thinking off'}
+					aria-label="Extended thinking" aria-pressed={thinkingEnabled}
 					onclick={onToggleThinking}
 				><span class="material-symbols-outlined">{thinkingEnabled ? 'psychology' : 'psychology_alt'}</span></Button>
 			</span>
 		{/if}
-		<Button variant="ghost" size="icon" title="Download chat" onclick={onDownloadChat}><span class="material-symbols-outlined">download</span></Button>
+		<Button variant="ghost" size="icon" title="Download chat" aria-label="Download chat" onclick={onDownloadChat}><span class="material-symbols-outlined">download</span></Button>
 		{#if onCloseConversation}
 			<!-- @story foundation:UserStory_1793817924820 -->
 			<!-- @ac foundation:AcceptanceCriterion_1793817916310 -->
@@ -77,7 +82,7 @@
 	}
 
 	.agent-area {
-		position: relative;
+		flex: 1;
 		min-width: 0;
 		display: flex;
 		align-items: center;
@@ -90,10 +95,10 @@
 		flex: 1;
 		height: auto;
 		display: flex;
-		flex-direction: row;
-		align-items: baseline;
-		gap: 10px;
-		overflow: hidden;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: 2px;
+		text-align: start;
 	}
 
 	:global([data-slot="button"].agent-name-btn:hover) {
@@ -104,15 +109,14 @@
 		display: block;
 		font-size: var(--type-body);
 		color: var(--color-neutral);
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
+		font-weight: 600;
 	}
 
+	.agent-name,
 	.agent-model {
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
+		max-inline-size: 100%;
+		white-space: normal;
+		overflow-wrap: anywhere;
 	}
 
 	.nova-signal {
