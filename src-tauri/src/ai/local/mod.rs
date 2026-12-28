@@ -971,23 +971,36 @@ fn schema_params_signature(schema: &serde_json::Value) -> String {
         .unwrap_or_default();
     required.sort_unstable();
 
-    // Array-mode tools have a single "operations" key wrapping an array of objects.
-    // Expand the item schema so the model sees the actual field names instead of just "array".
-    if props.len() == 1 {
-        if let Some(ops) = props.get("operations") {
-            if let Some(items) = ops.get("items") {
-                if items.get("type").and_then(|t| t.as_str()) == Some("object") {
-                    let inner = schema_params_signature(items);
-                    return format!("operations: [{{{}}}]", inner);
-                }
-            }
-        }
-    }
-
+    // @ac foundation:AcceptanceCriterion_1798424593827
+    // Chat adds reason beside operations. Preserve nested item fields regardless
+    // of how many sibling properties the provider's schema has.
     props
         .iter()
         .map(|(name, prop)| {
-            let type_str = prop.get("type").and_then(|t| t.as_str()).unwrap_or("any");
+            let types = prop.get("type");
+            let item_object = prop.get("items").filter(|items| {
+                items
+                    .get("properties")
+                    .is_some_and(serde_json::Value::is_object)
+            });
+            let type_str = if let Some(items) = item_object {
+                let nullable = types
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|types| types.iter().any(|kind| kind.as_str() == Some("null")));
+                let suffix = if nullable { " | null" } else { "" };
+                format!("[{{{}}}]{}", schema_params_signature(items), suffix)
+            } else if let Some(types) = types.and_then(serde_json::Value::as_array) {
+                types
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            } else {
+                types
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("any")
+                    .to_owned()
+            };
             let opt = if required.contains(&name.as_str()) {
                 ""
             } else {

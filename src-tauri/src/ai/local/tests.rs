@@ -1073,6 +1073,26 @@ fn format_tools_contains_name_and_format() {
 }
 
 #[test]
+fn format_tools_preserves_delegation_fields_with_top_level_reason() {
+    let tools = crate::commands::chat::loop_tools::build_conversation_tools();
+    let tool = tools
+        .into_iter()
+        .find(|tool| tool.name == "assert_individual")
+        .unwrap();
+    let prompt = format_tools_for_prompt(&[tool]);
+    for expected in [
+        "operations: [{",
+        "class_iri: string",
+        "label: string",
+        "properties: [{property_iri: string, values: array}] | null",
+        "reason: string",
+    ] {
+        assert!(prompt.contains(expected), "missing {expected}: {prompt}");
+    }
+    assert!(!prompt.contains("reason?:"));
+}
+
+#[test]
 fn local_stop_reason_distinguishes_text_from_tool_calls() {
     assert_eq!(local_stop_reason(&[]), "end_turn");
     let calls = parse_all_tool_calls_from_output(
