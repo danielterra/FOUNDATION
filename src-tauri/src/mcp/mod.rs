@@ -28,6 +28,25 @@ struct McpState {
     app: Arc<AppHandle>,
 }
 
+async fn write_mcp_operation<F>(executor: &DbExecutor, operation: F) -> Result<String, String>
+where
+    F: FnOnce(&mut rusqlite::Connection) -> Result<String, String> + Send + 'static,
+{
+    // Skip work whose request disappeared while it waited in the writer queue.
+    // A write past this check finishes and can be reconciled by the client.
+    let (cancellation, request_alive) = tokio::sync::oneshot::channel::<()>();
+    let result = executor
+        .write(move |conn| {
+            if cancellation.is_closed() {
+                return Err("MCP write canceled before execution".into());
+            }
+            operation(conn)
+        })
+        .await;
+    drop(request_alive);
+    result
+}
+
 fn generate_or_load_cert(config_dir: &std::path::Path) -> Result<(Vec<u8>, Vec<u8>), String> {
     let cert_path = config_dir.join("mcp-cert.pem");
     let key_path = config_dir.join("mcp-key.pem");
@@ -219,12 +238,11 @@ async fn handle_mcp(State(state): State<McpState>, Json(req): Json<Value>) -> Re
                     }
                 }
             } else {
-                match executor
-                    .write(move |conn| -> Result<String, String> {
-                        let result = execute_tool(conn, &call, Some(&app), None);
-                        serde_json::to_string(&result).map_err(|e| e.to_string())
-                    })
-                    .await
+                match write_mcp_operation(&executor, move |conn| {
+                    let result = execute_tool(conn, &call, Some(&app), None);
+                    serde_json::to_string(&result).map_err(|e| e.to_string())
+                })
+                .await
                 {
                     Ok(json) => json,
                     Err(e) => {
@@ -358,4 +376,223 @@ fn error_response(id: Value, code: i32, message: &str) -> Value {
         "id": id,
         "error": { "code": code, "message": message }
     })
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eavto::test_helpers::setup_test_db;
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    fn fixture_executor() -> DbExecutor {
+        if let Ok(log_dir) = std::env::var("FOUNDATION_MCP_QUEUE_FIXTURE_LOG_DIR") {
+            foundation_core::paths::configure("Foundation MCP queue fixture", "test.db", &log_dir);
+        }
+        DbExecutor::new_in_memory(setup_test_db())
+    }
+
+    fn define_fixture_class(
+        conn: &mut rusqlite::Connection,
+        iri: &str,
+    ) -> Result<String, String> {
+        let result = execute_tool(
+            conn,
+            &ToolCall {
+                name: "define_class".into(),
+                arguments: json!({"operations": [{
+                    "iri": iri, "label": "Synthetic class", "icon": "star",
+                    "super_classes": ["owl:Thing"]
+                }]}),
+            },
+            None,
+            None,
+        );
+        if result.success {
+            Ok(String::new())
+        } else {
+            Err(result.error.unwrap_or_default())
+        }
+    }
+
+    async fn assert_class_count(executor: &DbExecutor, iri: &'static str, expected: i64) {
+        let observed = executor.write(move |conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM triples WHERE subject=?1 AND predicate='rdf:type'
+                 AND object='owl:Class' AND is_current=1 AND retracted=0",
+                [iri],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count.to_string())
+            .map_err(|error| error.to_string())
+        }).await.unwrap();
+        assert_eq!(observed, expected.to_string());
+    }
+
+    #[tokio::test]
+    async fn mcp_timeout_skips_queued_write_and_reconciles_started_write() {
+        let executor = fixture_executor();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let mut started = Box::pin(write_mcp_operation(&executor, move |conn| {
+            let _ = started_tx.send(());
+            release_rx.blocking_recv().map_err(|error| error.to_string())?;
+            define_fixture_class(conn, "foundation:FixtureStartedMcpWrite")
+        }));
+        tokio::select! {
+            result = &mut started => panic!("writer returned before deadline: {result:?}"),
+            signaled = started_rx => signaled.unwrap(),
+        }
+
+        let mut queued = Box::pin(write_mcp_operation(&executor, |conn| {
+            define_fixture_class(conn, "foundation:FixtureQueuedMcpWrite")
+        }));
+        poll_fn(|context| {
+            assert!(queued.as_mut().poll(context).is_pending());
+            Poll::Ready(())
+        }).await;
+        assert!(tokio::time::timeout(Duration::ZERO, &mut queued).await.is_err());
+        drop(queued);
+        assert!(tokio::time::timeout(Duration::ZERO, &mut started).await.is_err());
+        drop(started);
+        release_tx.send(()).unwrap();
+
+        assert_class_count(&executor, "foundation:FixtureQueuedMcpWrite", 0).await;
+        assert_class_count(&executor, "foundation:FixtureStartedMcpWrite", 1).await;
+    }
+
+    #[tokio::test]
+    async fn mcp_http_disconnect_discards_queued_write() {
+        use tokio::io::AsyncWriteExt;
+
+        let executor = fixture_executor();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let mut head = Box::pin(executor.write(move |_conn| {
+            let _ = started_tx.send(());
+            release_rx.blocking_recv().map_err(|error| error.to_string())?;
+            Ok(String::new())
+        }));
+        tokio::select! {
+            result = &mut head => panic!("writer returned before release: {result:?}"),
+            signal = started_rx => signal.unwrap(),
+        }
+
+        let (queued_tx, queued_rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let signals = Arc::new(std::sync::Mutex::new(Some((queued_tx, done_tx))));
+        let router = Router::new().route("/mcp", post({
+            let executor = executor.clone();
+            move || async move {
+                let (queued, _request_alive) = signals.lock().unwrap().take().unwrap();
+                let mut write = Box::pin(write_mcp_operation(&executor, |conn| {
+                    define_fixture_class(conn, "foundation:FixtureDisconnectedMcpWrite")
+                }));
+                poll_fn(|context| {
+                    assert!(write.as_mut().poll(context).is_pending());
+                    Poll::Ready(())
+                }).await;
+                let _ = queued.send(());
+                write.await.unwrap();
+                StatusCode::OK
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut socket = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        socket.write_all(b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+            .await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), queued_rx).await.unwrap().unwrap();
+        drop(socket);
+        // The response future dropped while the head of the writer is still held.
+        assert!(tokio::time::timeout(Duration::from_secs(2), done_rx).await.unwrap().is_err());
+        release_tx.send(()).unwrap();
+        head.await.unwrap();
+        assert_class_count(&executor, "foundation:FixtureDisconnectedMcpWrite", 0).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_queue_interleaves_schema_and_short_writes_with_execution_metrics() {
+        use std::time::Instant;
+
+        let executor = fixture_executor();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let mut head = Box::pin(executor.write(move |_conn| {
+            let _ = started_tx.send(());
+            release_rx.blocking_recv().map_err(|error| error.to_string())?;
+            Ok(String::new())
+        }));
+        tokio::select! {
+            result = &mut head => panic!("writer returned before release: {result:?}"),
+            signal = started_rx => signal.unwrap(),
+        }
+
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut writers = Vec::new();
+        for index in 0..16 {
+            let iri = format!("foundation:FixtureQueueClass{}", index / 2);
+            let submitted = Instant::now();
+            let observed = Arc::clone(&order);
+            let mut request = Box::pin(write_mcp_operation(&executor, move |conn| {
+                let running = Instant::now();
+                let result = if index % 2 == 0 {
+                    define_fixture_class(conn, &iri)
+                } else {
+                    let short_write = execute_tool(
+                        conn,
+                        &ToolCall {
+                            name: "replace_property_values".into(),
+                            arguments: json!({"operations": [{
+                                "iri": iri, "property_iri": "rdfs:label",
+                                "values": ["Label from the short write"]
+                            }]}),
+                        },
+                        None,
+                        None,
+                    );
+                    if short_write.success {
+                        Ok(String::new())
+                    } else {
+                        Err(short_write.error.unwrap_or_default())
+                    }
+                };
+                observed.lock().unwrap().push((index, running - submitted, running.elapsed()));
+                result
+            }));
+            poll_fn(|context| {
+                assert!(request.as_mut().poll(context).is_pending());
+                Poll::Ready(())
+            }).await;
+            writers.push(request);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release_tx.send(()).unwrap();
+        head.await.unwrap();
+        for request in writers {
+            request.await.unwrap();
+        }
+        let persisted = executor.write(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM triples WHERE subject LIKE 'foundation:FixtureQueueClass%'
+                 AND predicate='rdfs:label' AND object_value='Label from the short write'
+                 AND is_current=1 AND retracted=0",
+                [],
+                |row| row.get::<_, i64>(0),
+            ).map(|count| count.to_string()).map_err(|error| error.to_string())
+        }).await.unwrap();
+        assert_eq!(persisted, "8");
+        let order = order.lock().unwrap();
+        assert_eq!(order.iter().map(|(index, _, _)| *index).collect::<Vec<_>>(),
+                   (0..16).collect::<Vec<_>>());
+        for (index, wait, execution) in order.iter() {
+            println!("fixture_operation={index} fixture_depth={} queue_wait_us={} write_us={}",
+                     index + 1, wait.as_micros(), execution.as_micros());
+        }
+    }
+
 }
