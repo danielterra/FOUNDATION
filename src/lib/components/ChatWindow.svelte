@@ -3,6 +3,7 @@
 	import { onMount, onDestroy } from 'svelte';
 	import { createEntitySubscription } from '#lib/realtime/subscriptions';
 	import { createChatEffectiveModelLoader } from '#lib/chatEffectiveModel.js';
+	import { avatarFeedback } from '#lib/chatAvatarPresentation.js';
 	import { chatPhaseStatusLabel } from '#lib/chatStatusPresentation.js';
 	import { pendingToolMessageIris, mergeRefreshedToolMessages } from '#lib/chatToolResultRefresh.js';
 	import {
@@ -96,6 +97,41 @@
 	let compactions = $state({});
 	let aiStatus = $derived(convLoading[activeConversationIri]?.aiStatus ??
 		(compactions[activeConversationIri] ? { status: 'Compactando histórico...', phase: 'compaction', executionId: compactions[activeConversationIri].executionId } : null));
+	let avatarSignals = $state({});
+	let avatarPhase = $derived(
+		aiStatus?.phase === 'compaction' ? 'thinking' :
+		aiStatus?.phase === 'tool' ? 'tool' :
+		aiStatus ? aiStatus.avatarPhase ?? 'busy' : null
+	);
+
+	function noteAvatarActivity(iri, feedback = undefined) {
+		if (!iri) return;
+		avatarSignals[iri] = {
+			lastActivity: Date.now(),
+			feedback: feedback === undefined ? avatarSignals[iri]?.feedback : feedback,
+		};
+	}
+
+	onMount(() => {
+		let unlisten;
+		let destroyed = false;
+		void import('@tauri-apps/api/event').then(({ listen }) => listen('chat-avatar-feedback', ({ payload }) => {
+			if (destroyed || payload?.conversationId !== activeConvIriRef) return;
+			const action = avatarFeedback(payload, Date.now());
+			// A final model emotion cannot interrupt a confirmed tool error.
+			const prior = avatarSignals[payload.conversationId]?.feedback;
+			if (payload.type === 'emotion' && prior?.technical && prior.until > Date.now()) {
+				noteAvatarActivity(payload.conversationId, { ...prior, next: action });
+			} else {
+				noteAvatarActivity(payload.conversationId, action);
+			}
+		})).then(dispose => {
+			if (destroyed) dispose();
+			else unlisten = dispose;
+		}).catch(error => console.warn('[Chat] Could not listen for avatar feedback:', error));
+		return () => { destroyed = true; unlisten?.(); };
+	});
+
 	let hasPendingQuestion = $derived(
 		messages.length > 0 &&
 		messages[messages.length - 1]?.type === 'question' &&
@@ -402,7 +438,14 @@
 
 		const unlistenDelta = await listen('chat-ai-delta', (event) => {
 			const { conversationId, type, text } = event.payload;
-			if (conversationId !== activeConvIriRef) return;
+			if (chatDestroyed || conversationId !== activeConvIriRef) return;
+			const state = convLoading[conversationId];
+			if (state?.aiStatus?.phase === 'llm' && (type === 'text' || type === 'thinking') && text?.trim()) {
+				const avatarPhase = type === 'thinking' ? 'thinking' : 'typing';
+				if (state.aiStatus.avatarPhase !== avatarPhase) {
+					convLoading[conversationId] = { ...state, aiStatus: { ...state.aiStatus, avatarPhase } };
+				}
+			}
 			// Text deltas can precede a tool call. Ordinary answers are displayed
 			// only after the backend commits the response to the timeline.
 			if (type === 'speak' && typeof text === 'string') onConfirmedAnswerChunk(text);
@@ -412,6 +455,7 @@
 			const { conversationId, executionId, active } = event.payload ?? {};
 			if (!conversationId || executionId == null) return;
 			const old = compactions[conversationId];
+			noteAvatarActivity(conversationId);
 			if (active) {
 				if (old?.interval) clearInterval(old.interval);
 				const start = Date.now();
@@ -432,7 +476,7 @@
 			// @ac foundation:AcceptanceCriterion_1780782291134
 			const iri = event.payload?.conversationId ?? activeConvIriRef;
 			if (event.payload?.status) {
-				startAIStatus(chatPhaseStatusLabel(event.payload.status), iri, event.payload?.phase ?? 'llm');
+				startAIStatus(chatPhaseStatusLabel(event.payload.status), iri, event.payload?.phase ?? 'llm', event.payload?.avatarPhase);
 			} else {
 				stopAIStatus(iri);
 				// ai-status stop fires from Rust after run_conversation_loop completes —
@@ -634,7 +678,8 @@
 		}
 	}
 
-	function startAIStatus(status, iri = activeConversationIri, phase = 'llm') {
+	function startAIStatus(status, iri = activeConversationIri, phase = 'llm', avatarPhase = null) {
+		noteAvatarActivity(iri, phase === 'prep' ? null : undefined);
 		const existing = convLoading[iri];
 		if (existing?.elapsedInterval) clearInterval(existing.elapsedInterval);
 		const phaseStart = Date.now();
@@ -644,12 +689,13 @@
 				convLoading[iri] = { ...s, elapsedSeconds: Math.floor((Date.now() - s.aiStatus.phaseStart) / 1000) };
 			}
 		}, 1000);
-		convLoading[iri] = { isLoading: true, aiStatus: { status, phase, phaseStart }, elapsedSeconds: 0, elapsedInterval };
+		convLoading[iri] = { isLoading: true, aiStatus: { status, phase, phaseStart, avatarPhase }, elapsedSeconds: 0, elapsedInterval };
 	}
 
 	function stopAIStatus(iri = activeConversationIri) {
 		const existing = convLoading[iri];
 		if (!existing) return;
+		if (existing.aiStatus) noteAvatarActivity(iri);
 		if (existing.elapsedInterval) clearInterval(existing.elapsedInterval);
 		convLoading[iri] = { isLoading: false, aiStatus: null, elapsedSeconds: 0, elapsedInterval: null };
 	}
@@ -1070,7 +1116,9 @@
 		{activeModelError}
 		{onCloseConversation}
 	/>
-	<ChatOverview {focusState} />
+	{#key activeConversationIri}
+		<ChatOverview {focusState} {avatarPhase} avatarSignal={avatarSignals[activeConversationIri]} />
+	{/key}
 	<!-- @ac foundation:AcceptanceCriterion_1798485736830 -->
 	<div class="chat-content">
 		<ChatErrorBanner {errorMessage} onDismiss={dismissError} />
@@ -1106,6 +1154,7 @@
 				{elapsedSeconds}
 				onSend={sendMessage}
 				onKeydown={handleKeydown}
+				onInput={() => noteAvatarActivity(activeConversationIri)}
 				onFileSelect={handleFileSelect}
 				onPaste={handlePaste}
 				bind:textareaElement

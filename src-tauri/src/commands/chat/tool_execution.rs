@@ -209,6 +209,15 @@ pub async fn execute_tools_from_message(
         return Ok((assistant_message.iri.clone(), empty_msg, trace_steps));
     }
 
+    // Validation failures also produce tool results, even when nothing was executed.
+    if tool_results.iter().any(|block| matches!(block,
+        ContentBlock::ToolResult { is_error: Some(true), .. }
+    )) {
+        app.emit("chat-avatar-feedback", serde_json::json!({
+            "conversationId": conversation_id, "type": "tool-error",
+        })).ok();
+    }
+
     let (iri, tool_result_refs) = if collect_result_refs {
         create_message_with_result_refs(executor, conversation_id, "user", tool_results.clone()).await?
     } else {

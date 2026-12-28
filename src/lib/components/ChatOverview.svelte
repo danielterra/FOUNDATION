@@ -1,30 +1,19 @@
 <script>
-	import { onMount } from 'svelte';
+	import ChatAvatar from './ChatAvatar.svelte';
 	import { getFocusedObjectives } from '#lib/chatObjectivePresentation.js';
 
-	let { focusState = null } = $props();
-	let avatarReady = $state(false);
+	let { focusState = null, avatarPhase = null, avatarSignal = null } = $props();
 	let stageHeight = $state(0);
 	let avatarSize = $derived(Math.max(42, Math.min(174, Math.round(stageHeight * 0.91))));
 	let objectives = $derived(getFocusedObjectives(focusState));
 
-	onMount(() => {
-		let active = true;
-		import('boopface/lite').then(() => {
-			if (active) avatarReady = true;
-		}).catch(error => console.warn('[Chat] Could not load BoopFace:', error));
-		return () => { active = false; };
-	});
 </script>
 
 <!-- @story foundation:UserStory_1798410400966 -->
 <!-- @ac foundation:AcceptanceCriterion_1798485736788 -->
 <div class="avatar-stage" bind:clientHeight={stageHeight}>
-	{#if avatarReady}
-		<boop-face size={avatarSize} color="#183d48" eye-color="#94f2e9"
-			motion="auto" petting="false" antenna-drag="false" wake-on="manual"
-			title="BoopFace · CX ArtLab"></boop-face>
-	{/if}
+	<ChatAvatar size={avatarSize} phase={avatarPhase} feedback={avatarSignal?.feedback}
+		lastActivity={avatarSignal?.lastActivity} />
 </div>
 
 <!-- @story foundation:UserStory_1798410400966 -->
@@ -60,11 +49,6 @@
 			repeating-linear-gradient(90deg, #20414a57 0 1px, transparent 1px 24px),
 			#0a171c;
 		background-position: center;
-	}
-
-	boop-face {
-		filter: drop-shadow(0 0 20px #41bacb54);
-		pointer-events: none;
 	}
 
 	.objective-panel {

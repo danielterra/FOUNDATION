@@ -431,13 +431,19 @@ pub async fn run_conversation_loop(
             .map(|f| f.len());
 
         let preparation_started = std::time::Instant::now();
-        let system_prompt = build_system_prompt(
+        let mut system_prompt = build_system_prompt(
             agent_config,
             &foundation_context,
             &widget_context,
             camera_count,
             conversation_id,
         );
+
+        let avatar_emotion = human_conversation && !silent
+            && agent_config.agent_iri == "foundation:LocalAIAssistant";
+        if avatar_emotion {
+            system_prompt.push_str(super::avatar::EMOTION_INSTRUCTION);
+        }
 
         // The global blackboard summary can contain unrelated objectives.
         let blackboard_context = if scoped || first_turn_ctx.as_ref().is_some_and(|ctx| ctx.routed_delegation.is_some()) {
@@ -539,6 +545,7 @@ pub async fn run_conversation_loop(
                     serde_json::json!({
                         "status": "Waiting for response...",
                         "phase": "llm",
+                        "avatarPhase": if request.thinking.is_some() { "thinking" } else { "typing" },
                         "conversationId": conversation_id,
                     }),
                 )
@@ -640,8 +647,9 @@ pub async fn run_conversation_loop(
             total_output_tokens += u.output_tokens as usize;
         }
 
+        let (content, emotion) = super::avatar::extract_emotion(&api_response.content);
         let content_blocks = response_content_to_blocks(
-            &api_response.content,
+            &content,
             &api_response.tool_calls,
             &api_response.thinking_blocks,
         )?;
@@ -797,6 +805,15 @@ pub async fn run_conversation_loop(
             serde_json::json!({"conversationId": conversation_id}),
         )
         .ok();
+
+        if avatar_emotion && api_response.tool_calls.is_empty()
+            && matches!(stop_reason.as_str(), "end_turn" | "stop" | "completed")
+            && !content.trim().is_empty() && !cancellation.is_cancelled(conversation_id)
+        {
+            app.emit("chat-avatar-feedback", serde_json::json!({
+                "conversationId": conversation_id, "type": "emotion", "emotion": emotion,
+            })).ok();
+        }
 
         // ask_question pauses the loop — user must answer via the UI before we continue
         if agent_config.tool_scope.chat_allows("ask_question")

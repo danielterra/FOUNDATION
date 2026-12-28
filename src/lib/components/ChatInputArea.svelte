@@ -11,6 +11,7 @@
 		elapsedSeconds,
 		onSend,
 		onKeydown,
+		onInput,
 		onFileSelect,
 		onPaste,
 		textareaElement = $bindable(null),
@@ -78,6 +79,7 @@
 		bind:ref={textareaElement}
 		bind:value={inputText}
 		onkeydown={onKeydown}
+		oninput={onInput}
 		onpaste={onPaste}
 		placeholder="Mensagem para a NOVA"
 		aria-label="Mensagem para a NOVA"

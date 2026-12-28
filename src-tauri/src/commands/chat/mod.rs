@@ -1,6 +1,7 @@
 mod cancellation;
 pub mod compaction;
 pub mod conversation;
+mod avatar;
 mod engine;
 pub(crate) mod focus;
 pub(crate) mod focus_identity;
