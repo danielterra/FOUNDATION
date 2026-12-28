@@ -214,10 +214,7 @@ async fn run_compaction(
         tool_choice: None,
     };
 
-    let response = match &provider {
-        AiProvider::Local(local) => local.generate_private(request, &app).await?,
-        _ => provider.generate(request).await?,
-    };
+    let response = provider.generate(request).await?;
     let summary_text = response.content.trim().to_string();
 
     if summary_text.is_empty() {

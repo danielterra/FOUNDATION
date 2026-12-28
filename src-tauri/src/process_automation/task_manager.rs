@@ -390,7 +390,10 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
         })
         .await?;
 
-    let agent_config = super::agent_runner::resolve_agent_config(&executor, &agent_iri).await?;
+    let agent_config = super::agent_runner::resolve_task_agent_config(
+        &executor, &agent_iri,
+        |identifier| crate::commands::local_model::resolve_model_path(app, identifier),
+    ).await?;
 
     let conv_iri = super::agent_task::create_conversation(
         &executor,

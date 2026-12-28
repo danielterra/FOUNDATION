@@ -56,9 +56,7 @@ impl AiProvider {
     pub async fn generate(&self, request: GenerateRequest) -> Result<GenerateResponse, String> {
         match self {
             AiProvider::Claude(p) => p.generate(request).await,
-            AiProvider::Local(_) => {
-                Err("Local provider does not support non-streaming generate".to_string())
-            }
+            AiProvider::Local(p) => p.generate_private(request).await,
             AiProvider::OpenRouter(p) => p.generate(request).await,
             AiProvider::OpenAIResponses(p) => p.generate(request).await,
         }

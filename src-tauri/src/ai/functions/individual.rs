@@ -210,6 +210,9 @@ pub(crate) async fn prepare_search_candidates(
     .await
 }
 
+pub(super) const SEARCH_FILTER_OPERATORS: &[&str] =
+    &["=", "!=", ">=", "<=", ">", "<", "exists", "not_exists"];
+
 fn parse_search_filters(value: Option<&Value>) -> Result<Option<Vec<(String, String, String)>>, String> {
     let Some(value) = value.filter(|value| !value.is_null()) else { return Ok(None) };
     let items = value.as_array().ok_or("Search filters must be an array")?;
@@ -225,8 +228,11 @@ fn parse_search_filters(value: Option<&Value>) -> Result<Option<Vec<(String, Str
             .filter(|detail| !detail.trim().is_empty())
             .ok_or("Each search filter requires a detail")?;
         let operator = item.get("operator").and_then(Value::as_str).unwrap_or("=");
-        if !matches!(operator, "=" | "!=" | ">=" | "<=" | ">" | "<" | "exists" | "not_exists") {
-            return Err("Unsupported search filter operator".into());
+        if !SEARCH_FILTER_OPERATORS.contains(&operator) {
+            return Err(format!(
+                "Unsupported search filter operator. Correct the filter before retrying. Use {}. For an exact IRI or value match, omit operator or use '='.",
+                SEARCH_FILTER_OPERATORS.join(", ")
+            ));
         }
         let value = if matches!(operator, "exists" | "not_exists") {
             String::new()
@@ -2698,5 +2704,17 @@ mod search_filter_contract_tests {
         assert!(parse_search_filters(Some(&json!([{"detail":"test:date"}]))).is_err());
         assert!(parse_search_filters(Some(&json!([{"detail":"test:date","value":"x","operator":"invalid"}]))).is_err());
         assert!(parse_search_filters(Some(&json!([]))).unwrap().is_none());
+    }
+
+    #[test]
+    fn invalid_search_operator_explains_the_exact_match_retry() {
+        for operator in ["equals", "related_to"] {
+            let invalid = json!([{"detail":"test:project","value":"test:P","operator":operator}]);
+            let error = parse_search_filters(Some(&invalid)).unwrap_err();
+            assert!(error.contains("omit operator or use '='"));
+        }
+        let corrected = json!([{"detail":"test:project","value":"test:P"}]);
+        assert_eq!(parse_search_filters(Some(&corrected)).unwrap(),
+            Some(vec![("test:project".into(), "test:P".into(), "=".into())]));
     }
 }

@@ -532,7 +532,7 @@ Example — find all active Tasks whose due date is before this Project's deadli
         ToolTemplate {
             name: "search".to_string(),
             array_mode: false,
-            description: "Search for classes or individuals by label, type, or property value. ALL query tokens must match (AND). Use space-separated words — CamelCase is auto-expanded (e.g. 'ErrorHandler' → 'Error Handler'). To look up a known class by IRI use describe_class instead.".to_string(),
+            description: "Search classes or individuals. Query terms all match. For an exact property value or IRI, omit operator or use '='. Other operators: '!=', '>=', '<=', '>', '<', 'exists', 'not_exists'. Use describe_class for a known class IRI.".to_string(),
             parameters: vec![
                 Parameter {
                     name: "query".to_string(),
@@ -567,9 +567,9 @@ Example — find all active Tasks whose due date is before this Project's deadli
                             "properties": {
                                 "detail": { "type": "string" },
                                 "value": { "type": "string" },
-                                "operator": { "type": "string" }
+                                "operator": { "type": "string", "enum": super::individual::SEARCH_FILTER_OPERATORS, "default": "=" }
                             },
-                            "required": ["detail", "value"]
+                            "required": ["detail"]
                         }
                     })),
                 },
@@ -954,7 +954,7 @@ Example — find all active Tasks whose due date is before this Project's deadli
                 Parameter {
                     name: "max_depth".to_string(),
                     param_type: "integer".to_string(),
-                    description: "Max traversal depth. Default: 2, max: 5.".to_string(),
+                    description: "Max traversal depth. Start at 1 for direct relationships. Expand only for a missing relationship. Default: 2, max: 5.".to_string(),
                     required: false,
                     schema: None,
                 },

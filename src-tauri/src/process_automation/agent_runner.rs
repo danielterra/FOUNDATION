@@ -1,5 +1,6 @@
 use crate::ai::AiProvider;
 use crate::owl::{get_iri_property, get_literal_property, DbExecutor, Individual};
+use std::path::PathBuf;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -20,7 +21,49 @@ pub struct AgentConfig {
 /// Resolves a fully configured AiProvider for the given agent IRI,
 /// falling back to the configured service/model when the agent has none.
 pub async fn resolve_agent_config(executor: &DbExecutor, agent_iri: &str) -> Result<AgentConfig> {
-    resolve_agent_config_inner(executor, agent_iri, false).await
+    resolve_agent_config_inner(executor, agent_iri, false, None).await
+}
+
+pub(crate) async fn resolve_task_agent_config(
+    executor: &DbExecutor,
+    agent_iri: &str,
+    local_model_path: impl Fn(&str) -> Result<PathBuf> + Sync,
+) -> Result<AgentConfig> {
+    resolve_agent_config_inner(executor, agent_iri, false, Some(&local_model_path)).await
+}
+
+#[cfg(test)]
+mod task_provider_tests {
+    use super::*;
+    use crate::eavto::{store, Object, Triple};
+
+    #[tokio::test]
+    async fn specialist_task_inherits_local_model_without_a_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("task-provider.sqlite");
+        let mut conn = crate::owl::initialize_db(&path).unwrap();
+        let iri = |s, p, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        let literal = |s, p, value: &str| Triple::new(s, p, Object::Literal {
+            value: value.into(), datatype: Some("xsd:string".into()), language: None,
+        });
+        store::assert_triples(&mut conn, &[
+            iri("test:designer", "rdf:type", "foundation:SoftwareAgent"),
+            iri("test:service-setting", "rdf:type", "foundation:SoftwareSetting"),
+            literal("test:service-setting", "foundation:settingKey", "aiService"),
+            literal("test:service-setting", "foundation:settingValue", "test:local-service"),
+            iri("test:local-service", "rdf:type", "foundation:AIAPIService"),
+            iri("test:local-service", "foundation:configuredModel", "test:model"),
+            iri("test:model", "rdf:type", "foundation:AIModel"),
+            literal("test:model", "foundation:modelIdentifier", "test-local.gguf"),
+        ], "test").unwrap();
+        let executor = DbExecutor::new(conn, path);
+        let config = resolve_task_agent_config(&executor, "test:designer", |identifier| {
+            assert_eq!(identifier, "test-local.gguf");
+            Ok(dir.path().join(identifier))
+        }).await.unwrap();
+        assert!(matches!(config.provider, AiProvider::Local(_)));
+        assert!(config.tool_scope.allows("replace_property_values"));
+    }
 }
 
 /// Resolves the same configured provider as `resolve_agent_config`, but without
@@ -31,13 +74,14 @@ pub async fn resolve_agent_config_without_request_deadline(
     executor: &DbExecutor,
     agent_iri: &str,
 ) -> Result<AgentConfig> {
-    resolve_agent_config_inner(executor, agent_iri, true).await
+    resolve_agent_config_inner(executor, agent_iri, true, None).await
 }
 
 async fn resolve_agent_config_inner(
     executor: &DbExecutor,
     agent_iri: &str,
     without_request_deadline: bool,
+    local_model_path: Option<&(dyn Fn(&str) -> Result<PathBuf> + Sync)>,
 ) -> Result<AgentConfig> {
     // @story foundation:UserStory_1774329094232
     // @ac foundation:AcceptanceCriterion_1780779687213
@@ -45,6 +89,7 @@ async fn resolve_agent_config_inner(
     // @ac foundation:AcceptanceCriterion_1780779687448
     // @ac foundation:AcceptanceCriterion_1780779687576
     let agent_iri = agent_iri.to_string();
+    let can_run_local = local_model_path.is_some();
     let (
         mut api_key,
         authentication_mode,
@@ -80,7 +125,12 @@ async fn resolve_agent_config_inner(
                 get_literal_property(conn, &service_iri, "foundation:aiAuthenticationMode")
                     .unwrap_or_default()
                     .unwrap_or_else(|| "api_key".to_string());
-            let api_key = if authentication_mode == "chatgpt_plan" {
+            let base_url = get_literal_property(conn, &service_iri, "foundation:apiBaseUrl")
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default();
+            let api_key = if authentication_mode == "chatgpt_plan"
+                || (can_run_local && base_url.trim().is_empty())
+            {
                 String::new()
             } else {
                 let api_key_iri = get_iri_property(conn, &service_iri, "foundation:apiKey")
@@ -139,10 +189,6 @@ async fn resolve_agent_config_inner(
                 })
                 .unwrap_or(180_000);
 
-            let base_url = get_literal_property(conn, &service_iri, "foundation:apiBaseUrl")
-                .unwrap_or_default()
-                .unwrap_or_default();
-
             let fallback_models: Vec<String> =
                 get_literal_property(conn, &service_iri, "foundation:fallbackModelIdentifiers")
                     .unwrap_or_default()
@@ -187,6 +233,18 @@ async fn resolve_agent_config_inner(
             ))
         })
         .await?;
+    if let Some(resolve) = local_model_path.filter(|_| base_url.trim().is_empty()) {
+        let model_path = resolve(&model_identifier)?;
+        return Ok(AgentConfig {
+            provider: AiProvider::Local(crate::ai::local::LocalProvider::new(
+                model_path.to_string_lossy().into_owned(),
+            )),
+            tool_scope,
+            model_identifier,
+            system_prompt,
+            max_input_tokens,
+        });
+    }
     if authentication_mode == "chatgpt_plan" {
         api_key = crate::ai::chatgpt_auth::access_token(executor).await?;
     }

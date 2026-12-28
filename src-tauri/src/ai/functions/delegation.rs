@@ -16,7 +16,7 @@ pub(crate) fn definition() -> ToolDefinition {
             "type": "object",
             "properties": {
                 "agent_iri": {"type": "string", "description": "IRI or unique exact label of the selected active SoftwareAgent."},
-                "objective_iri": {"type": "string", "description": "Existing ontology Objective IRI if known; otherwise use null to create the task objective from expected_result."},
+                "objective_iri": {"type": ["string", "null"], "description": "Existing foundation:Objective IRI; use null or omit it to create the objective automatically."},
                 "instruction": {"type": "string", "description": "Complete requirements, target and constraints for the specialist."},
                 "expected_result": {"type": "string", "description": "Observable deliverable and acceptance conditions."}
             },
@@ -150,6 +150,9 @@ pub(crate) fn create(
                     conn,
                     &json!({
                         "class_iri":"foundation:Objective","label":title,"comment":expected,
+                        "properties":[
+                            {"property_iri":"foundation:hasStatus","values":["foundation:InProgress"]},
+                        ],
                     }),
                 ))?
             };
@@ -278,6 +281,8 @@ pub(crate) fn fixture() -> Connection {
         ),
         ("test:nova", "rdf:type", "foundation:SoftwareAgent"),
         ("test:objective", "rdf:type", "foundation:Objective"),
+        ("test:objective", "foundation:hasStatus", "foundation:InProgress"),
+        ("foundation:Objective", "foundation:allowedStatus", "foundation:InProgress"),
         ("test:conversation", "rdf:type", "foundation:AIConversation"),
         ("test:conversation", "foundation:handledBy", "test:nova"),
         (
@@ -314,6 +319,9 @@ pub(crate) fn fixture() -> Connection {
         },
     ));
     crate::owl::assert_raw_triples_with_tx(&mut conn, &triples, "test").unwrap();
+    crate::owl::cardinality::add_class_min_cardinality(
+        &mut conn, "foundation:Objective", "foundation:hasStatus", 1, "test",
+    ).unwrap();
     let mut state = focus::FocusState::default();
     state.objectives.push(focus::FocusObjective {
         id: "kanban".into(),
@@ -353,6 +361,12 @@ mod tests {
         let objective = result["results"][0]["objective_iri"].as_str().unwrap();
         assert!(is_instance_of(&conn, task, "foundation:Task"));
         assert!(is_instance_of(&conn, objective, "foundation:Objective"));
+        assert_eq!(
+            get_iri_property(&conn, objective, "foundation:hasStatus")
+                .unwrap()
+                .as_deref(),
+            Some("foundation:InProgress")
+        );
         assert_eq!(
             get_iri_property(&conn, task, "foundation:taskObjective")
                 .unwrap()

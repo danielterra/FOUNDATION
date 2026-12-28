@@ -475,24 +475,22 @@ impl LocalProvider {
         app: &tauri::AppHandle,
         conversation_id: &str,
     ) -> Result<GenerateResponse, String> {
-        self.generate_stream_inner(request, app, conversation_id, true).await
+        self.generate_stream_inner(request, Some(app), conversation_id).await
     }
 
     /// Collect a local response without publishing deltas to the conversation.
     pub(crate) async fn generate_private(
         &self,
         request: GenerateRequest,
-        app: &tauri::AppHandle,
     ) -> Result<GenerateResponse, String> {
-        self.generate_stream_inner(request, app, "", false).await
+        self.generate_stream_inner(request, None, "").await
     }
 
     async fn generate_stream_inner(
         &self,
         request: GenerateRequest,
-        app: &tauri::AppHandle,
+        app: Option<&tauri::AppHandle>,
         conversation_id: &str,
-        publish: bool,
     ) -> Result<GenerateResponse, String> {
         let mut clock = (std::env::var_os("FOUNDATION_LOCAL_INFERENCE_METRICS").as_deref()
             == Some(std::ffi::OsStr::new("1"))).then(metrics::BridgeClock::new);
@@ -524,7 +522,6 @@ impl LocalProvider {
                 focus: crate::ai::objective_context::cache_scope(&request.messages).map(|(_, f)| f.to_owned()),
                 policy: crate::ai::objective_context::cache_scope(&request.messages).map(|(p, _)| p.to_owned()),
             });
-        let app_clone = app.clone();
 
         crate::commands::log_backend("info", "[LOCAL AI] Starting inference...");
 
@@ -561,14 +558,14 @@ impl LocalProvider {
                     let (to_emit, should_stop) = processor.feed(&piece);
                     if let Some(text) = to_emit {
                         response_text.push_str(&text);
-                        let emitted = publish && app_clone.emit(
+                        let emitted = app.is_some_and(|app| app.emit(
                             "chat-ai-delta",
                             serde_json::json!({
                                 "conversationId": conv_id,
                                 "type": "text",
                                 "text": text,
                             }),
-                        ).is_ok();
+                        ).is_ok());
                         if emitted {
                             if let Some(clock) = clock.as_mut() { clock.emitted(&text); }
                         }
@@ -585,14 +582,14 @@ impl LocalProvider {
         if let Some(remaining) = processor.flush_pending_text() {
             if !remaining.is_empty() {
                 response_text.push_str(&remaining);
-                let emitted = publish && app_clone.emit(
+                let emitted = app.is_some_and(|app| app.emit(
                     "chat-ai-delta",
                     serde_json::json!({
                         "conversationId": conv_id,
                         "type": "text",
                         "text": remaining,
                     }),
-                ).is_ok();
+                ).is_ok());
                 if emitted {
                     if let Some(clock) = clock.as_mut() { clock.emitted(&remaining); }
                 }

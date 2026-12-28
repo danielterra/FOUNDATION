@@ -158,7 +158,7 @@ pub fn build_system_prompt(
 ) -> String {
     let delegation_section = if agent_config.tool_scope.chat_allows("delegate_task") {
         "## Delegating Tasks
-Use delegate_task for specialist work. Pass the assigned agent, a known ontology Objective if available, the full instruction and the expected result. Preserve every requirement of the user. The Foundation links the Task to this conversation and routes back the result.".to_string()
+Use delegate_task for specialist work. Choose the specialist by the requested deliverable, including when the target is a class used by another specialty. Preserve the user's requirements, quantities and grouping. Use a known foundation:Objective IRI or omit objective_iri. The Foundation creates the objective when needed, links the Task to this conversation and routes back the result.".to_string()
     } else {
         format!(
         "## Delegating Tasks\n\
