@@ -20,7 +20,7 @@
 <div class="chat-header">
 	<div class="chat-header-left">
 		<div class="agent-area">
-			<span class="material-symbols-outlined" aria-hidden="true">smart_toy</span>
+			<span class="nova-signal" aria-hidden="true"></span>
 			<Button variant="ghost" class="agent-name-btn" onclick={onOpenAgentInspector} title="Open in inspector">
 				<span class="agent-name">NOVA</span>
 				{#if activeModelInfo?.modelLabel}
@@ -78,7 +78,7 @@
 
 	.agent-area {
 		position: relative;
-		flex-shrink: 0;
+		min-width: 0;
 		display: flex;
 		align-items: center;
 		gap: var(--spacing-control-internal);
@@ -90,8 +90,10 @@
 		flex: 1;
 		height: auto;
 		display: flex;
-		flex-direction: column;
-		align-items: flex-start;
+		flex-direction: row;
+		align-items: baseline;
+		gap: 10px;
+		overflow: hidden;
 	}
 
 	:global([data-slot="button"].agent-name-btn:hover) {
@@ -109,6 +111,20 @@
 
 	.agent-model {
 		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	.nova-signal {
+		flex: 0 0 6px;
+		height: 6px;
+		border-radius: 50%;
+		background: var(--color-interactive);
+		box-shadow: 0 0 9px var(--color-hud-glow);
+	}
+
+	.chat-header-right :global([data-slot="button"]) {
+		color: #f39b60;
 	}
 
 	:global([data-slot="button"].agent-name-btn:hover) .agent-name {
@@ -120,6 +136,10 @@
 		align-items: center;
 		gap: var(--spacing-inline-tight);
 		flex-shrink: 0;
+	}
+
+	@container nova-chat (max-height: 630px) {
+		.chat-header { padding-block: 8px; }
 	}
 
 	.toggle-off { opacity: 0.5; }

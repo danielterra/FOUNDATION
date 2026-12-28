@@ -71,7 +71,7 @@
 
 <!-- Input -->
 <div class="chat-input">
-	<Button variant="ghost" size="icon" onclick={openFilePicker} aria-label="Attach file">
+	<Button variant="ghost" size="icon" onclick={openFilePicker} aria-label="Anexar arquivo">
 		<span class="material-symbols-outlined">attach_file</span>
 	</Button>
 	<Textarea
@@ -79,14 +79,15 @@
 		bind:value={inputText}
 		onkeydown={onKeydown}
 		onpaste={onPaste}
-		placeholder="Ask me anything..."
+		placeholder="Mensagem para a NOVA"
+		aria-label="Mensagem para a NOVA"
 		rows={1}
 	/>
 	<Button
 		onclick={onSend}
 		disabled={!inputText.trim() && !hasPendingAttachments}
-		aria-label="Send"
-		class={isLoading ? 'send-btn-loading' : ''}
+		aria-label="Enviar"
+		class={isLoading ? 'send-action send-btn-loading' : 'send-action'}
 	>
 		<span class="material-symbols-outlined">
 			{isLoading ? 'hourglass_empty' : 'send'}
@@ -175,6 +176,19 @@
 		gap: 8px;
 		flex-shrink: 0;
 		align-items: flex-end;
+	}
+
+	.chat-input :global(button[aria-label="Anexar arquivo"]) {
+		color: #f39b60;
+	}
+
+	.chat-input :global(.send-action) {
+		background: #f39b60;
+		color: #16100d;
+	}
+
+	.chat-input :global(.send-action:hover:not(:disabled)) {
+		background: #ffb080;
 	}
 
 	.chat-input :global([data-slot="textarea"]) {

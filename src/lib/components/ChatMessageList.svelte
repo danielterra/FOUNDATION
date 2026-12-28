@@ -37,7 +37,8 @@
 	}
 </script>
 
-<div class="chat-messages" bind:this={chatContainer} onscroll={onScroll}>
+<!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable chat history is keyboard navigable.) -->
+<div class="chat-messages" role="region" aria-label="Histórico da conversa" tabindex="0" bind:this={chatContainer} onscroll={onScroll}>
 	{#if isLoadingMessages}
 		<div class="empty-state">
 			<span class="material-symbols-outlined spinning">progress_activity</span>
@@ -93,6 +94,11 @@
 		min-width: 0;
 		gap: 12px;
 		padding-bottom: 12px;
+	}
+
+	.chat-messages:focus-visible {
+		outline: 1px solid var(--color-hud-line);
+		outline-offset: -1px;
 	}
 
 	.empty-state {

@@ -18,7 +18,7 @@
 	import ChatHeader from './ChatHeader.svelte';
 	import ChatErrorBanner from './ChatErrorBanner.svelte';
 	import ChatMessageList from './ChatMessageList.svelte';
-	import ChatFocusControl from './ChatFocusControl.svelte';
+	import ChatOverview from './ChatOverview.svelte';
 
 	const SUPPORTED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
 	const SUPPORTED_TEXT_TYPES = ['text/csv', 'text/plain'];
@@ -43,9 +43,6 @@
 	// @ac foundation:AcceptanceCriterion_1798410424377
 	// @ac foundation:AcceptanceCriterion_1798410424410
 	let focusState = $state(null);
-	let focusIds = $state(null);
-	let correctingMessage = $state(null);
-	let correctionIds = $state([]);
 	let focusLoadVersion = 0;
 	async function loadFocus(conversationId) {
 		if (!conversationId) return;
@@ -60,8 +57,6 @@
 	$effect(() => {
 		const conversationId = activeConversationIri;
 		focusState = null;
-		focusIds = null;
-		correctingMessage = null;
 		focusLoadVersion++;
 		if (conversationId) void loadFocus(conversationId);
 	});
@@ -69,19 +64,26 @@
 		if (conversationId !== activeConversationIri) return;
 		focusLoadVersion++;
 		focusState = state;
-		if (focusIds !== null) {
-			const active = new Set((state?.objectives ?? []).filter(o => o.status === 'active').map(o => o.id));
-			focusIds = focusIds.filter(id => active.has(id));
+	}
+	const objectiveSub = createEntitySubscription(event => {
+		const conversationId = activeConversationIri;
+		if (!conversationId) return;
+		if (event.replayRequired || event.type === 'deleted'
+			|| (event.type === 'updated' && (
+				!event.changedPredicates?.length || event.changedPredicates.some(predicate =>
+					predicate === 'foundation:hasStatus' || predicate === 'rdfs:label'
+					|| predicate === 'rdfs:comment' || predicate === 'foundation:conversationFocusState'
+				)
+			))) {
+			void loadFocus(conversationId);
 		}
-	}
-	function correctFocus(messageId) {
-		correctingMessage = messageId;
-		correctionIds = [...(focusState?.links?.[messageId] ?? [])];
-	}
-	function insertMention(title) {
-		inputText = inputText.replace(/@[^\s@]*$/, '@' + title + ' ');
-		textareaElement?.focus();
-	}
+	});
+	$effect(() => {
+		const conversationId = activeConversationIri;
+		objectiveSub.setIris(conversationId
+			? [conversationId, ...(focusState?.objectives ?? []).map(objective => objective.id)]
+			: []);
+	});
 	// Refresh the links when persisted messages arrive, without reacting to streaming chunks.
 	let lastPersistedMessage = $derived(messages.filter(m => m?.iri && !m.iri.startsWith('optimistic_')).at(-1)?.iri);
 	$effect(() => {
@@ -177,6 +179,8 @@
 	let chatDestroyed = false;
 	onDestroy(() => {
 		chatDestroyed = true;
+		focusLoadVersion++;
+		objectiveSub.destroy();
 		modelLoader.invalidate();
 		window.removeEventListener('foundation:settings-closed', onSettingsClosed);
 		unlistenToolRefresh?.();
@@ -724,7 +728,7 @@
 				textareaElement.style.height = 'auto';
 			}
 
-			invoke('chat__edit_and_retry', { messageIri: iri, newContent: content, conversationId: convIri, thinkingEnabled, focusIds }).then(() => {
+			invoke('chat__edit_and_retry', { messageIri: iri, newContent: content, conversationId: convIri, thinkingEnabled }).then(() => {
 				void loadFocus(convIri);
 				stopAIStatus(convIri);
 			}).catch(err => {
@@ -735,7 +739,6 @@
 			return;
 		}
 
-		const sentFocus = focusIds;
 		const attachmentIris = pendingAttachments.map(a => a.iri);
 		const optimisticAttachments = pendingAttachments.map(a => ({
 			fileName: a.fileName,
@@ -747,7 +750,6 @@
 		stopCapturing(false);
 
 		inputText = '';
-		focusIds = null;
 		pendingAttachments = [];
 
 		if (textareaElement) {
@@ -779,7 +781,6 @@
 			conversationId: convIri,
 			cameraImages: cameraImages.length > 0 ? cameraImages : null,
 			thinkingEnabled,
-			focusIds: sentFocus,
 		}).then(() => {
 			void loadFocus(convIri);
 			stopAIStatus(convIri);
@@ -787,7 +788,6 @@
 			console.error('Failed to send message:', err);
 			messages = messages.filter(m => m?.iri !== optimisticIri);
 			inputText = content;
-			focusIds = sentFocus;
 			showError(err);
 			stopAIStatus(convIri);
 		});
@@ -1070,6 +1070,8 @@
 		{activeModelError}
 		{onCloseConversation}
 	/>
+	<ChatOverview {focusState} />
+	<!-- @ac foundation:AcceptanceCriterion_1798485736830 -->
 	<div class="chat-content">
 		<ChatErrorBanner {errorMessage} onDismiss={dismissError} />
 
@@ -1084,20 +1086,7 @@
 			onRetry={retryMessage}
 			onEntityClick={openEntityInspector}
 			focusState={focusState}
-			onCorrectFocus={correctFocus}
 		/>
-		{#if correctingMessage}
-			{#key activeConversationIri}
-			<ChatFocusControl
-				conversationId={activeConversationIri}
-				state={focusState}
-				onState={(state, conversationId) => applyFocusState(conversationId, state)}
-				bind:focusIds={correctionIds}
-				messageId={correctingMessage}
-				onClose={() => correctingMessage = null}
-			/>
-			{/key}
-		{/if}
 
 		{#if activeConversationIri}
 			<ChatAttachmentPreview
@@ -1109,16 +1098,6 @@
 		{#if !activeConversationIri}
 			<div class="chat-no-conversation" role="status">Preparando a conversa com a NOVA…</div>
 		{:else if !hasPendingQuestion}
-			{#key activeConversationIri}
-			<ChatFocusControl
-				conversationId={activeConversationIri}
-				state={focusState}
-				onState={(state, conversationId) => applyFocusState(conversationId, state)}
-				bind:focusIds
-				{inputText}
-				onMention={insertMention}
-			/>
-			{/key}
 			<ChatInputArea
 				bind:inputText
 				{isLoading}
@@ -1145,11 +1124,16 @@
 		font-family: var(--font-body);
 		font-weight: 400;
 		width: 100%;
-		height: auto;
+		height: 100%;
+		min-height: 0;
 		max-height: 100%;
+		container: nova-chat / size;
 		display: flex;
 		flex-direction: column;
-		background: color-mix(in srgb, var(--color-surface-1) var(--opacity-widget-surface), transparent);
+		background: #0b1317;
+		--color-chat-bubble-user: #242d34;
+		--color-chat-bubble-assistant: #123238;
+		--size-chat-message-radius: 0;
 		backdrop-filter: blur(var(--blur-widget-surface));
 		border: 0;
 		box-shadow: 0 16px 40px color-mix(in srgb, var(--color-black) 86%, transparent);
@@ -1158,13 +1142,21 @@
 	}
 
 	.chat-content {
-		flex: 0 1 auto;
+		flex: 1 1 auto;
 		min-height: 0;
 		min-width: 0;
 		display: flex;
 		flex-direction: column;
 		overflow: hidden;
 		padding: var(--spacing-chat-inset-block) var(--spacing-chat-inset-inline);
+	}
+
+	.chat-content :global(.chat-messages) {
+		flex: 1 1 auto;
+	}
+
+	@container nova-chat (max-height: 630px) {
+		.chat-content { padding-block: 8px; }
 	}
 
 	.chat-no-conversation {
