@@ -7,6 +7,7 @@ mod class;
 mod class_graph;
 pub mod data_sync;
 mod definitions;
+pub(crate) mod delegation;
 mod file;
 pub(crate) mod individual;
 mod property;

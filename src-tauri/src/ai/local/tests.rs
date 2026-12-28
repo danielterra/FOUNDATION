@@ -1839,3 +1839,70 @@ fn objective_common_projection_drops_oversized_previous_turn() {
         assert!(text.contains(required), "missing {required}");
     }
 }
+
+#[test]
+#[ignore = "synthetic model experiment"]
+fn synthetic_widget_delegation_end_to_end() {
+    let path = benchmark_model_path(std::path::Path::new(
+        &std::env::var("V22_GEMMA_BENCH_MODEL").unwrap(),
+    )).unwrap();
+    let allowed = ["class_graph","describe_class","search","assert_individual","replace_property_values","retract_individual","describe_individual","add_property_values","remove_property_values","clear_property","describe_property","get_automation","run_automation","restore_individual","read_binary_file","head_text_file","read_text_lines","list_blackboard_widgets","add_widget_to_blackboard","remove_widget_from_blackboard","read_pdf_page","unzip_file","read_property_page","attach_file_to_individual","retract_individuals_bulk","ask_question"];
+    let mut tools = crate::commands::chat::loop_tools::build_conversation_tools();
+    tools.retain(|tool| allowed.contains(&tool.name.as_str()) || tool.name == "delegate_task");
+
+    let mut resident = ResidentModel::default();
+    for (i, request) in [
+        "mudando de assunto… aplica kanban no widget do foundation:Project ao invés destas listas, vai ficar mais claro. Um kanban para cada classe",
+        "Peça ao Widget Designer que monte um gráfico de barras com a contagem por status no painel de bugs."
+    ].iter().enumerate() {
+        let turns = build_turns(
+            "Você é a NOVA. Encaminhe trabalho de widget ao Widget Designer com delegate_task. Especialista: test:widget-designer. Objetivo ontológico existente: test:objective. Inclua reason na raiz em PT-BR. Preserve todas as restrições do pedido entre instrução e resultado esperado.",
+            &tools, vec![("user", MessageContent::Text((*request).into()))],
+        );
+        let mut raw = String::new();
+        let started = std::time::Instant::now();
+        let stats = run_inference_for_session(
+            &mut resident, &path, &turns, 384,
+            InferenceOptions { deterministic: true, ..InferenceOptions::default() },
+            || false, &mut |piece: String| { raw.push_str(&piece); true },
+        ).unwrap();
+        let calls = parse_all_tool_calls_from_output(&raw);
+        let blocks = crate::commands::chat::response_content_to_blocks("", &calls, &[]).unwrap();
+        eprintln!("DELEGATION_E2E scenario={i} tokens={} output={} wall_ms={} calls={:?}",
+            stats.prompt_tokens, stats.completion_tokens, started.elapsed().as_millis(),
+            calls.iter().map(|call| &call.name).collect::<Vec<_>>());
+        let [crate::commands::chat_storage::ContentBlock::ToolUse {name, input, reason, ..}] = blocks.as_slice()
+            else { panic!("expected one delegation") };
+        assert_eq!(name, "delegate_task");
+        assert!(reason.is_some());
+        assert!(matches!(input["agent_iri"].as_str(), Some("test:widget-designer" | "Widget Designer")));
+        assert_eq!(input["objective_iri"], "test:objective");
+        let combined = format!("{} {}", input["instruction"], input["expected_result"]).to_lowercase();
+        if i == 0 {
+            assert!(combined.contains("kanban") && combined.contains("class") && combined.contains("project")
+                && ["each","every","per class","cada"].iter().any(|term| combined.contains(term)));
+        } else {
+            assert!(combined.contains("status") && (combined.contains("barra") || combined.contains("bar chart")));
+        }
+        let mut conn = crate::ai::functions::delegation::fixture();
+        let result = crate::ai::functions::delegation::create(
+            &mut conn, "test:conversation", "test:assistant", "test:user", input, None
+        );
+        assert!(result.success, "{:?}", result.error);
+        let result = result.result.unwrap();
+        let task = result["results"][0]["iri"].as_str().unwrap();
+        assert!(crate::owl::is_instance_of(&conn, task, "foundation:Task"));
+        assert_eq!(
+            crate::owl::get_iri_property(&conn, task, "foundation:assignee").unwrap().as_deref(),
+            Some("test:widget-designer")
+        );
+
+        assert_eq!(result["results"][0]["objective_iri"], "test:objective");
+        assert_eq!(result["results"][0]["focus_ids"], serde_json::json!(["kanban"]));
+        crate::commands::chat::focus::record_receipt(
+            &mut conn, "test:conversation", task, 1, "fixture-result", "test:result",
+        ).unwrap();
+        let state = crate::commands::chat::focus::load(&conn, "test:conversation").unwrap();
+        assert_eq!(state.links["test:result"], ["kanban"]);
+    }
+}

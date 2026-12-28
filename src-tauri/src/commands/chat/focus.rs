@@ -28,6 +28,8 @@ pub struct FocusState {
     pub last_focus: Vec<String>,
     #[serde(default)]
     pub task_origins: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub delegation_requests: BTreeMap<String, String>,
     #[serde(default)]
     pub task_status: BTreeMap<String, String>,
     #[serde(default)]
@@ -215,7 +217,7 @@ pub fn load(conn: &Connection, conversation: &str) -> Result<FocusState, String>
     }
 }
 
-fn save(conn: &mut Connection, conversation: &str, state: &FocusState) -> Result<(), String> {
+pub(crate) fn save(conn: &mut Connection, conversation: &str, state: &FocusState) -> Result<(), String> {
     let value = serde_json::to_string(state).map_err(|e| e.to_string())?;
     Individual::clear_property(conn, conversation, PROPERTY, "ai").map_err(|e| e.to_string())?;
     Individual::new(conversation)
@@ -601,6 +603,7 @@ mod tests {
             ]),
             last_focus: vec!["B".into()],
             task_origins: BTreeMap::new(),
+            delegation_requests: BTreeMap::new(),
             task_status: BTreeMap::new(),
             task_receipts: BTreeMap::new(),
         }

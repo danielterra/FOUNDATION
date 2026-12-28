@@ -745,7 +745,9 @@ pub async fn run_conversation_loop(
         {
             log_backend("info", "[ENGINE] Executing tools...");
             let (tool_result_msg_iri, tool_result_msg, mut new_steps) =
-                execute_tools_from_message(executor, app, conversation_id, &assistant_msg, agent_config.is_local, &agent_config.tool_scope).await?;
+                execute_tools_from_message(executor, app, conversation_id, &assistant_msg,
+                    super::tool_execution::initiating_user_message(&cached_history),
+                    agent_config.is_local, &agent_config.tool_scope).await?;
 
             if scoped && !tool_result_msg.content.is_empty() {
                 super::focus::link_message(executor, conversation_id, &tool_result_msg_iri, &selected_focus, false, None).await?;

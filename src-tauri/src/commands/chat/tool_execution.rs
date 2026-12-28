@@ -7,6 +7,14 @@ use crate::commands::chat_storage::{create_message, create_message_with_result_r
 use crate::owl::DbExecutor;
 use tauri::Emitter;
 
+pub(super) fn initiating_user_message(history: &[AIConversationMessage]) -> Option<&str> {
+    history.iter().rev().find(|message| {
+        message.role == "user" && message.content.iter().any(|block| {
+            matches!(block, ContentBlock::Text { .. } | ContentBlock::Image { .. })
+        })
+    }).map(|message| message.iri.as_str())
+}
+
 /// Returns `(tool_result_msg_iri, tool_result_msg, steps)`.
 /// `tool_result_msg` is the in-memory message built from tool results — callers can
 /// append it to their history cache without an additional DB read.
@@ -15,6 +23,7 @@ pub async fn execute_tools_from_message(
     app: &tauri::AppHandle,
     conversation_id: &str,
     assistant_message: &AIConversationMessage,
+    user_message_iri: Option<&str>,
     collect_result_refs: bool,
     scope: &crate::ai::tool_scope::Scope,
 ) -> Result<(String, AIConversationMessage, Vec<TraceStep>), String> {
@@ -87,7 +96,7 @@ pub async fn execute_tools_from_message(
         } = block
         {
             if !scope.chat_allows(name)
-                || (name != "ask_question" && !scope.catalog_allows(name))
+                || (!matches!(name.as_str(), "ask_question" | "delegate_task") && !scope.catalog_allows(name))
             {
                 let error = "Tool is not available in this scope.";
                 trace_steps.push(make_step(0, name, input, error, true, 0));
@@ -134,8 +143,11 @@ pub async fn execute_tools_from_message(
                 "info",
                 &format!("[ENGINE] tool '{}' started (id={})", name, id),
             );
-            let (content, is_error) =
-                execute_tool(executor, app, conversation_id, name, input).await;
+            let (content, is_error) = if name == "delegate_task" {
+                execute_delegation(executor, app, conversation_id, &assistant_message.iri, user_message_iri, input).await
+            } else {
+                execute_tool(executor, app, conversation_id, name, input).await
+            };
             if name == "assert_individual" && !is_error {
                 if let Ok(result) = serde_json::from_str::<serde_json::Value>(&content) {
                     for task in created_iris(&result) {
@@ -234,6 +246,34 @@ mod created_iris_tests {
         ]});
         assert_eq!(super::created_iris(&result), ["test:one", "test:two"]);
         assert!(super::created_iris(&serde_json::json!({"other": "test:unrelated"})).is_empty());
+    }
+}
+
+async fn execute_delegation(
+    executor: &DbExecutor,
+    app: &tauri::AppHandle,
+    conversation: &str,
+    assistant_message: &str,
+    user_message: Option<&str>,
+    input: &serde_json::Value,
+) -> (String, bool) {
+    let Some(user_message) = user_message else {
+        return ("Delegation requires an originating user message.".into(), true);
+    };
+    let (conversation, assistant_message, user_message, input, app) =
+        (conversation.to_owned(), assistant_message.to_owned(), user_message.to_owned(), input.clone(), app.clone());
+    match executor.write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
+        let result = crate::ai::functions::delegation::create(
+            conn, &conversation, &assistant_message, &user_message, &input, Some(&app),
+        );
+        serde_json::to_string(&result).map_err(|error| error.to_string())
+    }).await {
+        Ok(json) => {
+            let is_error = serde_json::from_str::<crate::ai::functions::ToolResult>(&json)
+                .map_or(true, |result| !result.success);
+            (json, is_error)
+        }
+        Err(error) => (error, true),
     }
 }
 

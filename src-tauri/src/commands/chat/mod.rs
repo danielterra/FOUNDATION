@@ -1300,7 +1300,8 @@ pub async fn chat__recover_pending_tools(
                 crate::ai::tool_scope::load_scope(conn, &agent)
             }).await?;
             let (tool_result_msg_iri, _, _) =
-                execute_tools_from_message(&executor, &app, &conv_id, last_msg, false, &scope).await?;
+                execute_tools_from_message(&executor, &app, &conv_id, last_msg,
+                    tool_execution::initiating_user_message(&history), false, &scope).await?;
             super::log_backend(
                 "info",
                 &format!(

@@ -34,6 +34,9 @@ impl Scope {
     }
 
     pub fn chat_allows(&self, name: &str) -> bool {
+        if name == "delegate_task" {
+            return self.catalog_allows("assert_individual");
+        }
         if name == "ask_question" {
             return self.0.as_ref().map_or(true, |names| !names.is_empty());
         }
@@ -160,6 +163,17 @@ pub fn is_known_tool(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delegation_reuses_task_creation_permission_only_in_chat() {
+        let writer = Scope::from_names(true, vec!["assert_individual".into()]);
+        let reader = Scope::from_names(true, vec!["search".into()]);
+        assert!(writer.chat_allows("delegate_task"));
+        assert!(!writer.catalog_allows("delegate_task"));
+        assert!(!reader.chat_allows("delegate_task"));
+        assert!(!Scope::from_names(true, vec![]).chat_allows("delegate_task"));
+        assert!(Scope::legacy().chat_allows("delegate_task"));
+    }
 
     #[test]
     fn legacy_empty_and_intersection() {

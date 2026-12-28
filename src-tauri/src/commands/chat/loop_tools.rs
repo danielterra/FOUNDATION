@@ -138,6 +138,8 @@ pub fn build_conversation_tools() -> Vec<ToolDefinition> {
         }),
     });
 
+    tools.push(crate::ai::functions::delegation::definition());
+
     for tool in tools.iter_mut() {
         inject_reason_into_schema(&mut tool.input_schema);
     }
@@ -154,7 +156,11 @@ pub fn build_system_prompt(
     camera_count: Option<usize>,
     conversation_id: &str,
 ) -> String {
-    let delegation_section = format!(
+    let delegation_section = if agent_config.tool_scope.chat_allows("delegate_task") {
+        "## Delegating Tasks
+Use delegate_task for specialist work. Pass the assigned agent, a known ontology Objective if available, the full instruction and the expected result. Preserve every requirement of the user. The Foundation links the Task to this conversation and routes back the result.".to_string()
+    } else {
+        format!(
         "## Delegating Tasks\n\
          Your current conversation IRI is: `{}`. When you create a `foundation:Task` and \
          want the result returned here automatically, set `foundation:delegatedFromConversation` \
@@ -163,7 +169,8 @@ pub fn build_system_prompt(
          future datetime, or have its `foundation:hasStatus` set to `foundation:InProgress`. \
          Without one of these, the task will remain pending and never run.",
         conversation_id
-    );
+        )
+    };
 
     let tool_reason_instruction = "## Tool calls\n\
         The `reason` field on each tool call must be a ≤6-word PT-BR description of your intent; \
