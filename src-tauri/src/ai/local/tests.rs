@@ -1765,7 +1765,7 @@ fn objective_local_render_preserves_index_and_tool_pairs() {
     let rendered = history.render(context_window::Window { start: 0, summary: false });
     let text = serde_json::to_string(&rendered).unwrap();
     assert_eq!(text.matches("[Current active objectives]").count(), 1);
-    for expected in ["selectedObjectiveIds", "activeObjectives", "Compare A and B", "call:read", "fresh result"] {
+    for expected in ["selectedObjectiveIris", "activeObjectives", "Compare A and B", "call:read", "fresh result"] {
         assert!(text.contains(expected), "missing {expected}");
     }
     assert!(!text.contains("__objective_context_scope_v1"));
@@ -1898,11 +1898,11 @@ fn synthetic_widget_delegation_end_to_end() {
         );
 
         assert_eq!(result["results"][0]["objective_iri"], "test:objective");
-        assert_eq!(result["results"][0]["focus_ids"], serde_json::json!(["kanban"]));
+        assert_eq!(result["results"][0]["focus_ids"], serde_json::json!(["test:objective"]));
         crate::commands::chat::focus::record_receipt(
             &mut conn, "test:conversation", task, 1, "fixture-result", "test:result", None).unwrap();
         let state = crate::commands::chat::focus::load(&conn, "test:conversation").unwrap();
-        assert_eq!(state.links["test:result"], ["kanban"]);
+        assert_eq!(state.links["test:result"], ["test:objective"]);
     }
 }
 
@@ -2088,7 +2088,7 @@ async fn thinking_e4b_uses_only_selected_specialist_results() {
     for id in ["A", "B", "C"] {
         state.objectives.push(FocusObjective {
             id: id.into(), title: format!("Objetivo {id}"),
-            summary: "Tem resultado".into(), status: "active".into(),
+            summary: "Tem resultado".into(), status: "active".into(), parent_iri: None,
         });
         state.links.insert(format!("test:{id}"), vec![id.into()]);
         state.links.insert(format!("test:request-{id}"), vec![id.into()]);

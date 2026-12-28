@@ -12,13 +12,8 @@ use tauri::State;
 
 const PROPERTY: &str = "foundation:conversationFocusState";
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct FocusObjective {
-    pub id: String,
-    pub title: String,
-    pub summary: String,
-    pub status: String,
-}
+pub use super::focus_identity::FocusObjective;
+use super::focus_identity::{create_objective, new_objective, read_objective, update_objective};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +46,10 @@ pub struct FocusState {
     pub task_status: BTreeMap<String, String>,
     #[serde(default)]
     pub task_receipts: BTreeMap<String, (String, String)>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    quarantined_messages: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    quarantined_tasks: BTreeSet<String>,
 }
 
 pub(super) fn contains_name(text: &str, name: &str) -> bool {
@@ -91,6 +90,14 @@ fn normalize_ids(ids: &[String]) -> Vec<String> {
 }
 
 impl FocusState {
+    pub(super) fn has_objective_context(&self) -> bool {
+        !self.objectives.is_empty() || !self.quarantined_messages.is_empty()
+    }
+
+    pub(crate) fn is_quarantined(&self, message: &str) -> bool {
+        self.quarantined_messages.contains(message)
+    }
+
     pub fn validate_ids(&self, ids: &[String]) -> Result<Vec<String>, String> {
         let ids = normalize_ids(ids);
         for id in &ids {
@@ -153,12 +160,7 @@ impl FocusState {
         }) {
             return (vec![existing.id.clone()], None);
         }
-        let objective = FocusObjective {
-            id: uuid::Uuid::new_v4().to_string(),
-            title,
-            summary,
-            status: "active".into(),
-        };
+        let objective = new_objective(title, summary);
         (vec![objective.id.clone()], Some(objective))
     }
 
@@ -183,8 +185,8 @@ impl FocusState {
                         *counts.entry(status).or_default() += 1;
                     }
                 }
-                serde_json::json!({"id": objective.id, "title": objective.title,
-                "summary": objective.summary, "status": objective.status, "tasks": counts})
+                serde_json::json!({"iri": objective.id, "title": objective.title,
+                "summary": objective.summary, "status": objective.status, "parentObjectiveIri": objective.parent_iri, "tasks": counts})
             })
             .collect();
         serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into())
@@ -218,6 +220,9 @@ pub fn select_history<'a>(
         .iter()
         .enumerate()
         .filter_map(|(index, message)| {
+            if state.is_quarantined(&message.iri) {
+                return None;
+            }
             let standalone = ids.is_empty()
                 && current.is_some_and(|start| index >= start)
                 && (state.links.get(&message.iri).is_some_and(Vec::is_empty)
@@ -231,23 +236,96 @@ pub fn select_history<'a>(
         .collect()
 }
 
+fn stored_focus(conn: &Connection, conversation: &str) -> Result<Option<serde_json::Value>, String> {
+    crate::owl::get_literal_property(conn, conversation, PROPERTY)
+        .map_err(|error| error.to_string())?
+        .filter(|value| !value.is_empty())
+        .map(|value| serde_json::from_str(&value)
+            .map_err(|error| format!("Invalid conversation focus state: {error}")))
+        .transpose()
+}
+
+fn project_focus(conn: &Connection, mut state: FocusState) -> Result<(FocusState, bool), String> {
+    let mut canonical = Vec::new();
+    let mut raw_ids = BTreeSet::new();
+    for objective in &state.objectives {
+        if !raw_ids.insert(objective.id.clone()) {
+            continue;
+        }
+        if let Some(current) = read_objective(conn, &objective.id)? {
+            canonical.push(current);
+        }
+    }
+
+    let known: BTreeSet<_> = canonical.iter().map(|objective| objective.id.as_str()).collect();
+    let active: BTreeSet<_> = canonical.iter().filter(|objective| objective.status == "active")
+        .map(|objective| objective.id.as_str()).collect();
+    let mut unresolved = state.objectives.len() != canonical.len();
+    // An unresolved side of a shared item cannot be dropped without disclosing its content.
+    state.links.retain(|message, ids| {
+        let valid = ids.iter().all(|id| known.contains(id.as_str()));
+        if !valid {
+            state.quarantined_messages.insert(message.clone());
+            unresolved = true;
+        }
+        valid
+    });
+    state.task_origins.retain(|task, ids| {
+        let valid = !ids.is_empty() && ids.iter().all(|id| known.contains(id.as_str()));
+        if !valid {
+            state.quarantined_tasks.insert(task.clone());
+            unresolved = true;
+        }
+        valid
+    });
+    for ids in state.links.values_mut().chain(state.task_origins.values_mut()) {
+        *ids = normalize_ids(ids);
+    }
+    unresolved |= state.last_focus.iter().any(|id| !known.contains(id.as_str()));
+    state.last_focus.retain(|id| active.contains(id.as_str()));
+    state.last_focus = normalize_ids(&state.last_focus);
+    state.objectives = canonical;
+    Ok((state, unresolved))
+}
+
 pub fn load(conn: &Connection, conversation: &str) -> Result<FocusState, String> {
     if !crate::core_ontology::conversation::is_active_conversation(conn, conversation) {
         return Err("Conversation is unavailable".into());
     }
-    match crate::owl::get_literal_property(conn, conversation, PROPERTY) {
-        Ok(Some(value)) if !value.is_empty() => serde_json::from_str(&value)
-            .map_err(|e| format!("Invalid conversation focus state: {e}")),
-        Ok(_) => Ok(FocusState::default()),
-        Err(e) => Err(e.to_string()),
-    }
+    let state = match stored_focus(conn, conversation)? {
+        Some(value) => serde_json::from_value(value).map_err(|error| error.to_string())?,
+        None => FocusState::default(),
+    };
+    project_focus(conn, state).map(|(state, _)| state)
 }
 
 pub(crate) fn save(conn: &mut Connection, conversation: &str, state: &FocusState) -> Result<(), String> {
-    let value = serde_json::to_string(state).map_err(|e| e.to_string())?;
-    Individual::clear_property(conn, conversation, PROPERTY, "ai").map_err(|e| e.to_string())?;
+    let mut historical = Vec::new();
+    if let Some(mut previous) = stored_focus(conn, conversation)? {
+        if let Some(serde_json::Value::Array(snapshots)) =
+            previous.as_object_mut().and_then(|fields| fields.remove("historicalFocus"))
+        {
+            historical = snapshots;
+        }
+        let before: FocusState = serde_json::from_value(previous.clone()).map_err(|error| error.to_string())?;
+        if project_focus(conn, before)?.1 {
+            historical.push(previous);
+        }
+    }
+    let (canonical, unresolved) = project_focus(conn, state.clone())?;
+    if unresolved {
+        return Err("Cannot save a conversation selection containing an unresolved Objective.".into());
+    }
+    let mut value = serde_json::to_value(&canonical).map_err(|error| error.to_string())?;
+    value["schemaVersion"] = serde_json::json!(2);
+    value["objectives"] = serde_json::json!(canonical.objectives.iter()
+        .map(|o| serde_json::json!({"id": o.id})).collect::<Vec<_>>());
+    if !historical.is_empty() {
+        value["historicalFocus"] = serde_json::Value::Array(historical);
+    }
+    let value = serde_json::to_string(&value).map_err(|error| error.to_string())?;
     Individual::new(conversation)
-        .add_property(
+        .replace_property_literals(
             conn,
             PROPERTY,
             vec![Object::Literal {
@@ -257,7 +335,7 @@ pub(crate) fn save(conn: &mut Connection, conversation: &str, state: &FocusState
             }],
             "ai",
         )
-        .map_err(|e| e.to_string())
+        .map_err(|error| error.to_string())
 }
 
 // Retag an entire tool exchange. A call and its result cannot be split across contexts.
@@ -337,48 +415,24 @@ fn update(
         let mut state = load(conn, conversation)?;
         match action {
             "create" => {
-                let title = title
-                    .filter(|v| !v.trim().is_empty())
-                    .ok_or("Title is required")?;
-                let id = objective_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                if state.objectives.iter().any(|o| o.id == id) {
-                    return Err("Objective already exists".into());
+                let objective = if let Some(id) = objective_id {
+                    read_objective(conn, &id)?.ok_or("Use the IRI of an existing Objective.")?
+                } else {
+                    let title = title.filter(|v| !v.trim().is_empty()).ok_or("Title is required")?;
+                    let draft = new_objective(title, summary.unwrap_or_default());
+                    create_objective(conn, &draft)?
+                };
+                if !state.objectives.iter().any(|o| o.id == objective.id) {
+                    state.objectives.push(objective);
                 }
-                state.objectives.push(FocusObjective {
-                    id,
-                    title,
-                    summary: summary.unwrap_or_default(),
-                    status: "active".into(),
-                });
             }
             "update" | "pause" | "resume" | "complete" | "abandon" => {
                 let id = objective_id.ok_or("Objective is required")?;
-                let o = state
-                    .objectives
-                    .iter_mut()
-                    .find(|o| o.id == id)
+                let objective = state.objectives.iter_mut().find(|o| o.id == id)
                     .ok_or("Unknown objective")?;
-                if action == "update" {
-                    if let Some(t) = title {
-                        if t.trim().is_empty() {
-                            return Err("Title is empty".into());
-                        }
-                        o.title = t;
-                    }
-                    if let Some(s) = summary {
-                        o.summary = s;
-                    }
-                } else {
-                    o.status = match action {
-                        "pause" => "paused",
-                        "resume" => "active",
-                        "complete" => "completed",
-                        _ => "abandoned",
-                    }
-                    .into();
-                    if o.status != "active" {
-                        state.last_focus.retain(|v| v != &id);
-                    }
+                *objective = update_objective(conn, &id, action, title.as_deref(), summary.as_deref())?;
+                if objective.status != "active" {
+                    state.last_focus.retain(|selected| selected != &id);
                 }
             }
             "retag" => {
@@ -393,6 +447,7 @@ fn update(
                 }
                 let ids = state.validate_ids(&objective_ids.unwrap_or_default())?;
                 for paired in paired_messages(conn, conversation, &message)? {
+                    state.quarantined_messages.remove(&paired);
                     state.links.insert(paired, ids.clone());
                 }
             }
@@ -428,7 +483,9 @@ pub async fn bind_task_origin(
                 let Some(ids) = state.links.get(&message).cloned() else {
                     return Ok(());
                 };
-                state.task_origins.insert(task, ids);
+                if !ids.is_empty() && !state.quarantined_tasks.contains(&task) {
+                    state.task_origins.entry(task).or_insert(ids);
+                }
                 save(conn, &conversation, &state)
             })
             .map(|()| String::new())
@@ -465,7 +522,7 @@ pub fn receipt_exists(
     }
 }
 
-/// Record the message and its original focus atomically. An orphan gets no focus.
+/// Record the message and its original selection atomically. Keep orphan receipts out of generation history.
 pub fn record_receipt(
     conn: &mut Connection,
     conversation: &str,
@@ -485,8 +542,11 @@ pub fn record_receipt(
             state.task_status.insert(task.to_owned(), status.to_owned());
         }
     }
-    let ids = state.task_origins.get(task).cloned().unwrap_or_default();
-    state.links.insert(message.to_owned(), ids);
+    if let Some(ids) = state.task_origins.get(task) {
+        state.links.insert(message.to_owned(), ids.clone());
+    } else {
+        state.quarantined_messages.insert(message.to_owned());
+    }
     state.task_receipts.insert(
         receipt_key(task, run),
         (message.to_owned(), digest.to_owned()),
@@ -511,19 +571,28 @@ pub(super) fn store_message_link(
     if !belongs {
         return Err("Message does not belong to this conversation".into());
     }
+    if state.is_quarantined(message) {
+        return Err("Retag the historical message with a verified Objective before continuing.".into());
+    }
     if let Some(objective) = new_objective {
+        if !ids.contains(&objective.id) {
+            return Err("The new Objective must belong to this message selection.".into());
+        }
         if !state.objectives.iter().any(|o| o.id == objective.id) {
-            state.objectives.push(objective);
+            state.objectives.push(create_objective(conn, &objective)?);
         }
     }
     let ids = normalize_ids(ids);
-    if ids
-        .iter()
-        .any(|id| !state.objectives.iter().any(|o| &o.id == id))
-    {
-        return Err("Unknown objective".into());
+    for id in &ids {
+        if state.objectives.iter().any(|objective| &objective.id == id) {
+            continue;
+        }
+        let objective = read_objective(conn, id)?
+            .filter(|objective| objective.status == "active")
+            .ok_or("Use the IRI of an active Objective.")?;
+        state.objectives.push(objective);
     }
-    if state.objectives.is_empty() && ids.is_empty() {
+    if !state.has_objective_context() && ids.is_empty() {
         return Ok(());
     }
     state.links.insert(message.to_owned(), ids.clone());
@@ -595,6 +664,25 @@ pub async fn chat__focus_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn seed_objective_schema(conn: &mut Connection) {
+        let mut triples = vec![
+            crate::owl::Triple::new("foundation:Objective", "rdf:type", Object::Iri("owl:Class".into())),
+            crate::owl::Triple::new("foundation:Status", "rdf:type", Object::Iri("owl:Class".into())),
+            crate::owl::Triple::new("foundation:hasStatus", "rdf:type", Object::Iri("owl:ObjectProperty".into())),
+            crate::owl::Triple::new("foundation:hasStatus", "rdfs:domain", Object::Iri("foundation:Objective".into())),
+            crate::owl::Triple::new("foundation:hasStatus", "rdfs:range", Object::Iri("foundation:Status".into())),
+        ];
+        for id in ["foundation:InProgress", "foundation:Pending"] {
+            triples.push(crate::owl::Triple::new(id, "rdf:type", Object::Iri("foundation:Status".into())));
+            triples.push(crate::owl::Triple::new("foundation:Objective", "foundation:allowedStatus", Object::Iri(id.into())));
+        }
+        crate::owl::assert_raw_triples(conn, &triples, "test").unwrap();
+    }
+
+    fn owl_objective_exists(conn: &Connection, iri: &str) -> bool {
+        crate::owl::is_instance_of(conn, iri, "foundation:Objective")
+    }
+
     fn state() -> FocusState {
         FocusState {
             objectives: ["A", "B", "C"]
@@ -604,6 +692,7 @@ mod tests {
                     title: format!("Topic {id}"),
                     summary: format!("State {id}"),
                     status: "active".into(),
+                    parent_iri: None,
                 })
                 .collect(),
             links: BTreeMap::from([
@@ -616,6 +705,8 @@ mod tests {
             delegation_origins: BTreeMap::new(),
             task_status: BTreeMap::new(),
             task_receipts: BTreeMap::new(),
+            quarantined_messages: BTreeSet::new(),
+            quarantined_tasks: BTreeSet::new(),
         }
     }
     #[test]
@@ -719,7 +810,13 @@ mod tests {
         )
         .unwrap();
         let previous = state();
-        save(&mut conn, "test:conv", &previous).unwrap();
+        Individual::new("test:conv").add_property(
+            &mut conn, PROPERTY, vec![Object::Literal {
+                value: serde_json::to_string(&previous).unwrap(),
+                datatype: Some("xsd:string".into()), language: None,
+            }], "test",
+        ).unwrap();
+        seed_objective_schema(&mut conn);
         let prompt = "Mudando de assunto… revisar o Kanban do projeto.";
         let (ids, new) = previous.plan_user_focus(prompt, None).unwrap();
         assert_eq!(new.as_ref().unwrap().title, "revisar o Kanban do projeto.");
@@ -736,8 +833,11 @@ mod tests {
         .unwrap();
 
         let restored = load(&conn, "test:conv").unwrap();
-        assert_eq!(restored.objectives.len(), previous.objectives.len() + 1);
-        assert_eq!(&restored.objectives[..previous.objectives.len()], previous.objectives);
+        assert_eq!(restored.objectives.len(), 1);
+        assert!(restored.is_quarantined("shared"));
+        assert!(owl_objective_exists(&conn, &ids[0]));
+        let archive = stored_focus(&conn, "test:conv").unwrap().unwrap();
+        assert_eq!(archive["historicalFocus"], serde_json::json!([previous]));
         assert_eq!(restored.links["test:user"], ids);
         assert_eq!(restored.links["test:assistant"], ids);
         assert_eq!(restored.last_focus, ids);
@@ -782,11 +882,12 @@ mod tests {
             "test",
         )
         .unwrap();
+        seed_objective_schema(&mut conn);
         let s = update(
             &mut conn,
             "test:conv",
             "create",
-            Some("A".into()),
+            None,
             Some("Topic".into()),
             None,
             None,
@@ -794,6 +895,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(load(&conn, "test:conv").unwrap(), s);
+        let canonical = s.objectives[0].id.clone();
         let s = update(
             &mut conn,
             "test:conv",
@@ -802,10 +904,10 @@ mod tests {
             None,
             None,
             Some("test:message".into()),
-            Some(vec!["A".into()]),
+            Some(vec![canonical.clone()]),
         )
         .unwrap();
-        assert_eq!(s.links["test:message"], ["A"]);
+        assert_eq!(s.links["test:message"], [canonical.clone()]);
         assert!(update(
             &mut conn,
             "test:other",
@@ -814,7 +916,7 @@ mod tests {
             None,
             None,
             Some("test:message".into()),
-            Some(vec!["A".into()])
+            Some(vec![canonical.clone()])
         )
         .is_err());
         assert_eq!(load(&conn, "test:conv").unwrap(), s);
@@ -844,9 +946,16 @@ mod tests {
             "test",
         )
         .unwrap();
-        let mut s = state();
-        s.objectives[0].status = "paused".into();
-        s.task_origins.insert("test:task".into(), vec!["A".into()]);
+        seed_objective_schema(&mut conn);
+        let a = new_objective("Original objective".into(), "".into());
+        let b = new_objective("Current objective".into(), "".into());
+        create_objective(&mut conn, &a).unwrap();
+        create_objective(&mut conn, &b).unwrap();
+        let paused = update_objective(&mut conn, &a.id, "pause", None, None).unwrap();
+        let mut s = FocusState::default();
+        s.objectives = vec![paused, b.clone()];
+        s.last_focus = vec![b.id.clone()];
+        s.task_origins.insert("test:task".into(), vec![a.id.clone()]);
         save(&mut conn, "test:conv", &s).unwrap();
         assert!(!receipt_exists(&conn, "test:conv", "test:task", 42, "digest").unwrap());
         crate::owl::with_transaction(&mut conn, |conn| {
@@ -854,13 +963,13 @@ mod tests {
         })
         .unwrap();
         let s = load(&conn, "test:conv").unwrap();
-        assert_eq!(s.links["test:result"], ["A"]);
-        assert_eq!(s.last_focus, ["B"]);
+        assert_eq!(s.links["test:result"], [a.id.clone()]);
+        assert_eq!(s.last_focus, [b.id.clone()]);
         assert_eq!(s.objectives[0].status, "paused");
         record_receipt(&mut conn, "test:conv", "test:task", 41, "failure",
             "test:old-result", Some("foundation:Rejected")).unwrap();
         let s = load(&conn, "test:conv").unwrap();
-        assert_eq!(s.links["test:old-result"], ["A"]);
+        assert_eq!(s.links["test:old-result"], [a.id.clone()]);
         assert_eq!(s.task_status["test:task"], "foundation:Completed");
         assert!(receipt_exists(&conn, "test:conv", "test:task", 42, "digest").unwrap());
         assert!(receipt_exists(&conn, "test:conv", "test:task", 42, "different").is_err());
@@ -874,7 +983,9 @@ mod tests {
             Some("foundation:Rejected"),
         )
         .unwrap();
-        assert!(load(&conn, "test:conv").unwrap().links["test:orphan"].is_empty());
+        let state = load(&conn, "test:conv").unwrap();
+        assert!(state.is_quarantined("test:orphan"));
+        assert!(!state.links.contains_key("test:orphan"));
     }
 
     #[test]
@@ -898,6 +1009,7 @@ mod widget_focus_regression {
             title: "Project".into(),
             summary: "Assunto anterior".into(),
             status: "active".into(),
+            parent_iri: None,
         });
         state.last_focus = vec!["A".into()];
         let (ids, new) = state.plan_user_focus(

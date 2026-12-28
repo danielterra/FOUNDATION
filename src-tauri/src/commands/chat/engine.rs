@@ -225,7 +225,8 @@ pub async fn run_conversation_loop(
             .or_else(|| cached_history.iter().rev().find(|m| !is_task_receipt(m, &focus_state))
                 .and_then(|m| focus_state.links.get(&m.iri).cloned()))
             .unwrap_or_else(|| focus_state.last_focus.clone());
-        let scoped = !focus_state.objectives.is_empty() || !selected_focus.is_empty()
+        let selected_focus = focus_state.validate_ids(&selected_focus).unwrap_or_default();
+        let scoped = focus_state.has_objective_context() || !selected_focus.is_empty()
             || first_turn_ctx.as_ref().is_some_and(|ctx| ctx.focus_ids.is_some());
         let mut history: Vec<_> = if scoped {
             super::focus::select_history(&cached_history, &focus_state, &selected_focus)

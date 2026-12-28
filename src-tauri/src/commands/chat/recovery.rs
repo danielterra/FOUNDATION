@@ -112,7 +112,7 @@ fn build_recovery_first_turn_ctx(
     // @ac foundation:AcceptanceCriterion_1798410424410
     // A scoped turn must not retrieve the global subconscious context.
     if super::focus::load(conn, conversation_id).ok()
-        .is_some_and(|state| !state.objectives.is_empty()) {
+        .is_some_and(|state| state.has_objective_context()) {
         return None;
     }
     let last_user_msg = latest_human_message(conn, conversation_id).ok()??;
@@ -299,22 +299,18 @@ fn plan_replay(
         }
     } else {
         plan.delegation = None;
-        if plan.focus_ids.is_empty() && selected.is_none() && !text.trim().is_empty() {
-            (plan.focus_ids, plan.new_objective) = state.plan_work_focus(&text);
+        // A retry that already has a task can reuse its receipt. It must not
+        // create a new Objective or replace the task's original associations.
+        if plan.new_objective.is_some() {
+            plan.focus_ids.clear();
+            plan.new_objective = None;
         }
         Some(format!("Tarefa já encaminhada para este pedido: {}. Reutilizei o encaminhamento.",
             tasks.iter().map(|task| format!("`{task}`")).collect::<Vec<_>>().join(", ")))
     };
-    let scoped = !state.objectives.is_empty() || selected.is_some() || plan.new_objective.is_some();
+    let scoped = state.has_objective_context() || selected.is_some() || plan.new_objective.is_some();
     crate::owl::with_transaction(conn, |conn| {
         focus::store_message_link(conn, conversation, &user, &plan.focus_ids, true, plan.new_objective)?;
-        if !tasks.is_empty() {
-            let mut state = focus::load(conn, conversation)?;
-            for task in &tasks {
-                state.task_origins.insert(task.clone(), plan.focus_ids.clone());
-            }
-            focus::save(conn, conversation, &state)?;
-        }
         Ok::<(), String>(())
     })?;
 
@@ -662,9 +658,9 @@ mod tests {
                 value: "Analise o orçamento do outro projeto.".into(),
                 datatype: Some("xsd:string".into()), language: None,
             })], "test").unwrap();
-        let edit = ReplayOptions { editing: true, thinking: true, focus_ids: Some(vec!["kanban".into()]) };
+        let edit = ReplayOptions { editing: true, thinking: true, focus_ids: Some(vec!["test:objective".into()]) };
         let edited = plan_replay(&mut conn, "test:conversation", "test:nova", true, &edit).unwrap();
-        assert_eq!(edited.focus_ids, Some(vec!["kanban".into()]));
+        assert_eq!(edited.focus_ids, Some(vec!["test:objective".into()]));
         assert!(edited.routed_delegation.is_none());
         assert!(edited.confirmed_delegation.unwrap().contains("precisa ser confirmado"));
         assert_eq!(super::super::focus::load(&conn, "test:conversation").unwrap().task_origins[task], focus);

@@ -1,6 +1,6 @@
 use super::{batch, individual, ToolResult};
 use crate::ai::providers::ToolDefinition;
-use crate::commands::chat::focus;
+use crate::commands::chat::{focus, focus_identity::primary_objective};
 use crate::owl::{get_iri_property, is_instance_of, Connection};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -16,7 +16,7 @@ pub(crate) fn definition() -> ToolDefinition {
             "type": "object",
             "properties": {
                 "agent_iri": {"type": "string", "description": "IRI or unique exact label of the selected active SoftwareAgent."},
-                "objective_iri": {"type": ["string", "null"], "description": "Full IRI of an existing foundation:Objective. When you only have a chat focus UUID, omit this field or use null."},
+                "objective_iri": {"type": ["string", "null"], "description": "IRI of an Objective in the turn selection. Omit only when exactly one Objective is selected."},
                 "instruction": {"type": "string", "description": "Complete requirements, target and constraints for the specialist."},
                 "expected_result": {"type": "string", "description": "Observable deliverable and acceptance conditions."}
             },
@@ -123,49 +123,36 @@ pub(crate) fn create(
             }
             let agent = resolve_specialist(conn, request.agent_iri.trim(), &sender)?;
             let origin = focus::DelegationOrigin::load(conn, user_message)?;
-            let ids = state.links.get(assistant_message)
-                .or_else(|| state.links.get(user_message)).cloned().unwrap_or_default();
-            let identity = json!([
-                user_message,
-                agent,
-                request.objective_iri,
-                instruction,
-                expected
-            ]);
-            let key = hex::encode(Sha256::digest(identity.to_string().as_bytes()));
-            if let Some(task) = state.delegation_requests.get(&key).cloned() {
-                if state.delegation_origins.get(&task) != Some(&origin)
-                    || state.task_origins.get(&task) != Some(&ids)
-                {
-                    state.delegation_origins.insert(task.clone(), origin);
-                    state.task_origins.insert(task.clone(), ids);
-                    focus::save(conn, conversation, &state)?;
-                }
-                return Ok(json!({"iri":task,"reused":true}));
+            let ids = state.validate_ids(state.links.get(user_message).map(Vec::as_slice).unwrap_or_default())?;
+            let objective = primary_objective(&ids, request.objective_iri.as_deref())?.to_owned();
+            if !is_instance_of(conn, &objective, "foundation:Objective") {
+                return Err("The selected Objective is no longer available.".into());
             }
-            let title: String = expected
-                .lines()
-                .next()
-                .unwrap_or(expected)
-                .chars()
-                .take(96)
-                .collect();
-            let objective = if let Some(iri) = &request.objective_iri {
-                if !is_instance_of(conn, iri, "foundation:Objective") {
-                    return Err("Use an existing ontology Objective IRI or null.".into());
-                }
-                iri.clone()
-            } else {
-                asserted_iri(individual::assert_individual_one(
-                    conn,
-                    &json!({
-                        "class_iri":"foundation:Objective","label":title,"comment":expected,
-                        "properties":[
-                            {"property_iri":"foundation:hasStatus","values":["foundation:InProgress"]},
-                        ],
-                    }),
-                ))?
+            let key_for = |objective: Option<&str>| {
+                let identity = json!([user_message, agent, objective, instruction, expected]);
+                hex::encode(Sha256::digest(identity.to_string().as_bytes()))
             };
+            // Legacy requests hashed null for implicit selection. Check the old
+            // key before creating a task, without relinking any historical task.
+            let key = key_for(Some(&objective));
+            let legacy_key = key_for(None);
+            if let Some(task) = state.delegation_requests.get(&key)
+                .or_else(|| state.delegation_requests.get(&legacy_key)).cloned()
+            {
+                let previous = get_iri_property(conn, &task, "foundation:taskObjective")
+                    .map_err(|error| error.to_string())?;
+                let task_conversation = get_iri_property(conn, &task, "foundation:delegatedFromConversation")
+                    .map_err(|error| error.to_string())?;
+                if previous.as_deref() != Some(objective.as_str())
+                    || task_conversation.as_deref() != Some(conversation)
+                    || state.task_origins.get(&task) != Some(&ids)
+                    || state.delegation_origins.get(&task).is_some_and(|previous| previous != &origin)
+                {
+                    return Err("This request has a prior task with a different Objective selection or origin. Review the existing task before delegating again.".into());
+                }
+                return Ok(json!({"iri":task,"objective_iri":objective,"reused":true}));
+            }
+            let title: String = expected.lines().next().unwrap_or(expected).chars().take(96).collect();
             let task = asserted_iri(individual::assert_individual_one(
                 conn,
                 &json!({
@@ -329,13 +316,14 @@ pub(crate) fn fixture() -> Connection {
     ).unwrap();
     let mut state = focus::FocusState::default();
     state.objectives.push(focus::FocusObjective {
-        id: "kanban".into(),
+        id: "test:objective".into(),
         title: "Synthetic focus".into(),
         summary: String::new(),
         status: "active".into(),
+        parent_iri: None,
     });
     for message in ["test:assistant", "test:user"] {
-        state.links.insert(message.into(), vec!["kanban".into()]);
+        state.links.insert(message.into(), vec!["test:objective".into()]);
     }
     focus::save(&mut conn, "test:conversation", &state).unwrap();
     conn
@@ -390,7 +378,7 @@ mod tests {
         assert_eq!(again["results"][0]["iri"], task);
         assert_eq!(again["results"][0]["reused"], true);
         let mut unrelated = focus::load(&conn, "test:conversation").unwrap();
-        unrelated.last_focus = vec!["unrelated".into()];
+        unrelated.last_focus.clear();
         focus::save(&mut conn, "test:conversation", &unrelated).unwrap();
         focus::record_receipt(
             &mut conn,
@@ -401,8 +389,8 @@ mod tests {
             "test:result", None)
         .unwrap();
         let state = focus::load(&conn, "test:conversation").unwrap();
-        assert_eq!(state.task_origins[task], ["kanban"]);
-        assert_eq!(state.links["test:result"], ["kanban"]);
+        assert_eq!(state.task_origins[task], ["test:objective"]);
+        assert_eq!(state.links["test:result"], ["test:objective"]);
     }
 
     #[test]

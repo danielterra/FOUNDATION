@@ -129,7 +129,7 @@ mod tests {
         .unwrap();
         assert_eq!(first, serde_json::to_string(&message_view(&req.messages)).unwrap());
         assert_eq!(scope, cache_scope(&req.messages).unwrap().1);
-        assert!(first.contains("selectedObjectiveIds"));
+        assert!(first.contains("selectedObjectiveIris"));
         assert!(first.contains("activeObjectives"));
     }
 
@@ -199,7 +199,7 @@ fn scope_digest(focus_ids: &[String], agent_id: &str, request: &GenerateRequest)
     let mut tools = request.tools.clone().unwrap_or_default();
     tools.sort_by(|a, b| a.name.cmp(&b.name));
     let hash = |bytes: Vec<u8>| hex::encode(Sha256::digest(bytes));
-    let policy = serde_json::to_vec(&(1u8, agent_id, &tools)).expect("serializable context policy");
+    let policy = serde_json::to_vec(&(2u8, agent_id, &tools)).expect("serializable context policy");
     let focus = serde_json::to_vec(&ids).expect("serializable focus");
     format!("{}:{}", hash(policy), hash(focus))
 }
@@ -269,7 +269,7 @@ pub(crate) fn prepare(
     let active = serde_json::from_str::<serde_json::Value>(index_text)
         .unwrap_or_else(|_| serde_json::Value::String(index_text.to_owned()));
     let index = serde_json::to_string(&serde_json::json!({
-        "selectedObjectiveIds": selected, "activeObjectives": active
+        "selectedObjectiveIris": selected, "activeObjectives": active
     }))
     .map_err(|e| e.to_string())?
     .replace('<', "\\u003c")
@@ -345,7 +345,7 @@ pub(crate) fn parity_fixture() -> GenerateRequest {
 pub(crate) fn assert_parity_payload(value: &impl serde::Serialize) {
     let text = serde_json::to_string(value).unwrap();
     assert_eq!(text.matches("[Current active objectives]").count(), 1);
-    for required in ["selectedObjectiveIds", "activeObjectives", "Compare A and B", "call-1", "fresh result"] {
+    for required in ["selectedObjectiveIris", "activeObjectives", "Compare A and B", "call-1", "fresh result"] {
         assert!(text.contains(required), "missing {required}");
     }
     assert!(!text.contains(SCOPE_REF));

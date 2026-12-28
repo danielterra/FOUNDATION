@@ -3,6 +3,7 @@ pub mod compaction;
 pub mod conversation;
 mod engine;
 pub(crate) mod focus;
+pub(crate) mod focus_identity;
 mod foundation_context;
 pub(crate) mod loop_tools;
 mod message_utils;
@@ -208,7 +209,7 @@ pub async fn chat__send_and_reply(
             let plan = delegation_routing::plan_turn(
                 conn, &agent, &text, focus_ids.as_deref(), allow_delegation, &state,
             )?;
-            let scoped = !state.objectives.is_empty() || focus_ids.is_some() || plan.new_objective.is_some();
+            let scoped = state.has_objective_context() || focus_ids.is_some() || plan.new_objective.is_some();
             Ok((scoped, plan.focus_ids, plan.new_objective, plan.delegation))
         }
     }).await?;

@@ -33,8 +33,27 @@ pub(super) fn plan_turn(
     allow_delegation: bool,
     focus: &FocusState,
 ) -> Result<TurnPlan, String> {
-    let (mut focus_ids, mut new_objective) = focus.plan_user_focus(text, explicit)?;
-    let delegation = if allow_delegation && focus_ids.len() <= 1 {
+    // A user can select a real Objective by IRI even if this conversation has
+    // never opened it before. Do not match a project or an unverified legacy ID.
+    let mut current = focus.clone();
+    let mut mentioned = Vec::new();
+    let tokens = text.split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, ':' | '_' | '-')));
+    let candidates = explicit.iter().flat_map(|ids| ids.iter().map(String::as_str))
+        .chain(tokens.filter(|token| token.starts_with("foundation:Objective_")));
+    for id in candidates {
+        if let Some(objective) = super::focus_identity::read_objective(conn, id)?
+            .filter(|objective| objective.status == "active")
+        {
+            if !current.objectives.iter().any(|current| current.id == objective.id) {
+                current.objectives.push(objective);
+            }
+            mentioned.push(id.to_owned());
+        }
+    }
+    let selection = explicit.or_else(|| (!mentioned.is_empty()).then_some(mentioned.as_slice()));
+    let (mut focus_ids, mut new_objective) = current.plan_user_focus(text, selection)?;
+
+    let mut delegation = if allow_delegation && focus_ids.len() <= 1 {
         match plan_widget(conn, agent, text)? {
             Some(call) => Some(call),
             None => plan_specialist(conn, agent, text)?,
@@ -47,7 +66,14 @@ pub(super) fn plan_turn(
     // Ordinary unmatched conversation remains standalone. Respect a manual
     // choice even when the user deliberately selected no objective.
     if delegation.is_some() && explicit.is_none() && focus_ids.is_empty() {
-        (focus_ids, new_objective) = focus.plan_work_focus(text);
+        (focus_ids, new_objective) = current.plan_work_focus(text);
+    }
+    if let Some(call) = &mut delegation {
+        if let [objective] = focus_ids.as_slice() {
+            call.input["objective_iri"] = serde_json::Value::String(objective.clone());
+        } else {
+            delegation = None;
+        }
     }
     Ok(TurnPlan {
         focus_ids,
@@ -455,6 +481,7 @@ mod tests {
             title: "Outro trabalho".into(),
             summary: "Uma análise separada".into(),
             status: "active".into(),
+            parent_iri: None,
         });
         let selected = vec!["second".into(), ids[0].clone()];
         let combined =

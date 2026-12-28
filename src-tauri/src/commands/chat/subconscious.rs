@@ -632,7 +632,7 @@ mod tests {
         let mut focus = FocusState::default();
         focus.objectives.push(FocusObjective {
             id: "A".into(), title: "Objetivo anterior".into(),
-            summary: "O plano está salvo".into(), status: "active".into(),
+            summary: "O plano está salvo".into(), status: "active".into(), parent_iri: None,
         });
         focus.last_focus = vec!["A".into()];
 
