@@ -1013,11 +1013,19 @@ fn format_tools_for_prompt(tools: &[ToolDefinition]) -> String {
 fn compact_tool_signature(tool: &ToolDefinition) -> String {
     let params = schema_params_signature(&tool.input_schema);
     let desc = tool.description.trim();
-    let desc = if desc.len() > TOOL_DESC_MAX_LEN {
-        &desc[..TOOL_DESC_MAX_LEN]
-    } else {
-        desc
-    };
+    if tool.name == "assert_individual" {
+        let example = crate::ai::functions::ASSERT_STATUS_EXAMPLE;
+        if let (Some((instructions, _)), Ok(mut input)) =
+            (desc.split_once(example), serde_json::from_str::<serde_json::Value>(example))
+        {
+            // Use the same example as other clients, serialized in Gemma's
+            // native tool syntax with the chat-only reason beside operations.
+            input["reason"] = serde_json::json!("Criar objetivo pendente");
+            return format!("- {}({}) — {}<|tool_call>call:assert_individual{}<tool_call|>",
+                tool.name, params, instructions, format_gemma_native_value(&input));
+        }
+    }
+    let desc = desc.char_indices().nth(TOOL_DESC_MAX_LEN).map_or(desc, |(end, _)| &desc[..end]);
     format!("- {}({}) — {}", tool.name, params, desc)
 }
 
@@ -1051,6 +1059,11 @@ fn schema_params_signature(schema: &serde_json::Value) -> String {
                     .is_some_and(|types| types.iter().any(|kind| kind.as_str() == Some("null")));
                 let suffix = if nullable { " | null" } else { "" };
                 format!("[{{{}}}]{}", schema_params_signature(items), suffix)
+            } else if let Some(items) = prop.pointer("/items/anyOf").and_then(serde_json::Value::as_array) {
+                let scalar_types = items.iter()
+                    .filter_map(|item| item.get("type").and_then(serde_json::Value::as_str))
+                    .collect::<Vec<_>>();
+                format!("array<{}>", scalar_types.join(" | "))
             } else if let Some(types) = types.and_then(serde_json::Value::as_array) {
                 types
                     .iter()

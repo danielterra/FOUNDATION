@@ -1,5 +1,7 @@
 use super::{Parameter, ToolTemplate};
 
+pub(crate) const ASSERT_STATUS_EXAMPLE: &str = r#"{"operations":[{"class_iri":"foundation:Objective","label":"Plan QA","properties":[{"property_iri":"foundation:hasStatus","values":["foundation:Pending"]}]}]}"#;
+
 pub fn get_tool_definitions() -> Vec<crate::ai::providers::ToolDefinition> {
     get_available_tools()
         .into_iter()
@@ -239,7 +241,7 @@ Example — find all active Tasks whose due date is before this Project's deadli
         ToolTemplate {
             name: "assert_individual".to_string(),
             array_mode: true,
-            description: "Create a new individual (instance) of a class. Provide initial property values as objects with property_iri and a values array; values may be strings, numbers, or booleans. The individual is persisted through the ontology write pipeline.".to_string(),
+            description: format!("Create an instance. Check describe_class.requiredFields and allowedStatuses. When required, include foundation:hasStatus in properties with one allowed status IRI. Put the IRI directly in the flat values array. Example only for an Objective that should be Pending: {ASSERT_STATUS_EXAMPLE}"),
             parameters: vec![
                 Parameter {
                     name: "class_iri".to_string(),
@@ -272,7 +274,7 @@ Example — find all active Tasks whose due date is before this Project's deadli
                 Parameter {
                     name: "properties".to_string(),
                     param_type: "array".to_string(),
-                    description: "Initial property values. Each entry must be {property_iri: string, values: array}. Values may be strings, numbers, or booleans. foundation:hasStatus is validated.".to_string(),
+                    description: r#"Initial values, one {property_iri, values} entry per property. Include all requiredFields in the create operation. If the class requires foundation:hasStatus, put exactly one IRI from its allowedStatuses directly in the flat values array. For example, for an Objective that should start Pending: {"property_iri":"foundation:hasStatus","values":["foundation:Pending"]}. Omit status if the class does not require it and none was requested."#.to_string(),
                     required: false,
                     schema: Some(serde_json::json!({
                         "type": "array",
@@ -286,7 +288,8 @@ Example — find all active Tasks whose due date is before this Project's deadli
                                         "anyOf": [
                                             { "type": "string" },
                                             { "type": "number" },
-                                            { "type": "boolean" }
+                                            { "type": "boolean" },
+                                            { "type": "null" }
                                         ]
                                     }
                                 }

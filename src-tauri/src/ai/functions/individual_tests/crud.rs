@@ -1320,3 +1320,59 @@ fn bulk_retract_preserves_protected_external_owner() {
     assert!(result.error.unwrap().contains("protected"));
     assert!(Individual::get(&conn, "test:target").unwrap().is_some());
 }
+
+
+#[test]
+fn assert_individual_explains_required_status_before_any_write() {
+    let mut conn = crate::ai::functions::delegation::fixture();
+    let before = crate::owl::current_snapshot_tx(&conn).unwrap();
+    let operation = serde_json::json!({
+        "class_iri": "foundation:Objective",
+        "label": "Synthetic missing status",
+    });
+    let rejected = assert_individual_one(&mut conn, &operation);
+    assert!(!rejected.success);
+    let error = rejected.error.unwrap();
+    assert!(error.contains("foundation:hasStatus"), "{error}");
+    assert!(error.contains("foundation:InProgress") && error.contains("allowedStatuses"), "{error}");
+    assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), before);
+}
+
+
+#[test]
+fn assert_individual_preserves_conditional_status_and_batch_atomicity() {
+    let mut conn = crate::ai::functions::delegation::fixture();
+    let valid = serde_json::json!({
+        "class_iri": "foundation:Objective", "label": "Synthetic valid objective",
+        "properties": [{"property_iri": "foundation:hasStatus", "values": ["foundation:InProgress"]}],
+    });
+    let mut invalid = valid.clone();
+    invalid["properties"][0]["values"] = serde_json::json!(["foundation:Status_1773183515321"]);
+    let before = crate::owl::current_snapshot_tx(&conn).unwrap();
+    let rejected = assert_individual_one(&mut conn, &invalid);
+    assert!(!rejected.success);
+    assert!(rejected.error.unwrap().contains("foundation:InProgress"));
+    assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), before);
+
+    let mut missing = valid.clone();
+    missing["properties"][0]["values"] = serde_json::json!([null]);
+    let rejected = assert_individual(&mut conn, &serde_json::json!([valid.clone(), missing]), None);
+    assert!(!rejected.success);
+    assert!(rejected.error.unwrap().contains("Operation 1 failed"));
+    assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), before);
+
+    let created = assert_individual(&mut conn, &serde_json::json!([valid]), None);
+    assert!(created.success, "{:?}", created.error);
+    let body = created.result.unwrap();
+    let iri = body["results"][0]["iri"].as_str().unwrap();
+    assert_eq!(crate::owl::get_iri_property(&conn, iri, "foundation:hasStatus").unwrap().as_deref(),
+        Some("foundation:InProgress"));
+
+    let optional = assert_individual_one(&mut conn, &serde_json::json!({
+        "class_iri": "owl:Thing", "label": "Synthetic status optional", "icon": ICON_URL,
+    }));
+    assert!(optional.success, "{:?}", optional.error);
+    let body = optional.result.unwrap();
+    let iri = body["iri"].as_str().unwrap();
+    assert_eq!(crate::owl::get_iri_property(&conn, iri, "foundation:hasStatus").unwrap(), None);
+}

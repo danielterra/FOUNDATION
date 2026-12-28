@@ -271,8 +271,8 @@ fn to_mcp_tool(f: crate::ai::functions::ToolTemplate) -> Value {
     let mut required = Vec::new();
 
     for param in f.parameters {
-        // Keep existing MCP schemas unchanged. The bulk tool requires typed lists.
-        let mut schema = if f.name == "retract_individuals_bulk" {
+        // Expose the same nested arguments for tools with a typed batch contract.
+        let mut schema = if matches!(f.name.as_str(), "retract_individuals_bulk" | "assert_individual") {
             param.schema.unwrap_or_else(|| json!({ "type": param.param_type }))
         } else {
             json!({ "type": param.param_type })
@@ -319,6 +319,22 @@ fn to_mcp_tool(f: crate::ai::functions::ToolTemplate) -> Value {
 
 #[cfg(test)]
 mod bulk_retract_schema_tests {
+    #[test]
+    fn mcp_assert_contract_explains_conditional_status_and_exposes_property_entries() {
+        let template = crate::ai::functions::get_available_tools().into_iter()
+            .find(|tool| tool.name == "assert_individual").unwrap();
+        let provider = template.to_tool_definition();
+        let mcp = super::to_mcp_tool(template);
+        assert_eq!(mcp["description"], provider.description);
+        assert_eq!(mcp["inputSchema"], provider.input_schema);
+        let operation = &mcp["inputSchema"]["properties"]["operations"]["items"];
+        assert_eq!(operation["required"], serde_json::json!(["class_iri", "label"]));
+        let properties = &operation["properties"]["properties"];
+        assert_eq!(properties["items"]["required"], serde_json::json!(["property_iri", "values"]));
+        let description = properties["description"].as_str().unwrap();
+        assert!(description.contains("Objective") && description.contains("foundation:Pending"));
+    }
+
     #[test]
     fn mcp_requires_explicit_class_and_individual_lists() {
         let tool = crate::ai::functions::get_available_tools()

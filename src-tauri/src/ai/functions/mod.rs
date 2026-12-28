@@ -13,6 +13,7 @@ pub(crate) mod individual;
 mod property;
 
 pub use definitions::{get_available_tools, get_tool_definitions};
+pub(crate) use definitions::ASSERT_STATUS_EXAMPLE;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolTemplate {

@@ -1084,7 +1084,7 @@ fn format_tools_preserves_delegation_fields_with_top_level_reason() {
         "operations: [{",
         "class_iri: string",
         "label: string",
-        "properties: [{property_iri: string, values: array}] | null",
+        "properties: [{property_iri: string, values: array<string | number | boolean | null>}] | null",
         "reason: string",
     ] {
         assert!(prompt.contains(expected), "missing {expected}: {prompt}");
@@ -2128,4 +2128,96 @@ async fn thinking_e4b_uses_only_selected_specialist_results() {
     assert!(!answer.content.contains("<|") && answer.tool_calls.is_empty());
     println!("specialist results: scopes=2 excluded=1 rendered_tokens={} elapsed_ms={}",
         answer.usage.unwrap().input_tokens, elapsed.as_millis());
+}
+
+
+#[test]
+fn compact_assert_catalog_includes_conditional_status_rule() {
+    let tool = crate::commands::chat::loop_tools::build_conversation_tools()
+        .into_iter().find(|tool| tool.name == "assert_individual").unwrap();
+    let rendered = format_tools_for_prompt(&[tool]);
+    for expected in ["operations: [{", "property_iri: string", "requiredFields",
+        "allowedStatuses", "When required, include foundation:hasStatus",
+        "one allowed status IRI", r#"values:[<|"|>foundation:Pending<|"|>]"#] {
+        assert!(rendered.contains(expected), "Missing {expected:?} in local catalog");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the installed Gemma 4 E4B GGUF and Metal"]
+async fn thinking_e4b_asserts_a_synthetic_objective_with_required_status() {
+    use crate::ai::functions::{execute_read_only_tool, execute_tool, ToolCall as FunctionCall};
+    use crate::commands::chat_storage::ContentBlock as StoredBlock;
+
+    let path = benchmark_model_path(std::path::Path::new(
+        &std::env::var("V22_GEMMA_BENCH_MODEL").unwrap(),
+    )).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    foundation_core::paths::configure("Foundation QA", "fixture.db", temp.path().to_str().unwrap());
+    foundation_core::paths::set_foundation_dir(temp.path().to_path_buf());
+    let mut conn = crate::ai::functions::delegation::fixture();
+    use crate::eavto::{Object, Triple};
+    crate::owl::assert_raw_triples_with_tx(&mut conn, &[
+        Triple::new("foundation:Pending", "rdf:type", Object::Iri("foundation:Status".into())),
+        Triple::new("foundation:Pending", "rdfs:label", Object::Literal {
+            value: "Pendente".into(), datatype: Some("xsd:string".into()), language: None,
+        }),
+        Triple::new("foundation:Objective", "foundation:allowedStatus", Object::Iri("foundation:Pending".into())),
+    ], "test").unwrap();
+
+    let describe = FunctionCall {
+        name: "describe_class".into(),
+        arguments: serde_json::json!({"iris": ["foundation:Objective"], "reason": "Verificar os campos do objetivo"}),
+    };
+    let described = execute_read_only_tool(&conn, &describe);
+    assert!(described.success, "{:?}", described.error);
+    let body = described.result.unwrap();
+    let class = &body["classes"][0];
+    assert!(class["requiredFields"].as_array().unwrap().iter()
+        .any(|field| field["property"] == "foundation:hasStatus"));
+    // Use the real class metadata with the unrelated fields projected out.
+    let projected = serde_json::json!({
+        "iri": class["iri"], "requiredFields": class["requiredFields"],
+        "allowedStatuses": class["allowedStatuses"],
+    });
+    let request = GenerateRequest {
+        messages: vec![
+            ChatMessage::text("user", r#"Crie um objetivo pendente chamado "Preparar relatório de QA"."#),
+            ChatMessage::with_blocks("assistant", vec![ContentBlock::ToolUse {
+                id: "describe-fixture".into(), name: describe.name, input: describe.arguments,
+            }]),
+            ChatMessage::with_blocks("user", vec![ContentBlock::ToolResult {
+                tool_use_id: "describe-fixture".into(), content: projected, is_error: None,
+            }]),
+        ],
+        max_tokens: Some(LOCAL_MAX_OUTPUT_TOKENS), temperature: None,
+        system: Some("Execute a solicitação com a ferramenta de criação. Use o esquema de classe retornado. Inclua um reason curto em PT-BR.".into()),
+        blackboard_context: None,
+        tools: Some(crate::commands::chat::loop_tools::build_conversation_tools()
+            .into_iter().filter(|tool| tool.name == "assert_individual").collect()),
+        supports_web_tools: false, thinking: Some(crate::ai::ThinkingConfig::Adaptive), tool_choice: None,
+    };
+    let provider = LocalProvider::new(path);
+    let started = Instant::now();
+    let answer = provider.generate_private(request).await;
+    *RESIDENT_MODEL.lock().await = None;
+    let answer = answer.unwrap();
+    let blocks = crate::commands::chat::response_content_to_blocks(&answer.content, &answer.tool_calls, &answer.thinking_blocks).unwrap();
+    let calls = blocks.iter().filter(|block| matches!(block, StoredBlock::ToolUse { .. })).collect::<Vec<_>>();
+    let [call] = calls.as_slice() else {
+        panic!("Expected one synthetic creation call, got {}", answer.tool_calls.len());
+    };
+    let StoredBlock::ToolUse { name, input, reason, .. } = call else { unreachable!() };
+    assert_eq!(name, "assert_individual");
+    assert!(reason.is_some());
+    let created = execute_tool(&mut conn, &FunctionCall { name: name.clone(), arguments: input.clone() }, None, None);
+    assert!(created.success, "Synthetic tool input {input}: {:?}", created.error);
+    let result = created.result.unwrap();
+    assert_eq!(result["operationsCompleted"], 1);
+    let iri = result["results"][0]["iri"].as_str().unwrap();
+    assert_eq!(crate::owl::get_iri_property(&conn, iri, "foundation:hasStatus").unwrap().as_deref(),
+        Some("foundation:Pending"));
+    assert_eq!(crate::owl::get_literal_property(&conn, iri, "rdfs:label").unwrap().as_deref(),
+        Some("Preparar relatório de QA"));
+    println!("synthetic Objective created with Pending; elapsed_ms={}", started.elapsed().as_millis());
 }

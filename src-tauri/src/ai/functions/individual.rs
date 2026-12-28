@@ -1188,6 +1188,63 @@ fn reserved_individual_mutation(conn: &Connection, args: &Value) -> Option<ToolR
     }
 }
 
+fn validate_initial_properties(
+    conn: &Connection,
+    class_iri: &str,
+    properties: Option<&Vec<Value>>,
+    has_comment: bool,
+) -> crate::owl::Result<()> {
+    const STATUS: &str = "foundation:hasStatus";
+    let mut provided = std::collections::HashSet::from(["rdfs:label"]);
+    if has_comment {
+        provided.insert("rdfs:comment");
+    }
+    for property in properties.into_iter().flatten() {
+        let Some(iri) = property.get("property_iri").and_then(Value::as_str) else {
+            continue;
+        };
+        if iri == STATUS {
+            let values = property.get("values").and_then(Value::as_array);
+            let mut statuses = values.into_iter().flatten().filter(|status| !status.is_null());
+            let Some(first) = statuses.next() else {
+                return Err(initial_status_error(conn, class_iri)?);
+            };
+            for status in std::iter::once(first).chain(statuses) {
+                let Some(status_iri) = status.as_str() else {
+                    return Err(initial_status_error(conn, class_iri)?);
+                };
+                crate::core_ontology::status::validate_allowed_status(conn, class_iri, status_iri)?;
+            }
+        }
+        provided.insert(iri);
+    }
+
+    for restriction in crate::owl::cardinality::get_class_cardinality_restrictions(conn, class_iri)? {
+        let property = restriction.property_iri.as_str();
+        if restriction.is_required() && !provided.contains(property) {
+            if property == STATUS {
+                return Err(initial_status_error(conn, class_iri)?);
+            }
+            return Err(crate::owl::OwlError::ValidationError(format!(
+                "Required property '{property}' must be provided when creating an instance of '{class_iri}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn initial_status_error(conn: &Connection, class_iri: &str) -> crate::owl::Result<crate::owl::OwlError> {
+    let statuses = crate::owl::get_all_iri_properties(conn, class_iri, "foundation:allowedStatus")?;
+    let choices = if statuses.is_empty() {
+        "describe_class.allowedStatuses is empty. Configure an allowed status before creating this instance.".to_owned()
+    } else {
+        format!("Use an IRI from describe_class.allowedStatuses: {}.", statuses.join(", "))
+    };
+    Ok(crate::owl::OwlError::ValidationError(format!(
+        "Provide foundation:hasStatus in properties of the same creation operation for '{class_iri}' with one IRI directly in the flat values array: {{\"property_iri\":\"foundation:hasStatus\",\"values\":[\"<allowed status IRI>\"]}}. {choices}"
+    )))
+}
+
 pub(crate) fn assert_individual_one(conn: &mut Connection, args: &Value) -> ToolResult {
     if let Some(result) = reserved_mutation(args) {
         return result;
@@ -1252,10 +1309,11 @@ pub(crate) fn assert_individual_one(conn: &mut Connection, args: &Value) -> Tool
 
     let comment = args.get("comment").and_then(|v| v.as_str());
 
-    let class_name = class_iri.split(':').last().unwrap_or("Thing");
-    let generated_iri = format!("foundation:{}_{}", class_name, next_iri_id());
-
+    let properties = args.get("properties").and_then(Value::as_array);
     match (|| {
+        validate_initial_properties(conn, class_iri, properties, comment.is_some())?;
+        let class_name = class_iri.split(':').last().unwrap_or("Thing");
+        let generated_iri = format!("foundation:{}_{}", class_name, next_iri_id());
         let individual = Individual::new(&generated_iri);
         individual.assert(conn, class_iri, label, &icon, "ai")?;
 
@@ -1277,7 +1335,7 @@ pub(crate) fn assert_individual_one(conn: &mut Connection, args: &Value) -> Tool
             )?;
         }
 
-        if let Some(properties) = args.get("properties").and_then(|v| v.as_array()) {
+        if let Some(properties) = properties {
             for prop_entry in properties {
                 let property_iri = prop_entry
                     .get("property_iri")
@@ -1305,14 +1363,6 @@ pub(crate) fn assert_individual_one(conn: &mut Connection, args: &Value) -> Tool
                     )));
                 }
 
-                if property_iri == "foundation:hasStatus" {
-                    if let Some(status_iri) = raw_values.first().and_then(|v| v.as_str()) {
-                        crate::core_ontology::status::validate_allowed_status(
-                            conn, class_iri, status_iri,
-                        )?;
-                    }
-                }
-
                 let objects = build_objects(conn, property_iri, raw_values)?;
 
                 if objects.is_empty() {
@@ -1327,38 +1377,6 @@ pub(crate) fn assert_individual_one(conn: &mut Connection, args: &Value) -> Tool
                     generated_iri.clone(),
                     property_iri.to_string(),
                 );
-            }
-        }
-
-        let restrictions =
-            crate::owl::cardinality::get_class_cardinality_restrictions(conn, class_iri)?;
-        let required: Vec<&str> = restrictions
-            .iter()
-            .filter(|r| r.is_required())
-            .map(|r| r.property_iri.as_str())
-            .collect();
-        if !required.is_empty() {
-            let mut provided: std::collections::HashSet<String> = args
-                .get("properties")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|p| p.get("property_iri").and_then(|v| v.as_str()))
-                        .map(|s| s.to_string())
-                        .collect()
-                })
-                .unwrap_or_default();
-            provided.insert("rdfs:label".to_string());
-            if comment.is_some() {
-                provided.insert("rdfs:comment".to_string());
-            }
-            for prop_iri in &required {
-                if !provided.contains(*prop_iri) {
-                    return Err(crate::owl::OwlError::ValidationError(format!(
-                        "Required property '{}' must be provided when creating an instance of '{}'",
-                        prop_iri, class_iri,
-                    )));
-                }
             }
         }
 
