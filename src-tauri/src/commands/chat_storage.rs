@@ -502,7 +502,12 @@ async fn create_message_with_cutoff(
             crate::owl::batch_insert_triples(conn, &triples, "ai")
                 .map_err(|e| format!("Failed to create message: {}", e))?;
 
+            // Tool results also have wire role "user". They are not a
+            // human utterance and must never enter the fact extractor.
             if role_str == "user"
+                && !blocks.is_empty()
+                && blocks.iter().all(|b| matches!(b, ContentBlock::Text { .. }))
+                && stop_reason_opt.as_deref() != Some(TASK_RECEIPT_STOP_REASON)
                 && crate::owl::get_iri_property(
                     conn,
                     &conversation_iri,

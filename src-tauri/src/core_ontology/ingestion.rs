@@ -890,6 +890,8 @@ fn is_volatile_source_property(property: &str) -> bool {
     let property = property.to_ascii_lowercase();
     property == "foundation:hasstatus"
         || property == "foundation:lastupdatedat"
+        // A retrieval snapshot added after send is not a revision of the human input.
+        || property == "foundation:subconsciouscontext"
         || property.starts_with("foundation:ingestion")
         || property.contains("rawpayload")
         || property.contains("mediastatus")
@@ -1064,7 +1066,7 @@ fn object_string(value: &Object) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         enqueue_source_item, enqueue_source_item_with_descriptor, individuals_of_class,
         source_context, stable_iri, sync_schema, IngestionSourceDescriptor,
@@ -1602,8 +1604,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn publication_source_has_generic_context_without_fabricated_conversation() {
+    pub(crate) fn whatsapp_test_connection() -> crate::owl::Connection {
         let mut conn = test_connection();
         Class::new("foundation:WidgetType").assert(
             &mut conn, ClassType::OwlClass, "Widget Type", "widgets", None, "test",
@@ -1635,6 +1636,12 @@ mod tests {
             &["owl:Thing"], Some("owl:Thing"), None, "test",
         ).unwrap();
         crate::core_ontology::whatsapp::sync_schema(&mut conn).unwrap();
+        conn
+    }
+
+    #[test]
+    fn publication_source_has_generic_context_without_fabricated_conversation() {
+        let mut conn = whatsapp_test_connection();
         Individual::new("foundation:WhatsAppStatus_fixture")
             .assert_without_icon(
                 &mut conn,

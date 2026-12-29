@@ -462,6 +462,7 @@ fn checked_entity(
         .iter()
         .any(|iri| iri == crate::core_ontology::whatsapp::PROTOCOL_RECORD_CLASS
             || iri.starts_with("anthropic:") || iri.starts_with("foundation:AIConversation")
+            || iri.starts_with("foundation:Ingestion")
             || iri.starts_with("foundation:Credential") || matches!(
                 iri.as_str(), "foundation:SoftwareSetting" | "foundation:APIKey" |
                 "foundation:AgentTrace" | "foundation:APICall" | "foundation:AIService"

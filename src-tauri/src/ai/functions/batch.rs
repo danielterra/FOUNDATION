@@ -387,7 +387,7 @@ pub(super) fn run_atomic(
     output
 }
 
-fn load_ingestion_action_result(
+pub(crate) fn load_ingestion_action_result(
     conn: &Connection,
     action_iri: &str,
 ) -> Result<Option<ToolResult>, String> {
@@ -405,7 +405,7 @@ fn load_ingestion_action_result(
         .map_err(|error| format!("Idempotency record {action_iri} has invalid result: {error}"))
 }
 
-fn persist_ingestion_action_result(
+pub(crate) fn persist_ingestion_action_result(
     conn: &mut Connection,
     context: &IngestionIdempotencyContext,
     result: &ToolResult,
@@ -737,25 +737,8 @@ mod idempotency_tests {
 
     #[test]
     fn committed_ingestion_facts_link_back_to_the_source_conversation() {
-        let mut conn = setup_test_db();
-        crate::owl::seed_icon_library(&mut conn);
-        crate::core_ontology::ingestion::sync_schema(&mut conn).unwrap();
-        crate::owl::Class::new("foundation:Status")
-            .assert(
-                &mut conn,
-                crate::owl::ClassType::OwlClass,
-                "Status",
-                "task_alt",
-                None,
-                "test",
-            )
-            .unwrap();
-        if crate::core_ontology::status::resolve_active_status(&conn).is_err() {
-            Individual::new("foundation:TestActiveStatus")
-                .assert_without_icon(&mut conn, "foundation:Status", "Ativo", "test")
-                .unwrap();
-        }
-        crate::core_ontology::whatsapp::sync_schema(&mut conn).unwrap();
+        // Same prerequisites as the queue's publication/conversation tests.
+        let mut conn = crate::core_ontology::ingestion::tests::whatsapp_test_connection();
         if !crate::owl::Class::exists(&conn, "foundation:AbstractContinuant") {
             crate::owl::Class::new("foundation:AbstractContinuant")
                 .assert(

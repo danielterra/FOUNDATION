@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Listener, Manager};
 
+mod structured;
+
 const AGENT_IRI: &str = "foundation:SoftwareAgent_1773313705318";
 const QUIET_WINDOW_MS: i64 = 3_000;
 // Source arrivals already use a three-second quiet window. Match that cadence
@@ -235,6 +237,7 @@ async fn run(
     worker_id: String,
 ) {
     let executor = app.state::<DbExecutor>().inner().clone();
+    let mut rotation = structured::Rotation::default();
     let needs_recovery = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let running = Arc::new(Mutex::new(HashSet::<String>::new()));
     let session_finished = Arc::new(tokio::sync::Notify::new());
@@ -375,7 +378,7 @@ async fn run(
             }
             continue;
         }
-        let sessions = match pending_sessions(&executor).await {
+        let sessions = match eligible_sessions(&executor).await {
             Ok(sessions) => sessions,
             Err(error) => {
                 crate::commands::log_backend(
@@ -385,6 +388,12 @@ async fn run(
                 tokio::time::sleep(SCAN_INTERVAL).await;
                 continue;
             }
+        };
+        let grants = structured::policy();
+        let sessions = if grants.is_some() {
+            rotation.choose(&sessions, grants.as_ref()).into_iter().collect()
+        } else {
+            sessions
         };
         for session_iri in sessions {
             let should_start = running
@@ -1055,11 +1064,30 @@ async fn pending_sessions(executor: &DbExecutor) -> Result<Vec<String>, String> 
 // @ac foundation:AcceptanceCriterion_1794857802353
 // @ac foundation:AcceptanceCriterion_1794857802403
 // @ac foundation:AcceptanceCriterion_1794886594132
+async fn eligible_sessions(executor: &DbExecutor) -> Result<Vec<String>, String> {
+    let sessions = pending_sessions(executor).await?;
+    let policy = structured::policy();
+    if sessions.is_empty() { return Ok(sessions); }
+    executor.read(move |conn| {
+        Ok(sessions.into_iter().filter(|id| {
+            matches!(structured::protection(conn, id), Ok(false))
+                || policy.as_ref().is_some_and(|grant| grant.admitted(conn, id))
+        }).collect())
+    }).await
+}
+
 async fn process_session(
     app: &AppHandle,
     executor: &DbExecutor,
     session_iri: &str,
 ) -> Result<ProcessingOutcome, String> {
+    let id = session_iri.to_owned();
+    if executor.read(move |conn| structured::protection(conn, &id)).await? {
+        let Some(policy) = structured::policy() else {
+            return Ok(ProcessingOutcome::Completed);
+        };
+        return structured::process(executor, session_iri, policy).await;
+    }
     // Once the globally newest conversation is selected, drain its frozen batches
     // before selecting another conversation. This preserves conversation context
     // and avoids interleaving unrelated threads between chunks of the same backlog.
@@ -2168,12 +2196,38 @@ async fn ensure_agent_conversation(
 }
 
 async fn complete_batch(executor: &DbExecutor, batch: &Batch) -> Result<(), String> {
+    advance_batch(executor, batch, None).await
+}
+
+async fn advance_batch(
+    executor: &DbExecutor,
+    batch: &Batch,
+    policy: Option<structured::Policy>,
+) -> Result<(), String> {
+    commit_reviewed_batch(executor, batch, move |conn, batch| {
+        if let Some(p) = policy.as_ref() {
+            structured::verify_batch(conn, batch, p)?;
+        } else if structured::protection(conn, &batch.session_iri)? {
+            return Err("Missing verified evidence for protected ingestion".into());
+        }
+        Ok(())
+    }).await
+}
+
+// Verification and the entire cursor update must see one snapshot, even
+// when a new revision or an authorization change races the worker.
+async fn commit_reviewed_batch(
+    executor: &DbExecutor,
+    batch: &Batch,
+    verify: impl FnOnce(&crate::owl::Connection, &Batch) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
     let batch = batch.clone();
     let queued_at = std::time::Instant::now();
     executor
-        .write(move |conn| {
+        .write(move |conn| foundation_core::eavto::with_transaction(conn, |conn| {
             let queue_wait = queued_at.elapsed();
             let started = std::time::Instant::now();
+            verify(conn, &batch)?;
             for (index, item_iri) in batch.item_iris.iter().enumerate() {
                 let item = get_ingestion_individual(conn, item_iri)?
                     .ok_or_else(|| format!("Ingestion item {item_iri} disappeared"))?;
@@ -2363,7 +2417,7 @@ async fn complete_batch(executor: &DbExecutor, batch: &Batch) -> Result<(), Stri
                 );
             }
             Ok(String::new())
-        })
+        }))
         .await?;
     Ok(())
 }
@@ -4190,9 +4244,10 @@ mod tests {
             .unwrap()
             .expect("frozen batch resumes");
         assert_eq!(email_batch.batch_iri, resumed_batch.batch_iri);
-        super::complete_batch(&executor, &resumed_batch)
-            .await
-            .unwrap();
+        // This test simulates a reviewed queue item to exercise media order.
+        // The production path must reject the same unverified source.
+        assert!(super::complete_batch(&executor, &resumed_batch).await.is_err());
+        super::commit_reviewed_batch(&executor, &resumed_batch, |_, _| Ok(())).await.unwrap();
         let status_to_complete = status_session.clone();
         executor
             .write(move |conn| {
@@ -4252,7 +4307,10 @@ mod tests {
             .await
             .unwrap());
 
-        super::complete_batch(&executor, &batch).await.unwrap();
+        // This test simulates a reviewed queue item to exercise media order.
+        // The production path must reject the same unverified source.
+        assert!(super::complete_batch(&executor, &batch).await.is_err());
+        super::commit_reviewed_batch(&executor, &batch, |_, _| Ok(())).await.unwrap();
         assert!(
             super::freeze_ready_batch(&executor, &session_iri, usize::MAX)
                 .await
@@ -5248,3 +5306,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod verified_tests;
