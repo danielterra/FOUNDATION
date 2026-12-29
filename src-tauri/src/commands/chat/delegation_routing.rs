@@ -120,18 +120,19 @@ fn plan_input(
     let selection = explicit.or_else(|| (!mentioned.is_empty()).then_some(mentioned.as_slice()));
     let (mut focus_ids, mut new_objective) = current.plan_user_focus(text, selection)?;
 
+    // @ac foundation:AcceptanceCriterion_1798549907976
     // @ac foundation:AcceptanceCriterion_1798495035981
-    if allow_delegation && new_objective.is_none() && asks_for_progress(text) {
-        if focus_ids.is_empty() && explicit.is_none() {
-            focus_ids = current.validate_ids(&current.last_focus)?;
-        }
-        let reply = task_progress(conn, &current, &focus_ids)?;
-        return Ok(TurnPlan {
-            focus_ids, new_objective: None, delegation: None, status_reply: Some(reply),
-        });
+    // Retain the existing read-only guard and context for follow-ups.
+    // A broad specialist route (e.g. "pode") must not turn a question into
+    // new work. Never answer it here: inference receives the entire message.
+    let read_only = allow_delegation && new_objective.is_none() && asks_for_progress(text);
+    if read_only && focus_ids.is_empty() && explicit.is_none() {
+        focus_ids = current.validate_ids(&current.last_focus)?;
     }
 
-    let mut delegation = if allow_delegation && focus_ids.len() <= 1 && !explicit.is_some_and(<[String]>::is_empty) {
+    let mut delegation = if allow_delegation && !read_only
+        && focus_ids.len() <= 1 && !explicit.is_some_and(<[String]>::is_empty)
+    {
         match plan_widget(conn, agent, text)? {
             Some(call) => Some(call),
             None => match plan_specialist(conn, agent, text, !focus_ids.is_empty())? {
@@ -190,7 +191,7 @@ fn plan_input(
 }
 
 // Match a request for a progress report, never a general "pode verificar..."
-// work request. No model or mutating tools are needed to read this state.
+// work request. This predicate cannot produce a reply or query task data.
 fn asks_for_progress(text: &str) -> bool {
     let normalized = words(text);
     let last = trailing_request(text);
@@ -204,36 +205,6 @@ fn asks_for_progress(text: &str) -> bool {
                 tail.is_empty() || [" de ", " da ", " das ", " do ", " dos "]
                     .iter().any(|prep| tail.starts_with(prep))
             }))
-    })
-}
-
-fn task_progress(conn: &Connection, state: &FocusState, ids: &[String]) -> Result<String, String> {
-    let mut lines = Vec::new();
-    for (task, origin) in &state.task_origins {
-        if origin.is_empty() || !origin.iter().all(|id| ids.contains(id))
-            || !is_instance_of(conn, task, "foundation:Task")
-        {
-            continue;
-        }
-        let get = |p| get_iri_property(conn, task, p).map_err(|error| error.to_string());
-        if !get("foundation:taskObjective")?.is_some_and(|id| origin.contains(&id)) {
-            continue;
-        }
-        let Some(status) = get("foundation:hasStatus")? else { continue };
-        let label = match status.as_str() {
-            "foundation:InProgress" => "em andamento",
-            "foundation:Pending" => "pendente",
-            "foundation:Completed" => "concluída",
-            "foundation:Rejected" => "rejeitada",
-            "foundation:Blocked" => "bloqueada",
-            _ => &status,
-        };
-        lines.push(format!("Tarefa `{task}` — {label}."));
-    }
-    Ok(if lines.is_empty() {
-        "Não identifiquei uma tarefa vinculada. De qual pedido você quer saber o andamento?".into()
-    } else {
-        lines.join("\n")
     })
 }
 
@@ -1374,8 +1345,7 @@ mod tests {
         let status = plan_turn(&conn, "test:nova", "Como está a tarefa?", None, true, &state).unwrap();
         assert_eq!(status.focus_ids, ids);
         assert!(status.delegation.is_none() && status.new_objective.is_none());
-        let reply = status.status_reply.unwrap();
-        assert!(reply.contains(&task) && reply.contains("em andamento"));
+        assert!(status.status_reply.is_none(), "linked status requires inference");
         assert_eq!(load(&conn, "test:conversation").unwrap(), state);
     }
 
@@ -1396,6 +1366,7 @@ mod tests {
             let plan = plan_turn(&conn, "test:nova", question, None, true, &state).unwrap();
             assert!(plan.delegation.is_none() && plan.new_objective.is_none(), "{question}");
             assert_eq!(plan.focus_ids, ids, "{question}");
+            assert!(plan.status_reply.is_none(), "{question}");
         }
         for text in [
             "Há pessoas duplicadas, não delegue.",
@@ -1496,7 +1467,7 @@ mod tests {
         }
         assert_eq!(saved.select("A minha estratégia é esse projeto",None).unwrap(), state.last_focus);
         let progress = plan_turn(&conn, "test:nova", "Como está a tarefa?", None, true, &saved).unwrap();
-        assert!(progress.delegation.is_none() && progress.status_reply.unwrap().contains(&task));
+        assert!(progress.delegation.is_none() && progress.status_reply.is_none());
         assert_eq!(saved.task_origins.len(), 1);
         assert_eq!(saved.task_origins[&task], state.last_focus);
         assert_eq!(saved.objectives.len(), state.objectives.len());

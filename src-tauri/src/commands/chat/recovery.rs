@@ -722,6 +722,45 @@ mod tests {
         conn
     }
 
+    // @ac foundation:AcceptanceCriterion_1798549907976
+    #[test]
+    fn progress_and_follow_up_remain_a_single_request_for_inference() {
+        use crate::commands::chat_storage::{load_content_blocks, ContentBlock};
+        use super::super::{delegation_routing, focus};
+        let conversation = "test:conversation";
+        let request = "Como está o andamento das vagas de emprego que aplicamos? E veja se há algum retorno";
+        let mut db = launch_fixture(PLAN, request, false);
+        let before = focus::load(&db, conversation).unwrap();
+        let plan = delegation_routing::plan_conversation_turn(
+            &db, conversation, "test:nova", request, None, true, &before,
+        ).unwrap();
+        assert!(plan.status_reply.is_none(), "send must reach the model");
+        assert!(plan.new_objective.is_none() && plan.delegation.is_none());
+        for editing in [false, true] {
+            let replay = plan_replay(&mut db, conversation, "test:nova", true,
+                &ReplayOptions { editing, thinking: false, focus_ids: None }).unwrap();
+            assert!(replay.confirmed_delegation.is_none() && replay.routed_delegation.is_none());
+            let blocks = load_content_blocks(&db, "test:launch").unwrap();
+            assert!(matches!(blocks.as_slice(), [ContentBlock::Text { text }] if text == request));
+            let message = crate::commands::chat_storage::AIConversationMessage {
+                iri: "test:launch".into(), role: "user".into(), content: blocks,
+                timestamp: 3_000, token_count: None, model: None, stop_reason: None,
+                input_tokens: None, output_tokens: None, tool_result_refs: vec![],
+            };
+            let api = super::super::message_utils::message_to_api_format(&message);
+            assert!(delegation_routing::latest_receipt(&[message]).is_none());
+            use crate::ai::providers::{ContentBlock as ApiBlock, MessageContent};
+            let MessageContent::ContentBlocks(parts) = api.content else {
+                panic!("expected a user message");
+            };
+            assert_eq!(api.role, "user");
+            assert!(matches!(parts.as_slice(), [ApiBlock::Text { text }] if text == request));
+            let after = focus::load(&db, conversation).unwrap();
+            assert_eq!(before.task_origins, after.task_origins);
+            assert_eq!(before.objectives, after.objectives);
+        }
+    }
+
     // @story foundation:UserStory_1798410400966
     // @ac foundation:AcceptanceCriterion_1798459940940
     #[test]
