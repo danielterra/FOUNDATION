@@ -28,9 +28,20 @@ pub fn get_tool_definitions() -> Vec<crate::ai::providers::ToolDefinition> {
         });
     }
     let page = tools.iter_mut().find(|t| t.name == "read_property_page").unwrap();
-    page.description = "For a list, copy pagination.cursor unchanged with the individual and property IRIs. For long text, omit cursor and use page, page_size and value_index.".into();
+    page.description = "With both IRIs, copy pagination.cursor for lists OR text_ref for a line range or find. Follow next_page with the same arguments. Legacy literal pages use page and value_index without a reference.".into();
     cursor.description = "Only for the next five values of a list. Copy the entire cursor from the same property. For text use null.".into();
     page.parameters.push(cursor);
+    for (name,kind,description) in [
+        ("text_ref","string","Exact reference from the preview. Omit cursor, value_index and page_size."),
+        ("start_line","integer","First line (1-based, inclusive)."),
+        ("end_line","integer","Last line (inclusive)."),
+        ("find","string","Exact term on a line. Returns line numbers and short excerpts."),
+    ] {
+        page.parameters.push(Parameter {
+            name:name.into(), param_type:kind.into(), description:description.into(),
+            required:false, schema:None,
+        });
+    }
     tools.into_iter()
         .map(|f| f.to_tool_definition())
         .collect()

@@ -159,6 +159,10 @@ pub(super) fn describe(conn: &Connection, call: &ToolCall) -> ToolResult {
         Ok(view) => view,
         Err(error) => return tool_error(error),
     };
+    let snapshot = match crate::owl::current_snapshot_tx(conn) {
+        Ok(tx) => tx,
+        Err(e) => return tool_error(e.to_string()),
+    };
     let (key, mut result) = if call.name == "describe_individual" {
         (
             "individuals",
@@ -170,6 +174,7 @@ pub(super) fn describe(conn: &Connection, call: &ToolCall) -> ToolResult {
     if let Some(items) = result.result.as_mut().and_then(|v| v[key].as_array_mut()) {
         for item in items {
             view.project(item);
+            super::text_page::bound_item(item, snapshot);
         }
     }
     result

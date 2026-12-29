@@ -11,6 +11,7 @@ pub(crate) mod delegation;
 mod file;
 pub(crate) mod individual;
 mod projection;
+mod text_page;
 mod property;
 
 pub use definitions::{get_available_tools, get_tool_definitions};
@@ -313,20 +314,8 @@ pub(crate) fn execute_agent_read(
     if matches!(call.name.as_str(), "describe_individual" | "describe_class") {
         return projection::describe(conn, call);
     }
-    if call.name == "read_property_page" && !a["cursor"].is_null() {
-        if !can_describe {
-            return tool_error("List pagination requires access to describe_individual.");
-        }
-        if ["page", "page_size", "value_index", "snapshot_tx", "iris"]
-            .iter().any(|key| !a[*key].is_null()) {
-            return tool_error("For lists use only individual_iri, property_iri and the returned cursor.");
-        }
-        return individual::describe_individual(conn, &json!({
-            "individual_iri": a["individual_iri"],
-            "property_iri": a["property_iri"],
-            "snapshot_tx": a["cursor"]["snapshot_tx"],
-            "cursor": a["cursor"]
-        }));
+    if call.name == "read_property_page" {
+        return text_page::read(conn, a, can_describe);
     }
     execute_read_only_tool(conn, call)
 }

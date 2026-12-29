@@ -713,7 +713,7 @@ fn describe_object_value(object: &Object) -> Value {
     }
 }
 
-fn describe_property_cursor(
+pub(super) fn describe_property_cursor(
     cursor: &PropertyValueCursor,
     individual_iri: &str,
     property_iri: &str,
@@ -2559,6 +2559,203 @@ mod property_page_tests {
             assert!(chat.contains("\"success\":true"));
             assert_eq!(chat.contains("sample"), !fields.is_null());
         }
+    }
+
+    // @ac foundation:AcceptanceCriterion_1798511033803
+    #[test]
+    fn agent_scoped_text_is_bounded_recoverable_and_snapshot_bound() {
+        use crate::ai::functions::{execute_agent_read, ToolCall};
+        use serde_json::json;
+        let mut conn = setup_test_db();
+        let huge = format!("04 início\n{}🦀fim\núltima", "ç🦀TERMO".repeat(1400));
+        let html = format!("<p>{}</p>", "não enviar".repeat(900));
+        seed_values(
+            &mut conn,
+            &[
+                "00".into(),
+                "01".into(),
+                "02".into(),
+                "03".into(),
+                huge.clone(),
+                "05".into(),
+            ],
+        );
+        store::assert_triples(
+            &mut conn,
+            &[Triple::new(
+                SUBJECT,
+                "test:alt",
+                Object::Literal {
+                    value: html.clone(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                },
+            )],
+            "test",
+        )
+        .unwrap();
+        let call = |conn: &Connection, name: &str, arguments, grant| {
+            execute_agent_read(
+                conn,
+                &ToolCall {
+                    name: name.to_owned(),
+                    arguments,
+                },
+                grant,
+            )
+        };
+        let full = describe_individual(&conn, &json!({"iris":[SUBJECT]}))
+            .result
+            .unwrap()
+            .to_string();
+        let brief = call(
+            &conn,
+            "describe_individual",
+            json!({"iris":[SUBJECT]}),
+            true,
+        )
+        .result
+        .unwrap();
+        eprintln!(
+            "projection bytes full={} initial={}",
+            full.len(),
+            brief.to_string().len()
+        );
+        assert!(full.contains(&html) && full.contains("🦀fim"));
+        assert!(brief.to_string().len() < 1300 && brief["individuals"][0]["has_more"] == true);
+        assert!(brief["individuals"][0]["omitted_property_iris"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i == PROPERTY));
+        let selected = call(
+            &conn,
+            "describe_individual",
+            json!({"iris":[SUBJECT],"property_iris":[PROPERTY]}),
+            true,
+        );
+        let prop = property(&selected, PROPERTY);
+        eprintln!("selected bytes={}", selected.result.as_ref().unwrap().to_string().len());
+        assert!(selected.result.unwrap().to_string().len() < 3000);
+        assert_eq!(prop["values"][4]["total_lines"], 3);
+        assert_eq!(prop["values"][4]["total_chars"], huge.chars().count());
+        let token = prop["values"][4]["text_ref"].clone();
+        assert!(token.is_string());
+
+        assert!(
+            prop["pagination"]["cursor"]["value_key"]
+                .as_str()
+                .unwrap()
+                .len()
+                < 100
+        );
+        let other = call(
+            &conn,
+            "describe_individual",
+            json!({"iris":[SUBJECT],"property_iris":["test:alt"]}),
+            true,
+        );
+        let alt = property(&other, "test:alt");
+        assert_eq!(alt["values"][0]["total_lines"], 1);
+        assert!(!alt.to_string().contains(&html));
+        let mut html_args = json!({"individual_iri":SUBJECT,"property_iri":"test:alt","text_ref":alt["values"][0]["text_ref"],"start_line":1});
+        let mut reconstructed = String::new();
+        for page in 1..=9 {
+            html_args["page"] = json!(page);
+            let data = call(&conn, "read_property_page", html_args.clone(), true)
+                .result
+                .unwrap();
+            let s = data["value"].as_str().unwrap();
+            assert!(s.len() <= 2048);
+            reconstructed.push_str(s);
+            if data["has_more"] == false {
+                break;
+            }
+        }
+        assert_eq!(reconstructed, html);
+        seed_values(&mut conn, &["00-new".into()]);
+        let mut a = json!({"individual_iri":SUBJECT,"property_iri":PROPERTY,"text_ref":token,"start_line":2,"end_line":2});
+        let read = |args: Value, grant| call(&conn, "read_property_page", args, grant);
+        assert!(!read(a.clone(), false).success);
+        for (key, v) in [
+            ("text_ref", json!("stale")),
+            ("page", json!(999999)),
+            ("start_line", json!(0)),
+            ("property_iri", json!("test:alt")),
+            ("end_line", json!(1)),
+        ] {
+            let mut broken = a.clone();
+            broken[key] = v;
+            assert!(!read(broken, true).success);
+        }
+        let mut joined = String::new();
+        for n in 1..=16 {
+            a["page"] = json!(n);
+            let chunk = read(a.clone(), true).result.unwrap();
+            let slice = chunk["value"].as_str().unwrap();
+            assert!(slice.len() <= 2048);
+            joined.push_str(slice);
+            if chunk["has_more"] == false {
+                break;
+            }
+            assert_eq!(chunk["next_page"], n + 1);
+        }
+        assert_eq!(joined, huge.split_inclusive('\n').nth(1).unwrap());
+        a["page"] = json!(1);
+        a["find"] = json!("TERMO");
+        let hits = read(a.clone(), true).result.unwrap();
+        assert_eq!(hits["hits"][0]["line"], 2);
+        assert_eq!(hits["has_more"], true);
+        assert!(hits.to_string().len() < 2048);
+        a["page"] = json!(2);
+        assert_ne!(
+            hits["hits"][0]["byte"],
+            read(a.clone(), true).result.unwrap()["hits"][0]["byte"]
+        );
+        a["page"] = json!(1);
+        a["find"] = json!("ausente");
+        assert_eq!(read(a, true).result.unwrap()["hits"], json!([]));
+        let mut next = json!({"individual_iri":SUBJECT,"property_iri":PROPERTY,"cursor":prop["pagination"]["cursor"]});
+        assert_eq!(
+            read(next.clone(), true).result.unwrap()["values"][0]["value"],
+            "05"
+        );
+        next["cursor"]["value_key"] = json!("bogus");
+        assert!(!read(next.clone(), true).success);
+
+        let mut changed = next.clone();
+        changed["cursor"] = prop["pagination"]["cursor"].clone();
+        changed["cursor"]["value_tx"] = json!(0);
+        assert!(!read(changed, true).success);
+        let q = json!({"individual_iri":SUBJECT,"property_iri":PROPERTY,"text_ref":token,"start_line":3,"end_line":3});
+        assert_eq!(read(q.clone(), true).result.unwrap()["value"], "última");
+        store::assert_triples(
+            &mut conn,
+            &[
+                Triple::new(
+                    PROPERTY,
+                    "rdf:type",
+                    Object::Iri("owl:DatatypeProperty".to_string()),
+                ),
+                Triple::new(PROPERTY, "foundation:isSecret", Object::Boolean(true)),
+            ],
+            "test",
+        )
+        .unwrap();
+        let read = |args: Value, grant| call(&conn, "read_property_page", args, grant);
+        let denied = read(q, true);
+        assert!(!denied.success, "{:?}", denied.error);
+        assert!(!read(json!({"individual_iri":SUBJECT,"property_iri":PROPERTY,"cursor":prop["pagination"]["cursor"]}),true).success);
+        let secret = call(
+            &conn,
+            "describe_individual",
+            json!({"iris":[SUBJECT],"property_iris":[PROPERTY]}),
+            true,
+        );
+        assert!(property(&secret, PROPERTY)["values"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 
     // @ac foundation:AcceptanceCriterion_1798508675442

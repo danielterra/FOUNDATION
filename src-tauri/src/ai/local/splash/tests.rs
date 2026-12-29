@@ -324,6 +324,9 @@ fn agent_pages_preserve_the_native_and_splash_tool_contract() {
         }
         assert_eq!(first["properties"]["iris"]["items"]["type"],"string");
         assert_eq!(first["properties"]["reason"]["type"],"string");
+        for key in ["text_ref","find","start_line","end_line"] {
+            assert!(schema("read_property_page")["properties"].get(key).is_some());
+        }
         assert_eq!(schema("read_property_page")["properties"]["cursor"]["properties"]["snapshot_tx"]["type"],"integer");
     }
 }
