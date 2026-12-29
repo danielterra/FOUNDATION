@@ -1,4 +1,4 @@
-//! Update the packaged IMAP transformation on existing installations.
+//! Update the packaged IMAP and WhatsApp transformations on existing installations.
 //! User-edited Code Tasks must not be overwritten.
 
 use sha2::{Digest, Sha256};
@@ -24,6 +24,39 @@ fn is_previous_script(script: &str, previous: &str, original_hash: &str) -> bool
     original == original_hash && fingerprint(script) == fingerprint(previous)
 }
 
+// Only deploy the next automation script over an exact bundled revision.
+// Each Code Task owns its decisions. No event or reason is evaluated here.
+const WHATSAPP_BEFORE_OUTCOMES: &str = "0c4cd73f4d763e95cfb6dcac67e517995ff3f78ea647da0c3fbc10a8c49cecc1";
+const UNSUPPORTED_TASK: &str = "foundation:automation_CodeTask_1797820406306";
+const OUTCOME_TASKS: [(&str, &str, &str); 3] = [
+    (
+        "foundation:automation_CodeTask_1797820406219",
+        "6cdbf550f2c34b90a4bb0fb3588d6bbfc14a75b85dc440a29e3ee7ed08d641b5",
+        include_str!("contracts/whatsapp_reaction.rhai"),
+    ),
+    (
+        "foundation:automation_CodeTask_1797820406261",
+        "75f2e00dc2f3b0df71fb90212c890a55e44373b488941c8f1fa21e9cecb9c53e",
+        include_str!("contracts/whatsapp_protocol.rhai"),
+    ),
+    (
+        UNSUPPORTED_TASK,
+        "85fdbdfc8f7d83c0669c80176e4659f3e2dd7af9e077e2c8a9133658a9e8c6d8",
+        include_str!("contracts/whatsapp_unsupported.rhai"),
+    ),
+];
+
+fn sync_outcome_tasks(conn: &mut Connection) -> Result<(), String> {
+    for (task, expected, next) in OUTCOME_TASKS {
+        let Some(script) = owl::get_literal_property(conn, task, "foundation:script")
+            .map_err(|error| error.to_string())? else { continue; };
+        if fingerprint(&script) != expected { continue; }
+        owl::replace_all_property_literals(conn, task, "foundation:script", &[next], ORIGIN)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub fn sync(conn: &mut Connection) -> Result<(), String> {
     owl::with_transaction(conn, |conn| {
         if let Some(current) = owl::get_literal_property(conn, TASK, "foundation:script")
@@ -45,10 +78,11 @@ pub fn sync(conn: &mut Connection) -> Result<(), String> {
                 &["Processes one IMAP RawDataRecord per run. The final CodeTask confirms the captured occurrence locally after durable transformation. Server flags remain unchanged."], ORIGIN)
                 .map_err(|e| e.to_string())?;
         }
+        sync_outcome_tasks(conn)?;
         let Some(current) = owl::get_literal_property(conn, WHATSAPP_TASK, "foundation:script")
             .map_err(|error| error.to_string())? else { return Ok(()); };
         let current_hash = fingerprint(&current);
-        if is_previous_script(&current, include_str!("contracts/whatsapp_transform_v1.rhai"), WHATSAPP_PREVIOUS_HASH) || current_hash == WHATSAPP_PACKAGED_V2 {
+        if is_previous_script(&current, include_str!("contracts/whatsapp_transform_v1.rhai"), WHATSAPP_PREVIOUS_HASH) || current_hash == WHATSAPP_PACKAGED_V2 || current_hash == WHATSAPP_BEFORE_OUTCOMES {
             owl::replace_all_property_literals(conn, WHATSAPP_TASK, "foundation:script", &[WHATSAPP_SCRIPT], ORIGIN)
                 .map_err(|error| error.to_string())?;
         } else if current_hash != fingerprint(WHATSAPP_SCRIPT) {
@@ -61,6 +95,26 @@ pub fn sync(conn: &mut Connection) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_outcome_contract_upgrades_once_and_preserves_customizations() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = owl::initialize_db(&dir.path().join("outcomes.sqlite")).unwrap();
+        sync(&mut conn).unwrap();
+        let before = owl::current_snapshot_tx(&conn).unwrap();
+        sync(&mut conn).unwrap();
+        assert_eq!(before, owl::current_snapshot_tx(&conn).unwrap());
+        for task in OUTCOME_TASKS.iter().map(|pair| pair.0).chain([WHATSAPP_TASK]) {
+            let script = owl::get_literal_property(&conn, task, "foundation:script").unwrap().unwrap();
+            assert!(script.contains(r#""ignored""#), "{task}");
+            assert!(!script.contains("report_raw_error"), "{task}");
+            if task != UNSUPPORTED_TASK { assert!(script.contains(r#""deferred""#)); }
+            let _ = rhai::Engine::new().compile(&script).unwrap();
+            owl::replace_all_property_literals(&mut conn, task, "foundation:script", &["custom"], "test").unwrap();
+            sync(&mut conn).unwrap();
+            assert_eq!(owl::get_literal_property(&conn, task, "foundation:script").unwrap().as_deref(), Some("custom"));
+        }
+    }
 
     #[test]
     fn upgrades_whatsapp_only_for_the_packaged_script() {

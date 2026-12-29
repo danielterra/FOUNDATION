@@ -1399,7 +1399,7 @@ Example — find all active Tasks whose due date is before this Project's deadli
         ToolTemplate {
             name: "datasync_list_raw".to_string(),
             array_mode: false,
-            description: "Lists RawDataRecords for a DataSource, optionally filtered by transformStatus. Pending records with an unsupported-event reason are skipped by default so they do not block eligible records; set include_unsupported=true to inspect them in the page. Returns items, next_cursor, has_more, counts_by_status, snapshot_tx. On later pages, echo the first response's snapshot_tx and pass next_cursor as after_tx to keep membership and status counts frozen.".to_string(),
+            description: "Lists RawDataRecords for a DataSource, optionally filtered by transformStatus. Pending includes legacy unsupported entries by default. Set include_unsupported=false to hide those entries. Use include_outcome=true for reason and origin metadata without payloads. Returns items, next_cursor, has_more, counts_by_status, snapshot_tx. On later pages, echo the first response's snapshot_tx and pass next_cursor as after_tx to keep membership and status counts frozen.".to_string(),
             parameters: vec![
                 Parameter {
                     name: "data_source_iri".to_string(),
@@ -1418,9 +1418,14 @@ Example — find all active Tasks whose due date is before this Project's deadli
                 Parameter {
                     name: "include_unsupported".to_string(),
                     param_type: "boolean".to_string(),
-                    description: "Include Pending records whose transformError begins with unsupported. Default: false for fair automation scans; the full Pending state remains visible in DataSource summaries and record inspection.".to_string(),
+                    description: "Include legacy unsupported Pending records. Defaults to true for inspection.".to_string(),
                     required: false,
                     schema: None,
+                },
+                Parameter {
+                    name: "include_outcome".into(), param_type: "boolean".into(),
+                    description: "Include transform_reason and raw_source_ref without retrieving the payload. Defaults to false.".into(),
+                    required: false, schema: None,
                 },
                 Parameter {
                     name: "limit".to_string(),
@@ -1508,7 +1513,7 @@ Example — find all active Tasks whose due date is before this Project's deadli
         ToolTemplate {
             name: "datasync_mark_raw_error".to_string(),
             array_mode: false,
-            description: "Mark a Pending RawDataRecord as Error with a short transform reason while preserving its payload. The record must belong to the supplied DataSource. Use for deterministic unsupported or incomplete inputs and for dependencies that need an explicit retry; Error records can be retried with datasync_retry_transform.".to_string(),
+            description: "Record an explicit automation decision on one Pending RAW owned by the source. Use ignored for a terminal non-error, deferred for a retry with backoff, or error for failure. Reason text never selects the outcome. Reconciliation is for reviewed historical unsupported classifications only.".into(),
             parameters: vec![
                 Parameter {
                     name: "data_source_iri".to_string(),
@@ -1530,6 +1535,19 @@ Example — find all active Tasks whose due date is before this Project's deadli
                     description: "Short, safe reason category. Do not include message content or personal identifiers.".to_string(),
                     required: true,
                     schema: None,
+                },
+                Parameter {
+                    name: "outcome".into(), param_type: "string".into(),
+                    description: "Explicit result. Defaults to error. Ignored preserves payload, reason and retry history without scheduling work.".into(),
+                    required: false,
+                    schema: Some(serde_json::json!({"type":"string","enum":["ignored","deferred","error"]})),
+                },
+                Parameter {
+                    name: "reconcile".into(), param_type: "object".into(),
+                    description: "Only when repairing a legacy unsupported Pending RAW: use ignored and the exact persisted reason. Preview with dry_run=true, then commit the same snapshot only if unchanged.".into(),
+                    required: false,
+                    schema: Some(serde_json::json!({"type":"object","additionalProperties":false,
+                        "required":["snapshot_tx","dry_run"],"properties":{"snapshot_tx":{"type":"integer","minimum":1},"dry_run":{"type":"boolean"}}})),
                 },
             ],
         },

@@ -133,16 +133,22 @@ pub fn datasync_list_raw(conn: &Connection, args: &Value) -> ToolResult {
             break;
         }
     }
+    let include_outcome = args["include_outcome"].as_bool().unwrap_or(false);
     let records_json: Vec<Value> = records
         .iter()
         .map(|record| {
-            serde_json::json!({
+            let mut item = serde_json::json!({
                 "iri": record.iri,
                 "external_id": record.external_id,
                 "received_at": record.received_at,
                 "transform_status": record.transform_status,
                 "retry_count": record.retry_count,
-            })
+            });
+            if include_outcome {
+                item["transform_reason"] = serde_json::json!(record.transform_reason);
+                item["raw_source_ref"] = serde_json::json!(record.raw_source_ref);
+            }
+            item
         })
         .collect();
     tool_result(Ok(serde_json::json!({
@@ -214,60 +220,34 @@ pub fn datasync_lookup_sync_target(conn: &Connection, args: &Value) -> ToolResul
     }
 }
 
-/// Preserve a staged record while recording its transform outcome. Unsupported
-/// source/event types remain Pending with a reason, as required by Data Sync's
-/// resumability contract; other deterministic failures move to Error.
+/// The name is retained for existing MCP callers. The transform supplies
+/// the outcome explicitly, independently of the human-readable reason.
 pub fn datasync_mark_raw_error(conn: &mut Connection, args: &Value) -> ToolResult {
-    let data_source_iri = match args["data_source_iri"].as_str().filter(|value| !value.is_empty()) {
-        Some(value) => value.to_string(),
-        None => return tool_result(Err("data_source_iri is required".into())),
-    };
-    let raw_record_iri = match args["raw_record_iri"].as_str().filter(|value| !value.is_empty()) {
-        Some(value) => value.to_string(),
-        None => return tool_result(Err("raw_record_iri is required".into())),
-    };
-    let reason = match args["reason"].as_str().map(str::trim).filter(|value| !value.is_empty()) {
-        Some(value) if value.len() <= 512 => value.to_string(),
-        Some(_) => return tool_result(Err("reason must be at most 512 bytes".into())),
-        None => return tool_result(Err("reason is required".into())),
-    };
-
-    let result = crate::owl::with_transaction(conn, |conn| {
-        let raw = crate::core_ontology::data_sync::inspect_raw_record(conn, &raw_record_iri)?;
-        if raw.data_source_iri.as_deref() != Some(data_source_iri.as_str()) {
-            return Err("RawDataRecord does not belong to the supplied DataSource".into());
-        }
-        if raw.transform_status.as_deref() != Some("foundation:Pending") {
-            return Err("RawDataRecord is not Pending".into());
-        }
-        if reason.starts_with("deferred_dependency:") {
-            crate::core_ontology::data_sync::defer_raw_retry_in_transaction(conn, &data_source_iri, &raw_record_iri, &reason, chrono::Utc::now())?;
-        } else if reason.starts_with("unsupported") {
-            Individual::clear_property(conn, &raw_record_iri, "foundation:transformError", "data_sync")
-                .map_err(|error| error.to_string())?;
-            Individual::new(&raw_record_iri)
-                .add_property(
-                    conn,
-                    "foundation:transformError",
-                    vec![Object::Literal {
-                        value: reason,
-                        datatype: Some("xsd:string".into()),
-                        language: None,
-                    }],
-                    "data_sync",
-                )
-                .map_err(|error| error.to_string())?;
+    use crate::core_ontology::data_sync::raw_outcome::{self, Outcome, Reconcile};
+    tool_result((|| {
+        let required = |key: &str| args[key].as_str().map(str::trim)
+            .filter(|v| !v.is_empty()).ok_or_else(|| format!("{key} is required"));
+        let source = required("data_source_iri")?;
+        let raw = required("raw_record_iri")?;
+        let reason = required("reason")?;
+        if reason.len() > 512 { return Err("reason must be at most 512 bytes".into()); }
+        let outcome = if args["outcome"].is_null() {
+            Outcome::Error
         } else {
-            crate::core_ontology::data_sync::mark_raw_error(conn, &raw_record_iri, &reason)?;
+            serde_json::from_value::<Outcome>(args["outcome"].clone())
+                .map_err(|_| "outcome must be error, deferred or ignored")?
+        };
+        let review = serde_json::from_value::<Option<Reconcile>>(args["reconcile"].clone())
+            .map_err(|_| "reconcile requires snapshot_tx and dry_run")?;
+        if args.get("dry_run").is_some() || args.get("snapshot_tx").is_some() {
+            return Err("Pass dry_run and snapshot_tx inside reconcile".into());
         }
-        Ok(())
-    });
-    tool_result(result.map(|_| serde_json::json!({"marked": true})))
+        let receipt = raw_outcome::record(conn, source, raw, reason, outcome, review)?;
+        Ok(serde_json::json!({"marked":receipt.marked,"would_change":receipt.would_change}))
+    })())
 }
 
-/// Requeue only retryable dependency deferrals from one source. Unsupported
-/// events remain Pending with a reason and may be explicitly retried by IRI
-/// after support is added.
+/// Requeue only retryable dependency errors from one source.
 pub fn datasync_requeue_deferred(conn: &mut Connection, args: &Value) -> ToolResult {
     let data_source_iri = match args["data_source_iri"].as_str().filter(|value| !value.is_empty()) {
         Some(value) => value.to_string(),
@@ -277,33 +257,19 @@ pub fn datasync_requeue_deferred(conn: &mut Connection, args: &Value) -> ToolRes
         let records = crate::core_ontology::data_sync::error_records_of_source(conn, &data_source_iri)?;
         let mut requeued = 0usize;
         for raw_iri in records {
-            let detail = crate::core_ontology::data_sync::inspect_raw_record(conn, &raw_iri)?;
-            if detail.data_source_iri.as_deref() != Some(data_source_iri.as_str())
-                || detail.raw_source_ref.as_deref() == Some(wa_recovery::RECOVERY_RAW_SOURCE)
-                || !detail.transform_error.as_deref().is_some_and(|reason| reason.starts_with("deferred_dependency:"))
-            {
-                continue;
-            }
-            crate::owl::with_transaction(conn, |conn| {
-                let next_retry = crate::owl::get_literal_property(conn, &raw_iri, "foundation:retryCount")
-                    .map_err(|error| error.to_string())?
-                    .and_then(|value| value.parse::<u32>().ok())
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .ok_or_else(|| "retryCount overflow".to_string())?;
-                Individual::clear_property(conn, &raw_iri, "foundation:transformError", "data_sync")
-                    .map_err(|error| error.to_string())?;
-                Individual::new(&raw_iri)
-                    .add_property(conn, "foundation:hasStatus", vec![Object::Iri("foundation:Pending".into())], "data_sync")
-                    .map_err(|error| error.to_string())?;
-                Individual::new(&raw_iri)
-                    .add_property(conn, "foundation:retryCount", vec![Object::Literal {
-                        value: next_retry.to_string(), datatype: Some("xsd:integer".into()), language: None,
-                    }], "data_sync")
-                    .map_err(|error| error.to_string())?;
-                Ok(())
+            let changed = crate::owl::with_transaction(conn, |conn| {
+                let detail = crate::core_ontology::data_sync::inspect_raw_record(conn, &raw_iri)?;
+                if detail.data_source_iri.as_deref() != Some(data_source_iri.as_str())
+                    || detail.transform_status.as_deref() != Some(crate::core_ontology::data_sync::STATUS_ERROR)
+                    || detail.raw_source_ref.as_deref() == Some(wa_recovery::RECOVERY_RAW_SOURCE)
+                    || !detail.transform_error.as_deref().is_some_and(|r| r.starts_with("deferred_dependency:"))
+                {
+                    return Ok(false);
+                }
+                requeue_raw_for_retry(conn, &raw_iri)?;
+                Ok(true)
             })?;
-            requeued += 1;
+            requeued += usize::from(changed);
         }
         Ok(requeued)
     })();
@@ -517,9 +483,7 @@ pub fn datasync_list_runs(conn: &Connection, args: &Value) -> ToolResult {
     )
 }
 
-/// Decides whether a single RawDataRecord may be retried, returning its
-/// DataSource. Explicitly named Pending records with an unsupported reason are
-/// also eligible; source-wide retries still select Error records only.
+/// Retry Error records only. Pending belongs to the scheduler and Ignored is terminal.
 pub async fn datasync_retry_transform_tool(args: &Value, app: Option<&AppHandle>) -> ToolResult {
     // @story foundation:UserStory_1780503991532
     // @ac foundation:AcceptanceCriterion_1780782436979
@@ -688,8 +652,9 @@ pub(crate) fn retry_lane(
     Ok(RetryLane::History(ds))
 }
 
-fn requeue_raw_for_retry(conn: &mut Connection, raw_iri: &str) -> Result<String, String> {
-    crate::core_ontology::data_sync::increment_retry_count(conn, raw_iri)?;
+pub(crate) fn requeue_raw_for_retry(conn: &mut Connection, raw_iri: &str) -> Result<String, String> {
+    crate::core_ontology::data_sync::validate_retryable(conn, raw_iri)?;
+    crate::core_ontology::data_sync::increment_retry_count_in_transaction(conn, raw_iri)?;
     // A record heading back to Pending carries no verdict yet — leaving the
     // old error behind makes a queued record read as still-failed.
     Individual::clear_property(conn, raw_iri, "foundation:transformError", "data_sync")
@@ -1191,7 +1156,7 @@ fn trigger_transform_automation_inner<'a>(
                     continue;
                 }
                 // Success must either complete the RAW, explicitly defer it, or
-                // classify it as unsupported. A no-op must not spin indefinitely.
+                // report a terminal outcome. A no-op must not spin indefinitely.
                 let checked_raw = raw_iri.clone();
                 let checked_source = source_key.clone();
                 let outcome = app_clone.state::<crate::owl::DbExecutor>().write(move |conn| {
@@ -4679,7 +4644,7 @@ mod multi_entity_transform_tests {
     }
 
     #[test]
-    fn deferred_revision_and_unsupported_records_survive_reopen_then_retry() {
+    fn deferred_revision_resumes_and_ignored_record_stays_terminal_after_restart() {
         let (mut conn, source, _) = setup();
         let dependency_raw = "test:raw-dependency-before-target";
         let target_raw = "test:raw-dependency-target";
@@ -4699,7 +4664,7 @@ mod multi_entity_transform_tests {
         let first_attempt = write_datasync_entities(&mut conn, source, dependency_raw, &[dependency.clone()], true).unwrap_err();
         assert!(first_attempt.contains("does not exist in the graph"), "{first_attempt}");
         assert!(datasync_mark_raw_error(&mut conn, &serde_json::json!({
-            "data_source_iri":source,"raw_record_iri":dependency_raw,"reason":"deferred_dependency:target_missing"
+            "data_source_iri":source,"raw_record_iri":dependency_raw,"outcome":"deferred","reason":"deferred_dependency:target_missing"
         })).success);
         assert_eq!(crate::core_ontology::data_sync::inspect_raw_record(&conn, dependency_raw).unwrap().transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_PENDING));
 
@@ -4726,10 +4691,10 @@ mod multi_entity_transform_tests {
         assert_eq!(crate::owl::get_literal_property(&conn, &newer[0], "rdfs:label").unwrap().as_deref(), Some("newer"));
 
         assert!(datasync_mark_raw_error(&mut conn, &serde_json::json!({
-            "data_source_iri":source,"raw_record_iri":unknown_raw,"reason":"unsupported_event_type"
+            "data_source_iri":source,"raw_record_iri":unknown_raw,"outcome":"ignored","reason":"unsupported_event_type"
         })).success);
         let unknown = crate::core_ontology::data_sync::inspect_raw_record(&conn, unknown_raw).unwrap();
-        assert_eq!(unknown.transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_PENDING));
+        assert_eq!(unknown.transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_SKIPPED));
         assert_eq!(unknown.transform_error.as_deref(), Some("unsupported_event_type"));
         assert!(crate::owl::get_iri_property(&conn, unknown_raw, "foundation:transformedInto").unwrap().is_none());
 
@@ -4743,9 +4708,7 @@ mod multi_entity_transform_tests {
         assert_eq!(crate::core_ontology::data_sync::inspect_raw_record(&conn, dependency_raw).unwrap().transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_PENDING));
         assert_eq!(crate::core_ontology::data_sync::inspect_raw_record(&conn, unknown_raw).unwrap().transform_error.as_deref(), Some("unsupported_event_type"));
 
-        // After support is enabled, the explicit retry path clears the unsupported
-        // marker. The same production list filter used by the selector can then see it.
-        requeue_raw_for_retry(&mut conn, unknown_raw).unwrap();
+        assert!(requeue_raw_for_retry(&mut conn, unknown_raw).is_err());
         let eligible = datasync_list_raw(&conn, &serde_json::json!({
             "data_source_iri": source,
             "transform_status": "foundation:Pending",
@@ -4753,24 +4716,15 @@ mod multi_entity_transform_tests {
             "limit": 100
         }));
         assert!(eligible.success, "{:?}", eligible.error);
-        assert!(eligible.result.unwrap()["items"].as_array().unwrap().iter().any(|item| item["iri"] == unknown_raw));
+        assert!(!eligible.result.unwrap()["items"].as_array().unwrap().iter().any(|item| item["iri"] == unknown_raw));
 
         let resumed: Vec<String> = serde_json::from_str(&write_datasync_entities(&mut conn, source, dependency_raw, &[dependency], true).unwrap()).unwrap();
         assert_eq!(crate::owl::get_iri_property(&conn, &resumed[0], "test:linksTo").unwrap().as_deref(), Some(target_iri.as_str()));
         assert_eq!(crate::core_ontology::data_sync::inspect_raw_record(&conn, dependency_raw).unwrap().transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_TRANSFORMED));
 
-        // This call represents a transform after the mapper adds support for the format.
-        let newly_supported = DataSyncEntityWrite {
-            class_iri: "test:Thing".into(), external_id: "newly-supported-event".into(),
-            properties: serde_json::json!({"label":"Supported after restart"}), target_iri: None,
-            resolve_unique: None, replace_properties: Vec::new(), require_compatible_existing_properties: Vec::new(), revision_guard: None,
-        };
-        let result: Vec<String> = serde_json::from_str(&write_datasync_entities(&mut conn, source, unknown_raw, &[newly_supported.clone()], true).unwrap()).unwrap();
-        let replay: Vec<String> = serde_json::from_str(&write_datasync_entities(&mut conn, source, unknown_raw, &[newly_supported], true).unwrap()).unwrap();
-        assert_eq!(replay, result);
-        let completed = crate::core_ontology::data_sync::inspect_raw_record(&conn, unknown_raw).unwrap();
-        assert_eq!(completed.transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_TRANSFORMED));
-        assert!(completed.transform_error.is_none());
+        let ignored = crate::core_ontology::data_sync::inspect_raw_record(&conn, unknown_raw).unwrap();
+        assert_eq!(ignored.transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_SKIPPED));
+        assert_eq!(ignored.transform_error.as_deref(), Some("unsupported_event_type"));
     }
 
     #[test]
@@ -4779,7 +4733,7 @@ mod multi_entity_transform_tests {
         let marked = datasync_mark_raw_error(&mut conn, &serde_json::json!({
             "data_source_iri": source,
             "raw_record_iri": raw,
-            "reason": "deferred_dependency:target_missing"
+            "outcome":"deferred","reason": "deferred_dependency:target_missing"
         }));
         assert!(marked.success, "{:?}", marked.error);
         let detail = crate::core_ontology::data_sync::inspect_raw_record(&conn, raw).unwrap();
@@ -4790,14 +4744,17 @@ mod multi_entity_transform_tests {
     #[test]
     fn unsupported_replaces_previous_deferred_reason_and_stops_selection() {
         let (mut conn, source, raw) = setup();
-        for reason in ["deferred_dependency:target_missing", "unsupported:retry_limit"] {
+        for (outcome, reason) in [("deferred", "deferred_dependency:target_missing"), ("ignored", "unsupported:retry_limit")] {
             let marked = datasync_mark_raw_error(&mut conn, &serde_json::json!({
-                "data_source_iri":source,"raw_record_iri":raw,"reason":reason
+                "data_source_iri":source,"raw_record_iri":raw,"outcome":outcome,"reason":reason
             }));
             assert!(marked.success, "{:?}", marked.error);
         }
         let detail = crate::core_ontology::data_sync::inspect_raw_record(&conn, raw).unwrap();
         assert_eq!(detail.transform_error.as_deref(), Some("unsupported:retry_limit"));
+        assert_eq!(detail.transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_SKIPPED));
+        assert_eq!(detail.retry_count, Some(1));
+        assert_eq!(crate::owl::get_literal_property(&conn, raw, "foundation:rawNextRetryAt").unwrap(), None);
         let (eligible, _) = crate::core_ontology::data_sync::list_eligible_raw_iris(
             &conn, source, 10, chrono::Utc::now(), &std::collections::HashSet::new()
         ).unwrap();
@@ -4827,9 +4784,9 @@ mod multi_entity_transform_tests {
             let result = write_datasync_entities(&mut conn, source, raw, &[entity.clone()], true).unwrap();
             assert_eq!(write_datasync_entities(&mut conn, source, raw, &[entity], true).unwrap(), result);
         }
-        for (raw, reason) in [(deferred, "deferred_dependency:target_missing"), (unsupported, "unsupported:format")] {
+        for (raw, outcome, reason) in [(deferred, "deferred", "deferred_dependency:target_missing"), (unsupported, "ignored", "unsupported:format")] {
             let result = datasync_mark_raw_error(&mut conn, &serde_json::json!({
-                "data_source_iri":source,"raw_record_iri":raw,"reason":reason
+                "data_source_iri":source,"raw_record_iri":raw,"outcome":outcome,"reason":reason
             }));
             assert!(result.success, "{:?}", result.error);
         }
@@ -4867,35 +4824,35 @@ mod multi_entity_transform_tests {
         );
     }
 
+    mod ignored_tests {
+        use super::*;
+        include!("data_sync/ignored_tests.rs");
+    }
+
     #[test]
-    fn unsupported_raw_stays_pending_with_reason_and_requires_owning_source() {
+    fn ignored_raw_is_terminal_with_reason_and_requires_owning_source() {
         let (mut conn, source, raw) = setup();
         let marked = datasync_mark_raw_error(
             &mut conn,
             &serde_json::json!({
                 "data_source_iri": source,
                 "raw_record_iri": raw,
-                "reason": "unsupported_event_type"
+                "outcome":"ignored","reason": "unsupported_event_type"
             }),
         );
         assert!(marked.success, "{:?}", marked.error);
         let detail = crate::core_ontology::data_sync::inspect_raw_record(&conn, raw)
-            .expect("inspect pending unsupported record");
-        assert_eq!(detail.transform_status.as_deref(), Some("foundation:Pending"));
+            .expect("inspect ignored record");
+        assert_eq!(detail.transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_SKIPPED));
         assert_eq!(detail.transform_error.as_deref(), Some("unsupported_event_type"));
-        assert!(detail.raw_payload.is_some(), "Pending preserves the structured RAW payload");
-        assert_eq!(
-            crate::core_ontology::data_sync::validate_retryable(&conn, raw).unwrap(),
-            source,
-            "explicit retry remains available after support is added"
-        );
-
+        assert!(detail.raw_payload.is_some(), "Ignored preserves the structured RAW payload");
+        assert!(crate::core_ontology::data_sync::validate_retryable(&conn, raw).is_err());
         let wrong_source = datasync_mark_raw_error(
             &mut conn,
             &serde_json::json!({
                 "data_source_iri": "foundation:DataSource_other",
                 "raw_record_iri": raw,
-                "reason": "unsupported_event_type"
+                "outcome":"ignored","reason": "unsupported_event_type"
             }),
         );
         assert!(!wrong_source.success);
@@ -5286,12 +5243,12 @@ mod multi_entity_transform_tests {
 
         assert!(datasync_mark_raw_error(
             &mut conn,
-            &serde_json::json!({"data_source_iri":source,"raw_record_iri":raw,"reason":"unsupported_event_type"}),
+            &serde_json::json!({"data_source_iri":source,"raw_record_iri":raw,"outcome":"ignored","reason":"unsupported_event_type"}),
         ).success);
         let requeued = datasync_requeue_deferred(&mut conn, &serde_json::json!({"data_source_iri":source}));
         assert_eq!(requeued.result.unwrap()["requeued_count"], 0);
         let detail = crate::core_ontology::data_sync::inspect_raw_record(&conn, raw).unwrap();
-        assert_eq!(detail.transform_status.as_deref(), Some("foundation:Pending"));
+        assert_eq!(detail.transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_SKIPPED));
         assert_eq!(detail.transform_error.as_deref(), Some("unsupported_event_type"));
     }
 
@@ -5320,7 +5277,7 @@ mod multi_entity_transform_tests {
         );
         assert!(datasync_mark_raw_error(
             &mut conn,
-            &serde_json::json!({"data_source_iri":source,"raw_record_iri":raw,"reason":"deferred_dependency:media_download_failed"}),
+            &serde_json::json!({"data_source_iri":source,"raw_record_iri":raw,"outcome":"deferred","reason":"deferred_dependency:media_download_failed"}),
         ).success);
         let requeued = datasync_requeue_deferred(&mut conn, &serde_json::json!({"data_source_iri":source}));
         assert!(requeued.success, "retry queue: {:?}", requeued.error);

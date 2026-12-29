@@ -187,7 +187,7 @@ async fn send_page(
         } else {
             body.conversation = Some("same content".into());
         }
-        web.message = MessageField::some(body);
+        if *id != "notice" { web.message = MessageField::some(body); }
         let mut item = wa::HistorySyncMsg::default();
         item.message = MessageField::some(web);
         conv.messages.push(item);
@@ -245,9 +245,19 @@ async fn apply(db: &DbExecutor, raw: &str, media: Option<&str>) {
         });
         let encoded = engine.eval::<String>(NORMALIZER).unwrap();
         let value: Value = serde_json::from_str(&encoded).unwrap();
-        assert!(matches!(value["kind"].as_str(), Some("text" | "image")), "{value}");
-        engine.register_fn("owl_get_one", move |_: rhai::ImmutableString, _: rhai::ImmutableString| encoded.clone());
-        assert_eq!(engine.eval::<String>(MATERIALIZE).unwrap(), iri);
+        let script = match value["kind"].as_str() {
+            Some("unsupported") => include_str!("../../../core_ontology/contracts/whatsapp_unsupported.rhai"),
+            Some("text" | "image") => MATERIALIZE,
+            _ => panic!("unexpected synthetic route"),
+        };
+        engine.register_fn("owl_get_one", move |_: rhai::ImmutableString, prop: rhai::ImmutableString| {
+            if prop.as_str() == "foundation:dataSyncEventKind" {
+                value["kind"].as_str().unwrap().to_string()
+            } else {
+                encoded.clone()
+            }
+        });
+        assert_eq!(engine.eval::<String>(script).unwrap(), iri);
     }).await.unwrap()
 }
 
@@ -596,6 +606,36 @@ async fn error_retry_is_scoped_to_a_committed_history_item() {
     })
     .await
     .unwrap();
+    assert!(ordinary(&db, &ds).await.is_empty());
+    assert!(resume_pages(&db, &ds).await.unwrap().is_empty());
+    let state = import_cursor(&db, &ds).await;
+    assert!(state["imported_through"].is_null() && state["recapture_from"].is_null());
+}
+
+#[tokio::test]
+async fn unsupported_notice_is_terminal_without_advancing_imported_through() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("ignored.db");
+    let db = fixture(&path).await;
+    let (adapter, ds) = capture(&db).await;
+    reserve(&db, &ds).await;
+    page(&adapter, Some(REQUEST), &[("notice", 190)]).await;
+    let item = resume_pages(&db, &ds).await.unwrap()[0][0].clone();
+    apply(&db, &item, None).await;
+    finish_page(&db, &ds, &item).await.unwrap();
+    drop(adapter);
+    drop(db);
+    let db = store::synthetic_whatsapp_executor(&path);
+    let source = ds.clone();
+    db.read(move |conn| {
+        let raw = inspect_raw_record(conn, &item)?;
+        assert_eq!(raw.transform_status.as_deref(), Some(sync::STATUS_SKIPPED));
+        assert_eq!(raw.transform_error.as_deref(), Some("unsupported:message_payload_missing"));
+        assert_eq!(raw.retry_count.unwrap_or_default(), 0);
+        assert!(raw.raw_payload.is_some());
+        assert!(api::retry_lane(conn, &item, true, Some(&source)).is_err());
+        Ok(())
+    }).await.unwrap();
     assert!(ordinary(&db, &ds).await.is_empty());
     assert!(resume_pages(&db, &ds).await.unwrap().is_empty());
     let state = import_cursor(&db, &ds).await;

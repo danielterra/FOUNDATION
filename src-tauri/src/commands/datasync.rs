@@ -2,9 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use tauri::{AppHandle, State};
 
-use crate::owl::{DbExecutor, Individual, Object};
-
-const STATUS_PENDING: &str = "foundation:Pending";
+use crate::owl::{DbExecutor, Individual};
 
 #[derive(serde::Serialize)]
 pub struct DataSourceSummary {
@@ -221,32 +219,15 @@ pub async fn datasync__retry_raw(
         return Err("raw_record_iri is required".to_string());
     }
 
-    let raw_iri_clone = raw_record_iri.clone();
-    // Same guard the MCP tool uses — one definition of "may this be retried".
+    // Status validation and requeue share a write transaction. A stale
+    // inspector selection must never revive a terminal or claimed record.
     let ds_iri = executor
-        .read(move |conn| crate::core_ontology::data_sync::validate_retryable(conn, &raw_iri_clone))
-        .await?;
-
-    let raw_iri_write = raw_record_iri.clone();
-    executor
         .write(move |conn| {
-            crate::core_ontology::data_sync::increment_retry_count(conn, &raw_iri_write)?;
-            Individual::clear_property(
-                conn,
-                &raw_iri_write,
-                "foundation:transformError",
-                "datasync_retry_raw",
-            )
-            .map_err(|e| e.to_string())?;
-            Individual::new(&raw_iri_write)
-                .add_property(
-                    conn,
-                    "foundation:hasStatus",
-                    vec![Object::Iri(STATUS_PENDING.to_string())],
-                    "datasync_retry_raw",
-                )
-                .map_err(|e| e.to_string())?;
-            Ok(String::new())
+            crate::owl::with_transaction(conn, |conn| {
+                let source = crate::core_ontology::data_sync::validate_retryable(conn, &raw_record_iri)?;
+                crate::ai::functions::data_sync::requeue_raw_for_retry(conn, &raw_record_iri)?;
+                Ok(source)
+            })
         })
         .await?;
 

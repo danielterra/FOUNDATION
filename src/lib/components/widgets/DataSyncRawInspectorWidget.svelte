@@ -67,7 +67,7 @@
     { key: 'pending',     label: 'Pending',    iri: STATUS_PENDING   },
     { key: 'transformed', label: 'Transformed',iri: STATUS_TRANSFORMED },
     { key: 'error',       label: 'Error',      iri: STATUS_ERROR     },
-    { key: 'skipped',     label: 'Skipped',    iri: STATUS_SKIPPED   },
+    { key: 'skipped',     label: 'Ignorado',    iri: STATUS_SKIPPED   },
   ];
 
   type PillVariant = 'neutral' | 'success' | 'error' | 'skipped' | 'pending';
@@ -405,10 +405,11 @@
                         </dl>
 
                         {#if detail.transform_error}
-                          <div class="transform-error-block">
+                          {@const ignored = detail.transform_status === STATUS_SKIPPED}
+                          <div class="transform-error-block" class:ignored>
                             <div class="block-label error-label">
-                              <span class="material-symbols-outlined">error</span>
-                              transformError
+                              <span class="material-symbols-outlined" aria-hidden="true">{ignored ? 'info' : 'error'}</span>
+                              {ignored ? 'Motivo' : 'transformError'}
                             </div>
                             <pre class="error-pre">{detail.transform_error}</pre>
                           </div>
@@ -827,6 +828,7 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
+    --reason-color: var(--color-error);
   }
 
   .block-label {
@@ -837,11 +839,15 @@
     text-transform: uppercase;
   }
 
+  .transform-error-block.ignored {
+    --reason-color: var(--color-neutral-secondary);
+  }
+
   .error-label {
     display: flex;
     align-items: center;
     gap: 4px;
-    color: var(--color-error);
+    color: var(--reason-color);
   }
 
   .error-label .material-symbols-outlined {
@@ -851,9 +857,9 @@
   .error-pre {
     margin: 0;
     padding: 8px 10px;
-    background: color-mix(in srgb, var(--color-error) 10%, transparent);
+    background: color-mix(in srgb, var(--reason-color) 10%, transparent);
     border-radius: var(--radius);
-    color: var(--color-error);
+    color: var(--reason-color);
     font-family: var(--font-family-app);
     font-size: 11px;
     line-height: 1.5;

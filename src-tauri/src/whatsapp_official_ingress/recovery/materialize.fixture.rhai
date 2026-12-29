@@ -19,8 +19,8 @@ fn message_external_id(ds, chat, id, actor, from_me) {
     "message|" + sha256_hex(ds) + "|" + chat + "|" + id + "|" + actor + "|" + from_me.to_string()
 }
 fn account_person_key() { "whatsapp-account" }
-fn report_raw_error(ds, raw_iri, reason) {
-    let result = parse_json(mcp("datasync_mark_raw_error", to_json(#{"data_source_iri":ds,"raw_record_iri":raw_iri,"reason":reason})));
+fn report_raw_outcome(ds, raw_iri, outcome, reason) {
+    let result = parse_json(mcp("datasync_mark_raw_error", to_json(#{"data_source_iri":ds,"raw_record_iri":raw_iri,"outcome":outcome,"reason":reason})));
     if !result["success"] { throw "datasync_mark_raw_error RAW " + raw_iri + ": " + str(result["error"]); }
 }
 let control = ctx_get("self");
@@ -50,7 +50,7 @@ if source_ref == "whatsapp-live" { msg = envelope["message"]; display = str(enve
 else if source_ref == "whatsapp-history-message" { msg = envelope["history_message"]["message"]["message"]; display = str(envelope["history_message"]["push_name"]); }
 else if source_ref == "whatsapp-history-status" { msg = envelope["status"]["message"]; display = str(envelope["status"]["push_name"]); }
 else { throw "Data Sync normalized source is unsupported"; }
-if msg == () { report_raw_error(ds, raw_iri, "unsupported:message_payload_missing"); return raw_iri; }
+if msg == () { report_raw_outcome(ds, raw_iri, "ignored", "unsupported:message_payload_missing"); return raw_iri; }
 let account_key = account_person_key();
 let account_iri = person_iri(ds, account_key);
 let actor_key = if from_me { account_key } else { sender_key };
@@ -74,7 +74,7 @@ let content = message_text(msg);
     let sender_iri = if from_me { account_iri } else { person_iri(ds, sender_key) };
     let receiver_iri = if from_me { peer_iri } else { account_iri };
     if timestamp <= 0 {
-        report_raw_error(ds, raw_iri, "unsupported:message_timestamp_missing");
+        report_raw_outcome(ds, raw_iri, "ignored", "unsupported:message_timestamp_missing");
         return raw_iri;
     }
     let people = [person_entity(ds, account_key, "Conta WhatsApp", "Conta WhatsApp")];
@@ -131,5 +131,5 @@ let content = message_text(msg);
     if media_error != "" { upsert_args["complete_raw"] = false; }
     let result = parse_json(mcp("datasync_upsert_item", to_json(upsert_args)));
     if !result["success"] { throw "datasync_upsert_item RAW " + raw_iri + ": " + str(result["error"]); }
-    if media_error != "" { report_raw_error(ds, raw_iri, "deferred_dependency:" + media_error); }
+    if media_error != "" { report_raw_outcome(ds, raw_iri, "deferred", "deferred_dependency:" + media_error); }
 return raw_iri;
