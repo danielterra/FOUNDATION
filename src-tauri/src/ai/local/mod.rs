@@ -227,6 +227,121 @@ fn result_reference_text(iri: &str) -> String {
     )
 }
 
+// @ac foundation:AcceptanceCriterion_1798510945453
+// Require one successful, persisted read with a matching earlier call. Never
+// let a duplicate ID, an error or a write qualify by the size of its payload.
+fn verified_read<'a>(
+    turn: &'a [ChatMessage],
+    position: usize,
+    tool_use_id: &str,
+) -> Option<&'a str> {
+    use crate::ai::providers::ContentBlock;
+    if tool_use_id.is_empty() || turn[position].role != "user" {
+        return None;
+    }
+    let mut calls = 0;
+    let mut results = 0;
+    for (i, message) in turn.iter().enumerate() {
+        let MessageContent::ContentBlocks(blocks) = &message.content else {
+            continue;
+        };
+        for b in blocks {
+            match b {
+                ContentBlock::ToolUse { id, name, input } if id == tool_use_id => {
+                    if i >= position
+                        || message.role != "assistant"
+                        || !crate::ai::functions::is_read_only_tool(name)
+                        || name == "unzip_file"
+                        || (name == "read_property_page"
+                            && input["property_iri"] == "anthropic:resultContent")
+                    {
+                        return None;
+                    }
+                    calls += 1;
+                }
+                ContentBlock::ToolResult {
+                    tool_use_id: id,
+                    is_error,
+                    ..
+                } if id == tool_use_id => {
+                    if *is_error != Some(false) {
+                        return None;
+                    }
+                    results += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    if calls != 1 || results != 1 {
+        return None;
+    }
+    let mut refs = turn[position]
+        .tool_result_refs
+        .iter()
+        .filter(|(id, _)| id == tool_use_id);
+    let (_, iri) = refs.next()?;
+    if refs.next().is_some()
+        || turn
+            .iter()
+            .flat_map(|m| &m.tool_result_refs)
+            .filter(|(_, r)| r == iri)
+            .count()
+            != 1
+    {
+        return None;
+    }
+    Some(iri)
+}
+
+fn compact_result(iri: &str, text: &str) -> String {
+    let mut reference = result_reference_text(iri);
+    // Keep small structured facts without copying unbounded text, bodies or
+    // arguments. The original persisted block remains the lossless cursor.
+    if let Ok(data) = serde_json::from_str::<serde_json::Value>(text) {
+        let mut facts = serde_json::Map::new();
+        for key in [
+            "total",
+            "has_more",
+            "next_page",
+            "snapshot_tx",
+            "has_next_page",
+            "page",
+        ] {
+            if data[key].is_boolean() || data[key].is_u64() {
+                facts.insert(key.into(), data[key].clone());
+            }
+        }
+        for key in ["individuals", "classes", "entities"] {
+            let Some(items) = data[key].as_array() else {
+                continue;
+            };
+            let ids: Vec<_> = items
+                .iter()
+                .filter_map(|i| i["iri"].as_str().or_else(|| i["id"].as_str()))
+                .filter(|id| {
+                    id.len() <= 128
+                        && !id.contains(['<', '>'])
+                        && id.contains(':')
+                        && !id.chars().any(char::is_whitespace)
+                })
+                .take(4)
+                .collect();
+            if !ids.is_empty() {
+                facts.insert("sample_iris".into(), serde_json::json!(ids));
+            }
+        }
+        if !facts.is_empty() {
+            let info = serde_json::Value::Object(facts).to_string();
+            if reference.len() + info.len() + 1 < text.len() {
+                reference.push('\n');
+                reference.push_str(&info);
+            }
+        }
+    }
+    reference
+}
+
 // Keep tool calls and results in their original turn until the context window
 // has been selected. This metadata never changes persisted conversation data.
 #[derive(Clone)]
@@ -340,23 +455,7 @@ impl LocalHistory {
                     let ContentBlock::ToolResult { tool_use_id, content, .. } = block else { continue };
                     let Some(text) = content.as_str() else { continue };
                     if text.len() < 4096 { continue; }
-                    let results = turn.iter().filter_map(|m| match &m.content {
-                        MessageContent::ContentBlocks(blocks) => Some(blocks),
-                        _ => None,
-                    }).flatten().filter(|b| matches!(b,
-                        ContentBlock::ToolResult { tool_use_id: id, .. } if id == tool_use_id
-                    )).count();
-                    let calls = turn.iter().filter_map(|m| match &m.content {
-                        MessageContent::ContentBlocks(blocks) => Some(blocks),
-                        _ => None,
-                    }).flatten().filter(|b| matches!(b,
-                        ContentBlock::ToolUse { id, .. } if id == tool_use_id
-                    )).count();
-                    let mut refs = message.tool_result_refs.iter().filter(|(id, _)| id == tool_use_id);
-                    let iri = refs.next().map(|(_, iri)| iri.as_str());
-                    let iri = if !tool_use_id.is_empty() && results == 1 && calls == 1 && refs.next().is_none() {
-                        iri
-                    } else { None };
+                    let iri = verified_read(turn, message_index, tool_use_id);
                     let index = positions.len();
                     positions.push((message_index, block_index));
                     candidates.push((index, text, iri, true));
@@ -380,7 +479,7 @@ impl LocalHistory {
     }
 
     fn project_result(&self) -> Option<Self> {
-        // Only project one persisted, readable result in the current turn.
+        // Each step reduces one recoverable read. The adapter measures again before reducing more.
         // The original history and the remote provider request stay unchanged.
         // @ac foundation:AcceptanceCriterion_1798384693871
         if !self.readable_results {
@@ -396,20 +495,10 @@ impl LocalHistory {
                     tool_use_id, content, ..
                 } = block else { continue; };
                 let Some(text) = content.as_str() else { continue; };
-                // IDs must be unique in both the message and its provenance.
-                let occurrences = blocks.iter().filter(|block| matches!(block,
-                    crate::ai::providers::ContentBlock::ToolResult { tool_use_id: id, .. }
-                        if id == tool_use_id
-                )).count();
-                let mut refs = message.tool_result_refs.iter().filter(|(id, _)| id == tool_use_id);
-                let iri = refs.next().map(|(_, iri)| iri.as_str());
-                let matching_calls = turn.iter().filter_map(|m| match &m.content {
-                    MessageContent::ContentBlocks(blocks) => Some(blocks),
-                    _ => None,
-                }).flatten().filter(|b| matches!(b,
-                    crate::ai::providers::ContentBlock::ToolUse { id, .. } if id == tool_use_id
-                )).count();
-                let iri = if occurrences == 1 && matching_calls == 1 && refs.next().is_none() { iri } else { None };
+                let Some(iri) = verified_read(turn, message_index, tool_use_id) else { continue };
+                let reference = result_reference_text(iri);
+                if text.len() <= reference.len() || text.starts_with(&reference) { continue; }
+                let iri = Some(iri);
                 let index = positions.len();
                 positions.push((message_index, block_index));
                 candidates.push((index, text, iri));
@@ -422,7 +511,8 @@ impl LocalHistory {
         let message = &mut projected.turns.last_mut().unwrap()[message_index];
         if let MessageContent::ContentBlocks(blocks) = &mut message.content {
             if let crate::ai::providers::ContentBlock::ToolResult { content, .. } = &mut blocks[block_index] {
-                *content = serde_json::Value::String(result_reference_text(&iri));
+                let replacement = compact_result(&iri, content.as_str()?);
+                *content = serde_json::Value::String(replacement);
             }
         }
         Some(projected)
@@ -1481,26 +1571,26 @@ fn prepare_local_prompt(
             context_window::within_history_target(context, history_target)
         })
     };
-    let mut fitted = history.map(|history| history.fit_measured(fits, physically_fits, sections.as_deref_mut()));
-    let mut messages = fitted.as_deref().unwrap_or(messages);
-    // Measure the selected prompt once. Reuse this count for the projection gate.
-    let mut base_prompt = render(messages)?;
-    let base_tokens = model.vocab().tokenize(base_prompt.as_bytes(), false, true).len() + 1;
-    let overflow = output_tokens > 0
-        && structural_context(base_tokens, output_tokens, model.n_ctx_train()).is_none();
-    let projected = result_projection::on_overflow(overflow, || history.and_then(LocalHistory::project_result));
-    if let Some(projected) = projected {
-        if let Some(section_counts) = sections.as_deref_mut() {
-            *section_counts = metrics::Sections::default();
+    let mut reduced = None;
+    let mut fitted;
+    let base_prompt = loop {
+        let candidate = reduced.as_ref().or(history);
+        fitted = candidate.map(|h| h.fit_measured(fits, physically_fits, sections.as_deref_mut()));
+        let prompt = render(fitted.as_deref().unwrap_or(messages))?;
+        let tokens = model.vocab().tokenize(prompt.as_bytes(), false, true).len() + 1;
+        let overflow = output_tokens > 0
+            && structural_context(tokens, output_tokens, model.n_ctx_train()).is_none();
+        if let Some(next) = result_projection::on_overflow(overflow, || candidate.and_then(LocalHistory::project_result)) {
+            reduced = Some(next);
+            if let Some(section_counts) = sections.as_deref_mut() {
+                *section_counts = metrics::Sections::default();
+            }
+            continue;
         }
-        fitted = Some(projected.fit_measured(fits, physically_fits, sections.as_deref_mut()));
-        messages = fitted.as_deref().unwrap();
-        base_prompt = render(messages)?;
-        let tokens = model.vocab().tokenize(base_prompt.as_bytes(), false, true).len() + 1;
         context_for_request(tokens, output_tokens, model.n_ctx_train(), profile, memory_budget)?;
-    } else {
-        context_for_request(base_tokens, output_tokens, model.n_ctx_train(), profile, memory_budget)?;
-    }
+        break prompt;
+    };
+    let messages = fitted.as_deref().unwrap_or(messages);
 
     if let Some(s) = sections.as_deref_mut() {
         s.history_target_ctx_tokens = history_target.unwrap_or(0);
@@ -2390,10 +2480,74 @@ mod context_history_tests {
         let mut message = ChatMessage::with_blocks("user", vec![ContentBlock::ToolResult {
             tool_use_id: "call-1".into(),
             content: serde_json::json!(text),
-            is_error: Some(true),
+            is_error: Some(false),
         }]);
         message.tool_result_refs = refs;
         message
+    }
+
+    // @ac foundation:AcceptanceCriterion_1798510945453
+    #[test]
+    fn progressive_reduction_preserves_evidence_and_rejects_ambiguous_or_failed_pairs() {
+        let data=serde_json::json!({"entities":[{"id":"test:item"}],"total":64,"has_more":true,"notes":"z".repeat(8000)}).to_string();
+        let iri = "anthropic:ToolResultBlock_100_0";
+        let make = |name: &str, flag: Option<bool>, duplicates: bool| {
+            let tool = ChatMessage::with_blocks(
+                "assistant",
+                vec![ContentBlock::ToolUse {
+                    id: "call-1".into(),
+                    name: name.into(),
+                    input: serde_json::json!({}),
+                }],
+            );
+            let mut result = ChatMessage::with_blocks(
+                "user",
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: "call-1".into(),
+                    content: serde_json::json!(data),
+                    is_error: flag,
+                }],
+            );
+            result.tool_result_refs = vec![("call-1".into(), iri.into())];
+            let mut messages = vec![ChatMessage::text("user", "ask"), tool, result.clone()];
+            if duplicates {
+                messages.push(result);
+            }
+            let mut h = LocalHistory::new(None, "", &messages);
+            h.readable_results = true;
+            h
+        };
+        let h = make("search", Some(false), false);
+        let compact = h.project_result().unwrap();
+        assert!(compact.project_result().is_none());
+        assert!(h
+            .fit(|_| true)
+            .iter()
+            .any(|(_, s)| s.contains(&"z".repeat(8000))));
+        let rendered = compact
+            .fit(|_| true)
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains(iri)
+                && rendered.contains("test:item")
+                && rendered.contains("64")
+                && rendered.contains("has_more")
+        );
+        for (name, flag, duplicate) in [
+            ("search", Some(true), false),
+            ("search", None, false),
+            ("search", Some(false), true),
+            ("delegate_task", Some(false), false),
+            ("assert_individual", Some(false), false),
+        ] {
+            let mut history = make(name, flag, duplicate);
+            assert!(history.project_result().is_none());
+            history.turns.push(vec![ChatMessage::text("user", "next")]);
+            assert!(history.project_historical_results().is_none());
+        }
     }
 
     fn fit_by_size(history: &LocalHistory) -> Vec<(String, String)> {
@@ -2442,7 +2596,7 @@ mod context_history_tests {
         assert_eq!(wire_with_refs, wire_content(&messages[2]));
         let MessageContent::ContentBlocks(blocks) = &messages[2].content else { panic!() };
         assert!(matches!(&blocks[0], ContentBlock::ToolResult {
-            tool_use_id, content, is_error: Some(true)
+            tool_use_id, content, is_error: Some(false)
         } if tool_use_id == "call-1" && content.as_str() == Some(original.as_str())));
     }
 
@@ -2506,7 +2660,7 @@ mod context_history_tests {
         ]);
         let make_result = |id: &str, size: usize, reference: Option<&str>| {
             let mut message = ChatMessage::with_blocks("user", vec![ContentBlock::ToolResult {
-                tool_use_id: id.into(), content: serde_json::json!("x".repeat(size)), is_error: Some(true),
+                tool_use_id: id.into(), content: serde_json::json!("x".repeat(size)), is_error: Some(id == "current"),
             }]);
             if let Some(reference) = reference {
                 message.tool_result_refs.push((id.into(), reference.into()));

@@ -434,7 +434,6 @@ async fn body_for(
     if let Some(projected) = history.project_historical_results() {
         history = projected
     }
-    let mut projected = false;
     loop {
         let mut system = history.system.clone().unwrap_or_default();
         if let Some(msg) = history.summary.as_ref() {
@@ -496,12 +495,12 @@ async fn body_for(
             }
             start += (last - start).div_ceil(2);
         }
-        if !projected {
-            if let Some(smaller) = history.project_result() {
-                history = smaller;
-                projected = true;
-                continue;
-            }
+        // Count the real rendered input again after every useful reduction.
+        // Each successful step consumes a distinct persisted read, so the
+        // number of attempts is bounded by the number of eligible results.
+        if let Some(smaller) = history.project_result() {
+            history = smaller;
+            continue;
         }
         return Err(
             "The complete current turn and output reservation exceed the local context.".into(),
@@ -608,4 +607,168 @@ pub(in crate::ai::local) async fn generate(
         s.interrupted = false;
     }
     result
+}
+
+// @ac foundation:AcceptanceCriterion_1798510945453
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    use crate::ai::{providers::ContentBlock, ChatMessage};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Mutex};
+
+    fn fixture() -> GenerateRequest {
+        let mut req = crate::ai::objective_context::parity_fixture();
+        req.tools = Some(
+            crate::ai::functions::get_tool_definitions()
+                .into_iter()
+                .filter(|t| t.name == "read_property_page")
+                .collect(),
+        );
+        req.messages = vec![ChatMessage::text("user", "Keep this exact request.")];
+        for n in 0..13 {
+            let (name, text) = match n {
+                0 => ("assert_individual", "receipt-".repeat(3700)),
+                1 => ("describe_individual", "a".repeat(23522)),
+                2 => ("describe_class", "b".repeat(20752)),
+                3 => ("search", "failed-".repeat(3900)),
+                4 => ("search", "no-ref-".repeat(3800)),
+                _ => ("search", format!("small-{n}")),
+            };
+            let id = format!("id-{n}");
+            req.messages.push(ChatMessage::with_blocks(
+                "assistant",
+                vec![ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: name.into(),
+                    input: json!({"n":n}),
+                }],
+            ));
+            let mut result = ChatMessage::with_blocks(
+                "user",
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: id.clone(),
+                    content: json!(text),
+                    is_error: Some(n == 3),
+                }],
+            );
+            if n != 4 {
+                result
+                    .tool_result_refs
+                    .push((id, format!("anthropic:ToolResultBlock_10_{n}")));
+            }
+            req.messages.push(result);
+        }
+        req
+    }
+
+    // Exercise the actual Splash request builder over a private test socket.
+    // Counts are synthetic and deliberately force two distinct reductions.
+    async fn attempt(request: &GenerateRequest, limit: u32) -> (Result<Value, String>, Vec<u64>) {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("count.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let client = reqwest::Client::builder()
+            .unix_socket(socket.clone())
+            .no_proxy()
+            .timeout(Duration::from_secs(4))
+            .build()
+            .unwrap();
+        let counts = Arc::new(Mutex::new(Vec::new()));
+        let observed = counts.clone();
+        let service = std::thread::spawn(move || {
+            for incoming in listener.incoming().take(5) {
+                let mut stream = incoming.unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(4)))
+                    .unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut path = String::new();
+                if reader.read_line(&mut path).unwrap() == 0 || path == "stop\n" {
+                    break;
+                }
+                assert!(path.starts_with("POST /v1/chat/completions/count_tokens "));
+                let mut len = 0;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(s) = line.to_lowercase().strip_prefix("content-length:") {
+                        len = s.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut buf = vec![0; len];
+                reader.read_exact(&mut buf).unwrap();
+                let wire = String::from_utf8(buf).unwrap();
+                let input = 30600
+                    + if wire.contains(&"a".repeat(23522)) {
+                        8550
+                    } else {
+                        0
+                    }
+                    + if wire.contains(&"b".repeat(20752)) {
+                        9167
+                    } else {
+                        0
+                    };
+                observed.lock().unwrap().push(input);
+                let payload = json!({"input_tokens":input}).to_string();
+                write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{}",payload.len(),payload).unwrap();
+            }
+        });
+        let exchange = crate::ai::local::native_runtime::Exchange::new(request, false);
+        let response = body_for(&client, limit, request, &exchange.tools).await;
+        let mut stop = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        stop.write_all(b"stop\n").unwrap();
+        service.join().unwrap();
+        let values = counts.lock().unwrap().clone();
+        (response, values)
+    }
+
+    #[tokio::test]
+    async fn live_turn_projects_only_confirmed_reads_and_recounts_until_it_fits() {
+        let mut request = fixture();
+        let (reply, counts) = attempt(&request, 32768).await;
+        assert_eq!(counts, [48317, 39767, 30600]);
+        let body = reply.unwrap();
+        let wire = body.to_string();
+        assert_eq!(body["max_tokens"], 2048);
+        assert_eq!(
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] == "tool")
+                .count(),
+            13
+        );
+        for s in [
+            "Keep this exact request.",
+            "anthropic:ToolResultBlock_10_1",
+            "anthropic:ToolResultBlock_10_2",
+            "small-12",
+        ] {
+            assert!(wire.contains(s));
+        }
+        for text in [
+            "receipt-".repeat(3700),
+            "failed-".repeat(3900),
+            "no-ref-".repeat(3800),
+        ] {
+            assert!(wire.contains(&text));
+        }
+        let (reply, counts) = attempt(&request, 32647).await;
+        assert!(reply.is_err());
+        assert_eq!(counts, [48317, 39767, 30600]);
+        let (reply, counts) = attempt(&request, 51000).await;
+        assert!(reply.unwrap().to_string().contains(&"a".repeat(23522)));
+        assert_eq!(counts, [48317]);
+        request.tools = None;
+        let (reply, counts) = attempt(&request, 32768).await;
+        assert!(reply.is_err());
+        assert_eq!(counts, [48317]);
+    }
 }

@@ -95,15 +95,21 @@ pub(super) fn prepare(
         });
         exchange.render(profile, history, window, None).map(|frame| (frame, window))
     };
-    let (mut frame, mut window) = render(history)?;
-    let overflow = output_tokens > 0
-        && super::structural_context(count(&frame), output_tokens, model.n_ctx_train()).is_none();
-    let projected_current = result_projection::on_overflow(overflow, || history.project_result());
-    let history = if let Some(projected) = &projected_current {
-        (frame, window) = render(projected)?;
-        projected
-    } else { history };
-    context(count(&frame))?;
+    let mut reduced = None;
+    let (mut frame, window) = loop {
+        let candidate = reduced.as_ref().unwrap_or(history);
+        let (frame, window) = render(candidate)?;
+        let tokens = count(&frame);
+        let overflow = output_tokens > 0
+            && super::structural_context(tokens, output_tokens, model.n_ctx_train()).is_none();
+        if let Some(next) = result_projection::on_overflow(overflow, || candidate.project_result()) {
+            reduced = Some(next);
+            continue;
+        }
+        context(tokens)?;
+        break (frame, window);
+    };
+    let history = reduced.as_ref().unwrap_or(history);
     let mut selected = 0;
     if let Some(board) = options.blackboard_context {
         let (facts, headers): (Vec<_>, Vec<_>) = board.lines().map(str::trim)
