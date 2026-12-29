@@ -390,7 +390,7 @@ fn plan_specialist(conn: &Connection, agent: &str, text: &str, selected: bool) -
     }, route.prior_topic_terms.clone())))
 }
 
-fn referenced_entities(text: &str) -> std::collections::BTreeSet<&str> {
+pub(super) fn referenced_entities(text: &str) -> std::collections::BTreeSet<&str> {
     text.split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, ':' | '_' | '-')))
         .filter(|token| {
             token.split_once(':').is_some_and(|(namespace, local)| {
@@ -577,6 +577,32 @@ pub(super) fn latest_receipt(history: &[AIConversationMessage]) -> Option<String
     }).then(|| receipt(&result.content, id))
 }
 
+// @ac foundation:AcceptanceCriterion_1798552801752
+fn target_question(candidates: &serde_json::Value) -> String {
+    let Some(items) = candidates.as_array() else {
+        return "Qual objetivo devo usar para este pedido?".into();
+    };
+    let names = items
+        .iter()
+        .filter_map(|v| v["title"].as_str())
+        .filter(|title| {
+            !title.is_empty()
+                && title.chars().count() <= 64
+                && title
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || " -.,()".contains(c))
+        })
+        .take(3)
+        .map(|s| format!("“{s}”"))
+        .collect::<Vec<_>>();
+    match names.as_slice() {
+        [a, b] if items.len() == 2 && a != b => format!("Qual objetivo devo usar, {a} ou {b}?"),
+        [a, b, c] if items.len() == 3 => format!("Qual objetivo devo usar, {a}, {b} ou {c}?"),
+        [a, b, ..] => format!("Qual objetivo devo usar, {a}, {b} ou outro?"),
+        _ => "Qual objetivo devo usar para este pedido?".into(),
+    }
+}
+
 fn receipt(blocks: &[ContentBlock], call_id: &str) -> String {
     for block in blocks {
         let ContentBlock::ToolResult {
@@ -592,6 +618,11 @@ fn receipt(blocks: &[ContentBlock], call_id: &str) -> String {
             continue;
         }
         if let Ok(result) = serde_json::from_str::<ToolResult>(content) {
+            if !result.success && *is_error == Some(true) {
+                if let Some(value) = result.result.as_ref().filter(|v| v["code"] == "objective_required") {
+                    return target_question(&value["candidates"]);
+                }
+            }
             if result.success && *is_error == Some(false) {
                 if let Some(task) = result
                     .result
@@ -612,6 +643,20 @@ fn receipt(blocks: &[ContentBlock], call_id: &str) -> String {
 mod tests {
     use super::*;
     use crate::eavto::{Object, Triple};
+
+    #[test]
+    fn omitted_target_receipt_asks_instead_of_confirming() {
+        let question = receipt(&[ContentBlock::ToolResult {
+            tool_use_id: "ask".into(),
+            content: json!({"success":false,"error":"objective missing","result":{
+                "code":"objective_required","candidates":[{"title":"Publicar versão"},{"title":"Preparar suporte"}]
+            }}).to_string(),
+            is_error: Some(true),
+            duration_ms: None,
+        }], "ask");
+        assert_eq!(question, "Qual objetivo devo usar, “Publicar versão” ou “Preparar suporte”?");
+        assert!(!target_question(&json!([{"title":"<bad>"},{"title":"Outro"}])).contains("<bad>"));
+    }
 
     const REQUEST: &str = "mudando de assunto… aplica kanban no widget do foundation:Project ao invés destas listas, vai ficar mais claro. Um kanban para cada classe";
 

@@ -105,7 +105,8 @@ pub(crate) fn create(
 
     // Use the same batch path as assert_individual so queued ontology events,
     // recalculation and Task scheduling observe only the committed transaction.
-    batch::run_atomic(conn, &json!([null]), app, |conn, _| {
+    let clarification = std::cell::OnceCell::new();
+    let mut response = batch::run_atomic(conn, &json!([null]), app, |conn, _| {
         let result = (|| -> Result<Value, String> {
             let mut state = focus::load(conn, conversation)?;
             for message in [assistant_message, user_message] {
@@ -118,12 +119,28 @@ pub(crate) fn create(
             let sender = get_iri_property(conn, conversation, "foundation:handledBy")
                 .map_err(|error| error.to_string())?
                 .ok_or("Conversation has no agent.")?;
-            if !crate::ai::tool_scope::load_scope(conn, &sender)?.chat_allows("delegate_task") {
+            let scope = crate::ai::tool_scope::load_scope(conn, &sender)?;
+            if !scope.chat_allows("delegate_task") {
                 return Err("Delegation is unavailable in this scope.".into());
             }
             let agent = resolve_specialist(conn, request.agent_iri.trim(), &sender)?;
             let origin = focus::DelegationOrigin::load(conn, user_message)?;
-            let objective = primary_objective(conn, &state, user_message, request.objective_iri.as_deref())?;
+            // @ac foundation:AcceptanceCriterion_1798552801736
+            let requested = request.objective_iri.as_deref();
+            let objective = match primary_objective(conn, &state, user_message, requested) {
+                Ok(id) => id,
+                Err(error) if requested.is_none() => {
+                    let decision = crate::commands::chat::focus_identity::missing_target(
+                        conn, conversation, &state, &origin, &scope,
+                    )?;
+                    let Some(iri) = decision.correction else {
+                        let _ = clarification.set(decision.candidates);
+                        return Err(error);
+                    };
+                    primary_objective(conn, &state, user_message, Some(&iri))?
+                }
+                Err(error) => return Err(error),
+            };
             let key_for = |objective: Option<&str>| {
                 let identity = json!([user_message, agent, objective, instruction, expected]);
                 hex::encode(Sha256::digest(identity.to_string().as_bytes()))
@@ -132,6 +149,16 @@ pub(crate) fn create(
             // key before creating a task, without relinking any historical task.
             let key = key_for(Some(&objective));
             let legacy_key = key_for(None);
+            // A change in project membership between two attempts must not
+            // silently create a second task for the same implicit request.
+            if requested.is_none() && state.delegation_origins.iter().any(|(task, old)| {
+                old == &origin && state.task_origins.get(task).is_some_and(|ids| {
+                    ids.iter().any(|id| id != &objective
+                        && state.delegation_requests.get(&key_for(Some(id))) == Some(task))
+                })
+            }) {
+                return Err("This request was already delegated with another Objective.".into());
+            }
             if let Some(task) = state.delegation_requests.get(&key)
                 .or_else(|| state.delegation_requests.get(&legacy_key)).cloned()
             {
@@ -182,7 +209,11 @@ pub(crate) fn create(
             },
             Err(error) => failure(error),
         }
-    })
+    });
+    if let Some(candidates) = clarification.into_inner() {
+        response.result = Some(json!({"code":"objective_required","candidates":candidates}));
+    }
+    response
 }
 
 pub(crate) const SUBTASK_TOOL: &str = "delegate_subtask";
@@ -798,6 +829,169 @@ mod explicit_objective_tests {
     }
     fn dispatch(conn: &mut Connection, request: &Value) -> ToolResult {
         create(conn, CONV, "test:assistant", "test:user", request, None)
+    }
+
+    fn with_request(text: &str, multiple: bool) -> (Connection, Value) {
+        let (mut conn, mut args) = launch(&[]);
+        args["objective_iri"] = Value::Null;
+        let iri = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        let lit = |s: &str, p: &str, v: &str| {
+            Triple::new(
+                s,
+                p,
+                Object::Literal {
+                    value: v.into(),
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                },
+            )
+        };
+        let mut rows = vec![
+            lit("test:user", "foundation:role", "user"),
+            iri("test:user", "foundation:hasContentBlock", "test:block"),
+            iri("test:block", "rdf:type", "anthropic:TextBlock"),
+            lit("test:block", "anthropic:text", text),
+            lit("test:project", "rdfs:label", "V22"),
+            lit(PROJ, "rdfs:label", "Publicar versão"),
+            lit("test:c", "rdfs:label", "Cuidar da horta"),
+        ];
+        if multiple {
+            rows.extend([
+                iri("test:project", "foundation:hasObjective", PROJ),
+                iri("test:project", "foundation:hasObjective", "test:second"),
+                iri("test:second", "rdf:type", "foundation:Objective"),
+                iri(
+                    "test:second",
+                    "foundation:hasStatus",
+                    "foundation:InProgress",
+                ),
+                lit("test:second", "rdfs:label", "Preparar suporte"),
+            ]);
+        }
+        crate::owl::assert_raw_triples_with_tx(&mut conn, &rows, "test").unwrap();
+        assert_eq!(
+            crate::owl::get_all_iri_properties(&conn, "test:project", "foundation:hasObjective").unwrap().len(),
+            if multiple { 2 } else { 1 },
+        );
+        (conn, args)
+    }
+
+    // @ac foundation:AcceptanceCriterion_1798552801736
+    #[tokio::test]
+    async fn omitted_target_resolves_only_verified_origin_and_keeps_one_receipt() {
+        use crate::commands::chat_storage::create_delegated_result_message;
+        for (text, expected) in [
+            ("Revise o escopo do projeto V22", PROJ),
+            ("Use meu objetivo test:c", "test:c"),
+        ] {
+            let (mut conn, args) = with_request(text, false);
+            let result = dispatch(&mut conn, &args);
+            assert!(result.success, "{:?}", result.error);
+            let row = &result.result.unwrap()["results"][0];
+            assert_eq!(row["objective_iri"], expected);
+            let task = row["iri"].as_str().unwrap().to_string();
+            let repeated = dispatch(&mut conn, &args).result.unwrap();
+            assert_eq!(repeated["results"][0]["iri"], task);
+            assert_eq!(repeated["results"][0]["reused"], true);
+            let state = focus::load(&conn, CONV).unwrap();
+            assert!(state.links["test:user"].is_empty() && state.last_focus.is_empty());
+            assert_eq!(state.delegation_origins[&task].user_message, "test:user");
+            assert_eq!(state.delegation_requests.len(), 1);
+            let executor = DbExecutor::new_in_memory(conn);
+            let reply = || {
+                create_delegated_result_message(
+                    &executor,
+                    CONV,
+                    &task,
+                    7,
+                    "foundation:Completed",
+                    "Resultado",
+                )
+            };
+            assert!(reply().await.unwrap().is_some());
+            assert!(reply().await.unwrap().is_none());
+        }
+    }
+
+    // @ac foundation:AcceptanceCriterion_1798552801752
+    #[test]
+    fn omitted_target_disambiguates_without_guessing_or_writing() {
+        let (mut conn, args) = with_request("Revise o projeto V22", true);
+        let tx = crate::owl::current_snapshot_tx(&conn).unwrap();
+        let denied = dispatch(&mut conn, &args);
+        assert!(!denied.success);
+        let detail = denied.result.expect("objective decision");
+        assert_eq!(detail["code"], "objective_required");
+        let candidates = detail["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates.iter().any(|item| item["iri"] == PROJ
+            && item["title"] == "Publicar versão"
+            && item["association"] == "project"
+            && item["status"] == "foundation:Pending"));
+        assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), tx);
+        for text in [
+            "Revise o escopo",
+            "Não use o projeto V22",
+            "Compare test:c e test:project",
+            "Verifique o projeto test:missing",
+            "Compare os objetivos test:c e test:unknown",
+        ] {
+            let (mut conn, mut request) = with_request(text, false);
+            let tx = crate::owl::current_snapshot_tx(&conn).unwrap();
+            assert!(!dispatch(&mut conn, &request).success, "{text}");
+            request["objective_iri"] = json!("test:project");
+            assert!(!dispatch(&mut conn, &request).success);
+            assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), tx);
+        }
+    }
+
+    #[test]
+    fn omitted_target_checks_ownership_permissions_and_retry_after_change() {
+        use crate::ai::tool_scope::Scope;
+        use crate::commands::chat::conversation::NOVA_CONVERSATION as NOVA;
+        use crate::commands::chat::focus_identity::missing_target;
+        let (mut conn, _) = with_request("Planeje meu objetivo Cuidar da horta", false);
+        let origin = focus::DelegationOrigin::load(&conn, "test:user").unwrap();
+        let state = focus::load(&conn, CONV).unwrap();
+        let iri = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        crate::owl::assert_raw_triples_with_tx(
+            &mut conn,
+            &[
+                iri(NOVA, "rdf:type", "foundation:AIConversation"),
+                iri(NOVA, "foundation:hasParticipant", "foundation:ThisUser"),
+            ],
+            "test",
+        )
+        .unwrap();
+        for (conversation, scope, expected) in [
+            (NOVA, Scope::legacy(), Some("test:c")),
+            (CONV, Scope::legacy(), None),
+            (
+                NOVA,
+                Scope::from_names(true, vec!["assert_individual".into()]),
+                None,
+            ),
+        ] {
+            let decision = missing_target(&conn, conversation, &state, &origin, &scope).unwrap();
+            assert_eq!(decision.correction.as_deref(), expected);
+            if expected.is_none() {
+                assert!(decision.candidates.is_empty());
+            }
+        }
+        let (mut conn, args) = with_request("Revise o escopo do projeto V22", false);
+        assert!(dispatch(&mut conn, &args).success);
+        let mut state = focus::load(&conn, CONV).unwrap();
+        state
+            .links
+            .insert("test:user".into(), vec!["test:c".into()]);
+        focus::save(&mut conn, CONV, &state).unwrap();
+        let tx = crate::owl::current_snapshot_tx(&conn).unwrap();
+        assert!(!dispatch(&mut conn, &args).success);
+        assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), tx);
+        assert_eq!(
+            focus::load(&conn, CONV).unwrap().delegation_requests.len(),
+            1
+        );
     }
 
     // @ac foundation:AcceptanceCriterion_1798514958722

@@ -172,3 +172,190 @@ pub(crate) fn primary_objective(
     }
     Ok(objective)
 }
+
+// @story foundation:UserStory_1798410400966
+// @ac foundation:AcceptanceCriterion_1798552801736
+// @ac foundation:AcceptanceCriterion_1798552801752
+#[derive(Serialize)]
+pub(crate) struct TargetCandidate {
+    pub iri: String,
+    title: String,
+    status: String,
+    association: &'static str,
+}
+
+#[derive(Default)]
+pub(crate) struct TargetDecision {
+    pub candidates: Vec<TargetCandidate>,
+    pub correction: Option<String>,
+}
+
+fn candidate(
+    conn: &Connection,
+    iri: &str,
+    association: &'static str,
+) -> Result<Option<TargetCandidate>, String> {
+    if !owl::is_instance_of(conn, iri, OBJECTIVE) {
+        return Ok(None);
+    }
+    let title = owl::get_literal_property(conn, iri, LABEL)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let status = owl::get_iri_property(conn, iri, STATUS)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    Ok(Some(TargetCandidate {
+        iri: iri.into(),
+        title: title.chars().take(96).collect(),
+        status,
+        association,
+    }))
+}
+
+/// One scoped lookup in the same transaction as delegation. Never use generated
+/// instructions, a prior tool result, the last selection or generic relatedTo as authority.
+pub(crate) fn missing_target(
+    conn: &Connection,
+    conversation: &str,
+    state: &super::focus::FocusState,
+    origin: &super::focus::DelegationOrigin,
+    scope: &crate::ai::tool_scope::Scope,
+) -> Result<TargetDecision, String> {
+    let mut decision = TargetDecision::default();
+    let message = &origin.user_message;
+    if !scope.chat_allows("describe_individual")
+        || state.is_quarantined(message)
+        || super::recovery::is_task_receipt(conn, state, message)
+    {
+        return Ok(decision);
+    }
+    let links = state
+        .links
+        .get(message)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if !links.is_empty() {
+        // Multi-target or stale message associations require an explicit choice.
+        for id in links.iter().take(8) {
+            if let Some(item) = candidate(conn, id, "message")? {
+                decision.candidates.push(item);
+            }
+        }
+        return Ok(decision);
+    }
+    let [block] = origin.content_blocks.as_slice() else {
+        return Ok(decision);
+    };
+    if owl::get_literal_property(conn, message, "foundation:role")
+        .map_err(|e| e.to_string())?
+        .as_deref()
+        != Some("user")
+        || !owl::is_instance_of(conn, block, "anthropic:TextBlock")
+    {
+        return Ok(decision);
+    }
+    let text = owl::get_literal_property(conn, block, "anthropic:text")
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    if text.len() > 2048 || text.contains(['?', '\n', '<', '>', ';']) {
+        return Ok(decision);
+    }
+    let normalized = text.to_lowercase();
+    let words = normalized
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty());
+    if words.clone().any(|w| {
+        matches!(
+            w,
+            "não"
+                | "nao"
+                | "sem"
+                | "exceto"
+                | "ou"
+                | "nem"
+                | "not"
+                | "except"
+                | "or"
+                | "instead"
+                | "se"
+                | "if"
+        )
+    }) {
+        return Ok(decision);
+    }
+    let qualifiers = words
+        .filter(|w| matches!(*w, "projeto" | "project" | "objetivo" | "objective"))
+        .collect::<Vec<_>>();
+    let [kind] = qualifiers.as_slice() else {
+        return Ok(decision);
+    };
+    let project = matches!(*kind, "projeto" | "project");
+    // Resolve the complete name after one explicit qualifier. Never match a
+    // substring or take the first result of a full-text search.
+    let mut tokens = text.split_whitespace();
+    if !tokens.any(|token| token.eq_ignore_ascii_case(kind)) {
+        return Ok(decision);
+    }
+    let name = tokens.collect::<Vec<_>>().join(" ");
+    let reference = name.trim_end_matches(['.', '!', ',']);
+    let refs = super::delegation_routing::referenced_entities(&text);
+    if reference.is_empty() || refs.len() > 1 || refs.iter().any(|id| *id != reference) {
+        return Ok(decision);
+    }
+    let (ids, association) = if project {
+        let source = if !refs.is_empty() {
+            if !owl::is_instance_of(conn, reference, "foundation:Project") {
+                return Ok(decision);
+            }
+            reference.to_string()
+        } else {
+            if !scope.chat_allows("search") || reference.len() < 2 {
+                return Ok(decision);
+            }
+            let rows = owl::query_by_predicate_literal_value(conn, LABEL, reference)
+                .map_err(|e| e.to_string())?;
+            let mut projects = rows
+                .triples
+                .into_iter()
+                .map(|t| t.subject)
+                .filter(|id| owl::is_instance_of(conn, id, "foundation:Project"));
+            let Some(one) = projects.next() else {
+                return Ok(decision);
+            };
+            if projects.next().is_some() {
+                return Ok(decision);
+            }
+            one
+        };
+        (
+            owl::get_all_iri_properties(conn, &source, "foundation:hasObjective")
+                .map_err(|e| e.to_string())?,
+            "project",
+        )
+    } else if !refs.is_empty() {
+        (vec![reference.to_string()], "explicit")
+    } else {
+        let name = reference.to_lowercase();
+        let ids = super::focus::load_personal(conn, conversation)?
+            .into_iter()
+            .filter(|o| o.title.trim().to_lowercase() == name)
+            .map(|o| o.id)
+            .collect::<Vec<_>>();
+        (ids, "personal")
+    };
+    let ids = ids.into_iter().collect::<std::collections::BTreeSet<_>>();
+    for id in ids.iter().take(8) {
+        if let Some(item) = candidate(conn, id, association)? {
+            if ids.len() == 1
+                && matches!(
+                    item.status.as_str(),
+                    "foundation:Pending" | "foundation:InProgress"
+                )
+            {
+                decision.correction = Some(item.iri.clone());
+            }
+            decision.candidates.push(item);
+        }
+    }
+    Ok(decision)
+}
