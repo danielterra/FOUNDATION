@@ -9,7 +9,7 @@ pub fn get_tool_definitions() -> Vec<crate::ai::providers::ToolDefinition> {
     let mut tools = get_available_tools();
     let initial = tools.iter_mut().find(|t| t.name == "describe_individual").unwrap();
     let mut cursor = initial.parameters.iter().find(|p| p.name == "cursor").unwrap().clone();
-    initial.description = "Read identity, status and rules. Select other values by full property IRIs. Continue lists with read_property_page and pagination.cursor.".into();
+    initial.description = "Read identity, status and rules. Select other values by full property IRIs. Continue lists with read_property_page and pagination.cursor. Merge each metadata_refs index (0-based) from shared_metadata into that item for rules, required fields and statuses.".into();
     initial.parameters.retain(|p| p.name == "iris");
     initial.parameters[0].required = true;
     for tool in tools.iter_mut().filter(|t| matches!(t.name.as_str(), "describe_individual" | "describe_class")) {

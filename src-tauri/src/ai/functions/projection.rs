@@ -177,5 +177,86 @@ pub(super) fn describe(conn: &Connection, call: &ToolCall) -> ToolResult {
             super::text_page::bound_item(item, snapshot);
         }
     }
+    if key == "individuals" {
+        if let Some(data) = result.result.as_mut() {
+            share_metadata(data);
+        }
+    }
     result
 }
+
+// @ac foundation:AcceptanceCriterion_1798559110928
+// Response-local references only. Match complete values, including order,
+// not class identity. Keep fields private to a row when sharing saves no space.
+fn share_metadata(data: &mut Value) {
+    use std::collections::BTreeMap;
+    if data.get("shared_metadata").is_some() {
+        return;
+    }
+    let Some(rows) = data
+        .get_mut("individuals")
+        .and_then(Value::as_array_mut)
+        .filter(|rows| rows.len() > 1)
+    else {
+        return;
+    };
+    if rows.iter().any(|row| row.get("metadata_refs").is_some()) {
+        return;
+    }
+    let mut cohorts = BTreeMap::<Vec<usize>, Vec<&str>>::new();
+    for key in ["allowedStatuses", "requiredFields", "classAiBehaviorRules"] {
+        let mut groups = BTreeMap::<String, Vec<usize>>::new();
+        for (n, row) in rows.iter().enumerate() {
+            let Some(field) = row.get(key).filter(|v| v.is_array()) else {
+                continue;
+            };
+            groups.entry(field.to_string()).or_default().push(n);
+        }
+        for group in groups.into_values().filter(|g| g.len() > 1) {
+            cohorts.entry(group).or_default().push(key);
+        }
+    }
+    let mut shared: Vec<Value> = Vec::new();
+    for (indices, keys) in cohorts {
+        let mut fields = json!({});
+        for key in &keys {
+            fields[*key] = rows[indices[0]][*key].clone();
+        }
+        let each = fields.to_string().len().saturating_sub(2);
+        let ref_bytes = indices
+            .iter()
+            .map(|&n| {
+                shared.len().to_string().len()
+                    + if rows[n].get("metadata_refs").is_some() {
+                        1
+                    } else {
+                        19
+                    }
+            })
+            .sum::<usize>();
+        // Conservative overhead for the response key, array, commas and braces.
+        if (indices.len() - 1) * each <= ref_bytes + 24 {
+            continue;
+        }
+        for n in indices {
+            let obj = rows[n]
+                .as_object_mut()
+                .expect("metadata belongs to an object");
+            for key in &keys {
+                obj.remove(*key);
+            }
+            obj.entry("metadata_refs")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .expect("internal metadata references")
+                .push(json!(shared.len()));
+        }
+        shared.push(fields);
+    }
+    if !shared.is_empty() {
+        data["shared_metadata"] = Value::Array(shared)
+    }
+}
+
+#[cfg(test)]
+mod tests;
