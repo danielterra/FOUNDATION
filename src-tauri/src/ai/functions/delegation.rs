@@ -94,12 +94,14 @@ pub(crate) fn create(
     input: &Value,
     app: Option<&tauri::AppHandle>,
 ) -> ToolResult {
-    transact(conn, conversation, assistant_message, user_message, input, app, false)
+    transact(conn, conversation, assistant_message, user_message, input, app, false, &mut false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn transact(
     conn: &mut Connection, conversation: &str, assistant_message: &str, user_message: &str,
     input: &Value, app: Option<&tauri::AppHandle>, reconcile_only: bool,
+    rejected_without_effects: &mut bool,
 ) -> ToolResult {
     let request: Delegation = match serde_json::from_value(input.clone()) {
         Ok(request) => request,
@@ -113,7 +115,9 @@ fn transact(
 
     // Use the same batch path as assert_individual so queued ontology events,
     // recalculation and Task scheduling observe only the committed transaction.
-    batch::run_atomic(conn, &json!([null]), app, |conn, _| {
+    let attempted = std::cell::Cell::new(false);
+    let mut rolled_back = false;
+    let outcome = batch::run_atomic_observed(conn, &json!([null]), app, &mut rolled_back, |conn, _| {
         let result = (|| -> Result<Value, String> {
             let mut state = focus::load(conn, conversation)?;
             for message in [assistant_message, user_message] {
@@ -184,6 +188,7 @@ fn transact(
                 json!({"property_iri":"foundation:hasStatus","values":["foundation:InProgress"]}),
             ];
             add_objective(&mut properties, objective.as_deref());
+            attempted.set(true);
             let task = asserted_iri(individual::assert_individual_one(
                 conn,
                 &json!({
@@ -192,6 +197,7 @@ fn transact(
                     "properties":properties,
                 }),
             ))?;
+            retry::record_commit(&mut state, conversation, &origin, &task);
             state.delegation_origins.insert(task.clone(), origin);
             state.delegation_specialists.insert(task.clone(), agent.clone());
             let ids: Vec<_> = objective.iter().cloned().collect();
@@ -209,7 +215,11 @@ fn transact(
             },
             Err(error) => failure(error),
         }
-    })
+    });
+    // The only effect here is the local Task write. Scheduling and
+    // notifications run after commit. Don't retry denials before assertion.
+    *rejected_without_effects = attempted.get() && rolled_back;
+    outcome
 }
 
 fn add_objective(properties: &mut Vec<Value>, objective: Option<&str>) {

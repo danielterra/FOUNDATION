@@ -377,9 +377,15 @@ async fn execute_delegation(
     };
     let (conversation, assistant_message, user_message, input, app) =
         (conversation.to_owned(), assistant_message.to_owned(), user_message.to_owned(), input.clone(), app.clone());
+    let manual = super::retry_trace::current_dispatch();
     match executor.write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
-        let result = crate::ai::functions::delegation::retry::dispatch(
+        use tauri::Manager;
+        if manual.is_some() && app.state::<super::AiCancellationState>().is_cancelled(&conversation) {
+            return Err("Retry cancelled before dispatch.".into());
+        }
+        let result = crate::ai::functions::delegation::retry::dispatch_with_manual(
             conn, &conversation, &assistant_message, &user_message, &input, single, has_reason, Some(&app),
+            manual.as_ref(),
         );
         serde_json::to_string(&result).map_err(|error| error.to_string())
     }).await {

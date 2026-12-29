@@ -993,7 +993,10 @@ pub async fn chat__retry_from_message(
     executor: State<'_, DbExecutor>,
     cancellation: State<'_, CancellationState>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let _action = history_reset::reserve(&conversation_id, false)?;
+    // One explicit retry owns this revision until replay finishes. A recovery
+    // or second click must not delete or re-authorize the same turn meanwhile.
+    let _action = history_reset::reserve(&conversation_id, true)
+        .map_err(|_| "A NOVA ainda está respondendo nesta conversa.".to_string())?;
     let accepted_at = std::time::Instant::now();
     let trace = retry_trace::RetryTrace::new(
         attempt_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
@@ -1004,7 +1007,7 @@ pub async fn chat__retry_from_message(
             if cancellation.has_running_turn(&conversation_id) {
                 return Err("A NOVA ainda está respondendo nesta conversa.".into());
             }
-            let _cancel_rx = cancellation.begin(&conversation_id);
+            let cancel_rx = cancellation.begin(&conversation_id);
 
             app.emit(
         "ai-status",
@@ -1077,6 +1080,7 @@ pub async fn chat__retry_from_message(
                         Some(&writer_trace),
                     )?;
 
+                    writer_trace.capture_dispatch(conn, &conv_id_for_write)?;
                     crate::owl::current_snapshot_tx(conn).map(|tx| tx.to_string()).map_err(|e| e.to_string())
                 })
                 .await?;
@@ -1094,13 +1098,14 @@ pub async fn chat__retry_from_message(
 
             let app_clone = app.clone();
             let executor_clone = executor.inner().clone();
-            recovery::run_conversation_after_replay(
-                app_clone,
-                executor_clone,
-                conversation_id.clone(),
-                &cancellation,
-                accepted_at,
-                recovery::ReplayOptions { editing: false, thinking: thinking_enabled.unwrap_or(false), focus_ids: None },
+            // Hand off the same cancellation receiver. Creating a new turn
+            // here would forget a stop requested during replay preparation.
+            let options = recovery::ReplayOptions {
+                editing: false, thinking: thinking_enabled.unwrap_or(false), focus_ids: None,
+            };
+            recovery::run_with_optional_replay(
+                app_clone, executor_clone, conversation_id.clone(), &cancellation,
+                false, Some((options, accepted_at)), Some(cancel_rx),
             )
             .await?;
 

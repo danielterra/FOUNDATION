@@ -191,6 +191,19 @@ pub(super) fn run_atomic(
     app: Option<&tauri::AppHandle>,
     exec_one: impl Fn(&mut Connection, &Value) -> ToolResult,
 ) -> ToolResult {
+    run_atomic_observed(conn, args, app, &mut false, exec_one)
+}
+
+// Only a failed operation followed by a successful, complete rollback is
+// evidence. In particular, don't infer anything from a failed COMMIT.
+pub(super) fn run_atomic_observed(
+    conn: &mut Connection,
+    args: &Value,
+    app: Option<&tauri::AppHandle>,
+    operation_rolled_back: &mut bool,
+    exec_one: impl Fn(&mut Connection, &Value) -> ToolResult,
+) -> ToolResult {
+    *operation_rolled_back = false;
     let ops = match args.as_array() {
         Some(ops) if !ops.is_empty() => ops.clone(),
         Some(_) => {
@@ -258,8 +271,10 @@ pub(super) fn run_atomic(
     for (i, op) in ops.iter().enumerate() {
         let result = exec_one(conn, op);
         if !result.success {
-            conn.execute_batch("ROLLBACK").ok();
+            *operation_rolled_back = conn.execute_batch("ROLLBACK").is_ok() && conn.is_autocommit();
             take_events();
+            take_property_recalcs();
+            take_instance_recalcs();
             return ToolResult {
                 success: false,
                 result: result.result,

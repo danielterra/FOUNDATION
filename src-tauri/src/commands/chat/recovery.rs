@@ -956,6 +956,57 @@ mod tests {
         assert!(conn.is_autocommit());
     }
 
+    // @solution foundation:Solution_1798563845143
+    #[tokio::test]
+    async fn explicit_retry_captures_human_revision_once_and_never_leaks_to_recovery() {
+        use crate::ai::functions::delegation::retry::{dispatch, dispatch_with_manual};
+        use super::super::{history_reset, retry_trace};
+        let mut conn = replay_fixture();
+        let conv = "test:conversation";
+        let plan = || ReplayOptions { editing: false, thinking: false, focus_ids: None };
+        let first = plan_replay(&mut conn, conv, "test:nova", true, &plan()).unwrap();
+        let (call, origin) = first.routed_delegation.unwrap();
+        assert_eq!(origin, "test:replay-origin");
+        let normalized = |call| {
+            let blocks = super::super::response_content_to_blocks("", &[call], &[]).unwrap();
+            let [crate::commands::chat_storage::ContentBlock::ToolUse { input, reason, .. }] = blocks.as_slice()
+                else { panic!("expected one tool call") };
+            assert!(reason.is_some());
+            input.clone()
+        };
+        let args = normalized(call);
+        for _ in 0..2 {
+            let failed = dispatch(&mut conn, conv, "test:assistant", &origin, &args, true, false, None);
+            assert!(!failed.success);
+        }
+        // A plain recovery gets no new correction, even with the missing reason fixed.
+        assert!(!dispatch(&mut conn, conv, "test:assistant", &origin, &args, true, true, None).success);
+        let lock = history_reset::reserve(conv, true).unwrap();
+        assert!(history_reset::reserve(conv, true).is_err());
+        assert!(history_reset::reserve(conv, false).is_err());
+        let trace = retry_trace::RetryTrace::new("manual".into());
+        delete_messages_from_timestamp_traced(&mut conn, conv, 2_000, true, Some(&trace)).unwrap();
+        trace.capture_dispatch(&conn, conv).unwrap();
+        assert!(retry_trace::current_dispatch().is_none());
+        retry_trace::RETRY_TRACE.scope(trace, async {
+            let grant = retry_trace::current_dispatch().unwrap();
+            assert!(tokio::spawn(async { retry_trace::current_dispatch().is_none() }).await.unwrap());
+            let replay = plan_replay(&mut conn, conv, "test:nova", true, &plan()).unwrap();
+            let (second, user) = replay.routed_delegation.unwrap();
+            assert_eq!(user, origin);
+            let response = dispatch_with_manual(&mut conn, conv, "test:assistant", &user,
+                &normalized(second), true, true, None, Some(&grant));
+            assert!(response.success, "{response:?}");
+            let verified = plan_replay(&mut conn, conv, "test:nova", true, &plan()).unwrap();
+            assert!(verified.routed_delegation.is_none());
+            assert!(verified.confirmed_delegation.unwrap().contains(
+                response.result.unwrap()["results"][0]["iri"].as_str().unwrap()));
+        }).await;
+        assert!(retry_trace::current_dispatch().is_none());
+        drop(lock);
+        assert!(!history_reset::is_reserved(conv));
+    }
+
     #[test]
     fn recovery_only_plans_an_unanswered_human_request() {
         let mut conn = replay_fixture();
