@@ -6,7 +6,7 @@
 	import { OBJECTIVE_OWNER, readPersonalObjectiveIds } from '#lib/chatObjectivePresentation.js';
 	import { createChatEffectiveModelLoader } from '#lib/chatEffectiveModel.js';
 	import { avatarFeedback } from '#lib/chatAvatarPresentation.js';
-	import { chatPhaseStatusLabel } from '#lib/chatStatusPresentation.js';
+	import { acceptsRecall, chatPhaseStatusLabel } from '#lib/chatStatusPresentation.js';
 	import { pendingToolMessageIris, mergeRefreshedToolMessages } from '#lib/chatToolResultRefresh.js';
 	import {
 		applyChatMessageEvent,
@@ -129,8 +129,20 @@
 	}
 	let activeOperation = $derived(convLoading[activeConversationIri]?.isLoading
 		? convLoading[activeConversationIri] : compactions[activeConversationIri]);
-	let aiStatus = $derived(activeOperation?.aiStatus ??
+	let baseStatus = $derived(activeOperation?.aiStatus ??
 		(activeOperation ? { status: 'Organizando a conversa', phase: 'compaction' } : null));
+	// @ac foundation:AcceptanceCriterion_1798557125943
+	// Retain the outcome across the immediate generation event only.
+	let recallCaption = $state(null);
+	let aiStatus = $derived(recallCaption && baseStatus?.phase === 'llm' &&
+		baseStatus.serverStart === recallCaption.startedAt &&
+		recallCaption.conversationId === activeConversationIri
+		? { ...baseStatus, status: recallCaption.label } : baseStatus);
+	$effect(() => {
+		if (!recallCaption) return;
+		const timer = setTimeout(() => recallCaption = null, 1550);
+		return () => clearTimeout(timer);
+	});
 	let avatarSignals = $state({});
 	let avatarPhase = $derived(
 		aiStatus?.phase === 'compaction' ? 'thinking' :
@@ -468,6 +480,10 @@
 		await listen('chat-message-added', async ({ payload }) => {
 			const id = payload?.conversationId;
 			if (!id || id !== activeConversationIri) return;
+			if (payload.recallMessageId) {
+				await consumeMessageEvent({ type: 'updated', entityId: payload.recallMessageId });
+				return;
+			}
 			if (payload.historyRevision != null) {
 				if (historyBarrier.invalidate(id, payload.historyRevision)) {
 					dismissError();
@@ -485,6 +501,7 @@
 			const state = convLoading[conversationId];
 			if (state?.cancelPending) return;
 			if (state?.aiStatus?.phase === 'llm' && (type === 'text' || type === 'thinking') && text?.trim()) {
+				if (type === 'text') recallCaption = null;
 				const avatarPhase = type === 'thinking' ? 'thinking' : 'typing';
 				if (state.aiStatus.avatarPhase !== avatarPhase) {
 					state.aiStatus.avatarPhase = avatarPhase;
@@ -505,6 +522,7 @@
 			// @ac foundation:AcceptanceCriterion_1780782291065
 			// @ac foundation:AcceptanceCriterion_1780782291134
 			const iri = event.payload?.conversationId ?? activeConvIriRef;
+			if (event.payload?.phase === 'recall' && !acceptsRecall(convLoading[iri], event.payload)) return;
 			if (event.payload?.status) {
 				startAIStatus(event.payload.status, iri, event.payload.phase ?? 'llm', event.payload);
 			} else {
@@ -704,8 +722,16 @@
 		const reported = Number.isSafeInteger(event.startedAt) && event.startedAt > 0
 			? Math.min(now, event.startedAt) : now;
 		const attemptStart = existing?.aiStatus?.attemptStart ?? reported;
+		const label = chatPhaseStatusLabel(status, phase, event.actionLabel, event.intent);
+		const serverStart = event.startedAt ?? existing?.aiStatus?.serverStart;
+		if (iri === activeConvIriRef) {
+			if (phase === 'recall' && status !== 'looking' && label) {
+				recallCaption = { label, startedAt: serverStart, conversationId: iri };
+			} else if (phase !== 'llm' || event.intent) recallCaption = null;
+		}
 		const aiStatus = {
-			status: chatPhaseStatusLabel(status, phase, event.actionLabel, event.intent),
+			status: label, serverStart,
+			recallSettled: phase === 'recall' ? status !== 'looking' : !!existing?.aiStatus?.recallSettled,
 			phase, attemptStart, avatarPhase: event.avatarPhase ?? null
 		};
 		if (!existing?.isLoading) {
@@ -729,6 +755,7 @@
 	}
 
 	function stopAIStatus(iri = activeConversationIri) {
+		if (recallCaption?.conversationId === iri) recallCaption = null;
 		changed(activityChanges, iri);
 		const existing = convLoading[iri];
 		if (!existing) return;

@@ -46,7 +46,24 @@ const purposes = new Map([
 	['reviewError', 'Conferindo o que houve'],
 ]);
 
+// @story foundation:UserStory_1773680943014
+// @ac foundation:AcceptanceCriterion_1798557125916
+const recall = new Map([
+	['looking', 'Deixa eu lembrar…'], ['found', 'Acho que lembrei de algo…'],
+	['empty', 'Não me veio nada à cabeça…'], ['failed', 'Não tô conseguindo lembrar agora…'],
+]);
+
+// A recall event can annotate an existing attempt, never start a new one.
+export function acceptsRecall(operation, event) {
+	if (!operation?.isLoading || operation.cancelPending || !recall.has(event?.status)) return false;
+	const active = operation.aiStatus;
+	return !!active && active.phase !== 'tool' && active.phase !== 'compaction'
+		&& (!active.serverStart || active.serverStart === event.startedAt)
+		&& !active.recallSettled;
+}
+
 export function chatPhaseStatusLabel(status, phase, actionLabel = null, intent = null) {
+	if (phase === 'recall') return recall.get(status) ?? null;
 	if (phase === 'llm' && purposes.has(intent)) return purposes.get(intent);
 	if (phase !== 'tool') return phases.get(status) ?? 'Pensando';
 	// Only the allowlisted presentation field is eligible, never tool input or raw reason.

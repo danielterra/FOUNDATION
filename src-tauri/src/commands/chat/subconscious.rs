@@ -2,7 +2,7 @@ mod selection;
 mod turn;
 #[cfg(test)]
 mod fixtures;
-pub(super) use turn::{clear_selection, TurnMemory};
+pub(super) use turn::{clear_selection, presentation, TurnMemory};
 use crate::eavto::Connection;
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
@@ -166,13 +166,21 @@ pub fn run_subconscious(
     exclude_iri: Option<&str>,
     conn: &Connection,
 ) -> Vec<SubconsciousEntity> {
+    recall_candidates(content, exclude_iri, conn).unwrap_or_default()
+}
+
+fn recall_candidates(
+    content: &str,
+    exclude_iri: Option<&str>,
+    conn: &Connection,
+) -> Option<Vec<SubconsciousEntity>> {
     // @story foundation:UserStory_1773680943014
     // @ac foundation:AcceptanceCriterion_1780671086088
     if !should_retrieve(content, false, false) {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let Ok(secrets) = crate::core_ontology::property_configuration::secret_property_iris(conn) else {
-        return Vec::new();
+        return None;
     };
     let mut entities: Vec<SubconsciousEntity> = Vec::new();
     let mut seen_iris: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -335,7 +343,7 @@ pub fn run_subconscious(
         }
     }
 
-    entities
+    Some(entities)
 }
 
 const PROPERTY_TRUNCATE_LEN: usize = 255;

@@ -63,28 +63,13 @@
 		modal.set({ title: tc.name, sections });
 	}
 
-	function subconsciousSummary(entities) {
-		const openLoops = entities.filter(e => e.is_open_loop);
-		const nonLoops = entities.filter(e => !e.is_open_loop);
-		const totalProps = entities.reduce((sum, e) => sum + (e.property_hits?.length ?? 0), 0);
-		const parts = [];
-		if (totalProps > 0) parts.push(`${totalProps} ${totalProps === 1 ? 'propriedade' : 'propriedades'}`);
-		if (nonLoops.length > 0) parts.push(`${nonLoops.length} ${nonLoops.length === 1 ? 'entidade' : 'entidades'}`);
-		if (openLoops.length > 0) parts.push(`${openLoops.length} open loop${openLoops.length !== 1 ? 's' : ''}`);
-		return parts.join(' · ');
-	}
-
-	function estimateSubconsciousTokens(entities) {
-		const totalChars = entities.reduce((sum, e) => {
-			const propsChars = (e.property_hits ?? []).reduce((s, h) => s + h.prop_label.length + h.value.length, 0);
-			return sum + e.label.length + e.type_label.length + e.iri.length + propsChars;
-		}, 0);
-		return Math.ceil(totalChars / 4);
+	function referenceLabel(entities) {
+		return entities.length === 1 ? '1 referência' : entities.length + ' referências';
 	}
 
 	function openSubconsciousModal(entities) {
 		modal.set({
-			title: 'Contexto de Memória',
+			title: 'Referências incluídas no contexto',
 			component: {
 				type: 'subconscious',
 				props: {
@@ -156,16 +141,17 @@
 
 <div class="message {unit.type === 'user' ? 'user' : 'ai'}">
 	<div class="message-content">
+		<!-- @ac foundation:AcceptanceCriterion_1798557125955 -->
 		{#if unit.type === 'user' && unit.subconscious_entities?.length > 0}
 			<Button
 				variant="ghost"
 				class="subconscious-chip-summary"
 				onclick={() => openSubconsciousModal(unit.subconscious_entities)}
-				aria-label={`Memória: ${subconsciousSummary(unit.subconscious_entities)}`}
+				aria-haspopup="dialog"
+				aria-label={'Ver referências incluídas no contexto (' + unit.subconscious_entities.length + ')'}
 			>
-				<span class="material-symbols-outlined subconscious-icon">neurology</span>
-				<span class="subconscious-summary-text">{subconsciousSummary(unit.subconscious_entities)}</span>
-				<span class="subconscious-tokens semantic-metadata">~{estimateSubconsciousTokens(unit.subconscious_entities).toLocaleString()} tokens</span>
+				<span class="material-symbols-outlined subconscious-icon" aria-hidden="true">neurology</span>
+				<span class="subconscious-summary-text">{referenceLabel(unit.subconscious_entities)}</span>
 			</Button>
 		{/if}
 		<div class="message-bubble" class:streaming={isStreaming}>
@@ -698,7 +684,8 @@
 		display: inline-flex;
 		align-items: center;
 		gap: 5px;
-		padding: 2px 8px 2px 5px;
+		padding: 3px 8px 3px 6px;
+		min-height: 26px;
 		background: color-mix(in srgb, var(--color-interactive) 8%, transparent);
 		color: color-mix(in srgb, var(--color-interactive) 85%, var(--color-neutral-disabled));
 		border-radius: var(--radius);
@@ -720,9 +707,9 @@
 		font-variation-settings: 'FILL' 1;
 	}
 
-	.subconscious-tokens {
-		white-space: nowrap;
-		margin-left: 2px;
+	:global([data-slot="button"].subconscious-chip-summary:focus-visible) {
+		outline: 2px solid var(--color-interactive);
+		outline-offset: 2px;
 	}
 
 	.subconscious-summary-text {

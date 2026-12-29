@@ -1,7 +1,7 @@
 // @story foundation:UserStory_1773680943014
 // @ac foundation:AcceptanceCriterion_1798553945544
 use super::{
-    checked_entity, derive_query_terms, format_context, run_subconscious,
+    checked_entity, derive_query_terms, format_context, recall_candidates,
     selection::{Candidates, Policy},
     should_retrieve, SubconsciousEntity as Entity,
 };
@@ -38,8 +38,120 @@ struct SavedFact {
     binding: String,
     route: String,
 }
+// @ac foundation:AcceptanceCriterion_1798557125916
+// Empty outcomes carry no synthetic fact. Only a verified, bound miss may be replayed.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum NoFacts {
+    Empty,
+    Skipped,
+    Failed,
+}
+#[derive(Serialize, Deserialize)]
+struct WithoutFacts {
+    binding: String,
+    state: NoFacts,
+}
+impl NoFacts {
+    fn status(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::Skipped => "skipped",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+pub(in crate::commands::chat) fn presentation(
+    raw: Option<&str>,
+) -> (Option<&'static str>, Vec<Entity>) {
+    let Some(raw) = raw else {
+        return (None, vec![]);
+    };
+    if let Ok(status) = serde_json::from_str::<WithoutFacts>(raw) {
+        return (Some(status.state.status()), vec![]);
+    }
+    let facts = serde_json::from_str::<Vec<Entity>>(raw).unwrap_or_default();
+    ((!facts.is_empty()).then_some("found"), facts)
+}
+
+type Feedback<'a> = (
+    &'a tauri::AppHandle,
+    &'a crate::commands::chat::cancellation::AiCancellationState,
+);
+fn signal(live: Option<Feedback<'_>>, conversation: &str, message: &str, state: &str) {
+    let Some((app, turns)) = live else { return };
+    if state == "skipped" {
+        return;
+    }
+    if let Some(mut event) = turns.activity(conversation, "recall", state, None, Some("thinking")) {
+        event["messageId"] = serde_json::json!(message);
+        app.emit("ai-status", event).ok();
+    }
+}
+fn notify(live: Option<Feedback<'_>>, conversation: &str, message: &str) {
+    if let Some((app, _)) = live {
+        app.emit(
+            "chat-message-added",
+            serde_json::json!({
+                "conversationId":conversation, "recallMessageId":message,
+            }),
+        )
+        .ok();
+    }
+}
+
+async fn without_facts(
+    live: Option<Feedback<'_>>,
+    db: &DbExecutor,
+    conversation: &str,
+    msg: &str,
+    text: &str,
+    key: String,
+    state: NoFacts,
+) {
+    signal(live, conversation, msg, state.status());
+    let id = msg.to_owned();
+    let expected = text.to_owned();
+    let saved = db
+        .write(move |conn| {
+            if message_text(conn, &id).as_deref() != Some(expected.as_str()) {
+                return Err("Changed input".into());
+            }
+            let value = serde_json::to_string(&WithoutFacts {
+                binding: key,
+                state,
+            })
+            .map_err(|e| e.to_string())?;
+            if crate::owl::get_literal_property(conn, &id, "foundation:subconsciousContext")
+                .map_err(|e| e.to_string())?
+                .as_deref()
+                != Some(&value)
+            {
+                store_raw(conn, &id, value)?;
+            }
+            Ok(String::new())
+        })
+        .await
+        .is_ok();
+    if saved {
+        notify(live, conversation, msg);
+    }
+    crate::commands::log_backend(
+        "debug",
+        &format!("[associative] outcome={} persisted={saved}", state.status()),
+    );
+}
+
 impl Snapshot {
     fn encode(&self) -> Result<String, String> {
+        if self.selected.is_empty() {
+            return serde_json::to_string(&WithoutFacts {
+                binding: self.binding.clone(),
+                state: NoFacts::Empty,
+            })
+            .map_err(|e| e.to_string());
+        }
         let rows = self
             .selected
             .iter()
@@ -52,7 +164,17 @@ impl Snapshot {
         serde_json::to_string(&rows).map_err(|e| e.to_string())
     }
     fn decode(raw: &str, key: &str) -> Option<Self> {
+        if let Ok(s) = serde_json::from_str::<WithoutFacts>(raw) {
+            return (s.state == NoFacts::Empty && s.binding == key).then(|| Self {
+                binding: s.binding,
+                selected: vec![],
+                route: "replay".into(),
+            });
+        }
         let rows = serde_json::from_str::<Vec<SavedFact>>(raw).ok()?;
+        if rows.is_empty() {
+            return None;
+        }
         if rows.iter().any(|row| row.binding != key) {
             return None;
         }
@@ -164,13 +286,15 @@ fn lookup(conn: &Connection, msg: &str, text: &str, key: &str, agent: &str) -> R
     if !crate::search::is_initialized() {
         return Read::Unavailable;
     }
-    Read::Search(Candidates::new(
-        text,
-        run_subconscious(text, Some(msg), conn),
-    ))
+    match recall_candidates(text, Some(msg), conn) {
+        Some(items) if crate::search::is_initialized() => Read::Search(Candidates::new(text, items)),
+        _ => Read::Unavailable,
+    }
 }
 fn store(conn: &mut Connection, msg: &str, snapshot: &Snapshot) -> Result<(), String> {
-    let value = snapshot.encode()?;
+    store_raw(conn, msg, snapshot.encode()?)
+}
+fn store_raw(conn: &mut Connection, msg: &str, value: String) -> Result<(), String> {
     Individual::new(msg)
         .replace_property_literals(
             conn,
@@ -225,7 +349,7 @@ pub(in crate::commands::chat) struct TurnMemory {
 impl TurnMemory {
     pub(in crate::commands::chat) async fn apply(
         &mut self,
-        app: Option<&tauri::AppHandle>,
+        app: Option<Feedback<'_>>,
         db: &DbExecutor,
         conversation: &str,
         agent: &AgentConfig,
@@ -235,12 +359,6 @@ impl TurnMemory {
         direct: bool,
         request: &mut GenerateRequest,
     ) {
-        if !should_retrieve(text, scoped, direct)
-            || !agent.tool_scope.chat_allows("search")
-            || !agent.tool_scope.chat_allows("describe_individual")
-        {
-            return;
-        }
         if self.done && self.snapshot.is_none() {
             return;
         }
@@ -252,6 +370,16 @@ impl TurnMemory {
             &agent.model_identifier,
             &agent.base_url,
         );
+        if !should_retrieve(text, scoped, direct)
+            || !agent.tool_scope.chat_allows("search")
+            || !agent.tool_scope.chat_allows("describe_individual")
+        {
+            if !self.done {
+                self.done = true;
+                without_facts(app, db, conversation, msg, text, key, NoFacts::Skipped).await;
+            }
+            return;
+        }
         let q = text.to_owned();
         let actor = agent.agent_iri.clone();
         let id = msg.to_owned();
@@ -270,6 +398,7 @@ impl TurnMemory {
             return;
         }
         self.done = true;
+        signal(app, conversation, msg, "looking");
         let fingerprint = key.clone();
         let read = db
             .read(move |conn| Ok(lookup(conn, &id, &q, &fingerprint, &actor)))
@@ -284,7 +413,7 @@ impl TurnMemory {
                     };
                 (
                     Snapshot {
-                        binding: key,
+                        binding: key.clone(),
                         selected,
                         route: route.to_owned(),
                     },
@@ -292,7 +421,7 @@ impl TurnMemory {
                 )
             }
             _ => {
-                crate::commands::log_backend("debug", "[associative] unavailable");
+                without_facts(app, db, conversation, msg, text, key, NoFacts::Failed).await;
                 return;
             }
         };
@@ -303,7 +432,8 @@ impl TurnMemory {
         let before = at.map(|i| (i, request.messages[i].content.clone()));
         let included = admit(request, &snapshot.selected, agent.max_tokens);
         if !included && !snapshot.selected.is_empty() {
-            // Budget is transient. Do not replace a useful snapshot with a false miss.
+            // Headroom can change on retry. Never display an unadmitted reference.
+            without_facts(app, db, conversation, msg, text, key, NoFacts::Failed).await;
             crate::commands::log_backend("debug", "[associative] no headroom");
             return;
         }
@@ -328,20 +458,21 @@ impl TurnMemory {
                 if let Some((i, content)) = before {
                     request.messages[i].content = content;
                 }
+                signal(app, conversation, msg, "failed");
                 crate::commands::log_backend(
                     "warn",
                     "[associative] selection invalidated or storage unavailable",
                 );
                 return;
             }
-            if let Some(app) = app {
-                app.emit(
-                    "chat-message-added",
-                    serde_json::json!({"conversationId":conversation}),
-                )
-                .ok();
-            }
+            notify(app, conversation, msg);
         }
+        signal(
+            app,
+            conversation,
+            msg,
+            if included { "found" } else { "empty" },
+        );
         crate::commands::log_backend(
             "debug",
             &format!(
@@ -412,4 +543,27 @@ pub(in crate::commands::chat) fn test_cached_recovery(
     )
     .unwrap();
     assert!(!reused.valid(conn, &q, &key, "test:agent"));
+}
+
+// @ac foundation:AcceptanceCriterion_1798557125943
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+    #[test]
+    fn unavailable_is_not_an_empty_hit_and_skipped_is_never_replayed() {
+        for state in [NoFacts::Skipped, NoFacts::Failed, NoFacts::Empty] {
+            let v = serde_json::to_string(&WithoutFacts {
+                binding: "A".into(),
+                state,
+            })
+            .unwrap();
+            let (label, facts) = presentation(Some(&v));
+            assert_eq!(label, Some(state.status()));
+            assert!(facts.is_empty());
+            assert!(Snapshot::decode(&v, "B").is_none());
+            assert_eq!(Snapshot::decode(&v, "A").is_some(), state == NoFacts::Empty);
+        }
+        assert!(Snapshot::decode("[]", "other").is_none());
+        assert!(presentation(None).0.is_none());
+    }
 }

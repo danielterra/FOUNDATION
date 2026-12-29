@@ -504,7 +504,7 @@ pub async fn run_conversation_loop(
                 let text=message.content.iter().filter_map(|b|match b {
                     ContentBlock::Text{text}=>Some(text.as_str()),_=>None
                 }).collect::<Vec<_>>().join(" ");
-                memory.apply(Some(app),executor,conversation_id,agent_config,&message.iri,&text,
+                memory.apply(Some((app,cancellation)),executor,conversation_id,agent_config,&message.iri,&text,
                     scoped,direct,&mut request).await;
             }
         }

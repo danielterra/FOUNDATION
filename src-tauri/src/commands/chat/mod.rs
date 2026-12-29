@@ -633,10 +633,8 @@ fn recent_message_page(
                         super::log_backend("debug", &format!("[CHAT] Message {} has {} attachment(s)", iri, attachments.len()));
                     }
 
-                    let subconscious_entities: Vec<subconscious::SubconsciousEntity> =
-                        super::chat_storage::triple_str(msg_triples, "foundation:subconsciousContext")
-                            .and_then(|v| serde_json::from_str(&v).ok())
-                            .unwrap_or_default();
+                    let (recall_state, subconscious_entities) = subconscious::presentation(
+                        super::chat_storage::triple_str(msg_triples, "foundation:subconsciousContext").as_deref());
 
                     units.push(serde_json::json!({
                         "type": "user",
@@ -644,6 +642,7 @@ fn recent_message_page(
                         "text": text,
                         "attachments": attachments,
                         "timestamp": timestamp,
+                        "recall_state": recall_state,
                         "subconscious_entities": subconscious_entities,
                     }));
                 }
@@ -1592,16 +1591,15 @@ pub async fn chat__get_message_by_iri(
                     if let ContentBlock::Text { text } = b { Some(text.as_str()) } else { None }
                 }).collect::<Vec<_>>().join(" ");
                 let attachments = resolve_attachments(&blocks);
-                let subconscious_entities: Vec<subconscious::SubconsciousEntity> =
-                    super::chat_storage::triple_str(msg_triples, "foundation:subconsciousContext")
-                        .and_then(|v| serde_json::from_str(&v).ok())
-                        .unwrap_or_default();
+                let (recall_state, subconscious_entities) = subconscious::presentation(
+                    super::chat_storage::triple_str(msg_triples, "foundation:subconsciousContext").as_deref());
                 Some(serde_json::json!({
                     "type": "user",
                     "iri": message_iri,
                     "text": text,
                     "attachments": attachments,
                     "timestamp": timestamp,
+                    "recall_state": recall_state,
                     "subconscious_entities": subconscious_entities,
                 }))
             }
