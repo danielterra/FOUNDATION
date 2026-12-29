@@ -208,10 +208,8 @@ pub async fn create_conversation(
     task_label: &str,
     agent_iri: Option<&str>,
 ) -> String {
-    let conv_iri = format!(
-        "foundation:AIConversation_{}",
-        chrono::Utc::now().timestamp_millis()
-    );
+    // @ac foundation:AcceptanceCriterion_1798544685813
+    let conv_iri = format!("foundation:AIConversation_{}", next_conversation_id());
     let conv_label = format!("{} — Execution", task_label);
     let origin = origin_iri.to_string();
     let prop = origin_property.to_string();
@@ -655,4 +653,18 @@ mod tests {
         read_only_conn.execute_batch("PRAGMA query_only = ON").unwrap();
         assert!(persist_completion_output(&mut read_only_conn, "test:control", "test:textOutput", "", "synthetic").is_err());
     }
+}
+
+fn next_conversation_id() -> u64 {
+    static LAST: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+    let mut last = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *last = (chrono::Utc::now().timestamp_millis() as u64).max(*last + 1);
+    *last
+}
+
+#[test]
+fn parallel_specialists_receive_distinct_conversations() {
+    let runs: Vec<_> = (0..8).map(|_| std::thread::spawn(next_conversation_id)).collect();
+    let ids: std::collections::HashSet<_> = runs.into_iter().map(|r| r.join().unwrap()).collect();
+    assert_eq!(ids.len(), 8);
 }

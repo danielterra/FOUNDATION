@@ -1000,9 +1000,12 @@ mod tests {
 
     fn prepare_hub_fixture(conn: &mut Connection) {
         foundation_core::owl::seed_icon_library(conn);
-        Individual::new("foundation:TestActiveStatus")
-            .assert_without_icon(conn, "foundation:Status", "Ativo", WIDGET_ORIGIN)
-            .unwrap();
+        // A fresh database can already contain the canonical active status.
+        if crate::core_ontology::status::resolve_active_status(conn).is_err() {
+            Individual::new("foundation:TestActiveStatus")
+                .assert_without_icon(conn, "foundation:Status", "Ativo", WIDGET_ORIGIN)
+                .unwrap();
+        }
         crate::core_ontology::semantic_catalog::sync_schema(conn).unwrap();
         crate::core_ontology::whatsapp::sync_schema(conn).unwrap();
         migrate_widget_width_roles(conn).unwrap();

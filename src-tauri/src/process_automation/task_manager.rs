@@ -78,6 +78,9 @@ pub(crate) struct TaskRunGuard {
 
 impl Drop for TaskRunGuard {
     fn drop(&mut self) {
+        if let Some(live) = self.app.try_state::<super::task_activity::Live>() {
+            live.finish(&self.app, &self.task_iri);
+        }
         if let Some(state) = self.app.try_state::<TaskExecutionState>() {
             state.release(&self.task_iri);
         }
@@ -471,7 +474,7 @@ fn task_context_window(provider: &crate::ai::AiProvider, configured: usize) -> u
 async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     let executor = app.state::<DbExecutor>();
 
-    let (label, description, agent_iri, ai_behavior_rules) = executor
+    let (label, description, agent_iri, ai_behavior_rules, viewer) = executor
         .read({
             let task_iri = task_iri.to_string();
             move |conn| {
@@ -490,11 +493,23 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
                         .map_err(|e| e.to_string())?
                         .unwrap_or_default();
 
-                Ok((label, description, agent_iri, ai_behavior_rules))
+                // @story foundation:UserStory_1798067532359
+                // @ac foundation:AcceptanceCriterion_1798544685724
+                // A missing presentation link must not make the task fail.
+                let viewer = get_iri_property(conn, &task_iri, "foundation:delegatedFromConversation")
+                    .ok().flatten().map(|parent| {
+                        let name = get_literal_property(conn, &agent_iri, "rdfs:label")
+                            .ok().flatten().unwrap_or_else(|| "Especialista".into());
+                        (parent, name)
+                    });
+                Ok((label, description, agent_iri, ai_behavior_rules, viewer))
             }
         })
         .await?;
 
+    if let Some((parent, agent)) = &viewer {
+        super::task_activity::preparing(app, task_iri, parent, agent);
+    }
     let agent_config = super::agent_runner::resolve_task_agent_config(
         &executor, &agent_iri,
         |identifier| crate::commands::local_model::resolve_model_path(app, identifier),
@@ -518,6 +533,10 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
         })
         .await?
         .parse::<i64>().map_err(|e| e.to_string())?;
+
+    if let Some((parent, agent)) = viewer {
+        super::task_activity::begin(app, task_iri, parent, &conv_iri, agent, start_tx);
+    }
 
     let current_datetime = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let behavior_section = if ai_behavior_rules.trim().is_empty() {
@@ -604,6 +623,7 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
             let report = if has_result == "true" {
                 None
             } else {
+                super::task_activity::advance(Some(app), &conv_iri, "report", None);
                 // Commit is a separate read-only model turn. Never rerun task actions or
                 // interpret ordinary text as success. The executor writes the explicit report.
                 let mut messages = output.messages;

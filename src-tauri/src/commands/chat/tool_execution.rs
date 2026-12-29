@@ -11,7 +11,7 @@ use tauri::Emitter;
 // @ac foundation:AcceptanceCriterion_1780782291101
 // Only a short, public action may cross the status event boundary. Never use
 // arguments, return values or reasoning as a fallback for a missing label.
-pub(super) fn safe_action_label(reason: &str) -> Option<String> {
+pub(crate) fn safe_action_label(reason: &str) -> Option<String> {
     if reason.len() > 160 || reason.chars().any(char::is_control) {
         return None;
     }

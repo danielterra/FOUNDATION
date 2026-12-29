@@ -20,12 +20,13 @@
   appState.databaseReadyForCurrentWebview = false;
 
   type TaskCompletedEvent = {
+    status?: string;
     task_iri: string;
     label: string;
     result_summary: string;
   };
 
-  type TaskNotification = TaskCompletedEvent & { id: number };
+  type TaskNotification = TaskCompletedEvent & { id: number; succeeded: boolean };
   type WidgetOperationError = { id: number; title: string; message: string };
   type WhatsAppActivity = { conversation: string; activity: string };
 
@@ -614,7 +615,10 @@
 
     unlistenTaskCompleted = await listen<TaskCompletedEvent>('task-completed', (event) => {
       const id = ++taskNotifCounter;
-      const notif: TaskNotification = { ...event.payload, id };
+      const notif: TaskNotification = {
+        ...event.payload, id,
+        succeeded: event.payload.status === 'foundation:Completed' && !!event.payload.result_summary?.trim(),
+      };
       taskNotifications = [...taskNotifications, notif];
       setTimeout(() => {
         taskNotifications = taskNotifications.filter(n => n.id !== id);
@@ -849,10 +853,11 @@
     {/if}
 
     {#each taskNotifications as notif (notif.id)}
-      <div class="automation-toast hud-corners done task-toast">
-        <span class="material-symbols-outlined toast-icon">task_alt</span>
+      <!-- @ac foundation:AcceptanceCriterion_1798544685784 -->
+      <div class={['automation-toast hud-corners task-toast', { done: notif.succeeded }]}>
+        <span class="material-symbols-outlined toast-icon">{notif.succeeded ? 'task_alt' : 'info'}</span>
         <div class="toast-body">
-          <span class="toast-label"><strong>{notif.label}</strong> concluída</span>
+          <span class="toast-label"><strong>{notif.label}</strong> {notif.succeeded ? 'concluída' : 'sem conclusão confirmada'}</span>
           {#if notif.result_summary}
             <span class="toast-detail">{notif.result_summary.slice(0, TOAST_SUMMARY_MAX_CHARS)}{notif.result_summary.length > TOAST_SUMMARY_MAX_CHARS ? '…' : ''}</span>
           {/if}

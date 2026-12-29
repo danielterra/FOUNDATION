@@ -2,13 +2,37 @@
   import { onMount, onDestroy, tick } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { createEntitySubscription } from '#lib/realtime/subscriptions';
+  import { followDelegation } from '#lib/delegationSubscription.js';
+  import { specialistTranscript } from '#lib/delegationActivity.js';
+  import DelegationProgress from '../DelegationProgress.svelte';
   import WidgetContainer from './WidgetContainer.svelte';
   import { groupChatActivities } from '#lib/chatStatusPresentation.js';
   import ChatMessageBubble from '../ChatMessageBubble.svelte';
 
   let { widgetId, entityId = '', conversationIri = null, windowState = 'normal', onWindowStateChange } = $props();
 
-  let messages = $state([]);
+  // @story foundation:UserStory_1798067532359
+  // @ac foundation:AcceptanceCriterion_1798544685784
+  let activity = $state(undefined);
+  let units = $state([]);
+  let links = $state({});
+  let processing = $state(false);
+  let messages = $derived(activity ? specialistTranscript(units)
+    : groupChatActivities(units, links, processing || activity === undefined));
+
+  $effect(() => {
+    const child = entityId;
+    activity = undefined;
+    if (!child) return;
+    let previous = null;
+    return followDelegation(child, null, next => {
+      activity = next?.child === child ? next : next?.phase === 'checking' ? undefined : null;
+      if (next?.phase !== previous && ['completed', 'failed', 'cancelled', 'previous'].includes(next?.phase)) {
+        void loadMessages();
+      }
+      previous = next?.phase;
+    });
+  });
   let label = $state('');
   let loading = $state(true);
   let error = $state(null);
@@ -31,13 +55,15 @@
         limit: 200,
         conversationId: entityId,
       });
-      const units = result.messages ?? [];
+      units = result.messages ?? [];
+      error = null;
       // @ac foundation:AcceptanceCriterion_1798509365175
       // This read-only viewer shares the transcript projection with chat.
       const focus = units.some(m => m.type === 'tool_use')
         ? await invoke('chat__focus_state', { conversationId: entityId }).catch(() => null)
         : null;
-      messages = groupChatActivities(units, focus?.links, !!result.is_processing);
+      links = focus?.links ?? {};
+      processing = !!result.is_processing;
       if (!label) {
         console.debug(`[CONV_WIDGET] ${entityId} fetching label via inspector__get_entity`);
         const conv = await invoke('inspector__get_entity', { entityId });
@@ -87,13 +113,16 @@
 
 <WidgetContainer
   icon="chat"
-  title={label || 'Conversa'}
+  title={activity ? 'Conversa' : label || 'Conversa'}
   {windowState}
   {onWindowStateChange}
   onClose={closeWidget}
   {entityId}
   {conversationIri}
 >
+  {#if activity}
+    <div class="specialist-header"><DelegationProgress {activity} /></div>
+  {/if}
   <div class="messages-scroll" bind:this={messagesEl}>
     {#if loading}
       <div class="state-center">
@@ -101,7 +130,7 @@
       </div>
     {:else if error}
       <div class="state-center error">{error}</div>
-    {:else if messages.length === 0}
+    {:else if messages.length === 0 && !activity}
       <div class="state-center muted">
         <span class="material-symbols-outlined">chat_bubble</span>
         <span>Nenhuma mensagem</span>
@@ -117,6 +146,14 @@
 </WidgetContainer>
 
 <style>
+  .specialist-header {
+    position: sticky;
+    top: 0;
+    width: 100%;
+    background: var(--color-background, #111619);
+    z-index: 1;
+  }
+
   .messages-scroll {
     width: 100%;
     min-width: 0;

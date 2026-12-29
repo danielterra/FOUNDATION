@@ -1,4 +1,6 @@
 <script>
+	import { delegatedTasks } from '#lib/delegationActivity.js';
+	import DelegationPreview from './DelegationPreview.svelte';
 	import { convertFileSrc } from '@tauri-apps/api/core';
 	import { chatPhaseStatusLabel } from '#lib/chatStatusPresentation.js';
 	import ChatQuestionBlock from './ChatQuestionBlock.svelte';
@@ -261,6 +263,10 @@
 				</div>
 			{/if}
 
+			<!-- @ac foundation:AcceptanceCriterion_1798544685644 -->
+			{#each delegatedTasks(unit.activities) as task (task)}
+				<DelegationPreview {conversationId} {task} />
+			{/each}
 			<!-- @ac foundation:AcceptanceCriterion_1798509365132 -->
 			{#if unit.activities?.length}
 				<details class="activity-details">

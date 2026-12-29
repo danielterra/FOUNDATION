@@ -16,3 +16,4 @@ pub mod template_render;
 pub mod template_task;
 pub mod tool_loop;
 pub mod trigger;
+pub(crate) mod task_activity;

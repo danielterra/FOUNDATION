@@ -220,7 +220,10 @@ pub async fn run_tool_loop(
         ),
     );
 
+    // @story foundation:UserStory_1798067532359
+    // @ac foundation:AcceptanceCriterion_1798544685644
     'outer: for iteration in 0..config.max_iterations {
+        super::task_activity::advance(app, conv_label, "thinking", None);
         emit_progress(
             executor,
             app,
@@ -441,6 +444,9 @@ pub async fn run_tool_loop(
                 name: tc.name.clone(),
                 arguments: tc.input.clone(),
             };
+            super::task_activity::advance(
+                app, conv_label, "tool", Some((&tc.name, tc.input.get("reason").and_then(|s| s.as_str()))),
+            );
             let tool_name = call.name.clone();
             let tool_arguments = call.arguments.clone();
             emit_progress(
@@ -522,6 +528,9 @@ pub async fn run_tool_loop(
             )
             .await?;
 
+            if !tool_result.success {
+                super::task_activity::advance(app, conv_label, "stepError", None);
+            }
             let hint = config.task_search_recovery_hint
                 && search_hint.observe(&tool_name, tool_result.success, tool_result.result.as_ref());
             let mut content = format_tool_result_content(

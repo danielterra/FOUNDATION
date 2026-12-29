@@ -16,6 +16,7 @@ pub mod settings;
 mod stopwords;
 mod structured_question;
 mod subconscious;
+pub(crate) use tool_execution::safe_action_label;
 mod tool_execution;
 mod trace;
 mod delegation_routing;

@@ -98,6 +98,7 @@ pub fn run() {
         })
         .manage(process_automation::scheduler::SchedulerState::new())
         .manage(process_automation::task_scheduler::TaskSchedulerState::new())
+        .manage(process_automation::task_activity::Live::default())
         .manage(process_automation::task_manager::TaskExecutionState::new())
         .manage(commands::AiCancellationState::new())
         .manage(commands::ConversationProcessingState::new())
@@ -264,6 +265,7 @@ pub fn run() {
             commands::chat__get_message_by_iri,
             commands::chat__get_conversation_snapshot_tx,
             commands::chat__send_and_reply,
+            process_automation::task_activity::task__activity,
             commands::chat::focus::chat__focus_state,
             commands::chat::history_reset::chat__clear_history,
             commands::chat::focus::chat__focus_update,

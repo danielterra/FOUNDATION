@@ -2,7 +2,7 @@
 	import { onMount } from 'svelte';
 	import { avatarPresentation } from '#lib/chatAvatarPresentation.js';
 
-	let { size, phase = null, feedback = null, lastActivity = null } = $props();
+	let { size, skin = '1906', phase = null, feedback = null, lastActivity = null } = $props();
 	let avatar = $state(null);
 	let ready = $state(false);
 	let action = $state('idle');
@@ -19,7 +19,7 @@
 
 	$effect(() => {
 		if (!avatar) return;
-		avatar.setSkin('1906');
+		avatar.setSkin(skin);
 		avatar.setHeadRoundness(100);
 	});
 
@@ -76,7 +76,7 @@
 <!-- @ac foundation:AcceptanceCriterion_1798491596317 -->
 {#if ready}
 	<boop-face bind:this={avatar} {size} data-avatar-action={action}
-		skin="1906" head-shape="original" head-roundness="100" antenna="false" motion="auto"
+		{skin} head-shape="original" head-roundness="100" antenna="false" motion="auto"
 		auto-sleep="0" petting="false" antenna-drag="false" wake-on="manual"
 		title="BoopFace · CX ArtLab"></boop-face>
 {/if}
@@ -84,6 +84,9 @@
 <style>
 	boop-face {
 		filter: drop-shadow(0 0 20px #41bacb54);
+	}
+	boop-face[skin="1904"] {
+		filter: drop-shadow(0 0 12px #ff9e3330);
 		pointer-events: none;
 	}
 </style>
