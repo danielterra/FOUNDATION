@@ -1,8 +1,10 @@
 <script>
+	import { groupChatActivities } from '#lib/chatStatusPresentation.js';
 	import ChatMessageBubble from './ChatMessageBubble.svelte';
 
 	let {
 		messages,
+		active = false,
 		conversationId = '',
 		isLoadingMessages,
 		isLoadingMore,
@@ -20,7 +22,7 @@
 	// In column-reverse layout the DOM order is inverted: newest message is first
 	// in the DOM (bottom of the visual list). We reverse here so the most-recent
 	// message stays anchored at the bottom without any imperative scrollTop math.
-	let reversedMessages = $derived([...messages].reverse());
+	let reversedMessages = $derived(groupChatActivities(messages, focusState?.links, active).reverse());
 
 	// The logically-last message (newest) is messages[messages.length - 1].
 	// After reversing, it becomes reversedMessages[0] — but isLast still refers
@@ -42,18 +44,18 @@
 	{#if isLoadingMessages}
 		<div class="empty-state">
 			<span class="material-symbols-outlined spinning">progress_activity</span>
-			<p>Loading messages...</p>
+			<p>Abrindo conversa…</p>
 		</div>
 	{:else if messages.length === 0}
 		<div class="empty-state">
 			<span class="material-symbols-outlined">chat_bubble</span>
-			<p>Start a conversation with the AI assistant</p>
+			<p>Envie uma mensagem para começar</p>
 		</div>
 	{:else}
 		{#if isLoadingMore}
 			<div class="loading-more">
 				<span class="material-symbols-outlined spinning">refresh</span>
-				<span>Loading more messages...</span>
+				<span>Lendo mensagens anteriores…</span>
 			</div>
 		{/if}
 		{#each reversedMessages as unit (unit.iri)}

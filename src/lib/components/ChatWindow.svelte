@@ -129,7 +129,7 @@
 	let activeOperation = $derived(convLoading[activeConversationIri]?.isLoading
 		? convLoading[activeConversationIri] : compactions[activeConversationIri]);
 	let aiStatus = $derived(activeOperation?.aiStatus ??
-		(activeOperation ? { status: 'Compactando histórico...', phase: 'compaction' } : null));
+		(activeOperation ? { status: 'Organizando a conversa', phase: 'compaction' } : null));
 	let avatarSignals = $state({});
 	let avatarPhase = $derived(
 		aiStatus?.phase === 'compaction' ? 'thinking' :
@@ -500,7 +500,7 @@
 			// @ac foundation:AcceptanceCriterion_1780782291134
 			const iri = event.payload?.conversationId ?? activeConvIriRef;
 			if (event.payload?.status) {
-				startAIStatus(chatPhaseStatusLabel(event.payload.status), iri, event.payload?.phase ?? 'llm', event.payload?.avatarPhase);
+				startAIStatus(event.payload.status, iri, event.payload?.phase ?? 'llm', event.payload?.avatarPhase);
 			} else {
 				stopAIStatus(iri);
 				// ai-status stop fires from Rust after run_conversation_loop completes —
@@ -730,7 +730,7 @@
 			}
 		}, 1000);
 		const wasPreparing = existing?.aiStatus?.phase === 'prep';
-		const aiStatus = { status, phase, phaseStart, avatarPhase };
+		const aiStatus = { status: chatPhaseStatusLabel(status, phase), phase, phaseStart, avatarPhase };
 		if (!existing?.isLoading) {
 			convLoading[iri] = { isLoading: true, aiStatus, elapsedSeconds: 0, elapsedInterval };
 			return;
@@ -1095,6 +1095,7 @@
 
 		<ChatMessageList
 			messages={visibleMessages}
+			active={!!convLoading[activeConversationIri]?.isLoading}
 			conversationId={activeConversationIri}
 			{isLoadingMessages}
 			{isLoadingMore}

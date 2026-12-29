@@ -3,6 +3,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { createEntitySubscription } from '#lib/realtime/subscriptions';
   import WidgetContainer from './WidgetContainer.svelte';
+  import { groupChatActivities } from '#lib/chatStatusPresentation.js';
   import ChatMessageBubble from '../ChatMessageBubble.svelte';
 
   let { widgetId, entityId = '', conversationIri = null, windowState = 'normal', onWindowStateChange } = $props();
@@ -30,7 +31,13 @@
         limit: 200,
         conversationId: entityId,
       });
-      messages = result.messages ?? [];
+      const units = result.messages ?? [];
+      // @ac foundation:AcceptanceCriterion_1798509365175
+      // This read-only viewer shares the transcript projection with chat.
+      const focus = units.some(m => m.type === 'tool_use')
+        ? await invoke('chat__focus_state', { conversationId: entityId }).catch(() => null)
+        : null;
+      messages = groupChatActivities(units, focus?.links, !!result.is_processing);
       if (!label) {
         console.debug(`[CONV_WIDGET] ${entityId} fetching label via inspector__get_entity`);
         const conv = await invoke('inspector__get_entity', { entityId });

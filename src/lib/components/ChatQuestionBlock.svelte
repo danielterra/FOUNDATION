@@ -50,11 +50,11 @@
 <div class="question-block">
 	<div class="question-header">
 		<span class="material-symbols-outlined question-icon">help_outline</span>
-		<span class="question-label semantic-label">Question</span>
+		<span class="question-label semantic-label">Pergunta</span>
 	</div>
 	<div class="question-text"><MarkdownValue value={q.question} openEntityInspector={onEntityClick} /></div>
 	{#if answer === '[Question dismissed by user]'}
-		<div class="question-answered">Cancelled</div>
+		<div class="question-answered">Cancelada</div>
 	{:else if answer}
 		<div class="question-answer">{formatAnswer(answer)}</div>
 	{:else if isLast}
@@ -75,14 +75,14 @@
 					</label>
 				{/each}
 			</div>
-			<Button variant="ghost" class="question-submit" onclick={() => answerQuestion(q.id, selectedOptions)}>Submit</Button>
+			<Button variant="ghost" class="question-submit" onclick={() => answerQuestion(q.id, selectedOptions)}>Enviar</Button>
 		{:else}
 			<Textarea bind:value={textInput} placeholder="Type your answer..." class="question-textarea" />
-			<Button variant="ghost" class="question-submit" onclick={() => answerQuestion(q.id, textInput)}>Submit</Button>
+			<Button variant="ghost" class="question-submit" onclick={() => answerQuestion(q.id, textInput)}>Enviar</Button>
 		{/if}
-		<Button variant="ghost" class="question-dismiss" onclick={() => dismissQuestion(q.id)}>Cancel</Button>
+		<Button variant="ghost" class="question-dismiss" onclick={() => dismissQuestion(q.id)}>Cancelar</Button>
 	{:else}
-		<div class="question-answered">Answered</div>
+		<div class="question-answered">Respondida</div>
 	{/if}
 </div>
 

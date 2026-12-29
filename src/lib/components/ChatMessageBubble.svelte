@@ -1,5 +1,6 @@
 <script>
 	import { convertFileSrc } from '@tauri-apps/api/core';
+	import { chatPhaseStatusLabel } from '#lib/chatStatusPresentation.js';
 	import ChatQuestionBlock from './ChatQuestionBlock.svelte';
 	import { openPath } from '@tauri-apps/plugin-opener';
 	import { onMount, onDestroy } from 'svelte';
@@ -56,11 +57,11 @@
 			sections.push({ label: 'Razão', content: tc.reason });
 		}
 		if (tc.input) {
-			sections.push({ label: 'Request', content: JSON.stringify(tc.input, null, 2) });
+			sections.push({ label: 'Pedido', content: JSON.stringify(tc.input, null, 2) });
 		}
 		if (tc.result !== null && tc.result !== undefined) {
 			sections.push({
-				label: 'Response',
+				label: 'Resultado',
 				content: formatJson(tc.result),
 				isError: !!tc.is_error,
 			});
@@ -235,37 +236,13 @@
 				{@render thoughtDetails()}
 				{#if unit.text || isStreaming}
 					{#if isStreaming}
-						<div class="streaming-header">
-							<span class="material-symbols-outlined streaming-header-icon">psychology</span>
-							<span>Respondendo...</span>
-						</div>
 						<div bind:this={streamingTextEl} class="message-text streaming-text">{unit.text}<span class="stream-cursor">▋</span></div>
 					{:else}
 						<div class="message-text"><MarkdownValue value={unit.text} openEntityInspector={onEntityClick} /></div>
 					{/if}
 				{/if}
-			{:else if unit.type === 'tool_use'}
-				{@render thoughtDetails()}
-				{#if unit.tool_calls?.length > 0}
-					<div class="tool-chips">
-						{#each unit.tool_calls as tc}
-							{@const hasResult = tc.result !== null && tc.result !== undefined}
-							<Button
-								variant="ghost"
-								class="tool-chip-summary {hasResult ? (tc.is_error ? 'error' : 'success') : 'pending'}"
-								onclick={() => openToolModal(tc)}
-							>
-								<span class="material-symbols-outlined tool-chip-icon">
-									{hasResult ? (tc.is_error ? 'error' : 'check_circle') : 'pending'}
-								</span>
-								<span class="tool-chip-name">{tc.name}</span>
-								{#if tc.duration_ms != null}
-									<span class="tool-chip-duration semantic-metadata">{(tc.duration_ms / 1000).toFixed(1)}s</span>
-								{/if}
-							</Button>
-						{/each}
-					</div>
-				{/if}
+			{:else if unit.type === 'activity'}
+				<span class="unfinished">Etapa interrompida antes da resposta final.</span>
 			{:else if unit.type === 'question'}
 				<ChatQuestionBlock
 					q={{ id: unit.id, question: unit.question, question_type: unit.question_type, options: unit.options }}
@@ -282,6 +259,36 @@
 						<div class="compaction-text">{unit.text}</div>
 					</div>
 				</div>
+			{/if}
+
+			<!-- @ac foundation:AcceptanceCriterion_1798509365132 -->
+			{#if unit.activities?.length}
+				<details class="activity-details">
+					<summary title="O que fiz">Atividades ({unit.activities.length})</summary>
+					<div class="tool-chips">
+						{#each unit.activities as tc}
+							{@const hasResult = tc.result != null}
+							{@const detail = tc.is_error ? 'Erro' : hasResult ? 'Concluída' : 'Sem resultado'}
+							{@const label = tc.reason || chatPhaseStatusLabel(tc.name, 'tool')}
+							<Button variant="ghost" class="tool-chip-summary {tc.is_error ? 'error' : hasResult ? 'success' : 'pending'}"
+								aria-label={`${label} · ${detail} · Ver detalhes`} onclick={() => openToolModal(tc)}>
+								<span class="material-symbols-outlined tool-chip-icon" aria-hidden="true">
+									{tc.is_error ? 'error' : hasResult ? 'check_circle' : 'info'}
+								</span>
+								<span class="tool-chip-name">{label}</span>
+								{#if Number.isFinite(tc.duration_ms) && tc.duration_ms >= 0}
+									<span class="tool-chip-duration semantic-metadata">{formatGenerationDuration(tc.duration_ms)}</span>
+								{/if}
+							</Button>
+						{/each}
+					</div>
+					{#each unit.activityThoughts ?? [] as thought}
+						<details class="thought-details">
+							<summary>Pensamento</summary>
+							<MarkdownValue value={thought} openEntityInspector={onEntityClick} />
+						</details>
+					{/each}
+				</details>
 			{/if}
 
 			<div class="message-bubble-footer">
@@ -344,7 +351,7 @@
 						<span class="material-symbols-outlined">edit</span>
 					</Button>
 				{/if}
-				{#if onRetry && !unit.is_task_receipt}
+				{#if onRetry && !unit.is_task_receipt && unit.type !== 'activity'}
 					<Button variant="ghost" size="icon-sm" onclick={handleRetry} title="Retry" aria-label="Retry">
 						<span class="material-symbols-outlined">refresh</span>
 					</Button>
@@ -604,21 +611,6 @@
 		line-height: 1;
 	}
 
-	.streaming-header {
-		display: flex;
-		align-items: center;
-		gap: 6px;
-		font-size: 0.75em;
-		color: var(--color-transition);
-		opacity: 0.8;
-		margin-bottom: 6px;
-		animation: thinking-pulse 1.5s infinite ease-in-out;
-	}
-
-	.streaming-header-icon {
-		font-size: 14px;
-	}
-
 	.streaming-text {
 		white-space: pre-wrap;
 		line-height: 1.5;
@@ -640,6 +632,19 @@
 		margin-left: 1px;
 	}
 
+	.activity-details {
+		font-size: 11px;
+		line-height: 1.5;
+		margin-block: 4px 1px;
+		color: var(--color-neutral);
+	}
+	.activity-details > summary {
+		cursor: pointer;
+		color: #97ced0;
+		width: fit-content;
+	}
+	.activity-details > summary:focus-visible { outline: 1px solid currentColor; }
+	.unfinished { font-size: 12px; color: var(--color-neutral); }
 	.tool-chips {
 		display: flex;
 		flex-direction: column;
@@ -655,6 +660,7 @@
 		user-select: none;
 		color: inherit;
 		width: fit-content;
+		max-width: 100%;
 		height: auto;
 	}
 
@@ -677,9 +683,12 @@
 		white-space: nowrap;
 	}
 
-	:global([data-slot="button"].tool-chip-summary.pending .tool-chip-name) { color: var(--color-transition); animation: thinking-pulse 1.5s infinite ease-in-out; }
+	:global([data-slot="button"].tool-chip-summary.pending .tool-chip-name) { color: var(--color-neutral); }
 
 	.tool-chip-name {
+		white-space: normal;
+		overflow-wrap: anywhere;
+		text-align: start;
 		font-size: 11px;
 		color: var(--color-neutral);
 		font-family: var(--font-family-app);

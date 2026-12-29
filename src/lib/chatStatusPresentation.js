@@ -3,11 +3,96 @@
 // @ac foundation:AcceptanceCriterion_1780782291065
 // @ac foundation:AcceptanceCriterion_1780782291134
 // @ac foundation:AcceptanceCriterion_1780782291170
-const phaseStatusLabels = new Map([
-	['Waiting for response...', 'Aguardando resposta...'],
-	['Compacting history...', 'Compactando histórico...'],
+const phases = new Map([
+	['Compacting history...', 'Organizando a conversa'],
+	['Compactando histórico...', 'Organizando a conversa'],
+	['Loading history...', 'Lendo a conversa'],
+	['Retomando...', 'Retomando a conversa'],
+	['Salvando mensagem...', 'Salvando a mensagem'],
+	['Processando imagens...', 'Lendo imagens'],
+	['Processando anexos...', 'Lendo anexos'],
+	['Consultando subconsciente...', 'Buscando contexto'],
+	['Editando mensagem...', 'Atualizando a mensagem'],
+	['Preparando retry...', 'Tentando novamente'],
 ]);
 
-export function chatPhaseStatusLabel(status) {
-	return phaseStatusLabels.get(status) ?? status;
+const actions = new Map([
+	['delegate_task', 'Encaminhando ao especialista'],
+	['search', 'Buscando informações'],
+	['describe_individual', 'Consultando registros'],
+	['describe_class', 'Consultando a estrutura'],
+	['describe_property', 'Consultando um campo'],
+	['class_graph', 'Verificando relações'],
+	['read_property_page', 'Lendo mais detalhes'],
+	['list_blackboard_widgets', 'Consultando a lousa'],
+	['add_widget_to_blackboard', 'Abrindo na lousa'],
+	['remove_widget_from_blackboard', 'Atualizando a lousa'],
+	['get_automation', 'Consultando uma automação'],
+	['run_automation', 'Executando uma automação'],
+	['ask_question', 'Preparando uma pergunta'],
+]);
+
+export function chatPhaseStatusLabel(status, phase) {
+	if (phase !== 'tool') return phases.get(status) ?? 'Preparando resposta';
+	if (/^(assert_|add_property_|replace_property_|remove_property_|clear_property|retract_|restore_)/.test(status)) return 'Atualizando registros';
+	if (/^(read_|head_text_|unzip_)/.test(status) && !actions.has(status)) return 'Lendo arquivo';
+	return actions.get(status) ?? 'Executando uma etapa';
+}
+
+// @story foundation:UserStory_1780626185488
+// @ac foundation:AcceptanceCriterion_1798509365175
+// The persisted user unit starts a turn. Do not guess an origin at a page
+// boundary. Receipts belong to their own tasks, never to the active turn.
+export function groupChatActivities(messages, links = {}, active = false) {
+	const output = [];
+	let origin = null;
+	let pending = [];
+	const scope = m => JSON.stringify([m.turn_id ?? null, [...new Set(links?.[m.iri] ?? [])].sort()]);
+	const finish = (answer = null) => {
+		const first = pending[0];
+		if (first) {
+			output.push({
+				...(answer ?? { type:'activity', iri:first.iri, timestamp:first.timestamp }),
+				activities: pending.flatMap(m => m.tool_calls ?? []),
+				activityThoughts: pending.map(m => m.reasoning).filter(Boolean)
+			});
+		} else if (answer) {
+			output.push(answer);
+		}
+		origin = null;
+		pending = [];
+	};
+	for (const m of messages) {
+		if (m.is_task_receipt || m.iri === '__streaming__') {
+			output.push(m);
+			continue;
+		}
+		if (m.type === 'user') {
+			finish();
+			origin = scope(m);
+			output.push(m);
+			continue;
+		}
+		if (m.type === 'tool_use') {
+			const previous = origin ?? (pending.length ? scope(pending[0]) : null);
+			if (previous !== null && scope(m) !== previous) finish();
+			pending.push(m);
+			continue;
+		}
+		if (m.type === 'question' && origin !== null && scope(m) === origin) {
+			// A manual approval remains an actionable surface, never an activity.
+			if (m.answer && m.answer !== '[Question dismissed by user]') output.push(m);
+			else finish(m);
+			continue;
+		}
+		if (m.type === 'text' && m.text?.trim() && origin !== null && origin === scope(m)) {
+			finish(m);
+			continue;
+		}
+		finish();
+		output.push(m);
+	}
+	// During a live turn the avatar is the sole activity surface.
+	if (!active) finish();
+	return output;
 }

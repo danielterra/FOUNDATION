@@ -4,7 +4,19 @@
 
 	let { focusState = null, avatarPhase = null, avatarSignal = null, aiStatus = null, elapsedSeconds = 0 } = $props();
 	let stageHeight = $state(0);
-	let avatarSize = $derived(Math.max(42, Math.min(174, Math.round(stageHeight * 0.91))));
+	let stepFailed = $state(false);
+	$effect(() => {
+		const feedback = avatarSignal?.feedback;
+		const delay = feedback?.technical ? feedback.until - Date.now() : 0;
+		stepFailed = delay > 0;
+		if (delay > 0) {
+			const timer = setTimeout(() => stepFailed = false, delay);
+			return () => clearTimeout(timer);
+		}
+	});
+	let caption = $derived(stepFailed ? 'Não consegui concluir esta etapa' :
+		avatarPhase === 'typing' ? 'Escrevendo a resposta' : aiStatus?.status);
+	let avatarSize = $derived(Math.max(32, Math.min(174, Math.round(stageHeight - 24))));
 	let objectives = $derived(getFocusedObjectives(focusState));
 
 </script>
@@ -16,10 +28,11 @@
 		lastActivity={avatarSignal?.lastActivity} />
 	<!-- @story foundation:UserStory_1798491598748 -->
 	<!-- @ac foundation:AcceptanceCriterion_1798491596337 -->
-	{#if aiStatus}
+	<!-- @ac foundation:AcceptanceCriterion_1798509365524 -->
+	{#if caption}
 		<div class="avatar-status">
-			<span role="status" title={aiStatus.status}>{aiStatus.status}</span>
-			<span aria-hidden="true">({elapsedSeconds}s)</span>
+			<span role="status" aria-live="polite" aria-atomic="true" title={caption}>{caption}</span>
+			{#if aiStatus}<span aria-hidden="true">({elapsedSeconds}s)</span>{/if}
 		</div>
 	{/if}
 </div>
@@ -50,6 +63,7 @@
 		height: clamp(76px, 20cqh, 190px);
 		display: grid;
 		place-items: center;
+		padding-block-end: 16px;
 		overflow: hidden;
 		border-bottom: 1px solid var(--color-hud-line-subtle);
 		background:
@@ -64,7 +78,10 @@
 		position: absolute;
 		inset-inline-end: 8px;
 		inset-block-end: 5px;
-		max-inline-size: calc((100% - var(--nova-avatar-size)) / 2 - 12px);
+		max-inline-size: calc(100% - 16px);
+		padding-inline: 4px;
+		background: #0a171ce6;
+		border-radius: 2px;
 		display: flex;
 		align-items: baseline;
 		gap: .5ch;

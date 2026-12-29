@@ -22,15 +22,16 @@
 	<div class="chat-header-left">
 		<div class="agent-area">
 			<span class="nova-signal" aria-hidden="true"></span>
-			<a class="agent-name-btn" href={conversationAgent?.iri || '#agent'} title="Abrir agente no inspetor"
-				onclick={(event) => { event.preventDefault(); onOpenAgentInspector(); }}>
+			<!-- @ac foundation:AcceptanceCriterion_1798509365910 -->
+			<button type="button" class="agent-name-btn" title="Abrir agente no inspetor"
+				disabled={!conversationAgent?.iri} onclick={onOpenAgentInspector}>
 				<span class="agent-name">{conversationAgent?.label || 'NOVA'}</span>
 				{#if activeModelInfo?.modelLabel}
 					<span class="agent-model semantic-metadata">{activeModelInfo.modelLabel}</span>
 				{:else if activeModelError}
 					<span class="agent-model semantic-metadata">Model unavailable</span>
 				{/if}
-			</a>
+			</button>
 		</div>
 	</div>
 	<div class="chat-header-right">
@@ -79,7 +80,10 @@
 	}
 
 	.agent-name-btn {
-		text-decoration: none;
+		background: transparent;
+		border: 0;
+		font: inherit;
+		cursor: pointer;
 		padding: 0;
 		min-width: 0;
 		flex: 1;
