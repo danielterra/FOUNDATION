@@ -238,8 +238,14 @@ pub(super) fn terminal_trace_covers(
 }
 
 fn latest_human_message(conn: &Connection, conversation: &str) -> Result<Option<String>, String> {
-    use rusqlite::OptionalExtension;
     let focus = super::focus::load(conn, conversation)?;
+    human_message_at(conn, conversation, &focus, 0)
+}
+
+pub(super) fn human_message_at(
+    conn: &Connection, conversation: &str, focus: &super::focus::FocusState, offset: i64,
+) -> Result<Option<String>, String> {
+    use rusqlite::OptionalExtension;
     let receipts: Vec<_> = focus.task_receipts.values().map(|(message, _)| message.as_str()).collect();
     let receipts = serde_json::to_string(&receipts).map_err(|error| error.to_string())?;
     conn.query_row(
@@ -256,8 +262,8 @@ fn latest_human_message(conn: &Connection, conversation: &str) -> Result<Option<
              WHERE block.subject = msg.subject AND block.predicate = 'foundation:hasContentBlock'
                AND kind.object <> 'anthropic:ToolResultBlock'
            )
-         ORDER BY sent.object_value DESC, msg.subject DESC LIMIT 1",
-        rusqlite::params![conversation, receipts, focus.history_through_tx], |row| row.get(0),
+         ORDER BY sent.object_value DESC, msg.subject DESC LIMIT 1 OFFSET ?4",
+        rusqlite::params![conversation, receipts, focus.history_through_tx, offset], |row| row.get(0),
     ).optional().map_err(|error| error.to_string())
 }
 
@@ -282,9 +288,14 @@ fn plan_replay(
         && blocks.iter().all(|block| matches!(block, ContentBlock::Text { .. }));
     let state = focus::load(conn, conversation)?;
     let selected = options.focus_ids.as_deref().or_else(|| {
-        (!options.editing).then(|| state.links.get(&user).map(Vec::as_slice)).flatten()
+        // @ac foundation:AcceptanceCriterion_1798509833480
+        // An automatically persisted empty link records no match. It is not
+        // the same thing as an explicit empty selection in this request.
+        (!options.editing).then(|| state.links.get(&user).filter(|ids| !ids.is_empty()).map(Vec::as_slice)).flatten()
     });
-    let mut plan = delegation_routing::plan_conversation_turn(conn, conversation, agent, &text, selected, allow_delegation, &state)?;
+    let mut plan = delegation_routing::plan_conversation_input(
+        conn, conversation, agent, &text, selected, allow_delegation, &state, true,
+    )?;
 
     let origin = focus::DelegationOrigin::load(conn, &user)?;
     let mut tasks = Vec::new();
@@ -672,6 +683,144 @@ mod tests {
             assert!(!terminal_trace_covers(&conn, "test:c", ms+delta+2).unwrap());
             assert!(!terminal_trace_covers(&conn, "test:c", ms+delta-2).unwrap());
         }
+    }
+
+    // @ac foundation:AcceptanceCriterion_1798509833480
+    const LAUNCH: &str = "sim quero, vamos planejar melhor esse lançamento! Criar e atribuir as tarefas necessárias além do próprio desenvolvimento";
+    const PLAN: &str = "Quero lançar a versão do projeto Aurora. O que falta?";
+    fn launch_fixture(prior: &str, request: &str, linked: bool) -> Connection {
+        let mut conn = crate::ai::functions::delegation::fixture();
+        for (iri, block, role, time, body) in [
+            ("test:prior", "anthropic:Prior", "user", 1_000, prior),
+            ("test:offer", "anthropic:Offer", "assistant", 2_000, "Quer organizar o plano e as tarefas?"),
+            ("test:launch", "anthropic:Launch", "user", 3_000, request),
+        ] {
+            insert_msg(&mut conn, iri, "test:conversation", role, time);
+            attach_text_block(&mut conn, iri, block);
+            crate::owl::assert_raw_triples_with_tx(&mut conn, &[Triple::new(block,
+                "anthropic:text", Object::Literal { value:body.into(),datatype:Some("xsd:string".into()),language:None }
+            )],"test").unwrap();
+        }
+        let iri = |s, p, value: &str| Triple::new(s, p, Object::Iri(value.into()));
+        let lit = |s, p, value: &str| Triple::new(s, p, Object::Literal {
+            value: value.into(), datatype: Some("xsd:string".into()), language: None,
+        });
+        let route = serde_json::json!([{"agent_iri":"test:po","request_starts":["sim quero vamos planejar","sim vamos planejar","vamos planejar","quero planejar","planeje","planejar"],"required_terms":[["esse lançamento","este lançamento","o lançamento","esse lancamento","este lancamento","o lancamento"],["criar e atribuir","crie e atribua","crie as tarefas e atribua","criar as tarefas e atribuir"],["tarefas"]],"prior_topic_terms":[["lançar","lancar","lançamento","lancamento"],["projeto","produto","versão","versao","release","software"]],"expected_guidance":"Confirme o projeto na ontologia. Planeje o lançamento além do desenvolvimento e confira as tarefas já existentes antes de criar e atribuir as necessárias. Use somente responsáveis e vínculos válidos. Relate as IRIs verificadas e qualquer pendência. Não publique, envie mensagens externas nem invente entregas."}]);
+        crate::owl::assert_raw_triples_with_tx(&mut conn, &[
+            iri("test:po", "rdf:type", "foundation:SoftwareAgent"),
+            iri("test:po", "foundation:hasStatus", "foundation:Status_1773183515321"),
+            lit("test:po", "rdfs:label", "Product Owner"),
+            iri("test:route", "rdf:type", "foundation:SoftwareSetting"),
+            iri("test:route", "foundation:hasStatus", "foundation:Completed"),
+            lit("test:route", "foundation:settingKey", "specialistDelegationRoutes:test:nova"),
+            lit("test:route", "foundation:settingValue", &route.to_string()),
+        ], "test").unwrap();
+        let mut state = super::super::focus::load(&conn,"test:conversation").unwrap();
+        state.links.insert("test:launch".into(),vec![]);
+        if linked { state.links.insert("test:prior".into(), vec!["test:objective".into()]); }
+        super::super::focus::save(&mut conn,"test:conversation",&state).unwrap();
+        conn
+    }
+
+    #[test]
+    fn launch_replay_preserves_human_scope_and_has_one_verified_dispatch() {
+        use super::super::focus;
+        for linked in [false, true] {
+            let mut conn = launch_fixture(PLAN, LAUNCH, linked);
+            // Simulate the explicit retry boundary, including an old oversized result.
+            insert_msg(&mut conn, "test:old-tool", "test:conversation", "user", 4_000);
+            attach_tool_result_block(&mut conn, "test:old-tool", "anthropic:Old");
+            crate::owl::assert_raw_triples_with_tx(&mut conn, &[Triple::new("anthropic:Old",
+                "anthropic:content", Object::Literal { value:"unused ".repeat(50_000),
+                    datatype:Some("xsd:string".into()),language:None })],"test").unwrap();
+            delete_messages_from_timestamp(&mut conn,"test:conversation",3_000,true).unwrap();
+            let retry = |conn: &mut Connection| plan_replay(conn, "test:conversation","test:nova",true,
+                &ReplayOptions{editing:false,thinking:true,focus_ids:None}).unwrap();
+            let started = std::time::Instant::now();
+            let first = retry(&mut conn);
+            let (call, origin) = first.routed_delegation.expect("route to configured PO");
+            assert_eq!(origin,"test:launch");
+            assert_eq!(call.input["agent_iri"],"test:po");
+            let instruction = call.input["instruction"].as_str().unwrap();
+            assert!(instruction.contains("Aurora") && instruction.contains(LAUNCH));
+            assert!(call.input.to_string().len()<2048 && first.subconscious_context.is_none());
+            let ids = first.focus_ids.unwrap();
+            assert_eq!(ids.len(),1);
+            assert_eq!(ids[0]=="test:objective",linked);
+            assert!(crate::owl::is_instance_of(&conn,&ids[0],"foundation:Objective"));
+            assert_eq!(call.input["objective_iri"],ids[0]);
+            let blocks = super::super::response_content_to_blocks("", &[call], &[]).unwrap();
+            let [crate::commands::chat_storage::ContentBlock::ToolUse { input, reason, .. }] = blocks.as_slice() else {panic!()};
+            assert!(reason.is_some());
+            let result = crate::ai::functions::delegation::create(&mut conn,"test:conversation","test:assistant",&origin,input,None);
+            assert!(result.success,"{:?}",result.error);
+            let entry = |role:&str, content| crate::commands::chat_storage::AIConversationMessage {
+                iri:format!("test:{role}"), role:role.into(), content, timestamp:0, token_count:None,
+                model:None, stop_reason:None, input_tokens:None, output_tokens:None, tool_result_refs:vec![],
+            };
+            let payload = serde_json::to_string(&result).unwrap();
+            let bytes = input.to_string().len() + payload.len();
+            let crate::commands::chat_storage::ContentBlock::ToolUse { id, .. } = &blocks[0] else { unreachable!() };
+            let reply = crate::commands::chat_storage::ContentBlock::ToolResult {
+                tool_use_id:id.clone(),content:payload,is_error:Some(false),duration_ms:None,
+            };
+            let receipt = super::super::delegation_routing::latest_receipt(&[
+                entry("assistant",blocks),entry("user",vec![reply]),
+            ]).unwrap();
+            assert!(receipt.starts_with("Encaminhei") && !receipt.contains("conclu"));
+            assert!(bytes < 4096);
+            eprintln!("launch linked={linked} bytes={bytes} dispatch_to_receipt_ms={}",started.elapsed().as_millis());
+            let task = result.result.unwrap()["results"][0]["iri"].as_str().unwrap().to_owned();
+            assert_eq!(get_iri_property(&conn,&task,"foundation:assignee").unwrap().as_deref(),Some("test:po"));
+            assert_eq!(get_iri_property(&conn,&task,"foundation:taskObjective").unwrap(),Some(ids[0].clone()));
+            let repeated = retry(&mut conn);
+            assert!(repeated.routed_delegation.is_none());
+            let ack = repeated.confirmed_delegation.unwrap();
+            assert!(ack.contains(&task) && !ack.contains("conclu"));
+            let state = focus::load(&conn,"test:conversation").unwrap();
+            assert!(receipt.contains(&task));
+            assert_eq!(state.task_origins.len(),1);
+            assert_eq!(state.links[&origin],ids);
+            assert_eq!(state.task_origins[&task],ids);
+            assert_eq!(state.objectives.len(),if linked {1}else{2});
+        }
+    }
+
+    #[test]
+    fn launch_never_guesses_an_authorization_or_crosses_a_conversation_boundary() {
+        for (prior, request, allow) in [
+            ("O que há na caixa de entrada?",LAUNCH,true),
+            ("Quero lançar uma despesa no cartão.",LAUNCH,true),
+            (PLAN,"Sim quero, vamos planejar esse lançamento sem criar e atribuir tarefas.",true),
+            (PLAN,"Vamos planejar esse lançamento? Como criar e atribuir tarefas?",true),
+            (PLAN,"Vamos planejar esse lançamento. Não quero criar e atribuir tarefas.",true),
+            (PLAN,"Qual o andamento do lançamento?",true),(PLAN,LAUNCH,false),
+        ] {
+            let mut conn=launch_fixture(prior,request,false);
+            let plan=plan_replay(&mut conn,"test:conversation","test:nova",allow,
+                &ReplayOptions{editing:false,thinking:false,focus_ids:None}).unwrap();
+            assert!(plan.routed_delegation.is_none(),"{request}");
+            assert_eq!(super::super::focus::load(&conn,"test:conversation").unwrap().objectives.len(),1);
+        }
+    }
+
+    #[test]
+    fn launch_normal_send_and_reset_read_only_the_preceding_human_request() {
+        let mut conn = launch_fixture(PLAN, LAUNCH, false);
+        delete_messages_from_timestamp(&mut conn,"test:conversation",3_000,false).unwrap();
+        let mut state=super::super::focus::load(&conn,"test:conversation").unwrap();
+        let plan=|state:&super::super::focus::FocusState, chosen:Option<&[String]>|
+            super::super::delegation_routing::plan_conversation_turn(
+                &conn,"test:conversation","test:nova",LAUNCH,chosen,true,state,
+            ).unwrap();
+        assert!(plan(&state,Some(&[])).delegation.is_none());
+        let next = plan(&state,None);
+        assert_eq!(next.delegation.unwrap().input["agent_iri"],"test:po");
+        assert!(next.new_objective.unwrap().summary.contains("Aurora"));
+        state.history_through_tx=crate::owl::current_snapshot_tx(&conn).unwrap();
+        let cleared=plan(&state,None);
+        assert!(cleared.delegation.is_none() && cleared.new_objective.is_none());
+        assert!(cleared.status_reply.is_some());
     }
 
     fn replay_fixture() -> rusqlite::Connection {

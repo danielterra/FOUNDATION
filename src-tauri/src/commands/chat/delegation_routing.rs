@@ -22,6 +22,10 @@ struct SpecialistRoute {
     schema_classes: Vec<String>,
     #[serde(default)]
     existing_objective_required: bool,
+    // A follow-up may refer to the immediately preceding human request.
+    // Only configured routes opt in. Do not inspect arbitrary past turns.
+    #[serde(default)]
+    prior_topic_terms: Vec<Vec<String>>,
 }
 
 pub(super) struct TurnPlan {
@@ -42,8 +46,17 @@ pub(super) fn plan_conversation_turn(
     allow_delegation: bool,
     state: &FocusState,
 ) -> Result<TurnPlan, String> {
+    plan_conversation_input(conn, conversation, agent, text, explicit, allow_delegation, state, false)
+}
+
+// @ac foundation:AcceptanceCriterion_1798509833480
+pub(super) fn plan_conversation_input(
+    conn: &Connection, conversation: &str, agent: &str, text: &str,
+    explicit: Option<&[String]>, allow_delegation: bool, state: &FocusState, replaying: bool,
+) -> Result<TurnPlan, String> {
+    let history = Some((conversation, replaying));
     if conversation != super::conversation::NOVA_CONVERSATION {
-        return plan_turn(conn, agent, text, explicit, allow_delegation, state);
+        return plan_input(conn, agent, text, explicit, allow_delegation, state, history);
     }
     let personal = super::focus::load_personal(conn, conversation)?;
     if let Some(reply) = super::focus::personal_listing(text, &personal) {
@@ -60,19 +73,28 @@ pub(super) fn plan_conversation_turn(
             available.objectives.push(objective);
         }
     }
-    plan_turn(conn, agent, text, explicit, allow_delegation, &available)
+    plan_input(conn, agent, text, explicit, allow_delegation, &available, history)
 }
 
 // @story foundation:UserStory_1798410400966
 // @ac foundation:AcceptanceCriterion_1798459940925
 // @ac foundation:AcceptanceCriterion_1798459940940
+#[cfg(test)]
 pub(super) fn plan_turn(
+    conn: &Connection, agent: &str, text: &str, explicit: Option<&[String]>,
+    allow_delegation: bool, focus: &FocusState,
+) -> Result<TurnPlan, String> {
+    plan_input(conn, agent, text, explicit, allow_delegation, focus, None)
+}
+
+fn plan_input(
     conn: &Connection,
     agent: &str,
     text: &str,
     explicit: Option<&[String]>,
     allow_delegation: bool,
     focus: &FocusState,
+    history: Option<(&str, bool)>,
 ) -> Result<TurnPlan, String> {
     // A user can select a real Objective by IRI even if this conversation has
     // never opened it before. Do not match a project or an unverified legacy ID.
@@ -105,10 +127,33 @@ pub(super) fn plan_turn(
         });
     }
 
-    let mut delegation = if allow_delegation && focus_ids.len() <= 1 {
+    let mut delegation = if allow_delegation && focus_ids.len() <= 1 && !explicit.is_some_and(<[String]>::is_empty) {
         match plan_widget(conn, agent, text)? {
             Some(call) => Some(call),
-            None => plan_specialist(conn, agent, text, !focus_ids.is_empty())?,
+            None => match plan_specialist(conn, agent, text, !focus_ids.is_empty())? {
+                Some((mut call, topics)) if !topics.is_empty() => {
+                    let prior = prior_request(conn, history, &current, &topics, &focus_ids)?;
+                    let Some((context, linked)) = prior else {
+                        return Ok(TurnPlan {
+                            focus_ids, new_objective: None, delegation: None,
+                            status_reply: Some("A qual projeto ou pedido anterior você está se referindo?".into()),
+                        });
+                    };
+                    if explicit.is_none() && focus_ids.is_empty() {
+                        if linked.is_empty() {
+                            (focus_ids, new_objective) = current.plan_work_focus(&context);
+                        } else {
+                            focus_ids = linked;
+                        }
+                    }
+                    call.input["instruction"] = json!(format!(
+                        "{}\n\nReferência do pedido anterior, apenas para identificar o assunto (sem nova autorização): {:?}",
+                        text.trim(), context,
+                    ));
+                    Some(call)
+                }
+                other => other.map(|(call, _)| call),
+            },
         }
     } else {
         None
@@ -203,7 +248,39 @@ fn trailing_request(request: &str) -> Option<String> {
     }
 }
 
-fn plan_specialist(conn: &Connection, agent: &str, text: &str, selected: bool) -> Result<Option<ToolCall>, String> {
+// @ac foundation:AcceptanceCriterion_1798509833480
+fn prior_request(
+    conn: &Connection, history: Option<(&str, bool)>, state: &FocusState,
+    topics: &[Vec<String>], selected: &[String],
+) -> Result<Option<(String, Vec<String>)>, String> {
+    let Some((conversation, replaying)) = history else { return Ok(None) };
+    let Some(id) = super::recovery::human_message_at(conn, conversation, state, i64::from(replaying))?
+        else { return Ok(None) };
+    if state.is_quarantined(&id) || super::recovery::is_task_receipt(conn, state, &id) {
+        return Ok(None);
+    }
+    let linked = state.links.get(&id).cloned().unwrap_or_default();
+    if linked.len() > 1 || state.validate_ids(&linked).is_err()
+        || (!linked.is_empty() && !selected.is_empty() && linked != selected) {
+        return Ok(None);
+    }
+    let blocks = crate::commands::chat_storage::load_content_blocks(conn, &id)?;
+    let [ContentBlock::Text { text }] = blocks.as_slice() else { return Ok(None) };
+    let text = text.trim();
+    if text.chars().count() > 512 { return Ok(None); }
+    let normalized = words(text);
+    let same_topic = matches_groups(&normalized, topics);
+    Ok((same_topic && !no_delegation(&normalized)).then(|| (text.to_owned(), linked)))
+}
+
+fn matches_groups(input: &str, groups: &[Vec<String>]) -> bool {
+    !groups.is_empty() && groups.iter().all(|terms| {
+        terms.iter().map(|term| words(term))
+            .any(|term| !term.is_empty() && super::focus::contains_name(input, &term))
+    })
+}
+
+fn plan_specialist(conn: &Connection, agent: &str, text: &str, selected: bool) -> Result<Option<(ToolCall, Vec<Vec<String>>)>, String> {
     let request = super::focus::explicit_new_topic(text)
         .unwrap_or(text)
         .trim();
@@ -240,13 +317,14 @@ fn plan_specialist(conn: &Connection, agent: &str, text: &str, selected: bool) -
                 && (part == prefix || part.starts_with(&format!("{prefix} ")));
             matches(&words) || clause.as_deref().is_some_and(matches)
         });
-        let terms_match = !route.required_terms.is_empty()
-            && route.required_terms.iter().all(|terms| {
-                terms.iter().any(|term| {
-                    let term = self::words(term);
-                    !term.is_empty() && super::focus::contains_name(&words, &term)
-                })
-            });
+        let terms_match = matches_groups(&words, &route.required_terms);
+        // Authorize from the new request alone. Never promote a question,
+        // negation, quoted command or conditional into a task on confirmation.
+        if !route.prior_topic_terms.is_empty() && (
+            request.contains(['?', '"', '“', '`']) || super::focus::explicit_new_topic(text).is_some()
+            || ["não", "nao", "sem", "se", "talvez", "exemplo", "como", "apenas", "só", "nunca"]
+                .iter().any(|cue| super::focus::contains_name(&words, cue))
+        ) { continue; }
         if starts && terms_match {
             matching.push(route);
         }
@@ -304,7 +382,7 @@ fn plan_specialist(conn: &Connection, agent: &str, text: &str, selected: bool) -
             expected.push_str(&format!("\n- {iri}: {status} ({class})."));
         }
     }
-    Ok(Some(ToolCall {
+    Ok(Some((ToolCall {
         id: uuid::Uuid::new_v4().to_string(),
         name: "delegate_task".into(),
         input: json!({
@@ -314,7 +392,7 @@ fn plan_specialist(conn: &Connection, agent: &str, text: &str, selected: bool) -
             "instruction": text.trim(),
             "expected_result": expected
         }),
-    }))
+    }, route.prior_topic_terms.clone())))
 }
 
 fn referenced_entities(text: &str) -> std::collections::BTreeSet<&str> {
