@@ -177,6 +177,9 @@
   const pendingTypedWidgetOpens = new Set();
   const pendingWidgetPlacements = new Set();
   let widgetPlacementQueue = Promise.resolve();
+  // A ticket is reserved at arrival, before placement yields to the DOM.
+  // Only the newest request may move the camera, even across duplicate events.
+  let pendingFocus = null;
   let widgetAnnouncement = $state('');
   let editingGroupLabelId = $state(null);
   // @story foundation:UserStory_1793817924820
@@ -275,6 +278,7 @@
 
   $effect(() => {
     const blackboardIri = activeBlackboardIri;
+    pendingFocus = null;
     // Only board navigation should trigger a reload. loadWidgets also reads
     // local widget state when preserving pending events across boards.
     untrack(() => void loadWidgets(blackboardIri));
@@ -334,13 +338,27 @@
     }
   }
 
-  async function focusWidget(widgetId) {
-    const blackboardIri = activeBlackboardIri;
+  // @story foundation:UserStory_1796682443631
+  // @ac foundation:AcceptanceCriterion_1798545980410
+  // @ac foundation:AcceptanceCriterion_1798545980434
+  // @ac foundation:AcceptanceCriterion_1798545980447
+  async function focusWidget(widgetId, ticket = null) {
+    const request = ticket ?? { widgetId, blackboardIri: activeBlackboardIri, isNew: false };
+    if (ticket && pendingFocus !== ticket) return;
+    pendingFocus = request;
     await tick();
     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
 
-    if (blackboardIri !== activeBlackboardIri) return;
+    if (request !== pendingFocus) return;
+    request.ready = true;
+    applyWidgetFocus();
+  }
 
+  function applyWidgetFocus() {
+    if (!pendingFocus?.ready || panningCanvas || draggedWidget || draggedGroupId) return;
+    const { widgetId, blackboardIri, isNew } = pendingFocus;
+    pendingFocus = null;
+    if (managerDestroyed || blackboardIri !== activeBlackboardIri) return;
     const element = [...(canvasElement?.querySelectorAll('.widget-container, .widget-group-shell') ?? [])]
       .find(candidate => canvasElementId(candidate) === widgetId);
     const canvasRect = canvasElement?.getBoundingClientRect();
@@ -353,10 +371,11 @@
     const widget = widgets.find(candidate => candidate.id === widgetId);
     if (!widget) return;
 
+    const scale = isNew ? MAX_CANVAS_SCALE : camera.scale;
     camera = {
-      ...camera,
-      x: canvasRect.width / 2 - (widget.position.x + widgetWidth / 2) * camera.scale,
-      y: canvasRect.height / 2 - (widget.position.y + widgetHeight / 2) * camera.scale
+      scale,
+      x: canvasRect.width / 2 - (widget.position.x + widgetWidth / 2) * scale,
+      y: canvasRect.height / 2 - (widget.position.y + widgetHeight / 2) * scale
     };
   }
 
@@ -441,6 +460,7 @@
     if (event.button !== 0 || !event.target.closest('.widget-header')) return;
     if (event.target.closest('button, a, input, textarea, select, [contenteditable="true"], [role="button"], .header-actions')) return;
 
+    pendingFocus = null;
     draggedWidget = widget;
     dragOrigin = { ...widget.position };
     dragOffset = {
@@ -490,6 +510,7 @@
   // @story foundation:UserStory_1797077399942
   // @ac foundation:AcceptanceCriterion_1797077408297
   function stopDrag(event) {
+    if (pendingFocus?.ready) queueMicrotask(applyWidgetFocus);
     if (panningCanvas) {
       panningCanvas = false;
       return;
@@ -850,6 +871,7 @@
   // @ac foundation:AcceptanceCriterion_1797077729443
   function startGroupDrag(event, group) {
     if (event.button !== 0 || event.target.closest('button, input, a, [contenteditable="true"]')) return;
+    pendingFocus = null;
     draggedGroupId = group.id;
     const memberIds = widgetGroupSettings(group).memberIds;
     groupDragOrigin = {
@@ -874,6 +896,7 @@
     if (event.button === 0 && event.target.closest('.canvas-controls')) return;
     if (event.button === 0 && event.target.closest('.widget-container, .widget-group-shell')) return;
     if (event.button !== 0 && event.button !== 1) return;
+    pendingFocus = null;
     panningCanvas = true;
     panStart = { mouseX: event.clientX, mouseY: event.clientY, cameraX: camera.x, cameraY: camera.y };
     event.preventDefault();
@@ -882,6 +905,7 @@
   function zoomAt(clientX, clientY, nextScale) {
     const rect = canvasElement?.getBoundingClientRect();
     if (!rect) return;
+    pendingFocus = null;
     const anchorX = clientX - rect.left;
     const anchorY = clientY - rect.top;
     const scale = Math.max(MIN_CANVAS_SCALE, Math.min(MAX_CANVAS_SCALE, nextScale));
@@ -899,6 +923,7 @@
   // @story foundation:UserStory_1796682443631
   // @ac foundation:AcceptanceCriterion_1797080588897
   function resetCanvasZoom() {
+    pendingFocus = null;
     const restored = restoreCameraZoom(camera);
     if (restored) camera = restored;
   }
@@ -917,7 +942,10 @@
       width: canvasElement.clientWidth,
       height: canvasElement.clientHeight,
     });
-    if (fitted) camera = fitted;
+    if (fitted) {
+      pendingFocus = null;
+      camera = fitted;
+    }
   }
 
   function wheelDeltaInPixels(delta, deltaMode, region = null) {
@@ -954,10 +982,14 @@
       const deltaX = wheelDeltaInPixels(event.deltaX, event.deltaMode, target);
       const deltaY = wheelDeltaInPixels(event.deltaY, event.deltaMode, target);
       if (deltaY !== 0) scrollWidgetRegions(target, deltaY);
-      else if (deltaX !== 0) camera = { ...camera, x: camera.x - deltaX };
+      else if (deltaX !== 0) {
+        pendingFocus = null;
+        camera = { ...camera, x: camera.x - deltaX };
+      }
       return;
     }
     event.preventDefault();
+    pendingFocus = null;
     camera = { ...camera, x: camera.x - event.deltaX, y: camera.y - event.deltaY };
   }
 
@@ -982,6 +1014,7 @@
       ArrowUp: { x: 0, y: panStep }, ArrowDown: { x: 0, y: -panStep }
     }[event.key];
     if (movement) {
+      pendingFocus = null;
       camera = { ...camera, x: camera.x + movement.x, y: camera.y + movement.y };
       event.preventDefault();
     } else if (event.key === '+' || event.key === '=') {
@@ -1034,7 +1067,7 @@
     if (widget.is_transient) {
       bringToFront(widgetId);
       if (preservePosition) focusWidget(widgetId);
-      else scheduleWidgetPlacement(widgetId, activeBlackboardIri, true);
+      else scheduleWidgetPlacement(widgetId, activeBlackboardIri);
       return;
     }
     invoke('widget_blackboard__update_widget_window_state', {
@@ -1061,33 +1094,35 @@
     }
   }
 
-  function scheduleWidgetPlacement(widgetId, blackboardIri, preserveExistingPositions = false) {
+  function scheduleWidgetPlacement(widgetId, blackboardIri, isNew = false) {
     if (!canvasElement || pendingWidgetPlacements.has(widgetId)) return;
     const center = {
       x: (canvasElement.clientWidth / 2 - camera.x) / camera.scale,
       y: (canvasElement.clientHeight / 2 - camera.y) / camera.scale
     };
+    const ticket = { widgetId, blackboardIri, isNew, ready: false };
+    pendingFocus = ticket;
     pendingWidgetPlacements.add(widgetId);
     widgetPlacementQueue = widgetPlacementQueue
-      .then(() => placeWidgetNearCenter(widgetId, blackboardIri, center, preserveExistingPositions))
+      .then(() => placeWidgetNearCenter(widgetId, blackboardIri, center, ticket))
       .catch(error => console.error('Failed to place widget:', error))
       .finally(() => {
         pendingWidgetPlacements.delete(widgetId);
       });
   }
 
-  async function placeWidgetNearCenter(widgetId, blackboardIri, center, preserveExistingPositions = false) {
+  async function placeWidgetNearCenter(widgetId, blackboardIri, center, ticket) {
     await tick();
     if (blackboardIri !== activeBlackboardIri || !canvasElement) return;
 
     const grid = parseFloat(getComputedStyle(canvasElement).getPropertyValue('--size-hud-grid')) || 24;
-    const elements = new Map([...canvasElement.querySelectorAll('.widget-container')]
-      .map(element => [element.dataset.widgetId, element]));
+    const elements = new Map([...canvasElement.querySelectorAll('.widget-container, .widget-group-shell')]
+      .map(element => [canvasElementId(element), element]));
     const element = elements.get(widgetId);
     const widget = widgets.find(candidate => candidate.id === widgetId);
     if (!widget || !element || !element.offsetWidth || !element.offsetHeight) return;
 
-    const others = widgets.filter(candidate => candidate.id !== widgetId && candidate.window_state !== 'minimized')
+    const others = widgets.filter(candidate => !pendingWidgetPlacements.has(candidate.id) && candidate.window_state !== 'minimized')
       .map(candidate => ({ widget: candidate, element: elements.get(candidate.id) }))
       .filter(entry => entry.element?.offsetWidth && entry.element?.offsetHeight);
     const distanceToCenter = ({ widget: candidate, element: node }) => {
@@ -1108,12 +1143,12 @@
       position.y < candidate.position.y + node.offsetHeight + grid && position.y + element.offsetHeight + grid > candidate.position.y))) {
       position = { ...position, x: Math.ceil((collision.widget.position.x + collision.element.offsetWidth + grid) / grid) * grid };
     }
-    if (preserveExistingPositions) {
-      widgets = widgets.map(candidate => candidate.id === widgetId ? { ...candidate, position } : candidate);
-    } else {
-      moveWidget(widgetId, position);
+    widgets = widgets.map(candidate => candidate.id === widgetId ? { ...candidate, position } : candidate);
+    if (!widget.is_transient) {
+      writeWidgetPosition(widgetId, position)
+        .catch(error => console.error('Failed to update widget position:', error));
     }
-    focusWidget(widgetId);
+    void focusWidget(widgetId, ticket);
   }
 
   function handleWidgetAdded(event) {
@@ -1160,6 +1195,8 @@
           ? { ...candidate, widget_type: w.widget_type, width: w.width, default_width_role: w.default_width_role, height: w.height, spec_template_iri: w.spec_template_iri }
           : candidate);
       }
+      // A command response and its notification can both describe the same creation.
+      if (!w.already_existed) return;
       if (existing.window_state === 'minimized') restoreFromMinimized(w.id, true);
       else {
         bringToFront(w.id);
@@ -1176,7 +1213,7 @@
       if (w.window_state === 'minimized') restoreFromMinimized(w.id, true);
       else focusWidget(w.id);
     } else {
-      scheduleWidgetPlacement(w.id, activeBlackboardIri);
+      scheduleWidgetPlacement(w.id, activeBlackboardIri, true);
     }
     if (pendingWidgetSnapshotEvents.has(w.id)) pendingWidgetSnapshotEvents.set(w.id, widgets.find(widget => widget.id === w.id));
   }

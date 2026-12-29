@@ -59,6 +59,7 @@ function makeActualHandler() {
   return new Function('env', `
     const Element = env.Element;
     const HTMLElement = env.HTMLElement;
+    let pendingFocus = null;
     let camera = env.camera;
     let canvasElement = env.canvasElement;
     const zoomAt = env.zoomAt;
