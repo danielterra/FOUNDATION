@@ -1435,6 +1435,18 @@ mod tests {
     use super::decode_utf8_incremental;
 
     #[test]
+    fn agent_paging_preserves_claude_and_openrouter_tool_shapes() {
+        let tool = crate::commands::chat::loop_tools::build_conversation_tools()
+            .into_iter().find(|t| t.name == "read_property_page").unwrap();
+        let claude = serde_json::to_value(&tool).unwrap();
+        let router = super::build_openai_tools(std::slice::from_ref(&tool));
+        assert_eq!(router[0]["function"]["strict"], true);
+        assert_eq!(router[0]["function"]["parameters"], tool.input_schema);
+        assert_eq!(claude["input_schema"], tool.input_schema);
+        assert_eq!(tool.input_schema["properties"]["paging"]["anyOf"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
     fn incremental_decoder_handles_split_multibyte_codepoint() {
         // "ã" is U+00E3, encoded as [0xC3, 0xA3] in UTF-8.
         // Simulate the two-byte sequence arriving in two separate chunks.

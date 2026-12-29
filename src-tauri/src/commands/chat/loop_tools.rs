@@ -82,6 +82,14 @@ fn make_object_strict(obj: &mut serde_json::Map<String, serde_json::Value>) {
             }
         }
 
+        // Branches have their own required fields. Do not add properties
+        // to the union itself or a closed object would reject every branch.
+        if let Some(variants) = prop_obj.get_mut("anyOf").and_then(|v| v.as_array_mut()) {
+            for branch in variants.iter_mut().filter_map(|v| v.as_object_mut()) {
+                make_object_strict(branch);
+            }
+        }
+
         if prop_obj.get("type").and_then(|t| t.as_str()) == Some("object")
             || (prop_obj
                 .get("type")

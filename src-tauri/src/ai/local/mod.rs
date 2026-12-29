@@ -218,11 +218,10 @@ fn result_reference_text(iri: &str) -> String {
     let args = serde_json::json!({
         "individual_iri": iri,
         "property_iri": "anthropic:resultContent",
-        "page": 1,
-        "page_size": 2000
+        "paging": {"mode":"legacy","page":1,"page_size":2000,"value_index":0}
     });
     format!(
-        "Tool result omitted from this local context because it is too large. To read a bounded page, use read_property_page with {}. Do not repeat the original tool call. If has_next_page is true and you need more data, advance page using the same block and page size. Stop at the last page. Report an unavailable page if the read fails.",
+        "Tool result omitted from this local context because it is too large. To read a bounded page, use read_property_page with {}. Do not repeat the original tool call. If has_next_page is true and you need more data, advance paging.page using the same block and page size. Stop at the last page. Report an unavailable page if the read fails.",
         args
     )
 }

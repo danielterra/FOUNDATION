@@ -2766,8 +2766,109 @@ mod property_page_tests {
             assert!(external.parameters.iter().any(|p| p.name == key && !p.required));
         }
         let page = schema("read_property_page");
-        assert!(page["properties"]["cursor"]["type"].as_array().unwrap().iter().any(|v| v == "null"));
-        assert_eq!(page["properties"]["cursor"]["properties"]["snapshot_tx"]["type"], "integer");
+        let list = &page["properties"]["paging"]["anyOf"][0]["properties"];
+        assert_eq!(list["cursor"]["type"], "object");
+        assert_eq!(list["cursor"]["properties"]["snapshot_tx"]["type"], "integer");
+    }
+
+    // @solution foundation:Solution_1798562175571
+    #[test]
+    fn property_paging_modes_do_not_fall_through_to_the_first_literal() {
+        use crate::ai::functions::{execute_agent_read, ToolCall};
+        use serde_json::json;
+        let mut conn = setup_test_db();
+        let body = format!("00 header\n{}\nend", "áçã🙂".repeat(1200));
+        seed_values(
+            &mut conn,
+            &[
+                body,
+                "01".into(),
+                "02".into(),
+                "03".into(),
+                "04".into(),
+                "05".into(),
+            ],
+        );
+        let call = |name: &str, arguments| ToolCall {
+            name: name.into(),
+            arguments,
+        };
+        let first = execute_agent_read(
+            &conn,
+            &call(
+                "describe_individual",
+                json!({"iris":[SUBJECT],"property_iris":[PROPERTY]}),
+            ),
+            true,
+        );
+        let prop = first_property(&first);
+        let token = &prop["values"][0]["text_ref"];
+        let cursor = &prop["pagination"]["cursor"];
+        assert!(token.is_string() && cursor.is_object());
+        let args = |paging: Value| {
+            json!({"individual_iri":SUBJECT, "property_iri":PROPERTY,
+            "reason":"Ler trecho", "paging":paging})
+        };
+        let read = |a, grant| execute_agent_read(&conn, &call("read_property_page", a), grant);
+        let list = args(json!({"mode":"list","cursor":cursor}));
+        let text = args(
+            json!({"mode":"text","text_ref":token,"start_line":3,"end_line":null,"page":null,"find":null}),
+        );
+        for a in [&list, &text] {
+            assert!(!read(a.clone(), false).success);
+            let result = read(a.clone(), true).result.unwrap();
+            assert_eq!(read(a.clone(), true).result.unwrap(), result);
+            assert_eq!(
+                result
+                    .get("snapshot_tx")
+                    .unwrap_or(&result["pagination"]["snapshot_tx"]),
+                &prop["pagination"]["snapshot_tx"]
+            );
+        }
+        assert_eq!(
+            read(list.clone(), true).result.unwrap()["values"][0]["value"],
+            "05"
+        );
+        assert_eq!(read(text.clone(), true).result.unwrap()["value"], "end");
+        let hits = |page| {
+            read(
+                args(json!({"mode":"text","text_ref":token,"find":"🙂","page":page})),
+                true,
+            )
+            .result
+            .unwrap()["hits"]
+                .clone()
+        };
+        assert_eq!(hits(1).as_array().unwrap().len(), 4);
+        assert_ne!(hits(1)[3]["byte"], hits(2)[0]["byte"]);
+        let old = json!({"individual_iri":SUBJECT, "property_iri":PROPERTY,"page":2,"page_size":2000,"value_index":0});
+        let legacy = args(json!({"mode":"legacy","page":2,"page_size":2000,"value_index":0}));
+        let chunk = read(legacy, false).result.unwrap();
+        let last = read(args(json!({"mode":"legacy","page":3})), false)
+            .result
+            .unwrap();
+        assert_eq!(last["has_next_page"], false);
+        assert_eq!(last["value"].as_str().unwrap().chars().count(), 814);
+        assert_eq!(chunk, read(old, false).result.unwrap());
+        assert_eq!(chunk["value"].as_str().unwrap().chars().count(), 2000);
+        assert_eq!(
+            read(args(json!({"mode":"legacy","value_index":1})), false)
+                .result
+                .unwrap()["value"],
+            "01"
+        );
+        assert!(!read(args(json!({"mode":"legacy","page_size":2001})), true).success);
+        for mut invalid in [list, text] {
+            invalid["paging"]["page_size"] = json!(2000);
+            let e = read(invalid, true).error.unwrap();
+            assert!(e.contains("page_size"), "{e}");
+        }
+        for bad in ["bad".to_owned(), format!("t1:9999999:{}", "0".repeat(64))] {
+            let e = read(args(json!({"mode":"text","text_ref":bad})), true)
+                .error
+                .unwrap();
+            assert!(e.contains("Request a new property preview"), "{e}");
+        }
     }
 
     // @ac foundation:AcceptanceCriterion_1798508675475

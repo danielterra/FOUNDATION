@@ -2,8 +2,11 @@
 // @ac foundation:AcceptanceCriterion_1798511033803
 //! Bounded literal views for agent tools. References identify a snapshot and a
 //! value, not a permission. Each continuation rechecks current access.
+mod contract;
 use super::{individual, tool_error, ToolResult};
 use crate::owl::{self, Connection, Object};
+pub(super) use contract::parameter;
+use contract::{Paging, Request, Text};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -118,9 +121,9 @@ pub(super) fn bound_item(item: &mut Value, snapshot: i64) {
     }
 }
 
-fn snapshot(conn: &Connection, tx: i64) -> Result<i64> {
+fn snapshot(conn: &Connection, tx: i64, unavailable: &str) -> Result<i64> {
     if tx <= 0 || tx > owl::current_snapshot_tx(conn).map_err(|e| e.to_string())? {
-        return Err("Snapshot is unavailable.".into());
+        return Err(unavailable.into());
     }
     Ok(tx)
 }
@@ -183,17 +186,6 @@ fn resolve(
     .into())
 }
 
-fn positive(a: &Value, key: &str, default: usize) -> Result<usize> {
-    if a[key].is_null() {
-        return Ok(default);
-    }
-    a[key]
-        .as_u64()
-        .and_then(|n| usize::try_from(n).ok())
-        .filter(|n| *n > 0)
-        .ok_or_else(|| format!("{key} must be a positive integer."))
-}
-
 fn chunk(s: &str, mut n: usize) -> Result<(&str, bool)> {
     let mut pos = 0;
     while pos < s.len() {
@@ -207,11 +199,11 @@ fn chunk(s: &str, mut n: usize) -> Result<(&str, bool)> {
     Err("Text page is out of range.".into())
 }
 
-fn range_or_find(text: &str, tx: i64, a: &Value) -> Result<Value> {
+fn range_or_find(text: &str, tx: i64, a: &Text) -> Result<Value> {
     let lines = text.split_inclusive('\n').count();
-    let start = positive(a, "start_line", 1)?;
-    let end = positive(a, "end_line", lines)?;
-    let page = positive(a, "page", 1)?;
+    let start = a.start_line.map_or(1, |n| n.get());
+    let end = a.end_line.map_or(lines, |n| n.get());
+    let page = a.page.map_or(1, |n| n.get());
     if start > end || end > lines {
         return Err(format!("Expected a line range within 1..={lines}."));
     }
@@ -219,21 +211,7 @@ fn range_or_find(text: &str, tx: i64, a: &Value) -> Result<Value> {
         .split_inclusive('\n')
         .skip(start - 1)
         .take(end - start + 1);
-    let (mut body, more) = if a["find"].is_null() {
-        // Work with a slice of the source, including the original line endings.
-        let offset = text
-            .split_inclusive('\n')
-            .take(start - 1)
-            .map(str::len)
-            .sum::<usize>();
-        let len = range.map(str::len).sum::<usize>();
-        let (value, more) = chunk(&text[offset..offset + len], page)?;
-        (json!({"value":value}), more)
-    } else {
-        let term = a["find"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty() && s.len() <= 128 && !s.contains(['\n', '\r']))
-            .ok_or("find must be a single-line term of 1 to 128 bytes.")?;
+    let (mut body, more) = if let Some(term) = a.find.as_deref() {
         let skip = (page - 1)
             .checked_mul(HITS)
             .ok_or("Match page is out of range.")?;
@@ -259,6 +237,16 @@ fn range_or_find(text: &str, tx: i64, a: &Value) -> Result<Value> {
             return Err("Match page is out of range.".into());
         }
         (json!({"hits":hits}), more)
+    } else {
+        // Work with a slice of the source, including the original line endings.
+        let offset = text
+            .split_inclusive('\n')
+            .take(start - 1)
+            .map(str::len)
+            .sum::<usize>();
+        let len = range.map(str::len).sum::<usize>();
+        let (value, more) = chunk(&text[offset..offset + len], page)?;
+        (json!({"value":value}), more)
     };
     body["snapshot_tx"] = json!(tx);
     body["total_lines"] = json!(lines);
@@ -272,44 +260,29 @@ fn range_or_find(text: &str, tx: i64, a: &Value) -> Result<Value> {
     Ok(body)
 }
 
-fn scoped(conn: &Connection, a: &Value) -> Result<Value> {
-    let subject = a["individual_iri"]
-        .as_str()
-        .ok_or("Missing individual_iri")?;
-    let property = a["property_iri"].as_str().ok_or("Missing property_iri")?;
-    check_access(conn, subject, property)?;
-    if ["iris", "snapshot_tx", "page_size", "value_index"]
-        .iter()
-        .any(|k| !a[*k].is_null())
-    {
-        return Err("Do not mix a reference or cursor with legacy paging arguments.".into());
+fn read_list(conn: &Connection, subject: &str, property: &str, cursor: &Value) -> Result<Value> {
+    let tx = snapshot(
+        conn,
+        cursor["snapshot_tx"].as_i64().ok_or(INVALID_CURSOR)?,
+        INVALID_CURSOR,
+    )?;
+    let after = resolve(conn, subject, property, tx, None, cursor)?;
+    let result = individual::describe_individual(
+        conn,
+        &json!({
+            "individual_iri":subject,"property_iri":property,"snapshot_tx":tx,"cursor":after
+        }),
+    );
+    if !result.success {
+        return Err(result.error.unwrap_or_else(|| INVALID_CURSOR.into()));
     }
-    let cursor = &a["cursor"];
-    if !cursor.is_null() {
-        if ["page", "text_ref", "find", "start_line", "end_line"]
-            .iter()
-            .any(|k| !a[*k].is_null())
-            || cursor["individual_iri"] != subject
-            || cursor["property_iri"] != property
-        {
-            return Err(INVALID_CURSOR.into());
-        }
-        let tx = snapshot(conn, cursor["snapshot_tx"].as_i64().ok_or(INVALID_CURSOR)?)?;
-        let after = resolve(conn, subject, property, tx, None, cursor)?;
-        let result = individual::describe_individual(
-            conn,
-            &json!({
-                "individual_iri":subject,"property_iri":property,"snapshot_tx":tx,"cursor":after
-            }),
-        );
-        if !result.success {
-            return Err(result.error.unwrap_or_else(|| INVALID_CURSOR.into()));
-        }
-        let mut view = result.result.ok_or(INVALID_CURSOR)?;
-        bound_values(subject, property, &mut view);
-        return Ok(view);
-    }
-    let reference = a["text_ref"].as_str().ok_or(INVALID)?;
+    let mut view = result.result.ok_or(INVALID_CURSOR)?;
+    bound_values(subject, property, &mut view);
+    Ok(view)
+}
+
+fn read_text(conn: &Connection, subject: &str, property: &str, query: &Text) -> Result<Value> {
+    let reference = &query.text_ref;
     let (tx, hash) = reference
         .strip_prefix("t1:")
         .and_then(|s| s.split_once(':'))
@@ -317,29 +290,41 @@ fn scoped(conn: &Connection, a: &Value) -> Result<Value> {
     if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(INVALID.into());
     }
-    let tx = snapshot(conn, tx.parse().map_err(|_| INVALID)?)?;
+    let tx = snapshot(conn, tx.parse().map_err(|_| INVALID)?, INVALID)?;
     let value = resolve(conn, subject, property, tx, Some(reference), &Value::Null)?;
-    range_or_find(value.as_str().ok_or(INVALID)?, tx, a)
+    range_or_find(value.as_str().ok_or(INVALID)?, tx, query)
 }
 
 pub(super) fn read(conn: &Connection, a: &Value, can_describe: bool) -> ToolResult {
-    if ["cursor", "text_ref", "find", "start_line", "end_line"]
-        .iter()
-        .all(|k| a[*k].is_null())
-    {
-        if !a["page_size"].is_null()
-            && !a["page_size"]
-                .as_u64()
-                .is_some_and(|s| (1..=2000).contains(&s))
-        {
-            return tool_error("For legacy literal pages, use 1 to 2000 characters.");
+    let request = match Request::parse(a) {
+        Ok(request) => request,
+        Err(e) => return tool_error(e),
+    };
+    let subject = &request.individual_iri;
+    let property = &request.property_iri;
+    let result = match request.paging {
+        Paging::Legacy {
+            page,
+            page_size,
+            value_index,
+        } => {
+            return individual::read_property_page(
+                conn,
+                &json!({
+                    "individual_iri":subject, "property_iri":property, "page":page,
+                    "page_size":page_size, "value_index":value_index
+                }),
+            );
         }
-        return individual::read_property_page(conn, a);
-    }
-    if !can_describe {
-        return tool_error("A property reference requires access to describe_individual.");
-    }
-    match scoped(conn, a) {
+        _ if !can_describe => {
+            return tool_error("A property reference requires access to describe_individual.")
+        }
+        Paging::List { cursor } => check_access(conn, subject, property)
+            .and_then(|_| read_list(conn, subject, property, &cursor)),
+        Paging::Text(query) => check_access(conn, subject, property)
+            .and_then(|_| read_text(conn, subject, property, &query)),
+    };
+    match result {
         Ok(result) => ToolResult {
             success: true,
             result: Some(result),
@@ -353,13 +338,24 @@ pub(super) fn read(conn: &Connection, a: &Value, can_describe: bool) -> ToolResu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn query(text: &str, tx: i64, fields: &Value) -> Result<Value> {
+        let mut args = fields.clone();
+        args["text_ref"] = json!("test");
+        args["individual_iri"] = json!("test:subject");
+        args["property_iri"] = json!("test:property");
+        let Paging::Text(q) = Request::parse(&args)?.paging else {
+            unreachable!()
+        };
+        range_or_find(text, tx, &q)
+    }
     #[test]
     fn line_range_and_match_boundaries_are_exact_and_bounded() {
         let text = "a\r\n\r\nπ café café\nfin";
-        let view = range_or_find(text, 4, &json!({"start_line":2,"end_line":3})).unwrap();
+        let view = query(text, 4, &json!({"start_line":2,"end_line":3})).unwrap();
         assert_eq!(view["value"], "\r\nπ café café\n");
         assert_eq!(view["total_lines"], 4);
-        let hits = range_or_find(text, 4, &json!({"find":"café"})).unwrap();
+        let hits = query(text, 4, &json!({"find":"café"})).unwrap();
         assert_eq!(hits["hits"][0]["line"], 3);
         assert_eq!(hits["hits"][0]["byte"], 3);
         assert_eq!(hits["hits"][1]["byte"], 9);
@@ -373,7 +369,7 @@ mod tests {
             json!({"end_line":5}),
             json!({"find":"absent","page":2}),
         ] {
-            assert!(range_or_find(text, 4, &bad).is_err());
+            assert!(query(text, 4, &bad).is_err());
         }
     }
     #[test]

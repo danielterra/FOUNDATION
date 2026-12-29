@@ -227,9 +227,13 @@ impl NativeProfile {
             return Err("The reasoning effort does not match this local chat profile.".into());
         }
         validate_history(messages)?;
-        let input = c_string(&serde_json::json!({
+        let mut frame = serde_json::json!({
             "messages":messages, "tools":tools, "thinking":thinking, "reasoning_effort":effort
-        }).to_string())?;
+        });
+        if self.identity.family == ModelFamily::Gemma4 {
+            gemma_paging(&mut frame["tools"]);
+        }
+        let input = c_string(&frame.to_string())?;
         // SAFETY: The handle is owned by this profile and used synchronously and exclusively.
         NativeString::decode(unsafe { foundation_chat_render(self.handle.as_ptr(), input.as_ptr()) })
     }
@@ -346,4 +350,113 @@ fn validate_history(messages: &[Message]) -> Result<(), String> {
         return Err("Local history contains an unfinished tool exchange".into());
     }
     Ok(())
+}
+
+// @solution foundation:Solution_1798562175571
+// Gemma's native template reads type/properties but drops nested anyOf.
+// Project only this declaration. Validation stays in the common read path.
+fn gemma_paging(tools: &mut Value) {
+    let Some(paging) = tools
+        .as_array_mut()
+        .and_then(|tools| {
+            tools
+                .iter_mut()
+                .find(|t| t["function"]["name"] == "read_property_page")
+        })
+        .and_then(|t| t.pointer_mut("/function/parameters/properties/paging"))
+    else {
+        return;
+    };
+    let Some(branches) = paging["anyOf"].as_array() else {
+        return;
+    };
+    let mut fields = serde_json::Map::new();
+    let mut modes = Vec::new();
+    for branch in branches {
+        let Some(properties) = branch["properties"].as_object() else {
+            return;
+        };
+        let Some(mode) = properties
+            .get("mode")
+            .and_then(|m| m.pointer("/enum/0"))
+            .and_then(Value::as_str)
+        else {
+            return;
+        };
+        modes.push(mode.to_owned());
+        for (key, spec) in properties {
+            if key != "mode" {
+                fields.insert(key.clone(), spec.clone());
+            }
+        }
+    }
+    fields.insert(
+        "mode".into(),
+        serde_json::json!({"type":"string", "enum":modes}),
+    );
+    *paging = serde_json::json!({
+        "type":"object", "required":["mode"], "additionalProperties":false,
+        "description":"Use only fields for the selected mode. list requires cursor. text requires text_ref and allows start_line, end_line, find and page. legacy allows page, page_size and value_index.",
+        "properties":fields
+    });
+    gemma_nullable_types(paging);
+}
+
+fn gemma_nullable_types(schema: &mut Value) {
+    if let Some(types) = schema["type"].as_array() {
+        if types.len() == 2 && types[1] == "null" {
+            schema["type"] = types[0].clone();
+            schema["nullable"] = Value::Bool(true);
+        }
+    }
+    if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        for field in props.values_mut() {
+            gemma_nullable_types(field);
+        }
+    }
+}
+
+// @solution foundation:Solution_1798562175571
+#[test]
+fn gemma_paging_projects_the_same_modes_without_flattening_the_call() {
+    let registered = crate::commands::chat::loop_tools::build_conversation_tools();
+    let mut wire = serde_json::json!(registered
+        .iter()
+        .filter(|t| matches!(
+            t.name.as_str(),
+            "read_property_page" | "describe_individual"
+        ))
+        .map(|t| Tool::new(&t.name, &t.description, t.input_schema.clone()))
+        .collect::<Vec<_>>());
+    let before = wire.clone();
+    gemma_paging(&mut wire);
+    for (original, tool) in before
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(wire.as_array().unwrap())
+    {
+        if original["function"]["name"] != "read_property_page" {
+            assert_eq!(tool, original);
+            continue;
+        }
+        let schema = &tool["function"]["parameters"];
+        let paging = &schema["properties"]["paging"];
+        assert_eq!(
+            schema["required"],
+            original["function"]["parameters"]["required"]
+        );
+        assert_eq!(schema["additionalProperties"], false);
+        assert!(paging.get("anyOf").is_none());
+        assert_eq!(paging["type"], "object");
+        assert_eq!(paging["required"], serde_json::json!(["mode"]));
+        let fields = &paging["properties"];
+        assert_eq!(
+            fields["mode"]["enum"],
+            serde_json::json!(["list", "text", "legacy"])
+        );
+        assert_eq!(fields["page_size"]["maximum"], 2000);
+        assert_eq!(fields["find"]["type"], "string");
+        assert_eq!(fields["cursor"]["properties"]["language"]["nullable"], true);
+    }
 }

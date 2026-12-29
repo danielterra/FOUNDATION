@@ -570,6 +570,19 @@ mod tests {
     }
 
     #[test]
+    fn agent_paging_uses_the_common_schema_in_responses() {
+        let provider = OpenAIResponsesProvider::new("token".into(), "model".into(), 30);
+        let mut req = request();
+        let tool = crate::commands::chat::loop_tools::build_conversation_tools()
+            .into_iter().find(|t| t.name == "read_property_page").unwrap();
+        let schema = tool.input_schema.clone();
+        req.tools = Some(vec![tool]);
+        let body = provider.request_body(&req).unwrap();
+        assert_eq!(body["tools"][0]["parameters"], schema);
+        assert_eq!(schema["properties"]["paging"]["anyOf"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
     fn agent_requests_enable_streaming() {
         let provider = OpenAIResponsesProvider::new("token".into(), "model".into(), 30);
         let body = provider.request_body(&request()).unwrap();

@@ -324,10 +324,15 @@ fn agent_pages_preserve_the_native_and_splash_tool_contract() {
         }
         assert_eq!(first["properties"]["iris"]["items"]["type"],"string");
         assert_eq!(first["properties"]["reason"]["type"],"string");
-        for key in ["text_ref","find","start_line","end_line"] {
-            assert!(schema("read_property_page")["properties"].get(key).is_some());
-        }
-        assert_eq!(schema("read_property_page")["properties"]["cursor"]["properties"]["snapshot_tx"]["type"],"integer");
+        let page = schema("read_property_page");
+        let expected = &tools.iter().find(|t| t.name == "read_property_page").unwrap().input_schema;
+        assert_eq!(page["additionalProperties"], false);
+        assert_eq!(page["required"], expected["required"]);
+        assert_eq!(page["properties"]["paging"], expected["properties"]["paging"]);
+        let modes = &page["properties"]["paging"]["anyOf"];
+        assert_eq!(modes[0]["properties"]["cursor"]["properties"]["snapshot_tx"]["type"], "integer");
+        assert_eq!(modes[1]["properties"]["text_ref"]["type"], "string");
+        assert_eq!(modes[2]["properties"]["page_size"]["maximum"], 2000);
     }
 }
 
@@ -416,4 +421,27 @@ fn structured_question_preserves_strict_schema_and_accepts_legacy_text_frames() 
     assert!(!unrelated.accepts("other", &text));
     assert!(!unrelated.accepts("ask_question", &text));
     assert_eq!(wire, wire_tools(&tools));
+}
+
+// @solution foundation:Solution_1798562175571
+#[test]
+fn agent_paging_keeps_the_nested_object_on_the_splash_stream() {
+    let page = crate::commands::chat::loop_tools::build_conversation_tools()
+        .into_iter()
+        .find(|t| t.name == "read_property_page")
+        .unwrap();
+    let tools = [Tool::new(&page.name, &page.description, page.input_schema)];
+    let input = json!({"individual_iri":"test:i","property_iri":"test:p","reason":"Ler página",
+        "paging":{"mode":"text","text_ref":"test:preview","start_line":1,"end_line":null,"find":"ação","page":null}});
+    let frame = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"p1",
+        "function":{"name":page.name,"arguments":input.to_string()}}]},"finish_reason":"tool_calls"}]});
+    let mut stream = Stream::default();
+    for b in format!("data: {frame}\n\ndata: [DONE]\n").bytes() {
+        stream
+            .push(&[b], |_| panic!("unexpected public text"))
+            .unwrap();
+    }
+    let reply = stream.finish(&tools).unwrap();
+    assert_eq!(reply.tool_calls.len(), 1);
+    assert_eq!(reply.tool_calls[0].input, input);
 }

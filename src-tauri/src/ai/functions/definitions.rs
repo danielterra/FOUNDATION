@@ -8,7 +8,8 @@ pub fn get_tool_definitions() -> Vec<crate::ai::providers::ToolDefinition> {
     // schemas cannot require two mutually exclusive shapes in a single call.
     let mut tools = get_available_tools();
     let initial = tools.iter_mut().find(|t| t.name == "describe_individual").unwrap();
-    let mut cursor = initial.parameters.iter().find(|p| p.name == "cursor").unwrap().clone();
+    let cursor = initial.parameters.iter().find(|p| p.name == "cursor")
+        .and_then(|p| p.schema.clone()).expect("describe_individual cursor schema");
     initial.description = "Read identity, status and rules. Select other values by full property IRIs. Continue lists with read_property_page and pagination.cursor. Merge each metadata_refs index (0-based) from shared_metadata into that item for rules, required fields and statuses.".into();
     initial.parameters.retain(|p| p.name == "iris");
     initial.parameters[0].required = true;
@@ -28,20 +29,9 @@ pub fn get_tool_definitions() -> Vec<crate::ai::providers::ToolDefinition> {
         });
     }
     let page = tools.iter_mut().find(|t| t.name == "read_property_page").unwrap();
-    page.description = "With both IRIs, copy pagination.cursor for lists OR text_ref for a line range or find. Follow next_page with the same arguments. Legacy literal pages use page and value_index without a reference.".into();
-    cursor.description = "Only for the next five values of a list. Copy the entire cursor from the same property. For text use null.".into();
-    page.parameters.push(cursor);
-    for (name,kind,description) in [
-        ("text_ref","string","Exact reference from the preview. Omit cursor, value_index and page_size."),
-        ("start_line","integer","First line (1-based, inclusive)."),
-        ("end_line","integer","Last line (inclusive)."),
-        ("find","string","Exact term on a line. Returns line numbers and short excerpts."),
-    ] {
-        page.parameters.push(Parameter {
-            name:name.into(), param_type:kind.into(), description:description.into(),
-            required:false, schema:None,
-        });
-    }
+    page.description = "Read one property. Use paging.mode=list for the next five values, text for a preview reference (2048 bytes or four matches), or legacy for a numbered literal page.".into();
+    page.parameters.retain(|p| p.required);
+    page.parameters.push(super::text_page::parameter(cursor));
     tools.into_iter()
         .map(|f| f.to_tool_definition())
         .collect()
