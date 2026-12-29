@@ -45,12 +45,37 @@ pub(super) fn hardware() -> bool {
             .is_some_and(|c| super::supported_mac(c.brand(), &version))
     })
 }
+// @story foundation:UserStory_1776021428165
+// @ac foundation:AcceptanceCriterion_1798500192048
+// PM2 starts the debug executable outside an app bundle. Only accept the
+// versioned helper staged in this user's private Application Support directory.
+#[cfg(debug_assertions)]
+fn development_bundle(exe: &Path, data: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    if exe.parent()?.file_name()? != "debug" {
+        return None;
+    }
+    let helpers = data.join("org.w3id.foundation").join("Helpers");
+    let bundle = helpers.join(RELEASE);
+    for path in [&helpers, &bundle] {
+        let meta = fs::symlink_metadata(path).ok()?;
+        if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            return None;
+        }
+    }
+    Some(bundle)
+}
+
 pub(super) fn bundle() -> Result<PathBuf, String> {
     #[cfg(test)]
     if let Some(p) = TEST_BUNDLE.get() {
         return validate_bundle(p.clone());
     }
     let exe = std::env::current_exe().map_err(|_| UNAVAILABLE)?;
+    #[cfg(debug_assertions)]
+    if let Some(path) = dirs::data_dir().and_then(|dir| development_bundle(&exe, &dir)) {
+        return validate_bundle(path);
+    }
     let contents = exe
         .parent()
         .filter(|d| d.ends_with("MacOS"))
