@@ -892,7 +892,7 @@ mod tests {
     }
 
     #[test]
-    fn coordination_profile_uses_verified_capabilities_and_guards_reads_on_recovery() {
+    fn coordination_profile_guides_complex_work_without_imposing_a_read_quota() {
         use super::super::coordination::Coordinator;
         use crate::ai::tool_scope::Scope;
         let conn = coordinated_fixture();
@@ -907,94 +907,63 @@ mod tests {
         ] {
             let disabled = Coordinator::load(&conn, "test:nova", human, &profile).unwrap();
             assert!(disabled.instruction.is_empty());
-            assert!(disabled.for_turn(&[]).offers("class_graph"));
         }
+        assert!(!policy.instruction.contains("até duas"));
+        assert!(policy.instruction.contains("Delegue pesquisa ou análise complexa"));
+    }
 
-        let message = |role: &str, content: Vec<ContentBlock>| AIConversationMessage {
-            role: role.into(),
-            content,
-            iri: "test:m".into(),
-            tool_result_refs: vec![],
-            timestamp: 0,
-            model: None,
-            stop_reason: None,
-            input_tokens: None,
-            output_tokens: None,
-            token_count: None,
-        };
-        let call = |name: &str| ContentBlock::ToolUse {
-            id: name.into(),
-            name: name.into(),
-            input: json!({}),
-            reason: Some("Consultar tarefa".into()),
-        };
-        let human = || {
-            message(
-                "user",
-                vec![ContentBlock::Text {
-                    text: "Verifique a entrega".into(),
-                }],
-            )
-        };
-        let mut history = vec![
-            human(),
-            message(
-                "assistant",
-                vec![call("search"), call("describe_individual")],
-            ),
-        ];
-        let mut live = policy.for_turn(&[]);
-        assert!(live
-            .refusal("search", &json!({"query":"versão","limit":3}))
-            .is_none());
-        assert!(live
-            .refusal(
-                "describe_individual",
-                &json!({"iris":["test:a"],"property_iris":["test:label"]})
-            )
-            .is_none());
-        let mut recovered = policy.for_turn(&history);
-        let redirect = live.refusal("search", &json!({"query":"x"})).unwrap();
-        assert_eq!(
-            recovered.refusal("search", &json!({"query":"x"})),
-            Some(redirect)
-        );
-        for name in [
-            "delegate_task",
-            "run_automation",
-            "get_automation",
-            "read_property_page",
-            "ask_question",
-            "assert_individual",
-        ] {
-            assert!(
-                recovered.offers(name) && recovered.refusal(name, &json!({})).is_none(),
-                "{name}"
-            )
+    // @ac foundation:AcceptanceCriterion_1798555052541
+    // @ac foundation:AcceptanceCriterion_1798555052582
+    #[test]
+    fn authorized_reads_survive_multiple_calls_errors_and_catalog_reconstruction() {
+        use super::super::{coordination::Coordinator,loop_tools::build_conversation_tools_for_scope,tool_execution::chat_tool_allowed};
+        use crate::ai::{functions::{execute_agent_read,ToolCall},tool_scope::Scope};
+        let mut db=coordinated_fixture();
+        let mut facts=Vec::new();
+        let mut ids=Vec::new();
+        for label in ["Aurora","Estrela","Planeta","Satélite"] {
+            let id=format!("test:Class{}",ids.len());
+            facts.push(Triple::new(&id,"rdf:type",Object::Iri("owl:Class".into())));
+            facts.push(Triple::new(&id,"rdfs:label",Object::Literal{
+                value:label.into(),datatype:Some("xsd:string".into()),language:None
+            }));
+            ids.push(id);
         }
-        for (name, args) in [
-            ("class_graph", json!({})),
-            ("search", json!({"limit":300})),
-            ("search", json!({})),
-            ("describe_class", json!({"iris":["a","b","c","d"]})),
-        ] {
-            assert!(policy.for_turn(&[]).refusal(name, &args).is_some());
+        crate::owl::assert_raw_triples_with_tx(&mut db,&facts,"test").unwrap();
+        let limited=Scope::from_names(true,vec!["search".into()]);
+        assert!(chat_tool_allowed(&limited,"search"));
+        for forbidden in ["class_graph","describe_class","delegate_task","assert_individual","invalid"]{
+            assert!(!chat_tool_allowed(&limited,forbidden));
         }
-        history.push(message(
-            "user",
-            vec![ContentBlock::ToolResult {
-                tool_use_id: "s".into(),
-                content: redirect.into(),
-                is_error: Some(true),
-                duration_ms: None,
-            }],
-        ));
-        assert!(!policy.for_turn(&history).offers("search"));
-        history.push(human());
-        assert!(policy
-            .for_turn(&history)
-            .refusal("search", &json!({"class_iri":"test:C","limit":3}))
-            .is_none());
+        let scope=Scope::legacy();
+        assert!(!chat_tool_allowed(&scope,"imaginary_read"));
+        // Two synthetic adapter payloads: parsed object and serialized arguments.
+        for as_string in [false,true] {
+            for (i,(name,args)) in [
+                ("search",json!({"type":"class","query":"Aurora","limit":4})),
+                ("search",json!({"type":"class","query":"Estrela","limit":4})),
+                ("search",json!({"type":"class","query":"Planeta","limit":25})),
+                ("class_graph",json!({})),
+                ("class_graph",json!({"class_iri":ids[0],"max_depth":1})),
+                ("describe_class",json!({"iris":ids})),
+                ("search",json!({"type":"class","limit":30})),
+            ].into_iter().enumerate(){
+                let instruction=Coordinator::load(&db,"test:nova",true,&scope).unwrap().instruction;
+                assert!(instruction.contains("test:analyst") && instruction.contains("Delegue pesquisa"));
+                let tools=build_conversation_tools_for_scope(&scope);
+                for required in ["class_graph","search","describe_class","describe_individual","delegate_task","run_automation"]{
+                    assert!(tools.iter().any(|tool|tool.name==required),"{required}");
+                }
+                assert!(chat_tool_allowed(&scope,name));
+                let arguments=if as_string {serde_json::from_str(&args.to_string()).unwrap()} else {args};
+                let result=execute_agent_read(&db,&ToolCall{name:name.into(),arguments},true);
+                assert_eq!(result.success,i!=3,"{name} {i} {:?}",result.error);
+                if i<3 {
+                    assert!(result.result.unwrap().to_string().contains(&ids[i]));
+                }
+            }
+        }
+        assert_eq!(build_conversation_tools_for_scope(&limited).iter().filter(|t|t.name=="class_graph").count(),0);
     }
 
     #[test]

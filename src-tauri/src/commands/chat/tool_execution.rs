@@ -7,6 +7,15 @@ use crate::commands::chat_storage::{create_message, create_message_with_result_r
 use crate::owl::DbExecutor;
 use tauri::Emitter;
 
+// @ac foundation:AcceptanceCriterion_1798555052541
+// Both normal and recovered batches check the actual scope. An earlier tool
+// result (including an old exploration refusal) cannot change permissions.
+pub(super) fn chat_tool_allowed(scope: &crate::ai::tool_scope::Scope, name: &str) -> bool {
+    scope.chat_allows(name)
+        && (matches!(name, "ask_question" | "delegate_task") || scope.catalog_allows(name))
+}
+
+
 // @story foundation:UserStory_1780070472153
 // @ac foundation:AcceptanceCriterion_1780782291101
 // Only a short, public action may cross the status event boundary. Never use
@@ -116,7 +125,6 @@ pub(super) async fn execute_tools_from_message(
     user_message_iri: Option<&str>,
     collect_result_refs: bool,
     scope: &crate::ai::tool_scope::Scope,
-    mut reads: super::coordination::TurnReads,
 ) -> Result<(String, AIConversationMessage, Vec<TraceStep>), String> {
     // @story foundation:UserStory_1776116364666
     // @ac foundation:AcceptanceCriterion_1780780684036
@@ -186,14 +194,8 @@ pub(super) async fn execute_tools_from_message(
             reason,
         } = block
         {
-            let denied = if !scope.chat_allows(name)
-                || (!matches!(name.as_str(), "ask_question" | "delegate_task") && !scope.catalog_allows(name))
-            {
-                Some("Tool is not available in this scope.")
-            } else {
-                reads.refusal(name, input)
-            };
-            if let Some(error) = denied {
+            if !chat_tool_allowed(scope, name) {
+                let error = "Tool is not available in this scope.";
                 trace_steps.push(make_step(0, name, input, error, true, 0));
                 tool_results.push(ContentBlock::ToolResult {
                     tool_use_id: id.clone(),

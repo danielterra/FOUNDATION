@@ -1303,20 +1303,15 @@ pub async fn chat__recover_pending_tools(
             .ok();
         } else {
             let scope_conv = conv_id.clone();
-            let (scope, coordinator) = executor.read(move |conn| {
+            let scope = executor.read(move |conn| {
                 let agent = crate::owl::get_iri_property(conn, &scope_conv, "foundation:handledBy")
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| "Conversation has no agent".to_string())?;
-                let scope = crate::ai::tool_scope::load_scope(conn, &agent)?;
-                let human = crate::core_ontology::conversation::is_human_conversation(conn, &scope_conv)
-                    .map_err(|error| error.to_string())?;
-                let policy = coordination::Coordinator::load(conn, &agent, human, &scope)?;
-                Ok((scope, policy))
+                crate::ai::tool_scope::load_scope(conn, &agent)
             }).await?;
             let (tool_result_msg_iri, _, _) =
                 execute_tools_from_message(&executor, &app, &cancellation, &conv_id, last_msg,
-                    tool_execution::initiating_user_message(&history), false, &scope,
-                    coordinator.for_turn(&history[..batch_index])).await?;
+                    tool_execution::initiating_user_message(&history), false, &scope).await?;
             super::log_backend(
                 "info",
                 &format!(

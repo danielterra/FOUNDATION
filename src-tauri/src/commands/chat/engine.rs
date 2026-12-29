@@ -7,7 +7,7 @@ use crate::ai::providers::{
 };
 use crate::ai::{AiProvider, GenerateResponse, ToolCall};
 use crate::commands::chat::cancellation::AiCancellationState;
-use crate::commands::chat::loop_tools::{build_conversation_tools, build_system_prompt};
+use crate::commands::chat::loop_tools::{build_conversation_tools_for_scope, build_system_prompt};
 use crate::commands::chat::message_utils::{
     extract_and_save_file_summaries, inject_attachments_for_current_turn, inject_datetime_context,
     inject_file_binaries_into_placeholders, message_to_api_format,
@@ -467,9 +467,7 @@ pub async fn run_conversation_loop(
             super::build_blackboard_context(executor, conversation_id).await
         };
 
-        let mut tools = build_conversation_tools();
-        let turn_reads = coordinator.for_turn(&cached_history);
-        tools.retain(|tool| agent_config.tool_scope.chat_allows(&tool.name) && turn_reads.offers(&tool.name));
+        let tools = build_conversation_tools_for_scope(&agent_config.tool_scope);
         if let Some(trace) = super::retry_trace::current() {
             trace.mark("prompt_and_tools", preparation_started);
         }
@@ -860,7 +858,7 @@ pub async fn run_conversation_loop(
                 execute_tools_from_message(executor, app, cancellation, conversation_id, &assistant_msg,
                     routed_delegation.map(|(_, origin)| origin.as_str())
                         .or_else(|| super::tool_execution::initiating_user_message(&cached_history)),
-                    agent_config.is_local, &agent_config.tool_scope, turn_reads).await?;
+                    agent_config.is_local, &agent_config.tool_scope).await?;
 
             if scoped && !tool_result_msg.content.is_empty() {
                 super::focus::link_message(executor, conversation_id, &tool_result_msg_iri, &selected_focus, false, None).await?;

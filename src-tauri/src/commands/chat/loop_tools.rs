@@ -110,6 +110,15 @@ fn make_object_strict(obj: &mut serde_json::Map<String, serde_json::Value>) {
     obj.insert("additionalProperties".to_string(), serde_json::json!(false));
 }
 
+// @ac foundation:AcceptanceCriterion_1798555052541
+pub(super) fn build_conversation_tools_for_scope(
+    scope: &crate::ai::tool_scope::Scope,
+) -> Vec<ToolDefinition> {
+    let mut tools = build_conversation_tools();
+    tools.retain(|tool| scope.chat_allows(&tool.name));
+    tools
+}
+
 pub fn build_conversation_tools() -> Vec<ToolDefinition> {
     let mut tools = crate::ai::functions::get_tool_definitions();
 
