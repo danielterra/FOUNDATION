@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -8,7 +8,10 @@ use crate::data_sync::checkpoint::{
     advance_checkpoint_in_transaction, read_checkpoint_in_connection,
 };
 
-pub(super) const RECOVERY_RAW_SOURCE: &str = "explicit-transform:whatsapp-history-message";
+mod identity;
+pub(crate) mod progress;
+pub(crate) use identity::HistoryIdentity;
+pub(crate) const RECOVERY_RAW_SOURCE: &str = "explicit-transform:whatsapp-history-message";
 
 fn request_partition(request: &str) -> String {
     format!("whatsapp-explicit-request:{request}")
@@ -49,10 +52,7 @@ impl ExplicitHistoryDispatch {
         format!("whatsapp-recovery-dispatch:{request_id}")
     }
 
-    pub(crate) fn persist_in_transaction(
-        &self,
-        conn: &mut crate::owl::Connection,
-    ) -> Result<(), String> {
+    fn persist_in_transaction(&self, conn: &mut crate::owl::Connection) -> Result<String, String> {
         let owner = read_checkpoint_in_connection(
             conn,
             &self.data_source,
@@ -62,20 +62,37 @@ impl ExplicitHistoryDispatch {
             return Err("Recovery dispatch has no matching request ownership".into());
         }
         let mut seen = HashSet::new();
+        let mut keys = Vec::new();
         for iri in &self.raw_iris {
             let raw = inspect_raw_record(conn, iri)?;
-            let expected = (self.request_id.as_str(), self.conversation_key.as_str());
+            let payload: serde_json::Value = serde_json::from_str(
+                raw.raw_payload
+                    .as_deref()
+                    .ok_or("Missing history payload")?,
+            )
+            .map_err(|_| "Invalid history payload")?;
+            let identity = HistoryIdentity::from_envelope(&payload)?;
             if !seen.insert(iri)
                 || raw.data_source_iri.as_deref() != Some(self.data_source.as_str())
                 || raw.raw_source_ref.as_deref() != Some(RECOVERY_RAW_SOURCE)
-                || recovery_identity(raw.raw_payload.as_deref())?
-                    .as_ref()
-                    .map(|(request, conversation)| (request.as_str(), conversation.as_str()))
-                    != Some(expected)
+                || payload["recovery_request_id"] != self.request_id
+                || payload["conversation"]["id"] != self.conversation_key
+                || identity.chat != self.conversation_key
             {
                 return Err("Recovery dispatch contains a RAW outside the correlated page".into());
             }
+            let author = if identity.from_me {
+                "whatsapp-account".into()
+            } else {
+                identity.sender
+            };
+            keys.push((identity.id, author, identity.from_me));
         }
+        // A replacement page can arrive in a different order, but must cover
+        // the same identities. Matching the oldest timestamp alone is unsafe.
+        keys.sort_unstable();
+        let fingerprint =
+            crate::files::sha256_hex(&serde_json::to_vec(&keys).map_err(|e| e.to_string())?);
         let cursor = serde_json::to_string(self).map_err(|error| error.to_string())?;
         advance_checkpoint_in_transaction(
             conn,
@@ -85,7 +102,7 @@ impl ExplicitHistoryDispatch {
             &cursor,
             &self.raw_iris,
         )?;
-        Ok(())
+        Ok(fingerprint)
     }
 
     fn read(
@@ -100,6 +117,11 @@ impl ExplicitHistoryDispatch {
         let parsed: Self = serde_json::from_str(&cursor).map_err(|error| error.to_string())?;
         if parsed.data_source != source || parsed.request_id != request {
             return Err("Recovery dispatch identity does not match its checkpoint".into());
+        }
+        if read_checkpoint_in_connection(conn, source, &request_partition(request))?.as_deref()
+            != Some(parsed.conversation_key.as_str())
+        {
+            return Err("Missing or mismatched recovery request owner".into());
         }
         Ok(Some(parsed))
     }
@@ -122,59 +144,108 @@ fn recovery_identity(payload: Option<&str>) -> Result<Option<(String, String)>, 
         .map(|(request, conversation)| (request.to_string(), conversation.to_string())))
 }
 
-pub(super) async fn pending_explicit_history_dispatches(
+// Recovery starts from a DataSync receipt, never a rawSourceRef prefix alone.
+// A retry of a single item is admissible only inside its original page.
+pub(crate) fn authorized_chat(
+    conn: &crate::owl::Connection,
+    source: &str,
+    iri: &str,
+) -> Result<String, String> {
+    let raw = inspect_raw_record(conn, iri)?;
+    if raw.data_source_iri.as_deref() != Some(source)
+        || raw.raw_source_ref.as_deref() != Some(RECOVERY_RAW_SOURCE)
+    {
+        return Err("History RAW is outside its source".into());
+    }
+    let (request, chat) =
+        recovery_identity(raw.raw_payload.as_deref())?.ok_or("Missing history RAW identity")?;
+    let receipt = ExplicitHistoryDispatch::read(conn, source, &request)?
+        .ok_or("History page is not committed")?;
+    if receipt.conversation_key != chat || !receipt.raw_iris.iter().any(|item| item == iri) {
+        return Err("RAW is not in the authorized history page".into());
+    }
+    Ok(chat)
+}
+
+// Rediscover the committed work even if the process died before the wake-up,
+// or just after the last Message commit. Never generalize to all source RAWs.
+pub(crate) async fn resume_pages(
     executor: &DbExecutor,
     source: &str,
 ) -> Result<Vec<Vec<String>>, String> {
-    let source = source.to_string();
-    executor
+    let ds = source.to_owned();
+    let (chats, pages) = executor
         .read(move |conn| {
-            let mut scopes = BTreeMap::new();
-            let mut pending = BTreeMap::<String, Vec<String>>::new();
-            let candidates = crate::owl::query_by_predicate_literal_value(
-                conn,
-                "foundation:rawSourceRef",
-                RECOVERY_RAW_SOURCE,
-            )
-            .map_err(|error| error.to_string())?;
-            let mut seen = HashSet::new();
-            for row in candidates.triples {
-                if !seen.insert(row.subject.clone()) {
-                    continue;
-                }
-                let raw = inspect_raw_record(conn, &row.subject)?;
-                if raw.data_source_iri.as_deref() != Some(source.as_str())
-                    || raw.transform_status.as_deref() != Some(STATUS_PENDING)
-                {
-                    continue;
-                }
-                let Some((request, conversation)) = recovery_identity(raw.raw_payload.as_deref())?
+            use crate::owl;
+            let mut chats = BTreeSet::new();
+            let mut pages = Vec::new();
+            // Start from committed manifests only. Never scan or parse the source's
+            // entire RAW history or wake an uncommitted or unrelated item.
+            for checkpoint in owl::Class::get_instances(conn, "foundation:DataSyncCheckpoint")
+                .map_err(|e| e.to_string())?
+            {
+                let Some(key) = owl::get_literal_property(
+                    conn,
+                    &checkpoint,
+                    "foundation:checkpointPartitionKey",
+                )
+                .map_err(|e| e.to_string())?
                 else {
                     continue;
                 };
-                if !scopes.contains_key(&request) {
-                    let dispatch = ExplicitHistoryDispatch::read(conn, &source, &request)?;
-                    scopes.insert(
-                        request.clone(),
-                        dispatch.map(|dispatch| {
-                            (
-                                dispatch.conversation_key,
-                                dispatch.raw_iris.into_iter().collect::<HashSet<_>>(),
-                            )
-                        }),
-                    );
+                let Some(request) = key.strip_prefix("whatsapp-recovery-dispatch:") else {
+                    continue;
+                };
+                if crate::data_sync::checkpoint::checkpoint_iri(&ds, &key) != checkpoint {
+                    continue;
                 }
-                if scopes.get(&request).and_then(Option::as_ref).is_some_and(
-                    |(expected, raw_iris)| {
-                        expected == &conversation && raw_iris.contains(&row.subject)
-                    },
-                ) {
-                    pending.entry(request).or_default().push(row.subject);
+                let Some(dispatch) = ExplicitHistoryDispatch::read(conn, &ds, request)? else {
+                    continue;
+                };
+                let mut pending = Vec::new();
+                for iri in dispatch.raw_iris {
+                    if owl::get_iri_property(conn, &iri, "foundation:hasStatus")
+                        .map_err(|e| e.to_string())?
+                        .as_deref()
+                        != Some(STATUS_PENDING)
+                    {
+                        continue;
+                    }
+                    let raw = inspect_raw_record(conn, &iri)?;
+                    if raw.data_source_iri.as_deref() == Some(&ds)
+                        && raw.raw_source_ref.as_deref() == Some(RECOVERY_RAW_SOURCE)
+                        && recovery_identity(raw.raw_payload.as_deref())?.is_some_and(
+                            |(r, chat)| r == request && chat == dispatch.conversation_key,
+                        )
+                    {
+                        pending.push(iri);
+                    }
+                }
+                chats.insert(dispatch.conversation_key);
+                if !pending.is_empty() {
+                    pages.push(pending);
                 }
             }
-            Ok(pending.into_values().collect())
+            Ok((chats, pages))
         })
-        .await
+        .await?;
+    for chat in chats {
+        progress::refresh(executor, source, &chat).await?;
+    }
+    Ok(pages)
+}
+
+pub(crate) async fn finish_page(
+    executor: &DbExecutor,
+    source: &str,
+    first: &str,
+) -> Result<(), String> {
+    let ds = source.to_owned();
+    let iri = first.to_owned();
+    let chat = executor
+        .read(move |conn| authorized_chat(conn, &ds, &iri))
+        .await?;
+    progress::refresh(executor, source, &chat).await
 }
 
 fn selected_conversation(history: &wa::HistorySync) -> Option<wa::Conversation> {
@@ -364,6 +435,11 @@ impl OfficialWhatsAppCapture {
         )
         .await?;
         if committed {
+            // Fault injection before any worker, broadcast, or notification acknowledgement.
+            #[cfg(test)]
+            if self.stop_after_page_commit {
+                return Err("fixture: stopped immediately after DataSync commit".into());
+            }
             self.trigger_selected_raws_after_staging(source, raw_iris)
                 .await;
             if let Some(events) = &self.history_sync_events {
@@ -385,3 +461,6 @@ impl OfficialWhatsAppCapture {
         complete_staged_notifications_for_key(&self.executor, source, key).await
     }
 }
+
+#[cfg(test)]
+mod tests;

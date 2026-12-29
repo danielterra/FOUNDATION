@@ -6051,6 +6051,12 @@ async fn run_explicit_conversation_recovery(
     }).await != Ok(true) {
         return;
     }
+    let Some(account) = client.pn().and_then(normalized_phone_from_pn_jid) else { return };
+    let source = crate::data_sync::source::integrated_library_data_source_iri("whatsapp", &account);
+    if crate::whatsapp_store::repair_history_anchor(executor, source.clone(), conversation_key.clone()).await.is_err() {
+        crate::commands::log_backend("warn", "[whatsapp] history repair requires a verified anchor");
+        return;
+    }
     let Some(mut checkpoint) = (match crate::whatsapp_store::explicit_recovery_checkpoint(
         executor,
         conversation_key.clone(),
@@ -6151,8 +6157,6 @@ async fn run_explicit_conversation_recovery(
         }
     };
     let Some(request_id) = send_request else { return };
-    let Some(account) = client.pn().and_then(normalized_phone_from_pn_jid) else { return };
-    let source = crate::data_sync::source::integrated_library_data_source_iri("whatsapp", &account);
     if let Err(error) = crate::whatsapp_official_ingress::register_explicit_history_request(
         executor, &source, &request_id, &conversation_key,
     ).await {
@@ -9848,21 +9852,15 @@ fn staged_media_message(
                 "live",
             )
         }
-        "whatsapp-history-message" => {
-            let history = &envelope["history_message"];
-            let web = &history["message"];
-            let key = &web["key"];
-            let chat = jid(&key["remote_jid"]);
-            let participant = jid(&key["participant"]);
-            let from_me = key["from_me"].as_bool().unwrap_or(false);
-            let sender = if participant.is_empty() { chat.clone() } else { participant };
+        "whatsapp-history-message" | crate::whatsapp_official_ingress::RECOVERY_RAW_SOURCE => {
+            let identity = crate::whatsapp_official_ingress::HistoryIdentity::from_envelope(&envelope)?;
             (
-                web["message"].clone(),
-                chat,
-                sender,
-                key["id"].as_str().unwrap_or_default().to_string(),
-                from_me,
-                history["push_name"].as_str().map(str::to_string),
+                envelope["history_message"]["message"]["message"].clone(),
+                identity.chat,
+                identity.sender,
+                identity.id,
+                identity.from_me,
+                identity.display,
                 "history",
             )
         }
@@ -9945,6 +9943,27 @@ fn staged_media_message(
 mod staged_media_message_tests {
     use super::staged_media_message;
     use whatsapp_rust::waproto::{protobuf::MessageField, whatsapp as wa};
+
+    #[test]
+    fn history_variants_resolve_media_chat_before_sender() {
+        let mut media = wa::Message::default();
+        media.image_message = MessageField::some(wa::message::ImageMessage::default());
+        let mut envelope = serde_json::json!({
+            "conversation":{"id":"12@g.us"},
+            "history_message":{"message":{"key":{"id":"pic","from_me":false},"participant":"8@s.whatsapp.net","push_name":"Ana","message":media}}
+        });
+        for kind in ["explicit-transform:whatsapp-history-message","whatsapp-history-message"] {
+            let (msg, parts) = staged_media_message(kind, &envelope.to_string()).unwrap();
+            assert_eq!(msg.conversation_key, "12@g.us");
+            assert_eq!(msg.message_key, "pic|8@s.whatsapp.net|false");
+            assert_eq!(msg.sender_name.as_deref(), Some("Ana"));
+            assert_eq!(parts.len(), 1);
+        }
+        assert!(staged_media_message("explicit-transform:other", &envelope.to_string()).is_err());
+        envelope["history_message"]["message"]["key"]["participant"]=serde_json::json!("9@s.whatsapp.net");
+        let (msg, _) = staged_media_message("explicit-transform:whatsapp-history-message", &envelope.to_string()).unwrap();
+        assert_eq!(msg.sender_identity, "9@s.whatsapp.net");
+    }
 
     #[test]
     fn staged_live_protobuf_json_preserves_media_variant_and_identity() {

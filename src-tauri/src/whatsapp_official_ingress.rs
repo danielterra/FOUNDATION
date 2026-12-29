@@ -21,9 +21,8 @@ use crate::{
     owl::DbExecutor,
 };
 
-mod recovery;
-pub(crate) use recovery::{register_explicit_history_request, ExplicitHistoryDispatch};
-use recovery::pending_explicit_history_dispatches;
+pub(crate) mod recovery;
+pub(crate) use recovery::{register_explicit_history_request, ExplicitHistoryDispatch, HistoryIdentity, RECOVERY_RAW_SOURCE};
 
 /// Exercise the upstream builder's real durability probe without connecting.
 #[cfg(feature = "synthetic-harness")]
@@ -55,6 +54,8 @@ pub(crate) struct OfficialWhatsAppCapture {
     authenticated_account: Arc<std::sync::RwLock<Option<String>>>,
     authenticated_data_source: Arc<std::sync::RwLock<Option<(String, String)>>>,
     history_replay_gate: Arc<std::sync::Mutex<HistoryReplayGate>>,
+    #[cfg(test)]
+    stop_after_page_commit: bool,
     #[cfg(feature = "paired-journal-pilot")]
     pending_journal_scope: Option<crate::whatsapp_store::PendingJournalScope>,
 }
@@ -66,6 +67,8 @@ impl OfficialWhatsAppCapture {
             worker_wake,
             app_handle: None,
             history_sync_events: None,
+            #[cfg(test)]
+            stop_after_page_commit: false,
             authenticated_account: Arc::new(std::sync::RwLock::new(None)),
             authenticated_data_source: Arc::new(std::sync::RwLock::new(None)),
             history_replay_gate: Arc::new(std::sync::Mutex::new(HistoryReplayGate::default())),
@@ -98,13 +101,15 @@ impl OfficialWhatsAppCapture {
     }
 
     async fn trigger_selected_raws_after_staging(&self, data_source_iri: &str, raw_iris: Vec<String>) {
-        if let Some(app) = &self.app_handle {
-            crate::ai::functions::data_sync::trigger_transform_automation_for_raws(
-                app,
-                data_source_iri,
-                raw_iris,
-            )
-            .await;
+        // The transaction already owns this work. Do not wait for automation
+        // lookup, another transform, or media before acknowledging capture.
+        if let Some(app) = self.app_handle.clone() {
+            let source = data_source_iri.to_owned();
+            tauri::async_runtime::spawn(async move {
+                crate::ai::functions::data_sync::trigger_transform_automation_for_raws(
+                    &app, &source, raw_iris,
+                ).await;
+            });
         }
     }
 
@@ -163,7 +168,7 @@ impl OfficialWhatsAppCapture {
                         true
                     }
                 };
-                match pending_explicit_history_dispatches(&self.executor, &data_source_iri).await {
+                match recovery::resume_pages(&self.executor, &data_source_iri).await {
                     Ok(pages) => {
                         for page in pages {
                             self.trigger_selected_raws_after_staging(&data_source_iri, page).await;
@@ -1086,7 +1091,7 @@ mod structured_event_tests {
             source_ref: "whatsapp-live".into(),
         }).await.unwrap();
         let reopened = crate::whatsapp_store::synthetic_whatsapp_executor(&path);
-        assert!(super::pending_explicit_history_dispatches(&reopened, &data_source_iri)
+        assert!(super::recovery::resume_pages(&reopened, &data_source_iri)
             .await.unwrap().is_empty());
 
         drop(capture);
@@ -1098,7 +1103,7 @@ mod structured_event_tests {
         let partition_key = "whatsapp-recovery-dispatch:history-request-1";
         let saved_cursor = load_checkpoint(&executor, &data_source_iri, partition_key)
             .await.unwrap().expect("hook persists the exact dispatch before releasing the reservation");
-        let after_restart = super::pending_explicit_history_dispatches(&reopened, &data_source_iri)
+        let after_restart = super::recovery::resume_pages(&reopened, &data_source_iri)
             .await.unwrap();
         assert_eq!(after_restart.len(), 1);
         assert_eq!(after_restart[0].len(), 2);
@@ -1289,7 +1294,7 @@ mod structured_event_tests {
                 .map_err(|error| error.to_string())?;
             Ok(current.as_deref() == Some(crate::core_ontology::status::resolve_active_status(conn)?.as_str()))
         }).await.unwrap());
-        assert_eq!(super::pending_explicit_history_dispatches(&executor, &data_source_iri).await.unwrap(), after_restart);
+        assert_eq!(super::recovery::resume_pages(&executor, &data_source_iri).await.unwrap(), after_restart);
 
         // Ordinary manual peer requests still stage through Data Sync and wake
         // their original subscriber. They never widen the explicit allowlist.
@@ -1302,7 +1307,7 @@ mod structured_event_tests {
         assert_eq!(notice.request_id.as_deref(), Some("fixture-manual-peer"));
         assert!(notice.processed);
         assert_eq!(notice.message_count, 2);
-        assert_eq!(super::pending_explicit_history_dispatches(&executor, &data_source_iri).await.unwrap(), after_restart);
+        assert_eq!(super::recovery::resume_pages(&executor, &data_source_iri).await.unwrap(), after_restart);
 
         // Simulate a committed transform: a restart dispatches only the
         // remaining allowlisted RAW, never one already consumed.
@@ -1312,7 +1317,7 @@ mod structured_event_tests {
             Ok(String::new())
         }).await.unwrap();
         assert_eq!(
-            super::pending_explicit_history_dispatches(&reopened, &data_source_iri).await.unwrap(),
+            super::recovery::resume_pages(&reopened, &data_source_iri).await.unwrap(),
             vec![vec![after_restart[0][1].clone()]],
         );
 

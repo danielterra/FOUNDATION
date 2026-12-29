@@ -8794,6 +8794,90 @@ pub async fn load_recovery_checkpoint(
         .await
 }
 
+/// Reserve a single replacement of a demonstrably lost DataSync page. The
+/// durable import queue preserves every subsequent capture and its cursor.
+pub(crate) async fn repair_history_anchor(
+    executor: &DbExecutor,
+    source: String,
+    key: String,
+) -> Result<(), String> {
+    use crate::whatsapp_official_ingress::recovery::progress;
+    if !progress::repair_needed(executor, &source, &key).await? {
+        return Ok(());
+    }
+    executor
+        .write_with_priority(crate::write_priority::BACKGROUND, move |conn| {
+            crate::owl::with_transaction(conn, |conn| {
+                let iri = stable_iri("WhatsAppConversation", &key);
+                if crate::owl::get_iri_property(conn, &iri, "foundation:hasStatus")
+                    .map_err(|e| e.to_string())?
+                    .as_deref()
+                    != Some(crate::core_ontology::whatsapp::CONVERSATION_RECOVERING_MESSAGES_STATUS)
+                    || crate::owl::get_all_property_values(
+                        conn,
+                        &iri,
+                        "foundation:whatsappConversationKey",
+                    )
+                    .map_err(|e| e.to_string())?
+                        != [key.as_str()]
+                {
+                    return Err(
+                        "History repair requires the selected recovering conversation".into(),
+                    );
+                }
+                let snapshot = crate::owl::current_snapshot_tx(conn).map_err(|e| e.to_string())?;
+                let requests = crate::owl::single_reference_candidates_as_of(
+                    conn,
+                    "foundation:whatsappRecoveryRequestConversation",
+                    &iri,
+                    2,
+                    snapshot,
+                )
+                .map_err(|e| e.to_string())?;
+                if requests.has_more
+                    || requests.has_malformed_possible_match
+                    || !requests.candidates.is_empty()
+                {
+                    return Ok(String::new());
+                }
+                let current =
+                    read_recovery_checkpoint(conn, &iri)?.ok_or("Missing recovery checkpoint")?;
+                if let Some(anchor) = progress::claim_missing_anchor(conn, &source, &key, &current)?
+                {
+                    let individual = crate::owl::Individual::new(iri);
+                    for (property, value) in RECOVERY_CHECKPOINT_PROPERTIES.into_iter().zip([
+                        Object::Literal {
+                            value: anchor.message_id,
+                            datatype: Some("xsd:string".into()),
+                            language: None,
+                        },
+                        Object::Integer(anchor.timestamp_ms),
+                        Object::Boolean(anchor.from_me),
+                        Object::Literal {
+                            value: if current.state
+                                == WhatsAppRecoveryCheckpointState::LegacyRevalidation
+                            {
+                                "legacy_revalidation"
+                            } else {
+                                "confirmed"
+                            }
+                            .into(),
+                            datatype: Some("xsd:string".into()),
+                            language: None,
+                        },
+                    ]) {
+                        individual
+                            .add_property(conn, property, vec![value], ORIGIN)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                Ok(String::new())
+            })
+        })
+        .await
+        .map(|_| ())
+}
+
 /// Resolve an anchor for one explicitly selected conversation. This never
 /// scans or schedules other conversations. Legacy anchors are promoted to the
 /// existing durable revalidation state before they are returned.
@@ -9119,6 +9203,18 @@ pub(crate) async fn confirm_staged_history_page(
                 triples.extend(outgoing);
             }
             crate::owl::retract_raw_triples(conn, &triples, ORIGIN).map_err(|e| e.to_string())?;
+            let mut anchor = anchor;
+            let mut end_type = end_type;
+            if let Some(ref dispatch) = dispatch {
+                if dispatch.request_id != request_id || dispatch.conversation_key != conversation_key {
+                    return Err("History dispatch does not match its reservation".into());
+                }
+                // The page, its import obligation and the capture frontier commit together.
+                if let Some((last, signal)) = dispatch.record_capture(conn, &expected, anchor.as_ref(), end_type)? {
+                    anchor = Some((last.timestamp_ms, last.message_id, last.from_me));
+                    end_type = signal;
+                }
+            }
             if let Some((timestamp_ms, message_id, from_me)) = anchor {
                 let individual = crate::owl::Individual::new(conversation);
                 let values = [
@@ -9131,16 +9227,12 @@ pub(crate) async fn confirm_staged_history_page(
                     individual.add_property(conn, property, vec![value], ORIGIN).map_err(|e| e.to_string())?;
                 }
             }
-            if let Some(dispatch) = dispatch {
-                if dispatch.request_id != request_id || dispatch.conversation_key != conversation_key {
-                    return Err("History dispatch does not match its reservation".into());
-                }
-                // Commit the exact RAW allowlist together with confirmation and the reservation release.
-                dispatch.persist_in_transaction(conn)?;
+            if dispatch.is_some() {
                 let outcome = match end_type {
                     Some(1) => "complete",
                     Some(3) => "no_access",
-                    _ => "more_available",
+                    Some(0) => "more_available",
+                    _ => "unknown_signal",
                 };
                 write_explicit_recovery_outcome(conn, &conversation_key, outcome.into(), end_type, end_type == Some(1))?;
             }

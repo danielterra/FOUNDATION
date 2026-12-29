@@ -1,4 +1,5 @@
 pub(crate) mod whatsapp_titles;
+use crate::whatsapp_official_ingress::recovery as wa_recovery;
 
 use serde_json::Value;
 use tauri::{AppHandle, Manager};
@@ -278,6 +279,7 @@ pub fn datasync_requeue_deferred(conn: &mut Connection, args: &Value) -> ToolRes
         for raw_iri in records {
             let detail = crate::core_ontology::data_sync::inspect_raw_record(conn, &raw_iri)?;
             if detail.data_source_iri.as_deref() != Some(data_source_iri.as_str())
+                || detail.raw_source_ref.as_deref() == Some(wa_recovery::RECOVERY_RAW_SOURCE)
                 || !detail.transform_error.as_deref().is_some_and(|reason| reason.starts_with("deferred_dependency:"))
             {
                 continue;
@@ -553,47 +555,38 @@ pub async fn datasync_retry_transform_tool(args: &Value, app: Option<&AppHandle>
 
     // Two modes: named records (validated one by one, so a bad IRI is reported
     // instead of silently doing nothing) or every Error record of one source.
-    let resolved = if !explicit.is_empty() {
-        executor
-            .read(move |conn| {
-                let mut retryable = Vec::new();
-                let mut skipped = Vec::new();
-                let mut sources: Vec<String> = Vec::new();
-                for iri in explicit {
-                    match crate::core_ontology::data_sync::validate_retryable(conn, &iri) {
-                        Ok(ds) => {
-                            if !sources.contains(&ds) {
-                                sources.push(ds);
-                            }
-                            retryable.push(iri);
-                        }
-                        Err(reason) => {
-                            skipped.push(serde_json::json!({ "iri": iri, "reason": reason }))
-                        }
-                    }
-                }
-                Ok::<_, String>((retryable, skipped, sources))
-            })
-            .await
-    } else {
-        let Some(ds_iri) = ds_arg.clone() else {
-            return ToolResult {
-                success: false,
-                result: None,
-                error: Some("pass raw_record_iris to retry specific records, or data_source_iri to retry every Error record of a source".to_string()),
-                concept: None,
-            };
+    let named = !explicit.is_empty();
+    if !named && ds_arg.is_none() {
+        return ToolResult {
+            success: false,
+            result: None,
+            error: Some("pass raw_record_iris to retry specific records, or data_source_iri to retry every Error record of a source".to_string()),
+            concept: None,
         };
-        executor
-            .read(move |conn| {
-                let retryable =
-                    crate::core_ontology::data_sync::error_records_of_source(conn, &ds_iri)?;
-                Ok::<_, String>((retryable, Vec::new(), vec![ds_iri]))
-            })
-            .await
-    };
-
-    let (retryable, skipped, sources) = match resolved {
+    }
+    let requested_source = ds_arg.clone();
+    let resolved = executor
+        .read(move |conn| {
+            let records = if named {
+                explicit
+            } else {
+                crate::core_ontology::data_sync::error_records_of_source(
+                    conn,
+                    requested_source.as_deref().ok_or("Missing retry source")?,
+                )?
+            };
+            let mut retryable = Vec::new();
+            let mut skipped = Vec::new();
+            for iri in records {
+                match retry_lane(conn, &iri, named, requested_source.as_deref()) {
+                    Ok(route) => retryable.push((iri, route)),
+                    Err(reason) => skipped.push(serde_json::json!({"iri":iri, "reason":reason})),
+                }
+            }
+            Ok::<_, String>((retryable, skipped))
+        })
+        .await;
+    let (retryable, skipped) = match resolved {
         Ok(v) => v,
         Err(e) => {
             return ToolResult {
@@ -607,20 +600,49 @@ pub async fn datasync_retry_transform_tool(args: &Value, app: Option<&AppHandle>
 
     let mut count = 0usize;
     let mut write_failures = 0usize;
-    for raw_iri in retryable {
-        let raw_iri_clone = raw_iri.clone();
+    let mut sources = std::collections::BTreeSet::new();
+    let mut ordinary = std::collections::BTreeSet::new();
+    let mut selected = Vec::new();
+    for (raw, lane) in retryable {
+        let expected = lane.clone();
+        let iri = raw.clone();
+        let requested_source = ds_arg.clone();
         let result = executor
-            .write(move |conn| requeue_raw_for_retry(conn, &raw_iri_clone))
+            .write(move |conn| {
+                crate::owl::with_transaction(conn, |conn| {
+                    if retry_lane(conn, &iri, named, requested_source.as_deref())? != expected {
+                        return Err("RAW changed retry scope".to_owned());
+                    }
+                    requeue_raw_for_retry(conn, &iri)
+                })
+            })
             .await;
-        if result.is_ok() {
-            count += 1;
-        } else {
+        if result.is_err() {
             write_failures += 1;
+            continue;
+        }
+        count += 1;
+        match lane {
+            RetryLane::Ordinary(source) => {
+                sources.insert(source.clone());
+                ordinary.insert(source);
+            }
+            RetryLane::History(source) => {
+                sources.insert(source.clone());
+                selected.push((source, raw));
+            }
         }
     }
-
     let mut triggered = 0usize;
-    for ds_iri in &sources {
+    for (source, iri) in selected {
+        if trigger_transform_automation_for_raws(app, &source, vec![iri])
+            .await
+            .is_some()
+        {
+            triggered += 1;
+        }
+    }
+    for ds_iri in &ordinary {
         if trigger_transform_automation(app, ds_iri).await.is_some() {
             triggered += 1;
         }
@@ -638,6 +660,32 @@ pub async fn datasync_retry_transform_tool(args: &Value, app: Option<&AppHandle>
         error: (write_failures > 0).then(|| "One or more retry writes failed".to_string()),
         concept: None,
     }
+}
+
+// @ac foundation:AcceptanceCriterion_1798319939894
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RetryLane {
+    Ordinary(String),
+    History(String),
+}
+
+pub(crate) fn retry_lane(
+    conn: &Connection,
+    raw: &str,
+    named: bool,
+    expected: Option<&str>,
+) -> Result<RetryLane, String> {
+    let ds = crate::core_ontology::data_sync::validate_retryable(conn, raw)?;
+    let origin = crate::owl::get_literal_property(conn, raw, "foundation:rawSourceRef")
+        .map_err(|e| e.to_string())?;
+    if origin.as_deref() != Some(wa_recovery::RECOVERY_RAW_SOURCE) {
+        return Ok(RetryLane::Ordinary(ds));
+    }
+    if !named || expected.is_some_and(|source| source != ds) {
+        return Err("Explicit history requires its authorized page".into());
+    }
+    wa_recovery::authorized_chat(conn, &ds, raw)?;
+    Ok(RetryLane::History(ds))
 }
 
 fn requeue_raw_for_retry(conn: &mut Connection, raw_iri: &str) -> Result<String, String> {
@@ -695,6 +743,19 @@ async fn trigger_automatic_checked(app: &AppHandle, ds_iri: &str, resuming: bool
     }
     if !trigger_transform(app, ds_iri).await {
         return Err(format!("DataSource {ds_iri}: transform trigger failed"));
+    }
+    if resuming && config.transport_kind == crate::data_sync::source::TRANSPORT_INTEGRATED_LIBRARY {
+        let db = app.state::<crate::owl::DbExecutor>();
+        let source = ds_iri.to_owned();
+        let is_wa = db.read(move |conn| {
+            crate::owl::get_literal_property(conn, &source, "foundation:integratedLibraryProvider")
+                .map(|v| v.as_deref() == Some("whatsapp")).map_err(|e| e.to_string())
+        }).await?;
+        if is_wa {
+            for page in wa_recovery::resume_pages(&db, ds_iri).await? {
+                trigger_transform_automation_for_raws(app, ds_iri, page).await;
+            }
+        }
     }
     Ok(true)
 }
@@ -818,6 +879,10 @@ impl TransformRunGate {
                 false
             }
         }
+    }
+
+    fn live_waiting(&self, source: &str) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).get(source).copied().unwrap_or(false)
     }
 
     fn release(&self, data_source_iri: &str) -> bool {
@@ -965,6 +1030,9 @@ fn trigger_transform_automation_inner<'a>(
                 Err(error) => {
                     crate::commands::log_backend("error", &format!("[datasync] DataSource {source_key}: cannot select eligible RAW records: {error}"));
                     let dirty = active_transforms.release(&source_key);
+                    if dirty && target_raws.is_some() {
+                        let _ = trigger_transform_automation(&app_clone, &source_key).await;
+                    }
                     // Preserve a coalesced arrival; otherwise retry the read failure later.
                     schedule_transform_retry(app_clone.clone(), source_key.clone(), target_raws.clone(), std::time::Duration::from_secs(if dirty { 1 } else { 60 }));
                     return;
@@ -998,10 +1066,18 @@ fn trigger_transform_automation_inner<'a>(
                 }
             }
             if items.is_empty() {
+                if let Some(first) = target_raws.as_ref().and_then(|v| v.first()) {
+                    if wa_recovery::finish_page(&executor, &source_key, first).await.is_err() {
+                        crate::commands::log_backend("warn", "[datasync] history proof deferred");
+                        schedule_datasync_retry(app_clone.clone(), source_key.clone(), std::time::Duration::from_secs(60));
+                    }
+                }
                 if active_transforms.finish_run(&source_key) {
                     if target_raws.is_some() {
                         active_transforms.release(&source_key);
                         let _ = trigger_transform_automation(&app_clone, &source_key).await;
+                        // Keep the selected page's media backoff independent of live work.
+                        schedule_transform_retry(app_clone.clone(), source_key.clone(), target_raws.clone(), std::time::Duration::from_secs(1));
                         return;
                     }
                     attempted.clear();
@@ -1034,14 +1110,23 @@ fn trigger_transform_automation_inner<'a>(
                 return;
             }
             for raw_iri in items {
+                // Yield between items. A later page retry can only consume the same allowlist.
+                if target_raws.is_some() && active_transforms.live_waiting(&source_key) {
+                    active_transforms.release(&source_key);
+                    let _ = trigger_transform_automation(&app_clone, &source_key).await;
+                    schedule_transform_retry(app_clone.clone(), source_key.clone(), target_raws.clone(), std::time::Duration::from_secs(1));
+                    return;
+                }
                 if !attempted.insert(raw_iri.clone()) {
                     continue;
                 }
                 // Revalidate immediately before invoking the per-source-gated worker.
                 let executor = app_clone.state::<crate::owl::DbExecutor>();
                 let candidate = raw_iri.clone();
+                let scoped_history = target_raws.is_some();
                 let expected_source = source_key.clone();
                 let eligible = executor.read(move |conn| {
+                    if scoped_history { wa_recovery::authorized_chat(conn, &expected_source, &candidate)?; }
                     let raw = crate::core_ontology::data_sync::inspect_raw_record(conn, &candidate)?;
                     let next = crate::owl::get_literal_property(conn, &candidate, "foundation:rawNextRetryAt")
                         .map_err(|error| error.to_string())?;
@@ -3390,6 +3475,22 @@ mod sync_run_tests {
     }
 
     #[test]
+    fn scoped_history_yields_only_to_live_work_on_its_source() {
+        let gate = super::TransformRunGate::default();
+        assert!(gate.try_request("wa"));
+        assert!(!gate.try_request("wa"));
+        assert!(gate.request("another"));
+        assert!(!gate.live_waiting("wa"));
+        assert!(!gate.request("wa"));
+        assert!(gate.live_waiting("wa"));
+        assert!(gate.release("wa"));
+        assert!(gate.request("wa"));
+        assert!(!gate.try_request("wa"));
+        assert!(!gate.finish_run("wa"));
+        assert!(gate.try_request("wa"));
+    }
+
+    #[test]
     fn transform_run_gate_coalesces_same_source_and_releases_for_resume() {
         let gate = TransformRunGate::default();
         assert!(gate.request("source-a"));
@@ -5566,3 +5667,18 @@ mod multi_entity_transform_tests {
 #[cfg(test)]
 #[path = "data_sync_imap_pipeline_tests.rs"]
 mod imap_pipeline_tests;
+
+#[cfg(test)]
+pub(crate) fn apply_history_fixture_item(conn: &mut Connection, args: &Value) -> ToolResult {
+    // No AppHandle, connector or transport. Keep the same parser, transaction and identity checks.
+    tool_result(parse_datasync_upsert_entities(args).and_then(|entities| {
+        write_datasync_entities(
+            conn,
+            args["data_source_iri"].as_str().unwrap(),
+            args["raw_record_iri"].as_str().unwrap(),
+            &entities,
+            args["complete_raw"].as_bool().unwrap_or(true),
+        )
+        .and_then(|result| serde_json::from_str(&result).map_err(|e| e.to_string()))
+    }))
+}
