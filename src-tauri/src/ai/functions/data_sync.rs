@@ -1,3 +1,5 @@
+pub(crate) mod whatsapp_titles;
+
 use serde_json::Value;
 use tauri::{AppHandle, Manager};
 
@@ -1804,7 +1806,7 @@ fn write_datasync_entities(
                     }
                 }
             }
-            if catalog_run || guarded_batch {
+            if catalog_run || guarded_batch || whatsapp_titles::group(data_source_iri, entity, &raw).is_some() {
                 let target = crate::core_ontology::data_sync::lookup_sync_record_target(conn, data_source_iri, &entity.external_id)
                     .map_err(|error| if guarded_batch { format!("datasync_identity_conflict: {error}") } else { error })?;
                 if let Some(target) = target {
@@ -1921,8 +1923,14 @@ fn write_datasync_entities(
                 continue;
             }
             if crate::owl::get_iri_property(conn, &planned_iri, "rdf:type").map_err(|error| error.to_string())?.is_none() {
-                let label = entity.properties.get("label").and_then(Value::as_str)
-                    .filter(|value| !value.trim().is_empty()).unwrap_or(&entity.external_id);
+                // A message may reference its group before the normal entity pass.
+                // Never seed that conversation with a technical key or sender name.
+                let label = if whatsapp_titles::group(data_source_iri, entity, &raw).is_some() {
+                    whatsapp_titles::GENERIC
+                } else {
+                    entity.properties.get("label").and_then(Value::as_str)
+                        .filter(|value| !value.trim().is_empty()).unwrap_or(&entity.external_id)
+                };
                 Individual::new(&planned_iri).assert(conn, &entity.class_iri, label, "sync_alt", "data_sync")
                     .map_err(|error| format!("assert planned reference entity: {error}"))?;
                 let status = data_sync_initial_status_iri(conn, &entity.class_iri,
@@ -2045,8 +2053,13 @@ fn write_datasync_entities(
                 continue;
             }
             let preserve_existing = preserve_existing_entities.contains(&(entity.class_iri.clone(), entity.external_id.clone()));
-            let label = entity.properties.get("label").and_then(Value::as_str).filter(|value| !value.trim().is_empty())
-                .unwrap_or(&entity.external_id).to_string();
+            let group = whatsapp_titles::group(data_source_iri, entity, &raw);
+            let label = if group.is_some() {
+                whatsapp_titles::GENERIC.to_string()
+            } else {
+                entity.properties.get("label").and_then(Value::as_str).filter(|value| !value.trim().is_empty())
+                    .unwrap_or(&entity.external_id).to_string()
+            };
             let already_exists = crate::owl::get_iri_property(conn, &entity_iri, "rdf:type")
                 .map_err(|error| error.to_string())?.is_some();
             let skip_older_revision = if already_exists {
@@ -2100,7 +2113,7 @@ fn write_datasync_entities(
                 if !preserve_existing {
                     // An explicit target may be linked without changing its label.
                     // Only update it when the caller supplied a label.
-                    if entity.target_iri.is_none() || entity.properties.get("label").is_some() {
+                    if group.is_none() && (entity.target_iri.is_none() || entity.properties.get("label").is_some()) {
                         Individual::new(&entity_iri).add_property(
                             conn, "rdfs:label", vec![Object::Literal {
                                 value: label, datatype: Some("xsd:string".to_string()), language: None,
@@ -2172,7 +2185,7 @@ fn write_datasync_entities(
                         ).map_err(|error| format!("set property {}: {}", predicate, error))?;
                     }
                 }
-                if entity.replace_properties.iter().any(|property| property == "label" || property == "rdfs:label") {
+                if group.is_none() && entity.replace_properties.iter().any(|property| property == "label" || property == "rdfs:label") {
                     let label_value = entity.properties.get("label").and_then(Value::as_str).unwrap_or(&entity.external_id);
                     Individual::new(&entity_iri)
                         .replace_property_literals(conn, "rdfs:label", vec![Object::Literal {
@@ -2183,9 +2196,12 @@ fn write_datasync_entities(
                         .map_err(|error| format!("replace label: {}", error))?;
                 }
             }
-            crate::core_ontology::data_sync::upsert_sync_record(
+            let record = crate::core_ontology::data_sync::upsert_sync_record(
                 conn, data_source_iri, &sync_namespace, &entity.external_id, &entity_iri,
             ).map_err(|error| format!("upsert_sync_record: {}", error))?;
+            if let Some(chat) = group {
+                whatsapp_titles::apply(conn, &raw, chat, &entity_iri, &record)?;
+            }
             crate::core_ontology::data_sync::set_sync_record_raw_provenance(conn, data_source_iri, &sync_namespace, &entity.external_id, raw_record_iri, true)?;
             entity_iris.push(entity_iri);
         }
@@ -3562,6 +3578,10 @@ mod multi_entity_transform_tests {
                 value: "{\"synthetic\":true}".into(), datatype: Some("xsd:string".into()), language: None,
             }], "fixture")
             .unwrap();
+    }
+
+    mod whatsapp_title_tests {
+        include!("whatsapp_title_tests.rs");
     }
 
     fn add_guard_raw(conn: &mut Connection, source: &str, raw: &str) {

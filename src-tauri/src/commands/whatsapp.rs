@@ -7,6 +7,7 @@ macro_rules! wa_struct {
 }
 
 use crate::owl::DbExecutor;
+use crate::ai::functions::data_sync::whatsapp_titles::{self, Origin as TitleOrigin};
 use crate::whatsapp_store::{
     begin_bootstrap_checkpoint, claim_whatsapp_media_download,
     claim_whatsapp_status_media_download, confirm_bootstrap_checkpoint, enqueue_whatsapp_statuses,
@@ -5849,6 +5850,7 @@ pub struct WhatsAppService {
     raw_transform_running: Arc<AtomicBool>,
     raw_transform_wake: Arc<tokio::sync::Notify>,
     hub_conversation_reads: Arc<HubConversationReads>,
+    title_history_scanned: Arc<Mutex<HashSet<String>>>,
     group_titles_syncing: Arc<AtomicBool>,
     group_titles_sync_requested: Arc<AtomicBool>,
     outgoing_message_jobs: Arc<Mutex<HashSet<String>>>,
@@ -6532,6 +6534,8 @@ fn request_whatsapp_group_title_sync(
             if !client.is_connected() {
                 break;
             }
+            let source = client.pn().and_then(normalized_phone_from_pn_jid).map(|account|
+                crate::data_sync::source::integrated_library_data_source_iri("whatsapp", &account));
             let conversations = match pending_whatsapp_group_titles(&executor).await {
                 Ok(conversations) => conversations,
                 Err(_) => {
@@ -6564,11 +6568,16 @@ fn request_whatsapp_group_title_sync(
                 match client.groups().fetch_metadata_batch(&jids).await {
                     Ok(results) => {
                         for result in results {
-                            let Some((jid, subject)) =
+                            let Some((jid, subject, subject_time)) =
                                 whatsapp_group_title_from_result::<()>(Ok(result))
                             else {
                                 continue;
                             };
+                            if let Some(ds) = &source {
+                                if whatsapp_titles::capture(&executor, ds, &jid, &subject, subject_time, TitleOrigin::Metadata).await.is_err() {
+                                    crate::commands::log_backend("warn", "[whatsapp] DataSync metadata title persistence failed");
+                                }
+                            }
                             match persist_whatsapp_group_title(
                                 &executor,
                                 jid.clone(),
@@ -6613,11 +6622,11 @@ fn request_whatsapp_group_title_sync(
 
 fn whatsapp_group_title_from_result<E>(
     result: Result<whatsapp_rust::GroupMetadataResult, E>,
-) -> Option<(String, String)> {
+) -> Option<(String, String, Option<u64>)> {
     match result.ok()? {
         whatsapp_rust::GroupLookupResult::Found(metadata) => {
             let subject = metadata.subject.as_deref().unwrap_or_default().trim();
-            (!subject.is_empty()).then(|| (metadata.id.to_string(), subject.to_string()))
+            (!subject.is_empty()).then(|| (metadata.id.to_string(), subject.to_string(), metadata.subject_time))
         }
         whatsapp_rust::GroupLookupResult::Truncated { .. }
         | whatsapp_rust::GroupLookupResult::Forbidden(_)
@@ -7185,6 +7194,25 @@ impl WhatsAppService {
         self.transition_with_source(app, executor, state_name, None).await
     }
 
+    fn schedule_title_recovery(&self, executor: DbExecutor, source: String) {
+        let scanned = self.title_history_scanned.clone();
+        tauri::async_runtime::spawn(async move {
+            let scan = scanned.lock().unwrap_or_else(|e| e.into_inner()).insert(source.clone());
+            match whatsapp_titles::recover(&executor, &source, scan).await {
+                Ok((groups, updated, ambiguous)) => crate::commands::log_backend(
+                    "info",
+                    &format!("[whatsapp] DataSync title recovery groups={groups} updated={updated} ambiguous={ambiguous}"),
+                ),
+                Err(_) => {
+                    if scan {
+                        scanned.lock().unwrap_or_else(|e| e.into_inner()).remove(&source);
+                    }
+                    crate::commands::log_backend("warn", "[whatsapp] DataSync title recovery deferred");
+                }
+            }
+        });
+    }
+
     async fn transition_with_source(
         &self,
         app: &AppHandle,
@@ -7226,7 +7254,12 @@ impl WhatsAppService {
         {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             if state.state == state_name && state.lifecycle_id == lifecycle_id {
-                state.connected_data_source = (!published.is_empty()).then_some(published);
+                state.connected_data_source = (!published.is_empty()).then(|| published.clone());
+                // A socket can connect before its account is bound. Schedule
+                // recovery after source publication, including delayed binding.
+                if !published.is_empty() {
+                    self.schedule_title_recovery(executor.clone(), published);
+                }
             }
         }
         let _ = app.emit("whatsapp:status", self.connection_status_snapshot());
@@ -7656,6 +7689,7 @@ impl WhatsAppService {
                         Event::GroupUpdate(update) => {
                             if let whatsapp_rust::wacore::stanza::groups::GroupNotificationAction::Subject {
                                 subject,
+                                subject_time,
                                 ..
                             } = &*update.action
                             {
@@ -7663,7 +7697,14 @@ impl WhatsAppService {
                                 let title = subject.clone();
                                 if group_key.ends_with("@g.us") {
                                     let title_executor = executor.clone();
+                                    let source = authenticated_source.clone();
+                                    let subject_time = *subject_time;
                                     tauri::async_runtime::spawn(async move {
+                                        if let Some(ds) = &source {
+                                            if whatsapp_titles::capture(&title_executor, ds, &group_key, &title, subject_time, TitleOrigin::Subject).await.is_err() {
+                                                crate::commands::log_backend("warn", "[whatsapp] DataSync subject persistence failed");
+                                            }
+                                        }
                                         match persist_whatsapp_group_title(
                                             &title_executor,
                                             group_key.clone(),
@@ -13966,11 +14007,12 @@ mod tests {
         let jid = whatsapp_rust::Jid::from_str("120363000000000000@g.us").expect("valid group jid");
         let mut named = whatsapp_rust::GroupMetadata::new(jid.clone());
         named.subject = Some("Projeto".into());
+        named.subject_time = Some(1700000001);
         assert_eq!(
             whatsapp_group_title_from_result::<()>(Ok(
                 whatsapp_rust::GroupLookupResult::Found(Box::new(named))
             )),
-            Some(("120363000000000000@g.us".into(), "Projeto".into()))
+            Some(("120363000000000000@g.us".into(), "Projeto".into(), Some(1700000001)))
         );
 
         let mut absent = whatsapp_rust::GroupMetadata::new(jid.clone());
