@@ -108,6 +108,7 @@ pub async fn run_conversation_loop(
     let provider = chat_provider(app, executor, agent_config).await?;
 
     let mut memory = super::subconscious::TurnMemory::default();
+    let mut procedure = None;
     let direct = first_turn_ctx.as_ref().is_some_and(|c| c.routed_delegation.is_some() || c.confirmed_delegation.is_some());
     let mut loop_count = 0;
     let mut strip_thinking = false;
@@ -507,6 +508,16 @@ pub async fn run_conversation_loop(
                 }).collect::<Vec<_>>().join(" ");
                 memory.apply(Some((app,cancellation)),executor,conversation_id,agent_config,&message.iri,&text,
                     scoped,direct,&mut request).await;
+                if procedure.is_none() && super::subconscious::should_retrieve(&text, scoped, direct) {
+                    let step = crate::process_automation::procedures::Work::Chat { origin: conversation_id.into() };
+                    let hint = crate::process_automation::procedures::retrieve(
+                        executor, step, &agent_config.agent_iri, &text, request.tools.as_deref().unwrap_or_default(),
+                    ).await;
+                    procedure = Some((message.iri.clone(), hint));
+                }
+                if let Some((id, hint)) = &procedure {
+                    if id == &message.iri { hint.apply(&mut request, agent_config.max_tokens); }
+                }
             }
         }
         if cancellation.is_cancelled(conversation_id) {

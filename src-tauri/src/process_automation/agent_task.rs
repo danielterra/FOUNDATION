@@ -429,7 +429,12 @@ pub async fn execute_agent_task(
         content: MessageContent::ContentBlocks(vec![ContentBlock::Text { text: task_prompt }]),
     }];
 
+    let procedure = super::procedures::retrieve(
+        &executor, super::procedures::Work::Step { node: node_iri.into(), step: step_iri.into() },
+        &agent_iri, &label, &tools,
+    ).await;
     let loop_config = ToolLoopConfig {
+        procedure,
         system: Some(agent_config.system_prompt),
         tools,
         max_iterations: 50,

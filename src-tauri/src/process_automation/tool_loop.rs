@@ -33,6 +33,7 @@ const DEFAULT_TEMPERATURE: f32 = 0.3;
 const DEFAULT_MAX_ITERATIONS: usize = 100;
 
 pub struct ToolLoopConfig {
+    pub(crate) procedure: super::procedures::Advice,
     pub system: Option<String>,
     pub tools: Vec<ToolDefinition>,
     pub max_iterations: usize,
@@ -102,6 +103,7 @@ pub struct PersistConfig {
 impl Default for ToolLoopConfig {
     fn default() -> Self {
         Self {
+            procedure: Default::default(),
             system: None,
             tools: Vec::new(),
             max_iterations: DEFAULT_MAX_ITERATIONS,
@@ -232,7 +234,7 @@ pub async fn run_tool_loop(
             None,
         )
         .await?;
-        let request = GenerateRequest {
+        let mut request = GenerateRequest {
             messages: messages.clone(),
             max_tokens: Some(config.max_tokens),
             temperature: config.temperature,
@@ -252,6 +254,13 @@ pub async fn run_tool_loop(
                 messages.len()
             ),
         );
+        // One snapshot across iterations. Discard optional hints before the
+        // normal compaction watermark, without ever compacting for an example.
+        let watermark = if config.compaction_threshold > 0.0 {
+            ((compaction_budget(&config) as f32 * config.compaction_threshold) as usize)
+                .saturating_add(config.max_tokens as usize)
+        } else { config.context_window as usize };
+        config.procedure.apply(&mut request, watermark.min(config.context_window as usize));
         let response = call_with_empty_retry(provider, request, iteration, &config).await?;
         if let Some((before, after)) = take_compaction_usage(
             &mut pending_compaction_before,
@@ -1166,7 +1175,13 @@ mod tests {
                 );
                 let executor = DbExecutor::new(conn, path);
                 let guard = foundation_core::search::test_helpers::lock_search_index();
-                let before = foundation_core::search::test_helpers::published_view_checks();
+                // Coverage queries use the published view directly, without
+                // calling is_initialized(). Verify the real view under the
+                // writer lock, then require the async tool to return its hit.
+                assert_eq!(
+                    crate::search::search_published("saffron",5).unwrap(),
+                    ["test:published-result"]
+                );
                 let search = FunctionToolCall {
                     name: "search".to_string(),
                     arguments: serde_json::json!({"query": "saffron", "limit": 5}),
@@ -1186,13 +1201,6 @@ mod tests {
                     .await
                 });
 
-                tokio::time::timeout(std::time::Duration::from_secs(15), async {
-                    while foundation_core::search::test_helpers::published_view_checks() == before {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .expect("search did not check for a published view");
                 let result = tokio::time::timeout(std::time::Duration::from_secs(15), reader)
                     .await
                     .expect("search waited for the Tantivy writer lock")

@@ -4,6 +4,7 @@ pub mod code_task;
 mod context;
 pub mod executor;
 pub mod nova_message_task;
+pub(crate) mod procedures;
 pub mod recurrence;
 pub mod request_task;
 pub mod scheduler;

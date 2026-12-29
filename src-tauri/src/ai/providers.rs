@@ -1590,3 +1590,14 @@ fn dispatch_recovery_keeps_provider_call_id_and_original_error() {
         assert!(raw.contains("wrong type") && raw.contains(if i==0 {"correct_once"} else {"stop"}));
     }
 }
+
+// @ac foundation:AcceptanceCriterion_1798558338626
+#[cfg(test)]
+pub(crate) fn procedural_fixture_request(mut request: crate::ai::GenerateRequest, claude: bool) -> String {
+    if claude {
+        serde_json::json!({"system":[request.system.take(), request.blackboard_context.take()],
+            "messages":claude_messages(request.messages)}).to_string()
+    } else {
+        serde_json::to_string(&build_openai_messages(request.system, request.blackboard_context, request.messages)).unwrap()
+    }
+}

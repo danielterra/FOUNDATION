@@ -602,7 +602,12 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
 
     // This specialist has its own model, output reserve and context. Do
     // not inherit either the coordinator's usage or the generic loop default.
+    let procedure = super::procedures::retrieve(
+        &executor, super::procedures::Work::Task { task: task_iri.into() },
+        &agent_iri, &label, &task_mgr_tools,
+    ).await;
     let loop_config = super::tool_loop::ToolLoopConfig {
+        procedure,
         context_window: task_context_window(&agent_config.provider, agent_config.max_input_tokens),
         system: Some(agent_config.system_prompt.clone()),
         tools: task_mgr_tools,
