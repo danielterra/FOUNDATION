@@ -7,7 +7,7 @@ pub(super) fn score_entity_against_tokens(
     triples: &[crate::eavto::Triple],
     tokens: &[String],
     matched_properties: &mut Vec<serde_json::Value>,
-) -> Option<i32> {
+) -> Option<(usize, u64)> {
     let label = triples
         .iter()
         .find(|t| t.predicate == "rdfs:label")
@@ -17,14 +17,16 @@ pub(super) fn score_entity_against_tokens(
 
     let local_part = iri.split(':').last().unwrap_or("").to_lowercase();
 
-    let mut total_score: i32 = 0;
+    let mut coverage = 0;
+    let mut total_score: u64 = 0;
+    let normalized_iri = iri.to_lowercase();
 
     for token in tokens {
         let token_lower = token.to_lowercase();
         let mut token_score: i32 = 0;
         let mut matched_prop: Option<serde_json::Value> = None;
 
-        if iri.to_lowercase() == token_lower || local_part == token_lower {
+        if normalized_iri == token_lower || local_part == token_lower {
             token_score = 100;
         } else if label == token_lower {
             token_score = 50;
@@ -62,15 +64,18 @@ pub(super) fn score_entity_against_tokens(
         }
 
         if token_score == 0 {
-            return None;
+            continue;
         }
-        total_score += token_score;
+        coverage += 1;
+        total_score += token_score as u64;
         if let Some(mp) = matched_prop {
-            matched_properties.push(mp);
+            if !matched_properties.contains(&mp) {
+                matched_properties.push(mp);
+            }
         }
     }
 
-    Some(total_score)
+    (coverage > 0).then_some((coverage, total_score))
 }
 
 pub(super) fn matched_properties_for_tokens(

@@ -381,14 +381,18 @@ fn test_search_things_multi_token_query() {
     let things = response["entities"].as_array().unwrap();
     let iris: Vec<&str> = things.iter().filter_map(|t| t["id"].as_str()).collect();
 
-    assert!(
-        iris.contains(&"foundation:Task_S030"),
-        "Instance matching all tokens should be returned"
-    );
-    assert!(
-        !iris.contains(&"foundation:Task_S031"),
-        "Instance not matching all tokens (AND) should be excluded"
-    );
+    assert_eq!(iris, ["foundation:Task_S030", "foundation:Task_S031"]);
+    assert_eq!(response["total"], 2);
+    individual2.add_property(&mut conn, "foundation:priority", vec![Object::Literal {
+        value: "high".into(), datatype: Some("xsd:string".into()), language: None,
+    }], "test").unwrap();
+    let mut restricted = args.clone();
+    restricted["filters"] = serde_json::json!([{"detail":"foundation:priority","value":"high","operator":"="}]);
+    let filtered = search(&conn, &restricted);
+    assert!(filtered.success, "{:?}", filtered.error);
+    let filtered = filtered.result.unwrap();
+    assert_eq!(filtered["total"], 1);
+    assert_eq!(filtered["entities"][0]["id"], "foundation:Task_S031");
 }
 
 #[test]

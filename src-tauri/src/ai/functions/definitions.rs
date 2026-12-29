@@ -573,12 +573,12 @@ Example — find all active Tasks whose due date is before this Project's deadli
         ToolTemplate {
             name: "search".to_string(),
             array_mode: false,
-            description: "Search classes or individuals. Query terms all match. For an exact property value or IRI, omit operator or use '='. Other operators: '!=', '>=', '<=', '>', '<', 'exists', 'not_exists'. Use describe_class for a known class IRI.".to_string(),
+            description: "Search classes or individuals. Rank by number of distinct terms matched. A partial result has no exact total. For an exact property value or IRI, omit operator or use '='. Other operators: '!=', '>=', '<=', '>', '<', 'exists', 'not_exists'. Use describe_class for a known class IRI.".to_string(),
             parameters: vec![
                 Parameter {
                     name: "query".to_string(),
                     param_type: "string".to_string(),
-                    description: "Search keywords. ALL tokens must match. Use 1-3 important English words. CamelCase is auto-expanded, e.g. 'ErrorHandler' → 'Error Handler'. Prefer space-separated words when possible.".to_string(),
+                    description: "Search keywords. Matches any term, with full coverage first. Filters remain strict. CamelCase is auto-expanded, e.g. 'ErrorHandler' → 'Error Handler'. Prefer space-separated words when possible.".to_string(),
                     required: false,
                     schema: None,
                 },

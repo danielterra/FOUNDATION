@@ -1,5 +1,5 @@
 use super::scoring::{
-    entity_type_matches, matched_properties_for_tokens, score_entity_against_tokens,
+    entity_type_matches, score_entity_against_tokens,
 };
 use super::SearchResult;
 use crate::core_ontology::status::get_entity_status_info;
@@ -123,16 +123,74 @@ fn enrich_with_status(
     }
 }
 
+type Excluded<'a> = Option<&'a std::collections::HashSet<String>>;
+type Facts = std::collections::HashMap<String, Vec<crate::eavto::Triple>>;
+
+// Only retain compact rank keys across batches. The page is materialized
+// after current membership, access restrictions and coverage are verified.
+// @ac foundation:AcceptanceCriterion_1797103014626
+// @ac foundation:AcceptanceCriterion_1797103014656
+// @ac foundation:AcceptanceCriterion_1797103014678
+pub(super) fn rank_page(
+    conn: &Connection,
+    mut ids: Vec<String>,
+    tokens: &[String],
+    kind: Option<&str>,
+    limit: usize,
+    offset: usize,
+    excluded: Excluded<'_>,
+    load: impl Fn(&[String]) -> Result<Facts>,
+) -> Result<(Vec<SearchResult>, usize)> {
+    ids.sort_unstable();
+    ids.dedup();
+    let visible = |chunk: &[String]| {
+        let mut batch = load(chunk)?;
+        if let Some(properties) = excluded {
+            for facts in batch.values_mut() {
+                facts.retain(|t| !properties.contains(&t.predicate));
+            }
+        }
+        Ok::<_, OwlError>(batch)
+    };
+    let mut ranked = Vec::new();
+    for chunk in ids.chunks(64) {
+        let facts = visible(chunk)?;
+        for id in chunk {
+            let Some(rows) = facts.get(id).filter(|x| !x.is_empty()) else { continue };
+            let class = rows.iter().any(|t| t.predicate == "rdf:type" && t.object.as_iri() == Some("owl:Class"));
+            if !entity_type_matches(class.then_some("owl:Class"), kind) { continue; }
+            if let Some(score) = score_entity_against_tokens(id, rows, tokens, &mut vec![]) {
+                ranked.push((std::cmp::Reverse(score), id));
+            }
+        }
+    }
+    ranked.sort_unstable();
+    let total = ranked.len();
+    let page: Vec<_> = ranked.into_iter().skip(offset).take(limit).map(|(_, id)| id.clone()).collect();
+    let mut results = vec![];
+    for chunk in page.chunks(64) {
+        let facts = visible(chunk)?;
+        for id in chunk {
+            let Some(rows) = facts.get(id) else { continue };
+            let mut matched = vec![];
+            score_entity_against_tokens(id, rows, tokens, &mut matched);
+            results.push(enrich_from_triples(conn, id, rows, matched));
+        }
+    }
+    Ok((results, total))
+}
+
 // @ac foundation:AcceptanceCriterion_1797288527255
 pub(super) fn search_structured(
     conn: &Connection,
     tokens: &[String],
-    _entity_type_filter: Option<&str>,
+    entity_type_filter: Option<&str>,
     class_iri: Option<&str>,
     filters: Option<&[(String, String, String)]>,
     include_retracted: bool,
     limit: usize,
     offset: usize,
+    excluded: Excluded<'_>,
 ) -> Result<(Vec<SearchResult>, usize)> {
     use crate::eavto::query;
 
@@ -221,55 +279,16 @@ pub(super) fn search_structured(
         return Ok((results, total));
     }
 
-    let batch = load_batch(&candidate_iris)?;
-
-    let mut scored: Vec<(String, i32)> = Vec::new();
-    for iri in &candidate_iris {
-        let empty = vec![];
-        let triples = batch.get(iri.as_str()).unwrap_or(&empty);
-        let mut matched_props = vec![];
-        if let Some(score) = score_entity_against_tokens(iri, triples, tokens, &mut matched_props) {
-            scored.push((iri.clone(), score));
-        }
-    }
-    scored.sort_by(|a, b| b.1.cmp(&a.1));
-
-    let total = scored.len();
-    let page: Vec<String> = scored
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .map(|(iri, _)| iri)
-        .collect();
-
-    let page_batch = load_batch(&page)?;
-
-    let results: Vec<SearchResult> = page
-        .iter()
-        .map(|iri| {
-            let empty = vec![];
-            let triples = page_batch.get(iri.as_str()).unwrap_or(&empty);
-            let mut matched_props = vec![];
-            score_entity_against_tokens(iri, triples, tokens, &mut matched_props);
-            enrich_from_triples(conn, iri, triples, matched_props)
-        })
-        .collect();
-
-    Ok((results, total))
+    rank_page(conn, candidate_iris, tokens, entity_type_filter, limit, offset, excluded, load_batch)
 }
 
-// @story foundation:UserStory_1774129503369
-// @ac foundation:AcceptanceCriterion_1780759287628
-// @ac foundation:AcceptanceCriterion_1780759287681
-// @ac foundation:AcceptanceCriterion_1780759287716
-// @ac foundation:AcceptanceCriterion_1780759287758
-// @ac foundation:AcceptanceCriterion_1780759287799
 fn search_global_sql_fallback(
     conn: &Connection,
     tokens: &[String],
     entity_type_filter: Option<&str>,
     limit: usize,
     offset: usize,
+    excluded: Excluded<'_>,
 ) -> Result<(Vec<SearchResult>, usize)> {
     use crate::eavto::query;
 
@@ -284,6 +303,12 @@ fn search_global_sql_fallback(
         .filter_map(|r| r.ok())
         .collect();
 
+    if !tokens.is_empty() {
+        return rank_page(conn, all_iris, tokens, entity_type_filter, limit, offset, excluded, |ids| {
+            query::batch_load_triples_for_subjects(conn, ids)
+                .map_err(|e| OwlError::DatabaseError(e.to_string()))
+        });
+    }
     let batch = query::batch_load_triples_for_subjects(conn, &all_iris)
         .map_err(|e| OwlError::DatabaseError(e.to_string()))?;
 
@@ -300,43 +325,9 @@ fn search_global_sql_fallback(
         super::scoring::entity_type_matches(type_iri, entity_type_filter)
     };
 
-    if tokens.is_empty() {
-        let filtered: Vec<String> = all_iris.into_iter().filter(filter_entity_type).collect();
-        let total = filtered.len();
-        let page: Vec<String> = filtered.into_iter().skip(offset).take(limit).collect();
-        let page_batch = query::batch_load_triples_for_subjects(conn, &page)
-            .map_err(|e| OwlError::DatabaseError(e.to_string()))?;
-        let results = page
-            .iter()
-            .map(|iri| {
-                let empty = vec![];
-                let triples = page_batch.get(iri.as_str()).unwrap_or(&empty);
-                enrich_from_triples(conn, iri, triples, vec![])
-            })
-            .collect();
-        return Ok((results, total));
-    }
-
-    let mut scored: Vec<(String, i32)> = all_iris
-        .iter()
-        .filter(|iri| filter_entity_type(iri))
-        .filter_map(|iri| {
-            let empty = vec![];
-            let triples = batch.get(iri.as_str()).unwrap_or(&empty);
-            let mut matched = vec![];
-            super::scoring::score_entity_against_tokens(iri, triples, tokens, &mut matched)
-                .map(|score| (iri.clone(), score))
-        })
-        .collect();
-    scored.sort_by(|a, b| b.1.cmp(&a.1));
-
-    let total = scored.len();
-    let page: Vec<String> = scored
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .map(|(iri, _)| iri)
-        .collect();
+    let filtered: Vec<String> = all_iris.into_iter().filter(filter_entity_type).collect();
+    let total = filtered.len();
+    let page: Vec<String> = filtered.into_iter().skip(offset).take(limit).collect();
     let page_batch = query::batch_load_triples_for_subjects(conn, &page)
         .map_err(|e| OwlError::DatabaseError(e.to_string()))?;
     let results = page
@@ -344,18 +335,10 @@ fn search_global_sql_fallback(
         .map(|iri| {
             let empty = vec![];
             let triples = page_batch.get(iri.as_str()).unwrap_or(&empty);
-            let mut matched = vec![];
-            super::scoring::score_entity_against_tokens(iri, triples, tokens, &mut matched);
-            enrich_from_triples(conn, iri, triples, matched)
+            enrich_from_triples(conn, iri, triples, vec![])
         })
         .collect();
-
     Ok((results, total))
-}
-
-pub(super) fn text_candidate_limit(limit: usize, offset: usize) -> usize {
-    const TANTIVY_FETCH_MULTIPLIER: usize = 20;
-    (offset + limit + 1) * TANTIVY_FETCH_MULTIPLIER
 }
 
 pub(super) fn search_global(
@@ -366,6 +349,7 @@ pub(super) fn search_global(
     limit: usize,
     offset: usize,
     candidates: Option<super::GlobalTextCandidates>,
+    excluded: Excluded<'_>,
 ) -> Result<(Vec<SearchResult>, usize)> {
     use crate::eavto::query;
 
@@ -375,7 +359,7 @@ pub(super) fn search_global(
             prepared.0.is_some()
         });
     if !index_ready {
-        return search_global_sql_fallback(conn, tokens, entity_type_filter, limit, offset);
+        return search_global_sql_fallback(conn, tokens, entity_type_filter, limit, offset, excluded);
     }
 
     if tokens.is_empty() {
@@ -431,61 +415,16 @@ pub(super) fn search_global(
         return Ok((results, total));
     }
 
-    let iris = match candidates {
-        Some(prepared) => prepared.0.unwrap_or_default(),
-        None => crate::search::search(
-            &tokens.join(" "),
-            class_iri,
-            text_candidate_limit(limit, offset),
-        ),
+    let prepared = candidates.unwrap_or_else(|| super::GlobalTextCandidates::load(
+        &tokens.join(" "), class_iri, entity_type_filter == Some("individual")
+    ));
+    let Some(ids) = prepared.0 else {
+        return search_global_sql_fallback(conn, tokens, entity_type_filter, limit, offset, excluded);
     };
-
-    if iris.is_empty() {
-        return Ok((vec![], 0));
-    }
-
-    let batch = query::batch_load_triples_for_subjects(conn, &iris)
-        .map_err(|e| OwlError::DatabaseError(e.to_string()))?;
-
-    let mut filtered: Vec<(&String, i32)> = iris
-        .iter()
-        .filter_map(|iri| {
-            let empty = vec![];
-            let triples = batch.get(iri.as_str()).unwrap_or(&empty);
-            if triples.is_empty() {
-                return None;
-            }
-            let score = score_entity_against_tokens(iri, triples, tokens, &mut Vec::new())?;
-            let type_iri = triples
-                .iter()
-                .find(|t| t.predicate == "rdf:type")
-                .and_then(|t| t.object.as_iri());
-            entity_type_matches(type_iri, entity_type_filter).then_some((iri, score))
-        })
-        .collect();
-    filtered.sort_by(|(left, left_score), (right, right_score)| {
-        right_score.cmp(left_score).then_with(|| left.cmp(right))
-    });
-
-    let total = filtered.len();
-    let page: Vec<&String> = filtered
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .map(|(iri, _)| iri)
-        .collect();
-
-    let results: Vec<SearchResult> = page
-        .iter()
-        .map(|iri| {
-            let empty = vec![];
-            let triples = batch.get(iri.as_str()).unwrap_or(&empty);
-            let matched_props = matched_properties_for_tokens(iri, triples, tokens);
-            enrich_from_triples(conn, iri, triples, matched_props)
-        })
-        .collect();
-
-    Ok((results, total))
+    rank_page(conn, ids, tokens, entity_type_filter, limit, offset, excluded, |ids| {
+        query::batch_load_triples_for_subjects(conn, ids)
+            .map_err(|e| OwlError::DatabaseError(e.to_string()))
+    })
 }
 
 #[cfg(test)]

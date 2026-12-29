@@ -1,56 +1,53 @@
 mod engine;
 mod scoring;
 
-use crate::owl::{icon_iri_to_display, vocabulary, Connection, Object, Result, Thing};
+use crate::owl::{icon_iri_to_display, vocabulary, Connection, Object, Result};
 use engine::{enrich_from_triples, search_global, search_structured};
 
-pub(crate) struct GlobalTextCandidates(Option<Vec<String>>);
+// Keep the same horizon on every page of one published index. Never
+// infer completeness from a multiple of the requested page size.
+const COVERAGE_BUDGET: usize = 2048;
+pub(crate) struct GlobalTextCandidates(Option<Vec<String>>, pub(crate) bool);
+
+impl GlobalTextCandidates {
+    pub(crate) fn load(query: &str, class: Option<&str>, individual: bool) -> Self {
+        match crate::search::coverage_candidates(query, class, individual.then_some(false), COVERAGE_BUDGET) {
+            Some((ids, partial)) => Self(Some(ids), partial),
+            None => Self(None, false),
+        }
+    }
+}
+
+fn distinct(words: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    words.into_iter().filter(|s| !s.is_empty() && seen.insert(s.to_lowercase())).collect()
+}
 
 fn search_tokens(query: &str) -> Vec<String> {
-    query
-        .split_whitespace()
-        .map(|token| token.to_lowercase())
-        .collect()
+    distinct(query.split_whitespace().map(str::to_lowercase))
 }
 
 pub(crate) async fn prepare_global_text_candidates(
-    query: &str,
-    limit: usize,
-    offset: usize,
+    query: &str, _limit: usize, _offset: usize,
 ) -> Option<GlobalTextCandidates> {
-    let tokens = search_tokens(query);
-    if tokens.is_empty() {
-        return None;
-    }
-    tokio::task::spawn_blocking(move || {
-        GlobalTextCandidates(crate::search::search_published(
-            &tokens.join(" "),
-            engine::text_candidate_limit(limit, offset),
-        ))
-    })
-    .await
-    .ok()
+    prepare_typed_candidates(query, None, false).await
 }
 
 pub(crate) async fn prepare_class_text_candidates(
-    query: &str,
-    class_iri: &str,
-    limit: usize,
+    query: &str, class_iri: &str, _limit: usize,
 ) -> Option<GlobalTextCandidates> {
-    let query = query.to_owned();
-    let class_iri = class_iri.to_owned();
-    if query.trim().is_empty() {
-        return None;
-    }
+    prepare_typed_candidates(query, Some(class_iri), false).await
+}
+
+pub(crate) async fn prepare_typed_candidates(
+    query: &str, class: Option<&str>, individual: bool,
+) -> Option<GlobalTextCandidates> {
+    if query.trim().is_empty() { return None; }
+    let text = query.to_owned();
+    let class = class.map(str::to_owned);
     tokio::task::spawn_blocking(move || {
-        GlobalTextCandidates(crate::search::search_published_by_class(
-            &query,
-            Some(&class_iri),
-            engine::text_candidate_limit(limit, 0),
-        ))
-    })
-    .await
-    .ok()
+        GlobalTextCandidates::load(&text, class.as_deref(), individual)
+    }).await.ok()
 }
 
 // @story foundation:UserStory_1776171063823
@@ -79,27 +76,12 @@ pub(crate) fn search_class_candidates(
     };
 
     if let Some(iris) = candidates.0 {
-        let mut results = Vec::new();
-        for chunk in iris.chunks(BATCH_SIZE) {
-            let batch = load(chunk)?;
-            for iri in chunk {
-                let Some(triples) = batch.get(iri) else { continue };
-                if !belongs(triples) || scoring::score_entity_against_tokens(iri, triples, &tokens, &mut Vec::new()).is_none() {
-                    continue;
-                }
-                results.push(enrich_from_triples(conn, iri, triples,
-                    scoring::matched_properties_for_tokens(iri, triples, &tokens)));
-                if results.len() == limit {
-                    break;
-                }
-            }
-            if results.len() == limit {
-                break;
-            }
-        }
-        if !results.is_empty() {
-            return Ok(Some(results));
-        }
+        let (results, _) = engine::rank_page(conn, iris, &tokens, None, limit, 0, None, |chunk| {
+            let mut batch = load(chunk)?;
+            batch.retain(|_, triples| belongs(triples));
+            Ok(batch)
+        })?;
+        if !results.is_empty() { return Ok(Some(results)); }
     }
 
     // A published index can be empty or stale. Check current class members in
@@ -270,7 +252,10 @@ pub(crate) fn search_class_definitions(
         iris.retain(|iri| matches.contains(iri));
     }
 
-    let tokens = class_search_words(query);
+    let tokens = distinct(class_search_words(query));
+    let exact_iri = query.trim().contains(':') && query.split_whitespace().count() == 1;
+    let phrase = tokens.join(" ");
+    let compact = tokens.join("");
     let mut ranked = Vec::new();
     for chunk in iris.chunks(64) {
         let mut triples = query::batch_load_triples_for_subjects(conn, chunk)
@@ -290,19 +275,23 @@ pub(crate) fn search_class_definitions(
             let iri_words = class_search_words(iri);
             let compact_label = label_words.join("");
             let compact_iri = iri_words.join("");
-            if !tokens.iter().all(|token| label_words.iter().chain(iri_words.iter()).any(|word| word.contains(token))
-                || compact_label.contains(token) || compact_iri.contains(token)) {
-                continue;
-            }
-            let rank = if tokens == label_words || tokens == iri_words || tokens.join("") == compact_label
-                || iri.to_lowercase().rsplit(':').next() == Some(tokens.join("").as_str()) { 0 }
-                else if label_words.join(" ").starts_with(&tokens.join(" ")) { 1 } else { 2 };
-            ranked.push((rank, label.len(), label.to_lowercase(), iri.clone()));
+            let direct = exact_iri && iri.eq_ignore_ascii_case(query.trim());
+            if exact_iri && !direct { continue; }
+            let coverage = tokens.iter().filter(|token| {
+                let part = token.as_str();
+                label_words.iter().chain(iri_words.iter()).any(|word| word.contains(part))
+                    || compact_label.contains(part) || compact_iri.contains(part)
+            }).count();
+            if !tokens.is_empty() && coverage == 0 { continue; }
+            let rank = if direct || iri.to_lowercase().rsplit(':').next() == Some(compact.as_str()) { 0 }
+                else if tokens == label_words || tokens == iri_words || compact == compact_label { 1 }
+                else if label_words.join(" ").starts_with(&phrase) { 2 } else { 3 };
+            ranked.push((std::cmp::Reverse(coverage), rank, label.len(), label.to_lowercase(), iri.clone()));
         }
     }
     ranked.sort();
     let total = ranked.len();
-    let page: Vec<String> = ranked.into_iter().skip(offset).take(limit).map(|r| r.3).collect();
+    let page: Vec<String> = ranked.into_iter().skip(offset).take(limit).map(|r| r.4).collect();
     let mut results = Vec::new();
     for chunk in page.chunks(64) {
         let mut facts = query::batch_load_triples_for_subjects(conn, chunk)
@@ -465,6 +454,24 @@ pub(crate) fn search_with_candidates(
     offset: usize,
     candidates: Option<GlobalTextCandidates>,
 ) -> Result<(Vec<SearchResult>, usize)> {
+    search_visible(conn, tokens, entity_type_filter, class_iri, filters, include_retracted,
+        limit, offset, candidates, None)
+}
+
+pub(crate) fn search_visible(
+    conn: &Connection,
+    tokens: &[String],
+    entity_type_filter: Option<&str>,
+    class_iri: Option<&str>,
+    filters: Option<&[(String, String, String)]>,
+    include_retracted: bool,
+    limit: usize,
+    offset: usize,
+    candidates: Option<GlobalTextCandidates>,
+    excluded: Option<&std::collections::HashSet<String>>,
+) -> Result<(Vec<SearchResult>, usize)> {
+    let terms = distinct(tokens.iter().cloned());
+    let tokens = terms.as_slice();
     if filters.is_some_and(|filters| {
         filters
             .iter()
@@ -498,6 +505,7 @@ pub(crate) fn search_with_candidates(
             include_retracted,
             limit,
             offset,
+            excluded,
         )
     } else {
         search_global(
@@ -508,6 +516,7 @@ pub(crate) fn search_with_candidates(
             limit,
             offset,
             candidates,
+            excluded,
         )
     };
     let elapsed = t0.elapsed().as_millis();
@@ -764,19 +773,26 @@ mod class_candidate_tests {
         for query in ["Agente de Software", "agente de software"] {
             for candidates in [vec![], vec!["test:stale".into(), "test:wrong".into()]] {
                 let results = super::search_class_candidates(
-                    &conn, super::GlobalTextCandidates(Some(candidates)), "test:parent", query, 10
+                    &conn, super::GlobalTextCandidates(Some(candidates), false), "test:parent", query, 10
                 ).unwrap().unwrap();
                 assert_eq!(results.len(), 1);
                 assert_eq!(results[0].id, "test:match");
             }
         }
         let results = super::search_class_candidates(
-            &conn, super::GlobalTextCandidates(Some(vec!["test:wrong".into()])),
+            &conn, super::GlobalTextCandidates(Some(vec!["test:wrong".into()]), false),
             "test:parent", "no match", 10
         ).unwrap().unwrap();
-        assert!(results.is_empty());
+        // "match" is the exact local name of the valid member test:match.
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "test:match");
+        let absent = super::search_class_candidates(
+            &conn, super::GlobalTextCandidates(Some(vec!["test:wrong".into()]), false),
+            "test:parent", "missing nonexistent", 10
+        ).unwrap().unwrap();
+        assert!(absent.is_empty());
         let results = super::search_class_candidates(
-            &conn, super::GlobalTextCandidates(Some(vec!["test:match".into()])),
+            &conn, super::GlobalTextCandidates(Some(vec!["test:match".into()]), false),
             "test:parent", "agente de software", 1
         ).unwrap().unwrap();
         assert_eq!(results[0].id, "test:match");
@@ -787,6 +803,85 @@ mod class_candidate_tests {
 mod class_definition_tests {
     use super::search_class_definitions;
     use crate::eavto::{Object, Triple};
+
+    // @ac foundation:AcceptanceCriterion_1797103014579
+    // @ac foundation:AcceptanceCriterion_1798550557787
+    #[test]
+    fn coverage_before_quality_pages_and_unique_properties() {
+        let mut db = crate::eavto::test_helpers::setup_test_db();
+        let lit = |x: &str| Object::Literal { value: x.into(), datatype: None, language: None };
+        let mut facts = vec![];
+        for (id, label, extra) in [
+            ("test:alpha", "alpha", "x"), ("test:a", "unused", "alpha beta gamma"),
+            ("test:b", "unused", "alpha beta"), ("test:d", "alpha", "x"),
+            ("test:c", "alpha", "x"), ("test:none", "unrelated", "z")
+        ] {
+            facts.push(Triple::new(id, "rdf:type", Object::Iri("test:Thing".into())));
+            facts.push(Triple::new(id, "rdfs:label", lit(label)));
+            facts.push(Triple::new(id, "test:summary", lit(extra)));
+        }
+        crate::eavto::store::assert_triples(&mut db, &facts, "test").unwrap();
+        let ids = ["test:d", "test:c", "test:b", "test:a", "test:none", "test:alpha", "test:d"];
+        for query in ["alpha beta gamma", "alpha beta gamma ALPHA alpha"] {
+            let mut found = vec![];
+            for offset in [0, 2, 4] {
+                let candidates = super::GlobalTextCandidates(Some(ids.iter().map(|x| x.to_string()).collect()), false);
+                let (page, total) = super::search_with_candidates(&db, &super::search_tokens(query),
+                    Some("individual"), None, None, false, 2, offset, Some(candidates)).unwrap();
+                assert_eq!(total, 5);
+                if offset == 0 {
+                    assert_eq!(page[0].matched_properties, [serde_json::json!({"detail_iri":"test:summary"})]);
+                }
+                found.extend(page.into_iter().map(|v| v.id));
+            }
+            assert_eq!(found, ["test:a", "test:b", "test:alpha", "test:c", "test:d"]);
+        }
+        let (fallback, total) = super::search_with_candidates(&db, &super::search_tokens("alpha beta gamma"),
+            Some("individual"), None, None, false, 2, 0, Some(super::GlobalTextCandidates(None, false))).unwrap();
+        assert_eq!(total, 5);
+        assert_eq!(fallback[0].id, "test:a");
+        assert_eq!(super::try_iri_direct_lookup(&db, "test:d").unwrap().id, "test:d");
+    }
+
+    #[test]
+    fn partial_agent_page_keeps_public_hits_and_excludes_private_coverage() {
+        use crate::ai::functions::individual::search_with_candidates as run;
+        let mut conn = crate::eavto::test_helpers::setup_test_db();
+        let lit = |s: &str| Object::Literal { value: s.into(), datatype: None, language: None };
+        crate::eavto::store::assert_triples(&mut conn, &[
+            Triple::new("test:a", "rdf:type", Object::Iri("test:Thing".into())),
+            Triple::new("test:a", "rdfs:label", lit("alpha")),
+            Triple::new("test:a", "foundation:credentialValue", lit("gamma")),
+            Triple::new("test:b", "rdf:type", Object::Iri("test:Thing".into())),
+            Triple::new("test:b", "rdfs:label", lit("alpha beta")),
+        ], "test").unwrap();
+        let query = |text, partial| run(&conn, &serde_json::json!({"query":text}), Some(
+            super::GlobalTextCandidates(Some(vec!["test:a".to_owned(), "test:b".to_owned()]), partial)
+        )).result.unwrap();
+        let page = query("alpha beta gamma", true);
+        assert_eq!(page["entities"][0]["id"], "test:b");
+        assert_eq!(page["entities"][1]["id"], "test:a");
+        assert!(page["total"].is_null() && page["partial"] == true);
+        assert!(!page.to_string().contains("credentialValue"));
+        let hidden = query("gamma", false);
+        assert_eq!(hidden["total"], 0);
+        assert_eq!(hidden["partial"], false);
+    }
+
+    #[test]
+    fn fresh_classes_match_any_term_in_distinct_coverage_order() {
+        let mut db = crate::eavto::test_helpers::setup_test_db();
+        let mut facts = vec![];
+        for (id, label) in [("test:Single", "Email"), ("test:Pair", "Email Conversation"),
+            ("test:Triple", "Conversation Email Message"), ("test:Other", "Unrelated")] {
+            facts.push(Triple::new(id, "rdf:type", Object::Iri("owl:Class".into())));
+            facts.push(Triple::new(id, "rdfs:label", Object::Literal { value: label.into(), datatype: None, language: None }));
+        }
+        crate::eavto::store::assert_triples(&mut db, &facts, "test").unwrap();
+        let (hits, total) = search_class_definitions(&db, "Email Conversation Message email", None, None, false, 10, 0).unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), ["test:Triple","test:Pair","test:Single"]);
+    }
 
     #[test]
     fn class_definitions_match_names_labels_and_pages() {
@@ -804,7 +899,7 @@ mod class_definition_tests {
         ], "test").unwrap();
         for query in ["MonthlyBudget", "monthlybudget", "monthly budget", "ORÇAMENTO MENSAL", "test:MonthlyBudget"] {
             let (results, total) = search_class_definitions(&conn, query, None, None, false, 10, 0).unwrap();
-            assert_eq!(total, 1, "{query}");
+            assert_eq!(total, if matches!(query, "MonthlyBudget" | "monthly budget" | "ORÇAMENTO MENSAL") { 2 } else { 1 }, "{query}");
             assert_eq!(results[0].id, "test:MonthlyBudget");
             assert_eq!(results[0].entity_type, "class");
         }

@@ -202,10 +202,8 @@ pub(crate) async fn prepare_search_candidates(
     {
         return None;
     }
-    crate::core_ontology::search::prepare_global_text_candidates(
-        params.query,
-        params.limit,
-        params.offset,
+    crate::core_ontology::search::prepare_typed_candidates(
+        params.query, None, args.get("type").and_then(Value::as_str) == Some("individual"),
     )
     .await
 }
@@ -332,8 +330,9 @@ pub(crate) fn search_with_candidates(
     };
 
     let iri_hit = if !query_str.is_empty() && filters_owned.is_none()
-        && entity_type_filter != Some("class") && class_iri != Some("owl:Class") {
+        && entity_type_filter != Some("class") && class_iri.is_none() && offset == 0 && limit > 0 {
         crate::core_ontology::search::try_iri_direct_lookup(conn, query_str)
+            .filter(|hit| entity_type_filter.is_none_or(|kind| kind == hit.entity_type))
     } else {
         None
     };
@@ -371,7 +370,15 @@ pub(crate) fn search_with_candidates(
         };
     }
 
-    match crate::core_ontology::search::search_with_candidates(
+    let candidates = candidates.or_else(|| {
+        (!tokens.is_empty() && filters_ref.is_none() && !include_retracted &&
+          entity_type_filter != Some("class") && class_iri.is_none()).then(|| {
+            crate::core_ontology::search::GlobalTextCandidates::load(
+                query_str, None, entity_type_filter == Some("individual"))
+        })
+    });
+    let partial = candidates.as_ref().is_some_and(|prepared| prepared.1);
+    match crate::core_ontology::search::search_visible(
         conn,
         &tokens,
         entity_type_filter,
@@ -381,6 +388,7 @@ pub(crate) fn search_with_candidates(
         limit,
         offset,
         candidates,
+        Some(&secret_properties),
     ) {
         Ok((mut results, mut total)) => {
             if let Some(hit) = iri_hit {
@@ -391,29 +399,6 @@ pub(crate) fn search_with_candidates(
                 } else if let Some(pos) = results.iter().position(|r| r.id == hit.id) {
                     let hit = results.remove(pos);
                     results.insert(0, hit);
-                }
-            }
-            if !tokens.is_empty() {
-                let mut secret_matches_removed = false;
-                results.retain(|result| {
-                    let matched_secret_property = result.matched_properties.iter().any(|matched| {
-                        matched
-                            .get("detail_iri")
-                            .and_then(Value::as_str)
-                            .is_some_and(|property| secret_properties.contains(property))
-                    });
-                    if matched_secret_property {
-                        secret_matches_removed = true;
-                        false
-                    } else {
-                        true
-                    }
-                });
-                if secret_matches_removed {
-                    // Search totals can include secret-only matches from the
-                    // full-text index. When redacting any such match, expose
-                    // only the bounded public result count for this page.
-                    total = results.len();
                 }
             }
             let entities: Vec<serde_json::Value> = results
@@ -434,7 +419,8 @@ pub(crate) fn search_with_candidates(
                 success: true,
                 result: Some(serde_json::json!({
                     "entities": entities,
-                    "total": total,
+                    "total": (!partial).then_some(total),
+                    "partial": partial,
                     "limit": limit,
                     "offset": offset,
                 })),
