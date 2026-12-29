@@ -21,6 +21,27 @@
 	let avatarSize = $derived(Math.max(32, Math.min(174, Math.round(stageWidth * .43), Math.round(stageHeight - 24))));
 	let objectives = $derived(getFocusedObjectives(focusState));
 
+	// ChatOverview remounts on navigation. Only the display preference follows the user.
+	const listId = $props.id();
+	const collapseKey = 'foundation.chat.objectivesCollapsed';
+	let collapsed = $state(readCollapsed());
+
+	function readCollapsed() {
+		try {
+			return localStorage.getItem(collapseKey) === 'true';
+		} catch {
+			return false;
+		}
+	}
+
+	function togglePanel() {
+		collapsed = !collapsed;
+		try {
+			localStorage.setItem(collapseKey, String(collapsed));
+		} catch {
+			// Keep the control usable when browser storage is unavailable.
+		}
+	}
 </script>
 
 <!-- @story foundation:UserStory_1798410400966 -->
@@ -50,8 +71,13 @@
 <!-- @ac foundation:AcceptanceCriterion_1798410424377 -->
 {#if objectives.length}
 	<section class="objective-panel hud-corners" aria-label="Objetivos em foco">
-		<h2>Objetivos em foco</h2>
-		<ul class="objective-list">
+		<h2>
+			<button type="button" aria-expanded={!collapsed} aria-controls={listId} onclick={togglePanel}>
+				Objetivos em foco ({objectives.length})
+				<span class="material-symbols-outlined" aria-hidden="true">{collapsed ? 'expand_more' : 'expand_less'}</span>
+			</button>
+		</h2>
+		<ul class="objective-list" id={listId} hidden={collapsed}>
 			{#each objectives as objective (objective.id)}
 				<li>
 					<strong>{objective.title}</strong>
@@ -154,13 +180,13 @@
 		flex: 0 0 auto;
 		position: relative;
 		margin: 15px 16px 3px;
-		padding: 11px 12px 12px;
+		padding: var(--space-1) var(--space-3);
 		min-width: 0;
 		background: #101b20;
 	}
 
 	h2 {
-		margin: 0 0 8px;
+		margin: 0;
 		color: #88cec9;
 		font-size: 10px;
 		font-weight: 600;
@@ -168,10 +194,29 @@
 		text-transform: uppercase;
 	}
 
+	h2 button {
+		width: 100%;
+		min-height: var(--space-5);
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--spacing-inline-related);
+		background: transparent;
+		font: inherit;
+		color: inherit;
+		letter-spacing: inherit;
+		text-transform: inherit;
+		text-align: start;
+	}
+	h2 button:hover { color: var(--color-interactive); }
+	h2 button:focus-visible { outline: 2px solid var(--color-selection); }
+	h2 button span { font-size: var(--space-4); }
+	.objective-list[hidden] { display: none; }
+
 	.objective-list {
 		display: grid;
 		gap: 6px;
-		margin: 0;
+		margin: var(--space-1) 0 var(--space-2);
 		padding: 0;
 		max-height: min(128px, 24cqh);
 		overflow-y: auto;
@@ -214,8 +259,7 @@
 	}
 	@container nova-chat (max-height: 420px) {
 		.avatar-stage { height: 56px; }
-		.objective-panel { padding-block: 7px; }
-		.objective-list { max-height: min(78px, 21cqh); }
+		.objective-list { margin-block-end: 0; max-height: min(78px, 21cqh); }
 		li { padding-block: 5px; }
 	}
 	@container nova-chat (max-width: 400px) {
