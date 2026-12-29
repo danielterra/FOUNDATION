@@ -564,6 +564,11 @@ pub(crate) fn fixture() -> Connection {
     crate::owl::cardinality::add_class_min_cardinality(
         &mut conn, "foundation:Objective", "foundation:hasStatus", 1, "test",
     ).unwrap();
+    for property in ["foundation:assignee", "foundation:hasStatus"] {
+        crate::owl::cardinality::add_class_min_cardinality(
+            &mut conn, "foundation:Task", property, 1, "test",
+        ).unwrap();
+    }
     let mut state = focus::FocusState::default();
     state.objectives.push(focus::FocusObjective {
         id: "test:objective".into(),
@@ -1142,4 +1147,6 @@ mod explicit_objective_tests {
         assert_eq!(saved.links["test:user"], ["test:b"]);
         assert_eq!(saved.delegation_requests.len(), 1);
     }
+
+    include!("delegation/task_schema_tests.rs");
 }
