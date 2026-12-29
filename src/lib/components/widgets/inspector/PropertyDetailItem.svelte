@@ -47,8 +47,6 @@
   const isGlobalEditable = $derived(
     !isClass && editMode && onDraftChange && onSave &&
     !detailGroup.isObjectProperty && !detailGroup.isCalculated &&
-    // Connection state is maintained by DataSync, even when the property has no formula.
-    detailGroup.property !== 'foundation:isConnected' &&
     !detailGroup.sourceClassIri && !detailGroup.isQueryProperty &&
     (isMultipleLiteralEntry || detailGroup.isEmpty || detailGroup.values.length === 1) &&
     (isTextEditable(detailGroup.datatype) || detailGroup.datatype === 'xsd:anyURI' || detailGroup.datatype === 'xsd:boolean' || isDateType(detailGroup.datatype) || isNumericType(detailGroup.datatype) || isRruleType(detailGroup.datatype) || isQueryConfigProperty(detailGroup.property))
