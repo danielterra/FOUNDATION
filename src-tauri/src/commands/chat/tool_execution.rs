@@ -207,8 +207,7 @@ pub(super) async fn execute_tools_from_message(
                 continue;
             }
             if name == "ask_question" {
-                if !super::structured_question::valid(input) {
-                    let error = super::structured_question::INVALID_QUESTION;
+                if let Err(error) = super::structured_question::validate(input) {
                     trace_steps.push(make_step(0, name, input, error, true, 0));
                     tool_results.push(ContentBlock::ToolResult {
                         tool_use_id: id.clone(),

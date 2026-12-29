@@ -140,7 +140,7 @@ pub fn build_conversation_tools() -> Vec<ToolDefinition> {
                 "options": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "List of options. Required for 'single' and 'multi'. Omit for 'text'."
+                    "description": "Use null for 'text'. For 'single' or 'multi', provide a nonempty array of distinct nonblank strings."
                 }
             },
             "required": ["question", "type"]
