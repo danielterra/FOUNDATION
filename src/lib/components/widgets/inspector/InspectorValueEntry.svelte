@@ -22,11 +22,11 @@
     onvaluechange: (value: string | string[]) => void;
   } = $props();
 
-  let inputState = $state<{ value: string | string[] }>({ value: '' });
-  $effect(() => {
-    inputState.value = cardinality === 'multiple'
+  // JsonUIProvider snapshots the initial value when mounted, before effects run.
+  const inputState = $derived({
+    value: cardinality === 'multiple'
       ? (Array.isArray(value) ? [...value] : [String(value)])
-      : (Array.isArray(value) ? value[0] ?? '' : String(value));
+      : (Array.isArray(value) ? value[0] ?? '' : String(value)),
   });
 
   const specResult = $derived(validateSemanticSpec({

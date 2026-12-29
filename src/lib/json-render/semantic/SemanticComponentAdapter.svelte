@@ -22,6 +22,7 @@
   import { createVisibleMemberObserver } from './visibleMemberObserver';
   import { isTranscriptionAtBottom, resolveIncomingTranscriptionScrollTop } from './transcriptionScroll.js';
   import ArchitectureRelationshipBinding from '#lib/components/widgets/ArchitectureRelationshipBinding.svelte';
+  import BooleanSwitch from './BooleanSwitch.svelte';
   import RecordsPresentation from './RecordsPresentation.svelte';
   import { legacyWhatsAppPlaceholderMediaType, transcriptionAvatarInitials, transcriptionExtractionStatusMessage, transcriptionFileReady, transcriptionIngestionPresentation, transcriptionIsStatus, transcriptionScopeLabel, transcriptionCountLabel, transcriptionMediaPresentation, transcriptionMediaStatusMessage, transcriptionPayloadHasMedia, transcriptionPayloadPresentation } from './transcriptionPresentation';
 
@@ -680,6 +681,12 @@
           {#each valuePage.items as item, index (`${item.value}:${index}`)}
             {#if item.isObjectProperty && item.valueEntityKind}
               <OntologyEntityReferenceChip kind={item.valueEntityKind} label={item.valueLabel ?? item.value} icon={item.valueIcon} entityIri={item.value} onopen={(iri) => entityBindingContext?.openEntity(iri)} />
+            {:else if !item.isObjectProperty && (props.valueType === 'boolean' || item.datatype === 'xsd:boolean')}
+              <BooleanSwitch
+                label={valuePage.items.length > 1 ? `${props.label}, valor ${index + 1}` : String(props.label)}
+                value={item.value}
+                invalid={props.valid === false}
+              />
             {:else}
               <output class="read-only-value">{@render boundText(item)}{#if props.unit}<span>{props.unit}</span>{/if}</output>
             {/if}
@@ -690,6 +697,19 @@
       {:else}
         <p class="supporting-text">Sem valor registrado.</p>
       {/if}
+    {:else if props.valueType === 'boolean' && (props.editable === false || ontologyBindings.value)}
+      <div class="bound-value-list">
+        {#each props.cardinality === 'multiple' ? values : [value] as item, index}
+          <BooleanSwitch
+            label={props.cardinality === 'multiple' ? `${props.label}, valor ${index + 1}` : String(props.label)}
+            value={item}
+            invalid={props.valid === false}
+          />
+        {:else}
+          <span class="supporting-text">Sem valor registrado.</span>
+        {/each}
+        {#if props.unit}<span class="unit-label">{props.unit}</span>{/if}
+      </div>
     {:else if props.editable === false}
       <output class="read-only-value">
         {#if props.valueType === 'date' || props.valueType === 'date_time'}
@@ -714,10 +734,13 @@
                 oninput={(event) => updateMultipleValue(index, event.currentTarget.value)}
               ></textarea>
             {:else if props.valueType === 'boolean'}
-              <select class="semantic-input" aria-label={`${props.label}, valor ${index + 1}`} value={item} onchange={(event) => updateMultipleValue(index, event.currentTarget.value)}>
-                <option value="true">Sim</option>
-                <option value="false">Não</option>
-              </select>
+              <BooleanSwitch
+                label={`${props.label}, valor ${index + 1}`}
+                value={item}
+                invalid={props.valid === false}
+                describedBy={props.description ? semanticDomIds.valueDescription : undefined}
+                onChange={(next) => updateMultipleValue(index, next)}
+              />
             {:else}
               <input
                 class="semantic-input"
@@ -758,18 +781,14 @@
         oncancel={() => {}}
       />
     {:else if props.valueType === 'boolean'}
-      <select
+      <BooleanSwitch
         id={semanticDomIds.value}
-        class="semantic-input"
-        value={value}
-        aria-labelledby={semanticDomIds.valueLabel}
-        aria-describedby={props.description ? semanticDomIds.valueDescription : undefined}
-        aria-invalid={props.valid === false}
-        oninput={(event) => { value = event.currentTarget.value; valueBinding.current = value; emitEvent('change', event); }}
-      >
-        <option value="true">Sim</option>
-        <option value="false">Não</option>
-      </select>
+        label={String(props.label)}
+        {value}
+        describedBy={props.description ? semanticDomIds.valueDescription : undefined}
+        invalid={props.valid === false}
+        onChange={(next, event) => { value = next; valueBinding.current = value; emitEvent('change', event); }}
+      />
     {:else if props.valueType === 'markdown' || props.valueType === 'html'}
       <textarea
         id={semanticDomIds.value}

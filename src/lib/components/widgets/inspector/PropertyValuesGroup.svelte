@@ -5,6 +5,7 @@
   import { Button } from '#lib/components/ui/button';
   import MarkdownValue from './MarkdownValue.svelte';
   import SafeHtmlFrame from './SafeHtmlFrame.svelte';
+  import BooleanSwitch from '#lib/json-render/semantic/BooleanSwitch.svelte';
   import PropertyEditForm from './PropertyEditForm.svelte';
   import RecurrenceEditor from './RecurrenceEditor.svelte';
   import { Input } from '#lib/components/ui/input';
@@ -28,6 +29,7 @@
     openEntityInspector,
   } = $props();
 
+  const fieldLabel = $derived(detailGroup.propertyLabel || detailGroup.property);
   let dateInputRef = $state(null);
   let numericInputRef = $state(null);
 
@@ -306,7 +308,14 @@
         class:calculated={detailGroup.isCalculated}
         class:markdown-value={val.datatype === 'foundation:markdown' && editingKey !== editKey(detailGroup.property, idx) && (val.value ?? '').length <= 50_000}
       >
-        {#if val.presentation === 'code'}
+        {#if (val.datatype ?? detailGroup.datatype) === 'xsd:boolean'}
+          {#if !val.formulaError && detailGroup.calculationState !== 'awaiting_input'}
+            <BooleanSwitch
+              label={detailGroup.values.length + extraValues.length > 1 ? `${fieldLabel}, valor ${idx + 1}` : fieldLabel}
+              value={val.value}
+            />
+          {/if}
+        {:else if val.presentation === 'code'}
           {#if editingKey === editKey(detailGroup.property, idx)}
             <PropertyEditForm
               propertyIri={detailGroup.property}
