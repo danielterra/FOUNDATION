@@ -2387,30 +2387,73 @@ mod property_page_tests {
         }
     }
 
+    // @ac foundation:AcceptanceCriterion_1798508675442
     #[test]
-    fn describe_individual_openai_strict_schema_requires_nullable_initial_and_continuation_fields()
-    {
-        let tool = crate::commands::chat::loop_tools::build_conversation_tools()
-            .into_iter()
-            .find(|tool| tool.name == "describe_individual")
-            .unwrap();
-        let schema = tool.input_schema;
-
-        for name in [
-            "iris",
-            "individual_iri",
-            "property_iri",
-            "snapshot_tx",
-            "cursor",
-        ] {
-            assert!(schema["required"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|required| required == name));
-            let types = schema["properties"][name]["type"].as_array().unwrap();
-            assert!(types.iter().any(|value| value == "null"), "{name}");
+    fn agent_description_has_only_required_iris_and_reason_without_changing_mcp() {
+        use crate::ai::functions::get_available_tools;
+        let tools = crate::commands::chat::loop_tools::build_conversation_tools();
+        let schema = |name: &str| &tools.iter().find(|t| t.name == name).unwrap().input_schema;
+        let initial = schema("describe_individual");
+        assert_eq!(initial["properties"].as_object().unwrap().len(), 2);
+        for key in ["iris","reason"] {
+            assert!(initial["required"].as_array().unwrap().iter().any(|v| v == key));
         }
+        assert_eq!(initial["properties"]["iris"]["type"], "array");
+        let external = get_available_tools().into_iter().find(|t| t.name == "describe_individual").unwrap();
+        for key in ["iris","individual_iri","property_iri","snapshot_tx","cursor"] {
+            assert!(external.parameters.iter().any(|p| p.name == key && !p.required));
+        }
+        let page = schema("read_property_page");
+        assert!(page["properties"]["cursor"]["type"].as_array().unwrap().iter().any(|v| v == "null"));
+        assert_eq!(page["properties"]["cursor"]["properties"]["snapshot_tx"]["type"], "integer");
+    }
+
+    // @ac foundation:AcceptanceCriterion_1798508675475
+    #[test]
+    fn agent_pages_hold_the_original_snapshot_and_require_both_permissions() {
+        use crate::ai::functions::{execute_agent_read, ToolCall};
+        use serde_json::json;
+        let mut conn = setup_test_db();
+        let wanted: Vec<_> = (0..12).map(|i| format!("value-{i:02}")).collect();
+        seed_values(&mut conn, &wanted);
+        let call = |name: &str, arguments| ToolCall { name: name.into(), arguments };
+        let read = |conn: &Connection, args, grant| execute_agent_read(
+            conn, &call("read_property_page", args), grant);
+        assert!(!execute_agent_read(&conn, &call("describe_individual",json!({})), true).success);
+        let first = execute_agent_read(&conn,&call("describe_individual",json!({"iris":[SUBJECT]})),true);
+        let mut page = first_property(&first);
+        let snap = page["pagination"]["snapshot_tx"].clone();
+        let args = |p: &Value| json!({"individual_iri":SUBJECT, "property_iri":PROPERTY,
+            "cursor":p["pagination"]["cursor"], "page":null, "page_size":null, "value_index":null});
+        assert!(!read(&conn,args(&page),false).success);
+        let mut bad = args(&page);
+        bad["property_iri"] = json!("test:wrong");
+        assert!(!read(&conn,bad,true).success);
+        let mut bad = args(&page);
+        bad["cursor"] = json!({});
+        assert!(!read(&conn,bad,true).success);
+        let mut bad = args(&page);
+        bad["page"] = json!(2);
+        assert!(!read(&conn,bad,true).success);
+        seed_values(&mut conn, &["value-05-added".into()]);
+        let mut actual = Vec::new();
+        for n in [5,5,2] {
+            assert_eq!(page["pagination"]["snapshot_tx"],snap);
+            let items = page["values"].as_array().unwrap();
+            assert_eq!(items.len(),n);
+            actual.extend(items.iter().map(|v|v["value"].as_str().unwrap().to_owned()));
+            if page["pagination"]["has_more"] == false { break; }
+            page = read(&conn,args(&page),true).result.unwrap();
+        }
+        assert_eq!(actual, wanted);
+        assert_eq!(page["pagination"]["has_more"],false);
+        store::assert_triples(&mut conn, &[Triple::new(SUBJECT, "test:long", Object::Literal {
+            value: format!("{}fim", "á".repeat(2000)), datatype:Some("xsd:string".into()), language:None,
+        })], "test").unwrap();
+        let text = read(&conn,json!({"individual_iri":SUBJECT, "property_iri":"test:long",
+            "cursor":null, "page":2, "page_size":2000}),false);
+        assert!(text.success,"{:?}",text.error);
+        assert_eq!(text.result.unwrap()["value"],"fim");
     }
 
     #[test]

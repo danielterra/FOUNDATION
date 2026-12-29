@@ -305,3 +305,21 @@ fn local_provider_real_tool_roundtrip() {
         assert!(open_exact, "Unrestricted Foundation IRI was not preserved");
     });
 }
+
+// @ac foundation:AcceptanceCriterion_1798508675442
+#[test]
+fn agent_pages_preserve_the_native_and_splash_tool_contract() {
+    let tools = crate::commands::chat::loop_tools::build_conversation_tools();
+    let native = tools.iter().filter(|t| matches!(t.name.as_str(),"describe_individual"|"read_property_page"))
+        .map(|t| Tool::new(&t.name, &t.description, t.input_schema.clone())).collect::<Vec<_>>();
+    assert_eq!(native.len(), 2);
+    for wire in [json!(native), wire_tools(&native)] {
+        let schema = |name: &str| &wire.as_array().unwrap().iter().find(|t|
+            t["function"]["name"] == name).unwrap()["function"]["parameters"];
+        let first = schema("describe_individual");
+        assert_eq!(first["properties"].as_object().unwrap().len(), 2);
+        assert_eq!(first["properties"]["iris"]["items"]["type"],"string");
+        assert_eq!(first["properties"]["reason"]["type"],"string");
+        assert_eq!(schema("read_property_page")["properties"]["cursor"]["properties"]["snapshot_tx"]["type"],"integer");
+    }
+}

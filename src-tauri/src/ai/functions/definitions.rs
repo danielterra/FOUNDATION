@@ -3,8 +3,20 @@ use super::{Parameter, ToolTemplate};
 pub(crate) const ASSERT_STATUS_EXAMPLE: &str = r#"{"operations":[{"class_iri":"foundation:Objective","label":"Plan QA","properties":[{"property_iri":"foundation:hasStatus","values":["foundation:Pending"]}]}]}"#;
 
 pub fn get_tool_definitions() -> Vec<crate::ai::providers::ToolDefinition> {
-    get_available_tools()
-        .into_iter()
+    // @ac foundation:AcceptanceCriterion_1798508675442
+    // External MCP still publishes get_available_tools() unmodified. Agent
+    // schemas cannot require two mutually exclusive shapes in a single call.
+    let mut tools = get_available_tools();
+    let initial = tools.iter_mut().find(|t| t.name == "describe_individual").unwrap();
+    let mut cursor = initial.parameters.iter().find(|p| p.name == "cursor").unwrap().clone();
+    initial.description = "Get individuals by full IRIs. For a list with pagination.has_more, use read_property_page with its pagination.cursor.".into();
+    initial.parameters.retain(|p| p.name == "iris");
+    initial.parameters[0].required = true;
+    let page = tools.iter_mut().find(|t| t.name == "read_property_page").unwrap();
+    page.description = "For a list, copy pagination.cursor unchanged with the individual and property IRIs. For long text, omit cursor and use page, page_size and value_index.".into();
+    cursor.description = "Only for the next five values of a list. Copy the entire cursor from the same property. For text use null.".into();
+    page.parameters.push(cursor);
+    tools.into_iter()
         .map(|f| f.to_tool_definition())
         .collect()
 }

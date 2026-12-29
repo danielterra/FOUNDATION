@@ -201,6 +201,42 @@ fn latest_non_receipt(
     }
 }
 
+// @ac foundation:AcceptanceCriterion_1798508734202
+// Startup recovery is for interrupted exchanges. A failure/Stop is a
+// terminal event even when the final persisted block is a tool result.
+// The conversation queue serializes turns. Match both interval bounds
+// so neither an older failure nor a later turn can mask an interruption.
+pub(super) fn terminal_trace_covers(
+    conn: &Connection, conversation: &str, message_ms: i64,
+) -> Result<bool, String> {
+    let mut stmt = conn.prepare(
+        "SELECT started.object_value, ended.object_value
+         FROM triples_current link
+         JOIN triples_current reason ON reason.subject = link.subject
+           AND reason.predicate = 'foundation:traceTerminationReason'
+           AND reason.object_value IN ('error', 'cancelled')
+         JOIN triples_current kind ON kind.subject = link.subject
+           AND kind.predicate = 'rdf:type' AND kind.object = 'foundation:AgentTrace'
+         JOIN triples_current started ON started.subject = link.subject
+           AND started.predicate = 'foundation:hasStartTime'
+         JOIN triples_current ended ON ended.subject = link.subject
+           AND ended.predicate = 'foundation:hasEndTime'
+         WHERE link.predicate = 'foundation:partOfConversation' AND link.object = ?1"
+    ).map_err(|e| e.to_string())?;
+    let mut rows = stmt.query([conversation]).map_err(|e| e.to_string())?;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let time = |i: usize| row.get::<_, String>(i).ok()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+            .map(|dt| dt.timestamp_millis());
+        if let (Some(start), Some(end)) = (time(0), time(1)) {
+            if (start..=end).contains(&message_ms) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn latest_human_message(conn: &Connection, conversation: &str) -> Result<Option<String>, String> {
     use rusqlite::OptionalExtension;
     let focus = super::focus::load(conn, conversation)?;
@@ -613,6 +649,29 @@ mod tests {
             "test",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn recovery_ignores_only_terminated_exchanges_in_the_same_conversation() {
+        let mut conn = setup_test_db();
+        let ms = 1_800_000_000_000i64;
+        let iso = |delta| chrono::DateTime::from_timestamp_millis(ms+delta).unwrap().to_rfc3339();
+        assert!(!terminal_trace_covers(&conn, "test:c", ms).unwrap());
+        for (id, reason, delta) in [("test:err","error",0), ("test:stop","cancelled",10)] {
+            crate::owl::assert_raw_triples_with_tx(&mut conn, &[
+                Triple::new(id, "rdf:type", Object::Iri("foundation:AgentTrace".into())),
+                Triple::new(id, "foundation:partOfConversation", Object::Iri("test:c".into())),
+                Triple::new(id, "foundation:hasStartTime", Object::DateTime(iso(delta - 1))),
+                Triple::new(id, "foundation:hasEndTime", Object::DateTime(iso(delta + 1))),
+                Triple::new(id, "foundation:traceTerminationReason", Object::Literal {
+                    value: reason.into(), datatype: Some("xsd:string".into()), language: None,
+                }),
+            ], "test").unwrap();
+            assert!(terminal_trace_covers(&conn, "test:c", ms+delta).unwrap());
+            assert!(!terminal_trace_covers(&conn, "test:other", ms+delta).unwrap());
+            assert!(!terminal_trace_covers(&conn, "test:c", ms+delta+2).unwrap());
+            assert!(!terminal_trace_covers(&conn, "test:c", ms+delta-2).unwrap());
+        }
     }
 
     fn replay_fixture() -> rusqlite::Connection {

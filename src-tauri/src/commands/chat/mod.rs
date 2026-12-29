@@ -1286,6 +1286,17 @@ pub async fn chat__recover_pending_tools(
         ),
     );
 
+    // @ac foundation:AcceptanceCriterion_1798508734202
+    // Manual retry is a separate path. Reopening must not submit a terminal
+    // turn a second time simply because its last block is a tool result.
+    let trace_conv = conv_id.clone();
+    if executor.read(move |conn| {
+        recovery::terminal_trace_covers(conn, &trace_conv, last_msg_timestamp)
+    }).await? {
+        super::log_backend("info", "[RECOVERY] Terminal exchange. Awaiting an explicit retry.");
+        return Ok(0);
+    }
+
     let conv_id_for_validation = conv_id.clone();
     let is_active = executor
         .read(move |conn| {

@@ -1,5 +1,7 @@
+#[cfg(test)]
+use crate::ai::functions::execute_read_only_tool;
 use crate::ai::functions::{
-    execute_read_only_tool, execute_tool as execute_fn, is_async_tool, is_read_only_tool,
+    execute_tool as execute_fn, is_async_tool, is_read_only_tool,
     ToolCall as FunctionToolCall,
 };
 use crate::ai::providers::{ContentBlock, MessageContent, ToolDefinition};
@@ -468,11 +470,12 @@ pub async fn run_tool_loop(
                     });
                 let app_handle = app.cloned();
                 let read_call = call.clone();
+                let can_describe = config.tools.iter().any(|tool| tool.name == "describe_individual");
                 dispatch_sync_db_tool(
                     executor,
                     &tool_name,
                     move |conn| {
-                        let result = execute_read_only_tool(conn, &read_call);
+                        let result = crate::ai::functions::execute_agent_read(conn, &read_call, can_describe);
                         serde_json::to_string(&result).map_err(|e| e.to_string())
                     },
                     move |conn| {

@@ -83,6 +83,44 @@ pub(super) fn explicit_new_topic(text: &str) -> Option<&str> {
     None
 }
 
+// @ac foundation:AcceptanceCriterion_1798508134303
+// Only a reference to the current work can inherit its verified selection.
+// A correction may supply a strategy without repeating the Objective title.
+fn refers_to_current_objectives(text: &str) -> bool {
+    if text.contains("foundation:objective_") || explicit_new_topic(text).is_some() {
+        return false;
+    }
+    let line = text.split(|c: char| !c.is_alphanumeric())
+        .filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
+    let mentions = |terms: &[&str]| terms.iter().any(|term| contains_name(&line, term));
+    if mentions(&["outro objetivo", "outros objetivos", "novo objetivo", "nova meta",
+        "outra questão", "outro assunto", "another goal", "different objective"]) {
+        return false;
+    }
+    if mentions(&["esse objetivo", "este objetivo", "desse objetivo", "deste objetivo",
+        "nesse objetivo", "neste objetivo", "esses objetivos", "estes objetivos",
+        "desses objetivos", "destes objetivos", "essa meta", "essa estratégia",
+        "essa solução", "this objective", "these objectives", "that goal"]) {
+        return true;
+    }
+    let starts = |cues: &[&str]| cues.iter().any(|cue| line.strip_prefix(cue)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')));
+    if starts(&["a estratégia para os dois", "a estratégia para ambos"])
+        || (mentions(&["a estratégia", "minha estratégia", "a solução", "o problema", "the strategy"])
+            && mentions(&["esse projeto", "este projeto", "os dois", "para ambos", "alcançá lo",
+                "alcançá los", "atingi lo", "essa proposta", "this project"])) {
+        return true;
+    }
+    let correction = starts(&["na verdade", "o que eu quis dizer", "o que quis dizer",
+        "quis dizer", "corrigindo", "não foi isso", "não é isso", "what I meant"]);
+    let reclassify = mentions(&["organize", "reorganize", "reorganizar", "reestruture",
+        "reclassifique", "reclassificar", "transformar", "transforme", "converter", "converta"]);
+    (correction || reclassify)
+        && mentions(&["o objetivo", "os objetivos", "esse problema", "a solução", "essa classificação"])
+        && mentions(&["objetivo", "objetivos", "estratégia", "solução", "problema"])
+}
+
+
 fn normalize_ids(ids: &[String]) -> Vec<String> {
     ids.iter()
         .cloned()
@@ -133,7 +171,7 @@ impl FocusState {
         if !matches.is_empty() {
             return Ok(normalize_ids(&matches));
         }
-        if super::subconscious::is_plain_continuation(&text) {
+        if super::subconscious::is_plain_continuation(&text) || refers_to_current_objectives(&text) {
             return self.validate_ids(&self.last_focus);
         }
         // An unrecognized request is standalone. Do not silently mix unrelated work.
@@ -242,7 +280,8 @@ pub fn select_history<'a>(
     if ids.is_empty() {
         while let Some(start) = current {
             let [ContentBlock::Text { text }] = history[start].content.as_slice() else { break };
-            if !super::subconscious::is_plain_continuation(text) { break; }
+            if !super::subconscious::is_plain_continuation(text)
+                && !refers_to_current_objectives(&text.to_lowercase()) { break; }
             let Some(prior) = history[..start].iter().rposition(human) else { break };
             if !history[prior..=start].iter().all(|m| standalone(&m.iri)
                 && !m.iri.starts_with("synthetic:") && !state.is_task_receipt(&m.iri)
@@ -744,6 +783,39 @@ mod tests {
             quarantined_tasks: BTreeSet::new(),
         }
     }
+
+    // @ac foundation:AcceptanceCriterion_1798508134303
+    #[test]
+    fn objective_reformulations_keep_only_an_identified_selection() {
+        let mut s = state();
+        s.last_focus = vec!["A".into()];
+        for text in [
+            "Quero que você organize isso como solução para esse objetivo.",
+            "Na verdade, o que eu quis dizer é transformar a solução em um objetivo.",
+            "A estratégia é esse projeto, que precisa atender a esse objetivo.",
+            "A minha estratégia de execução é esse projeto e ele atende ao que discutimos.",
+            "A estratégia é usar o projeto Aurora para alcançá-lo.",
+            "Pode reorganizar o objetivo, o problema e a solução?",
+        ] {
+            assert_eq!(s.select(text, None).unwrap(), ["A"], "{text}");
+        }
+        for text in ["Bom dia", "O problema é o trânsito", "A solução é pegar o metrô", "Como criar um objetivo?", "O que é uma solução?",
+            "Qual a estratégia de vendas?", "Organize os documentos da equipe",
+            "Quero uma solução para outro problema", "Qual é a previsão do tempo?",
+            "Não misture outro objetivo com esse objetivo.", "Use foundation:Objective_404 como esse objetivo."] {
+            assert!(s.select(text, None).unwrap().is_empty(), "{text}");
+        }
+        assert_eq!(s.select("Na verdade, prefiro Topic C", None).unwrap(), ["C"]);
+        assert!(s.select("A estratégia é a mesma.",Some(&[])).unwrap().is_empty());
+        assert!(s.plan_user_focus("Mudando de assunto: esse objetivo",None).unwrap().1.is_some());
+        s.last_focus = s.select("Compare Topic B e Topic A", None).unwrap();
+        assert_eq!(s.select("Esses objetivos usam o mesmo projeto.", None).unwrap(), ["A","B"]);
+        assert_eq!(s.select("A estratégia para os dois é a mesma.", None).unwrap(), ["A","B"]);
+        s.last_focus.clear();
+        assert!(s.select("Esse objetivo", None).unwrap().is_empty());
+    }
+
+
     #[test]
     fn continuation_without_new_subject_keeps_the_last_focus() {
         let mut state = state();
@@ -838,9 +910,12 @@ mod tests {
         for id in ["old", "prior", "question", "confirmation"] {
             s.links.insert(id.into(), vec![]);
         }
+        for correction in ["Reorganize o objetivo e a solução.", "A minha estratégia é esse projeto.", "Ok!"] {
+            history[4] = msg("confirmation", "user", correction);
+            assert_eq!(select_history(&history, &s, &[]).iter().map(|m| m.iri.as_str()).collect::<Vec<_>>(),
+                       ["prior", "question", "confirmation"]);
+        }
         let selected = select_history(&history, &s, &[]);
-        assert_eq!(selected.iter().map(|m| m.iri.as_str()).collect::<Vec<_>>(),
-                   ["prior", "question", "confirmation"]);
         let mut req = crate::ai::GenerateRequest {
             messages: selected.iter().map(|m| super::super::message_to_api_format(m)).collect(),
             max_tokens: Some(2048), temperature: None, system: Some("required ".repeat(2500)),

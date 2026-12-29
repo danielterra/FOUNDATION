@@ -156,7 +156,8 @@ pub async fn execute_tools_from_message(
             let (content, is_error) = if name == "delegate_task" {
                 execute_delegation(executor, app, conversation_id, &assistant_message.iri, user_message_iri, input).await
             } else {
-                execute_tool(executor, app, conversation_id, name, input).await
+                execute_tool(executor, app, conversation_id, name, input,
+                    scope.chat_allows("describe_individual") && scope.catalog_allows("describe_individual")).await
             };
             if name == "assert_individual" && !is_error {
                 if let Ok(result) = serde_json::from_str::<serde_json::Value>(&content) {
@@ -302,6 +303,7 @@ async fn execute_tool(
     conversation_id: &str,
     name: &str,
     input: &serde_json::Value,
+    can_describe: bool,
 ) -> (String, bool) {
     let call = ToolCall {
         name: name.to_string(),
@@ -341,7 +343,7 @@ async fn execute_tool(
                         None => execute_read_only_tool(conn, &call),
                     }
                 } else {
-                    execute_read_only_tool(conn, &call)
+                    crate::ai::functions::execute_agent_read(conn, &call, can_describe)
                 };
                 serde_json::to_string(&result).map_err(|e| e.to_string())
             })

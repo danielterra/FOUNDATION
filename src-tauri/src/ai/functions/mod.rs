@@ -300,6 +300,33 @@ pub(crate) fn is_ontology_write_tool(name: &str) -> bool {
     )
 }
 
+// @ac foundation:AcceptanceCriterion_1798508675475
+// Keep external MCP and stored older calls compatible. The list continuation
+// requires both grants; ordinary literal paging requires only its own grant.
+pub(crate) fn execute_agent_read(
+    conn: &Connection,
+    call: &ToolCall,
+    can_describe: bool,
+) -> ToolResult {
+    let a = &call.arguments;
+    if call.name == "read_property_page" && !a["cursor"].is_null() {
+        if !can_describe {
+            return tool_error("List pagination requires access to describe_individual.");
+        }
+        if ["page", "page_size", "value_index", "snapshot_tx", "iris"]
+            .iter().any(|key| !a[*key].is_null()) {
+            return tool_error("For lists use only individual_iri, property_iri and the returned cursor.");
+        }
+        return individual::describe_individual(conn, &json!({
+            "individual_iri": a["individual_iri"],
+            "property_iri": a["property_iri"],
+            "snapshot_tx": a["cursor"]["snapshot_tx"],
+            "cursor": a["cursor"]
+        }));
+    }
+    execute_read_only_tool(conn, call)
+}
+
 /// Execute a read-only tool. Caller must guarantee `call.name` is in the
 /// read-only set (use `is_read_only_tool`). Uses `&Connection` so it can run
 /// on the read pool concurrently with writes.

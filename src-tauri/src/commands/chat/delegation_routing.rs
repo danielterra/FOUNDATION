@@ -18,6 +18,10 @@ struct SpecialistRoute {
     expected_guidance: Option<String>,
     #[serde(default)]
     verify_entity_class: Option<String>,
+    #[serde(default)]
+    schema_classes: Vec<String>,
+    #[serde(default)]
+    existing_objective_required: bool,
 }
 
 pub(super) struct TurnPlan {
@@ -104,7 +108,7 @@ pub(super) fn plan_turn(
     let mut delegation = if allow_delegation && focus_ids.len() <= 1 {
         match plan_widget(conn, agent, text)? {
             Some(call) => Some(call),
-            None => plan_specialist(conn, agent, text)?,
+            None => plan_specialist(conn, agent, text, !focus_ids.is_empty())?,
         }
     } else {
         None
@@ -187,16 +191,19 @@ fn trailing_request(request: &str) -> Option<String> {
     let clause = words(tail);
     // Only an explicit request may follow the preamble. Quoted examples
     // and requests for an explanation must not schedule a task.
-    let action = clause.strip_prefix("pode ").or_else(|| clause.strip_prefix("por favor "))?;
+    let action = clause.strip_prefix("pode ").or_else(|| clause.strip_prefix("por favor "))
+        .or_else(|| clause.strip_prefix("preciso que você "))
+        .or_else(|| clause.strip_prefix("preciso que "))?;
     match action.split_whitespace().next()? {
         "ver" | "verificar" | "conferir" | "comparar" | "organizar" | "avaliar"
         | "analisar" | "identificar" | "revisar" | "deduplicar" | "verifique"
-        | "confira" | "compare" | "organize" | "avalie" | "analise" | "revise" => Some(clause),
+        | "confira" | "compare" | "organize" | "avalie" | "analise" | "revise"
+        | "reorganize" | "reorganizar" | "reestruture" | "reclassifique" => Some(clause),
         _ => None,
     }
 }
 
-fn plan_specialist(conn: &Connection, agent: &str, text: &str) -> Result<Option<ToolCall>, String> {
+fn plan_specialist(conn: &Connection, agent: &str, text: &str, selected: bool) -> Result<Option<ToolCall>, String> {
     let request = super::focus::explicit_new_topic(text)
         .unwrap_or(text)
         .trim();
@@ -247,6 +254,10 @@ fn plan_specialist(conn: &Connection, agent: &str, text: &str) -> Result<Option<
     let Some(route) = matching.first() else {
         return Ok(None);
     };
+    if route.existing_objective_required && !selected {
+        // Do not manufacture an Objective to reorganize an unidentified one.
+        return Ok(None);
+    }
     let target = route.agent_iri.as_str();
     if matching.iter().any(|candidate| candidate.agent_iri != target) {
         return Ok(None);
@@ -265,6 +276,22 @@ fn plan_specialist(conn: &Connection, agent: &str, text: &str) -> Result<Option<
     if let Some(guidance) = &route.expected_guidance {
         expected.push_str("\n\n");
         expected.push_str(guidance);
+    }
+    // @ac foundation:AcceptanceCriterion_1798505964629
+    // Only explicit routes opt into a schema check. Keep the handoff small and
+    // stable on retries: include verified class identifiers, never entire schemas.
+    if !route.schema_classes.is_empty() {
+        let scope = crate::ai::tool_scope::load_scope(conn, agent)?;
+        if !scope.chat_allows("describe_class") || route.schema_classes.len() > 8 {
+            return Ok(None);
+        }
+        for class in &route.schema_classes {
+            if crate::owl::Class::get(conn, class).map_err(|e| e.to_string())?.is_none() {
+                return Ok(None);
+            }
+        }
+        expected.push_str("\n\nClasses verificadas no esquema: ");
+        expected.push_str(&route.schema_classes.join(", "));
     }
     if let Some(class) = &route.verify_entity_class {
         let candidates = referenced_entities(request);
@@ -967,6 +994,99 @@ mod tests {
             assert!(plan_turn(&conn, "test:nova", text, None, true, &state)
                 .unwrap().delegation.is_none(), "{text}");
         }
+    }
+
+
+    // @ac foundation:AcceptanceCriterion_1798505964629
+    #[test]
+    fn objective_reorganization_uses_schema_and_only_acknowledges_verified_dispatch() {
+        let mut conn = people_fixture();
+        let mut state = super::super::focus::load(&conn, "test:conversation").unwrap();
+        state.last_focus = vec!["test:objective".into()];
+        let request = "Quero que você organize o objetivo como uma solução para o problema. A estratégia é o projeto Aurora.";
+        let plan = |conn: &Connection, text: &str| plan_turn(conn, "test:nova", text, None, true, &state).unwrap();
+        assert!(plan(&conn, request).delegation.is_none());
+        let old = crate::eavto::query::get_by_entity_predicate(
+            &conn, "test:specialist-route", "foundation:settingValue"
+        ).unwrap().triples;
+        crate::eavto::store::retract_triples(&mut conn, &old, "test").unwrap();
+        let route = json!([{
+            "agent_iri":"test:ontologist",
+            "request_starts":["reorganize","quero que você organize","preciso que você reorganize"],
+            "required_terms":[["objetivo"],["problema","solução"]],
+            "existing_objective_required":true,
+            "schema_classes":["foundation:Objective","foundation:Problem","foundation:Solution"],
+            "expected_guidance":"Distinguir o objetivo, o obstáculo, a solução e o projeto. Confirmar alterações por leitura."
+        }]);
+        crate::owl::assert_raw_triples_with_tx(&mut conn, &[Triple::new(
+            "test:specialist-route", "foundation:settingValue", Object::Literal {
+                value: route.to_string(), datatype: Some("xsd:string".into()), language: None
+            }
+        )], "test").unwrap();
+        assert!(plan(&conn, request).delegation.is_none(), "missing schema");
+        let classes = ["foundation:Problem","foundation:Solution","foundation:Objective"];
+        for name in classes {
+            if !crate::owl::Class::exists(&conn, name) {
+                crate::owl::assert_raw_triples_with_tx(&mut conn, &[
+                    Triple::new(name,"rdf:type",Object::Iri("owl:Class".into()))
+                ],"test").unwrap();
+            }
+        }
+        let unselected = plan_turn(&conn, "test:nova", request, None, true,
+            &super::super::focus::FocusState::default()).unwrap();
+        assert!(unselected.delegation.is_none() && unselected.new_objective.is_none());
+        let before = crate::owl::current_snapshot_tx(&conn).unwrap();
+        for negative in ["Como organizar o objetivo e a solução?", "Reorganize o objetivo e a solução sem delegar.",
+            "Reorganize os documentos.", "Não reorganize o objetivo e a solução.", "Como está a tarefa?"] {
+            assert!(plan(&conn, negative).delegation.is_none(), "{negative}");
+        }
+        let follow = plan(&conn,"Aqui está o problema. Preciso que você reorganize esse objetivo.");
+        assert!(follow.delegation.is_some());
+        let result = plan(&conn, request);
+        assert_eq!(result.focus_ids, state.last_focus);
+        assert!(result.new_objective.is_none() && result.status_reply.is_none());
+        let call = result.delegation.unwrap();
+        assert_eq!(call.input["instruction"], request);
+        assert_eq!(call.input["agent_iri"], "test:ontologist");
+        assert_eq!(call.input["objective_iri"], "test:objective");
+        for name in classes { assert!(call.input["expected_result"].as_str().unwrap().contains(name)); }
+        assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(),before);
+        for (msg, is_human) in [("test:user", true), ("test:assistant", false)] {
+            super::super::focus::store_message_link(&mut conn, "test:conversation", msg, &result.focus_ids, is_human, None).unwrap();
+        }
+        let action = |conn: &mut Connection, input: &serde_json::Value| {
+            crate::ai::functions::delegation::create(conn, "test:conversation", "test:assistant", "test:user", input, None)
+        };
+        let ack = |r: &ToolResult| receipt(&[ContentBlock::ToolResult {
+            tool_use_id:"attempt".into(), content:serde_json::to_string(r).unwrap(),
+            is_error:Some(!r.success), duration_ms:None
+        }], "attempt");
+        let blocks = crate::commands::chat::response_content_to_blocks("", &[call], &[]).unwrap();
+        let [ContentBlock::ToolUse { input, reason: Some(_), .. }] = blocks.as_slice() else {
+            panic!("missing normalized delegation");
+        };
+        let mut wrong = input.clone();
+        wrong["objective_iri"] = json!("test:unknown");
+        let refused = action(&mut conn,&wrong);
+        assert!(!refused.success && ack(&refused).contains("não confirmou"));
+        let first = action(&mut conn,input);
+        assert!(first.success, "{:?}", first.error);
+        let message = ack(&first);
+        let task = first.result.unwrap()["results"][0]["iri"].as_str().unwrap().to_owned();
+        assert!(message.starts_with("Encaminhei") && message.contains(&task) && !message.contains("reorganizei"));
+        let retry = action(&mut conn,input).result.unwrap();
+        assert_eq!(retry["results"][0]["iri"], task);
+        assert_eq!(retry["results"][0]["reused"], true);
+        let saved = super::super::focus::load(&conn, "test:conversation").unwrap();
+        for msg in ["test:user", "test:assistant"] {
+            assert_eq!(saved.links[msg], state.last_focus);
+        }
+        assert_eq!(saved.select("A minha estratégia é esse projeto",None).unwrap(), state.last_focus);
+        let progress = plan_turn(&conn, "test:nova", "Como está a tarefa?", None, true, &saved).unwrap();
+        assert!(progress.delegation.is_none() && progress.status_reply.unwrap().contains(&task));
+        assert_eq!(saved.task_origins.len(), 1);
+        assert_eq!(saved.task_origins[&task], state.last_focus);
+        assert_eq!(saved.objectives.len(), state.objectives.len());
     }
 
 }
