@@ -401,57 +401,6 @@ pub async fn chat__send_and_reply(
     )
     .ok();
 
-    let subconscious_entities = if !subconscious::should_retrieve(&content, scoped, routed_delegation.is_some()) {
-        Vec::new()
-    } else {
-        app.emit("ai-status", serde_json::json!({
-            "status": "Consultando subconsciente...", "phase": "prep", "conversationId": conversation_id
-        })).ok();
-
-        let content_for_subconscious = content.clone();
-        let exclude_iri = user_msg_iri.clone();
-        executor
-            .read(move |conn| {
-                Ok(subconscious::run_subconscious(
-                    &content_for_subconscious,
-                    Some(&exclude_iri),
-                    conn,
-                ))
-            })
-            .await
-            .unwrap_or_default()
-    };
-
-    if !subconscious_entities.is_empty() {
-        let msg_iri_sc = user_msg_iri.clone();
-        let entities_json =
-            serde_json::to_string(&subconscious_entities).unwrap_or_else(|_| "[]".to_string());
-        executor
-            .write(move |conn| {
-                let msg = Individual::new(&msg_iri_sc);
-                msg.add_property(
-                    conn,
-                    "foundation:subconsciousContext",
-                    vec![Object::Literal {
-                        value: entities_json,
-                        datatype: Some("xsd:string".to_string()),
-                        language: None,
-                    }],
-                    "chat",
-                )
-                .map_err(|e| format!("Failed to set subconsciousContext: {}", e))?;
-                Ok(String::new())
-            })
-            .await
-            .ok();
-        app.emit(
-            "chat-message-added",
-            serde_json::json!({"conversationId": conversation_id}),
-        )
-        .ok();
-    }
-
-    let subconscious_context = subconscious::format_context(&subconscious_entities);
     let blackboard_context = if scoped || routed_delegation.is_some() {
         None
     } else {
@@ -465,7 +414,6 @@ pub async fn chat__send_and_reply(
         camera_images,
         attachment_binaries,
         files_needing_summary,
-        subconscious_context,
         blackboard_context,
     };
 
@@ -885,33 +833,6 @@ pub async fn chat__get_recent_messages(
     Ok(result)
 }
 
-fn recompute_subconscious_for_message(
-    conn: &mut rusqlite::Connection,
-    message_iri: &str,
-    content: &str,
-    scoped: bool,
-) -> Result<(), String> {
-    let entities = if subconscious::should_retrieve(content, scoped, false) {
-        subconscious::run_subconscious(content, Some(message_iri), conn)
-    } else {
-        Vec::new()
-    };
-    let values = if entities.is_empty() {
-        Vec::new()
-    } else {
-        vec![Object::Literal {
-            value: serde_json::to_string(&entities).map_err(|e| e.to_string())?,
-            datatype: Some("xsd:string".into()),
-            language: None,
-        }]
-    };
-    // Editing replaces the retrieval result even when the new text needs
-    // no lookup or the lookup found nothing.
-    Individual::new(message_iri)
-        .replace_property_literals(conn, "foundation:subconsciousContext", values, "chat")
-        .map_err(|e| e.to_string())
-}
-
 /// Edit a user message and re-run the conversation from that point.
 /// All messages after the edited message are deleted before re-running.
 #[tauri::command]
@@ -1017,6 +938,7 @@ pub async fn chat__edit_and_retry(
                 );
             }
 
+            subconscious::clear_selection(conn, &iri_clone)?;
             let new_blocks = vec![ContentBlock::Text {
                 text: new_content.clone(),
             }];

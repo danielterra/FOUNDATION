@@ -199,7 +199,7 @@ pub(super) fn continuation(message: &ChatMessage) -> bool {
     }
 }
 
-fn is_request(message: &ChatMessage) -> bool {
+pub(crate) fn is_request(message: &ChatMessage) -> bool {
     !message.is_context_continuation
         && !message.is_context_summary
         && message.role == "user"
@@ -222,7 +222,7 @@ fn message_view(messages: &[ChatMessage]) -> Vec<(&str, &MessageContent)> {
 
 // This is a conservative projection for providers without a local tokenizer.
 // The local adapter must also enforce its actual rendered-token and memory limits.
-fn estimate(request: &GenerateRequest) -> usize {
+pub(crate) fn estimate(request: &GenerateRequest) -> usize {
     let bytes = serde_json::to_vec(&(
         &request.system,
         &request.tools,

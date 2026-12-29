@@ -334,12 +334,9 @@ pub fn inject_attachments_for_current_turn(
     }
 }
 
-/// Append subconscious context as a text block to the last user message.
-/// Keeps the system prompt fully static (cacheable) while surfacing dynamic memory context.
-/// Unlike inject_datetime_context (which prepends), this appends — safe to add after tool_result
-/// blocks without violating the API requirement that tool_results come first.
-pub fn inject_subconscious_context(messages: &mut Vec<ChatMessage>, context: &str) {
-    let target = messages.iter_mut().rev().find(|msg| msg.role == "user");
+/// Keep the memory on the same human request across all tool rounds.
+pub fn inject_subconscious_context(messages: &mut [ChatMessage], context: &str) {
+    let target = messages.iter_mut().rev().find(|msg| crate::ai::objective_context::is_request(msg));
 
     let Some(msg) = target else { return };
 

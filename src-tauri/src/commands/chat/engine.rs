@@ -10,7 +10,7 @@ use crate::commands::chat::cancellation::AiCancellationState;
 use crate::commands::chat::loop_tools::{build_conversation_tools, build_system_prompt};
 use crate::commands::chat::message_utils::{
     extract_and_save_file_summaries, inject_attachments_for_current_turn, inject_datetime_context,
-    inject_file_binaries_into_placeholders, inject_subconscious_context, message_to_api_format,
+    inject_file_binaries_into_placeholders, message_to_api_format,
     response_content_to_blocks, sanitize_tool_pairs,
 };
 use crate::commands::chat::settings::AgentConfig;
@@ -34,7 +34,6 @@ pub struct FirstTurnContext {
     pub camera_images: Option<Vec<String>>,
     pub attachment_binaries: Vec<(String, String)>,
     pub files_needing_summary: Vec<(String, String)>,
-    pub subconscious_context: Option<String>,
     pub blackboard_context: Option<String>,
 }
 
@@ -108,6 +107,8 @@ pub async fn run_conversation_loop(
 
     let provider = chat_provider(app, executor, agent_config).await?;
 
+    let mut memory = super::subconscious::TurnMemory::default();
+    let direct = first_turn_ctx.as_ref().is_some_and(|c| c.routed_delegation.is_some() || c.confirmed_delegation.is_some());
     let mut loop_count = 0;
     let mut strip_thinking = false;
     let mut is_first_iteration = true;
@@ -353,11 +354,6 @@ pub async fn run_conversation_loop(
                     ctx.camera_images.as_deref(),
                     &ctx.files_needing_summary,
                 );
-                if !scoped {
-                    if let Some(ref sc) = ctx.subconscious_context {
-                        inject_subconscious_context(&mut api_messages, sc);
-                    }
-                }
             }
         }
 
@@ -497,6 +493,26 @@ pub async fn run_conversation_loop(
             crate::ai::objective_context::prepare(
                 &mut request, &selected_focus, &focus_state.index_with_personal(&personal), &agent_config.agent_iri
             )?;
+        }
+
+        // @ac foundation:AcceptanceCriterion_1798553945480
+        // Recover only against the human request actually present in this projection.
+        // No lookup on automatic receipts, tool results, or direct dispatch.
+        if human_conversation && !direct && !silent {
+            let human = |m: &AIConversationMessage| m.role=="user" && !is_task_receipt(m,&focus_state)
+                && m.content.iter().any(|b| !matches!(b,ContentBlock::ToolResult{..}));
+            if let Some(message) = cached_history.iter().rev().find(|m| human(m))
+                .filter(|m| history.iter().any(|included|included.iri==m.iri)) {
+                let text=message.content.iter().filter_map(|b|match b {
+                    ContentBlock::Text{text}=>Some(text.as_str()),_=>None
+                }).collect::<Vec<_>>().join(" ");
+                memory.apply(Some(app),executor,conversation_id,agent_config,&message.iri,&text,
+                    scoped,direct,&mut request).await;
+            }
+        }
+        if cancellation.is_cancelled(conversation_id) {
+            termination_reason = "cancelled";
+            break 'main;
         }
 
         let conversation_id_for_validation = conversation_id.to_string();

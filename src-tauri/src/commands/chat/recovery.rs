@@ -105,47 +105,6 @@ pub fn has_pending_user_message(conn: &Connection, conversation_iri: &str) -> bo
     crate::core_ontology::chat::message_has_non_tool_result_block(conn, newest_iri.as_str())
 }
 
-fn build_recovery_first_turn_ctx(
-    conn: &Connection,
-    conversation_id: &str,
-) -> Option<super::engine::FirstTurnContext> {
-    // @story foundation:UserStory_1798410400966
-    // @ac foundation:AcceptanceCriterion_1798410424410
-    // A scoped turn must not retrieve the global subconscious context.
-    if super::focus::load(conn, conversation_id).ok()
-        .is_some_and(|state| state.has_objective_context()) {
-        return None;
-    }
-    let last_user_msg = latest_human_message(conn, conversation_id).ok()??;
-
-    let json = get_literal_property(conn, &last_user_msg, "foundation:subconsciousContext")
-        .ok()??;
-    let blocks = crate::commands::chat_storage::load_content_blocks(conn, &last_user_msg).ok()?;
-    let text = blocks.iter().filter_map(|block| match block {
-        crate::commands::chat_storage::ContentBlock::Text { text } => Some(text.as_str()),
-        _ => None,
-    }).collect::<Vec<_>>().join(" ");
-    // Older turns may have cached memory from before their message was edited.
-    if !super::subconscious::should_retrieve(&text, false, false) {
-        return None;
-    }
-
-    let entities: Vec<super::subconscious::SubconsciousEntity> =
-        serde_json::from_str(&json).ok()?;
-    let formatted = super::subconscious::format_context(&entities)?;
-
-    Some(super::engine::FirstTurnContext {
-        focus_ids: None,
-        confirmed_delegation: None,
-        routed_delegation: None,
-        camera_images: None,
-        attachment_binaries: vec![],
-        files_needing_summary: vec![],
-        subconscious_context: Some(formatted),
-        blackboard_context: None,
-    })
-}
-
 pub(super) struct ReplayOptions {
     pub editing: bool,
     pub thinking: bool,
@@ -157,7 +116,6 @@ struct ReplayPlan {
     focus_ids: Option<Vec<String>>,
     routed_delegation: Option<(crate::ai::ToolCall, String)>,
     confirmed_delegation: Option<String>,
-    subconscious_context: Option<String>,
 }
 
 impl ReplayPlan {
@@ -166,7 +124,6 @@ impl ReplayPlan {
             focus_ids: self.focus_ids,
             routed_delegation: self.routed_delegation,
             confirmed_delegation: self.confirmed_delegation,
-            subconscious_context: self.subconscious_context,
             camera_images: None,
             attachment_binaries: Vec::new(),
             files_needing_summary: Vec::new(),
@@ -365,22 +322,11 @@ fn plan_replay(
         Ok::<(), String>(())
     })?;
 
-    let delegated = confirmed_delegation.is_some() || plan.delegation.is_some();
-    if options.editing {
-        if let Err(error) = super::recompute_subconscious_for_message(conn, &user, &text, scoped || delegated) {
-            crate::commands::log_backend("warn", &format!("[CHAT] Could not refresh replay memory: {error}"));
-        }
-    }
-    let subconscious_context = if !scoped && !delegated {
-        build_recovery_first_turn_ctx(conn, conversation).and_then(|ctx| ctx.subconscious_context)
-    } else {
-        None
-    };
+    // Memory is selected outside the writer by the same engine as a new turn.
     Ok(ReplayPlan {
         focus_ids: scoped.then_some(plan.focus_ids),
         routed_delegation: plan.delegation.map(|call| (call, user)),
         confirmed_delegation,
-        subconscious_context,
     })
 }
 
@@ -499,8 +445,7 @@ pub(super) async fn run_with_optional_replay(
         let plan: Option<ReplayPlan> = serde_json::from_str(&plan).map_err(|error| error.to_string())?;
         plan.map(ReplayPlan::into_context)
     } else {
-        executor.read(move |conn| Ok(build_recovery_first_turn_ctx(conn, &conv_id_for_sc)))
-            .await.ok().flatten()
+        None
     };
     if let Some(trace) = super::retry_trace::current() {
         trace.mark("recovery_context", context_started);
@@ -887,7 +832,7 @@ mod tests {
             assert_eq!(call.input["agent_iri"],"test:po");
             let instruction = call.input["instruction"].as_str().unwrap();
             assert!(instruction.contains("Aurora") && instruction.contains(LAUNCH));
-            assert!(call.input.to_string().len()<2048 && first.subconscious_context.is_none());
+            assert!(call.input.to_string().len()<2048 && !super::super::subconscious::should_retrieve(LAUNCH,linked,true));
             let ids = first.focus_ids.unwrap();
             assert_eq!(ids.len(),1);
             assert_eq!(ids[0]=="test:objective",linked);
@@ -1113,14 +1058,12 @@ mod tests {
         let literal = |text: &str| Object::Literal {
             value: text.into(), datatype: Some("xsd:string".into()), language: None,
         };
-        let memory = r#"[{"iri":"test:project","label":"Projeto Continue QA731","type_iri":"test:Project","type_label":"Project","score":1.0}]"#;
         store::assert_triples(&mut conn, &[
             Triple::new("anthropic:TopicFixture", "anthropic:text", literal("Consulte Projeto Continue QA731")),
-            Triple::new("test:topic-message", "foundation:subconsciousContext", literal(memory)),
+            Triple::new("test:project", "rdf:type", Object::Iri("test:Project".into())),
+            Triple::new("test:project", "rdfs:label", literal("Projeto Continue QA731")),
         ], "test").unwrap();
-
-        let recovered = build_recovery_first_turn_ctx(&conn, "test:memory-chat").unwrap();
-        assert!(recovered.subconscious_context.unwrap().contains("Projeto Continue QA731"));
+        super::super::subconscious::test_cached_recovery(&mut conn, "test:topic-message", "test:project");
     }
 
     #[test]
@@ -1137,10 +1080,8 @@ mod tests {
             Triple::new("test:memory-message", "foundation:subconsciousContext", literal(memory)),
         ], "test").unwrap();
         assert_eq!(crate::commands::chat_storage::load_content_blocks(&conn, "test:memory-message").unwrap().len(), 1);
-        assert!(build_recovery_first_turn_ctx(&conn, "test:memory-chat").is_none());
-        super::super::recompute_subconscious_for_message(
-            &mut conn, "test:memory-message", "Por favor, continue!", false,
-        ).unwrap();
+        assert!(!super::super::subconscious::should_retrieve("Por favor, continue!",true,false));
+        super::super::subconscious::clear_selection(&mut conn, "test:memory-message").unwrap();
         assert_eq!(
             crate::owl::get_literal_property(&conn, "test:memory-message", "foundation:subconsciousContext").unwrap(),
             None,
