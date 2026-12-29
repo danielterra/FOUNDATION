@@ -2254,6 +2254,17 @@ async fn load_conversation_history_impl(
             }
             let msg_tokens = msg_token_count(iri);
             let has_tool_results = msg_has_tool_results(iri);
+            if preserve_turns {
+                let fields = &msg_triples_map[iri];
+                let human = !has_tool_results
+                    && triple_str(fields, "foundation:role").as_deref() == Some("user")
+                    && triple_str(fields, "foundation:stopReason").as_deref() != Some(TASK_RECEIPT_STOP_REASON);
+                selected_iris.push(iri.clone());
+                total_tokens = total_tokens.saturating_add(msg_tokens);
+                i += 1;
+                if human && total_tokens >= max_tokens { break; }
+                continue;
+            }
 
             if has_tool_results && i + 1 < iris_desc.len() {
                 let prev_iri = &iris_desc[i + 1];
@@ -2330,7 +2341,7 @@ async fn load_conversation_history_impl(
     let mut merged: Vec<AIConversationMessage> = Vec::new();
     for msg in final_cleaned {
         if let Some(prev) = merged.last_mut() {
-            if prev.role == msg.role && !(preserve_turns && msg.role == "user") {
+            if !preserve_turns && prev.role == msg.role {
                 super::log_backend(
                     "warn",
                     &format!(

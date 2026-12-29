@@ -209,7 +209,7 @@ pub async fn chat__send_and_reply(
     let allow_delegation = agent_config.tool_scope.chat_allows("delegate_task")
         && attachment_iris.as_ref().is_none_or(Vec::is_empty)
         && camera_images.as_ref().is_none_or(Vec::is_empty);
-    let (scoped, selected_focus, new_objective, routed_delegation, status_reply) = executor.read({
+    let (scoped, selected_focus, routed_delegation) = executor.read({
         let conversation = conversation_id.clone();
         let agent = agent_config.agent_iri.clone();
         let text = content.clone();
@@ -218,9 +218,8 @@ pub async fn chat__send_and_reply(
             let plan = delegation_routing::plan_conversation_turn(
                 conn, &conversation, &agent, &text, focus_ids.as_deref(), allow_delegation, &state,
             )?;
-            let scoped = state.has_objective_context() || focus_ids.is_some() || plan.new_objective.is_some()
-                || !plan.focus_ids.is_empty() || plan.status_reply.is_some();
-            Ok((scoped, plan.focus_ids, plan.new_objective, plan.delegation, plan.status_reply))
+            let scoped = state.has_objective_context() || focus_ids.is_some() || !plan.focus_ids.is_empty();
+            Ok((scoped, plan.focus_ids, plan.delegation))
         }
     }).await?;
 
@@ -337,7 +336,7 @@ pub async fn chat__send_and_reply(
         &user_msg_iri,
         &selected_focus,
         true,
-        new_objective,
+        None,
     )
     .await?;
     super::log_backend(
@@ -409,7 +408,7 @@ pub async fn chat__send_and_reply(
 
     let first_turn_ctx = engine::FirstTurnContext {
         focus_ids: scoped.then_some(selected_focus),
-        confirmed_delegation: status_reply,
+        confirmed_delegation: None,
         routed_delegation: routed_delegation.map(|call| (call, user_msg_iri.clone())),
         camera_images,
         attachment_binaries,
@@ -1800,3 +1799,6 @@ mod displayed_tool_result_tests {
         assert!(resolve_display_tool_results(&conn, "test:other", &blocks, &triples).unwrap().is_empty());
     }
 }
+
+#[cfg(test)]
+mod continuity_tests;

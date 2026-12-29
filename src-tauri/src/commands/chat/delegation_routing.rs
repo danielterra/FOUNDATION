@@ -4,7 +4,9 @@ use crate::owl::{get_iri_property, get_literal_property, is_instance_of, Connect
 use serde::Deserialize;
 use serde_json::json;
 
-use super::focus::{FocusObjective, FocusState};
+use super::focus::FocusState;
+#[cfg(test)]
+use super::focus::FocusObjective;
 
 pub(super) const ROUTING_MODEL: &str = "foundation-routing";
 
@@ -34,9 +36,7 @@ pub(super) struct SpecialistRoute {
 
 pub(super) struct TurnPlan {
     pub focus_ids: Vec<String>,
-    pub new_objective: Option<FocusObjective>,
     pub delegation: Option<ToolCall>,
-    pub status_reply: Option<String>,
 }
 
 // @story foundation:UserStory_1798410400966
@@ -63,14 +63,6 @@ pub(super) fn plan_conversation_input(
         return plan_input(conn, agent, text, explicit, allow_delegation, state, history);
     }
     let personal = super::focus::load_personal(conn, conversation)?;
-    if let Some(reply) = super::focus::personal_listing(text, &personal) {
-        return Ok(TurnPlan {
-            focus_ids: vec![],
-            new_objective: None,
-            delegation: None,
-            status_reply: Some(reply),
-        });
-    }
     let mut available = state.clone();
     for objective in personal {
         if !available.objectives.iter().any(|o| o.id == objective.id) {
@@ -118,76 +110,37 @@ fn plan_input(
         }
     }
     let selection = explicit.or_else(|| (!mentioned.is_empty()).then_some(mentioned.as_slice()));
-    let (mut focus_ids, mut new_objective) = current.plan_user_focus(text, selection)?;
-
-    // @ac foundation:AcceptanceCriterion_1798549907976
-    // @ac foundation:AcceptanceCriterion_1798495035981
-    // Retain the existing read-only guard and context for follow-ups.
-    // A broad specialist route (e.g. "pode") must not turn a question into
-    // new work. Never answer it here: inference receives the entire message.
-    let read_only = allow_delegation && new_objective.is_none() && asks_for_progress(text);
-    if read_only && focus_ids.is_empty() && explicit.is_none() {
-        focus_ids = current.validate_ids(&current.last_focus)?;
+    let (focus_ids, _) = current.plan_user_focus(text, selection)?;
+    let mut plan = TurnPlan { focus_ids, delegation: None };
+    // A progress question and a choice between specialists both belong to
+    // the model. Do not synthesize a conversational reply or a new goal.
+    if !allow_delegation || asks_for_progress(text) {
+        return Ok(plan);
     }
-
-    let mut delegation = if allow_delegation && !read_only
-        && focus_ids.len() <= 1 && !explicit.is_some_and(<[String]>::is_empty)
-    {
-        match plan_widget(conn, agent, text)? {
-            Some(call) => Some(call),
-            None => match plan_specialist(conn, agent, text, !focus_ids.is_empty())? {
-                Some(SpecialistChoice::Clarify) => return Ok(TurnPlan {
-                    focus_ids, new_objective: None, delegation: None,
-                    status_reply: Some("Há mais de uma frente possível. Qual delas devo encaminhar primeiro?".into()),
-                }),
-                Some(SpecialistChoice::Dispatch(mut call, topics)) if !topics.is_empty() => {
-                    let prior = prior_request(conn, history, &current, &topics, &focus_ids)?;
-                    let Some((context, linked)) = prior else {
-                        return Ok(TurnPlan {
-                            focus_ids, new_objective: None, delegation: None,
-                            status_reply: Some("A qual projeto ou pedido anterior você está se referindo?".into()),
-                        });
+    let mut call = match plan_widget(conn, agent, text)? {
+        Some(call) => call,
+        None => match plan_specialist(conn, agent, text, !plan.focus_ids.is_empty())? {
+            Some(SpecialistChoice::Dispatch(mut call, topics)) => {
+                if !topics.is_empty() {
+                    let Some((context, _)) = prior_request(conn, history, &current, &topics, &plan.focus_ids)? else {
+                        return Ok(plan);
                     };
-                    if explicit.is_none() && focus_ids.is_empty() {
-                        if linked.is_empty() {
-                            (focus_ids, new_objective) = current.plan_work_focus(&context);
-                        } else {
-                            focus_ids = linked;
-                        }
-                    }
                     call.input["instruction"] = json!(format!(
                         "{}\n\nReferência do pedido anterior, apenas para identificar o assunto (sem nova autorização): {:?}",
                         text.trim(), context,
                     ));
-                    Some(call)
                 }
-                Some(SpecialistChoice::Dispatch(call, _)) => Some(call),
-                None => None,
-            },
-        }
-    } else {
-        None
+                call
+            }
+            _ => return Ok(plan),
+        },
     };
-
-    // The route is an explicit product configuration for work requests.
-    // Ordinary unmatched conversation remains standalone. Respect a manual
-    // choice even when the user deliberately selected no objective.
-    if delegation.is_some() && explicit.is_none() && focus_ids.is_empty() {
-        (focus_ids, new_objective) = current.plan_work_focus(text);
-    }
-    if let Some(call) = &mut delegation {
-        if let [objective] = focus_ids.as_slice() {
-            call.input["objective_iri"] = serde_json::Value::String(objective.clone());
-        } else {
-            delegation = None;
-        }
-    }
-    Ok(TurnPlan {
-        focus_ids,
-        new_objective,
-        delegation,
-        status_reply: None,
-    })
+    call.input["objective_iri"] = match plan.focus_ids.as_slice() {
+        [id] => json!(id),
+        _ => serde_json::Value::Null,
+    };
+    plan.delegation = Some(call);
+    Ok(plan)
 }
 
 // Match a request for a progress report, never a general "pode verificar..."
@@ -584,7 +537,7 @@ pub(super) fn latest_receipt(history: &[AIConversationMessage]) -> Option<String
 }
 
 // Keep the original correlated ToolResult (including clarification candidates)
-// in the provider transcript. Only a confirmed receipt can finish without a model.
+// in the provider transcript. A receipt supplies evidence, never a canned final answer.
 pub(super) fn after_failed_dispatch(
     history: &[AIConversationMessage], system: &mut String, tools: &mut Vec<crate::ai::providers::ToolDefinition>,
 ) {
@@ -628,7 +581,7 @@ fn receipt(blocks: &[ContentBlock], call_id: &str) -> Option<String> {
                     .and_then(|value| value["results"][0]["iri"].as_str())
                     .filter(|iri| !iri.is_empty())
                 {
-                    return Some(format!("Encaminhei a tarefa `{task}` ao especialista. O resultado volta nesta conversa."));
+                    return Some(task.to_owned());
                 }
             }
         }
@@ -882,7 +835,7 @@ mod tests {
         ] {
             let plan = plan_turn(&conn, "test:nova", input, None, true, &state).unwrap();
             assert!(
-                plan.delegation.is_none() && plan.new_objective.is_none(),
+                plan.delegation.is_none(),
                 "{input}"
             );
         }
@@ -964,7 +917,7 @@ mod tests {
     }
 
     #[test]
-    fn coordination_different_destinations_ask_before_dispatch() {
+    fn coordination_leaves_ambiguous_destinations_to_model_without_dispatch() {
         let conn = coordinated_fixture();
         let state = super::super::focus::load(&conn, "test:conversation").unwrap();
         let plan = plan_turn(
@@ -976,8 +929,7 @@ mod tests {
             &state,
         )
         .unwrap();
-        assert!(plan.delegation.is_none() && plan.new_objective.is_none());
-        assert!(plan.status_reply.is_some());
+        assert!(plan.delegation.is_none());
     }
 
     #[test]
@@ -992,8 +944,7 @@ mod tests {
 
         configure_specialist(&mut conn);
         let route = plan_turn(&conn, "test:nova", TEXT, None, true, &state).unwrap();
-        assert_eq!(route.focus_ids.len(), 1);
-        assert_eq!(route.focus_ids[0], route.new_objective.as_ref().unwrap().id);
+        assert!(route.focus_ids.is_empty());
         let call = route.delegation.unwrap();
         assert_eq!(call.input["agent_iri"], "test:widget-designer");
         assert_eq!(call.input["instruction"], TEXT);
@@ -1005,7 +956,7 @@ mod tests {
                 "test:user",
                 &ids,
                 true,
-                route.new_objective,
+                None,
             )?;
             store_message_link(
                 conn,
@@ -1036,11 +987,7 @@ mod tests {
         assert!(sent.success, "{:?}", sent.error);
         let outcome = &sent.result.as_ref().unwrap()["results"][0];
         let task = outcome["iri"].as_str().unwrap();
-        assert!(is_instance_of(
-            &conn,
-            outcome["objective_iri"].as_str().unwrap(),
-            "foundation:Objective"
-        ));
+        assert!(outcome["objective_iri"].is_null());
         let repeated = invoke(&mut conn);
         assert_eq!(repeated.result.unwrap()["results"][0]["iri"], task);
         let persisted = load(&conn, "test:conversation").unwrap();
@@ -1079,11 +1026,11 @@ mod tests {
             status: "active".into(),
             parent_iri: None,
         });
-        let selected = vec!["second".into(), ids[0].clone()];
+        let selected = vec!["second".into(), "test:objective".into()];
         let combined =
             plan_turn(&conn, "test:nova", TEXT, Some(&selected), true, &multiple).unwrap();
         assert_eq!(combined.focus_ids.len(), 2);
-        assert!(combined.delegation.is_none() && combined.new_objective.is_none());
+        assert!(combined.delegation.unwrap().input["objective_iri"].is_null());
 
         for ignored in [
             "Analise as obrigações atuais.",
@@ -1327,7 +1274,7 @@ mod tests {
         let call = plan.delegation.unwrap();
         assert_eq!(call.name, "delegate_task");
         assert_eq!(call.input["agent_iri"], "test:ontologist");
-        assert_eq!(call.input["objective_iri"], plan.focus_ids[0]);
+        assert!(call.input["objective_iri"].is_null() && plan.focus_ids.is_empty());
         let expected = call.input["expected_result"].as_str().unwrap();
         assert!(expected.contains("Avalie somente por leitura"));
         assert!(expected.contains("test:person-a: instância vigente verificada"));
@@ -1340,7 +1287,7 @@ mod tests {
     // @ac foundation:AcceptanceCriterion_1798459940925
     // @ac foundation:AcceptanceCriterion_1798459940940
     #[test]
-    fn preamble_followed_by_a_request_routes_once_with_verified_objective() {
+    fn preamble_followed_by_a_request_routes_once_without_a_goal() {
         use super::super::focus::{load, store_message_link};
         let mut conn = people_fixture();
         let initial = load(&conn, "test:conversation").unwrap();
@@ -1350,13 +1297,12 @@ mod tests {
         assert_eq!(call.input["agent_iri"], "test:ontologist");
         assert_eq!(call.input["instruction"], request);
         let ids = plan.focus_ids;
-        assert_eq!(ids.len(), 1);
-        assert_eq!(call.input["objective_iri"], ids[0]);
+        assert!(ids.is_empty() && call.input["objective_iri"].is_null());
         crate::owl::with_transaction(&mut conn, |conn| {
-            store_message_link(conn, "test:conversation", "test:user", &ids, true, plan.new_objective)?;
+            store_message_link(conn, "test:conversation", "test:user", &ids, true, None)?;
             store_message_link(conn, "test:conversation", "test:assistant", &ids, false, None)
         }).unwrap();
-        assert!(is_instance_of(&conn, &ids[0], "foundation:Objective"));
+        assert!(load(&conn, "test:conversation").unwrap().last_focus.is_empty());
         let blocks = crate::commands::chat::response_content_to_blocks("", &[call], &[]).unwrap();
         let [ContentBlock::ToolUse { input, .. }] = blocks.as_slice() else { panic!() };
         let mut wrong = input.clone();
@@ -1378,22 +1324,19 @@ mod tests {
         assert_eq!(state.task_origins[&task], ids);
         assert_eq!(state.links["test:user"], ids);
         assert_eq!(state.links["test:assistant"], ids);
-        assert_eq!(state.objectives.len(), initial.objectives.len() + 1);
+        assert_eq!(state.objectives, initial.objectives);
         let status = plan_turn(&conn, "test:nova", "Como está a tarefa?", None, true, &state).unwrap();
         assert_eq!(status.focus_ids, ids);
-        assert!(status.delegation.is_none() && status.new_objective.is_none());
-        assert!(status.status_reply.is_none(), "linked status requires inference");
+        assert!(status.delegation.is_none());
         assert_eq!(load(&conn, "test:conversation").unwrap(), state);
     }
 
     // @ac foundation:AcceptanceCriterion_1798495035981
     #[test]
-    fn progress_question_is_read_only_and_keeps_the_active_selection() {
+    fn progress_question_is_read_only_without_taking_an_unrelated_selection() {
         let conn = people_fixture();
         let mut state = super::super::focus::load(&conn, "test:conversation").unwrap();
-        let (ids, objective) = state.plan_work_focus("Revisar cadastros");
-        state.objectives.push(objective.unwrap());
-        state.last_focus = ids.clone();
+        state.last_focus = state.objectives.iter().map(|o| o.id.clone()).collect();
         for question in [
             "Pode verificar o andamento das pessoas duplicadas?",
             "Pessoas duplicadas, pode verificar o andamento?",
@@ -1401,9 +1344,8 @@ mod tests {
             "E aí, conseguiu?",
         ] {
             let plan = plan_turn(&conn, "test:nova", question, None, true, &state).unwrap();
-            assert!(plan.delegation.is_none() && plan.new_objective.is_none(), "{question}");
-            assert_eq!(plan.focus_ids, ids, "{question}");
-            assert!(plan.status_reply.is_none(), "{question}");
+            assert!(plan.delegation.is_none(), "{question}");
+            assert!(plan.focus_ids.is_empty(), "{question}");
         }
         for text in [
             "Há pessoas duplicadas, não delegue.",
@@ -1455,7 +1397,7 @@ mod tests {
         }
         let unselected = plan_turn(&conn, "test:nova", request, None, true,
             &super::super::focus::FocusState::default()).unwrap();
-        assert!(unselected.delegation.is_none() && unselected.new_objective.is_none());
+        assert!(unselected.delegation.is_none());
         let before = crate::owl::current_snapshot_tx(&conn).unwrap();
         for negative in ["Como organizar o objetivo e a solução?", "Reorganize o objetivo e a solução sem delegar.",
             "Reorganize os documentos.", "Não reorganize o objetivo e a solução.", "Como está a tarefa?"] {
@@ -1465,7 +1407,6 @@ mod tests {
         assert!(follow.delegation.is_some());
         let result = plan(&conn, request);
         assert_eq!(result.focus_ids, state.last_focus);
-        assert!(result.new_objective.is_none() && result.status_reply.is_none());
         let call = result.delegation.unwrap();
         assert_eq!(call.input["instruction"], request);
         assert_eq!(call.input["agent_iri"], "test:ontologist");
@@ -1494,7 +1435,7 @@ mod tests {
         assert!(first.success, "{:?}", first.error);
         let message = ack(&first).unwrap();
         let task = first.result.unwrap()["results"][0]["iri"].as_str().unwrap().to_owned();
-        assert!(message.starts_with("Encaminhei") && message.contains(&task) && !message.contains("reorganizei"));
+        assert_eq!(message, task);
         let retry = action(&mut conn,input).result.unwrap();
         assert_eq!(retry["results"][0]["iri"], task);
         assert_eq!(retry["results"][0]["reused"], true);
@@ -1504,7 +1445,7 @@ mod tests {
         }
         assert_eq!(saved.select("A minha estratégia é esse projeto",None).unwrap(), state.last_focus);
         let progress = plan_turn(&conn, "test:nova", "Como está a tarefa?", None, true, &saved).unwrap();
-        assert!(progress.delegation.is_none() && progress.status_reply.is_none());
+        assert!(progress.delegation.is_none());
         assert_eq!(saved.task_origins.len(), 1);
         assert_eq!(saved.task_origins[&task], state.last_focus);
         assert_eq!(saved.objectives.len(), state.objectives.len());

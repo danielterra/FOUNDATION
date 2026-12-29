@@ -334,7 +334,6 @@ mod tests {
                 )?;
                 assert!(
                     plan.delegation.is_none()
-                        && plan.new_objective.is_none()
                         && plan.focus_ids.is_empty()
                 );
                 assert!(ensure_question(conn, C, "pending").is_err());
@@ -484,8 +483,8 @@ mod tests {
                 &state,
             )
             .unwrap();
-            assert!(plan.new_objective.is_none() && plan.delegation.is_none());
-            plan.status_reply.unwrap()
+            assert!(plan.delegation.is_none());
+            state.context_index(&[], &focus::load_personal(db, nova).unwrap())
         };
         let before = ask(&conn);
         assert!(before.contains("Horta") && !before.contains("Referência"));

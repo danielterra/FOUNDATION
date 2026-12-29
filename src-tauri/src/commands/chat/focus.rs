@@ -46,6 +46,8 @@ pub struct FocusState {
     pub(crate) dispatch_attempts: BTreeMap<String, crate::ai::functions::delegation::retry::Attempt>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub delegation_origins: BTreeMap<String, DelegationOrigin>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) delegation_specialists: BTreeMap<String, String>,
     #[serde(default)]
     pub task_status: BTreeMap<String, String>,
     #[serde(default)]
@@ -138,6 +140,16 @@ impl FocusState {
         !self.objectives.is_empty() || !self.quarantined_messages.is_empty()
     }
 
+    pub(crate) fn matches_delegation(&self, task: &str, target: Option<&str>, assignee: &str) -> bool {
+        !self.quarantined_tasks.contains(task)
+            && self.delegation_origins.contains_key(task)
+            && self.delegation_specialists.get(task).is_none_or(|saved| saved == assignee)
+            && self.task_origins.get(task).is_some_and(|ids| match target {
+                Some(id) => ids.iter().any(|v| v == id),
+                None => ids.is_empty() && self.delegation_specialists.contains_key(task),
+            })
+    }
+
     pub(crate) fn is_quarantined(&self, message: &str) -> bool {
         self.quarantined_messages.contains(message)
     }
@@ -169,14 +181,14 @@ impl FocusState {
             }
         }
         if names.values().any(|ids| ids.len() > 1) {
-            return Err("Ambiguous objective name. Select the intended objective.".into());
+            return Ok(Vec::new());
         }
         let matches: Vec<String> = names.into_values().flatten().collect();
         if !matches.is_empty() {
             return Ok(normalize_ids(&matches));
         }
-        if super::subconscious::is_plain_continuation(&text) || refers_to_current_objectives(&text) {
-            return self.validate_ids(&self.last_focus);
+        if refers_to_current_objectives(&text) {
+            return Ok(self.validate_ids(&self.last_focus).unwrap_or_default());
         }
         // An unrecognized request is standalone. Do not silently mix unrelated work.
         Ok(Vec::new())
@@ -188,24 +200,11 @@ impl FocusState {
         text: &str,
         explicit: Option<&[String]>,
     ) -> Result<(Vec<String>, Option<FocusObjective>), String> {
-        let Some(topic) = explicit_new_topic(text).filter(|_| explicit.is_none()) else {
-            return Ok((self.select(text, explicit)?, None));
-        };
-        Ok(self.plan_work_focus(topic))
-    }
-
-    pub(super) fn plan_work_focus(&self, topic: &str) -> (Vec<String>, Option<FocusObjective>) {
-        let topic = topic.trim();
-        let title: String = topic.lines().next().unwrap_or(topic).chars().take(96).collect();
-        let summary: String = topic.chars().take(240).collect();
-        if let Some(existing) = self.objectives.iter().find(|objective| {
-            objective.status == "active" && objective.title == title
-                && objective.summary == summary
-        }) {
-            return (vec![existing.id.clone()], None);
+        // A subject change or a request for help never creates a business record.
+        if explicit.is_none() && explicit_new_topic(text).is_some() {
+            return Ok((Vec::new(), None));
         }
-        let objective = new_objective(title, summary);
-        (vec![objective.id.clone()], Some(objective))
+        Ok((self.select(text, explicit)?, None))
     }
 
     #[cfg(test)]
@@ -213,11 +212,19 @@ impl FocusState {
         self.index_with_personal(&[])
     }
 
+    pub(super) fn context_index(&self, selected: &[String], personal: &[FocusObjective]) -> String {
+        self.build_index(personal, Some(selected))
+    }
+
+    #[cfg(test)]
     pub(super) fn index_with_personal(&self, personal: &[FocusObjective]) -> String {
+        self.build_index(personal, None)
+    }
+
+    fn build_index(&self, personal: &[FocusObjective], selected: Option<&[String]>) -> String {
         let mut active: Vec<_> = self
-            .objectives
-            .iter()
-            .filter(|o| o.status == "active")
+            .objectives.iter()
+            .filter(|o| o.status == "active" && selected.is_none_or(|ids| ids.contains(&o.id)))
             .collect();
         let owned = personal.iter().map(|o| o.id.as_str()).collect::<BTreeSet<_>>();
         active.retain(|o| !owned.contains(o.id.as_str()));
@@ -238,7 +245,7 @@ impl FocusState {
                     }
                 }
                 let mut entry = serde_json::json!({"iri": objective.id, "title": objective.title,
-                "summary": objective.summary, "status": objective.status, "parentObjectiveIri": objective.parent_iri, "tasks": counts});
+                "summary": objective.summary.chars().take(120).collect::<String>(), "status": objective.status, "parentObjectiveIri": objective.parent_iri, "tasks": counts});
                 entry["owner"] = if owned.contains(objective.id.as_str()) {
                     serde_json::json!("foundation:ThisUser")
                 } else {
@@ -250,6 +257,7 @@ impl FocusState {
         serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into())
     }
 
+    #[cfg(test)]
     pub fn includes(&self, message: &str, ids: &[String]) -> bool {
         // A shared message is indivisible. Do not leak its other objectives into a narrower focus.
         self.links
@@ -263,55 +271,14 @@ pub fn select_history<'a>(
     state: &FocusState,
     ids: &[String],
 ) -> Vec<&'a crate::commands::chat_storage::AIConversationMessage> {
-    // Legacy messages and summaries are never implicitly assigned to an objective.
-    use crate::commands::chat_storage::ContentBlock;
-    let human = |message: &crate::commands::chat_storage::AIConversationMessage| {
-        message.role == "user"
-            && !message.iri.starts_with("synthetic:")
-            && !state.is_task_receipt(&message.iri)
-            && message.stop_reason.as_deref() != Some(crate::commands::chat_storage::TASK_RECEIPT_STOP_REASON)
-            && message.content.iter().any(|block| !matches!(block, ContentBlock::ToolResult { .. }))
-    };
-    let standalone = |iri: &str| {
-        !state.is_quarantined(iri)
-            && (state.links.get(iri).is_some_and(Vec::is_empty)
-                || (state.objectives.is_empty() && !state.links.contains_key(iri)))
-    };
-    let mut current = history.iter().rposition(human);
-    // @ac foundation:AcceptanceCriterion_1798410424443
-    // Follow only an adjacent standalone exchange. Never jump over a different
-    // objective, a quarantined message or a summary to find an older request.
-    if ids.is_empty() {
-        while let Some(start) = current {
-            let [ContentBlock::Text { text }] = history[start].content.as_slice() else { break };
-            if !super::subconscious::is_plain_continuation(text)
-                && !refers_to_current_objectives(&text.to_lowercase()) { break; }
-            let Some(prior) = history[..start].iter().rposition(human) else { break };
-            if !history[prior..=start].iter().all(|m| standalone(&m.iri)
-                && !m.iri.starts_with("synthetic:") && !state.is_task_receipt(&m.iri)
-                && m.stop_reason.as_deref() != Some(crate::commands::chat_storage::TASK_RECEIPT_STOP_REASON)) {
-                break;
-            }
-            current = Some(prior);
-        }
-    }
-    history
-        .iter()
-        .enumerate()
-        .filter_map(|(index, message)| {
-            if state.is_quarantined(&message.iri) {
-                return None;
-            }
-            let standalone = ids.is_empty()
-                && current.is_some_and(|start| index >= start)
-                && standalone(&message.iri);
-            if state.includes(&message.iri, ids) || standalone {
-                Some(message)
-            } else {
-                None
-            }
-        })
-        .collect()
+    // @solution foundation:Solution_1798560208111
+    // The loader already enforces conversation ownership and the clear epoch.
+    // Topic labels are metadata, never an ACL. Preserve order and message identity.
+    let _ = ids;
+    history.iter().filter(|m| {
+        !state.is_quarantined(&m.iri)
+            && (!m.iri.starts_with("synthetic:summary_") || state.quarantined_messages.is_empty())
+    }).collect()
 }
 
 // A specialist can have an explicit Objective outside the chat index. Authorize
@@ -386,7 +353,11 @@ fn project_focus(
         valid
     });
     state.task_origins.retain(|task, ids| {
-        let valid = (!ids.is_empty() && ids.iter().all(|id| known.contains(id.as_str())))
+        // A recorded origin with no objective is distinct from a lost origin.
+        // Never rehabilitate a legacy link that failed identity verification.
+        let valid = (ids.is_empty() && state.delegation_origins.contains_key(task)
+                && !state.quarantined_tasks.contains(task))
+            || (!ids.is_empty() && ids.iter().all(|id| known.contains(id.as_str())))
             || matches!(ids.as_slice(), [id] if external.get(task) == Some(id));
         if !valid {
             state.quarantined_tasks.insert(task.clone());
@@ -611,6 +582,33 @@ pub async fn bind_task_origin(
 }
 
 impl FocusState {
+    pub(super) fn recent_work(
+        &self, conn: &Connection, conversation: &str, recent_users: &[String],
+    ) -> Result<Vec<serde_json::Value>, String> {
+        use crate::owl::{get_iri_property, is_instance_of};
+        let mut items = Vec::new();
+        for (task, origin) in &self.delegation_origins {
+            let Some(distance) = recent_users.iter().position(|id| id == &origin.user_message) else { continue };
+            if self.is_quarantined(&origin.user_message) || !is_instance_of(conn, task, "foundation:Task") {
+                continue;
+            }
+            let link = |s: &str, k: &str| get_iri_property(conn, s, k).map_err(|e| e.to_string());
+            if link(task, "foundation:delegatedFromConversation")?.as_deref() != Some(conversation)
+                || link(&origin.user_message, "foundation:partOfConversation")?.as_deref() != Some(conversation)
+                || DelegationOrigin::load(conn, &origin.user_message)? != *origin {
+                continue;
+            }
+            let Some(agent) = link(task, "foundation:assignee")? else { continue };
+            let objective = link(task, "foundation:taskObjective")?;
+            if !self.matches_delegation(task, objective.as_deref(), &agent) { continue; }
+            let Some(status) = link(task, "foundation:hasStatus")? else { continue };
+            items.push((distance, serde_json::json!({"task":task,"status":status,"agent":agent,
+                "request":origin.user_message,"objective":objective})));
+        }
+        items.sort_by_key(|(position,_)| *position);
+        Ok(items.into_iter().take(8).map(|(_,entry)|entry).collect())
+    }
+
     pub(crate) fn is_task_receipt(&self, message_iri: &str) -> bool {
         self.task_receipts.values().any(|(message, _)| message == message_iri)
     }
@@ -832,6 +830,7 @@ mod tests {
             delegation_requests: BTreeMap::new(),
             dispatch_attempts: BTreeMap::new(),
             delegation_origins: BTreeMap::new(),
+            delegation_specialists: BTreeMap::new(),
             task_status: BTreeMap::new(),
             task_receipts: BTreeMap::new(),
             pending_returns: BTreeMap::new(),
@@ -863,7 +862,7 @@ mod tests {
         }
         assert_eq!(s.select("Na verdade, prefiro Topic C", None).unwrap(), ["C"]);
         assert!(s.select("A estratégia é a mesma.",Some(&[])).unwrap().is_empty());
-        assert!(s.plan_user_focus("Mudando de assunto: esse objetivo",None).unwrap().1.is_some());
+        assert!(s.plan_user_focus("Mudando de assunto: esse objetivo",None).unwrap().1.is_none());
         s.last_focus = s.select("Compare Topic B e Topic A", None).unwrap();
         assert_eq!(s.select("Esses objetivos usam o mesmo projeto.", None).unwrap(), ["A","B"]);
         assert_eq!(s.select("A estratégia para os dois é a mesma.", None).unwrap(), ["A","B"]);
@@ -873,12 +872,12 @@ mod tests {
 
 
     #[test]
-    fn continuation_without_new_subject_keeps_the_last_focus() {
+    fn continuation_preserves_history_without_forcing_the_last_objective() {
         let mut state = state();
         state.objectives[0].title = "Project Continue".into();
 
         for prompt in ["Continue.", "Por favor, continue!", "PROSSIGA…", "Go on, please.", "Keep going!"] {
-            assert_eq!(state.select(prompt, None).unwrap(), ["B"], "{prompt}");
+            assert!(state.select(prompt, None).unwrap().is_empty(), "{prompt}");
         }
         for prompt in ["Continue com WA.", "Continue Task_123.", "Please continue: foundation:Task"] {
             assert!(state.select(prompt, None).unwrap().is_empty(), "{prompt}");
@@ -892,13 +891,13 @@ mod tests {
         assert_eq!(s.select("Topic B and Topic A", None).unwrap(), ["A", "B"]);
         assert!(s.includes("shared", &["A".into(), "B".into()]));
         assert!(!s.includes("private", &["A".into(), "B".into()]));
-        assert_eq!(s.select("continue", None).unwrap(), ["B"]);
+        assert!(s.select("continue", None).unwrap().is_empty());
         assert!(s.select("continue", Some(&[])).unwrap().is_empty());
         assert!(s.select("", Some(&["unknown".into()])).is_err());
         assert!(s.index_text().contains("Topic C"));
     }
     #[test]
-    fn standalone_and_shared_messages_do_not_leak() {
+    fn same_conversation_history_retains_standalone_and_cross_topic_messages() {
         use crate::commands::chat_storage::{AIConversationMessage, ContentBlock};
         let message = |id: &str, role: &str, block: ContentBlock| AIConversationMessage {
             tool_result_refs: vec![],
@@ -939,7 +938,7 @@ mod tests {
             .iter()
             .map(|m| m.iri.as_str())
             .collect();
-        assert_eq!(selected, ["new", "reply", "result"]);
+        assert_eq!(selected, ["shared", "private", "new", "reply", "result"]);
         assert!(!s.includes("shared", &["A".into()]));
         assert!(s.includes("shared", &["A".into(), "B".into()]));
     }
@@ -958,7 +957,7 @@ mod tests {
         s.quarantined_messages.insert("unresolved".into());
         let mut history = vec![
             msg("unresolved", "user", "isolated"),
-            msg("old", "user", "different subject"),
+            msg("old", "user", &"different subject ".repeat(2000)),
             msg("prior", "user", "Review synthetic duplicates"),
             msg("question", "assistant", "Retry the evaluation?"),
             msg("confirmation", "user", "Ok!"),
@@ -969,7 +968,7 @@ mod tests {
         for correction in ["Reorganize o objetivo e a solução.", "A minha estratégia é esse projeto.", "Ok!"] {
             history[4] = msg("confirmation", "user", correction);
             assert_eq!(select_history(&history, &s, &[]).iter().map(|m| m.iri.as_str()).collect::<Vec<_>>(),
-                       ["prior", "question", "confirmation"]);
+                       ["old", "prior", "question", "confirmation"]);
         }
         let selected = select_history(&history, &s, &[]);
         let mut req = crate::ai::GenerateRequest {
@@ -978,34 +977,39 @@ mod tests {
             blackboard_context: None, tools: None, supports_web_tools: false,
             thinking: None, tool_choice: None,
         };
-        crate::ai::objective_context::prepare(&mut req, &[], "[]", "test").unwrap();
+        let limit = 12_000;
+        crate::ai::objective_context::prepare_conversation(
+            &mut req, &[], "[]", "test", "conversation", limit, &[], None,
+        ).unwrap();
+        let input = crate::ai::objective_context::estimate(&req);
+        assert!(input > crate::ai::objective_context::INPUT_TARGET && input + 2048 <= limit);
         assert_eq!(req.messages.len(), 3);
         assert!(req.messages[2].is_context_continuation);
         assert!(req.messages[0].tool_result_refs.iter().any(|(_, s)| !s.is_empty()));
         assert_eq!(req.max_tokens, Some(2048));
 
         s.links.insert("prior".into(), vec!["elsewhere".into()]);
-        assert_eq!(select_history(&history, &s, &[]).len(), 1);
+        assert_eq!(select_history(&history, &s, &[]).len(), 4);
         s.links.insert("prior".into(), vec![]);
         s.quarantined_messages.insert("question".into());
-        assert_eq!(select_history(&history, &s, &[]).len(), 1);
+        assert_eq!(select_history(&history, &s, &[]).len(), 3);
         s.quarantined_messages.remove("question");
         history[4] = msg("confirmation", "user", "Ok, outro assunto.");
-        assert_eq!(select_history(&history, &s, &[]).len(), 1);
+        assert_eq!(select_history(&history, &s, &[]).len(), 4);
     }
 
     #[test]
-    fn names_require_boundaries_and_duplicates_require_selection() {
+    fn names_require_boundaries_and_duplicates_do_not_force_selection() {
         let mut s = state();
         s.objectives[0].title = "A".into();
         assert!(s.select("casa", None).unwrap().is_empty());
         assert_eq!(s.select("@A", None).unwrap(), ["A"]);
         s.objectives[1].title = "A".into();
-        assert!(s.select("@A", None).is_err());
+        assert!(s.select("@A", None).unwrap().is_empty());
     }
 
     #[test]
-    fn explicit_subject_change_creates_and_links_a_single_new_objective() {
+    fn explicit_subject_change_keeps_legacy_links_and_creates_no_objective() {
         use crate::eavto::{store, test_helpers::setup_test_db, Triple};
         let mut conn = setup_test_db();
         let iri = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
@@ -1032,8 +1036,7 @@ mod tests {
         seed_objective_schema(&mut conn);
         let prompt = "Mudando de assunto… revisar o Kanban do projeto.";
         let (ids, new) = previous.plan_user_focus(prompt, None).unwrap();
-        assert_eq!(new.as_ref().unwrap().title, "revisar o Kanban do projeto.");
-        assert!(!previous.last_focus.contains(&ids[0]));
+        assert!(new.is_none() && ids.is_empty());
         for _ in 0..2 {
             crate::owl::with_transaction(&mut conn, |conn| {
                 store_message_link(conn, "test:conv", "test:user", &ids, true, new.clone())
@@ -1046,9 +1049,9 @@ mod tests {
         .unwrap();
 
         let restored = load(&conn, "test:conv").unwrap();
-        assert_eq!(restored.objectives.len(), 1);
+        assert!(restored.objectives.is_empty());
         assert!(restored.is_quarantined("shared"));
-        assert!(owl_objective_exists(&conn, &ids[0]));
+        assert!(!owl_objective_exists(&conn, "A"));
         let archive = stored_focus(&conn, "test:conv").unwrap().unwrap();
         assert_eq!(archive["historicalFocus"], serde_json::json!([previous]));
         assert_eq!(restored.links["test:user"], ids);
@@ -1070,11 +1073,7 @@ mod tests {
         for prompt in ["revisar o Kanban", "mudando de assunto…", "novo assuntos"] {
             assert_eq!(state.plan_user_focus(prompt, None).unwrap(), (vec![], None), "{prompt}");
         }
-        assert_eq!(
-            state.plan_user_focus("Changing the subject — review the board.", None)
-                .unwrap().1.unwrap().title,
-            "review the board."
-        );
+        assert_eq!(state.plan_user_focus("Changing the subject — review the board.", None).unwrap(), (vec![], None));
     }
 
     #[test]
@@ -1215,7 +1214,7 @@ mod widget_focus_regression {
     use super::*;
 
     #[test]
-    fn explicit_change_with_old_objective_name_opens_new_focus() {
+    fn explicit_change_does_not_link_project_type_as_objective() {
         let mut state = FocusState::default();
         state.objectives.push(FocusObjective {
             id: "A".into(),
@@ -1229,9 +1228,7 @@ mod widget_focus_regression {
             "Mudando de assunto… aplica kanban no widget do foundation:Project. Um Kanban por classe.",
             None,
         ).unwrap();
-        assert!(new.is_some());
-        assert_ne!(ids, ["A"]);
-        state.objectives.push(new.unwrap());
+        assert!(new.is_none() && ids.is_empty());
         state.links.insert("test:old".into(), vec!["A".into()]);
         state.links.insert("test:new".into(), ids.clone());
         use crate::commands::chat_storage::{AIConversationMessage, ContentBlock};
@@ -1249,7 +1246,8 @@ mod widget_focus_regression {
         ];
         for history in [clean.as_slice(), with_history.as_slice()] {
             let projected = select_history(history, &state, &ids);
-            assert_eq!(projected.iter().map(|msg| msg.iri.as_str()).collect::<Vec<_>>(), ["test:new"]);
+            assert_eq!(projected.len(), history.len());
+            assert_eq!(projected.last().unwrap().iri, "test:new");
         }
     }
 }
@@ -1288,60 +1286,6 @@ pub(super) fn load_personal(
     Ok(result)
 }
 
-pub(super) fn personal_listing(text: &str, personal: &[FocusObjective]) -> Option<String> {
-    let question = text
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let question = question.strip_prefix("nova ").unwrap_or(&question);
-    let question = question.strip_suffix(" por favor").unwrap_or(question);
-    let question = question.strip_suffix(" ativos").unwrap_or(question);
-    if !matches!(
-        question,
-        "quais meus objetivos"
-            | "quais são meus objetivos"
-            | "quais são os meus objetivos"
-            | "liste meus objetivos"
-            | "mostre meus objetivos"
-            | "what are my goals"
-            | "what are my objectives"
-    ) {
-        return None;
-    }
-    if personal.is_empty() {
-        return Some("Não encontrei objetivos ativos com você como titular explícito. Os objetivos sem titular ainda precisam de revisão.".into());
-    }
-    let mut lines = vec!["Seus objetivos pessoais em andamento".to_owned()];
-    for child in [false, true] {
-        for o in personal.iter().filter(|o| o.parent_iri.is_some() == child) {
-            let title = o.title.split_whitespace().collect::<Vec<_>>().join(" ");
-            let title = title.replace(['[', ']', '<', '>', '*', '\u{60}'], "");
-            let parent = o
-                .parent_iri
-                .as_ref()
-                .and_then(|id| personal.iter().find(|p| &p.id == id));
-            let detail = match parent {
-                Some(p) => format!(
-                    " (subobjetivo de {})",
-                    p.title
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .replace(['[', ']', '<', '>', '*', '\u{60}'], "")
-                ),
-                None if child => " (subobjetivo)".to_string(),
-                None => String::new(),
-            };
-            lines.push(format!("- {title}{detail}"));
-        }
-    }
-    Some(lines.join("\n"))
-}
-
-// @story foundation:UserStory_1798410400966
-// @ac foundation:AcceptanceCriterion_1798497907957
 #[cfg(test)]
 mod owner_tests {
     use super::super::conversation::NOVA_CONVERSATION as NOVA;
@@ -1424,9 +1368,8 @@ mod owner_tests {
             &state,
         )
         .unwrap();
-        assert!(plan.status_reply.unwrap().contains("Horta comunitária"));
         assert!(
-            plan.delegation.is_none() && plan.new_objective.is_none() && plan.focus_ids.is_empty()
+            plan.delegation.is_none() && plan.focus_ids.is_empty()
         );
         let first = load_personal(&conn, NOVA).unwrap();
         let index = state.index_with_personal(&first);
@@ -1434,14 +1377,13 @@ mod owner_tests {
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[2]["parentObjectiveIri"], "test:b");
         assert_eq!(entries[0]["owner"], "foundation:ThisUser");
-        let answer = personal_listing("Quais meus objetivos?", &first).unwrap();
+        let answer = state.context_index(&[], &first);
         assert!(
             answer.contains("Horta comunitária")
                 && answer.contains("Plantar ervas")
                 && answer.contains("Curso de música")
         );
         assert!(!answer.contains("Projeto") && !answer.contains("Outro filho"));
-        assert!(personal_listing("Quais meus objetivos? E crie uma tarefa.", &first).is_none());
         assert!(load_personal(&conn, "test:otherConversation")
             .unwrap()
             .is_empty());
@@ -1468,7 +1410,7 @@ mod owner_tests {
         assert!(!state
             .index_with_personal(&updated)
             .contains("Horta comunitária"));
-        let answer = personal_listing("Quais são os meus objetivos?", &updated).unwrap();
+        let answer = state.context_index(&[], &updated);
         assert!(answer.contains("Plantar ervas") && !answer.contains("Horta comunitária"));
     }
 }

@@ -607,8 +607,11 @@ mod tests {
             MEMORY_SEARCHES.with(|calls| calls.set(0));
             assert!(!should_retrieve(prompt, false, false), "send gate: {prompt}");
             let (selected, new) = focus.plan_user_focus(prompt, None).unwrap();
-            assert_eq!(selected, ["A"]);
-            assert!(new.is_none());
+            // Context comes from the previous exchange. Continuing neither
+            // assigns its business goal nor mutates a previously linked record.
+            assert!(selected.is_empty() && new.is_none());
+            assert_eq!(focus.last_focus, ["A"]);
+            assert_eq!(focus.objectives[0].summary, "O plano está salvo");
             // Recovery/edit callers use this same guarded lookup directly.
             assert!(run_subconscious(prompt, None, &conn).is_empty());
             assert_eq!(MEMORY_SEARCHES.with(|calls| calls.get()), 0, "{prompt}");

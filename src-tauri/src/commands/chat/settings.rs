@@ -141,9 +141,11 @@ pub fn load_agent_config(
         Object::Integer(n) => Some(n as usize),
         _ => None,
     });
-    let max_tokens = preferred_tokens
-        .or(model_tokens)
-        .unwrap_or(DEFAULT_MAX_INPUT_TOKENS);
+    let max_tokens = match (preferred_tokens, model_tokens) {
+        (Some(preference), Some(capacity)) => preference.min(capacity),
+        (Some(value), None) | (None, Some(value)) => value,
+        _ => DEFAULT_MAX_INPUT_TOKENS,
+    };
 
     let supports_web_tools = crate::owl::entity_predicate_values_as_of(
         conn,

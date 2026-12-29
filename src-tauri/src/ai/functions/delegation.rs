@@ -17,7 +17,7 @@ pub(crate) fn definition() -> ToolDefinition {
             "type": "object",
             "properties": {
                 "agent_iri": {"type": "string", "description": "IRI or unique exact label of the selected active SoftwareAgent."},
-                "objective_iri": {"type": ["string", "null"], "description": "Existing Objective IRI, independent of chat selection. Omit only when the originating message has one unambiguous active Objective."},
+                "objective_iri": {"type": ["string", "null"], "description": "Optional. Use a verified, relevant Objective IRI or null. Never create an objective to delegate."},
                 "instruction": {"type": "string", "description": "Complete requirements, target and constraints for the specialist."},
                 "expected_result": {"type": "string", "description": "Observable deliverable and acceptance conditions."}
             },
@@ -113,8 +113,7 @@ fn transact(
 
     // Use the same batch path as assert_individual so queued ontology events,
     // recalculation and Task scheduling observe only the committed transaction.
-    let clarification = std::cell::OnceCell::new();
-    let mut response = batch::run_atomic(conn, &json!([null]), app, |conn, _| {
+    batch::run_atomic(conn, &json!([null]), app, |conn, _| {
         let result = (|| -> Result<Value, String> {
             let mut state = focus::load(conn, conversation)?;
             for message in [assistant_message, user_message] {
@@ -134,42 +133,30 @@ fn transact(
             let agent = resolve_specialist(conn, request.agent_iri.trim(), &sender)?;
             let origin = focus::DelegationOrigin::load(conn, user_message)?;
             // @ac foundation:AcceptanceCriterion_1798552801736
-            let requested = request.objective_iri.as_deref();
-            let objective = match primary_objective(conn, &state, user_message, requested) {
-                Ok(id) => id,
-                Err(error) if requested.is_none() => {
-                    let decision = crate::commands::chat::focus_identity::missing_target(
-                        conn, conversation, &state, &origin, &scope,
-                    )?;
-                    let Some(iri) = decision.correction else {
-                        let _ = clarification.set(decision.candidates);
-                        return Err(error);
-                    };
-                    primary_objective(conn, &state, user_message, Some(&iri))?
-                }
-                Err(error) => return Err(error),
-            };
-            let key_for = |objective: Option<&str>| {
-                let identity = json!([user_message, agent, objective, instruction, expected]);
-                hex::encode(Sha256::digest(identity.to_string().as_bytes()))
-            };
-            // Legacy requests hashed null for implicit selection. Check the old
-            // key before creating a task, without relinking any historical task.
-            let key = key_for(Some(&objective));
-            let legacy_key = key_for(None);
-            // A change in project membership between two attempts must not
-            // silently create a second task for the same implicit request.
-            if requested.is_none() && state.delegation_origins.iter().any(|(task, old)| {
-                old == &origin && state.task_origins.get(task).is_some_and(|ids| {
-                    ids.iter().any(|id| id != &objective
-                        && state.delegation_requests.get(&key_for(Some(id))) == Some(task))
-                })
-            }) {
-                return Err("This request was already delegated with another Objective.".into());
+            let window = crate::commands::chat::history_reset::load_window(conn, conversation)?;
+            if !window.visible(user_message) || !window.visible(assistant_message)
+                || state.is_quarantined(user_message) || state.is_quarantined(assistant_message)
+                || state.is_task_receipt(user_message) {
+                return Err("Delegation origin is no longer available.".into());
             }
-            if let Some(task) = state.delegation_requests.get(&key)
-                .or_else(|| state.delegation_requests.get(&legacy_key)).cloned()
-            {
+            let objective = primary_objective(conn, &state, user_message, request.objective_iri.as_deref())?;
+            // Identity is conversation + exact request revision + specialist + work.
+            // Objective metadata may neither authorize nor duplicate a dispatch.
+            let digest = |value: Value| hex::encode(Sha256::digest(value.to_string().as_bytes()));
+            let key = digest(json!([conversation, origin, agent, instruction, expected]));
+            let legacy = |id: Option<&str>| digest(json!([user_message, agent, id, instruction, expected]));
+            let existing = state.delegation_requests.get(&key)
+                .or_else(|| state.delegation_requests.get(&legacy(objective.as_deref())))
+                .or_else(|| state.delegation_requests.get(&legacy(None)))
+                .or_else(|| state.delegation_origins.iter().find_map(|(task, prior)| {
+                    if prior.user_message != user_message { return None; }
+                    // Old ledgers key on objective. An edit cannot authorize a
+                    // second effect with exactly the same specialist and work.
+                    let old = digest(json!([conversation, prior, agent, instruction, expected]));
+                    state.delegation_requests.get(&old).or_else(||
+                        state.task_origins.get(task)?.iter().find_map(|id| state.delegation_requests.get(&legacy(Some(id)))))
+                }));
+            if let Some(task) = existing.cloned() {
                 let previous = get_iri_property(conn, &task, "foundation:taskObjective")
                     .map_err(|error| error.to_string())?;
                 let task_conversation = get_iri_property(conn, &task, "foundation:delegatedFromConversation")
@@ -178,10 +165,10 @@ fn transact(
                     .map_err(|error| error.to_string())?;
                 if !is_instance_of(conn, &task, "foundation:Task")
                     || assignee.as_deref() != Some(agent.as_str())
-                    || previous.as_deref() != Some(objective.as_str())
+                    || previous != objective
                     || task_conversation.as_deref() != Some(conversation)
-                    || !state.task_origins.get(&task).is_some_and(|ids| ids.contains(&objective))
-                    || state.delegation_origins.get(&task).is_some_and(|previous| previous != &origin)
+                    || !state.matches_delegation(&task, objective.as_deref(), &agent)
+                    || state.delegation_origins.get(&task) != Some(&origin)
                 {
                     return Err("This request has a prior task with a different Objective selection or origin. Review the existing task before delegating again.".into());
                 }
@@ -191,21 +178,23 @@ fn transact(
                 return Err("No matching verified receipt. Do not dispatch this request again.".into());
             }
             let title: String = expected.lines().next().unwrap_or(expected).chars().take(96).collect();
+            let mut properties = vec![
+                json!({"property_iri":"foundation:assignee","values":[agent]}),
+                json!({"property_iri":"foundation:delegatedFromConversation","values":[conversation]}),
+                json!({"property_iri":"foundation:hasStatus","values":["foundation:InProgress"]}),
+            ];
+            add_objective(&mut properties, objective.as_deref());
             let task = asserted_iri(individual::assert_individual_one(
                 conn,
                 &json!({
                     "class_iri":"foundation:Task","label":title,
                     "comment":format!("{instruction}\n\nExpected result\n{expected}"),
-                    "properties":[
-                        {"property_iri":"foundation:assignee","values":[agent]},
-                        {"property_iri":"foundation:taskObjective","values":[&objective]},
-                        {"property_iri":"foundation:delegatedFromConversation","values":[conversation]},
-                        {"property_iri":"foundation:hasStatus","values":["foundation:InProgress"]},
-                    ],
+                    "properties":properties,
                 }),
             ))?;
             state.delegation_origins.insert(task.clone(), origin);
-            let ids = vec![objective.clone()];
+            state.delegation_specialists.insert(task.clone(), agent.clone());
+            let ids: Vec<_> = objective.iter().cloned().collect();
             state.task_origins.insert(task.clone(), ids.clone());
             state.delegation_requests.insert(key.clone(), task.clone());
             focus::save(conn, conversation, &state)?;
@@ -220,11 +209,13 @@ fn transact(
             },
             Err(error) => failure(error),
         }
-    });
-    if let Some(candidates) = clarification.into_inner() {
-        response.result = Some(json!({"code":"objective_required","candidates":candidates}));
+    })
+}
+
+fn add_objective(properties: &mut Vec<Value>, objective: Option<&str>) {
+    if let Some(iri) = objective {
+        properties.push(json!({"property_iri":"foundation:taskObjective","values":[iri]}));
     }
-    response
 }
 
 pub(crate) const SUBTASK_TOOL: &str = "delegate_subtask";
@@ -234,7 +225,7 @@ const ACTIVE_AGENT: &str = "foundation:Status_1773183515321";
 pub(crate) struct TaskDelegation {
     parent: String,
     sender: String,
-    objective: String,
+    objective: Option<String>,
     recipients: Vec<String>,
     labels: std::collections::BTreeMap<String, String>,
     conversation: String,
@@ -272,10 +263,8 @@ impl TaskDelegation {
         if !is_instance_of(conn, &origin, "foundation:AIConversation") {
             return Ok(None);
         }
-        let Some(objective) = link(parent, "foundation:taskObjective")? else {
-            return Ok(None);
-        };
-        if !is_instance_of(conn, &objective, "foundation:Objective") {
+        let objective = link(parent, "foundation:taskObjective")?;
+        if objective.as_ref().is_some_and(|iri| !is_instance_of(conn, iri, "foundation:Objective")) {
             return Ok(None);
         }
         // @story foundation:UserStory_1798410400966
@@ -288,7 +277,7 @@ impl TaskDelegation {
         let state = focus::load(conn, &origin)?;
         let Some(turn) = state.delegation_origins.get(parent) else { return Ok(None) };
         if coordinator == sender
-            || !state.task_origins.get(parent).is_some_and(|ids| ids.contains(&objective))
+            || !state.matches_delegation(parent, objective.as_deref(), sender)
             || link(&turn.user_message, "foundation:partOfConversation")?.as_ref() != Some(&origin)
             || focus::DelegationOrigin::load(conn, &turn.user_message)? != *turn
         {
@@ -342,7 +331,7 @@ impl TaskDelegation {
         if !self.still_authorized(conn, recipient)?
             || !is_instance_of(conn, child, "foundation:Task")
             || field("foundation:assignee")?.as_deref() != Some(recipient)
-            || field("foundation:taskObjective")?.as_ref() != Some(&self.objective)
+            || field("foundation:taskObjective")? != self.objective
             || !crate::owl::has_property_iri(conn, child, "foundation:relatedTo", &self.parent)
             || field("foundation:delegatedFromConversation")?.is_some()
         {
@@ -408,6 +397,12 @@ impl TaskDelegation {
                 // No delegatedFromConversation: the caller resumes with the structured
                 // tool result, rather than receiving a second, standalone chat receipt.
                 let title: String = expected.lines().next().unwrap_or(expected).chars().take(96).collect();
+                let mut properties = vec![
+                    json!({"property_iri":"foundation:assignee","values":[recipient]}),
+                    json!({"property_iri":"foundation:relatedTo","values":[self.parent]}),
+                    json!({"property_iri":"foundation:hasStatus","values":["foundation:InProgress"]}),
+                ];
+                add_objective(&mut properties, self.objective.as_deref());
                 asserted_iri(individual::assert_individual_at(conn, &json!({
                     "class_iri":"foundation:Task",
                     "label":title,
@@ -415,12 +410,7 @@ impl TaskDelegation {
 
 Expected result
 {expected}"),
-                    "properties":[
-                        {"property_iri":"foundation:assignee","values":[recipient]},
-                        {"property_iri":"foundation:taskObjective","values":[self.objective]},
-                        {"property_iri":"foundation:relatedTo","values":[self.parent]},
-                        {"property_iri":"foundation:hasStatus","values":["foundation:InProgress"]}
-                    ]
+                    "properties":properties,
                 }), Some(&child)))?;
                 Ok(json!({"iri":child,"objective_iri":self.objective,"reused":false}))
             })();
@@ -655,6 +645,9 @@ mod tests {
 
     #[test]
     fn nova_to_read_only_analyst_to_configured_specialists_reuses_tasks_and_inherits_the_objective() {
+        for target in [Some("test:objective"), None] { verify_children(target); }
+    }
+    fn verify_children(objective: Option<&str>) {
         use crate::eavto::{Object, Triple};
         let mut conn = fixture();
         let iri = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
@@ -677,8 +670,11 @@ mod tests {
             }
         }
         crate::owl::assert_raw_triples_with_tx(&mut conn, &facts, "test").unwrap();
+        if objective.is_none() {
+            focus::save(&mut conn, "test:conversation", &focus::FocusState::default()).unwrap();
+        }
         let request = json!({
-            "agent_iri":"test:analyst", "objective_iri":"test:objective",
+            "agent_iri":"test:analyst", "objective_iri":objective,
             "instruction":"Coordinate a synthetic report",
             "expected_result":"Validated live report"
         });
@@ -719,7 +715,7 @@ mod tests {
             capability.verify_return(&conn, &child, target).unwrap();
             assert!(capability.verify_return(&conn, &child, "test:nova").is_err());
             assert_eq!(get_iri_property(&conn, &child, "foundation:assignee").unwrap().as_deref(), Some(target));
-            assert_eq!(get_iri_property(&conn, &child, "foundation:taskObjective").unwrap().as_deref(), Some("test:objective"));
+            assert_eq!(get_iri_property(&conn, &child, "foundation:taskObjective").unwrap().as_deref(), objective);
             assert!(crate::owl::has_property_iri(&conn, &child, "foundation:relatedTo", &parent));
             assert!(get_iri_property(&conn, &child, "foundation:delegatedFromConversation").unwrap().is_none());
 
@@ -743,7 +739,7 @@ mod tests {
             Some("foundation:Completed")).unwrap();
         assert!(focus::receipt_exists(&conn, "test:conversation", &parent, 1, report).unwrap());
         let state = focus::load(&conn, "test:conversation").unwrap();
-        assert_eq!(state.links["test:result"], ["test:objective"]);
+        assert_eq!(state.links["test:result"], objective.into_iter().collect::<Vec<_>>());
         assert_eq!(state.task_receipts.len(), 1);
     }
 
@@ -891,15 +887,15 @@ mod explicit_objective_tests {
     #[tokio::test]
     async fn omitted_target_resolves_only_verified_origin_and_keeps_one_receipt() {
         use crate::commands::chat_storage::create_delegated_result_message;
-        for (text, expected) in [
-            ("Revise o escopo do projeto V22", PROJ),
-            ("Use meu objetivo test:c", "test:c"),
+        for text in [
+            "Revise o escopo do projeto V22",
+            "Use meu objetivo test:c",
         ] {
             let (mut conn, args) = with_request(text, false);
             let result = dispatch(&mut conn, &args);
             assert!(result.success, "{:?}", result.error);
             let row = &result.result.unwrap()["results"][0];
-            assert_eq!(row["objective_iri"], expected);
+            assert!(row["objective_iri"].is_null());
             let task = row["iri"].as_str().unwrap().to_string();
             let repeated = dispatch(&mut conn, &args).result.unwrap();
             assert_eq!(repeated["results"][0]["iri"], task);
@@ -924,85 +920,25 @@ mod explicit_objective_tests {
         }
     }
 
-    // @ac foundation:AcceptanceCriterion_1798552801752
     #[test]
-    fn omitted_target_disambiguates_without_guessing_or_writing() {
-        let (mut conn, args) = with_request("Revise o projeto V22", true);
-        let tx = crate::owl::current_snapshot_tx(&conn).unwrap();
-        let denied = dispatch(&mut conn, &args);
-        assert!(!denied.success);
-        let detail = denied.result.expect("objective decision");
-        assert_eq!(detail["code"], "objective_required");
-        let candidates = detail["candidates"].as_array().unwrap();
-        assert_eq!(candidates.len(), 2);
-        assert!(candidates.iter().any(|item| item["iri"] == PROJ
-            && item["title"] == "Publicar versão"
-            && item["association"] == "project"
-            && item["status"] == "foundation:Pending"));
-        assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), tx);
-        for text in [
-            "Revise o escopo",
-            "Não use o projeto V22",
-            "Compare test:c e test:project",
-            "Verifique o projeto test:missing",
-            "Compare os objetivos test:c e test:unknown",
-        ] {
-            let (mut conn, mut request) = with_request(text, false);
+    fn ambiguous_target_does_not_invent_a_link_or_require_clarification() {
+        for multiple in [true, false] {
+            let (mut conn, args) = with_request("Revise o projeto V22", multiple);
+            let before = focus::load(&conn, CONV).unwrap();
+            let response = dispatch(&mut conn, &args);
+            let task = response.result.unwrap()["results"][0]["iri"].as_str().unwrap().to_string();
+            let after = focus::load(&conn, CONV).unwrap();
+            assert_eq!(before.links, after.links);
+            assert_eq!(before.objectives, after.objectives);
+            assert!(after.task_origins[&task].is_empty());
+            assert_eq!(after.delegation_specialists[&task], PO);
+            assert!(get_iri_property(&conn, &task, "foundation:taskObjective").unwrap().is_none());
+            let mut changed = args.clone();
+            changed["objective_iri"] = json!(PROJ);
             let tx = crate::owl::current_snapshot_tx(&conn).unwrap();
-            assert!(!dispatch(&mut conn, &request).success, "{text}");
-            request["objective_iri"] = json!("test:project");
-            assert!(!dispatch(&mut conn, &request).success);
+            assert!(!dispatch(&mut conn,&changed).success);
             assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), tx);
         }
-    }
-
-    #[test]
-    fn omitted_target_checks_ownership_permissions_and_retry_after_change() {
-        use crate::ai::tool_scope::Scope;
-        use crate::commands::chat::conversation::NOVA_CONVERSATION as NOVA;
-        use crate::commands::chat::focus_identity::missing_target;
-        let (mut conn, _) = with_request("Planeje meu objetivo Cuidar da horta", false);
-        let origin = focus::DelegationOrigin::load(&conn, "test:user").unwrap();
-        let state = focus::load(&conn, CONV).unwrap();
-        let iri = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
-        crate::owl::assert_raw_triples_with_tx(
-            &mut conn,
-            &[
-                iri(NOVA, "rdf:type", "foundation:AIConversation"),
-                iri(NOVA, "foundation:hasParticipant", "foundation:ThisUser"),
-            ],
-            "test",
-        )
-        .unwrap();
-        for (conversation, scope, expected) in [
-            (NOVA, Scope::legacy(), Some("test:c")),
-            (CONV, Scope::legacy(), None),
-            (
-                NOVA,
-                Scope::from_names(true, vec!["assert_individual".into()]),
-                None,
-            ),
-        ] {
-            let decision = missing_target(&conn, conversation, &state, &origin, &scope).unwrap();
-            assert_eq!(decision.correction.as_deref(), expected);
-            if expected.is_none() {
-                assert!(decision.candidates.is_empty());
-            }
-        }
-        let (mut conn, args) = with_request("Revise o escopo do projeto V22", false);
-        assert!(dispatch(&mut conn, &args).success);
-        let mut state = focus::load(&conn, CONV).unwrap();
-        state
-            .links
-            .insert("test:user".into(), vec!["test:c".into()]);
-        focus::save(&mut conn, CONV, &state).unwrap();
-        let tx = crate::owl::current_snapshot_tx(&conn).unwrap();
-        assert!(!dispatch(&mut conn, &args).success);
-        assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), tx);
-        assert_eq!(
-            focus::load(&conn, CONV).unwrap().delegation_requests.len(),
-            1
-        );
     }
 
     // @ac foundation:AcceptanceCriterion_1798514958722
@@ -1127,7 +1063,6 @@ mod explicit_objective_tests {
             focus::save(&mut conn, CONV, &state).unwrap();
             let tx = crate::owl::current_snapshot_tx(&conn).unwrap();
             for invalid in [
-                Value::Null,
                 json!(""),
                 json!("test:project"),
                 json!("test:missing"),
@@ -1136,9 +1071,6 @@ mod explicit_objective_tests {
                 bad["objective_iri"] = invalid;
                 assert!(!dispatch(&mut conn, &bad).success);
             }
-            let mut omitted = request.clone();
-            omitted.as_object_mut().unwrap().remove("objective_iri");
-            assert!(!dispatch(&mut conn, &omitted).success);
             for key in ["agent_iri", "instruction", "expected_result"] {
                 let mut bad = request.clone();
                 bad[key] = if key == "agent_iri" {

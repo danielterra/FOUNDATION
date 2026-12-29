@@ -133,12 +133,9 @@ fn valid(
         return Ok(false);
     }
     let objective = iri(conn, task, "foundation:taskObjective")?;
-    Ok(objective.is_some_and(|id| {
-        state
-            .task_origins
-            .get(task)
-            .is_some_and(|ids| ids.contains(&id))
-    }))
+    let Some(assignee) = iri(conn, task, "foundation:assignee")? else { return Ok(false) };
+    Ok(owl::is_instance_of(conn, task, "foundation:Task")
+        && state.matches_delegation(task, objective.as_deref(), &assignee))
 }
 
 fn next(conn: &Connection, conv: &str) -> Result<Option<Job>, String> {
@@ -434,6 +431,9 @@ mod tests {
     use crate::eavto::{Object, Triple};
     const C: &str = "test:conversation";
     fn fixture() -> (Connection, String, i64) {
+        setup(true)
+    }
+    fn setup(linked: bool) -> (Connection, String, i64) {
         let mut conn = delegation::fixture();
         let iri = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
         let lit = |s: &str, p: &str, o: &str| {
@@ -477,7 +477,12 @@ mod tests {
             "test",
         )
         .unwrap();
-        let args = serde_json::json!({"agent_iri":"test:widget-designer","objective_iri":"test:objective","instruction":"Revisar totais da horta","expected_result":"Total e cobertura"});
+        if !linked {
+            let mut state = focus::load(&conn, C).unwrap();
+            state.links.clear();
+            focus::save(&mut conn, C, &state).unwrap();
+        }
+        let args = serde_json::json!({"agent_iri":"test:widget-designer","objective_iri":linked.then_some("test:objective"),"instruction":"Revisar totais da horta","expected_result":"Total e cobertura"});
         let response = delegation::create(&mut conn, C, "test:assistant", "test:user", &args, None);
         assert!(response.success, "delegation setup: {:?}", response.error);
         let result = response.result.unwrap();
@@ -739,6 +744,7 @@ mod tests {
                 iri("foundation:hasStatus", "foundation:Completed"),
                 iri("foundation:delegatedFromConversation", C),
                 iri("foundation:taskObjective", "test:b"),
+                iri("foundation:assignee", "test:widget-designer"),
                 Triple::new(
                     &second,
                     "foundation:result",
@@ -808,7 +814,11 @@ mod tests {
     }
     #[tokio::test]
     async fn durable_return_reopens_the_synthetic_database_and_keeps_attempts_independent() {
-        let (mut db, task, run) = fixture();
+        reopen(true).await;
+        reopen(false).await;
+    }
+    async fn reopen(linked: bool) {
+        let (mut db, task, run) = setup(linked);
         enqueue(&mut db, C, &task, run, "foundation:Completed").unwrap();
         crate::owl::assert_raw_triples_with_tx(
             &mut db,

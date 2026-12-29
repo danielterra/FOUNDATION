@@ -304,7 +304,7 @@ mod tests {
                 s.links.clear();
                 s.objectives.clear();
                 focus::save(&mut c, C, &s).unwrap();
-                v["objective_iri"] = Value::Null;
+                v["agent_iri"] = json!("test:unavailable");
             }
             if step == 2 {
                 let mut s = state(&c);
@@ -317,9 +317,7 @@ mod tests {
             assert!(!err.success);
             let info = err.result.unwrap();
             assert_eq!(info["recovery"], "stop");
-            if step == 1 {
-                assert_eq!(info["code"], "objective_required");
-            }
+            assert_ne!(info["code"], "objective_required");
             assert!(!send(&mut c, &request()).success);
             assert!(state(&c).delegation_requests.is_empty());
         }

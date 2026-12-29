@@ -134,6 +134,43 @@ mod tests {
     }
 
     #[test]
+    fn capacity_includes_tools_output_summary_and_the_whole_newest_exchange() {
+        let mut summary = ChatMessage::text("user", "Earlier summary: KITE");
+        summary.is_context_summary = true;
+        let mut req = request(vec![
+            summary,
+            ChatMessage::text("user", "stale ".repeat(12000)),
+            ChatMessage::text("assistant", "superseded"),
+            ChatMessage::text("user", "current request"),
+            ChatMessage::with_blocks("assistant", vec![ContentBlock::ToolUse {
+                id: "q".into(), name: "read".into(), input: serde_json::json!({}),
+            }]),
+            ChatMessage::with_blocks("user", vec![ContentBlock::ToolResult {
+                tool_use_id:"q".into(), content:"data result".into(), is_error:None,
+            }]),
+            ChatMessage::text("assistant","report ready"),
+            ChatMessage::text("user","e aí?"),
+        ]);
+        req.tools = Some(vec![crate::ai::functions::delegation::definition()]);
+        let capacity=3600;
+        prepare_conversation(&mut req,&[],"[]","agent","chat:1",capacity,&[],None).unwrap();
+        let body = serde_json::to_string(&message_view(&req.messages)).unwrap();
+        for need in ["KITE","current request","data result","report ready","e aí?"] {
+            assert!(body.contains(need),"{need}");
+        }
+        assert!(!body.contains("superseded"));
+        assert!(estimate(&req)+2048 <= capacity);
+        let key=cache_scope(&req.messages).unwrap().1.to_owned();
+        prepare_conversation(&mut req,&["new".into()],"[]","agent","chat:1",capacity,&[],None).unwrap();
+        assert_eq!(cache_scope(&req.messages).unwrap().1,key);
+        prepare_conversation(&mut req,&[],"[]","agent","chat:2",capacity,&[],None).unwrap();
+        assert_ne!(cache_scope(&req.messages).unwrap().1,key);
+        let mut over=request(vec![ChatMessage::text("user","current ".repeat(6000))]);
+        assert!(prepare_conversation(&mut over,&[],"[]","agent","chat:1",capacity,&[],None).is_err());
+        assert_eq!(over.messages.len(),1);
+    }
+
+    #[test]
     fn policy_changes_invalidate_but_global_index_changes_do_not_change_scope() {
         let mut req = request(vec![ChatMessage::text("user", "question")]);
         prepare(&mut req, &["A".into()], "C pending", "agent").unwrap();
@@ -216,6 +253,7 @@ pub(crate) fn is_request(message: &ChatMessage) -> bool {
 
 // ChatMessage uses a flattened untagged content enum. Serialize the
 // provider-visible fields explicitly for estimates, without private metadata.
+#[cfg(test)]
 fn message_view(messages: &[ChatMessage]) -> Vec<(&str, &MessageContent)> {
     messages.iter().map(|m| (m.role.as_str(), &m.content)).collect()
 }
@@ -223,28 +261,27 @@ fn message_view(messages: &[ChatMessage]) -> Vec<(&str, &MessageContent)> {
 // This is a conservative projection for providers without a local tokenizer.
 // The local adapter must also enforce its actual rendered-token and memory limits.
 pub(crate) fn estimate(request: &GenerateRequest) -> usize {
-    let bytes = serde_json::to_vec(&(
-        &request.system,
-        &request.tools,
-        &request.blackboard_context,
-        message_view(&request.messages),
-    ))
-    .map_or(usize::MAX, |bytes| bytes.len());
-    bytes.saturating_add(2) / 3 + 32usize.saturating_mul(request.messages.len().saturating_add(3))
+    estimate_without(request, 0..0)
 }
 
-fn scope_digest(focus_ids: &[String], agent_id: &str, request: &GenerateRequest) -> String {
+fn estimate_without(request: &GenerateRequest, skip: std::ops::Range<usize>) -> usize {
+    let visible = request.messages[..skip.start].iter().chain(&request.messages[skip.end..])
+        .map(|m| (m.role.as_str(), &m.content)).collect::<Vec<_>>();
+    let bytes = serde_json::to_vec(&(
+        &request.system, &request.tools, &request.blackboard_context, &visible,
+    ))
+    .map_or(usize::MAX, |bytes| bytes.len());
+    bytes.saturating_add(2) / 3 + 32usize.saturating_mul(visible.len().saturating_add(3))
+}
+
+fn scope_digest(conversation: &str, agent_id: &str, request: &GenerateRequest) -> String {
     use sha2::{Digest, Sha256};
-    let mut ids = focus_ids.to_vec();
-    ids.sort();
-    ids.dedup();
     // The rendered tool definitions are also the effective tool permission set.
     let mut tools = request.tools.clone().unwrap_or_default();
     tools.sort_by(|a, b| a.name.cmp(&b.name));
     let hash = |bytes: Vec<u8>| hex::encode(Sha256::digest(bytes));
     let policy = serde_json::to_vec(&(2u8, agent_id, &tools)).expect("serializable context policy");
-    let focus = serde_json::to_vec(&ids).expect("serializable focus");
-    format!("{}:{}", hash(policy), hash(focus))
+    format!("{}:{}", hash(policy), hash(conversation.as_bytes().to_vec()))
 }
 
 pub(crate) fn cache_scope(messages: &[ChatMessage]) -> Option<(&str, &str)> {
@@ -288,13 +325,25 @@ fn remove_index(message: &mut ChatMessage) {
         .retain(|(kind, _)| kind != SCOPE_REF);
 }
 
-/// Project only complete historical turns. The current request, open tool
-/// chain, instructions and complete active-objective index remain indivisible.
+#[cfg(test)]
 pub(crate) fn prepare(
     request: &mut GenerateRequest,
     focus_ids: &[String],
     index_text: &str,
     agent_id: &str,
+) -> Result<(), String> {
+    prepare_conversation(request, focus_ids, index_text, agent_id, "test:conversation",
+        INPUT_TARGET + request.max_tokens.unwrap_or_default() as usize, &[], None)
+}
+
+// @solution foundation:Solution_1798560208111
+// A conversation, not a topic label, scopes the request. Authorization and
+// reset boundaries are applied by the storage loader before projection.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_conversation(
+    request: &mut GenerateRequest, focus_ids: &[String], index_text: &str,
+    agent_id: &str, conversation: &str, capacity: usize,
+    work: &[serde_json::Value], prior_dispatch: Option<&str>,
 ) -> Result<(), String> {
     for message in &mut request.messages {
         remove_index(message);
@@ -307,24 +356,23 @@ pub(crate) fn prepare(
             seen_request = true;
         }
     }
-    let current = request
-        .messages
-        .iter()
-        .rposition(is_request)
-        .ok_or_else(|| "Objective context requires a current user request".to_string())?;
-    let digest = scope_digest(focus_ids, agent_id, request);
+    let budget = capacity.saturating_sub(request.max_tokens.unwrap_or_default() as usize);
+    let Some(current) = request.messages.iter().rposition(is_request) else {
+        // Some resumptions contain a tool result only. Never require or
+        // fabricate a human utterance solely to attach optional metadata.
+        return check_required(request, budget);
+    };
+    let digest = scope_digest(conversation, agent_id, request);
     // Encode as data so an objective title cannot introduce template markers.
     let mut selected = focus_ids.to_vec();
     selected.sort();
     selected.dedup();
     let active = serde_json::from_str::<serde_json::Value>(index_text)
         .unwrap_or_else(|_| serde_json::Value::String(index_text.to_owned()));
-    let index = serde_json::to_string(&serde_json::json!({
-        "selectedObjectiveIris": selected, "activeObjectives": active
-    }))
-    .map_err(|e| e.to_string())?
-    .replace('<', "\\u003c")
-    .replace('>', "\\u003e");
+    let mut metadata = serde_json::json!({"selectedObjectiveIris":selected, "activeObjectives":active});
+    if !work.is_empty() { metadata["recentTasks"] = serde_json::json!(work); }
+    if let Some(note) = prior_dispatch { metadata["priorDispatch"] = serde_json::json!(note); }
+    let index = metadata.to_string().replace('<', "\\u003c").replace('>', "\\u003e");
     let suffix = format!("{INDEX_START}{index}{INDEX_END}");
     match &mut request.messages[current].content {
         MessageContent::Text(text) => text.push_str(&suffix),
@@ -332,43 +380,35 @@ pub(crate) fn prepare(
     }
     request.messages[current]
         .tool_result_refs
-        .push((SCOPE_REF.into(), digest));
+        .push((SCOPE_REF.into(), digest.clone()));
 
-    // Remove complete old turns in one pass. Keep a small prior turn only
-    // when the mandatory current context already exceeds the soft target.
-    let starts: Vec<usize> = request.messages.iter().enumerate()
-        .filter_map(|(i, m)| is_request(m).then_some(i)).collect();
-    let mut projected = estimate(request);
-    let mut end = starts.first().copied().unwrap_or(0);
-    for pair in starts.windows(2) {
-        if projected <= INPUT_TARGET { break; }
-        if request.messages[pair[0]..pair[1]].iter().any(|m| m.is_context_summary) { break; }
-        let removed = serde_json::to_vec(&message_view(&request.messages[pair[0]..pair[1]]))
-            .map_or(usize::MAX, |bytes| bytes.len());
-        let cost = removed / 3 + 32 * (pair[1] - pair[0]);
-        let last_previous = pair[1] == *starts.last().unwrap_or(&0);
-        if last_previous && cost <= 256 && projected.saturating_sub(cost) > INPUT_TARGET { break; }
-        projected = projected.saturating_sub(cost);
-        end = pair[1];
+    if estimate(request) <= budget { return Ok(()); }
+    let starts: Vec<_> = request.messages.iter().enumerate()
+        .filter_map(|(pos, m)| is_request(m).then_some(pos)).collect();
+    let first = starts[0];
+    let previous = starts[starts.len().saturating_sub(2)];
+    if estimate_without(request, first..previous) > budget && prior_dispatch.is_none() {
+        // A large, optional index must not evict the exchange being answered.
+        remove_index(&mut request.messages[current]);
+        request.messages[current].tool_result_refs.push((SCOPE_REF.into(), digest));
     }
-    if let Some(&start) = starts.first() {
-        if end > start {
-            request.messages.drain(start..end);
-        }
+    let mut lo = 0;
+    let mut hi = starts.len() - 1;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if estimate_without(request, first..starts[mid]) > budget { lo = mid + 1; } else { hi = mid; }
     }
-    let estimated = estimate(request);
-    if estimated > INPUT_TARGET {
-        #[cfg(not(test))]
-        crate::commands::log_backend(
-            "info",
-            &format!(
-                "[AI CONTEXT] expanded target={} estimated={} reason=indivisible_required_context",
-                INPUT_TARGET, estimated
-            ),
-        );
+    if lo != 0 { request.messages.drain(first..starts[lo]); }
+    if estimate(request) > budget { request.messages.retain(|m| !m.is_context_summary); }
+    check_required(request, budget)
+}
+
+// Never send a fragment of the current turn. Provider adapters may enforce
+// a stricter boundary with their own tokenizer and rendered model template.
+fn check_required(request: &GenerateRequest, budget: usize) -> Result<(), String> {
+    if estimate(request) > budget {
+        return Err("The complete current turn and output reservation exceed the configured context.".into());
     }
-    // The adapter reports a hard model limit explicitly. Required context may
-    // exceed the soft target; never silently truncate it to meet the target.
     Ok(())
 }
 

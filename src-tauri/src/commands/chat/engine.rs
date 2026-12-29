@@ -16,7 +16,7 @@ use crate::commands::chat::message_utils::{
 use crate::commands::chat::settings::AgentConfig;
 use crate::commands::chat::tool_execution::execute_tools_from_message;
 use crate::commands::chat_storage::{
-    create_assistant_message, load_conversation_history, load_conversation_history_preserving_turns,
+    create_assistant_message, load_conversation_history_preserving_turns,
     log_api_call, AIConversationMessage, ContentBlock,
 };
 use crate::owl::DbExecutor;
@@ -154,12 +154,10 @@ pub async fn run_conversation_loop(
         }
     }
     let history_start = std::time::Instant::now();
-    let (mut cached_history, mut cached_tokens) = if agent_config.is_local {
-        load_conversation_history_preserving_turns(executor, conversation_id, agent_config.max_tokens)
-            .await?
-    } else {
-        load_conversation_history(executor, conversation_id, agent_config.max_tokens).await?
-    };
+    // Keep per-message identity for receipt, epoch and quarantine checks on every provider.
+    let (mut cached_history, mut cached_tokens) = load_conversation_history_preserving_turns(
+        executor, conversation_id, agent_config.max_tokens,
+    ).await?;
     let (human_conversation, coordinator) = executor.read({
         let conversation = conversation_id.to_owned();
         let agent = agent_config.agent_iri.clone();
@@ -170,24 +168,6 @@ pub async fn run_conversation_loop(
             Ok((human, super::coordination::Coordinator::load(conn, &agent, human, &scope)?))
         }
     }).await?;
-    // @story foundation:UserStory_1798410400966
-    // @ac foundation:AcceptanceCriterion_1798410424410
-    let initial_focus = executor.read({
-        let conversation = conversation_id.to_owned();
-        move |conn| super::focus::load(conn, &conversation)
-    }).await?;
-    if !initial_focus.objectives.is_empty() {
-        let selected = first_turn_ctx.as_ref().and_then(|ctx| ctx.focus_ids.as_ref())
-            .or_else(|| cached_history.iter().rev().find(|m| !is_task_receipt(m, &initial_focus))
-                .and_then(|m| initial_focus.links.get(&m.iri)))
-            .unwrap_or(&initial_focus.last_focus);
-        let ids: Vec<_> = initial_focus.links.keys()
-            .filter(|id| initial_focus.includes(id, selected)).cloned().collect();
-        let linked = crate::commands::chat_storage::load_focused_messages(executor, conversation_id, ids, agent_config.max_tokens).await?;
-        let mut seen: std::collections::HashSet<_> = cached_history.iter().map(|m| m.iri.clone()).collect();
-        cached_history.extend(linked.into_iter().filter(|m| seen.insert(m.iri.clone())));
-        cached_history.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then(a.iri.cmp(&b.iri)));
-    }
     if let Some(trace) = super::retry_trace::current() {
         trace.mark("history", history_start);
     }
@@ -234,24 +214,29 @@ pub async fn run_conversation_loop(
         // @ac foundation:AcceptanceCriterion_1798410424422
         // @ac foundation:AcceptanceCriterion_1798410424463
         // Refresh the index each generation, including asynchronous updates.
-        let (focus_state, personal) = executor.read({
+        let (focus_state, personal, work) = executor.read({
             let conversation = conversation_id.to_owned();
-            // @ac foundation:AcceptanceCriterion_1798497907957
-            move |conn| Ok((super::focus::load(conn, &conversation)?,
-                super::focus::load_personal(conn, &conversation)?))
+            let recent_users: Vec<_> = if human_conversation && agent_config.tool_scope.chat_allows("describe_individual") {
+                cached_history.iter().rev().filter(|msg| msg.role == "user"
+                    && !msg.iri.starts_with("synthetic:")
+                    && msg.stop_reason.as_deref() != Some(crate::commands::chat_storage::TASK_RECEIPT_STOP_REASON)
+                    && msg.content.iter().any(|b| !matches!(b, ContentBlock::ToolResult { .. })))
+                    .take(8).map(|m|m.iri.clone()).collect()
+            } else { vec![] };
+            move |conn| {
+                let state = super::focus::load(conn, &conversation)?;
+                let work = state.recent_work(conn, &conversation, &recent_users)?;
+                Ok((state, super::focus::load_personal(conn, &conversation)?, work))
+            }
         }).await?;
         let selected_focus = first_turn_ctx.as_ref().and_then(|ctx| ctx.focus_ids.clone())
             .or_else(|| cached_history.iter().rev().find(|m| !is_task_receipt(m, &focus_state))
                 .and_then(|m| focus_state.links.get(&m.iri).cloned()))
-            .unwrap_or_else(|| focus_state.last_focus.clone());
+            .unwrap_or_default();
         let selected_focus = focus_state.validate_ids(&selected_focus).unwrap_or_default();
         let scoped = focus_state.has_objective_context() || !selected_focus.is_empty()
             || first_turn_ctx.as_ref().is_some_and(|ctx| ctx.focus_ids.is_some());
-        let mut history: Vec<_> = if scoped {
-            super::focus::select_history(&cached_history, &focus_state, &selected_focus)
-        } else {
-            cached_history.iter().collect()
-        };
+        let mut history = super::focus::select_history(&cached_history, &focus_state, &selected_focus);
 
         // A late update must not replace the newest human request or a pending tool result.
         while history.last().is_some_and(|m| is_task_receipt(m, &focus_state)) {
@@ -451,6 +436,9 @@ pub async fn run_conversation_loop(
         );
 
         system_prompt.push_str(&coordinator.instruction);
+        if human_conversation {
+            system_prompt.push_str("\nContinue the conversation across topics. Objectives are optional. Use relevant verified links only. Never request or create a goal merely to act or delegate. Task status is evidence of state, not proof of outcome.");
+        }
         let avatar_emotion = human_conversation && !silent
             && agent_config.agent_iri == "foundation:LocalAIAssistant";
         if avatar_emotion {
@@ -470,6 +458,12 @@ pub async fn run_conversation_loop(
 
         let mut tools = build_conversation_tools_for_scope(&agent_config.tool_scope);
         super::delegation_routing::after_failed_dispatch(&cached_history, &mut system_prompt, &mut tools);
+        let prior_dispatch = first_turn_ctx.as_ref().and_then(|ctx| ctx.confirmed_delegation.as_deref());
+        let receipt_only = prior_dispatch.is_some() || super::delegation_routing::latest_receipt(&cached_history).is_some();
+        if receipt_only {
+            tools.clear();
+            system_prompt.push_str("\nUse only verified dispatch state. Explain conflicts, failures or pending work briefly. Do not dispatch again or claim an outcome without evidence.");
+        }
         if let Some(trace) = super::retry_trace::current() {
             trace.mark("prompt_and_tools", preparation_started);
         }
@@ -481,7 +475,7 @@ pub async fn run_conversation_loop(
             system: Some(system_prompt),
             blackboard_context,
             tools: (!tools.is_empty()).then_some(tools),
-            supports_web_tools: agent_config.supports_web_tools,
+            supports_web_tools: !receipt_only && agent_config.supports_web_tools,
             thinking: if thinking_enabled {
                 Some(crate::ai::ThinkingConfig::Adaptive)
             } else {
@@ -490,8 +484,10 @@ pub async fn run_conversation_loop(
             tool_choice: None,
         };
         if scoped || human_conversation {
-            crate::ai::objective_context::prepare(
-                &mut request, &selected_focus, &focus_state.index_with_personal(&personal), &agent_config.agent_iri
+            crate::ai::objective_context::prepare_conversation(
+                &mut request, &selected_focus, &focus_state.context_index(&selected_focus, &personal),
+                &agent_config.agent_iri, &format!("{conversation_id}:{}", focus_state.history_through_tx),
+                agent_config.max_tokens, &work, prior_dispatch,
             )?;
         }
 
@@ -550,24 +546,13 @@ pub async fn run_conversation_loop(
         let routed_delegation = first_turn_ctx.as_ref()
             .filter(|_| is_first_iteration && loop_count == 1)
             .and_then(|ctx| ctx.routed_delegation.as_ref());
-        let has_direct_call = routed_delegation.is_some();
-        let delegation_receipt = if has_direct_call {
-            None
-        } else {
-            first_turn_ctx.as_ref()
-                .filter(|_| is_first_iteration && loop_count == 1)
-                .and_then(|ctx| ctx.confirmed_delegation.clone())
-                .or_else(|| super::delegation_routing::latest_receipt(&cached_history))
-        };
-        let deterministic = has_direct_call || delegation_receipt.is_some();
-
-        let api_result = if deterministic {
-            let content = delegation_receipt.unwrap_or_default();
+        let deterministic = routed_delegation.is_some();
+        let api_result = if let Some((call, _)) = routed_delegation {
             let response = GenerateResponse {
-                content,
-                tool_calls: routed_delegation.map(|(call, _)| call.clone()).into_iter().collect(),
+                content: String::new(),
+                tool_calls: vec![call.clone()],
                 thinking_blocks: Vec::new(),
-                stop_reason: Some(if has_direct_call { "tool_use" } else { "end_turn" }.into()),
+                stop_reason: Some("tool_use".into()),
                 usage: None,
                 model_used: None,
             };
@@ -637,6 +622,11 @@ pub async fn run_conversation_loop(
             }
         };
 
+        if receipt_only && !api_response.tool_calls.is_empty() {
+            loop_error = Some("Unexpected tool call during read-only delegation summary.".into());
+            termination_reason = "error";
+            break 'main;
+        }
         is_first_iteration = false;
 
         let stop_reason = match api_response.stop_reason.clone() {

@@ -244,11 +244,15 @@ fn plan_replay(
     let allow_delegation = allow_delegation
         && blocks.iter().all(|block| matches!(block, ContentBlock::Text { .. }));
     let state = focus::load(conn, conversation)?;
+    let original = state.links.get(&user).filter(|ids| !ids.is_empty());
+    // A completed goal remains part of history but cannot be a precondition for replay.
+    let preserve_link = options.focus_ids.is_none() && !options.editing
+        && original.is_some_and(|ids| state.validate_ids(ids).is_err());
     let selected = options.focus_ids.as_deref().or_else(|| {
         // @ac foundation:AcceptanceCriterion_1798509833480
         // An automatically persisted empty link records no match. It is not
         // the same thing as an explicit empty selection in this request.
-        (!options.editing).then(|| state.links.get(&user).filter(|ids| !ids.is_empty()).map(Vec::as_slice)).flatten()
+        (!options.editing && !preserve_link).then(|| original.map(Vec::as_slice)).flatten()
     });
     let mut plan = delegation_routing::plan_conversation_input(
         conn, conversation, agent, &text, selected, allow_delegation, &state, true,
@@ -270,14 +274,18 @@ fn plan_replay(
                 && assignee.is_some() && target.is_none_or(|target| assignee.as_deref() == Some(target))
                 && crate::owl::is_instance_of(conn, task, "foundation:Task")
             {
-                tasks.push(task.clone());
+                let objective = get_iri_property(conn, task, "foundation:taskObjective")
+                    .map_err(|error| error.to_string())?;
+                if state.matches_delegation(task, objective.as_deref(), assignee.as_deref().unwrap_or_default()) {
+                    let status = get_iri_property(conn, task, "foundation:hasStatus")
+                        .map_err(|error| error.to_string())?;
+                    tasks.push(serde_json::json!({"task":task,"specialist":assignee,"status":status}));
+                }
             }
         }
     }
 
-    let confirmed_delegation = if let Some(reply) = plan.status_reply {
-        Some(reply)
-    } else if tasks.is_empty() {
+    let confirmed_delegation = if tasks.is_empty() {
         // An older or edited request may leave a task without comparable
         // provenance. A replay must not dispatch a second task to its assignee.
         if let Some(target) = plan.delegation.as_ref().and_then(|call| call.input["agent_iri"].as_str()) {
@@ -307,20 +315,16 @@ fn plan_replay(
         }
     } else {
         plan.delegation = None;
-        // A retry that already has a task can reuse its receipt. It must not
-        // create a new Objective or replace the task's original associations.
-        if plan.new_objective.is_some() {
-            plan.focus_ids.clear();
-            plan.new_objective = None;
-        }
-        Some(format!("Tarefa já encaminhada para este pedido: {}. Reutilizei o encaminhamento.",
-            tasks.iter().map(|task| format!("`{task}`")).collect::<Vec<_>>().join(", ")))
+        // Supply evidence to the provider. A previous rejection or a pending
+        // dispatch is not proof of success and cannot authorize another effect.
+        Some(serde_json::Value::Array(tasks).to_string())
     };
-    let scoped = state.has_objective_context() || selected.is_some() || plan.new_objective.is_some();
-    crate::owl::with_transaction(conn, |conn| {
-        focus::store_message_link(conn, conversation, &user, &plan.focus_ids, true, plan.new_objective)?;
-        Ok::<(), String>(())
-    })?;
+    let scoped = state.has_objective_context() || selected.is_some() || !plan.focus_ids.is_empty();
+    if !preserve_link {
+        crate::owl::with_transaction(conn, |conn| {
+            focus::store_message_link(conn, conversation, &user, &plan.focus_ids, true, None)
+        })?;
+    }
 
     // Memory is selected outside the writer by the same engine as a new turn.
     Ok(ReplayPlan {
@@ -680,8 +684,7 @@ mod tests {
         let plan = delegation_routing::plan_conversation_turn(
             &db, conversation, "test:nova", request, None, true, &before,
         ).unwrap();
-        assert!(plan.status_reply.is_none(), "send must reach the model");
-        assert!(plan.new_objective.is_none() && plan.delegation.is_none());
+        assert!(plan.delegation.is_none());
         for editing in [false, true] {
             let replay = plan_replay(&mut db, conversation, "test:nova", true,
                 &ReplayOptions { editing, thinking: false, focus_ids: None }).unwrap();
@@ -794,11 +797,7 @@ mod tests {
             let receipt = receipt.unwrap();
             let result = result.result.unwrap();
             let task = result["results"][0]["iri"].as_str().unwrap();
-            assert!(
-                receipt.starts_with("Encaminhei")
-                    && receipt.contains(task)
-                    && !receipt.contains("conclu")
-            );
+            assert_eq!(receipt, task);
             let repeated = plan_replay(&mut conn, conversation, "test:nova", true, &opts).unwrap();
             assert!(repeated.routed_delegation.is_none());
             let reply = repeated.confirmed_delegation.unwrap();
@@ -834,10 +833,8 @@ mod tests {
             assert!(instruction.contains("Aurora") && instruction.contains(LAUNCH));
             assert!(call.input.to_string().len()<2048 && !super::super::subconscious::should_retrieve(LAUNCH,linked,true));
             let ids = first.focus_ids.unwrap();
-            assert_eq!(ids.len(),1);
-            assert_eq!(ids[0]=="test:objective",linked);
-            assert!(crate::owl::is_instance_of(&conn,&ids[0],"foundation:Objective"));
-            assert_eq!(call.input["objective_iri"],ids[0]);
+            assert!(ids.is_empty());
+            assert!(call.input["objective_iri"].is_null());
             let blocks = super::super::response_content_to_blocks("", &[call], &[]).unwrap();
             let [crate::commands::chat_storage::ContentBlock::ToolUse { input, reason, .. }] = blocks.as_slice() else {panic!()};
             assert!(reason.is_some());
@@ -856,22 +853,22 @@ mod tests {
             let receipt = super::super::delegation_routing::latest_receipt(&[
                 entry("assistant",blocks),entry("user",vec![reply]),
             ]).unwrap();
-            assert!(receipt.starts_with("Encaminhei") && !receipt.contains("conclu"));
             assert!(bytes < 4096);
             eprintln!("launch linked={linked} bytes={bytes} dispatch_to_receipt_ms={}",started.elapsed().as_millis());
             let task = result.result.unwrap()["results"][0]["iri"].as_str().unwrap().to_owned();
             assert_eq!(get_iri_property(&conn,&task,"foundation:assignee").unwrap().as_deref(),Some("test:po"));
-            assert_eq!(get_iri_property(&conn,&task,"foundation:taskObjective").unwrap(),Some(ids[0].clone()));
+            assert_eq!(get_iri_property(&conn,&task,"foundation:taskObjective").unwrap(),None);
             let repeated = retry(&mut conn);
             assert!(repeated.routed_delegation.is_none());
             let ack = repeated.confirmed_delegation.unwrap();
             assert!(ack.contains(&task) && !ack.contains("conclu"));
             let state = focus::load(&conn,"test:conversation").unwrap();
-            assert!(receipt.contains(&task));
+            assert_eq!(receipt,task);
             assert_eq!(state.task_origins.len(),1);
             assert_eq!(state.links[&origin],ids);
             assert_eq!(state.task_origins[&task],ids);
-            assert_eq!(state.objectives.len(),if linked {1}else{2});
+            assert_eq!(state.objectives.len(),1);
+            if linked { assert_eq!(state.links["test:prior"], ["test:objective"]); }
         }
     }
 
@@ -902,14 +899,12 @@ mod tests {
             super::super::delegation_routing::plan_conversation_turn(
                 &conn,"test:conversation","test:nova",LAUNCH,chosen,true,state,
             ).unwrap();
-        assert!(plan(&state,Some(&[])).delegation.is_none());
+        assert!(plan(&state,Some(&[])).delegation.unwrap().input["objective_iri"].is_null());
         let next = plan(&state,None);
         assert_eq!(next.delegation.unwrap().input["agent_iri"],"test:po");
-        assert!(next.new_objective.unwrap().summary.contains("Aurora"));
         state.history_through_tx=crate::owl::current_snapshot_tx(&conn).unwrap();
         let cleared=plan(&state,None);
-        assert!(cleared.delegation.is_none() && cleared.new_objective.is_none());
-        assert!(cleared.status_reply.is_some());
+        assert!(cleared.delegation.is_none());
     }
 
     fn replay_fixture() -> rusqlite::Connection {
@@ -973,7 +968,7 @@ mod tests {
         let resumed = plan(&mut conn).unwrap();
         assert_eq!(first.focus_ids, resumed.focus_ids);
         let (call, origin) = resumed.routed_delegation.unwrap();
-        assert_eq!(call.input["objective_iri"], first.focus_ids.unwrap()[0]);
+        assert!(call.input["objective_iri"].is_null() && first.focus_ids.unwrap().is_empty());
         let blocks = super::super::response_content_to_blocks("", &[call], &[]).unwrap();
         let [crate::commands::chat_storage::ContentBlock::ToolUse { input, .. }] = blocks.as_slice()
             else { panic!() };
@@ -994,7 +989,7 @@ mod tests {
         let replay = ReplayOptions { editing: false, thinking: true, focus_ids: None };
         let first = plan_replay(&mut conn, "test:conversation", "test:nova", true, &replay).unwrap();
         let focus = first.focus_ids.unwrap();
-        assert_eq!(focus.len(), 1);
+        assert!(focus.is_empty());
         let (call, origin) = first.routed_delegation.unwrap();
         assert_eq!(origin, "test:replay-origin");
         assert!(first.confirmed_delegation.is_none());
