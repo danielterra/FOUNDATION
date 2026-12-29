@@ -4,6 +4,7 @@
 
 	let { focusState = null, avatarPhase = null, avatarSignal = null, aiStatus = null, elapsedSeconds = 0 } = $props();
 	let stageHeight = $state(0);
+	let stageWidth = $state(0);
 	let stepFailed = $state(false);
 	$effect(() => {
 		const feedback = avatarSignal?.feedback;
@@ -15,26 +16,33 @@
 		}
 	});
 	let caption = $derived(stepFailed ? 'Não consegui concluir esta etapa' :
-		avatarPhase === 'typing' ? 'Escrevendo a resposta' : aiStatus?.status);
-	let avatarSize = $derived(Math.max(32, Math.min(174, Math.round(stageHeight - 24))));
+		aiStatus?.status);
+	let avatarSize = $derived(Math.max(32, Math.min(174, Math.round(stageWidth * .43), Math.round(stageHeight - 24))));
 	let objectives = $derived(getFocusedObjectives(focusState));
 
 </script>
 
 <!-- @story foundation:UserStory_1798410400966 -->
 <!-- @ac foundation:AcceptanceCriterion_1798485736788 -->
-<div class="avatar-stage" bind:clientHeight={stageHeight} style:--nova-avatar-size={`${avatarSize}px`}>
-	<ChatAvatar size={avatarSize} phase={avatarPhase} feedback={avatarSignal?.feedback}
-		lastActivity={avatarSignal?.lastActivity} />
+<!-- @ac foundation:AcceptanceCriterion_1780782291242 -->
+<div class={['avatar-stage', {working: !!caption}]} bind:clientHeight={stageHeight} bind:clientWidth={stageWidth}
+	style:--nova-avatar-size={`${avatarSize}px`}>
+	<div class="avatar-position">
+		<ChatAvatar size={avatarSize} phase={avatarPhase} feedback={avatarSignal?.feedback}
+			lastActivity={avatarSignal?.lastActivity} />
+	</div>
 	<!-- @story foundation:UserStory_1798491598748 -->
 	<!-- @ac foundation:AcceptanceCriterion_1798491596337 -->
 	<!-- @ac foundation:AcceptanceCriterion_1798509365524 -->
-	{#if caption}
-		<div class="avatar-status">
-			<span role="status" aria-live="polite" aria-atomic="true" title={caption}>{caption}</span>
-			{#if aiStatus}<span aria-hidden="true">({elapsedSeconds}s)</span>{/if}
-		</div>
-	{/if}
+	<div class={['avatar-status', {failed: stepFailed}]}>
+		<span role="status" aria-live="polite" aria-atomic="true">{caption ?? ''}</span>
+		{#if aiStatus}
+			<span class="activity-time" aria-hidden="true">
+				<span class="signal"><i></i><i></i><i></i></span>
+				{elapsedSeconds} s
+			</span>
+		{/if}
+	</div>
 </div>
 
 <!-- @story foundation:UserStory_1798410400966 -->
@@ -63,7 +71,6 @@
 		height: clamp(76px, 20cqh, 190px);
 		display: grid;
 		place-items: center;
-		padding-block-end: 16px;
 		overflow: hidden;
 		border-bottom: 1px solid var(--color-hud-line-subtle);
 		background:
@@ -74,33 +81,72 @@
 		background-position: center;
 	}
 
+	.avatar-position {
+		position: absolute;
+		inset: 0;
+		display: grid;
+		place-items: center;
+		transition: transform 340ms cubic-bezier(.22, .74, .23, 1);
+	}
+
+	.working .avatar-position {
+		transform: translateX(-23%);
+	}
+
 	.avatar-status {
 		position: absolute;
-		inset-inline-end: 8px;
-		inset-block-end: 5px;
-		max-inline-size: calc(100% - 16px);
-		padding-inline: 4px;
-		background: #0a171ce6;
-		border-radius: 2px;
+		inset-inline: 52% 4%;
+		inset-block: 0;
 		display: flex;
-		align-items: baseline;
-		gap: .5ch;
-		color: #aee0d8;
+		flex-direction: column;
+		justify-content: center;
+		gap: clamp(3px, .7cqh, 8px);
 		font-family: 'Kode Mono', var(--font-mono);
+		font-size: clamp(11px, 2.85cqw, 13px);
+		line-height: 1.35;
+		color: #c6eee9;
+		opacity: 0;
+		pointer-events: none;
+		transition: opacity 100ms ease-out;
+	}
+
+	.working .avatar-status {
+		opacity: 1;
+		transition: opacity 180ms ease-out 120ms;
+	}
+
+	.avatar-status [role='status'] {
+		max-inline-size: 29ch;
+		overflow-wrap: anywhere;
+		text-wrap: balance;
+	}
+
+	.avatar-status.failed { color: #ffbf95; }
+	.activity-time, .signal { display: flex; align-items: center; }
+	.activity-time {
+		gap: 8px;
+		color: #84c9c3;
 		font-size: 10px;
-		line-height: 1.25;
-		white-space: nowrap;
-	}
-
-	.avatar-status [role="status"] {
-		min-inline-size: 0;
-		overflow: hidden;
-		text-overflow: ellipsis;
-	}
-
-	.avatar-status [aria-hidden] {
-		flex: none;
 		font-variant-numeric: tabular-nums;
+	}
+
+	.signal { gap: 3px; }
+	.signal i {
+		inline-size: 3px;
+		block-size: 3px;
+		border-radius: 50%;
+		background: currentColor;
+		animation: pulse-dot 1.65s ease-in-out infinite;
+	}
+	.signal i:nth-child(2) { animation-delay: .16s; }
+	.signal i:nth-child(3) { animation-delay: .32s; }
+	@keyframes pulse-dot {
+		0%, 70%, 100% { opacity: .38; }
+		34% { opacity: 1; }
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.avatar-position, .avatar-status, .working .avatar-status { transition: none; }
+		.signal i { animation: none; }
 	}
 
 	.objective-panel {

@@ -14,6 +14,8 @@ const phases = new Map([
 	['Consultando subconsciente...', 'Buscando contexto'],
 	['Editando mensagem...', 'Atualizando a mensagem'],
 	['Preparando retry...', 'Tentando novamente'],
+	['Preparing retry...', 'Tentando novamente'],
+	['Preparando...', 'Preparando a conversa'],
 ]);
 
 const actions = new Map([
@@ -32,8 +34,12 @@ const actions = new Map([
 	['ask_question', 'Preparando uma pergunta'],
 ]);
 
-export function chatPhaseStatusLabel(status, phase) {
-	if (phase !== 'tool') return phases.get(status) ?? 'Preparando resposta';
+// @ac foundation:AcceptanceCriterion_1780782291065
+// @ac foundation:AcceptanceCriterion_1780782291101
+export function chatPhaseStatusLabel(status, phase, actionLabel = null) {
+	if (phase !== 'tool') return phases.get(status) ?? 'Pensando';
+	// Only the allowlisted presentation field is eligible, never tool input or raw reason.
+	if (typeof actionLabel === 'string' && /^[\p{L}][\p{L} \d]{2,55}$/u.test(actionLabel)) return actionLabel;
 	if (/^(assert_|add_property_|replace_property_|remove_property_|clear_property|retract_|restore_)/.test(status)) return 'Atualizando registros';
 	if (/^(read_|head_text_|unzip_)/.test(status) && !actions.has(status)) return 'Lendo arquivo';
 	return actions.get(status) ?? 'Executando uma etapa';

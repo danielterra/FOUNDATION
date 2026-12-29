@@ -846,6 +846,9 @@ pub async fn chat__get_recent_messages(
         .as_object()
         .map(|o| {
             let mut m = o.clone();
+            if let Some(activity) = cancellation.current_activity(&conversation_id) {
+                m.insert("activity".to_owned(), activity);
+            }
             m.insert(
                 "is_processing".to_string(),
                 serde_json::Value::Bool(actually_processing),
@@ -1359,7 +1362,7 @@ pub async fn chat__recover_pending_tools(
                 crate::ai::tool_scope::load_scope(conn, &agent)
             }).await?;
             let (tool_result_msg_iri, _, _) =
-                execute_tools_from_message(&executor, &app, &conv_id, last_msg,
+                execute_tools_from_message(&executor, &app, &cancellation, &conv_id, last_msg,
                     tool_execution::initiating_user_message(&history), false, &scope).await?;
             super::log_backend(
                 "info",

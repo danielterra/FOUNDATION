@@ -11,12 +11,12 @@ const f = action('f'), g = action('g', 'delegate_task');
 const receipt = { type:'text', iri:'r', is_task_receipt:true, text:'Retorno' };
 
 test('status is scoped to the real phase and never echoes a raw command', () => {
-	assert.equal(label('Waiting for response...'), 'Preparando resposta');
+	assert.equal(label('Waiting for response...'), 'Pensando');
 	assert.equal(label('Compacting history...'), 'Organizando a conversa');
 	assert.equal(label('delegate_task','tool'), 'Encaminhando ao especialista');
 	assert.equal(label('describe_class','tool'), 'Consultando a estrutura');
 	assert.equal(label('internal_v37','tool'), 'Executando uma etapa');
-	assert.equal(label('Preparing retry...'), 'Preparando resposta');
+	assert.equal(label('Preparing retry...'), 'Tentando novamente');
 	assert.equal(label('Consultando subconsciente...'), 'Buscando contexto');
 	assert.equal(label('Processando imagens...'), 'Lendo imagens');
 	assert.equal(label('Retomando...'), 'Retomando a conversa');
@@ -85,4 +85,20 @@ test('a paused second operation preserves one receipt on Stop, reload and retry'
 	assert.equal(done.at(-1).activities.length,2);
 	assert.equal(done.filter(m=>m.is_task_receipt).length,1);
 	assert.deepEqual(snapshot,messages);
+});
+
+// @ac foundation:AcceptanceCriterion_1780782291101
+test('five tool actions use the real intent, not the technical stage', () => {
+	const names = ['search', 'describe_individual', 'describe_individual', 'head_text_file', 'delegate_task'];
+	const actions = [
+		'Buscando o projeto V22', 'Detalhando o projeto V22', 'Lendo os objetivos do projeto V22',
+		'Inspecionando o arquivo de planejamento V22', 'Delegando a organização das entregas V22'
+	];
+	for (const [i, name] of names.entries()) {
+		assert.equal(label(name, 'tool', actions[i]), actions[i]);
+		assert.equal(label('Waiting for response...', 'llm', actions[i]), 'Pensando');
+	}
+	assert.equal(label('internal_v37', 'tool', ''), 'Executando uma etapa');
+	assert.equal(label('search', 'tool', null), 'Buscando informações');
+	assert.equal(label('search', 'tool', 'search_iri(foo)'), 'Buscando informações');
 });

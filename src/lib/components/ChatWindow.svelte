@@ -500,7 +500,7 @@
 			// @ac foundation:AcceptanceCriterion_1780782291134
 			const iri = event.payload?.conversationId ?? activeConvIriRef;
 			if (event.payload?.status) {
-				startAIStatus(event.payload.status, iri, event.payload?.phase ?? 'llm', event.payload?.avatarPhase);
+				startAIStatus(event.payload.status, iri, event.payload.phase ?? 'llm', event.payload);
 			} else {
 				stopAIStatus(iri);
 				// ai-status stop fires from Rust after run_conversation_loop completes —
@@ -629,7 +629,7 @@
 			conversationSub.replayMissed();
 			isLoadingMessages = false;
 			if (generation === activityChanges.get(convIri)) {
-				syncLoadingFromDb(result.is_processing, convIri);
+				syncLoadingFromDb(result.is_processing, convIri, result.activity);
 			}
 			if (compaction === compactionChanges.get(convIri) && 'compaction_execution_id' in result) {
 				const id = result.compaction_execution_id;
@@ -717,25 +717,35 @@
 		}
 	}
 
-	function startAIStatus(status, iri = activeConversationIri, phase = 'llm', avatarPhase = null) {
+	// @ac foundation:AcceptanceCriterion_1780782291026
+	// @ac foundation:AcceptanceCriterion_1780782291170
+	function startAIStatus(status, iri = activeConversationIri, phase = 'llm', event = {}) {
 		changed(activityChanges, iri);
-		noteAvatarActivity(iri, phase === 'prep' ? null : undefined);
 		const existing = convLoading[iri];
-		if (existing?.elapsedInterval) clearInterval(existing.elapsedInterval);
-		const phaseStart = Date.now();
-		const elapsedInterval = setInterval(() => {
-			const s = convLoading[iri];
-			if (s?.aiStatus) {
-				s.elapsedSeconds = Math.floor((Date.now() - s.aiStatus.phaseStart) / 1000);
-			}
-		}, 1000);
-		const wasPreparing = existing?.aiStatus?.phase === 'prep';
-		const aiStatus = { status: chatPhaseStatusLabel(status, phase), phase, phaseStart, avatarPhase };
+		if (existing?.cancelPending && existing.aiStatus?.phase !== 'prep') return;
+		noteAvatarActivity(iri, phase === 'prep' || phase === 'tool' ? null : undefined);
+		const now = Date.now();
+		const reported = Number.isSafeInteger(event.startedAt) && event.startedAt > 0
+			? Math.min(now, event.startedAt) : now;
+		const attemptStart = existing?.aiStatus?.attemptStart ?? reported;
+		const aiStatus = {
+			status: chatPhaseStatusLabel(status, phase, event.actionLabel),
+			phase, attemptStart, avatarPhase: event.avatarPhase ?? null
+		};
 		if (!existing?.isLoading) {
-			convLoading[iri] = { isLoading: true, aiStatus, elapsedSeconds: 0, elapsedInterval };
+			const elapsedInterval = setInterval(() => {
+				const s = convLoading[iri];
+				if (s?.aiStatus?.attemptStart === attemptStart) {
+					s.elapsedSeconds = Math.max(s.elapsedSeconds, Math.floor((Date.now() - attemptStart) / 1000));
+				}
+			}, 1000);
+			convLoading[iri] = {
+				isLoading: true, aiStatus, elapsedSeconds: Math.floor((now - attemptStart) / 1000), elapsedInterval
+			};
 			return;
 		}
-		Object.assign(existing, { aiStatus, elapsedSeconds: 0, elapsedInterval });
+		const wasPreparing = existing.aiStatus?.phase === 'prep';
+		existing.aiStatus = aiStatus;
 		// Preparation can start before the engine has registered its cancellation token.
 		if (existing.cancelPending && wasPreparing && phase !== 'prep') {
 			void requestCancellation(iri, existing);
@@ -753,11 +763,15 @@
 
 	// @story foundation:UserStory_1780070472153
 	// @ac foundation:AcceptanceCriterion_1780782291170
-	function syncLoadingFromDb(is_processing, iri = activeConversationIri) {
+	function syncLoadingFromDb(is_processing, iri = activeConversationIri, activity = null) {
 		if (!is_processing) {
 			stopAIStatus(iri);
 		} else if (!convLoading[iri]?.isLoading) {
-			startAIStatus('Retomando...', iri, 'prep');
+			if (activity?.status && activity.conversationId === iri) {
+				startAIStatus(activity.status, iri, activity.phase, activity);
+			} else {
+				startAIStatus('Retomando...', iri, 'prep');
+			}
 		}
 	}
 

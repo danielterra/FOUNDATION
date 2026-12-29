@@ -7,6 +7,95 @@ use crate::commands::chat_storage::{create_message, create_message_with_result_r
 use crate::owl::DbExecutor;
 use tauri::Emitter;
 
+// @story foundation:UserStory_1780070472153
+// @ac foundation:AcceptanceCriterion_1780782291101
+// Only a short, public action may cross the status event boundary. Never use
+// arguments, return values or reasoning as a fallback for a missing label.
+pub(super) fn safe_action_label(reason: &str) -> Option<String> {
+    if reason.len() > 160 || reason.chars().any(char::is_control) {
+        return None;
+    }
+    let mut words = reason.split_whitespace();
+    let verb = words.next()?.to_lowercase();
+    let action = match verb.as_str() {
+        "buscar" | "buscando" => "Buscando",
+        "consultar" | "consultando" => "Consultando",
+        "detalhar" | "detalhando" => "Detalhando",
+        "listar" | "listando" => "Listando",
+        "inspecionar" | "inspecionando" => "Inspecionando",
+        "ler" | "lendo" => "Lendo",
+        "localizar" | "localizando" => "Localizando",
+        "pesquisar" | "pesquisando" => "Pesquisando",
+        "verificar" | "verificando" => "Verificando",
+        "confirmar" | "confirmando" => "Confirmando",
+        "conferir" | "conferindo" => "Conferindo",
+        "analisar" | "analisando" => "Analisando",
+        "abrir" | "abrindo" => "Abrindo",
+        "atualizar" | "atualizando" => "Atualizando",
+        "criar" | "criando" => "Criando",
+        "organizar" | "organizando" => "Organizando",
+        "executar" | "executando" => "Executando",
+        "registrar" | "registrando" => "Registrando",
+        "delegar" | "delegando" => "Delegando",
+        "encaminhar" | "encaminhando" => "Encaminhando",
+        "preparar" | "preparando" => "Preparando",
+        "comparar" | "comparando" => "Comparando",
+        _ => return None,
+    };
+    // Unknown free-form fragments may be names or identifiers. Use the human
+    // operation fallback in that case. A project version is the one numeric form.
+    const PUBLIC_WORDS: &str = concat!(
+        "a o os as um uma uns umas ao aos à às na no nas nos para com em por pelo pela das dos da do ",
+        "de e seus suas seu sua meu minha meus minhas atual atuais anterior anteriores ativo ativa ",
+        "ativos ativas recente recentes pendente pendentes último últimos última últimas mais novo ",
+        "nova novos novas resumo andamento situação estado progresso detalhes informações vínculos ",
+        "relações resultados dados itens lista tarefa tarefas registro registros objetivo objetivos ",
+        "projeto projetos versão lançamento organização entregas entrega etapa etapas planejamento ",
+        "plano planos ação ações execução trabalho trabalhos histórico contexto conversa conversas ",
+        "mensagens mensagem documento documentos arquivo arquivos conteúdo anexo anexos texto trecho ",
+        "trechos página páginas estrutura campos campo esquema classe classes propriedades propriedade ",
+        "referência referências cadastro cadastros duplicados duplicatas pessoas contatos datas data ",
+        "período relatório relatórios valores totais despesas obrigações pagamentos orçamento ",
+        "orçamentos saldo contas extrato retorno resposta solicitação pedido agente especialista ",
+        "especialistas responsável equipe agenda calendário disponibilidade automação automações ",
+        "importação sincronização lousa painel painéis visualização quadro gráficos widget widgets ",
+        "medição requisitos critérios prioridade prioridades prazos prazo configuração validação ",
+        "origem destino ",
+    );
+    let mut parts = Vec::<String>::new();
+    for word in words {
+        if parts.len() == 5 {
+            return None;
+        }
+        let lower = word.to_lowercase();
+        if PUBLIC_WORDS
+            .split_ascii_whitespace()
+            .any(|item| item == lower)
+        {
+            parts.push(lower);
+        } else if matches!(
+            parts.last().map(String::as_str),
+            Some("projeto" | "versão" | "entregas" | "planejamento")
+        ) && lower
+            .strip_prefix('v')
+            .is_some_and(|v| (1..=3).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_digit()))
+        {
+            parts.push(lower.to_ascii_uppercase());
+        } else {
+            return None;
+        }
+    }
+    let article = match parts.first()?.as_str() {
+        "projeto" | "arquivo" | "objetivo" | "pedido" | "relatório" | "planejamento"
+        | "andamento" => "o ",
+        "objetivos" | "registros" | "dados" | "resultados" => "os ",
+        "organização" | "estrutura" | "tarefa" | "lousa" | "situação" => "a ",
+        "tarefas" | "entregas" | "informações" => "as ",
+        _ => "",
+    };
+    let caption = format!("{action} {article}{}", parts.join(" "));
+    (caption.chars().count() <= 48).then_some(caption)
+}
 pub(super) fn initiating_user_message(history: &[AIConversationMessage]) -> Option<&str> {
     history.iter().rev().find(|message| {
         message.role == "user" && message.content.iter().any(|block| {
@@ -21,6 +110,7 @@ pub(super) fn initiating_user_message(history: &[AIConversationMessage]) -> Opti
 pub async fn execute_tools_from_message(
     executor: &DbExecutor,
     app: &tauri::AppHandle,
+    cancellation: &super::AiCancellationState,
     conversation_id: &str,
     assistant_message: &AIConversationMessage,
     user_message_iri: Option<&str>,
@@ -139,15 +229,11 @@ pub async fn execute_tools_from_message(
                 });
                 continue;
             }
-            app.emit(
-                "ai-status",
-                serde_json::json!({
-                    "status": name,
-                    "phase": "tool",
-                    "conversationId": conversation_id,
-                }),
-            )
-            .ok();
+            if let Some(event) = cancellation.activity(
+                conversation_id, "tool", name, reason.as_deref(), None,
+            ) {
+                app.emit("ai-status", event).ok();
+            }
             let start = std::time::Instant::now();
             log_backend(
                 "info",

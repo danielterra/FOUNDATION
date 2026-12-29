@@ -137,13 +137,11 @@ pub async fn run_conversation_loop(
     // Each iteration appends the new assistant + tool_result messages to the cache
     // instead of reloading the full history from DB every turn.
     if !silent {
-        app.emit(
-            "ai-status",
-            serde_json::json!({
-                "status": "Loading history...", "phase": "prep", "conversationId": conversation_id
-            }),
-        )
-        .ok();
+        if let Some(event) = cancellation.activity(
+            conversation_id, "prep", "Loading history...", None, None,
+        ) {
+            app.emit("ai-status", event).ok();
+        }
     }
     let history_start = std::time::Instant::now();
     let (mut cached_history, mut cached_tokens) = if agent_config.is_local {
@@ -543,16 +541,12 @@ pub async fn run_conversation_loop(
             }
         } else {
             if !silent {
-                app.emit(
-                    "ai-status",
-                    serde_json::json!({
-                        "status": "Waiting for response...",
-                        "phase": "llm",
-                        "avatarPhase": if request.thinking.is_some() { "thinking" } else { "typing" },
-                        "conversationId": conversation_id,
-                    }),
-                )
-                .ok();
+                let avatar = if request.thinking.is_some() { "thinking" } else { "typing" };
+                if let Some(event) = cancellation.activity(
+                    conversation_id, "llm", "Waiting for response...", None, Some(avatar),
+                ) {
+                    app.emit("ai-status", event).ok();
+                }
             }
             if let Some(trace) = super::retry_trace::current() {
                 trace.mark("provider_dispatch", std::time::Instant::now());
@@ -838,7 +832,7 @@ pub async fn run_conversation_loop(
         {
             log_backend("info", "[ENGINE] Executing tools...");
             let (tool_result_msg_iri, tool_result_msg, mut new_steps) =
-                execute_tools_from_message(executor, app, conversation_id, &assistant_msg,
+                execute_tools_from_message(executor, app, cancellation, conversation_id, &assistant_msg,
                     routed_delegation.map(|(_, origin)| origin.as_str())
                         .or_else(|| super::tool_execution::initiating_user_message(&cached_history)),
                     agent_config.is_local, &agent_config.tool_scope).await?;
