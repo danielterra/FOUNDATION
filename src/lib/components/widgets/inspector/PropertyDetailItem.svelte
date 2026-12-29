@@ -221,7 +221,20 @@
     editingCardinalityKey !== detailGroup.property &&
     editingQueryConfigKey !== detailGroup.property
   );
-  const previewId = $derived(`property-preview-${String(detailGroup._groupKey ?? detailGroup.property).replace(/[^a-zA-Z0-9_-]/g, '-')}`);
+  const previewId = $props.id();
+  const previewLabel = $derived(
+    (isPreviewExpanded ? 'Recolher ' : 'Expandir ') + (detailGroup.propertyLabel || detailGroup.property)
+  );
+  const canPage = $derived(hasMore && !isGlobalReferenceEditable && !isGlobalEditable &&
+    editingRefKey !== detailGroup.property && !detailGroup.isEmpty &&
+    !isQueryConfigProperty(detailGroup.property) && !(isClass && detailGroup.isQueryProperty) &&
+    detailGroup.rangeClassIri !== 'foundation:File' &&
+    (detailGroup.isSymmetric ? onLoadMoreSymmetric : isBacklink ? onLoadMoreBacklinks : onLoadMoreProperty));
+
+  async function showNextPage() {
+    if (await loadMore() && isReadOnlyPreview) isPreviewExpanded = true;
+  }
+
   const semanticReadValues = $derived([
     ...detailGroup.values,
     ...extraValues,
@@ -234,15 +247,25 @@
 
   $effect(() => {
     const element = previewElement;
-    if (!element || !isReadOnlyPreview || isPreviewExpanded) return;
+    if (!element || !isReadOnlyPreview) return;
 
     let frame = 0;
     const measure = () => {
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
-        hasPreviewOverflow = element.scrollHeight > element.clientHeight + 1;
+        if (!element.clientWidth) return;
+        const limit = parseFloat(getComputedStyle(element).maxHeight);
+        hasPreviewOverflow = element.scrollHeight > limit + 1;
+        if (!hasPreviewOverflow) isPreviewExpanded = false;
       });
     };
+    // A reference reached by keyboard must be visible before it can be activated.
+    const revealFocus = (event) => {
+      if (event.target.getBoundingClientRect().bottom > element.getBoundingClientRect().bottom + 1) {
+        isPreviewExpanded = true;
+      }
+    };
+    element.addEventListener('focusin', revealFocus);
     const resizeObserver = new ResizeObserver(measure);
     resizeObserver.observe(element);
     const mutationObserver = new MutationObserver(measure);
@@ -251,6 +274,7 @@
 
     return () => {
       cancelAnimationFrame(frame);
+      element.removeEventListener('focusin', revealFocus);
       resizeObserver.disconnect();
       mutationObserver.disconnect();
     };
@@ -646,6 +670,22 @@
     <div class="detail-heading">
       <div class="detail-name field-label">
         {detailGroup.propertyLabel}
+        <!-- @story foundation:UserStory_1774129546324 -->
+        <!-- @ac foundation:AcceptanceCriterion_1798510672766 -->
+        {#if isReadOnlyPreview && hasPreviewOverflow}
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            class="preview-chevron"
+            title={previewLabel}
+            aria-label={previewLabel}
+            aria-expanded={isPreviewExpanded}
+            aria-controls={previewId}
+            onclick={() => isPreviewExpanded = !isPreviewExpanded}
+          >
+            <span class="material-symbols-outlined" aria-hidden="true">{isPreviewExpanded ? 'expand_less' : 'expand_more'}</span>
+          </Button>
+        {/if}
         {#if !isClass && detailGroup.sourceClassIri && detailGroup.sourceClassLabel}
           <span class="inverse-source-label">de {detailGroup.sourceClassLabel}</span>
         {/if}
@@ -766,7 +806,9 @@
     expanded={isPreviewExpanded}
     active={isReadOnlyPreview && hasPreviewOverflow}
   >
-  <div id={previewId} bind:this={previewElement} class="detail-content" class:preview-collapsed={isReadOnlyPreview && !isPreviewExpanded}>
+  <div id={previewId} bind:this={previewElement} class={['detail-content', {
+    'read-preview': isReadOnlyPreview, 'preview-expanded': isReadOnlyPreview && isPreviewExpanded,
+  }]}>
   {#if isGlobalReferenceEditable && detailGroup.isSymmetric && hasMore}
     <div class="load-all-values" role="status">
       <span>Carregue os vínculos para separar referências diretas e recebidas antes de editar.</span>
@@ -1088,19 +1130,6 @@
       onCancelEdit={cancelEdit}
       {openEntityInspector}
     />
-    {#if hasMore && (onLoadMoreBacklinks || onLoadMoreProperty)}
-      <Button variant="ghost" size="sm" class="load-more-btn" onclick={() => loadMore()} disabled={loadingMore}>
-        {#if loadingMore}
-          <span class="material-symbols-outlined spinning-small">progress_activity</span>
-        {:else}
-          {@const remaining = detailGroup.groupTotal != null && extraValues.length === 0
-            ? detailGroup.groupTotal - detailGroup.values.length
-            : null}
-          <span class="material-symbols-outlined">expand_more</span>
-          {remaining != null ? `Carregar mais (${remaining})` : 'Carregar mais'}
-        {/if}
-      </Button>
-    {/if}
   {/if}
   {#if saveError}
     <div class="save-error" role="alert">
@@ -1116,20 +1145,19 @@
       <span class="save-error-text">{pageError}</span>
     </div>
   {/if}
-  {#if isReadOnlyPreview && hasPreviewOverflow}
-    <div class="preview-toggle-container">
-      <Button
-        variant="ghost"
-        size="sm"
-        class="preview-toggle-button"
-        aria-controls={previewId}
-        aria-expanded={isPreviewExpanded}
-        onclick={() => isPreviewExpanded = !isPreviewExpanded}
-      >
-        <span class="material-symbols-outlined" aria-hidden="true">{isPreviewExpanded ? 'expand_less' : 'expand_more'}</span>
-        {isPreviewExpanded ? 'Mostrar menos' : 'Mostrar mais'}
-      </Button>
-    </div>
+  <!-- @ac foundation:AcceptanceCriterion_1798510672766 -->
+  {#if canPage}
+    <Button variant="ghost" size="sm" class="load-more-btn" onclick={showNextPage} disabled={loadingMore}>
+      {#if loadingMore}
+        <span class="material-symbols-outlined spinning-small">progress_activity</span>
+      {:else}
+        {@const remaining = detailGroup.groupTotal != null && extraValues.length === 0
+          ? detailGroup.groupTotal - detailGroup.values.length
+          : null}
+        <span class="material-symbols-outlined" aria-hidden="true">expand_more</span>
+        {remaining != null ? `Carregar mais (${remaining})` : 'Carregar mais'}
+      {/if}
+    </Button>
   {/if}
   </InspectorDetails>
   </InspectorInformation>
@@ -1195,26 +1223,38 @@
     min-width: 0;
   }
 
-  .detail-content.preview-collapsed {
+  .detail-content.read-preview {
     max-height: var(--size-inspector-preview-lines);
-    overflow: hidden;
+    overflow: clip;
   }
 
-  .preview-toggle-container {
-    align-self: flex-start;
-    margin-top: var(--spacing-inline-tight);
+  .read-preview:has(> :global(.detail-values-group > .detail-value > .value-plain)) {
+    font-size: var(--type-body);
+    line-height: var(--line-height-body);
+    max-height: calc(var(--size-inspector-preview-lines) + 2 * var(--spacing-inspector-label-value));
   }
 
-  .preview-toggle-container :global([data-slot="button"].preview-toggle-button) {
+  .read-preview:has(> :global(.detail-values-group > .entity-reference-chip)) {
+    max-height: calc(2 * var(--size-entity-reference-chip) + var(--spacing-field-group));
+  }
+
+  /* Retain the resolved preview limit for measurement at both sizes.
+     The intrinsic minimum takes precedence when showing the entire value. */
+  .detail-content.preview-expanded {
+    min-height: max-content;
+    overflow: visible;
+  }
+
+  .detail-name :global([data-slot="button"].preview-chevron) {
+    width: var(--space-5);
+    height: var(--space-5);
+    margin-block: calc(-1 * var(--spacing-inline-tight));
+    padding: 0;
     color: var(--color-action);
-    justify-content: flex-start;
-    border: 1px solid var(--color-hud-line-subtle);
-    border-radius: 0;
   }
 
-  .preview-toggle-container :global([data-slot="button"].preview-toggle-button:hover) {
-    background: var(--color-surface-hover-subtle);
-    border-color: var(--color-action);
+  .detail-name :global(.preview-chevron .material-symbols-outlined) {
+    font-size: var(--type-icon-medium);
   }
 
   .load-all-values {
@@ -1304,10 +1344,10 @@
   }
 
   .detail-count {
-    font-size: var(--type-overline);
+    font-size: var(--type-caption-compact);
     padding: 2px 6px;
-    background: color-mix(in srgb, var(--color-accent) 20%, transparent);
-    color: var(--color-accent);
+    background: color-mix(in srgb, var(--color-interactive) 10%, transparent);
+    color: var(--text-secondary);
   }
 
   .cardinality-badge {
@@ -1523,9 +1563,8 @@
   }
 
   :global([data-slot="button"].load-more-btn) {
-    margin-top: 6px;
+    margin-top: var(--spacing-inline-tight);
     color: var(--color-action);
-    opacity: 0.7;
     font-size: var(--type-label);
     padding-inline: 0;
   }

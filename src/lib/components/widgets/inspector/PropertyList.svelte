@@ -426,6 +426,23 @@
   .section-body {
     display: flex;
     flex-direction: column;
-    gap: var(--spacing-inspector-property);
+    /* @story foundation:UserStory_1774129546324 */
+    /* @ac foundation:AcceptanceCriterion_1798510672810 */
+    --field-gap: calc(var(--spacing-inspector-property) + var(--spacing-inline-tight));
+    gap: var(--field-gap);
+  }
+
+  .section-body > :global(.detail-item + .detail-item) {
+    position: relative;
+  }
+
+  .section-body > :global(.detail-item + .detail-item)::before {
+    content: '';
+    position: absolute;
+    inset-inline: 0;
+    inset-block-start: calc(var(--field-gap) / -2);
+    height: 1px;
+    background: color-mix(in srgb, var(--color-hud-line-subtle) 45%, transparent);
+    pointer-events: none;
   }
 </style>
