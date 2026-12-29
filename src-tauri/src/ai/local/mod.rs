@@ -598,6 +598,16 @@ impl LocalProvider {
         }
     }
 
+    /// Upper bound for task budgeting. The provider still verifies the
+    /// rendered input against the loaded model and the actual runtime limit.
+    pub(crate) fn context_ceiling(&self) -> u32 {
+        if std::path::Path::new(&self.model_path).file_name().and_then(|s| s.to_str()) == Some(splash::QWEN) {
+            splash::MAX_CONTEXT
+        } else {
+            LOCAL_CONTEXT_WINDOW
+        }
+    }
+
     pub(crate) fn with_session_cache(mut self, profile: Option<PathBuf>, agent_iri: &str) -> Self {
         self.cache_identity = profile
             .filter(|path| path.is_absolute() && !agent_iri.is_empty())

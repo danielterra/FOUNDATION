@@ -47,6 +47,7 @@ fn wire_tools(tools: &[super::native_chat::Tool]) -> serde_json::Value {
     wire
 }
 
+pub(crate) const MAX_CONTEXT: u32 = 32768;
 pub(crate) const QWEN: &str = "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf";
 const TABLE: &str = "Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf";
 const DRAFT: &str = "Qwen4-35B-A3B-DFlash2";

@@ -10,8 +10,12 @@ pub(super) const ROUTING_MODEL: &str = "foundation-routing";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SpecialistRoute {
-    agent_iri: String,
+pub(super) struct SpecialistRoute {
+    pub agent_iri: String,
+    // Optional, short domain label for semantic routing. Empty starts advertise
+    // the capability without adding a second deterministic trigger.
+    #[serde(default)]
+    pub capability: Option<String>,
     request_starts: Vec<String>,
     required_terms: Vec<Vec<String>>,
     #[serde(default)]
@@ -131,7 +135,11 @@ fn plan_input(
         match plan_widget(conn, agent, text)? {
             Some(call) => Some(call),
             None => match plan_specialist(conn, agent, text, !focus_ids.is_empty())? {
-                Some((mut call, topics)) if !topics.is_empty() => {
+                Some(SpecialistChoice::Clarify) => return Ok(TurnPlan {
+                    focus_ids, new_objective: None, delegation: None,
+                    status_reply: Some("Há mais de uma frente possível. Qual delas devo encaminhar primeiro?".into()),
+                }),
+                Some(SpecialistChoice::Dispatch(mut call, topics)) if !topics.is_empty() => {
                     let prior = prior_request(conn, history, &current, &topics, &focus_ids)?;
                     let Some((context, linked)) = prior else {
                         return Ok(TurnPlan {
@@ -152,7 +160,8 @@ fn plan_input(
                     ));
                     Some(call)
                 }
-                other => other.map(|(call, _)| call),
+                Some(SpecialistChoice::Dispatch(call, _)) => Some(call),
+                None => None,
             },
         }
     } else {
@@ -280,14 +289,7 @@ fn matches_groups(input: &str, groups: &[Vec<String>]) -> bool {
     })
 }
 
-fn plan_specialist(conn: &Connection, agent: &str, text: &str, selected: bool) -> Result<Option<(ToolCall, Vec<Vec<String>>)>, String> {
-    let request = super::focus::explicit_new_topic(text)
-        .unwrap_or(text)
-        .trim();
-    let words = words(request);
-    if words.is_empty() || no_delegation(&words) {
-        return Ok(None);
-    }
+pub(super) fn configured_routes(conn: &Connection, agent: &str) -> Vec<SpecialistRoute> {
     let setting =
         completed_setting(conn, &format!("specialistDelegationRoutes:{agent}")).and_then(|value| {
             value
@@ -297,17 +299,35 @@ fn plan_specialist(conn: &Connection, agent: &str, text: &str, selected: bool) -
                 })
                 .transpose()
         });
-    let routes = match setting {
+    match setting {
         Ok(Some(routes)) => routes,
-        Ok(None) => return Ok(None),
+        Ok(None) => Vec::new(),
         Err(_) => {
             crate::commands::log_backend(
                 "warn",
                 "[CHAT] Specialist route configuration unavailable",
             );
-            return Ok(None);
+            Vec::new()
         }
-    };
+    }
+}
+
+// @story foundation:UserStory_1798410400966
+// @ac foundation:AcceptanceCriterion_1798510956797
+enum SpecialistChoice {
+    Dispatch(ToolCall, Vec<Vec<String>>),
+    Clarify,
+}
+
+fn plan_specialist(conn: &Connection, agent: &str, text: &str, selected: bool) -> Result<Option<SpecialistChoice>, String> {
+    let request = super::focus::explicit_new_topic(text)
+        .unwrap_or(text)
+        .trim();
+    let words = words(request);
+    if words.is_empty() || no_delegation(&words) {
+        return Ok(None);
+    }
+    let routes = configured_routes(conn, agent);
     let clause = trailing_request(request);
     let mut matching = Vec::new();
     for route in routes {
@@ -320,8 +340,9 @@ fn plan_specialist(conn: &Connection, agent: &str, text: &str, selected: bool) -
         let terms_match = matches_groups(&words, &route.required_terms);
         // Authorize from the new request alone. Never promote a question,
         // negation, quoted command or conditional into a task on confirmation.
-        if !route.prior_topic_terms.is_empty() && (
-            request.contains(['?', '"', '“', '`']) || super::focus::explicit_new_topic(text).is_some()
+        if (!route.prior_topic_terms.is_empty() || route.capability.is_some()) && (
+            request.contains(['?', '"', '“', '`'])
+            || (!route.prior_topic_terms.is_empty() && super::focus::explicit_new_topic(text).is_some())
             || ["não", "nao", "sem", "se", "talvez", "exemplo", "como", "apenas", "só", "nunca"]
                 .iter().any(|cue| super::focus::contains_name(&words, cue))
         ) { continue; }
@@ -338,7 +359,7 @@ fn plan_specialist(conn: &Connection, agent: &str, text: &str, selected: bool) -
     }
     let target = route.agent_iri.as_str();
     if matching.iter().any(|candidate| candidate.agent_iri != target) {
-        return Ok(None);
+        return Ok(Some(SpecialistChoice::Clarify));
     }
     if !is_instance_of(conn, target, "foundation:SoftwareAgent")
         || target == agent
@@ -351,6 +372,9 @@ fn plan_specialist(conn: &Connection, agent: &str, text: &str, selected: bool) -
     }
     let title = request.lines().next().unwrap_or(request);
     let mut expected = format!("{title}\n\nEntregue a análise ou o resultado solicitado com as fontes que o sustentam. Preserve o escopo e as autorizações do pedido.");
+    if route.capability.is_some() {
+        expected.push_str(" Resuma o resultado verificado, as referências e as lacunas. Não amplie a autorização.");
+    }
     if let Some(guidance) = &route.expected_guidance {
         expected.push_str("\n\n");
         expected.push_str(guidance);
@@ -382,7 +406,7 @@ fn plan_specialist(conn: &Connection, agent: &str, text: &str, selected: bool) -
             expected.push_str(&format!("\n- {iri}: {status} ({class})."));
         }
     }
-    Ok(Some((ToolCall {
+    Ok(Some(SpecialistChoice::Dispatch(ToolCall {
         id: uuid::Uuid::new_v4().to_string(),
         name: "delegate_task".into(),
         input: json!({
@@ -661,6 +685,317 @@ mod tests {
             "test",
         )
         .unwrap();
+    }
+
+    fn coordinated_fixture() -> Connection {
+        let mut conn = crate::ai::functions::delegation::fixture();
+        configure_specialist(&mut conn);
+        let old = crate::eavto::query::get_by_entity_predicate(
+            &conn,
+            "test:specialist-route",
+            "foundation:settingValue",
+        )
+        .unwrap()
+        .triples;
+        crate::eavto::store::retract_triples(&mut conn, &old, "test").unwrap();
+        let routes = json!([
+            {"agent_iri":"test:finance","capability":"análise financeira","request_starts":["analise","avalie","organize"],"required_terms":[["finanças","saúde financeira","dívidas","obrigações financeiras","planejamento financeiro"]]},
+            {"agent_iri":"test:ontology","capability":"pesquisa da ontologia e modelagem","request_starts":["investigue","pesquise","modele","mapeie"],"required_terms":[["ontologia","esquema das classes","relações entre classes","modelo de dados"]]},
+            {"agent_iri":"test:widget-designer","capability":"criação e ajuste de widgets","request_starts":[],"required_terms":[]},
+            {"agent_iri":"test:automation","capability":"criação e alteração de automação e DataSync","request_starts":["crie","configure","ajuste","modifique","altere"],"required_terms":[["automação","automações","datasync","data sync"]]},
+            {"agent_iri":"test:analyst","capability":"relatórios e análise de dados","request_starts":["gere","elabore","prepare","construa"],"required_terms":[["relatório","relatórios","análise de dados"]]},
+            {"agent_iri":"test:po","capability":"produto, entregas e lançamento","request_starts":["planeje","organize","priorize","estruture"],"required_terms":[["entregas do produto","lançamento do produto","backlog do produto","roadmap do produto"]]}
+        ]);
+        let lit = |s, p, value: String| {
+            Triple::new(
+                s,
+                p,
+                Object::Literal {
+                    value,
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                },
+            )
+        };
+        let iri = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        let mut ts = vec![
+            lit(
+                "test:specialist-route",
+                "foundation:settingValue",
+                routes.to_string(),
+            ),
+            iri("test:widget", "rdf:type", "foundation:SoftwareSetting"),
+            iri(
+                "test:widget",
+                "foundation:hasStatus",
+                "foundation:Completed",
+            ),
+            lit(
+                "test:widget",
+                "foundation:settingKey",
+                "widgetDesignDelegate:test:nova".into(),
+            ),
+            lit(
+                "test:widget",
+                "foundation:settingValue",
+                "test:widget-designer".into(),
+            ),
+            iri("test:b", "rdf:type", "foundation:Objective"),
+            iri("test:b", "foundation:hasStatus", "foundation:InProgress"),
+        ];
+        for route in routes.as_array().unwrap() {
+            let id = route["agent_iri"].as_str().unwrap();
+            ts.push(iri(id, "rdf:type", "foundation:SoftwareAgent"));
+            ts.push(iri(
+                id,
+                "foundation:hasStatus",
+                "foundation:Status_1773183515321",
+            ));
+        }
+        crate::owl::assert_raw_triples_with_tx(&mut conn, &ts, "test").unwrap();
+        conn
+    }
+
+    #[test]
+    fn coordination_six_domains_route_one_task_and_one_receipt_to_a_without_displacing_b() {
+        use super::super::focus;
+        const C: &str = "test:conversation";
+        for (target, request) in [
+            (
+                "test:finance",
+                "Analise minhas finanças e identifique os compromissos prioritários.",
+            ),
+            (
+                "test:ontology",
+                "Pesquise a ontologia e mapeie as relações entre classes.",
+            ),
+            (
+                "test:widget-designer",
+                "Ajuste o widget de foundation:Project para apresentar tarefas.",
+            ),
+            (
+                "test:automation",
+                "Configure o DataSync para o projeto de demonstração.",
+            ),
+            ("test:analyst", "Gere um relatório das entregas por mês."),
+            (
+                "test:po",
+                "Planeje o lançamento do produto e distribua as entregas.",
+            ),
+        ] {
+            let mut conn = coordinated_fixture();
+            let ids = vec!["test:objective".to_string()];
+            let plan = plan_turn(
+                &conn,
+                "test:nova",
+                request,
+                Some(&ids),
+                true,
+                &focus::load(&conn, C).unwrap(),
+            )
+            .unwrap();
+            let call = plan.delegation.expect(target);
+            assert_eq!(call.name, "delegate_task");
+            assert_eq!(call.input["agent_iri"], target);
+            assert_eq!(call.input["objective_iri"], ids[0]);
+            assert_eq!(call.input["instruction"], request);
+            let blocks = crate::commands::chat::response_content_to_blocks("", &[call], &[]).unwrap();
+            let [ContentBlock::ToolUse { input, .. }] = blocks.as_slice() else {
+                panic!()
+            };
+            let submit = |conn: &mut Connection| {
+                crate::ai::functions::delegation::create(
+                    conn,
+                    C,
+                    "test:assistant",
+                    "test:user",
+                    input,
+                    None,
+                )
+            };
+            let sent = submit(&mut conn);
+            assert!(sent.success, "{:?}", sent.error);
+            let task = sent.result.unwrap()["results"][0]["iri"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let mut state = focus::load(&conn, C).unwrap();
+            assert_eq!(state.delegation_origins[&task].user_message, "test:user");
+            state.objectives.push(FocusObjective {
+                id: "test:b".into(),
+                title: "B".into(),
+                status: "active".into(),
+                summary: String::new(),
+                parent_iri: None,
+            });
+            state.last_focus = vec!["test:b".into()];
+            focus::save(&mut conn, C, &state).unwrap();
+            let duplicate = submit(&mut conn).result.unwrap();
+            assert_eq!(duplicate["results"][0]["iri"], task);
+            assert_eq!(duplicate["results"][0]["reused"], true);
+            for _ in 0..2 {
+                if !focus::receipt_exists(&conn, C, &task, 1, "verified").unwrap() {
+                    focus::record_receipt(
+                        &mut conn,
+                        C,
+                        &task,
+                        1,
+                        "verified",
+                        "test:receipt",
+                        Some("foundation:Completed"),
+                    )
+                    .unwrap();
+                }
+            }
+            let state = focus::load(&conn, C).unwrap();
+            assert_eq!(state.task_receipts.len(), 1);
+            assert_eq!(state.delegation_requests.len(), 1);
+            assert_eq!(state.links["test:receipt"], ids);
+            assert_eq!(state.last_focus, ["test:b"]);
+        }
+    }
+
+    #[test]
+    fn coordination_status_lookup_existing_flow_and_uncertain_intent_do_not_dispatch() {
+        let conn = coordinated_fixture();
+        let state = super::super::focus::load(&conn, "test:conversation").unwrap();
+        for input in [
+            "Qual o andamento da tarefa?",
+            "Qual o título da classe?",
+            "Execute a automação já configurada.",
+            "Analise as finanças apenas se eu autorizar.",
+            "Gere um relatório ou planeje o lançamento do produto?",
+            "Configure o DataSync sem delegar.",
+        ] {
+            let plan = plan_turn(&conn, "test:nova", input, None, true, &state).unwrap();
+            assert!(
+                plan.delegation.is_none() && plan.new_objective.is_none(),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn coordination_profile_uses_verified_capabilities_and_guards_reads_on_recovery() {
+        use super::super::coordination::Coordinator;
+        use crate::ai::tool_scope::Scope;
+        let conn = coordinated_fixture();
+        let scope = Scope::legacy();
+        let policy = Coordinator::load(&conn, "test:nova", true, &scope).unwrap();
+        assert!(policy.instruction.contains("owner foundation:ThisUser"));
+        assert_eq!(policy.instruction.matches("test:").count(), 6);
+        assert!(policy.instruction.contains("test:automation"));
+        for (human, profile) in [
+            (false, scope),
+            (true, Scope::from_names(true, vec!["search".into()])),
+        ] {
+            let disabled = Coordinator::load(&conn, "test:nova", human, &profile).unwrap();
+            assert!(disabled.instruction.is_empty());
+            assert!(disabled.for_turn(&[]).offers("class_graph"));
+        }
+
+        let message = |role: &str, content: Vec<ContentBlock>| AIConversationMessage {
+            role: role.into(),
+            content,
+            iri: "test:m".into(),
+            tool_result_refs: vec![],
+            timestamp: 0,
+            model: None,
+            stop_reason: None,
+            input_tokens: None,
+            output_tokens: None,
+            token_count: None,
+        };
+        let call = |name: &str| ContentBlock::ToolUse {
+            id: name.into(),
+            name: name.into(),
+            input: json!({}),
+            reason: Some("Consultar tarefa".into()),
+        };
+        let human = || {
+            message(
+                "user",
+                vec![ContentBlock::Text {
+                    text: "Verifique a entrega".into(),
+                }],
+            )
+        };
+        let mut history = vec![
+            human(),
+            message(
+                "assistant",
+                vec![call("search"), call("describe_individual")],
+            ),
+        ];
+        let mut live = policy.for_turn(&[]);
+        assert!(live
+            .refusal("search", &json!({"query":"versão","limit":3}))
+            .is_none());
+        assert!(live
+            .refusal(
+                "describe_individual",
+                &json!({"iris":["test:a"],"property_iris":["test:label"]})
+            )
+            .is_none());
+        let mut recovered = policy.for_turn(&history);
+        let redirect = live.refusal("search", &json!({"query":"x"})).unwrap();
+        assert_eq!(
+            recovered.refusal("search", &json!({"query":"x"})),
+            Some(redirect)
+        );
+        for name in [
+            "delegate_task",
+            "run_automation",
+            "get_automation",
+            "read_property_page",
+            "ask_question",
+            "assert_individual",
+        ] {
+            assert!(
+                recovered.offers(name) && recovered.refusal(name, &json!({})).is_none(),
+                "{name}"
+            )
+        }
+        for (name, args) in [
+            ("class_graph", json!({})),
+            ("search", json!({"limit":300})),
+            ("search", json!({})),
+            ("describe_class", json!({"iris":["a","b","c","d"]})),
+        ] {
+            assert!(policy.for_turn(&[]).refusal(name, &args).is_some());
+        }
+        history.push(message(
+            "user",
+            vec![ContentBlock::ToolResult {
+                tool_use_id: "s".into(),
+                content: redirect.into(),
+                is_error: Some(true),
+                duration_ms: None,
+            }],
+        ));
+        assert!(!policy.for_turn(&history).offers("search"));
+        history.push(human());
+        assert!(policy
+            .for_turn(&history)
+            .refusal("search", &json!({"class_iri":"test:C","limit":3}))
+            .is_none());
+    }
+
+    #[test]
+    fn coordination_different_destinations_ask_before_dispatch() {
+        let conn = coordinated_fixture();
+        let state = super::super::focus::load(&conn, "test:conversation").unwrap();
+        let plan = plan_turn(
+            &conn,
+            "test:nova",
+            "Organize as finanças ou o lançamento do produto",
+            None,
+            true,
+            &state,
+        )
+        .unwrap();
+        assert!(plan.delegation.is_none() && plan.new_objective.is_none());
+        assert!(plan.status_reply.is_some());
     }
 
     #[test]

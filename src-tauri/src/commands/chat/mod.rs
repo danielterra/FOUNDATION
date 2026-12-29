@@ -19,13 +19,14 @@ mod subconscious;
 mod tool_execution;
 mod trace;
 mod delegation_routing;
+mod coordination;
 
 pub use cancellation::{AiCancellationState, ConversationProcessingState};
 pub use message_utils::message_to_api_format;
 #[cfg(test)]
 pub(crate) use message_utils::response_content_to_blocks;
 pub use recovery::{process_conversation_queue, run_conversation_from_current_state};
-pub use tool_execution::execute_tools_from_message;
+use tool_execution::execute_tools_from_message;
 
 use super::chat_attachments::PENDING_ATTACHMENTS;
 use crate::owl::{DbExecutor, Individual, Object};
@@ -1225,13 +1226,14 @@ pub async fn chat__recover_pending_tools(
         let conv_id = conv_id.clone();
         move |conn| focus::load(conn, &conv_id)
     }).await?;
-    let Some(last_msg) = history.iter().rev().find(|message| {
+    let Some(batch_index) = history.iter().rposition(|message| {
         message.stop_reason.as_deref() != Some(super::chat_storage::TASK_RECEIPT_STOP_REASON)
             && !receipt_state.is_task_receipt(&message.iri)
     }) else {
         return Ok(0);
     };
 
+    let last_msg = &history[batch_index];
     let has_tool_use = last_msg
         .content
         .iter()
@@ -1355,15 +1357,20 @@ pub async fn chat__recover_pending_tools(
             .ok();
         } else {
             let scope_conv = conv_id.clone();
-            let scope = executor.read(move |conn| {
+            let (scope, coordinator) = executor.read(move |conn| {
                 let agent = crate::owl::get_iri_property(conn, &scope_conv, "foundation:handledBy")
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| "Conversation has no agent".to_string())?;
-                crate::ai::tool_scope::load_scope(conn, &agent)
+                let scope = crate::ai::tool_scope::load_scope(conn, &agent)?;
+                let human = crate::core_ontology::conversation::is_human_conversation(conn, &scope_conv)
+                    .map_err(|error| error.to_string())?;
+                let policy = coordination::Coordinator::load(conn, &agent, human, &scope)?;
+                Ok((scope, policy))
             }).await?;
             let (tool_result_msg_iri, _, _) =
                 execute_tools_from_message(&executor, &app, &cancellation, &conv_id, last_msg,
-                    tool_execution::initiating_user_message(&history), false, &scope).await?;
+                    tool_execution::initiating_user_message(&history), false, &scope,
+                    coordinator.for_turn(&history[..batch_index])).await?;
             super::log_backend(
                 "info",
                 &format!(

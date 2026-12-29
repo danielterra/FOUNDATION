@@ -194,6 +194,10 @@ pub(crate) struct TaskDelegation {
     sender: String,
     objective: String,
     recipients: Vec<String>,
+    labels: std::collections::BTreeMap<String, String>,
+    conversation: String,
+    coordinator: String,
+    turn: focus::DelegationOrigin,
 }
 
 #[derive(Deserialize)]
@@ -232,16 +236,40 @@ impl TaskDelegation {
         if !is_instance_of(conn, &objective, "foundation:Objective") {
             return Ok(None);
         }
+        // @story foundation:UserStory_1798410400966
+        // @ac foundation:AcceptanceCriterion_1798510956797
+        // The parent is the provenance link. Never turn a legacy task with no
+        // verifiable request, or a child's own conversation, into a new root.
+        let Some(coordinator) = link(&origin, "foundation:handledBy")? else {
+            return Ok(None);
+        };
+        let state = focus::load(conn, &origin)?;
+        let Some(turn) = state.delegation_origins.get(parent) else { return Ok(None) };
+        if coordinator == sender
+            || !state.task_origins.get(parent).is_some_and(|ids| ids.contains(&objective))
+            || link(&turn.user_message, "foundation:partOfConversation")?.as_ref() != Some(&origin)
+            || focus::DelegationOrigin::load(conn, &turn.user_message)? != *turn
+        {
+            return Ok(None);
+        }
         let mut recipients = crate::owl::get_all_iri_properties(conn, sender, "foundation:delegates")
             .map_err(|error| error.to_string())?;
         recipients.sort();
         recipients.dedup();
         let mut active = Vec::new();
+        let mut labels = std::collections::BTreeMap::new();
         for recipient in recipients {
-            if recipient != sender
+            if recipient != sender && recipient != coordinator
                 && is_instance_of(conn, &recipient, "foundation:SoftwareAgent")
                 && link(&recipient, "foundation:hasStatus")?.as_deref() == Some(ACTIVE_AGENT)
             {
+                if let Some(label) = crate::owl::get_literal_property(conn, &recipient, "rdfs:label")
+                    .map_err(|e| e.to_string())?
+                    .filter(|s| !s.is_empty() && s.len() <= 96
+                        && s.chars().all(|ch| ch.is_alphanumeric() || " -_".contains(ch)))
+                {
+                    labels.insert(recipient.clone(), label);
+                }
                 active.push(recipient);
             }
         }
@@ -250,17 +278,46 @@ impl TaskDelegation {
             sender: sender.to_owned(),
             objective,
             recipients: active,
+            labels,
+            conversation: origin,
+            coordinator,
+            turn: turn.clone(),
         }))
+    }
+
+    fn still_authorized(&self, conn: &Connection, recipient: &str) -> Result<bool, String> {
+        let Some(current) = Self::load(conn, &self.parent, &self.sender)? else { return Ok(false) };
+        Ok(current.conversation == self.conversation && current.coordinator == self.coordinator
+            && current.turn == self.turn && current.objective == self.objective
+            && self.recipients.iter().any(|agent| agent == recipient)
+            && current.recipients.iter().any(|agent| agent == recipient)
+            && get_iri_property(conn, &self.parent, "foundation:hasStatus").map_err(|e| e.to_string())?
+                .as_deref() == Some("foundation:InProgress"))
+    }
+
+    pub(crate) fn verify_return(&self, conn: &Connection, child: &str, recipient: &str) -> Result<(), String> {
+        let field = |p| get_iri_property(conn, child, p).map_err(|e|e.to_string());
+        if !self.still_authorized(conn, recipient)?
+            || !is_instance_of(conn, child, "foundation:Task")
+            || field("foundation:assignee")?.as_deref() != Some(recipient)
+            || field("foundation:taskObjective")?.as_ref() != Some(&self.objective)
+            || !crate::owl::has_property_iri(conn, child, "foundation:relatedTo", &self.parent)
+            || field("foundation:delegatedFromConversation")?.is_some()
+        {
+            return Err("Specialist result no longer matches the originating task and permissions.".into());
+        }
+        Ok(())
     }
 
     pub(crate) fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: SUBTASK_TOOL.into(),
-            description: "Ask one configured specialist for a focused contribution to this task. Foundation keeps the objective and returns the specialist's result.".into(),
+            description: "Only when a focused lookup is insufficient, request a bounded contribution from an allowed specialist. Share only necessary references. Return verified findings, sources and gaps to this task.".into(),
             input_schema: json!({
                 "type":"object",
                 "properties": {
-                    "agent_iri": {"type":"string","enum":self.recipients},
+                    "agent_iri": {"type":"string","enum":self.recipients,
+                        "description":format!("Authorized specialists {}", json!(self.labels))},
                     "instruction": {"type":"string","description":"Requirements and constraints for this specialist."},
                     "expected_result": {"type":"string","description":"The exact contribution needed."}
                 },
@@ -296,26 +353,14 @@ impl TaskDelegation {
             let outcome = (|| -> Result<Value, String> {
                 // Re-read the scope even for an identical retry. A removed edge
                 // must not authorize creating a task or reading its old result.
-                let current = Self::load(conn, &self.parent, &self.sender)?
-                    .ok_or("This task no longer has a specialist delegation profile.")?;
-                let property = |subject, predicate|
-                    get_iri_property(conn, subject, predicate).map_err(|error| error.to_string());
-                if current.objective != self.objective
-                    || !current.recipients.iter().any(|agent| agent == recipient)
-                    || property(&self.parent, "foundation:hasStatus")?.as_deref() != Some("foundation:InProgress")
-                {
+                if !self.still_authorized(conn, recipient)? {
                     return Err("The parent objective, task state or specialist permission changed.".into());
                 }
                 let identity = json!([self.parent, recipient, self.objective, instruction, expected]);
                 let digest = hex::encode(Sha256::digest(identity.to_string().as_bytes()));
                 let child = format!("foundation:Task_DelegatedSubtask_{digest}");
                 if is_instance_of(conn, &child, "foundation:Task") {
-                    if property(&child, "foundation:assignee")?.as_deref() != Some(recipient)
-                        || property(&child, "foundation:taskObjective")?.as_deref() != Some(self.objective.as_str())
-                        || !crate::owl::has_property_iri(conn, &child, "foundation:relatedTo", &self.parent)
-                    {
-                        return Err("The existing specialist task no longer matches this request.".into());
-                    }
+                    self.verify_return(conn, &child, recipient)?;
                     return Ok(json!({"iri":child,"objective_iri":self.objective,"reused":true}));
                 }
                 // No delegatedFromConversation: the caller resumes with the structured
@@ -343,6 +388,18 @@ Expected result
             }
         })
     }
+}
+
+// The Task retains the complete result. A receipt is a bounded view with
+// an explicit source, never a second copy of a large report.
+pub(crate) fn result_preview(result: &str) -> (&str, bool) {
+    const MAX_BYTES: usize = 2048;
+    if result.len() <= MAX_BYTES { return (result, false); }
+    let mut end = MAX_BYTES;
+    while !result.is_char_boundary(end) { end -= 1; }
+    let prefix = &result[..end];
+    let cut = prefix.rfind(char::is_whitespace).filter(|at| *at > MAX_BYTES / 2).unwrap_or(end);
+    (&prefix[..cut], true)
 }
 
 #[cfg(test)]
@@ -567,6 +624,8 @@ mod tests {
             iri("test:analyst", "foundation:delegates", "test:ontologist"),
             iri("test:analyst", "foundation:delegates", "test:automator"),
             iri("test:analyst", "foundation:delegates", "test:analyst"),
+            iri("test:nova", "foundation:hasStatus", ACTIVE_AGENT),
+            iri("test:analyst", "foundation:delegates", "test:nova"),
             iri("test:analyst", "foundation:delegates", "test:inactive"),
         ];
         for agent in ["test:analyst", "test:ontologist", "test:automator", "test:outsider", "test:inactive"] {
@@ -588,6 +647,8 @@ mod tests {
         assert!(!scope.catalog_allows("assert_individual"));
         assert!(!scope.catalog_allows(SUBTASK_TOOL));
         let capability = TaskDelegation::load(&conn, &parent, "test:analyst").unwrap().unwrap();
+        assert!(capability.definition().input_schema["properties"]["agent_iri"]["description"]
+            .as_str().unwrap().contains("Widget Designer"));
         assert_eq!(capability.definition().input_schema["properties"]["agent_iri"]["enum"],
                    json!(["test:automator", "test:ontologist", "test:widget-designer"]));
 
@@ -596,7 +657,7 @@ mod tests {
             "expected_result":"Return an evidence-backed contribution", "reason":"Apoiar relatório"
         });
         let before = crate::owl::current_snapshot_tx(&conn).unwrap();
-        for target in ["test:outsider", "test:analyst", "test:inactive"] {
+        for target in ["test:outsider", "test:analyst", "test:inactive", "test:nova"] {
             assert!(!capability.create(&mut conn, &select(target), None).success);
         }
         let mut forged = select("test:ontologist");
@@ -612,6 +673,9 @@ mod tests {
             let first = first.result.unwrap();
             let child = first["results"][0]["iri"].as_str().unwrap().to_owned();
             assert!(child_ids.insert(child.clone()));
+            assert!(TaskDelegation::load(&conn, &child, target).unwrap().is_none());
+            capability.verify_return(&conn, &child, target).unwrap();
+            assert!(capability.verify_return(&conn, &child, "test:nova").is_err());
             assert_eq!(get_iri_property(&conn, &child, "foundation:assignee").unwrap().as_deref(), Some(target));
             assert_eq!(get_iri_property(&conn, &child, "foundation:taskObjective").unwrap().as_deref(), Some("test:objective"));
             assert!(crate::owl::has_property_iri(&conn, &child, "foundation:relatedTo", &parent));

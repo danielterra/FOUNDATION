@@ -24,7 +24,7 @@ use tauri::Emitter;
 
 const RELEASE: &str = "splash-1.9.3-arm64-macos26";
 const MODEL: &str = "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ3_XXS";
-const MAX_CONTEXT: u32 = 32768;
+use super::MAX_CONTEXT;
 const UNAVAILABLE: &str = "The private local Splash service is unavailable.";
 static CURRENT: Mutex<Option<Server>> = Mutex::new(None);
 #[cfg(test)]

@@ -458,6 +458,16 @@ fn store_task_report(
     Ok(())
 }
 
+// @ac foundation:AcceptanceCriterion_1798510956797
+fn task_context_window(provider: &crate::ai::AiProvider, configured: usize) -> u32 {
+    let preference = u32::try_from(configured).unwrap_or(u32::MAX);
+    let preference = if preference == 0 { 180_000 } else { preference };
+    match provider {
+        crate::ai::AiProvider::Local(local) => preference.min(local.context_ceiling()),
+        _ => preference,
+    }
+}
+
 async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     let executor = app.state::<DbExecutor>();
 
@@ -553,7 +563,10 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
         crate::commands::chat::loop_tools::inject_reason_into_schema(&mut tool.input_schema);
     }
 
+    // This specialist has its own model, output reserve and context. Do
+    // not inherit either the coordinator's usage or the generic loop default.
     let loop_config = super::tool_loop::ToolLoopConfig {
+        context_window: task_context_window(&agent_config.provider, agent_config.max_input_tokens),
         system: Some(agent_config.system_prompt.clone()),
         tools: task_mgr_tools,
         max_iterations: MAX_TOOL_LOOPS,
@@ -675,10 +688,9 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
 }
 
 fn format_delegation_result(task_iri: &str, label: &str, result: &str) -> String {
-    format!(
-        "[Delegated task result: \"{}\" (`{}`)]\n\n{}",
-        label, task_iri, result
-    )
+    let (preview, more) = crate::ai::functions::delegation::result_preview(result);
+    let note = if more { "\n\n[Trecho do resultado. Consulte a tarefa para conferir as demais evidências e lacunas.]" } else { "" };
+    format!("[Delegated task result: \"{label}\" (`{task_iri}`)]\n\n{preview}{note}")
 }
 
 // @story foundation:UserStory_1798410400966
@@ -1256,6 +1268,170 @@ mod tests {
             Some("Weekly meeting"),
             "must preserve the label"
         );
+    }
+
+    // @ac foundation:AcceptanceCriterion_1798510956797
+    #[tokio::test]
+    async fn coordination_child_returns_only_to_parent_and_parent_receipt_survives_topic_change() {
+        use crate::ai::functions::delegation::{self, TaskDelegation};
+        use crate::commands::{chat::focus, chat_storage::create_delegated_result_message};
+        use serde_json::json;
+        const C: &str = "test:conversation";
+        let mut conn = delegation::fixture();
+        let iri = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        crate::owl::assert_raw_triples_with_tx(
+            &mut conn,
+            &[
+                iri("foundation:result", "rdf:type", "owl:DatatypeProperty"),
+                iri("foundation:result", "rdfs:range", "xsd:string"),
+                iri("foundation:result", "rdfs:domain", "foundation:Task"),
+                iri("foundation:Completed", "rdf:type", "foundation:Status"),
+                iri("foundation:Task","foundation:allowedStatus","foundation:InProgress"),
+                iri("foundation:Task","foundation:allowedStatus","foundation:Completed"),
+                iri("foundation:relatedTo", "rdf:type", "owl:ObjectProperty"),
+                iri("foundation:relatedTo", "rdfs:domain", "owl:Thing"),
+                iri("foundation:relatedTo", "rdfs:range", "owl:Thing"),
+                iri("test:b", "rdf:type", "foundation:Objective"),
+                iri("test:b", "foundation:hasStatus", "foundation:InProgress"),
+                iri("test:analyst", "rdf:type", "foundation:SoftwareAgent"),
+                iri(
+                    "test:analyst",
+                    "foundation:hasStatus",
+                    "foundation:Status_1773183515321",
+                ),
+                iri(
+                    "test:analyst",
+                    "foundation:delegates",
+                    "test:widget-designer",
+                ),
+                iri(
+                    "test:widget-designer",
+                    "foundation:delegates",
+                    "test:analyst",
+                ),
+            ],
+            "test",
+        ).unwrap();
+        let dispatch = json!({"agent_iri":"test:analyst","objective_iri":"test:objective","instruction":"Review synthetic metrics","expected_result":"Coverage and sources"});
+        let request = |db: &mut rusqlite::Connection| {
+            let sent = delegation::create(db, C, "test:assistant", "test:user", &dispatch, None);
+            assert!(sent.success, "{:?}", sent.error);
+            sent.result
+                .unwrap()["results"][0]["iri"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let parent = request(&mut conn);
+        assert!(is_task_ready(&conn, &parent).unwrap());
+        let capability = TaskDelegation::load(&conn, &parent, "test:analyst")
+            .unwrap()
+            .unwrap();
+        let part = json!({"agent_iri":"test:widget-designer","instruction":"Show only metric test:coverage","expected_result":"Reference and gaps","reason":"Exibir cobertura"});
+        let subtask = |db: &mut rusqlite::Connection| {
+            let sent = capability.create(db, &part, None);
+            assert!(sent.success, "{:?}", sent.error);
+            sent.result.unwrap()["results"][0]["iri"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let child = subtask(&mut conn);
+        assert!(is_task_ready(&conn, &child).unwrap());
+        assert!(TaskDelegation::load(&conn, &child, "test:widget-designer")
+            .unwrap()
+            .is_none());
+        let instruction = task_instruction(&conn, &child).unwrap();
+        assert!(
+            instruction.contains("test:coverage") && !instruction.contains("Review synthetic metrics")
+        );
+        let mut state = focus::load(&conn, C).unwrap();
+        assert_eq!(state.delegation_origins[&parent].user_message, "test:user");
+        state.objectives.push(focus::FocusObjective {
+            id: "test:b".into(),
+            title: "B".into(),
+            status: "active".into(),
+            summary: String::new(),
+            parent_iri: None,
+        });
+        state.last_focus = vec!["test:b".into()];
+        focus::save(&mut conn, C, &state).unwrap();
+        assert_eq!(request(&mut conn), parent);
+        assert_eq!(subtask(&mut conn), child);
+        let tx = crate::owl::current_snapshot_tx(&conn).unwrap();
+        let detail = format!(
+            "test:widget • Cobertura parcial. Lacuna em B.\n{}",
+            "á💡".repeat(800)
+        );
+        set_result(&mut conn, &child, &detail).unwrap();
+        finalize_task_result(&mut conn, &child, tx, "", None).unwrap();
+        assert!(!is_task_ready(&conn, &child).unwrap());
+        let (status, Some(report)) = super::super::task_delegation::read_outcome(&conn, &child)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(status, "foundation:Completed");
+        capability
+            .verify_return(&conn, &child, "test:widget-designer")
+            .unwrap();
+        let (preview, more) = delegation::result_preview(&report);
+        assert!(more && preview.len() <= 2048 && detail.starts_with(preview));
+        assert!(preview.contains("test:widget"));
+        assert_eq!(report, detail);
+        assert!(focus::load(&conn, C).unwrap().task_receipts.is_empty());
+        let edge = iri(
+            "test:analyst",
+            "foundation:delegates",
+            "test:widget-designer",
+        );
+        store::retract_triples(&mut conn, &[edge], "test").unwrap();
+        assert!(capability
+            .verify_return(&conn, &child, "test:widget-designer")
+            .is_err());
+        let start = crate::owl::current_snapshot_tx(&conn).unwrap();
+        set_result(&mut conn, &parent, &detail).unwrap();
+        let (result, status) = finalize_task_result(&mut conn, &parent, start, "", None).unwrap();
+        let summary = format_delegation_result(&parent, "Cobertura", &result);
+        assert!(summary.contains("Trecho") && summary.contains(&parent) && summary.len() < 2500);
+        let executor = DbExecutor::new_in_memory(conn);
+        let receipt = create_delegated_result_message(&executor, C, &parent, start, &status, &summary)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            create_delegated_result_message(&executor, C, &parent, start, &status, &summary)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // DbExecutor::new_in_memory has independent empty read connections.
+        // Inspect the committed test state on its sole stateful connection.
+        executor
+            .write(move |conn| {
+                let state = focus::load(conn, C).unwrap();
+                assert_eq!(state.task_receipts.len(), 1);
+                assert_eq!(state.links[&receipt], ["test:objective"]);
+                assert_eq!(state.last_focus, ["test:b"]);
+                assert_eq!(
+                    get_literal_property(conn, &parent, "foundation:result")
+                        .unwrap()
+                        .unwrap(),
+                    detail
+                );
+                Ok(String::new())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn coordination_task_uses_its_own_model_and_smaller_agent_preference() {
+        use crate::ai::{AiProvider, local::{splash, LocalProvider}};
+        let provider = AiProvider::Local(LocalProvider::new(format!("/fixture/{}", splash::QWEN)));
+        assert_eq!(task_context_window(&provider, 80_000), 32_768);
+        assert_eq!(task_context_window(&provider, 12_000), 12_000);
     }
 
     #[test]

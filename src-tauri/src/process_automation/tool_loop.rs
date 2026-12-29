@@ -50,7 +50,7 @@ pub struct ToolLoopConfig {
     pub task_prompt_after_compaction: Option<String>,
     /// Enables durable idempotency for ontology write tools within one ingestion batch.
     pub idempotency_scope: Option<String>,
-    /// Compact the in-memory message history when input_tokens / max_tokens reaches this ratio.
+    /// Compact when input usage reaches this fraction of the loop budget.
     /// Set to 0.0 to disable. Defaults to 0.80.
     pub compaction_threshold: f32,
     /// Model context window size in tokens. Used for context-full detection.
@@ -70,6 +70,16 @@ pub struct ToolLoopConfig {
     /// Ratio of input_tokens / context_window above which an empty response is
     /// treated as a context-full failure rather than a transient one. Defaults to 0.90.
     pub context_full_threshold: f32,
+}
+
+// @ac foundation:AcceptanceCriterion_1798510956797
+fn compaction_budget(config: &ToolLoopConfig) -> u32 {
+    if config.task_prompt_after_compaction.is_some() {
+        // The final answer reserve is not the size of the task input window.
+        config.context_window.saturating_sub(config.max_tokens).max(1)
+    } else {
+        config.max_tokens
+    }
 }
 
 // @ac foundation:AcceptanceCriterion_1780782291910
@@ -263,13 +273,14 @@ pub async fn run_tool_loop(
 
         if config.compaction_threshold > 0.0 {
             let input_tokens = response.usage.as_ref().map(|u| u.input_tokens).unwrap_or(0);
-            let ratio = compaction_ratio(input_tokens, config.max_tokens).unwrap_or(0.0);
+            let budget = compaction_budget(&config);
+            let ratio = compaction_ratio(input_tokens, budget).unwrap_or(0.0);
             if ratio >= config.compaction_threshold && messages.len() > 2 {
                 crate::commands::log_backend(
                     "info",
                     &format!(
-                        "[TASK COMPACTION] input_tokens={} ratio={:.2} — compacting {} messages",
-                        input_tokens,
+                        "[TASK COMPACTION] input_tokens={} budget={} ratio={:.2} — compacting {} messages",
+                        input_tokens, budget,
                         ratio,
                         messages.len()
                     ),
@@ -1652,6 +1663,16 @@ mod compaction_policy_tests {
             super::take_compaction_usage(&mut before, None),
             Some((150, None))
         );
+    }
+
+    #[test]
+    fn coordination_task_reserves_output_without_shrinking_unrelated_loops() {
+        let mut cfg = super::ToolLoopConfig { context_window: 32768, max_tokens: 4096, ..Default::default() };
+        assert_eq!(super::compaction_budget(&cfg), 4096);
+        cfg.task_prompt_after_compaction = Some("A".into());
+        assert_eq!(super::compaction_budget(&cfg), 28672);
+        cfg.context_window = 12_000;
+        assert_eq!(super::compaction_budget(&cfg), 7904);
     }
 
     #[test]

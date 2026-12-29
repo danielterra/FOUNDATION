@@ -107,7 +107,7 @@ pub(super) fn initiating_user_message(history: &[AIConversationMessage]) -> Opti
 /// Returns `(tool_result_msg_iri, tool_result_msg, steps)`.
 /// `tool_result_msg` is the in-memory message built from tool results — callers can
 /// append it to their history cache without an additional DB read.
-pub async fn execute_tools_from_message(
+pub(super) async fn execute_tools_from_message(
     executor: &DbExecutor,
     app: &tauri::AppHandle,
     cancellation: &super::AiCancellationState,
@@ -116,6 +116,7 @@ pub async fn execute_tools_from_message(
     user_message_iri: Option<&str>,
     collect_result_refs: bool,
     scope: &crate::ai::tool_scope::Scope,
+    mut reads: super::coordination::TurnReads,
 ) -> Result<(String, AIConversationMessage, Vec<TraceStep>), String> {
     // @story foundation:UserStory_1776116364666
     // @ac foundation:AcceptanceCriterion_1780780684036
@@ -185,10 +186,14 @@ pub async fn execute_tools_from_message(
             reason,
         } = block
         {
-            if !scope.chat_allows(name)
+            let denied = if !scope.chat_allows(name)
                 || (!matches!(name.as_str(), "ask_question" | "delegate_task") && !scope.catalog_allows(name))
             {
-                let error = "Tool is not available in this scope.";
+                Some("Tool is not available in this scope.")
+            } else {
+                reads.refusal(name, input)
+            };
+            if let Some(error) = denied {
                 trace_steps.push(make_step(0, name, input, error, true, 0));
                 tool_results.push(ContentBlock::ToolResult {
                     tool_use_id: id.clone(),

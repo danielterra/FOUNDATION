@@ -150,10 +150,15 @@ pub async fn run_conversation_loop(
     } else {
         load_conversation_history(executor, conversation_id, agent_config.max_tokens).await?
     };
-    let human_conversation = executor.read({
+    let (human_conversation, coordinator) = executor.read({
         let conversation = conversation_id.to_owned();
-        move |conn| crate::core_ontology::conversation::is_human_conversation(conn, &conversation)
-            .map_err(|e| e.to_string())
+        let agent = agent_config.agent_iri.clone();
+        let scope = agent_config.tool_scope.clone();
+        move |conn| {
+            let human = crate::core_ontology::conversation::is_human_conversation(conn, &conversation)
+                .map_err(|e| e.to_string())?;
+            Ok((human, super::coordination::Coordinator::load(conn, &agent, human, &scope)?))
+        }
     }).await?;
     // @story foundation:UserStory_1798410400966
     // @ac foundation:AcceptanceCriterion_1798410424410
@@ -440,6 +445,7 @@ pub async fn run_conversation_loop(
             conversation_id,
         );
 
+        system_prompt.push_str(&coordinator.instruction);
         let avatar_emotion = human_conversation && !silent
             && agent_config.agent_iri == "foundation:LocalAIAssistant";
         if avatar_emotion {
@@ -458,7 +464,8 @@ pub async fn run_conversation_loop(
         };
 
         let mut tools = build_conversation_tools();
-        tools.retain(|tool| agent_config.tool_scope.chat_allows(&tool.name));
+        let turn_reads = coordinator.for_turn(&cached_history);
+        tools.retain(|tool| agent_config.tool_scope.chat_allows(&tool.name) && turn_reads.offers(&tool.name));
         if let Some(trace) = super::retry_trace::current() {
             trace.mark("prompt_and_tools", preparation_started);
         }
@@ -835,7 +842,7 @@ pub async fn run_conversation_loop(
                 execute_tools_from_message(executor, app, cancellation, conversation_id, &assistant_msg,
                     routed_delegation.map(|(_, origin)| origin.as_str())
                         .or_else(|| super::tool_execution::initiating_user_message(&cached_history)),
-                    agent_config.is_local, &agent_config.tool_scope).await?;
+                    agent_config.is_local, &agent_config.tool_scope, turn_reads).await?;
 
             if scoped && !tool_result_msg.content.is_empty() {
                 super::focus::link_message(executor, conversation_id, &tool_result_msg_iri, &selected_focus, false, None).await?;

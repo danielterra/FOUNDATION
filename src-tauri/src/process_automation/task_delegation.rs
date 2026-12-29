@@ -44,13 +44,20 @@ pub(super) async fn execute(
         return failure("The specialist task IRI is missing.");
     };
 
+    let recipient = args["agent_iri"].as_str().unwrap_or_default().trim().to_owned();
     // Task creation commits through the existing scheduler notification path.
     // Poll by child IRI so completion cannot be attributed to a different task.
     let wait = async {
         loop {
             let task_iri = child.clone();
+            let profile = delegation.clone();
+            let assignee = recipient.clone();
             if let Some((status, result)) = executor.read(move |conn| {
-                read_outcome(conn, &task_iri)
+                let outcome = read_outcome(conn, &task_iri)?;
+                if outcome.is_some() {
+                    profile.verify_return(conn, &task_iri, &assignee)?;
+                }
+                Ok(outcome)
             }).await? {
                 return Ok::<_, String>((status, result));
             }
@@ -59,22 +66,27 @@ pub(super) async fn execute(
     };
     match tokio::time::timeout(WAIT_LIMIT, wait).await {
         Ok(Ok((status, Some(result)))) if status == "foundation:Completed" && !result.trim().is_empty() => {
+            let (summary, has_more) = crate::ai::functions::delegation::result_preview(&result);
             ToolResult {
                 success: true,
                 result: Some(json!({
                     "task_iri": child,
                     "objective_iri": task["objective_iri"],
                     "status": status,
-                    "result": result
+                    "result": summary,
+                    "has_more": has_more,
+                    "result_property": "foundation:result"
                 })),
                 error: None,
                 concept: None,
             }
         }
-        Ok(Ok((status, result))) => failure(format!(
-            "Specialist task {child} ended with {status}: {}",
-            result.as_deref().filter(|text| !text.trim().is_empty()).unwrap_or("No result was recorded.")
-        )),
+        Ok(Ok((status, result))) => {
+            let detail = result.as_deref().filter(|text| !text.trim().is_empty()).unwrap_or("No result was recorded.");
+            let (summary, more) = crate::ai::functions::delegation::result_preview(detail);
+            let suffix = if more { " … [Full diagnostic in foundation:result]" } else { "" };
+            failure(format!("Specialist task {child} ended with {status}: {summary}{suffix}"))
+        }
         Ok(Err(error)) => failure(error),
         Err(_) => failure(format!(
             "Specialist task {child} is still pending. Its result was not verified. Repeating the same request reuses that task."
@@ -82,7 +94,7 @@ pub(super) async fn execute(
     }
 }
 
-fn read_outcome(conn: &Connection, task: &str) -> Result<Option<(String, Option<String>)>, String> {
+pub(super) fn read_outcome(conn: &Connection, task: &str) -> Result<Option<(String, Option<String>)>, String> {
     let status = get_iri_property(conn, task, "foundation:hasStatus")
         .map_err(|error| error.to_string())?
         .ok_or("The specialist task is missing.")?;
