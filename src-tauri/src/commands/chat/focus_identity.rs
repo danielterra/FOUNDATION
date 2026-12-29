@@ -149,16 +149,26 @@ fn text(value: &str) -> Object {
     }
 }
 
-/// A multi-objective turn must name the objective primarily served by the task.
-pub(crate) fn primary_objective<'a>(
-    selected: &'a [String],
-    requested: Option<&'a str>,
-) -> Result<&'a str, &'static str> {
-    match (selected, requested) {
-        ([only], None) => Ok(only),
-        (_, Some(iri)) if selected.iter().any(|selected| selected == iri) => Ok(iri),
-        ([], _) => Err("Select an existing Objective before delegating this request."),
-        (_, Some(_)) => Err("The delegation Objective must belong to the turn selection."),
-        (_, None) => Err("Select the primary Objective for this multi-objective task."),
+/// An explicit task target is independent of the message's conversation scope.
+/// Only an omitted target uses the originating message, never the current selection.
+pub(crate) fn primary_objective(
+    conn: &Connection,
+    state: &super::focus::FocusState,
+    user_message: &str,
+    requested: Option<&str>,
+) -> Result<String, String> {
+    let objective = if let Some(iri) = requested {
+        iri.to_owned()
+    } else {
+        let links = state.links.get(user_message).map(Vec::as_slice).unwrap_or_default();
+        match state.validate_ids(links)?.as_slice() {
+            [only] => only.clone(),
+            [] => return Err("Specify an existing Objective IRI for this task.".into()),
+            _ => return Err("Specify the primary Objective IRI for this multi-objective task.".into()),
+        }
+    };
+    if objective.trim().is_empty() || !owl::is_instance_of(conn, &objective, "foundation:Objective") {
+        return Err("The requested Objective is unavailable or has the wrong type.".into());
     }
+    Ok(objective)
 }

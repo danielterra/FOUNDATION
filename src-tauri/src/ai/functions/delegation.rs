@@ -16,7 +16,7 @@ pub(crate) fn definition() -> ToolDefinition {
             "type": "object",
             "properties": {
                 "agent_iri": {"type": "string", "description": "IRI or unique exact label of the selected active SoftwareAgent."},
-                "objective_iri": {"type": ["string", "null"], "description": "IRI of an Objective in the turn selection. Omit only when exactly one Objective is selected."},
+                "objective_iri": {"type": ["string", "null"], "description": "Existing Objective IRI, independent of chat selection. Omit only when the originating message has one unambiguous active Objective."},
                 "instruction": {"type": "string", "description": "Complete requirements, target and constraints for the specialist."},
                 "expected_result": {"type": "string", "description": "Observable deliverable and acceptance conditions."}
             },
@@ -123,11 +123,7 @@ pub(crate) fn create(
             }
             let agent = resolve_specialist(conn, request.agent_iri.trim(), &sender)?;
             let origin = focus::DelegationOrigin::load(conn, user_message)?;
-            let ids = state.validate_ids(state.links.get(user_message).map(Vec::as_slice).unwrap_or_default())?;
-            let objective = primary_objective(&ids, request.objective_iri.as_deref())?.to_owned();
-            if !is_instance_of(conn, &objective, "foundation:Objective") {
-                return Err("The selected Objective is no longer available.".into());
-            }
+            let objective = primary_objective(conn, &state, user_message, request.objective_iri.as_deref())?;
             let key_for = |objective: Option<&str>| {
                 let identity = json!([user_message, agent, objective, instruction, expected]);
                 hex::encode(Sha256::digest(identity.to_string().as_bytes()))
@@ -143,9 +139,13 @@ pub(crate) fn create(
                     .map_err(|error| error.to_string())?;
                 let task_conversation = get_iri_property(conn, &task, "foundation:delegatedFromConversation")
                     .map_err(|error| error.to_string())?;
-                if previous.as_deref() != Some(objective.as_str())
+                let assignee = get_iri_property(conn, &task, "foundation:assignee")
+                    .map_err(|error| error.to_string())?;
+                if !is_instance_of(conn, &task, "foundation:Task")
+                    || assignee.as_deref() != Some(agent.as_str())
+                    || previous.as_deref() != Some(objective.as_str())
                     || task_conversation.as_deref() != Some(conversation)
-                    || state.task_origins.get(&task) != Some(&ids)
+                    || !state.task_origins.get(&task).is_some_and(|ids| ids.contains(&objective))
                     || state.delegation_origins.get(&task).is_some_and(|previous| previous != &origin)
                 {
                     return Err("This request has a prior task with a different Objective selection or origin. Review the existing task before delegating again.".into());
@@ -167,6 +167,7 @@ pub(crate) fn create(
                 }),
             ))?;
             state.delegation_origins.insert(task.clone(), origin);
+            let ids = vec![objective.clone()];
             state.task_origins.insert(task.clone(), ids.clone());
             state.delegation_requests.insert(key.clone(), task.clone());
             focus::save(conn, conversation, &state)?;
@@ -671,5 +672,273 @@ mod tests {
             .unwrap()
             .delegation_requests
             .is_empty());
+    }
+}
+
+// @story foundation:UserStory_1798410400966
+// @ac foundation:AcceptanceCriterion_1798459940940
+#[cfg(test)]
+mod explicit_objective_tests {
+    use super::*;
+    use crate::eavto::Triple;
+    use crate::owl::{DbExecutor, Object};
+
+    const CONV: &str = "test:conversation";
+    const PROJ: &str = "test:project-objective";
+    const PO: &str = "test:product-owner";
+
+    fn launch(selection: &[&str]) -> (Connection, Value) {
+        let mut conn = fixture();
+        let iri = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        let mut rows = vec![
+            iri(PO, "rdf:type", "foundation:SoftwareAgent"),
+            iri(PO, "foundation:hasStatus", ACTIVE_AGENT),
+            iri("test:inactive", "rdf:type", "foundation:SoftwareAgent"),
+            iri("test:project", "rdf:type", "foundation:Project"),
+            iri("test:project", "foundation:hasObjective", PROJ),
+            iri(PROJ, "rdf:type", "foundation:Objective"),
+            iri(PROJ, "foundation:hasStatus", "foundation:Pending"),
+            iri(
+                "test:other",
+                "foundation:partOfConversation",
+                "test:unrelated",
+            ),
+        ];
+        for id in ["test:objective", "test:b", "test:c"] {
+            if id != "test:objective" {
+                rows.push(iri(id, "rdf:type", "foundation:Objective"));
+                rows.push(iri(id, "foundation:hasStatus", "foundation:InProgress"));
+            }
+            rows.push(iri(id, "foundation:objectiveOwner", "foundation:ThisUser"));
+        }
+        crate::owl::assert_raw_triples_with_tx(&mut conn, &rows, "test").unwrap();
+        let mut state = focus::load(&conn, CONV).unwrap();
+        for id in ["test:b", "test:c"] {
+            state.objectives.push(focus::FocusObjective {
+                id: id.into(),
+                title: id.into(),
+                summary: String::new(),
+                status: "active".into(),
+                parent_iri: None,
+            });
+        }
+        state.last_focus = selection.iter().map(|s| s.to_string()).collect();
+        for id in ["test:user", "test:assistant"] {
+            state.links.insert(id.into(), state.last_focus.clone());
+        }
+        focus::save(&mut conn, CONV, &state).unwrap();
+        (
+            conn,
+            json!({"agent_iri":PO,"objective_iri":PROJ,"instruction":"Organize as entregas do projeto de teste.","expected_result":"Plano das entregas do projeto"}),
+        )
+    }
+    fn dispatch(conn: &mut Connection, request: &Value) -> ToolResult {
+        create(conn, CONV, "test:assistant", "test:user", request, None)
+    }
+
+    // @ac foundation:AcceptanceCriterion_1798514958722
+    #[tokio::test]
+    async fn pending_project_outside_chat_survives_retry_and_one_late_receipt() {
+        use crate::commands::chat_storage::create_delegated_result_message;
+        for selected in [&[][..], &["test:objective"][..], &["test:b", "test:c"][..]] {
+            let (mut conn, args) = launch(selected);
+            let before = focus::load(&conn, CONV).unwrap();
+            let sent = dispatch(&mut conn, &args);
+            assert!(sent.success, "{:?}: {:?}", selected, sent.error);
+            let result = sent.result.unwrap();
+            let task = result["results"][0]["iri"].as_str().unwrap().to_owned();
+            for (p, value) in [
+                ("foundation:taskObjective", PROJ),
+                ("foundation:assignee", PO),
+                ("foundation:delegatedFromConversation", CONV),
+            ] {
+                assert_eq!(
+                    get_iri_property(&conn, &task, p).unwrap().as_deref(),
+                    Some(value)
+                );
+            }
+            let mut state = focus::load(&conn, CONV).unwrap();
+            assert_eq!(state.last_focus, before.last_focus);
+            assert_eq!(state.links, before.links);
+            assert_eq!(state.objectives, before.objectives);
+            assert_eq!(state.task_origins[&task], [PROJ]);
+            assert_eq!(state.delegation_origins[&task].user_message, "test:user");
+            // Another topic is active when the provider retries and the PO replies.
+            state.last_focus = vec!["test:c".into()];
+            focus::save(&mut conn, CONV, &state).unwrap();
+            let retry = dispatch(&mut conn, &args).result.unwrap();
+            assert_eq!(retry["results"][0]["iri"], task);
+            assert_eq!(retry["results"][0]["reused"], true);
+            assert_eq!(
+                get_iri_property(&conn, PROJ, "foundation:hasStatus")
+                    .unwrap()
+                    .as_deref(),
+                Some("foundation:Pending")
+            );
+            assert!(get_iri_property(&conn, PROJ, "foundation:objectiveOwner")
+                .unwrap()
+                .is_none());
+            assert_eq!(
+                crate::owl::query_by_predicate_object(
+                    &conn,
+                    "foundation:objectiveOwner",
+                    "foundation:ThisUser"
+                )
+                .unwrap()
+                .triples
+                .len(),
+                3
+            );
+            assert_eq!(
+                crate::owl::query_by_predicate_object(
+                    &conn,
+                    "foundation:delegatedFromConversation",
+                    CONV
+                )
+                .unwrap()
+                .triples
+                .len(),
+                1
+            );
+            let executor = DbExecutor::new_in_memory(conn);
+            let reply = || {
+                create_delegated_result_message(
+                    &executor,
+                    CONV,
+                    &task,
+                    7,
+                    "foundation:Completed",
+                    "Plano de teste",
+                )
+            };
+            let id = reply().await.unwrap().unwrap();
+            assert!(reply().await.unwrap().is_none());
+            assert!(create_delegated_result_message(
+                &executor,
+                CONV,
+                &task,
+                7,
+                "foundation:Completed",
+                "Outro resultado"
+            )
+            .await
+            .is_err());
+            executor
+                .write(move |conn| {
+                    let stored = focus::load(conn, CONV)?;
+                    assert_eq!(stored.task_receipts.len(), 1);
+                    assert_eq!(stored.delegation_requests.len(), 1);
+                    assert_eq!(stored.links[&id], [PROJ]);
+                    assert_eq!(stored.links["test:user"], before.links["test:user"]);
+                    assert_eq!(
+                        stored.links["test:assistant"],
+                        before.links["test:assistant"]
+                    );
+                    assert_eq!(stored.last_focus, ["test:c"]);
+                    assert_eq!(
+                        get_iri_property(conn, &id, "foundation:partOfConversation")
+                            .unwrap()
+                            .as_deref(),
+                        Some(CONV)
+                    );
+                    Ok(String::new())
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    // @ac foundation:AcceptanceCriterion_1798514958792
+    #[test]
+    fn no_guess_from_last_focus_and_no_mutation_when_verification_fails() {
+        for selected in [&[][..], &["test:b", "test:c"][..]] {
+            let (mut conn, request) = launch(selected);
+            let mut state = focus::load(&conn, CONV).unwrap();
+            state.last_focus = vec!["test:objective".to_string()];
+            focus::save(&mut conn, CONV, &state).unwrap();
+            let tx = crate::owl::current_snapshot_tx(&conn).unwrap();
+            for invalid in [
+                Value::Null,
+                json!(""),
+                json!("test:project"),
+                json!("test:missing"),
+            ] {
+                let mut bad = request.clone();
+                bad["objective_iri"] = invalid;
+                assert!(!dispatch(&mut conn, &bad).success);
+            }
+            let mut omitted = request.clone();
+            omitted.as_object_mut().unwrap().remove("objective_iri");
+            assert!(!dispatch(&mut conn, &omitted).success);
+            for key in ["agent_iri", "instruction", "expected_result"] {
+                let mut bad = request.clone();
+                bad[key] = if key == "agent_iri" {
+                    json!("test:inactive")
+                } else {
+                    json!(" ")
+                };
+                assert!(!dispatch(&mut conn, &bad).success);
+            }
+            for (user, assistant) in [
+                ("test:other", "test:assistant"),
+                ("test:user", "test:other"),
+            ] {
+                assert!(!create(&mut conn, CONV, assistant, user, &request, None).success);
+            }
+            assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), tx);
+            crate::owl::assert_raw_triples_with_tx(
+                &mut conn,
+                &[Triple::new(
+                    "test:nova",
+                    "foundation:allowedTools",
+                    Object::Iri("test:unavailable".into()),
+                )],
+                "test",
+            )
+            .unwrap();
+            let tx = crate::owl::current_snapshot_tx(&conn).unwrap();
+            assert!(!dispatch(&mut conn, &request).success);
+            assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), tx);
+            assert!(focus::load(&conn, CONV)
+                .unwrap()
+                .delegation_requests
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn implicit_single_objective_stays_unambiguous_and_retry_checks_identity() {
+        let (mut conn, mut req) = launch(&["test:objective"]);
+        req.as_object_mut().unwrap().remove("objective_iri");
+        let first = dispatch(&mut conn, &req).result.unwrap();
+        let task = first["results"][0]["iri"].as_str().unwrap();
+        assert_eq!(first["results"][0]["objective_iri"], "test:objective");
+        req["objective_iri"] = json!("test:objective");
+        let mut state = focus::load(&conn, CONV).unwrap();
+        state
+            .links
+            .insert("test:user".into(), vec!["test:b".into()]);
+        focus::save(&mut conn, CONV, &state).unwrap();
+        assert_eq!(
+            dispatch(&mut conn, &req).result.unwrap()["results"][0]["iri"],
+            task
+        );
+        crate::owl::assert_raw_triples_with_tx(
+            &mut conn,
+            &[Triple::new(
+                "test:user",
+                "foundation:hasContentBlock",
+                Object::Iri("test:edited".into()),
+            )],
+            "test",
+        )
+        .unwrap();
+        let tx = crate::owl::current_snapshot_tx(&conn).unwrap();
+        assert!(!dispatch(&mut conn, &req).success);
+        assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), tx);
+        let saved = focus::load(&conn, CONV).unwrap();
+        assert_eq!(saved.task_origins[task], ["test:objective"]);
+        assert_eq!(saved.links["test:user"], ["test:b"]);
+        assert_eq!(saved.delegation_requests.len(), 1);
     }
 }

@@ -722,6 +722,110 @@ mod tests {
         conn
     }
 
+    // @story foundation:UserStory_1798410400966
+    // @ac foundation:AcceptanceCriterion_1798459940940
+    #[test]
+    fn retry_reuses_unselected_project_handoff_without_claiming_completion() {
+        use super::super::{delegation_routing, focus};
+        use crate::ai::functions::delegation;
+        use crate::commands::chat_storage::{AIConversationMessage, ContentBlock};
+        let mut conn = launch_fixture(PLAN, "Organize as entregas do projeto de teste.", false);
+        let conversation = "test:conversation";
+        let target = "test:pending-planning";
+        let iri = |s, p, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        crate::owl::assert_raw_triples_with_tx(
+            &mut conn,
+            &[
+                iri(target, "rdf:type", "foundation:Objective"),
+                iri(target, "foundation:hasStatus", "foundation:Pending"),
+                iri("test:project", "foundation:hasObjective", target),
+            ],
+            "test",
+        )
+        .unwrap();
+        let opts = ReplayOptions {
+            editing: false,
+            thinking: false,
+            focus_ids: None,
+        };
+        let initial = plan_replay(&mut conn, conversation, "test:nova", true, &opts).unwrap();
+        assert!(initial.routed_delegation.is_none() && initial.confirmed_delegation.is_none());
+        let previous = focus::load(&conn, conversation).unwrap();
+        assert!(previous.links["test:launch"].is_empty() && previous.last_focus.is_empty());
+        let request = |obj: &str| serde_json::json!({"objective_iri":obj,"agent_iri":"test:po","instruction":"Organize as entregas simuladas","expected_result":"Plano de teste"});
+        let dispatch = |conn: &mut Connection, obj: &str| {
+            delegation::create(
+                conn,
+                conversation,
+                "test:assistant",
+                "test:launch",
+                &request(obj),
+                None,
+            )
+        };
+        let message = |role: &str, block| AIConversationMessage {
+            iri: format!("test:{role}"),
+            role: role.into(),
+            content: vec![block],
+            timestamp: 0,
+            token_count: None,
+            model: None,
+            stop_reason: None,
+            input_tokens: None,
+            output_tokens: None,
+            tool_result_refs: vec![],
+        };
+        for (obj, valid) in [("test:unknown", false), (target, true)] {
+            let result = dispatch(&mut conn, obj);
+            assert_eq!(result.success, valid, "{:?}", result.error);
+            let receipt = delegation_routing::latest_receipt(&[
+                message(
+                    "assistant",
+                    ContentBlock::ToolUse {
+                        id: "delivery".into(),
+                        name: "delegate_task".into(),
+                        input: request(obj),
+                        reason: Some("Organizar entregas".into()),
+                    },
+                ),
+                message(
+                    "user",
+                    ContentBlock::ToolResult {
+                        tool_use_id: "delivery".into(),
+                        content: serde_json::to_string(&result).unwrap(),
+                        is_error: Some(!result.success),
+                        duration_ms: None,
+                    },
+                ),
+            ])
+            .unwrap();
+            if !valid {
+                assert!(receipt.contains("não confirmou") && !receipt.contains("Encaminhei"));
+                assert!(focus::load(&conn, conversation)
+                    .unwrap()
+                    .task_origins
+                    .is_empty());
+                continue;
+            }
+            let result = result.result.unwrap();
+            let task = result["results"][0]["iri"].as_str().unwrap();
+            assert!(
+                receipt.starts_with("Encaminhei")
+                    && receipt.contains(task)
+                    && !receipt.contains("conclu")
+            );
+            let repeated = plan_replay(&mut conn, conversation, "test:nova", true, &opts).unwrap();
+            assert!(repeated.routed_delegation.is_none());
+            let reply = repeated.confirmed_delegation.unwrap();
+            assert!(reply.contains(task) && !reply.contains("conclu"));
+            let after = focus::load(&conn, conversation).unwrap();
+            assert_eq!(after.links, previous.links);
+            assert_eq!(after.last_focus, previous.last_focus);
+            assert_eq!(after.task_origins.len(), 1);
+            assert_eq!(after.task_origins[task], [target]);
+        }
+    }
+
     #[test]
     fn launch_replay_preserves_human_scope_and_has_one_verified_dispatch() {
         use super::super::focus;

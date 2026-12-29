@@ -310,7 +310,39 @@ pub fn select_history<'a>(
         .collect()
 }
 
-fn project_focus(conn: &Connection, mut state: FocusState) -> Result<(FocusState, bool), String> {
+// A specialist can have an explicit Objective outside the chat index. Authorize
+// only that task and its own recorded receipts, never arbitrary message links.
+fn external_task_objectives(
+    conn: &Connection,
+    conversation: &str,
+    known: &BTreeSet<&str>,
+    origins: &BTreeMap<String, Vec<String>>,
+    delegations: &BTreeMap<String, DelegationOrigin>,
+) -> Result<BTreeMap<String, String>, String> {
+    use crate::owl::{get_iri_property, is_instance_of};
+    let mut verified = BTreeMap::new();
+    for (task, ids) in origins {
+        let [id] = ids.as_slice() else { continue };
+        if known.contains(id.as_str()) || !delegations.contains_key(task) {
+            continue;
+        }
+        let link = |property| get_iri_property(conn, task, property).map_err(|e| e.to_string());
+        if is_instance_of(conn, task, "foundation:Task")
+            && link("foundation:delegatedFromConversation")?.as_deref() == Some(conversation)
+            && link("foundation:taskObjective")?.as_deref() == Some(id.as_str())
+            && is_instance_of(conn, id, "foundation:Objective")
+        {
+            verified.insert(task.clone(), id.clone());
+        }
+    }
+    Ok(verified)
+}
+
+fn project_focus(
+    conn: &Connection,
+    conversation: &str,
+    mut state: FocusState,
+) -> Result<(FocusState, bool), String> {
     let mut canonical = Vec::new();
     let mut raw_ids = BTreeSet::new();
     for objective in &state.objectives {
@@ -326,9 +358,23 @@ fn project_focus(conn: &Connection, mut state: FocusState) -> Result<(FocusState
     let active: BTreeSet<_> = canonical.iter().filter(|objective| objective.status == "active")
         .map(|objective| objective.id.as_str()).collect();
     let mut unresolved = state.objectives.len() != canonical.len();
+    let external = external_task_objectives(
+        conn, conversation, &known, &state.task_origins, &state.delegation_origins,
+    )?;
+    let mut receipts = BTreeMap::new();
+    if !external.is_empty() {
+        for (key, (message, _)) in &state.task_receipts {
+            if let Ok((task, _)) = serde_json::from_str::<(String, i64)>(key) {
+                if let Some(objective) = external.get(&task) {
+                    receipts.insert(message.as_str(), objective);
+                }
+            }
+        }
+    }
     // An unresolved side of a shared item cannot be dropped without disclosing its content.
     state.links.retain(|message, ids| {
-        let valid = ids.iter().all(|id| known.contains(id.as_str()));
+        let valid = ids.iter().all(|id| known.contains(id.as_str()))
+            || matches!(ids.as_slice(), [id] if receipts.get(message.as_str()).copied() == Some(id));
         if !valid {
             state.quarantined_messages.insert(message.clone());
             unresolved = true;
@@ -336,7 +382,8 @@ fn project_focus(conn: &Connection, mut state: FocusState) -> Result<(FocusState
         valid
     });
     state.task_origins.retain(|task, ids| {
-        let valid = !ids.is_empty() && ids.iter().all(|id| known.contains(id.as_str()));
+        let valid = (!ids.is_empty() && ids.iter().all(|id| known.contains(id.as_str())))
+            || matches!(ids.as_slice(), [id] if external.get(task) == Some(id));
         if !valid {
             state.quarantined_tasks.insert(task.clone());
             unresolved = true;
@@ -361,7 +408,7 @@ pub fn load(conn: &Connection, conversation: &str) -> Result<FocusState, String>
         Some(value) => serde_json::from_value(value).map_err(|error| error.to_string())?,
         None => FocusState::default(),
     };
-    project_focus(conn, state).map(|(state, _)| state)
+    project_focus(conn, conversation, state).map(|(state, _)| state)
 }
 
 pub(crate) fn save(conn: &mut Connection, conversation: &str, state: &FocusState) -> Result<(), String> {
@@ -373,11 +420,11 @@ pub(crate) fn save(conn: &mut Connection, conversation: &str, state: &FocusState
             historical = snapshots;
         }
         let before: FocusState = serde_json::from_value(previous.clone()).map_err(|error| error.to_string())?;
-        if project_focus(conn, before)?.1 {
+        if project_focus(conn, conversation, before)?.1 {
             historical.push(previous);
         }
     }
-    let (canonical, unresolved) = project_focus(conn, state.clone())?;
+    let (canonical, unresolved) = project_focus(conn, conversation, state.clone())?;
     if unresolved {
         return Err("Cannot save a conversation selection containing an unresolved Objective.".into());
     }
