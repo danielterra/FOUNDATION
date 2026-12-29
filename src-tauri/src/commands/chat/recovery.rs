@@ -989,6 +989,33 @@ mod tests {
         conn
     }
 
+    // @ac foundation:AcceptanceCriterion_1798553181044
+    #[test]
+    fn canonical_replay_page_is_pinned_and_preserves_the_origin() {
+        use super::super::recent_message_page;
+        let conv = "test:conversation";
+        let mut conn = launch_fixture("First request", "Second request", false);
+        let page = recent_message_page(&conn, conv, 2).unwrap();
+        assert_eq!(page["has_more"], true);
+        assert_eq!(page["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(page["messages"][1]["iri"], "test:launch");
+        assert_eq!(page["snapshot_tx"], crate::owl::current_snapshot_tx(&conn).unwrap());
+        delete_messages_from_timestamp(&mut conn, conv, 1_000, true).unwrap();
+        crate::owl::assert_raw_triples_with_tx(&mut conn, &[Triple::new(
+            "anthropic:Prior", "anthropic:text", Object::Literal {
+                value: "Changed".into(), datatype: Some("xsd:string".into()), language: None,
+            },
+        )], "test").unwrap();
+        let edited = recent_message_page(&conn, conv, 2).unwrap();
+        assert_eq!(edited["snapshot_tx"], crate::owl::current_snapshot_tx(&conn).unwrap());
+        assert!(edited["snapshot_tx"].as_i64() > page["snapshot_tx"].as_i64());
+        assert_eq!(edited["has_more"], false);
+        assert_eq!(edited["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(edited["messages"][0]["iri"], "test:prior");
+        assert_eq!(edited["messages"][0]["text"], "Changed");
+        assert!(conn.is_autocommit());
+    }
+
     #[test]
     fn recovery_only_plans_an_unanswered_human_request() {
         let mut conn = replay_fixture();

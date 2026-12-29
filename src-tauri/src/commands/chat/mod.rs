@@ -485,22 +485,19 @@ pub async fn chat__send_and_reply(
     Ok(vec![])
 }
 
-#[tauri::command]
-pub async fn chat__get_recent_messages(
+// @ac foundation:AcceptanceCriterion_1798553181044
+// The message list and its event cursor must be read from the same SQLite snapshot.
+fn recent_message_page(
+    conn: &crate::owl::Connection,
+    conv_id: &str,
     limit: usize,
-    conversation_id: String,
-    executor: State<'_, DbExecutor>,
-    processing: State<'_, ConversationProcessingState>,
-    cancellation: State<'_, CancellationState>,
 ) -> Result<serde_json::Value, String> {
-    let conv_id = conversation_id.clone();
-
-    let display_units = executor.read(move |conn| {
+    crate::owl::with_read_snapshot(conn, |conn, snapshot_tx| {
         // Over-fetch raw messages to account for intermediate tool_result / tool_use messages
         // that will be folded into display units and not counted toward `limit`.
         let fetch_count = limit * 5 + 10;
-        let after = history_reset::boundary(conn, &conv_id)?;
-        let message_iris = crate::core_ontology::chat::recent_in_window(conn, &conv_id, after, fetch_count, 0)?;
+        let after = history_reset::boundary(conn, conv_id)?;
+        let message_iris = crate::core_ontology::chat::recent_in_window(conn, conv_id, after, fetch_count, 0)?;
         // The query returns newest first. Display units are chronological.
         let message_iris: Vec<String> = message_iris.into_iter().rev().collect();
 
@@ -834,15 +831,30 @@ pub async fn chat__get_recent_messages(
         // Return the last `limit` units.
         let total = units.len();
         let result = if total > limit {
-            units.split_off(total - limit - 1)
+            units.split_off(total - limit)
         } else {
             units
         };
 
         Ok(serde_json::json!({
             "messages": result,
+            "snapshot_tx": snapshot_tx,
+            "has_more": total > limit,
         }))
-    }).await?;
+    })
+}
+
+#[tauri::command]
+pub async fn chat__get_recent_messages(
+    limit: usize,
+    conversation_id: String,
+    executor: State<'_, DbExecutor>,
+    processing: State<'_, ConversationProcessingState>,
+    cancellation: State<'_, CancellationState>,
+) -> Result<serde_json::Value, String> {
+    let conv_id = conversation_id.clone();
+
+    let display_units = executor.read(move |conn| recent_message_page(conn, &conv_id, limit)).await?;
 
     // @ac foundation:AcceptanceCriterion_1798507219817
     // Sample after the potentially slow history read, including direct / resumed turns.
@@ -973,7 +985,7 @@ pub async fn chat__edit_and_retry(
 
     let iri_clone = iri.clone();
     let conv_id_for_write = conversation_id.clone();
-    executor
+    let revision = executor
         .write(move |conn| {
             delete_messages_from_timestamp(conn, &conv_id_for_write, timestamp, true)?;
 
@@ -1010,13 +1022,13 @@ pub async fn chat__edit_and_retry(
             let new_ts = chrono::Utc::now().timestamp_millis();
             super::chat_storage::save_content_blocks(conn, &iri_clone, new_ts, &new_blocks)?;
 
-            Ok(String::new())
+            crate::owl::current_snapshot_tx(conn).map(|tx| tx.to_string()).map_err(|e| e.to_string())
         })
         .await?;
 
     app.emit(
         "chat-message-added",
-        serde_json::json!({"conversationId": conversation_id}),
+        serde_json::json!({"conversationId": conversation_id, "historyRevision": revision}),
     )
     .ok();
 
@@ -1131,7 +1143,7 @@ pub async fn chat__retry_from_message(
             let conv_id_for_write = conversation_id.clone();
             let writer_started = std::time::Instant::now();
             let writer_trace = trace.clone();
-            executor
+            let revision = executor
                 .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
                     writer_trace.mark("writer_wait", writer_started);
                     // For user messages: keep the message, delete everything after it.
@@ -1144,7 +1156,7 @@ pub async fn chat__retry_from_message(
                         Some(&writer_trace),
                     )?;
 
-                    Ok(String::new())
+                    crate::owl::current_snapshot_tx(conn).map(|tx| tx.to_string()).map_err(|e| e.to_string())
                 })
                 .await?;
             trace.mark("writer_total", writer_started);
@@ -1155,7 +1167,7 @@ pub async fn chat__retry_from_message(
 
             app.emit(
                 "chat-message-added",
-                serde_json::json!({"conversationId": conversation_id}),
+                serde_json::json!({"conversationId": conversation_id, "historyRevision": revision}),
             )
             .ok();
 

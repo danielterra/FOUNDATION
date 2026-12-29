@@ -189,3 +189,43 @@ test('optimistic reconciliation removes only the matching placeholder before app
   assert.equal(state.messages[0], null);
   assert.deepEqual(Array.from(state.messages, (message) => message?.iri), [undefined, undefined, other.iri, 'message:persisted']);
 });
+
+// @ac foundation:AcceptanceCriterion_1798553181044
+// @ac foundation:AcceptanceCriterion_1798553181065
+test('replay commit invalidates the page once and retains only events newer than its snapshot', async () => {
+  const { createHistoryBarrier } = await import('./chatMessageEvents.js');
+  const gate = createHistoryBarrier();
+  const a = gate.begin('a');
+  assert.deepEqual(gate.finish(a, 7), []);
+  assert.equal(gate.invalidate('b', 10), false);
+  assert.equal(gate.invalidate('a', 7), false);
+  assert.equal(gate.invalidate('a', '10'), true);
+  const edit = gate.begin('a');
+  assert.equal(gate.invalidate('a', '10'), false);
+  assert.equal(gate.invalidate('a', '8'), false);
+  const next = { ...joined('new reply'), tx: 12 };
+  assert.equal(gate.defer({ ...joined('old reply'), tx: 9 }), true);
+  assert.equal(gate.defer(next), true);
+  assert.equal(gate.defer(next), true);
+  assert.deepEqual(gate.finish(edit, 11), [next]);
+  assert.equal(gate.defer({ ...updated('stale'), tx: 10 }), true);
+  assert.equal(gate.defer({ ...updated('live'), tx: 13 }), false);
+  assert.equal(gate.invalidate('a', '10'), false);
+});
+
+test('page or event from a previous conversation cannot leak through replay, retry or reconnect', async () => {
+  const { createHistoryBarrier } = await import('./chatMessageEvents.js');
+  const gate = createHistoryBarrier();
+  const page = gate.begin('a');
+  gate.defer(joined('prior'));
+  const refresh = gate.begin('a');
+  assert.deepEqual(gate.finish(page, 4), []);
+  const other = gate.begin('b');
+  assert.deepEqual(gate.finish(refresh, 6), []);
+  assert.deepEqual(gate.finish(other, 3), []);
+  assert.equal(gate.invalidate('b', 4), true);
+  const retry = gate.begin('b');
+  gate.defer(updated('current'));
+  assert.deepEqual(gate.finish(retry, null), [updated('current')]);
+  assert.equal(gate.invalidate('b', 4), true, 'allow a failed read to be retried');
+});

@@ -63,3 +63,47 @@ export async function applyChatMessageEvent({
   setMessages([...prepareCreate(current, message), message]);
   return 'applied';
 }
+
+// @ac foundation:AcceptanceCriterion_1798553181065
+// Serialize a page replacement against message events, not token deltas.
+// A cursor belongs to one conversation. A superseding read inherits pending
+// changes in that conversation, but never the previous conversation's events.
+export function createHistoryBarrier() {
+  let conversation;
+  let snapshot = 0;
+  let revision = 0;
+  let reading = null;
+  const pending = new Map();
+  return {
+    begin(id) {
+      if (id !== conversation) {
+        conversation = id;
+        pending.clear();
+        snapshot = revision = 0;
+      }
+      reading = {};
+      return reading;
+    },
+    invalidate(id, tx) {
+      const next = Number(tx);
+      if (id !== conversation || !Number.isSafeInteger(next) || next <= Math.max(revision, snapshot)) return false;
+      revision = next;
+      return true;
+    },
+    defer(event) {
+      if (event.tx > 0 && event.tx <= snapshot) return true;
+      if (!reading) return false;
+      pending.set(JSON.stringify([event.type, event.entityId, event.tx]), event);
+      return true;
+    },
+    finish(ticket, tx) {
+      if (ticket !== reading) return [];
+      reading = null;
+      if (tx == null) revision = snapshot;
+      else snapshot = tx;
+      const events = Array.from(pending.values()).filter(e => !e.tx || e.tx > snapshot);
+      pending.clear();
+      return events;
+    },
+  };
+}

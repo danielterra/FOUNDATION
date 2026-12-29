@@ -1,6 +1,7 @@
 <script>
 	import { invoke } from '@tauri-apps/api/core';
 	import { onMount, onDestroy } from 'svelte';
+	import { onDevInvokeReady } from '#lib/devInvokeReadiness';
 	import { createEntitySubscription } from '#lib/realtime/subscriptions';
 	import { OBJECTIVE_OWNER, readPersonalObjectiveIds } from '#lib/chatObjectivePresentation.js';
 	import { createChatEffectiveModelLoader } from '#lib/chatEffectiveModel.js';
@@ -9,7 +10,7 @@
 	import { pendingToolMessageIris, mergeRefreshedToolMessages } from '#lib/chatToolResultRefresh.js';
 	import {
 		applyChatMessageEvent,
-		fetchConversationPageIfCurrent,
+		createHistoryBarrier,
 		projectConversationMessageIris,
 		removeMatchingOptimisticUserMessage
 	} from '#lib/chatMessageEvents.js';
@@ -240,7 +241,7 @@
 		speakBuf = streamingSpeak = '';
 	}
 	let loadMessagesVersion = 0;
-	let loadMoreMessagesVersion = 0;
+	const historyBarrier = createHistoryBarrier();
 	let requestToolRefresh = null;
 	let chatDestroyed = false;
 	onDestroy(() => {
@@ -278,9 +279,12 @@
 	// Reactive subscription: watches the active conversation for new messages (via creation-query)
 	// and for updates to messages already in the displayed set (via exact IRI subscription).
 	// Falls back to full reload only for question-type messages that need the full tool_results map.
-	const conversationSub = createEntitySubscription(async (event) => {
+	const conversationSub = createEntitySubscription(consumeMessageEvent);
+	async function consumeMessageEvent(event) {
 		const eventConversationIri = activeConversationIri;
-		if (!eventConversationIri) return;
+		if (!eventConversationIri || chatDestroyed) return;
+		if (event.type !== 'joined-set' && event.type !== 'updated') return;
+		if (historyBarrier.defer(event)) return;
 
 		if (event.type === 'joined-set') {
 			// A new message arrived for the active conversation.
@@ -315,18 +319,8 @@
 			if (activeConversationIri !== eventConversationIri || loadMessagesVersion !== joinedSetVersion) return;
 			if (outcome === 'stale') return;
 			if (outcome === 'missing') {
-				// question or pure tool_result — reload the full set once to resolve the answer.
-				const version = ++loadMessagesVersion;
-				loadMoreMessagesVersion++;
-				isLoadingMore = false;
-				const result = await invoke('chat__get_recent_messages', {
-					limit: messageLimit,
-					conversationId: eventConversationIri
-				}).catch(() => null);
-				if (!result || version !== loadMessagesVersion || activeConversationIri !== eventConversationIri) return;
-				clearStreaming();
-				hasMoreMessages = result.messages.length === messageLimit;
-				messages = result.messages;
+				// Questions and pure results need the page's tool-result map.
+				await loadMessages();
 			} else if (outcome === 'applied') {
 				const unit = messages.find(m => m?.iri === newIri);
 				const hasNewAssistantText = unit?.type === 'text' && !!unit.text && unit.iri !== previousLastMessage?.iri;
@@ -358,7 +352,7 @@
 			});
 			return;
 		}
-	});
+	}
 
 	$effect(() => {
 		if (!activeConversationIri) {
@@ -382,6 +376,7 @@
 		if (!isInitialized || conversationIri === loadedConversationIri) return;
 		if (clearDialog?.open) clearDialog.close();
 		loadedConversationIri = conversationIri;
+		snapshotTx = 0;
 		clearStreaming();
 		inputText = conversationIri ? localStorage.getItem(`draft_${conversationIri}`) ?? '' : '';
 		messages = [];
@@ -466,12 +461,23 @@
 			}
 		};
 		requestToolRefresh = refreshTools;
-		await listen('chat-message-added', async (event) => {
-			if (event.payload?.conversationId && event.payload.conversationId === activeConvIriRef) {
-				await refreshTools();
+		// @ac foundation:AcceptanceCriterion_1798553181044
+		chatListeners.push(onDevInvokeReady(() => {
+			if (!chatDestroyed && isInitialized && activeConversationIri) void loadMessages();
+		}));
+		await listen('chat-message-added', async ({ payload }) => {
+			const id = payload?.conversationId;
+			if (!id || id !== activeConversationIri) return;
+			if (payload.historyRevision != null) {
+				if (historyBarrier.invalidate(id, payload.historyRevision)) {
+					dismissError();
+					void loadFocus(id);
+					await loadMessages();
+				}
+				return;
 			}
+			await refreshTools();
 		});
-
 
 		await listen('chat-ai-delta', (event) => {
 			const { conversationId, type, text } = event.payload;
@@ -596,9 +602,8 @@
 		}
 	}
 
-	async function loadMessages() {
-		loadMoreMessagesVersion++;
-		isLoadingMore = false;
+	async function loadMessages(more = false) {
+		isLoadingMore = more;
 		if (!activeConversationIri) {
 			isLoadingMessages = false;
 			messages = [];
@@ -608,22 +613,18 @@
 		const convIri = activeConversationIri;
 		const generation = activityChanges.get(convIri);
 		const compaction = compactionChanges.get(convIri);
+		const ticket = historyBarrier.begin(convIri);
+		const limit = more ? messageLimit + MESSAGE_PAGE_SIZE : messageLimit;
+		let pageTx = null;
 		try {
-			// Serial fetch: snapshotTx must be captured AFTER get_recent_messages so it
-			// represents a TX <= the max TX already present in the returned messages —
-			// any message with tx == snapshotTx is already in the result set, and any
-			// tx > snapshotTx will be caught by replayMissed().
-			const result = await invoke('chat__get_recent_messages', {
-				limit: messageLimit,
-				conversationId: convIri,
-			});
-			const snapTx = await invoke('chat__get_conversation_snapshot_tx', {
-				conversationId: convIri,
-			}).catch(() => 0);
+			const result = await invoke('chat__get_recent_messages', { limit, conversationId: convIri });
 			if (chatDestroyed || version !== loadMessagesVersion || activeConversationIri !== convIri) return;
-			hasMoreMessages = result.messages.length === messageLimit;
+			messageLimit = limit;
+			hasMoreMessages = result.has_more ?? (result.messages.length >= limit);
 			messages = result.messages;
-			snapshotTx = /** @type {number} */ (snapTx);
+			// Same SQLite snapshot as the page. Never advance a cursor from a second read.
+			pageTx = snapshotTx = result.snapshot_tx ?? 0;
+			conversationSub.setIris(projectConversationMessageIris(messages, convIri));
 			// Update sinceTx so the subscription replays any events missed during load.
 			conversationSub.setSinceTx(snapshotTx);
 			conversationSub.replayMissed();
@@ -642,45 +643,20 @@
 			if (version !== loadMessagesVersion) return;
 			console.error('Failed to load messages:', err);
 		} finally {
-			if (version === loadMessagesVersion) isLoadingMessages = false;
+			const pending = historyBarrier.finish(ticket, pageTx);
+			if (!chatDestroyed && version === loadMessagesVersion && activeConversationIri === convIri) {
+				isLoadingMessages = isLoadingMore = false;
+				for (const event of pending) {
+					if (version !== loadMessagesVersion || chatDestroyed || activeConversationIri !== convIri) break;
+					await consumeMessageEvent(event);
+				}
+			}
 		}
 	}
 
 	async function loadMoreMessages() {
-		if (isLoadingMore || !hasMoreMessages) return;
-		const conversationIri = activeConversationIri;
-		if (!conversationIri) return;
-		const version = loadMessagesVersion;
-		const pageVersion = ++loadMoreMessagesVersion;
-		const pageLimit = messageLimit + MESSAGE_PAGE_SIZE;
-
-		isLoadingMore = true;
-
-		try {
-			messageLimit = pageLimit;
-			await fetchConversationPageIfCurrent({
-				conversationIri,
-				version,
-				getConversationIri: () => activeConversationIri,
-				getVersion: () => loadMessagesVersion,
-				fetchPage: () => invoke('chat__get_recent_messages', {
-					limit: pageLimit,
-					conversationId: conversationIri,
-				}),
-				applyPage: (result) => {
-					hasMoreMessages = result.messages.length === pageLimit;
-					messages = result.messages;
-				},
-			});
-			// column-reverse preserves the viewport position when content is added
-			// at the old-messages end (visually at the top), so no scrollTop adjustment needed.
-		} catch (err) {
-			if (pageVersion === loadMoreMessagesVersion && version === loadMessagesVersion && conversationIri === activeConversationIri) {
-				console.error('Failed to load more messages:', err);
-			}
-		} finally {
-			if (pageVersion === loadMoreMessagesVersion) isLoadingMore = false;
-		}
+		if (isLoadingMore || !hasMoreMessages || !activeConversationIri) return;
+		await loadMessages(true);
 	}
 
 	function handleScroll() {
@@ -818,7 +794,7 @@
 		}).catch(err => {
 			retryTraceStarts.delete(attemptId);
 			console.error('Failed to retry message:', err);
-			showError(err);
+			if (convIri === activeConversationIri) showError(err);
 			stopAIStatus(convIri);
 		});
 	}
@@ -844,7 +820,7 @@
 				stopAIStatus(convIri);
 			}).catch(err => {
 				console.error('Failed to edit message:', err);
-				showError(err);
+				if (convIri === activeConversationIri) showError(err);
 				stopAIStatus(convIri);
 			});
 			return;
@@ -957,7 +933,6 @@
 	function resetTimeline(conversationId) {
 		if (activeConversationIri !== conversationId) return;
 		loadMessagesVersion++;
-		loadMoreMessagesVersion++;
 		messageLimit = MESSAGE_PAGE_SIZE;
 		isLoadingMore = hasMoreMessages = false;
 		messages = [];
