@@ -1,4 +1,5 @@
 <script>
+	import { formatGenerationDuration } from '#lib/chatElapsed.js';
 	import { delegatedTasks } from '#lib/delegationActivity.js';
 	import DelegationPreview from './DelegationPreview.svelte';
 	import { convertFileSrc } from '@tauri-apps/api/core';
@@ -35,15 +36,6 @@
 	onDestroy(() => {
 		clearInterval(ticker);
 	});
-
-	const durationSeconds = new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 1 });
-
-	function formatGenerationDuration(ms) {
-		if (ms < 100) return `${ms} ms`;
-		if (ms < 60000) return `${durationSeconds.format(ms / 1000)} s`;
-		const seconds = Math.floor(ms / 1000);
-		return `${Math.floor(seconds / 60)} min ${seconds % 60} s`;
-	}
 
 	function formatJson(content) {
 		if (typeof content === 'object') return JSON.stringify(content, null, 2);
@@ -317,12 +309,12 @@
 				{/if}
 				<span class="message-time semantic-metadata" title={formatAbsoluteTime(unit.timestamp)}>{formatRelativeTime(unit.timestamp)}</span>
 				{#if unit.type === 'text' && unit.input_tokens != null}
-					<span class="token-pill semantic-metadata" title="Input tokens">
-						<span class="material-symbols-outlined token-pill-icon">arrow_upward</span>{(unit.input_tokens / 1000).toFixed(1)}k
+					<span class="token-pill semantic-metadata" title="Tokens de entrada">
+						<span class="material-symbols-outlined token-pill-icon">arrow_upward</span>{unit.input_tokens < 1000 ? unit.input_tokens : (unit.input_tokens / 1000).toFixed(1) + 'k'}
 					</span>
 				{/if}
 				{#if unit.type === 'text' && unit.output_tokens != null}
-					<span class="token-pill semantic-metadata" title="Total de tokens gerados pelo provedor">
+					<span class="token-pill semantic-metadata" title="Tokens de saída">
 						<span class="material-symbols-outlined token-pill-icon">arrow_downward</span>{unit.output_tokens.toLocaleString()}
 					</span>
 				{/if}

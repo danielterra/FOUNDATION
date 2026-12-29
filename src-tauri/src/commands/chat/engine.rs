@@ -99,7 +99,7 @@ pub async fn run_conversation_loop(
     first_turn_ctx: Option<FirstTurnContext>,
     silent: bool,
     thinking_enabled: bool,
-    measure_generation: bool,
+    accepted_at: Option<Instant>,
     cancellation: &AiCancellationState,
     cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<(), String> {
@@ -117,7 +117,6 @@ pub async fn run_conversation_loop(
         std::collections::HashMap::new();
 
     let loop_start = std::time::Instant::now();
-    let mut generation_start = None;
     let mut trace_steps: Vec<trace::TraceStep> = Vec::new();
     let mut total_input_tokens = 0usize;
     let mut total_output_tokens = 0usize;
@@ -573,9 +572,6 @@ pub async fn run_conversation_loop(
                 .ok();
             }
             log_backend("info", "[ENGINE] Calling AI provider (streaming)...");
-            if measure_generation {
-                generation_start.get_or_insert_with(Instant::now);
-            }
             tokio::select! {
                 biased;
                 _ = &mut cancel_rx => {
@@ -728,10 +724,10 @@ pub async fn run_conversation_loop(
 
         // @story foundation:UserStory_1774441958106
         // @ac foundation:AcceptanceCriterion_1798474235791
-        let generation_duration_ms = final_generation_duration(
-            generation_start,
-            response_finished,
-            !deterministic && api_response.tool_calls.is_empty(),
+        // @ac foundation:AcceptanceCriterion_1798551930767
+        let response_clock = final_response_clock(
+            accepted_at,
+            api_response.tool_calls.is_empty(),
             &stop_reason,
             &content_blocks,
         );
@@ -741,15 +737,11 @@ pub async fn run_conversation_loop(
             &content_json,
             model,
             &stop_reason,
-            usage.map(|u| u.input_tokens as usize).unwrap_or(0),
-            usage.map(|u| u.output_tokens as usize).unwrap_or(0),
-            usage
-                .map(|u| u.cache_creation_input_tokens as usize)
-                .unwrap_or(0),
-            usage
-                .map(|u| u.cache_read_input_tokens as usize)
-                .unwrap_or(0),
-            generation_duration_ms,
+            usage.map(|u| (
+                u.input_tokens as usize, u.output_tokens as usize,
+                u.cache_creation_input_tokens as usize, u.cache_read_input_tokens as usize,
+            )),
+            response_clock,
         )
         .await?;
 
@@ -924,21 +916,19 @@ pub async fn run_conversation_loop(
     }
 }
 
-fn final_generation_duration(
-    started: Option<Instant>,
-    finished: Instant,
-    model_response_without_tools: bool,
+fn final_response_clock(
+    accepted_at: Option<Instant>,
+    without_tools: bool,
     stop_reason: &str,
     blocks: &[ContentBlock],
-) -> Option<i64> {
-    if !model_response_without_tools
+) -> Option<crate::commands::chat_storage::ResponseClock> {
+    if !without_tools
         || !matches!(stop_reason, "end_turn" | "stop" | "stop_sequence")
         || !blocks.iter().any(|block| matches!(block, ContentBlock::Text { text } if !text.trim().is_empty()))
     {
         return None;
     }
-    let elapsed = finished.checked_duration_since(started?)?;
-    i64::try_from(elapsed.as_millis()).ok()
+    accepted_at.map(crate::commands::chat_storage::ResponseClock::Accepted)
 }
 
 fn is_task_receipt(
@@ -953,21 +943,30 @@ mod generation_duration_tests {
     use super::*;
     use std::time::Duration;
 
+    fn final_generation_duration(
+        start: Option<Instant>, written: Instant, without_tools: bool, stop: &str, blocks: &[ContentBlock],
+    ) -> Option<i64> {
+        final_response_clock(start, without_tools, stop, blocks)?.at_write(written)
+    }
+
     #[test]
-    fn generation_duration_counts_from_first_provider_round_to_final_response() {
+    fn generation_duration_counts_from_acceptance_through_final_storage() {
         let started = Instant::now();
         let after_first_call = started + Duration::from_millis(190);
         let finished = started + Duration::from_millis(1365);
+        let retry = started + Duration::from_millis(1000);
         let text = [ContentBlock::Text { text: "Resultado".into() }];
         assert_eq!(final_generation_duration(Some(started), after_first_call, true, "stop", &text), Some(190));
         assert_eq!(final_generation_duration(Some(started), after_first_call, false, "tool_use", &text), None);
+        assert_eq!(final_generation_duration(Some(retry), finished, true, "end_turn", &text), Some(365));
+        assert_eq!(final_generation_duration(Some(retry), after_first_call, true, "end_turn", &text), None);
         for complete_reason in ["end_turn", "stop", "stop_sequence"] {
             assert_eq!(final_generation_duration(Some(started), finished, true, complete_reason, &text), Some(1365));
         }
     }
 
     #[test]
-    fn generation_duration_omits_partial_recovered_and_non_model_responses() {
+    fn generation_duration_omits_partial_recovered_and_tool_rounds() {
         let started = Instant::now();
         let finished = started + Duration::from_millis(900);
         let text = [ContentBlock::Text { text: "Resultado".into() }];

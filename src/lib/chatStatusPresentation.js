@@ -45,6 +45,19 @@ export function chatPhaseStatusLabel(status, phase, actionLabel = null) {
 	return actions.get(status) ?? 'Executando uma etapa';
 }
 
+// @ac foundation:AcceptanceCriterion_1798551930767
+// Only roll up an anchored group. Each persisted assistant IRI represents
+// one round, even if that round contains several tool calls. Leave per-call
+// accounting and the asynchronous specialist reply untouched.
+function responseUsage(answer, rounds) {
+	if (answer?.type !== 'text') return answer;
+	if (!rounds.length && !answer.is_routing) return answer;
+	const measured = [...rounds, answer].filter(row => !row.is_routing);
+	const total = key => measured.length && measured.every(row => Number.isSafeInteger(row[key]) && row[key] >= 0)
+		? measured.reduce((sum, row) => sum + row[key], 0) : null;
+	return { ...answer, input_tokens: total('input_tokens'), output_tokens: total('output_tokens') };
+}
+
 // @story foundation:UserStory_1780626185488
 // @ac foundation:AcceptanceCriterion_1798509365175
 // The persisted user unit starts a turn. Do not guess an origin at a page
@@ -56,6 +69,7 @@ export function groupChatActivities(messages, links = {}, active = false) {
 	const scope = m => JSON.stringify([m.turn_id ?? null, [...new Set(links?.[m.iri] ?? [])].sort()]);
 	const finish = (answer = null) => {
 		const first = pending[0];
+		answer = responseUsage(answer, pending);
 		if (first) {
 			output.push({
 				...(answer ?? { type:'activity', iri:first.iri, timestamp:first.timestamp }),
@@ -82,7 +96,7 @@ export function groupChatActivities(messages, links = {}, active = false) {
 		if (m.type === 'tool_use') {
 			const previous = origin ?? (pending.length ? scope(pending[0]) : null);
 			if (previous !== null && scope(m) !== previous) finish();
-			pending.push(m);
+			if (!m.iri || !pending.some(row => row.iri === m.iri)) pending.push(m);
 			continue;
 		}
 		if (m.type === 'question' && origin !== null && scope(m) === origin) {

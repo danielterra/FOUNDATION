@@ -1,4 +1,5 @@
 <script>
+	import { formatElapsed } from '#lib/chatElapsed.js';
 	import ChatAvatar from './ChatAvatar.svelte';
 	import { getFocusedObjectives } from '#lib/chatObjectivePresentation.js';
 
@@ -39,7 +40,7 @@
 		{#if aiStatus}
 			<span class="activity-time" aria-hidden="true">
 				<span class="signal"><i></i><i></i><i></i></span>
-				{elapsedSeconds} s
+				{formatElapsed(elapsedSeconds)}
 			</span>
 		{/if}
 	</div>

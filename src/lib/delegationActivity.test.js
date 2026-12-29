@@ -69,3 +69,25 @@ test('eleven successful activities still pending are not an interruption after r
  assert.deepEqual(specialistTranscript(turns),[]);
  assert.equal(activityPresentation(active,9000).label,'Pensando');
 });
+
+// @ac foundation:AcceptanceCriterion_1798551930973
+test('active elapsed time crosses minutes and hours without resetting on phase changes', () => {
+ const start = 1530;
+ for (const [sec, clock] of [[0, '0 s'], [59, '59 s'], [60, '1 min'], [120, '2 min'],
+  [3599, '59 min 59 s'], [3600, '1 h'], [3661, '1 h 1 min 1 s']]) {
+  for (const phase of ['thinking','tool','report']) {
+   assert.equal(activityPresentation({startedMs:start,phase},start+sec*1000).clock,clock);
+  }
+ }
+});
+
+import {formatGenerationDuration, formatElapsed} from './chatElapsed.js';
+
+test('measured reply duration retains subsecond precision and uses the same long clock', () => {
+ assert.equal(formatGenerationDuration(45),'45 ms');
+ assert.equal(formatGenerationDuration(7300),'7,3 s');
+ assert.equal(formatGenerationDuration(65000),'1 min 5 s');
+ assert.equal(formatGenerationDuration(null),'');
+ assert.equal(formatGenerationDuration(-1),'');
+ for (const n of [59,60,120,3599,3600,3661]) assert.equal(formatGenerationDuration(n*1000),formatElapsed(n));
+});

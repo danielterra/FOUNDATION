@@ -158,17 +158,31 @@ pub async fn create_user_message_raw(
     .map(|(iri, _)| iri)
 }
 
-pub async fn create_assistant_message(
+// @ac foundation:AcceptanceCriterion_1798551930767
+// A task summary has its own measurement. Never borrow its parent turn's start.
+#[derive(Clone, Copy)]
+pub(crate) enum ResponseClock {
+    Accepted(std::time::Instant),
+    Measured(i64),
+}
+
+impl ResponseClock {
+    pub(crate) fn at_write(self, now: std::time::Instant) -> Option<i64> {
+        match self {
+            Self::Accepted(start) => i64::try_from(now.checked_duration_since(start)?.as_millis()).ok(),
+            Self::Measured(ms) => (ms >= 0).then_some(ms),
+        }
+    }
+}
+
+pub(crate) async fn create_assistant_message(
     executor: &DbExecutor,
     conversation_id: &str,
     content_json: &str,
     model: &str,
     stop_reason: &str,
-    input_tokens: usize,
-    output_tokens: usize,
-    cache_creation_tokens: usize,
-    cache_read_tokens: usize,
-    generation_duration_ms: Option<i64>,
+    tokens: Option<(usize, usize, usize, usize)>,
+    response_clock: Option<ResponseClock>,
 ) -> Result<String, String> {
     let blocks: Vec<ContentBlock> = serde_json::from_str(content_json)
         .map_err(|e| format!("Failed to parse content JSON: {}", e))?;
@@ -179,17 +193,12 @@ pub async fn create_assistant_message(
         blocks,
         Some(model),
         Some(stop_reason),
-        Some((
-            input_tokens,
-            output_tokens,
-            cache_creation_tokens,
-            cache_read_tokens,
-        )),
+        tokens,
         crate::write_priority::DEFAULT,
         false,
         None,
         None,
-        generation_duration_ms,
+        response_clock,
     )
     .await
     .map(|(iri, _)| iri)
@@ -278,7 +287,7 @@ pub(crate) async fn publish_task_return(
     let (iri, _) = create_message_with_cutoff(
         executor, &conversation, "assistant", vec![ContentBlock::Text { text: text.to_owned() }],
         model, Some(TASK_RECEIPT_STOP_REASON), tokens, crate::write_priority::USER_ACTION,
-        false, None, Some(receipt), duration,
+        false, None, Some(receipt), duration.map(ResponseClock::Measured),
     ).await?;
     Ok((!iri.is_empty()).then_some(iri))
 }
@@ -321,7 +330,7 @@ async fn create_message_with_cutoff(
     collect_result_refs: bool,
     cutoff: Option<String>,
     receipt: Option<Receipt>,
-    generation_duration_ms: Option<i64>,
+    response_clock: Option<ResponseClock>,
 ) -> Result<(String, Vec<(String, String)>), String> {
     let timestamp = chrono::Utc::now().timestamp_millis();
     let message_iri = if let Some(Receipt { task, run, .. }) = &receipt {
@@ -343,7 +352,7 @@ async fn create_message_with_cutoff(
     let (refs_tx, refs_rx) = tokio::sync::oneshot::channel();
     let created_iri = executor
         .write_with_priority(priority, move |conn| {
-            let atomic = cutoff.is_some() || receipt.is_some();
+            let atomic = cutoff.is_some() || receipt.is_some() || response_clock.is_some();
             let write_message = |conn: &mut Connection| {
             if let Some(Receipt { task, run, digest, pending, .. }) = &receipt {
                 if let Some(job) = pending {
@@ -424,14 +433,6 @@ async fn create_message_with_cutoff(
                     &msg_iri_clone,
                     "foundation:receiver",
                     Object::Iri("foundation:ThisUser".to_string()),
-                ));
-            }
-
-            if let Some(duration) = generation_duration_ms {
-                triples.push(Triple::new(
-                    &msg_iri_clone,
-                    crate::core_ontology::chat::RESPONSE_GENERATION_DURATION_MS,
-                    Object::Integer(duration),
                 ));
             }
 
@@ -545,6 +546,15 @@ async fn create_message_with_cutoff(
                 crate::commands::chat::focus::record_receipt(
                     conn, &conversation_iri, task, *run, digest, &msg_iri_clone, Some(status)
                 )?;
+            }
+            // Read the clock after the final content is written, in the same
+            // transaction. This includes the writer queue, without a partial event.
+            if let Some(ms) = response_clock.and_then(|clock| clock.at_write(std::time::Instant::now())) {
+                crate::owl::batch_insert_triples(conn, &[Triple::new(
+                    &msg_iri_clone,
+                    crate::core_ontology::chat::RESPONSE_GENERATION_DURATION_MS,
+                    Object::Integer(ms),
+                )], "ai").map_err(|e| format!("Failed to record response duration: {e}"))?;
             }
             let _ = refs_tx.send(refs);
             Ok(msg_iri_clone)
@@ -2948,6 +2958,30 @@ mod delegated_receipt_tests {
 #[cfg(test)]
 mod response_duration_tests {
     use super::*;
+    // @ac foundation:AcceptanceCriterion_1798551930767
+    #[tokio::test]
+    async fn automatic_handoff_has_elapsed_time_but_no_fabricated_provider_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = crate::owl::initialize_db(&dir.path().join("handoff.sqlite")).unwrap();
+        crate::core_ontology::chat::sync_response_duration_property(&mut conn).unwrap();
+        let executor = DbExecutor::new_in_memory(conn);
+        let content = r#"[{"type":"text","text":"Encaminhada."}]"#;
+        let id = create_assistant_message(
+            &executor, "test:handoff", content, "foundation-routing", "end_turn",
+            None, Some(ResponseClock::Accepted(
+                std::time::Instant::now() - std::time::Duration::from_millis(2310)
+            )),
+        ).await.unwrap();
+        executor.write(move |conn| {
+            let triples = crate::eavto::query::get_by_entity(conn, &id)
+                .map_err(|error| error.to_string())?.triples;
+            assert_eq!(triple_int(&triples, "foundation:inputTokens"), None);
+            assert_eq!(triple_int(&triples, "foundation:outputTokens"), None);
+            assert!(response_generation_duration_ms(&triples).is_some_and(|ms| ms >= 2310));
+            Ok(String::new())
+        }).await.unwrap();
+    }
+
 
     #[tokio::test]
     async fn response_duration_persists_with_tokens_and_is_absent_for_legacy() {
@@ -2959,7 +2993,7 @@ mod response_duration_tests {
         let conversation = "test:ResponseDurationConversation";
         let content = r#"[{"type":"text","text":"Resposta sintética."}]"#;
         let measured = create_assistant_message(
-            &executor, conversation, content, "fixture", "end_turn", 42, 10, 0, 0, Some(7250),
+            &executor, conversation, content, "fixture", "end_turn", Some((42, 10, 0, 0)), Some(ResponseClock::Measured(7250)),
         ).await.unwrap();
         let check = executor.write(move |conn| {
             let triples = crate::eavto::query::get_by_entity(conn, &measured)
@@ -2972,7 +3006,7 @@ mod response_duration_tests {
         check.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         let legacy = create_assistant_message(
-            &executor, conversation, content, "fixture", "end_turn", 32, 12, 0, 0, None,
+            &executor, conversation, content, "fixture", "end_turn", Some((32, 12, 0, 0)), None,
         ).await.unwrap();
         executor.write(move |conn| {
             let triples = crate::eavto::query::get_by_entity(conn, &legacy)

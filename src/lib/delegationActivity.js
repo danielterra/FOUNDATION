@@ -1,5 +1,6 @@
 // @story foundation:UserStory_1798067532359
 // @ac foundation:AcceptanceCriterion_1798544685644
+import { formatElapsed } from './chatElapsed.js';
 import { chatPhaseStatusLabel } from './chatStatusPresentation.js';
 
 export function delegatedTasks(activities) {
@@ -40,7 +41,7 @@ export function activityPresentation(activity, now) {
 	const running = ['thinking', 'stepError', 'tool', 'report'].includes(phase);
 	const elapsed = Math.max(0, Math.floor((now - activity?.startedMs) / 1000));
 	const clock = running && activity?.startedMs && Number.isFinite(elapsed)
-		? (elapsed < 60 ? elapsed + ' s' : Math.floor(elapsed / 60) + ' min ' + (elapsed % 60) + ' s') : '';
+		? formatElapsed(elapsed) : '';
 	return {
 		label: phase === 'tool' ? chatPhaseStatusLabel('', 'tool', activity.caption) : labels[phase] ?? labels.checking,
 		phase: !running ? null : phase === 'report' ? 'typing' : phase === 'tool' ? 'tool' : 'thinking',

@@ -189,6 +189,7 @@ pub async fn chat__send_and_reply(
     cancellation: State<'_, CancellationState>,
 ) -> Result<Vec<serde_json::Value>, String> {
     let _action = history_reset::reserve(&conversation_id, false)?;
+    let accepted_at = std::time::Instant::now();
     crate::commands::openai_model_catalog::ensure_fresh_for_conversation(
         app.clone(),
         executor.inner(),
@@ -475,7 +476,7 @@ pub async fn chat__send_and_reply(
         Some(first_turn_ctx),
         false,
         thinking_enabled.unwrap_or(false),
-        true,
+        Some(accepted_at),
         &cancellation,
         None,
     )
@@ -761,6 +762,9 @@ pub async fn chat__get_recent_messages(
                         if !tool_calls.is_empty() {
                             units.push(serde_json::json!({
                                 "type": "tool_use",
+                                "is_routing": super::chat_storage::triple_str(msg_triples, "foundation:model").as_deref() == Some(delegation_routing::ROUTING_MODEL),
+                                "input_tokens": super::chat_storage::triple_int(msg_triples, "foundation:inputTokens"),
+                                "output_tokens": super::chat_storage::triple_int(msg_triples, "foundation:outputTokens"),
                                 "iri": iri,
                                 "tool_calls": tool_calls,
                                 "reasoning": reasoning,
@@ -793,6 +797,7 @@ pub async fn chat__get_recent_messages(
                         if !text.is_empty() || reasoning.is_some() {
                             units.push(serde_json::json!({
                                 "type": "text",
+                                "is_routing": super::chat_storage::triple_str(msg_triples, "foundation:model").as_deref() == Some(delegation_routing::ROUTING_MODEL),
                                 "iri": iri,
                                 "text": text,
                                 "reasoning": reasoning,
@@ -908,6 +913,7 @@ pub async fn chat__edit_and_retry(
     cancellation: State<'_, CancellationState>,
 ) -> Result<Vec<serde_json::Value>, String> {
     let _action = history_reset::reserve(&conversation_id, false)?;
+    let accepted_at = std::time::Instant::now();
     if cancellation.has_running_turn(&conversation_id) {
         return Err("A NOVA ainda está respondendo nesta conversa.".into());
     }
@@ -1022,6 +1028,7 @@ pub async fn chat__edit_and_retry(
         executor_clone,
         conversation_id.clone(),
         &cancellation,
+        accepted_at,
         recovery::ReplayOptions { editing: true, thinking: thinking_enabled.unwrap_or(false), focus_ids },
     )
     .await?;
@@ -1054,6 +1061,7 @@ pub async fn chat__retry_from_message(
     cancellation: State<'_, CancellationState>,
 ) -> Result<Vec<serde_json::Value>, String> {
     let _action = history_reset::reserve(&conversation_id, false)?;
+    let accepted_at = std::time::Instant::now();
     let trace = retry_trace::RetryTrace::new(
         attempt_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
     );
@@ -1158,6 +1166,7 @@ pub async fn chat__retry_from_message(
                 executor_clone,
                 conversation_id.clone(),
                 &cancellation,
+                accepted_at,
                 recovery::ReplayOptions { editing: false, thinking: thinking_enabled.unwrap_or(false), focus_ids: None },
             )
             .await?;
@@ -1701,6 +1710,9 @@ pub async fn chat__get_message_by_iri(
                     if tool_calls.is_empty() { None } else {
                         Some(serde_json::json!({
                             "type": "tool_use",
+                            "is_routing": super::chat_storage::triple_str(msg_triples, "foundation:model").as_deref() == Some(delegation_routing::ROUTING_MODEL),
+                            "input_tokens": super::chat_storage::triple_int(msg_triples, "foundation:inputTokens"),
+                            "output_tokens": super::chat_storage::triple_int(msg_triples, "foundation:outputTokens"),
                             "iri": message_iri,
                             "tool_calls": tool_calls,
                             "reasoning": reasoning,
@@ -1729,6 +1741,7 @@ pub async fn chat__get_message_by_iri(
                     if !text.is_empty() || reasoning.is_some() {
                         Some(serde_json::json!({
                             "type": "text",
+                            "is_routing": super::chat_storage::triple_str(msg_triples, "foundation:model").as_deref() == Some(delegation_routing::ROUTING_MODEL),
                             "iri": message_iri,
                             "text": text,
                             "reasoning": reasoning,

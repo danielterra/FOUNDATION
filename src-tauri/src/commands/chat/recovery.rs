@@ -412,9 +412,10 @@ pub(super) async fn run_conversation_after_replay(
     executor: DbExecutor,
     conversation_id: String,
     cancellation: &AiCancellationState,
+    accepted_at: std::time::Instant,
     replay: ReplayOptions,
 ) -> Result<(), String> {
-    run_with_optional_replay(app, executor, conversation_id, cancellation, false, Some(replay), None).await
+    run_with_optional_replay(app, executor, conversation_id, cancellation, false, Some((replay, accepted_at)), None).await
 }
 
 pub(super) async fn run_with_optional_replay(
@@ -423,7 +424,7 @@ pub(super) async fn run_with_optional_replay(
     conversation_id: String,
     cancellation: &AiCancellationState,
     silent: bool,
-    replay: Option<ReplayOptions>,
+    replay: Option<(ReplayOptions, std::time::Instant)>,
     cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<(), String> {
     let validation_started = std::time::Instant::now();
@@ -476,7 +477,7 @@ pub(super) async fn run_with_optional_replay(
     let context_started = std::time::Instant::now();
     // An automatic recovery can start after completed provider or tool rounds.
     // Only an explicit retry can measure a whole new generation.
-    let measure_generation = replay.is_some();
+    let (replay, accepted_at) = replay.unzip();
     let thinking = replay.as_ref().is_some_and(|options| options.thinking);
     // A restart can occur after persisting the human message and before
     // dispatch. Never feed an outstanding tool result back into the planner.
@@ -513,7 +514,7 @@ pub(super) async fn run_with_optional_replay(
         first_turn_ctx,
         silent,
         thinking,
-        measure_generation,
+        accepted_at,
         cancellation,
         cancel_rx,
     )

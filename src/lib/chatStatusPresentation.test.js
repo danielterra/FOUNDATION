@@ -102,3 +102,37 @@ test('five tool actions use the real intent, not the technical stage', () => {
 	assert.equal(label('search', 'tool', null), 'Buscando informações');
 	assert.equal(label('search', 'tool', 'search_iri(foo)'), 'Buscando informações');
 });
+
+// @ac foundation:AcceptanceCriterion_1798551930767
+test('a handoff shows usage once per round, including parallel tools, separately from a later receipt', () => {
+ const user = {type:'user',iri:'u'};
+ const read = {type:'tool_use',iri:'t',tool_calls:[{},{}],input_tokens:3124,output_tokens:57};
+ const dispatch = {...read,iri:'d',input_tokens:4350,output_tokens:15};
+ const handoff = {type:'text',iri:'r',text:'Encaminhada',is_routing:true,input_tokens:0,output_tokens:0,generation_duration_ms:61000};
+ const receipt = {type:'text',iri:'s',text:'Resultado',is_task_receipt:true,input_tokens:41,output_tokens:73};
+ const grouped = groupChatActivities([user,read,read,dispatch,receipt,handoff]);
+ assert.deepEqual(grouped[1],receipt);
+ assert.equal(grouped[2].input_tokens,7474);
+ assert.equal(grouped[2].output_tokens,72);
+ assert.equal(grouped[2].generation_duration_ms,61000);
+ assert.equal(grouped[2].activities.length,4);
+ const result = {...handoff,is_routing:false,input_tokens:216,output_tokens:49};
+ assert.equal(groupChatActivities([user,read,result])[1].output_tokens,106);
+ assert.equal(groupChatActivities([user,read,result])[1].input_tokens,3340);
+ assert.equal(groupChatActivities([user,read,result])[1].generation_duration_ms,61000);
+ assert.equal(result.output_tokens,49);
+});
+
+test('no synthetic zero usage or totals across missing usage, retries or other objectives', () => {
+ const u = {type:'user',iri:'u'};
+ const call = {type:'tool_use',iri:'t',tool_calls:[{}]};
+ const fixed = {type:'text',iri:'a',text:'Encaminhada',is_routing:true,input_tokens:0,output_tokens:0};
+ const end = {...fixed,is_routing:false,input_tokens:901,output_tokens:32};
+ assert.equal(groupChatActivities([u,fixed])[1].input_tokens,null);
+ assert.equal(groupChatActivities([u,call,end])[1].output_tokens,null);
+ const valid = {...call,input_tokens:8,output_tokens:9};
+ assert.equal(groupChatActivities([u,valid,{...u,iri:'next'},end]).at(-1).input_tokens,901);
+ assert.equal(groupChatActivities([u,valid,end],{u:['A'],t:['A'],a:['B']}).at(-1).output_tokens,32);
+ assert.equal(groupChatActivities([valid,end]).at(-1).output_tokens,32);
+ assert.equal(groupChatActivities([u,{...valid,is_routing:true},fixed])[1].input_tokens,null);
+});
