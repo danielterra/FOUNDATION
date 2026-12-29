@@ -2,6 +2,14 @@
 @import '@material-symbols/font-400/outlined.css';
 @import '@fontsource/aldrich/400.css';
 
+@font-face {
+  font-family: 'Kode Mono';
+  src: url('/fonts/kode-mono/KodeMono-variable.ttf') format('truetype');
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+}
+
 /*
  * Resets e estilos globais em foundation-reset: menor prioridade
  * que @layer utilities do Tailwind. Garante que utilities como

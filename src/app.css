@@ -310,7 +310,7 @@
    * TIPOGRAFIA — famílias de fonte (complementa fonts.css)
    * -------------------------------------------------------- */
 
-  --font-family-app: 'Aldrich', sans-serif;
+  --font-family-app: 'Kode Mono', 'Aldrich', sans-serif;
   --font-title: var(--font-family-app);
   --font-body: var(--font-family-app);
   --font-code: 'Menlo', 'Consolas', monospace;
