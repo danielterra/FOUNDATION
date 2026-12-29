@@ -9,9 +9,24 @@ pub fn get_tool_definitions() -> Vec<crate::ai::providers::ToolDefinition> {
     let mut tools = get_available_tools();
     let initial = tools.iter_mut().find(|t| t.name == "describe_individual").unwrap();
     let mut cursor = initial.parameters.iter().find(|p| p.name == "cursor").unwrap().clone();
-    initial.description = "Get individuals by full IRIs. For a list with pagination.has_more, use read_property_page with its pagination.cursor.".into();
+    initial.description = "Read identity, status and rules. Select other values by full property IRIs. Continue lists with read_property_page and pagination.cursor.".into();
     initial.parameters.retain(|p| p.name == "iris");
     initial.parameters[0].required = true;
+    for tool in tools.iter_mut().filter(|t| matches!(t.name.as_str(), "describe_individual" | "describe_class")) {
+        if tool.name == "describe_class" {
+            tool.description = "Read identity, required fields, rules and allowed statuses. Request other property definitions by their full IRIs.".into();
+        }
+        tool.parameters.push(Parameter {
+            name: "property_iris".into(), param_type: "array".into(), required: false,
+            description: "Only the additional properties needed. See omitted_property_iris.".into(),
+            schema: Some(serde_json::json!({"type": "array","items":{"type":"string"}})),
+        });
+        tool.parameters.push(Parameter {
+            name: "include_metadata".into(), param_type: "boolean".into(), required: false,
+            description: "Include backlinks and related schema metadata.".into(),
+            schema: None,
+        });
+    }
     let page = tools.iter_mut().find(|t| t.name == "read_property_page").unwrap();
     page.description = "For a list, copy pagination.cursor unchanged with the individual and property IRIs. For long text, omit cursor and use page, page_size and value_index.".into();
     cursor.description = "Only for the next five values of a list. Copy the entire cursor from the same property. For text use null.".into();

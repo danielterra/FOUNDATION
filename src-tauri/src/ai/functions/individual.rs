@@ -601,6 +601,14 @@ pub fn read_property_page(conn: &Connection, args: &Value) -> ToolResult {
 }
 
 pub fn describe_individual(conn: &Connection, args: &Value) -> ToolResult {
+    describe_selected(conn, args, None)
+}
+
+pub(super) fn describe_selected(
+    conn: &Connection,
+    args: &Value,
+    view: Option<&super::projection::Projection<'_>>,
+) -> ToolResult {
     // @story foundation:UserStory_1774129465391
     // @ac foundation:AcceptanceCriterion_1780759089110
     // @ac foundation:AcceptanceCriterion_1780759089147
@@ -651,7 +659,7 @@ pub fn describe_individual(conn: &Connection, args: &Value) -> ToolResult {
     let mut errors = Vec::new();
     for v in iris {
         if let Some(iri) = v.as_str() {
-            let r = describe_individual_one(conn, &serde_json::json!({ "iri": iri }));
+            let r = describe_selected_one(conn, &serde_json::json!({ "iri": iri }), view);
             if r.success {
                 if let Some(val) = r.result {
                     results.push(val);
@@ -890,7 +898,16 @@ fn secret_property_unavailable() -> ToolResult {
     }
 }
 
+#[cfg(test)]
 fn describe_individual_one(conn: &Connection, args: &Value) -> ToolResult {
+    describe_selected_one(conn, args, None)
+}
+
+fn describe_selected_one(
+    conn: &Connection,
+    args: &Value,
+    view: Option<&super::projection::Projection<'_>>,
+) -> ToolResult {
     let iri = match args
         .get("iri")
         .or_else(|| args.get("IRI"))
@@ -1037,7 +1054,12 @@ fn describe_individual_one(conn: &Connection, args: &Value) -> ToolResult {
         property_iris.sort();
         property_iris.dedup();
         let mut properties = Vec::new();
+        let mut omitted = Vec::new();
         for property_iri in property_iris {
+            if view.is_some_and(|p| !p.keep(&property_iri)) {
+                omitted.push(property_iri);
+                continue;
+            }
             let property = Property::get(conn, &property_iri).ok().flatten();
             let property_type = property
                 .as_ref()
@@ -1184,6 +1206,9 @@ fn describe_individual_one(conn: &Connection, args: &Value) -> ToolResult {
             "requiredFields": required_fields,
             "classAiBehaviorRules": class_ai_behavior_rules,
         });
+        if !omitted.is_empty() {
+            result["omitted_property_iris"] = serde_json::json!(omitted);
+        }
         if !applicable_automations.is_empty() {
             result["applicableAutomations"] = serde_json::json!(applicable_automations);
         }
@@ -2387,6 +2412,155 @@ mod property_page_tests {
         }
     }
 
+    // @ac foundation:AcceptanceCriterion_1798510945422
+    #[test]
+    fn agent_projects_properties_without_sending_unrequested_alternatives() {
+        use crate::ai::functions::{execute_agent_read, execute_read_only_tool, ToolCall};
+        use serde_json::json;
+        let mut conn = setup_test_db();
+        let plain = "a".repeat(5661);
+        let html = format!("<p>{}</p>", "b".repeat(6607));
+        seed_values(&mut conn, &[plain.clone()]);
+        let lit = |predicate, value: String| {
+            Triple::new(
+                SUBJECT,
+                predicate,
+                Object::Literal {
+                    value,
+                    datatype: Some("xsd:string".into()),
+                    language: None,
+                },
+            )
+        };
+        store::assert_triples(
+            &mut conn,
+            &[
+                lit("test:alternative", html.clone()),
+                lit("test:tag", "requested".into()),
+                lit("foundation:aiBehaviorRules", "Preserve the source".into()),
+                lit("rdfs:comment", "large-notes".repeat(940)),
+                Triple::new(
+                    SUBJECT,
+                    "foundation:hasStatus",
+                    Object::Iri("foundation:Pending".into()),
+                ),
+                Triple::new("test:source", "rdf:type", Object::Iri("owl:Thing".into())),
+                Triple::new("test:source", "test:link", Object::Iri(SUBJECT.into())),
+            ],
+            "test",
+        )
+        .unwrap();
+        let call = |arguments| ToolCall {
+            name: "describe_individual".to_owned(),
+            arguments,
+        };
+        let bare = call(json!({"iris":[SUBJECT]}));
+        let full = execute_read_only_tool(&conn, &bare).result.unwrap();
+        let original = full.to_string();
+        assert!(original.contains(&plain) && original.contains(&html));
+        let read = |args| execute_agent_read(&conn, &call(args), true);
+        let result = execute_agent_read(&conn, &bare, true);
+        assert!(result.success, "{:?}", result.error);
+        let brief = result.result.as_ref().unwrap();
+        eprintln!(
+            "agent projection bytes full={} brief={}",
+            original.len(),
+            brief.to_string().len()
+        );
+        let item = &brief["individuals"][0];
+        assert_eq!(item["iri"], SUBJECT);
+        assert!(item["label"].is_string() && !item["types"].as_array().unwrap().is_empty());
+        assert_eq!(item["has_more"], true);
+        assert!(brief.to_string().len() < original.len() / 5);
+        assert_eq!(
+            property(&result, "foundation:hasStatus")["values"][0]["value"],
+            "foundation:Pending"
+        );
+        assert!(item.to_string().contains("Preserve the source"));
+        assert!(item["omitted_property_iris"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id == PROPERTY));
+        assert!(item.get("backlinks").is_none());
+        let explicit =
+            read(json!({"iris":[SUBJECT],"property_iris":["test:tag"],"include_metadata":true}));
+        assert_eq!(
+            property(&explicit, "test:tag")["values"][0]["value"],
+            "requested"
+        );
+        let view = explicit.result.as_ref().unwrap();
+        assert_eq!(
+            view["individuals"][0]["backlinks"],
+            full["individuals"][0]["backlinks"]
+        );
+        assert!(!view.to_string().contains(&plain) && !view.to_string().contains(&html));
+        let miss = read(json!({"iris":[SUBJECT],"property_iris":["test:missing"]}));
+        assert_eq!(
+            miss.result.unwrap()["individuals"][0]["unavailable_property_iris"],
+            json!(["test:missing"])
+        );
+        for fields in [json!("all"), json!([""]), json!(["x"]), json!([1])] {
+            assert!(!read(json!({"iris":[SUBJECT],"property_iris":fields})).success);
+        }
+        assert_eq!(full, execute_read_only_tool(&conn, &bare).result.unwrap());
+    }
+
+    // @ac foundation:AcceptanceCriterion_1798510945422
+    #[tokio::test]
+    async fn agent_projects_the_same_payload_for_chat_and_task_readers() {
+        use crate::ai::functions::{execute_agent_read, get_tool_definitions, ToolCall};
+        use crate::commands::chat::loop_tools::{build_conversation_tools, inject_reason_into_schema};
+        use crate::process_automation::tool_loop::dispatch_sync_db_tool;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("projected.db");
+        let mut conn = foundation_core::eavto::initialize_db(&path).unwrap();
+        seed_values(&mut conn, &["sample".into()]);
+        let exec = crate::owl::DbExecutor::new(conn, path);
+        let chat = build_conversation_tools();
+        let mut task = get_tool_definitions();
+        for tool in &mut task {
+            inject_reason_into_schema(&mut tool.input_schema);
+        }
+        for name in ["describe_individual", "describe_class"] {
+            let chat = chat.iter().find(|t| t.name == name).unwrap();
+            let task = task.iter().find(|t| t.name == name).unwrap();
+            assert_eq!(chat.input_schema, task.input_schema);
+            assert_eq!(
+                chat.input_schema["properties"]["property_iris"]["items"]["type"],
+                "string"
+            );
+        }
+        for fields in [json!(null), json!([PROPERTY])] {
+            let call = ToolCall {
+                name: "describe_individual".into(),
+                arguments: json!({"iris":[SUBJECT],"property_iris":fields}),
+            };
+            let tc = call.clone();
+            let chat = exec
+                .read(move |c| {
+                    serde_json::to_string(&execute_agent_read(c, &tc, true)).map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap();
+            let task = dispatch_sync_db_tool(
+                &exec,
+                "describe_individual",
+                move |c| {
+                    serde_json::to_string(&execute_agent_read(c, &call, true))
+                        .map_err(|e| e.to_string())
+                },
+                |_| Err("read routed to writer".into()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(chat, task);
+            assert!(chat.contains("\"success\":true"));
+            assert_eq!(chat.contains("sample"), !fields.is_null());
+        }
+    }
+
     // @ac foundation:AcceptanceCriterion_1798508675442
     #[test]
     fn agent_description_has_only_required_iris_and_reason_without_changing_mcp() {
@@ -2394,12 +2568,17 @@ mod property_page_tests {
         let tools = crate::commands::chat::loop_tools::build_conversation_tools();
         let schema = |name: &str| &tools.iter().find(|t| t.name == name).unwrap().input_schema;
         let initial = schema("describe_individual");
-        assert_eq!(initial["properties"].as_object().unwrap().len(), 2);
+        assert_eq!(initial["properties"]["property_iris"]["items"]["type"], "string");
+        assert!(initial["properties"].get("include_metadata").is_some());
+        for key in ["individual_iri","property_iri","snapshot_tx","cursor"] {
+            assert!(initial["properties"].get(key).is_none());
+        }
         for key in ["iris","reason"] {
             assert!(initial["required"].as_array().unwrap().iter().any(|v| v == key));
         }
         assert_eq!(initial["properties"]["iris"]["type"], "array");
         let external = get_available_tools().into_iter().find(|t| t.name == "describe_individual").unwrap();
+        assert!(!external.parameters.iter().any(|p| matches!(p.name.as_str(),"property_iris"|"include_metadata")));
         for key in ["iris","individual_iri","property_iri","snapshot_tx","cursor"] {
             assert!(external.parameters.iter().any(|p| p.name == key && !p.required));
         }
@@ -2420,7 +2599,7 @@ mod property_page_tests {
         let read = |conn: &Connection, args, grant| execute_agent_read(
             conn, &call("read_property_page", args), grant);
         assert!(!execute_agent_read(&conn, &call("describe_individual",json!({})), true).success);
-        let first = execute_agent_read(&conn,&call("describe_individual",json!({"iris":[SUBJECT]})),true);
+        let first = execute_agent_read(&conn,&call("describe_individual",json!({"iris":[SUBJECT],"property_iris":[PROPERTY]})),true);
         let mut page = first_property(&first);
         let snap = page["pagination"]["snapshot_tx"].clone();
         let args = |p: &Value| json!({"individual_iri":SUBJECT, "property_iri":PROPERTY,

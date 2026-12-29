@@ -10,6 +10,7 @@ mod definitions;
 pub(crate) mod delegation;
 mod file;
 pub(crate) mod individual;
+mod projection;
 mod property;
 
 pub use definitions::{get_available_tools, get_tool_definitions};
@@ -309,6 +310,9 @@ pub(crate) fn execute_agent_read(
     can_describe: bool,
 ) -> ToolResult {
     let a = &call.arguments;
+    if matches!(call.name.as_str(), "describe_individual" | "describe_class") {
+        return projection::describe(conn, call);
+    }
     if call.name == "read_property_page" && !a["cursor"].is_null() {
         if !can_describe {
             return tool_error("List pagination requires access to describe_individual.");

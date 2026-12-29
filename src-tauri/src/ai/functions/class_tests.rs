@@ -1269,3 +1269,100 @@ async fn test_allowed_statuses_reconcile_a_write_after_client_timeout() {
     }).await.unwrap();
     assert_eq!(observed, "1");
 }
+
+// @ac foundation:AcceptanceCriterion_1798510945422
+#[test]
+fn agent_projects_schema_preserving_rules_and_write_constraints() {
+    use crate::ai::functions::{execute_agent_read, ToolCall};
+    use serde_json::json;
+    let mut conn = setup_test_db();
+    setup_class_with_mixed_properties(&mut conn);
+    let class = "test:MyClass";
+    let lit = |s, p, v: &str| {
+        Triple::new(
+            s,
+            p,
+            Object::Literal {
+                value: v.into(),
+                datatype: Some("xsd:string".into()),
+                language: None,
+            },
+        )
+    };
+    store::assert_triples(
+        &mut conn,
+        &[
+            lit(class, "foundation:aiBehaviorRules", "Class constraint"),
+            lit(
+                "test:calcProp",
+                "foundation:aiBehaviorRules",
+                "Computed only",
+            ),
+            Triple::new(
+                class,
+                "foundation:allowedStatus",
+                Object::Iri("test:valid".into()),
+            ),
+            Triple::new(
+                "test:valid",
+                "rdf:type",
+                Object::Iri("foundation:Status".into()),
+            ),
+            lit("test:valid", "rdfs:label", "Valid"),
+        ],
+        "test",
+    )
+    .unwrap();
+    crate::owl::cardinality::add_class_min_cardinality(
+        &mut conn,
+        class,
+        "test:valueProp",
+        1,
+        "test",
+    )
+    .unwrap();
+    let request = json!({"iris":[class]});
+    let original = describe_class(&conn, &request).result.unwrap();
+    let get = |arguments| {
+        execute_agent_read(
+            &conn,
+            &ToolCall {
+                name: "describe_class".into(),
+                arguments,
+            },
+            false,
+        )
+        .result
+        .unwrap()["classes"][0]
+            .clone()
+    };
+    let item = get(request.clone());
+    for name in ["allowedStatuses", "requiredFields"] {
+        assert!(!item[name].as_array().unwrap().is_empty());
+        assert_eq!(item[name], original["classes"][0][name]);
+    }
+    assert!(item.to_string().contains("Class constraint"));
+    assert!(item.to_string().contains("Computed only"));
+    assert!(item["properties"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["property"] == "test:valueProp"));
+    assert!(item["omitted_property_iris"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|id| id == "test:referenceProp"));
+    let view =
+        get(json!({"iris":[class],"property_iris":["test:referenceProp"],"include_metadata":true}));
+    assert!(view["properties"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["property"] == "test:referenceProp" && p["isObjectProperty"] == true));
+    assert_eq!(
+        view["incomingProperties"],
+        original["classes"][0]["incomingProperties"]
+    );
+    assert_eq!(original, describe_class(&conn, &request).result.unwrap());
+}

@@ -317,7 +317,11 @@ fn agent_pages_preserve_the_native_and_splash_tool_contract() {
         let schema = |name: &str| &wire.as_array().unwrap().iter().find(|t|
             t["function"]["name"] == name).unwrap()["function"]["parameters"];
         let first = schema("describe_individual");
-        assert_eq!(first["properties"].as_object().unwrap().len(), 2);
+        assert_eq!(first["properties"]["property_iris"]["items"]["type"],"string");
+        assert!(first["properties"].get("include_metadata").is_some());
+        for key in ["cursor","snapshot_tx","property_iri","individual_iri"] {
+            assert!(first["properties"].get(key).is_none());
+        }
         assert_eq!(first["properties"]["iris"]["items"]["type"],"string");
         assert_eq!(first["properties"]["reason"]["type"],"string");
         assert_eq!(schema("read_property_page")["properties"]["cursor"]["properties"]["snapshot_tx"]["type"],"integer");
