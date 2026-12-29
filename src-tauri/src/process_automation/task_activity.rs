@@ -68,7 +68,7 @@ fn end_state(status: &str, started: bool, has_result: bool) -> &'static str {
     match status {
         "foundation:Completed" if has_result => "completed",
         "foundation:Rejected" => "failed",
-        "foundation:Cancelado" => "cancelled",
+        "foundation:Cancelado" | "foundation:Status_1772570972069" => "cancelled",
         "foundation:Blocked" => "blocked",
         "foundation:Pending" | "foundation:InProgress" if !started && !has_result => "accepted",
         _ => "checking",
@@ -308,6 +308,7 @@ mod tests {
         assert_eq!(end_state("foundation:Completed", true, true), "completed");
         assert_eq!(end_state("foundation:Rejected", true, true), "failed");
         assert_eq!(end_state("foundation:Cancelado", true, false), "cancelled");
+        assert_eq!(end_state("foundation:Status_1772570972069", true, false), "cancelled");
     }
 
     #[test]

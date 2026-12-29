@@ -249,6 +249,40 @@ async fn create_message_with_priority(
 
 pub(crate) const TASK_RECEIPT_STOP_REASON: &str = "task_receipt";
 
+struct Receipt {
+    task: String,
+    run: i64,
+    digest: String,
+    status: String,
+    pending: Option<super::chat::task_return::Job>,
+}
+
+// @ac foundation:AcceptanceCriterion_1798546504416
+// The proof of delivery and the user-facing answer commit together. A crash
+// cannot leave a visible answer without its idempotency key or vice versa.
+pub(crate) async fn publish_task_return(
+    executor: &DbExecutor,
+    job: super::chat::task_return::Job,
+    text: &str,
+    model: Option<&str>,
+    tokens: Option<(usize, usize, usize, usize)>,
+    duration: Option<i64>,
+) -> Result<Option<String>, String> {
+    use sha2::{Digest, Sha256};
+    let conversation = job.conversation.clone();
+    let receipt = Receipt {
+        task: job.task.clone(), run: job.pending.run,
+        digest: hex::encode(Sha256::digest(text.as_bytes())),
+        status: job.pending.status.clone(), pending: Some(job),
+    };
+    let (iri, _) = create_message_with_cutoff(
+        executor, &conversation, "assistant", vec![ContentBlock::Text { text: text.to_owned() }],
+        model, Some(TASK_RECEIPT_STOP_REASON), tokens, crate::write_priority::USER_ACTION,
+        false, None, Some(receipt), duration,
+    ).await?;
+    Ok((!iri.is_empty()).then_some(iri))
+}
+
 /// Deliver a delegated result once per task execution. A duplicate returns no new message.
 // @story foundation:UserStory_1798410400966
 // @ac foundation:AcceptanceCriterion_1798410424454
@@ -260,7 +294,7 @@ pub(crate) async fn create_delegated_result_message(
     let (iri, _) = create_message_with_cutoff(
         executor, conversation, "assistant", vec![ContentBlock::Text { text: text.to_owned() }],
         None, Some(TASK_RECEIPT_STOP_REASON), None, crate::write_priority::USER_ACTION, false, None,
-        Some((task.to_owned(), run, digest, status.to_owned())), None,
+        Some(Receipt { task: task.to_owned(), run, digest, status: status.to_owned(), pending: None }), None,
     ).await?;
     Ok((!iri.is_empty()).then_some(iri))
 }
@@ -286,11 +320,11 @@ async fn create_message_with_cutoff(
     priority: u8,
     collect_result_refs: bool,
     cutoff: Option<String>,
-    receipt: Option<(String, i64, String, String)>,
+    receipt: Option<Receipt>,
     generation_duration_ms: Option<i64>,
 ) -> Result<(String, Vec<(String, String)>), String> {
     let timestamp = chrono::Utc::now().timestamp_millis();
-    let message_iri = if let Some((task, run, _, _)) = &receipt {
+    let message_iri = if let Some(Receipt { task, run, .. }) = &receipt {
         use sha2::{Digest, Sha256};
         let key = serde_json::to_vec(&(conversation_id, task, run)).map_err(|error| error.to_string())?;
         format!("foundation:AIConversationMessage_TaskReceipt_{}", hex::encode(Sha256::digest(key)))
@@ -311,7 +345,13 @@ async fn create_message_with_cutoff(
         .write_with_priority(priority, move |conn| {
             let atomic = cutoff.is_some() || receipt.is_some();
             let write_message = |conn: &mut Connection| {
-            if let Some((task, run, digest, _)) = &receipt {
+            if let Some(Receipt { task, run, digest, pending, .. }) = &receipt {
+                if let Some(job) = pending {
+                    if !job.current(conn)? {
+                        let _ = refs_tx.send(Vec::new());
+                        return Ok(String::new());
+                    }
+                }
                 if crate::commands::chat::focus::receipt_exists(conn, &conversation_iri, task, *run, digest)? {
                     let _ = refs_tx.send(Vec::new());
                     return Ok(String::new());
@@ -501,7 +541,7 @@ async fn create_message_with_cutoff(
             } else {
                 Vec::new()
             };
-            if let Some((task, run, digest, status)) = &receipt {
+            if let Some(Receipt { task, run, digest, status, .. }) = &receipt {
                 crate::commands::chat::focus::record_receipt(
                     conn, &conversation_iri, task, *run, digest, &msg_iri_clone, Some(status)
                 )?;

@@ -3,6 +3,7 @@ pub mod compaction;
 pub mod conversation;
 mod avatar;
 mod engine;
+pub(crate) mod task_return;
 pub(crate) mod history_reset;
 pub(crate) mod focus;
 pub(crate) mod focus_identity;

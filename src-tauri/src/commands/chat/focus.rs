@@ -48,6 +48,8 @@ pub struct FocusState {
     pub task_status: BTreeMap<String, String>,
     #[serde(default)]
     pub task_receipts: BTreeMap<String, (String, String)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) pending_returns: BTreeMap<String, super::task_return::Pending>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     quarantined_messages: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -659,6 +661,9 @@ pub fn record_receipt(
     } else {
         state.quarantined_messages.insert(message.to_owned());
     }
+    if state.pending_returns.get(task).is_some_and(|p| p.run == run) {
+        state.pending_returns.remove(task);
+    }
     state.task_receipts.insert(
         receipt_key(task, run),
         (message.to_owned(), digest.to_owned()),
@@ -826,6 +831,7 @@ mod tests {
             delegation_origins: BTreeMap::new(),
             task_status: BTreeMap::new(),
             task_receipts: BTreeMap::new(),
+            pending_returns: BTreeMap::new(),
             quarantined_messages: BTreeSet::new(),
             quarantined_tasks: BTreeSet::new(),
         }

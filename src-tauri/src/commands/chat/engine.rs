@@ -38,27 +38,11 @@ pub struct FirstTurnContext {
     pub blackboard_context: Option<String>,
 }
 
-/// The single shared conversation loop used by both chat__send_and_reply and recovery.
-///
-/// Recovery carries its cancellation handle across preparation and provider dispatch.
-/// Never reset a Stop received while loading the agent or executing a pending tool.
-// @story foundation:UserStory_1796701884929
-// @ac foundation:AcceptanceCriterion_1796701856234
-pub async fn run_conversation_loop(
+pub(super) async fn chat_provider(
     app: &tauri::AppHandle,
     executor: &DbExecutor,
-    conversation_id: &str,
     agent_config: &AgentConfig,
-    first_turn_ctx: Option<FirstTurnContext>,
-    silent: bool,
-    thinking_enabled: bool,
-    measure_generation: bool,
-    cancellation: &AiCancellationState,
-    cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
-) -> Result<(), String> {
-    super::compaction::cancel_compaction(conversation_id);
-    let mut cancel_rx = cancel_rx.unwrap_or_else(|| cancellation.begin(conversation_id));
-
+) -> Result<AiProvider, String> {
     let provider = if agent_config.is_local {
         let model_path =
             crate::commands::local_model::resolve_model_path(app, &agent_config.model_identifier)?
@@ -98,6 +82,31 @@ pub async fn run_conversation_loop(
             agent_config.timeout_secs,
         ))
     };
+    Ok(provider)
+}
+
+/// The single shared conversation loop used by both chat__send_and_reply and recovery.
+///
+/// Recovery carries its cancellation handle across preparation and provider dispatch.
+/// Never reset a Stop received while loading the agent or executing a pending tool.
+// @story foundation:UserStory_1796701884929
+// @ac foundation:AcceptanceCriterion_1796701856234
+pub async fn run_conversation_loop(
+    app: &tauri::AppHandle,
+    executor: &DbExecutor,
+    conversation_id: &str,
+    agent_config: &AgentConfig,
+    first_turn_ctx: Option<FirstTurnContext>,
+    silent: bool,
+    thinking_enabled: bool,
+    measure_generation: bool,
+    cancellation: &AiCancellationState,
+    cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> Result<(), String> {
+    super::compaction::cancel_compaction(conversation_id);
+    let mut cancel_rx = cancel_rx.unwrap_or_else(|| cancellation.begin(conversation_id));
+
+    let provider = chat_provider(app, executor, agent_config).await?;
 
     let mut loop_count = 0;
     let mut strip_thinking = false;

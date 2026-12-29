@@ -168,6 +168,10 @@ pub async fn start(app: AppHandle) {
         None => return,
     };
 
+    // Resume only committed, unacknowledged returns. Never rerun a task
+    // merely to reconstruct its response.
+    crate::commands::chat::task_return::recover(&app).await;
+
     // Reset any tasks that were InProgress when the app was last closed.
     // Only runs on initial startup — reload does NOT call this.
     let interrupted = match executor.read(collect_interrupted_tasks).await {

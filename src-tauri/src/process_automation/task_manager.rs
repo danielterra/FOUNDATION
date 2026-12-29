@@ -12,7 +12,8 @@ const MAX_TOOL_LOOPS: usize = 50;
 
 /// Statuses that permanently block execution — do not auto-start even if
 /// description and assignee are present.
-const HALTED_STATUSES: &[&str] = &["foundation:Blocked", "foundation:Rejected"];
+const CANCELLED: &str = "foundation:Status_1772570972069";
+const HALTED_STATUSES: &[&str] = &["foundation:Blocked", "foundation:Rejected", CANCELLED];
 
 /// Returns true if an execute_task failure is a configuration problem that
 /// won't resolve on retry — API key missing, agent not wired up, model not
@@ -195,13 +196,23 @@ pub(crate) async fn execute_claimed_task(app: &AppHandle, task_iri: &str, _guard
             };
             let result_write = executor
                 .write(move |conn| -> Result<String> {
-                    set_result(
-                        conn,
-                        &task_for_write,
-                        &format!("{}: {}", prefix, err_for_write),
-                    )?;
-                    set_status(conn, &task_for_write, "foundation:Rejected")?;
-                    Ok(String::new())
+                    crate::owl::with_transaction(conn, |conn| {
+                        let run = crate::owl::current_snapshot_tx(conn)?;
+                        let cancelled = get_iri_property(conn, &task_for_write, "foundation:hasStatus")
+                            .map_err(|e| e.to_string())?.as_deref() == Some(CANCELLED);
+                        if !cancelled {
+                            set_result(conn, &task_for_write, &format!("{}: {}", prefix, err_for_write))?;
+                            set_status(conn, &task_for_write, "foundation:Rejected")?;
+                        }
+                        let origin = get_iri_property(conn, &task_for_write, "foundation:delegatedFromConversation")
+                            .map_err(|e| e.to_string())?.unwrap_or_default();
+                        if !origin.is_empty() {
+                            crate::commands::chat::task_return::enqueue(
+                                conn, &origin, &task_for_write, run, if cancelled { CANCELLED } else { "foundation:Rejected" }
+                            )?;
+                        }
+                        Ok(origin)
+                    })
                 })
                 .await;
             if let Err(set_err) = result_write {
@@ -212,8 +223,11 @@ pub(crate) async fn execute_claimed_task(app: &AppHandle, task_iri: &str, _guard
                         task_iri, set_err,
                     ),
                 );
-            } else {
+            } else if let Ok(origin) = result_write {
                 crate::realtime::emit_entity_updated(&app2, &task_iri);
+                if !origin.is_empty() {
+                    crate::commands::chat::task_return::wake(&app2, origin);
+                }
             }
         }
     }
@@ -337,6 +351,9 @@ fn finalize_task_result(
 
     let previous_status = get_iri_property(conn, task_iri, "foundation:hasStatus")
         .map_err(|e| e.to_string())?;
+    if previous_status.as_deref() == Some(CANCELLED) {
+        return Ok((String::new(), CANCELLED.into()));
+    }
     let (result, status) = match (result, loop_error) {
         (Some(result), None) => {
             let status = if previous_status.as_deref() == Some("foundation:Rejected") {
@@ -668,10 +685,19 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     let outcome = executor
         .write(move |conn| -> Result<String> {
             let (result_text, status) = crate::owl::with_transaction(conn, |conn| {
-                if let Some(report) = &report {
+                if let Some(report) = report.as_ref().filter(|_| {
+                    get_iri_property(conn, &task_iri_done, "foundation:hasStatus")
+                        .is_ok_and(|s| s.as_deref() != Some(CANCELLED))
+                }) {
                     store_task_report(conn, &task_iri_done, start_tx, report)?;
                 }
-                finalize_task_result(conn, &task_iri_done, start_tx, &last_text, loop_error.as_deref())
+                let outcome = finalize_task_result(conn, &task_iri_done, start_tx, &last_text, loop_error.as_deref())?;
+                if let Some(origin) = get_iri_property(conn, &task_iri_done, "foundation:delegatedFromConversation")
+                    .map_err(|e| e.to_string())?
+                {
+                    crate::commands::chat::task_return::enqueue(conn, &origin, &task_iri_done, start_tx, &outcome.1)?;
+                }
+                Ok(outcome)
             })?;
             if status == "foundation:Completed" {
                 super::task_blocker::check_and_unblock(conn, &task_iri_done);
@@ -701,16 +727,19 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     .ok();
 
     if !delegated_conv_iri.is_empty() {
-        deliver_task_receipt(app, &delegated_conv_iri, task_iri, start_tx, &label, &status, &result_text).await;
+        deliver_task_receipt(app, &delegated_conv_iri, task_iri, start_tx, &status).await;
     }
 
     Ok(result_text)
 }
 
-fn format_delegation_result(task_iri: &str, label: &str, result: &str) -> String {
-    let (preview, more) = crate::ai::functions::delegation::result_preview(result);
-    let note = if more { "\n\n[Trecho do resultado. Consulte a tarefa para conferir as demais evidências e lacunas.]" } else { "" };
-    format!("[Delegated task result: \"{label}\" (`{task_iri}`)]\n\n{preview}{note}")
+fn legacy_task_link(task_iri: &str, status: &str) -> String {
+    let outcome = match status {
+        "foundation:Completed" => "Resultado disponível",
+        CANCELLED => "A tarefa foi cancelada",
+        _ => "A tarefa não foi concluída",
+    };
+    format!("{outcome}. Consulte a tarefa `{task_iri}`.")
 }
 
 // @story foundation:UserStory_1798410400966
@@ -720,13 +749,25 @@ async fn deliver_task_receipt(
     conv_iri: &str,
     task_iri: &str,
     run: i64,
-    task_label: &str,
     status: &str,
-    result: &str,
 ) {
     let executor = app.state::<DbExecutor>();
-    let outcome = if status == "foundation:Completed" { "concluída" } else { "rejeitada" };
-    let message = format!("[Tarefa {outcome}]\n\n{}", format_delegation_result(task_iri, task_label, result));
+    let conversation = conv_iri.to_owned();
+    let id = task_iri.to_owned();
+    let Ok(managed) = executor.read(move |db| {
+        let state = crate::commands::chat::focus::load(db, &conversation)?;
+        Ok(state.delegation_origins.contains_key(&id))
+    }).await else {
+        crate::commands::log_backend("warn", "[task_manager] Origin unavailable, preserving report");
+        return;
+    };
+    if managed {
+        crate::commands::chat::task_return::wake(app, conv_iri.to_owned());
+        return;
+    }
+    // Older delegations have no attributable human request. Never use a
+    // different turn for synthesis or expose a truncated report.
+    let message = legacy_task_link(task_iri, status);
     match crate::commands::chat_storage::create_delegated_result_message(
         &executor, conv_iri, task_iri, run, status, &message
     ).await {
@@ -1030,6 +1071,19 @@ mod tests {
         ]);
         insert(&mut conn, &task_triples("test:task", None));
         conn
+    }
+
+    #[test]
+    fn task_result_does_not_turn_cancelled_into_rejected_or_completed() {
+        let mut db = result_fixture();
+        let task = "test:task";
+        let start = crate::owl::current_snapshot_tx(&db).unwrap();
+        insert(&mut db, &[Triple::new(CANCELLED, "rdf:type", Object::Iri("foundation:Status".into()))]);
+        set_status(&mut db, task, CANCELLED).unwrap();
+        let (_, status) = finalize_task_result(&mut db,task,start,"unverified",Some("cancelled")).unwrap();
+        assert_eq!(status, CANCELLED);
+        assert!(get_literal_property(&db,task,"foundation:result").unwrap().is_none());
+        assert!(!is_task_ready(&db,task).unwrap());
     }
 
     #[test]
@@ -1413,8 +1467,9 @@ mod tests {
         let start = crate::owl::current_snapshot_tx(&conn).unwrap();
         set_result(&mut conn, &parent, &detail).unwrap();
         let (result, status) = finalize_task_result(&mut conn, &parent, start, "", None).unwrap();
-        let summary = format_delegation_result(&parent, "Cobertura", &result);
-        assert!(summary.contains("Trecho") && summary.contains(&parent) && summary.len() < 2500);
+        let summary = legacy_task_link(&parent, &status);
+        assert!(summary.contains(&parent) && !summary.contains("Trecho") && summary.len() < 200);
+        assert_eq!(detail, result);
         let executor = DbExecutor::new_in_memory(conn);
         let receipt = create_delegated_result_message(&executor, C, &parent, start, &status, &summary)
             .await
@@ -1455,10 +1510,10 @@ mod tests {
     }
 
     #[test]
-    fn formatted_delegated_result_contains_label_and_result() {
-        let msg = format_delegation_result("foundation:Task_123", "Analyze data", "15% growth");
-        assert!(msg.contains("Analyze data"));
-        assert!(msg.contains("15% growth"));
+    fn legacy_return_links_the_task_without_displaying_a_raw_report() {
+        let msg = legacy_task_link("foundation:Task_123", "foundation:Completed");
+        assert!(msg.contains("Resultado disponível"));
+        assert!(!legacy_task_link("foundation:Task_123", "foundation:Rejected").contains("Resultado disponível"));
         assert!(msg.contains("foundation:Task_123"));
     }
 
