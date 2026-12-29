@@ -37,6 +37,7 @@ pub struct ToolLoopConfig {
     pub(crate) procedure: super::procedures::Advice,
     pub system: Option<String>,
     pub tools: Vec<ToolDefinition>,
+    pub(crate) control_modeling: Option<crate::ai::functions::control_modeling::TaskControls>,
     pub max_iterations: usize,
     pub max_tokens: u32,
     pub temperature: Option<f32>,
@@ -103,6 +104,7 @@ impl Default for ToolLoopConfig {
             budget: Default::default(),
             system: None,
             tools: Vec::new(),
+            control_modeling: None,
             max_iterations: DEFAULT_MAX_ITERATIONS,
             max_tokens: DEFAULT_MAX_TOKENS,
             temperature: Some(DEFAULT_TEMPERATURE),
@@ -497,6 +499,7 @@ pub async fn run_tool_loop(
                             &call.arguments,
                         )
                     });
+                let control_modeling = config.control_modeling.clone();
                 let app_handle = app.cloned();
                 let read_call = call.clone();
                 let can_describe = config.tools.iter().any(|tool| tool.name == "describe_individual");
@@ -508,7 +511,12 @@ pub async fn run_tool_loop(
                         serde_json::to_string(&result).map_err(|e| e.to_string())
                     },
                     move |conn| {
-                        let mut execute = || execute_fn(conn, &call, app_handle.as_ref(), None);
+                        let mut execute = || match &control_modeling {
+                            Some(scope) if scope.handles(&call.name) => {
+                                scope.execute(conn, &call, app_handle.as_ref())
+                            }
+                            _ => execute_fn(conn, &call, app_handle.as_ref(), None),
+                        };
                         let r = match idempotency_context {
                             Some(context) => {
                                 crate::ai::functions::batch::with_ingestion_idempotency(

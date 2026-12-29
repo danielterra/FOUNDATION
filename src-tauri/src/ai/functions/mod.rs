@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 pub(crate) mod batch;
 mod class;
 mod class_graph;
+pub(crate) mod control_modeling;
 pub mod data_sync;
 mod definitions;
 pub(crate) mod delegation;

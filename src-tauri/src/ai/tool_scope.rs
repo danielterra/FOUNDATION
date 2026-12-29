@@ -2,23 +2,40 @@ use std::collections::BTreeSet;
 
 /// None means the legacy unrestricted catalog. Some(empty) denies all tools.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Scope(Option<BTreeSet<String>>);
+pub struct Scope {
+    names: Option<BTreeSet<String>>,
+    control_only: bool,
+}
 
 impl Scope {
     pub fn legacy() -> Self {
-        Self(None)
+        Self::default()
     }
 
     pub fn from_names(restrict: bool, names: Vec<String>) -> Self {
         if !restrict && names.is_empty() {
             Self::legacy()
         } else {
-            Self(Some(names.into_iter().collect()))
+            Self {
+                names: Some(names.into_iter().collect()),
+                control_only: false,
+            }
         }
     }
 
     pub fn allows(&self, name: &str) -> bool {
-        self.0.as_ref().map_or(true, |names| names.contains(name))
+        self.task_allows(name)
+            && !(self.control_only && matches!(name, "define_class" | "define_property"))
+    }
+
+    // Scoped modeling requires the assigned task's guarded dispatcher. Chat,
+    // ingestion and standalone BPMN nodes use allows() and get no such grant.
+    pub(crate) fn task_allows(&self, name: &str) -> bool {
+        self.names.as_ref().map_or(true, |names| names.contains(name))
+    }
+
+    pub(crate) fn control_only(&self) -> bool {
+        self.control_only
     }
 
     pub fn catalog_allows(&self, name: &str) -> bool {
@@ -26,10 +43,14 @@ impl Scope {
     }
 
     pub fn intersect(&self, other: &Self) -> Self {
-        match (&self.0, &other.0) {
-            (None, _) => other.clone(),
-            (_, None) => self.clone(),
-            (Some(a), Some(b)) => Self(Some(a.intersection(b).cloned().collect())),
+        let names = match (&self.names, &other.names) {
+            (None, _) => other.names.clone(),
+            (_, None) => self.names.clone(),
+            (Some(a), Some(b)) => Some(a.intersection(b).cloned().collect()),
+        };
+        Self {
+            names,
+            control_only: self.control_only || other.control_only,
         }
     }
 
@@ -38,7 +59,7 @@ impl Scope {
             return self.catalog_allows("assert_individual");
         }
         if name == "ask_question" {
-            return self.0.as_ref().map_or(true, |names| !names.is_empty());
+            return self.names.as_ref().map_or(true, |names| !names.is_empty());
         }
         self.allows(name)
     }
@@ -143,7 +164,11 @@ pub fn load_scope(conn: &crate::owl::Connection, subject: &str) -> Result<Scope,
                 .filter(|name| known.contains(name))
         })
         .collect();
-    Ok(Scope::from_names(restricted, names))
+    let mut scope = Scope::from_names(restricted, names);
+    if restricted && (scope.task_allows("define_class") || scope.task_allows("define_property")) {
+        scope.control_only = crate::ai::functions::control_modeling::configured(conn, subject)?;
+    }
+    Ok(scope)
 }
 
 fn known_tool_names() -> &'static BTreeSet<String> {

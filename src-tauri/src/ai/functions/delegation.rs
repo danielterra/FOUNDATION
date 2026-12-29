@@ -229,7 +229,7 @@ fn add_objective(properties: &mut Vec<Value>, objective: Option<&str>) {
 }
 
 pub(crate) const SUBTASK_TOOL: &str = "delegate_subtask";
-const ACTIVE_AGENT: &str = "foundation:Status_1773183515321";
+pub(super) const ACTIVE_AGENT: &str = "foundation:Status_1773183515321";
 
 #[derive(Clone)]
 pub(crate) struct TaskDelegation {

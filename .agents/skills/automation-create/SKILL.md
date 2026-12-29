@@ -16,7 +16,8 @@ For a Foundation product delivery, follow `.agents/skills/development-govern/SKI
 - Every executable `foundation:Automation` needs `foundation:controlClass`. Choose a domain class when the run's main output is that domain entity. When the run processes existing entities, use a purpose-built context class under `foundation:AutomationExecutionControl`, with properties for results the flow must share.
 - Treat the one control instance created per run as shared state. Nodes can write their return through `foundation:outputProperty`; Rhai can read/write it through the OWL bridge, while Handlebars templates read it from `self`. Use the immediate previous-node input only for a one-step handoff.
 - Check each live class's required properties and allowed statuses before creating or changing individuals. Include `foundation:hasStatus` using a status allowed by that class; do not assume a universal status IRI.
-- Delegate new classes, properties, formulas, aggregations, or query semantics to the ontology modeling owner. Build against an agreed schema instead of inventing calculations in workflow code.
+- Reuse a suitable control and its properties first. For an authorized automation task, a scoped Automator can create a necessary new direct subclass of `foundation:AutomationExecutionControl` and new properties whose sole domain is that control in the same execution. Use one typed fact per property, with a scalar datatype or a reference to an existing class. Re-read the definitions before wiring the workflow.
+- Keep existing schema, system classes and unrelated data intact. Report domain changes, changes to existing controls, queries, formulas and aggregations to the coordinator for the Ontologist.
 
 ## Choose nodes and wire the graph
 

@@ -586,8 +586,10 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
         content: MessageContent::ContentBlocks(vec![ContentBlock::Text { text: task_prompt.clone() }]),
     }];
 
-    let mut task_mgr_tools = crate::ai::functions::get_tool_definitions();
-    task_mgr_tools.retain(|tool| agent_config.tool_scope.allows(&tool.name));
+    let (mut task_mgr_tools, control_modeling) =
+        crate::ai::functions::control_modeling::task_catalog(
+            &agent_config.tool_scope, task_iri, &agent_iri,
+        );
     let delegation = executor.read({
         let parent = task_iri.to_owned();
         let sender = agent_iri.clone();
@@ -612,6 +614,7 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
         context_window: task_context_window(&agent_config.provider, agent_config.max_input_tokens),
         system: Some(agent_config.system_prompt.clone()),
         tools: task_mgr_tools,
+        control_modeling,
         max_iterations: MAX_TOOL_LOOPS,
         task_search_recovery_hint: true,
         task_delegation: delegation,

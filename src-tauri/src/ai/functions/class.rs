@@ -329,7 +329,7 @@ pub fn define_class(
     super::batch::run_atomic(conn, args, app, define_class_one)
 }
 
-fn define_class_one(conn: &mut Connection, args: &Value) -> ToolResult {
+pub(super) fn define_class_one(conn: &mut Connection, args: &Value) -> ToolResult {
     if let Some(result) = super::individual::reserved_mutation(args) {
         return result;
     }

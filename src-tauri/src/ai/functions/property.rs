@@ -47,7 +47,7 @@ fn status_definition_error(
     None
 }
 
-fn define_property_one(conn: &mut Connection, args: &Value) -> ToolResult {
+pub(super) fn define_property_one(conn: &mut Connection, args: &Value) -> ToolResult {
     if let Some(result) = super::individual::reserved_mutation(args) {
         return result;
     }
