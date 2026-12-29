@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   applyChatMessageEvent,
+  createChatScrollAnchor,
   fetchConversationPageIfCurrent,
   projectConversationMessageIris,
 } from './chatMessageEvents.js';
@@ -228,4 +229,73 @@ test('page or event from a previous conversation cannot leak through replay, ret
   gate.defer(updated('current'));
   assert.deepEqual(gate.finish(retry, null), [updated('current')]);
   assert.equal(gate.invalidate('b', 4), true, 'allow a failed read to be retried');
+});
+
+// @solution foundation:Solution_1798584301631
+function viewportFixture(top = -600) {
+  let conversation = 'A', afterResize;
+  const pane = {scrollTop: top, scrollHeight: 1600, firstElementChild: {}};
+  const committed = deferred();
+  const anchor = createChatScrollAnchor({
+    getPane: () => pane, getConversation: () => conversation, tick: () => committed.promise,
+    observe: (_node, cb) => { afterResize = cb; return () => {}; },
+  });
+  return { pane, anchor, commit: committed.resolve, resize: () => afterResize(),
+    switchTo: id => { conversation = id; } };
+}
+
+test('own send anchors after the render, including delayed growth, until the reader moves', async () => {
+  const view = viewportFixture();
+  const ready = view.anchor.sent();
+  assert.equal(view.pane.scrollTop, -600);
+  view.pane.scrollHeight += 100;
+  view.commit();
+  await ready;
+  assert.equal(view.pane.scrollTop, 0);
+  view.pane.scrollHeight += 160;
+  view.pane.scrollTop = -160;
+  view.resize();
+  assert.equal(view.pane.scrollTop, 0);
+  view.pane.scrollTop = -380;
+  view.anchor.scrolled();
+  view.resize();
+  assert.equal(view.pane.scrollTop, -380);
+});
+
+test('reading history preserves the same visual row on arrivals, near the end follows', async () => {
+  for (const [before, expected] of [[-23, 0], [-600, -680]]) {
+    const view = viewportFixture(before);
+    const ready = view.anchor.received();
+    view.pane.scrollHeight += 80;
+    view.commit();
+    await ready;
+    assert.equal(view.pane.scrollTop, expected);
+  }
+});
+
+test('late commits cannot scroll after a new gesture, conversation change or unmount', async () => {
+  for (const interrupt of [v => v.anchor.scrolled(), v => v.switchTo('B'), v => v.anchor.reset()]) {
+    const view = viewportFixture();
+    const ready = view.anchor.sent();
+    view.pane.scrollTop = -320;
+    interrupt(view);
+    view.commit();
+    await ready;
+    assert.equal(view.pane.scrollTop, -320);
+  }
+});
+
+test('edited and retried turns wait for a committed revision; cancelled revisions stay cancelled', async () => {
+  for (const action of ['commit', 'read', 'error', 'switch']) {
+    const view = viewportFixture();
+    const cancel = view.anchor.expectRevision();
+    if (action === 'read') view.anchor.scrolled();
+    if (action === 'error') cancel();
+    if (action === 'switch') view.anchor.reset();
+    const ready = view.anchor.revised();
+    assert.equal(view.pane.scrollTop, -600);
+    view.commit();
+    await ready;
+    assert.equal(view.pane.scrollTop, action === 'commit' ? 0 : -600);
+  }
 });

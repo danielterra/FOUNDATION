@@ -107,3 +107,75 @@ export function createHistoryBarrier() {
     },
   };
 }
+
+// @solution foundation:Solution_1798584301631
+// The chat is column-reverse: 0 is the newest row, negative offsets are history.
+// Capture the viewport *before* Svelte replaces a row, write only after commit.
+export function createChatScrollAnchor({ getPane, getConversation, tick, observe = observeRow }) {
+  let version = 0;
+  let unobserve;
+  let revision;
+
+  function reset() {
+    version++;
+    revision = null;
+    unobserve?.();
+    unobserve = null;
+  }
+
+  async function render(own) {
+    const pane = getPane();
+    if (!pane) return;
+    const conversation = getConversation();
+    const request = ++version;
+    const current = () => request === version && pane === getPane() && conversation === getConversation();
+    const top = pane.scrollTop;
+    const follow = own || Math.abs(top) < 50;
+    const height = follow ? 0 : pane.scrollHeight;
+    unobserve?.();
+    unobserve = null;
+    await tick();
+    if (!current()) return;
+    if (!follow) {
+      // Compensate for a new row below the reader only if the browser hasn't.
+      if (pane.scrollTop === top) pane.scrollTop = top - (pane.scrollHeight - height);
+      return;
+    }
+    pane.scrollTop = 0;
+    const row = pane.firstElementChild;
+    if (row) {
+      unobserve = observe(row, () => {
+        if (current() && row === pane.firstElementChild) pane.scrollTop = 0;
+      });
+    }
+  }
+
+  return {
+    reset,
+    scrolled() {
+      if (Math.abs(getPane()?.scrollTop ?? 0) > 1) reset();
+    },
+    sent() {
+      reset();
+      return render(true);
+    },
+    received: () => render(false),
+    expectRevision() {
+      reset();
+      const request = {};
+      revision = request;
+      return () => { if (revision === request) revision = null; };
+    },
+    revised() {
+      if (!revision) return;
+      revision = null;
+      return render(true);
+    },
+  };
+}
+
+function observeRow(row, onResize) {
+  const observer = new ResizeObserver(onResize);
+  observer.observe(row);
+  return () => observer.disconnect();
+}

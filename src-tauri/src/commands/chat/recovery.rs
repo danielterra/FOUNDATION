@@ -907,6 +907,33 @@ mod tests {
         assert!(cleared.delegation.is_none());
     }
 
+    // @solution foundation:Solution_1798584301631
+    #[test]
+    fn attachment_only_send_survives_page_reconciliation_without_showing_tool_results() {
+        let mut conn = replay_fixture();
+        let conv = "test:conversation";
+        insert_msg(&mut conn, "test:upload", conv, "user", 4_000);
+        let iri = |s, p, value: &str| Triple::new(s, p, Object::Iri(value.into()));
+        let lit = |s, p, value: &str| Triple::new(s, p, Object::Literal {
+            value: value.into(), datatype: Some("xsd:string".into()), language: None,
+        });
+        crate::owl::assert_raw_triples_with_tx(&mut conn, &[
+            iri("test:upload", "foundation:hasContentBlock", "test:ref"),
+            iri("test:ref", "rdf:type", "foundation:FileRefBlock"),
+            iri("test:ref", "foundation:fileRef", "test:file"),
+            lit("test:ref", "foundation:attachedFileName", "sample.png"),
+            iri("test:file", "rdf:type", "foundation:File"),
+            lit("test:file", "foundation:filePath", "/synthetic/sample.png"),
+        ], "test").unwrap();
+        let page = super::super::recent_message_page(&conn, conv, 10).unwrap();
+        let rows = page["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["iri"], "test:replay-origin");
+        assert_eq!(rows[1]["iri"], "test:upload");
+        assert_eq!(rows[1]["text"], "");
+        assert_eq!(rows[1]["attachments"][0]["fileName"], "sample.png");
+    }
+
     fn replay_fixture() -> rusqlite::Connection {
         let mut conn = crate::ai::functions::delegation::fixture();
         let message = "test:replay-origin";

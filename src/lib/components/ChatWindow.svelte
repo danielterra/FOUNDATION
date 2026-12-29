@@ -1,6 +1,6 @@
 <script>
 	import { invoke } from '@tauri-apps/api/core';
-	import { onMount, onDestroy } from 'svelte';
+	import { onMount, onDestroy, tick } from 'svelte';
 	import { onDevInvokeReady } from '#lib/devInvokeReadiness';
 	import { createEntitySubscription } from '#lib/realtime/subscriptions';
 	import { OBJECTIVE_OWNER, readPersonalObjectiveIds } from '#lib/chatObjectivePresentation.js';
@@ -11,6 +11,7 @@
 	import {
 		applyChatMessageEvent,
 		createHistoryBarrier,
+		createChatScrollAnchor,
 		projectConversationMessageIris,
 		removeMatchingOptimisticUserMessage
 	} from '#lib/chatMessageEvents.js';
@@ -184,7 +185,11 @@
 		!messages[messages.length - 1]?.answer
 	);
 	let chatContainer = $state(null);
-	let autoScroll = true;
+	const scrollAnchor = createChatScrollAnchor({
+		getPane: () => chatContainer,
+		getConversation: () => activeConversationIri,
+		tick,
+	});
 	let userLocation = $state(null);
 	let isInitialized = $state(false);
 	let messageLimit = $state(MESSAGE_PAGE_SIZE);
@@ -245,7 +250,7 @@
 	function flushStream() {
 		flushTimer = null;
 		if (speakBuf) { streamingSpeak += speakBuf; speakBuf = ''; }
-		scrollToBottom(false);
+		void scrollAnchor.received();
 	}
 
 	function clearStreaming() {
@@ -320,7 +325,10 @@
 				getConversationIri: () => activeConversationIri,
 				getVersion: () => loadMessagesVersion,
 				getMessages: () => messages,
-				setMessages: (next) => { messages = next; },
+				setMessages: (next) => {
+					messages = next;
+					void scrollAnchor.received();
+				},
 				fetchMessage: (iri) => invoke('chat__get_message_by_iri', { messageIri: iri }).catch(() => null),
 				prepareCreate: (current, unit) => {
 					const base = removeMatchingOptimisticUserMessage(current, unit);
@@ -344,7 +352,6 @@
 				// Add new message IRI to subscription so future updates to it are received.
 				conversationSub.setIris(projectConversationMessageIris(messages, eventConversationIri));
 			}
-			scrollToBottom(false);
 			return;
 		}
 
@@ -388,6 +395,7 @@
 		if (!isInitialized || conversationIri === loadedConversationIri) return;
 		if (clearDialog?.open) clearDialog.close();
 		loadedConversationIri = conversationIri;
+		scrollAnchor.reset();
 		snapshotTx = 0;
 		clearStreaming();
 		inputText = conversationIri ? localStorage.getItem(`draft_${conversationIri}`) ?? '' : '';
@@ -402,6 +410,7 @@
 	// never receive a later recovery event or start a second initialization.
 	const chatListeners = [];
 	onDestroy(() => {
+		scrollAnchor.reset();
 		for (const unlisten of chatListeners) unlisten();
 		clearStreaming();
 		retryTraceStarts.clear();
@@ -488,7 +497,7 @@
 				if (historyBarrier.invalidate(id, payload.historyRevision)) {
 					dismissError();
 					void loadFocus(id);
-					await loadMessages();
+					await loadMessages(false, payload.historyRevision);
 				}
 				return;
 			}
@@ -620,7 +629,7 @@
 		}
 	}
 
-	async function loadMessages(more = false) {
+	async function loadMessages(more = false, revision = null) {
 		isLoadingMore = more;
 		if (!activeConversationIri) {
 			isLoadingMessages = false;
@@ -639,7 +648,11 @@
 			if (chatDestroyed || version !== loadMessagesVersion || activeConversationIri !== convIri) return;
 			messageLimit = limit;
 			hasMoreMessages = result.has_more ?? (result.messages.length >= limit);
-			messages = result.messages;
+			// A history read can finish between Send and its persisted user event.
+			const pending = messages.find(m => m?.iri?.startsWith('optimistic_'));
+			const confirmed = pending && result.messages.some(m => m?.type === 'user' &&
+				m.text === pending.text && m.timestamp >= pending.timestamp);
+			messages = pending && !confirmed && revision == null ? [...result.messages, pending] : result.messages;
 			// Same SQLite snapshot as the page. Never advance a cursor from a second read.
 			pageTx = snapshotTx = result.snapshot_tx ?? 0;
 			conversationSub.setIris(projectConversationMessageIris(messages, convIri));
@@ -647,6 +660,7 @@
 			conversationSub.setSinceTx(snapshotTx);
 			conversationSub.replayMissed();
 			isLoadingMessages = false;
+			if (revision != null && pageTx >= revision) void scrollAnchor.revised();
 			if (generation === activityChanges.get(convIri)) {
 				syncLoadingFromDb(result.is_processing, convIri, result.activity);
 			}
@@ -682,7 +696,7 @@
 		// In column-reverse layout the bottom anchor is scrollTop ≈ 0 (newest messages).
 		// scrollTop may be negative in some Chromium/WebView2 builds, so use Math.abs.
 		const absScrollTop = Math.abs(chatContainer.scrollTop);
-		autoScroll = absScrollTop < 50;
+		scrollAnchor.scrolled();
 		if (isLoadingMore) return;
 		// The "load more" (older messages) trigger is at the visual top, which in
 		// column-reverse corresponds to the scrollable extent far from scrollTop=0.
@@ -812,6 +826,7 @@
 		const attemptId = crypto.randomUUID();
 		retryTraceStarts.set(attemptId, performance.now());
 		console.info(`[RETRY_TRACE] id=${attemptId} stage=invoke_start wall_ms=${Date.now()}`);
+		const cancelAnchor = scrollAnchor.expectRevision();
 		const invoked = invoke('chat__retry_from_message', { messageIri: iri, conversationId: convIri, attemptId, thinkingEnabled });
 		console.info(`[RETRY_TRACE] id=${attemptId} stage=invoke_return duration_ms=${Math.round(performance.now() - retryTraceStarts.get(attemptId))} wall_ms=${Date.now()}`);
 		invoked.then(() => {
@@ -820,6 +835,7 @@
 			stopAIStatus(convIri);
 		}).catch(err => {
 			retryTraceStarts.delete(attemptId);
+			cancelAnchor();
 			console.error('Failed to retry message:', err);
 			if (convIri === activeConversationIri) showError(err);
 			stopAIStatus(convIri);
@@ -842,10 +858,12 @@
 				textareaElement.style.height = 'auto';
 			}
 
+			const cancelAnchor = scrollAnchor.expectRevision();
 			invoke('chat__edit_and_retry', { messageIri: iri, newContent: content, conversationId: convIri, thinkingEnabled }).then(() => {
 				void loadFocus(convIri);
 				stopAIStatus(convIri);
 			}).catch(err => {
+				cancelAnchor();
 				console.error('Failed to edit message:', err);
 				if (convIri === activeConversationIri) showError(err);
 				stopAIStatus(convIri);
@@ -868,17 +886,16 @@
 		}
 
 		const optimisticIri = `optimistic_${Date.now()}`;
-		if (content) {
-			messages = [...messages, {
-				type: 'user',
-				iri: optimisticIri,
-				text: content,
-				attachments: optimisticAttachments,
-				subconscious_entities: null,
-				timestamp: Date.now(),
-			}];
-			scrollToBottom(true);
-		}
+		// @solution foundation:Solution_1798584301631
+		messages = [...messages, {
+			type: 'user',
+			iri: optimisticIri,
+			text: content,
+			attachments: optimisticAttachments,
+			subconscious_entities: null,
+			timestamp: Date.now(),
+		}];
+		void scrollAnchor.sent();
 
 		// @story foundation:UserStory_1780070472153
 		// @ac foundation:AcceptanceCriterion_1780782291026
@@ -898,19 +915,14 @@
 			if (convLoading[convIri] === turn) stopAIStatus(convIri);
 		}).catch(err => {
 			console.error('Failed to send message:', err);
-			messages = messages.filter(m => m?.iri !== optimisticIri);
 			if (convLoading[convIri]?.isLoading && convLoading[convIri] !== turn) return;
+			stopAIStatus(convIri);
+			if (chatDestroyed || convIri !== activeConversationIri) return;
+			scrollAnchor.reset();
+			messages = messages.filter(m => m?.iri !== optimisticIri);
 			if (!inputText) inputText = content;
 			showError(err);
-			stopAIStatus(convIri);
 		});
-	}
-
-	function scrollToBottom(force = false) {
-		if (!force && !autoScroll) return;
-		autoScroll = true;
-		// In column-reverse layout, scrollTop=0 is the bottom anchor (newest messages).
-		if (chatContainer) chatContainer.scrollTop = 0;
 	}
 
 	// @story foundation:UserStory_1796701884929
@@ -959,6 +971,7 @@
 
 	function resetTimeline(conversationId) {
 		if (activeConversationIri !== conversationId) return;
+		scrollAnchor.reset();
 		loadMessagesVersion++;
 		messageLimit = MESSAGE_PAGE_SIZE;
 		isLoadingMore = hasMoreMessages = false;

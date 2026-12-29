@@ -433,6 +433,17 @@ pub async fn chat__send_and_reply(
     Ok(vec![])
 }
 
+// @solution foundation:Solution_1798584301631
+// File-only sends have a FileRef but no Text block. Use the same rule for
+// live events and history pages, without exposing tool results as user bubbles.
+fn user_bubble_text(blocks: &[ContentBlock], has_attachments: bool) -> Option<String> {
+    let parts: Vec<_> = blocks.iter().filter_map(|block| match block {
+        ContentBlock::Text { text } => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    (has_attachments || !parts.is_empty()).then(|| parts.join(" "))
+}
+
 // @ac foundation:AcceptanceCriterion_1798553181044
 // The message list and its event cursor must be read from the same SQLite snapshot.
 fn recent_message_page(
@@ -611,23 +622,13 @@ fn recent_message_page(
                 matches!(b, ContentBlock::ToolUse { .. }) && !structured_question::is_question(b)
             });
             let has_thinking = blocks.iter().any(|b| matches!(b, ContentBlock::Thinking { .. }));
-            let only_tool_results = blocks.iter().all(|b| matches!(b, ContentBlock::ToolResult { .. }));
 
             match role.as_str() {
                 "user" => {
-                    if only_tool_results {
-                        // Pure tool_result message — skip display; results already indexed in all_tool_results
-                        continue;
-                    }
-                    if !has_text {
-                        continue;
-                    }
-
-                    let text = blocks.iter().filter_map(|b| {
-                        if let ContentBlock::Text { text } = b { Some(text.as_str()) } else { None }
-                    }).collect::<Vec<_>>().join(" ");
-
                     let attachments = resolve_attachments(iri, &blocks);
+                    let Some(text) = user_bubble_text(&blocks, !attachments.is_empty()) else {
+                        continue;
+                    };
                     if !attachments.is_empty() {
                         super::log_backend("debug", &format!("[CHAT] Message {} has {} attachment(s)", iri, attachments.len()));
                     }
@@ -1587,14 +1588,10 @@ pub async fn chat__get_message_by_iri(
 
         let unit = match role.as_str() {
             "user" => {
-                let only_tool_results = blocks.iter().all(|b| matches!(b, ContentBlock::ToolResult { .. }));
-                if only_tool_results { return Ok(None); }
-                let has_text = blocks.iter().any(|b| matches!(b, ContentBlock::Text { .. }));
-                if !has_text { return Ok(None); }
-                let text = blocks.iter().filter_map(|b| {
-                    if let ContentBlock::Text { text } = b { Some(text.as_str()) } else { None }
-                }).collect::<Vec<_>>().join(" ");
                 let attachments = resolve_attachments(&blocks);
+                let Some(text) = user_bubble_text(&blocks, !attachments.is_empty()) else {
+                    return Ok(None);
+                };
                 let (recall_state, subconscious_entities) = subconscious::presentation(
                     super::chat_storage::triple_str(msg_triples, "foundation:subconsciousContext").as_deref());
                 Some(serde_json::json!({
