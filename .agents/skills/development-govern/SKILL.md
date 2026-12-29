@@ -9,6 +9,8 @@ NOVA owns product discovery, product scope, and UX planning. Codex owns software
 
 ## Before execution
 
+Follow [OPS coordination](../ops-coordinate/SKILL.md) for Objective, Problem and Solution records. Check the decision and update each affected state at diagnosis, approval, execution, validation and delivery.
+
 ### Work classification
 
 - A User Story states what a user can do and why it matters. Keep the technical method in the Feature plan.
