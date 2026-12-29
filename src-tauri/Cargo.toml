@@ -81,6 +81,7 @@ libc = "0.2"
 tantivy = "0.27"
 encoding_rs = "0.8"
 rhai = { version = "^1", features = ["sync"] }
+imap-proto = "=0.16.7"
 imap = { version = "3.0.0-alpha.15", default-features = false, features = ["native-tls"] }
 native-tls = "0.2"
 mailparse = "0.19"

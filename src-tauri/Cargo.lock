@@ -27,6 +27,7 @@ dependencies = [
  "hostname",
  "image",
  "imap",
+ "imap-proto",
  "jsonwebtoken",
  "lazy_static",
  "libc",

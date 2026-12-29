@@ -35,7 +35,11 @@ if message_id == "" || thread_key == "" || sender_address == "" {
     throw "IMAP event identity or sender is missing";
 }
 
-let message_external_id = "imap-message:" + source_iri + ":" + message_id;
+// Keep original RAWs compatible. New occurrences carry a source-scoped
+// identity established from OBJECTID or immutable message evidence.
+let identity = optional_text(payload["canonical_message_id"]);
+if identity == "" { identity = message_id; }
+let message_external_id = "imap-message:" + source_iri + ":" + identity;
 
 let addresses = [sender_address];
 for address in payload["to"] {
@@ -51,6 +55,15 @@ account_address = account_address.to_lower();
 if account_address == "" {
     throw "IMAP DataSource account address is missing";
 }
+let own = [account_address];
+if type_of(source_config["aliases"]) == "array" {
+    for alias in source_config["aliases"] {
+        let address = alias.to_string();
+        address.trim();
+        address = address.to_lower();
+        if address != "" && !own.contains(address) { own.push(address); }
+    }
+}
 // A message can be delivered through Bcc, an alias, or a mailing list.
 if !addresses.contains(account_address) {
     addresses.push(account_address);
@@ -58,9 +71,11 @@ if !addresses.contains(account_address) {
 
 let entities = [];
 let participant_refs = [];
+let user_added = false;
 for address in addresses {
-    if address == account_address {
-        participant_refs.push(#{"@iri": "foundation:ThisUser"});
+    if own.contains(address) {
+        if !user_added { participant_refs.push(#{"@iri": "foundation:ThisUser"}); }
+        user_added = true;
         continue;
     }
     let address_external_id = "email-address:" + address;
@@ -118,7 +133,7 @@ for address in addresses {
 
 let peers = [];
 for address in addresses {
-    if address != account_address && !peers.contains(address) {
+    if !own.contains(address) && !peers.contains(address) {
         peers.push(address);
     }
 }
@@ -212,15 +227,17 @@ let message_properties = #{
     "foundation:sentAt": #{"@value": sent_at.to_string(), "@type": "xsd:dateTime"},
     "foundation:messageType": "email",
     "foundation:transmittedVia": #{"@iri": "foundation:CommunicationMedium_1798114393256"},
-    "foundation:sender": if sender_address == account_address { #{"@iri": "foundation:ThisUser"} } else { #{"@entity": #{
+    "foundation:sender": if own.contains(sender_address) { #{"@iri": "foundation:ThisUser"} } else { #{"@entity": #{
         "class_iri": "foundation:Person",
         "external_id": "email-person:" + sender_address
     }} },
     "foundation:receiver": []
 };
+let user_received = false;
 for address in payload["to"] {
-    if address == account_address {
-        message_properties["foundation:receiver"].push(#{"@iri": "foundation:ThisUser"});
+    if own.contains(address) {
+        if !user_received { message_properties["foundation:receiver"].push(#{"@iri": "foundation:ThisUser"}); }
+        user_received = true;
     } else {
         message_properties["foundation:receiver"].push(#{"@entity": #{
             "class_iri": "foundation:Person",
@@ -228,7 +245,7 @@ for address in payload["to"] {
         }});
     }
 }
-if sender_address != account_address && !payload["to"].contains(account_address) {
+if !own.contains(sender_address) && !user_received {
     message_properties["foundation:receiver"].push(#{"@iri": "foundation:ThisUser"});
 }
 message_properties["foundation:partOfConversation"] = #{"@entity": #{
@@ -245,16 +262,23 @@ if html_body != "" {
     message_properties["foundation:messageHtmlContent"] = html_body;
 }
 let reply_ids = payload["in_reply_to"];
-if reply_ids != () && reply_ids.len() == 1 {
+if reply_ids != () && reply_ids.len() == 1 && owl_get_one("foundation:inReplyToMessage", "rdf:type") != "" {
     let reply_id = reply_ids[0].to_string();
     if reply_id != "" && reply_id != message_id {
-        let lookup = parse_json(mcp("datasync_lookup_sync_target", to_json(#{
-            "data_source_iri": source_iri,
-            "external_id": "imap-message:" + source_iri + ":" + reply_id
-        })));
-        require_success(lookup, "IMAP reply lookup");
-        if lookup["result"]["found"] == true {
-            message_properties["foundation:inReplyToMessage"] = #{"@iri": lookup["result"]["entity_iri"]};
+        // Header references are usable only when they identify one parent.
+        for key in ["imap-reply-ambiguous:" + reply_id, "imap-reply:" + reply_id,
+                    "imap-message:" + source_iri + ":" + reply_id] {
+            let lookup = parse_json(mcp("datasync_lookup_sync_target", to_json(#{
+                "data_source_iri": source_iri,
+                "external_id": key
+            })));
+            require_success(lookup, "IMAP reply lookup");
+            if lookup["result"]["found"] == true {
+                if key != "imap-reply-ambiguous:" + reply_id {
+                    message_properties["foundation:inReplyToMessage"] = #{"@iri": lookup["result"]["entity_iri"]};
+                }
+                break;
+            }
         }
     }
 }

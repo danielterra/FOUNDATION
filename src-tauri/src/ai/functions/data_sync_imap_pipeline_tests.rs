@@ -1,10 +1,9 @@
 //! Synthetic coverage for the production Data Sync item write and IMAP ACK path.
-//! This module uses a temporary SQLite database and a local fake IMAP server.
+//! This module uses a temporary SQLite database without an IMAP connection.
 
 use super::{parse_datasync_upsert_entities, write_datasync_entities, DataSyncEntityWrite};
 use crate::data_sync::staging::StructuredEventInput;
 use crate::owl::{DbExecutor, Individual};
-use std::io::{BufRead, Write};
 
 fn define(conn: &mut crate::eavto::Connection, name: &str, args: serde_json::Value) {
     let result = crate::ai::functions::execute_tool(
@@ -26,48 +25,6 @@ async fn temp_executor() -> (tempfile::TempDir, std::path::PathBuf, DbExecutor) 
     crate::owl::seed_icon_library(&mut conn);
     crate::core_ontology::data_sync::sync_schema(&mut conn).expect("Data Sync schema");
     (dir, path.clone(), DbExecutor::new(conn, path))
-}
-
-fn fake_imap_server(
-    uid_validity: u32,
-    reject_store: bool,
-) -> (u16, std::thread::JoinHandle<Vec<String>>) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind local fake IMAP server");
-    let port = listener.local_addr().expect("read local port").port();
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept IMAP client");
-        stream
-            .write_all(b"* OK synthetic IMAP ready\r\n")
-            .expect("greet");
-        let reader_stream = stream.try_clone().expect("clone stream");
-        let mut reader = std::io::BufReader::new(reader_stream);
-        let mut commands = Vec::new();
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                break;
-            }
-            let command_line = line.trim().to_string();
-            commands.push(command_line.clone());
-            let mut parts = command_line.split_whitespace();
-            let tag = parts.next().unwrap_or_default();
-            let command = parts.next().unwrap_or_default().to_ascii_uppercase();
-            match command.as_str() {
-                "CAPABILITY" => write!(stream, "* CAPABILITY IMAP4rev1 UIDPLUS\r\n{tag} OK capability\r\n").unwrap(),
-                "LOGIN" => write!(stream, "{tag} OK login\r\n").unwrap(),
-                "SELECT" => write!(stream, "* 1 EXISTS\r\n* OK [UIDVALIDITY {uid_validity}] uid-validity\r\n{tag} OK [READ-WRITE] selected\r\n").unwrap(),
-                "UID" if reject_store => write!(stream, "{tag} NO STORE rejected\r\n").unwrap(),
-                "UID" => write!(stream, "{tag} OK STORE completed\r\n").unwrap(),
-                "LOGOUT" => {
-                    write!(stream, "* BYE logout\r\n{tag} OK logout\r\n").unwrap();
-                    break;
-                }
-                _ => write!(stream, "{tag} BAD unsupported\r\n").unwrap(),
-            }
-        }
-        commands
-    });
-    (port, server)
 }
 
 async fn configure_data_source(
@@ -224,7 +181,7 @@ async fn production_upsert_and_generic_ack_retry_keep_one_durable_result() {
 
     let source_account_identifier = "synthetic-imap-account-datasync-pipeline";
 
-    let (failed_port, failed_server) = fake_imap_server(91, true);
+    let failed_port = 1;
     let data_source_iri =
         configure_data_source(&executor, source_account_identifier, failed_port).await;
     let ack = crate::imap::sync_worker::DataSyncImapAckContext {
@@ -240,9 +197,9 @@ async fn production_upsert_and_generic_ack_retry_keep_one_durable_result() {
             structured_payload:
                 r#"{"message_id":"<synthetic-message@example.test>","body":"Synthetic body"}"#
                     .into(),
-            external_id: Some("imap-message:fixture".into()),
+            external_id: Some(format!("imap:{source_account_identifier}:INBOX:91:41")),
             revision: None,
-            source_ref: serde_json::to_string(&ack).expect("serialize exact IMAP source context"),
+            source_ref: serde_json::to_string(&crate::imap::sync_worker::DataSyncImapAckContext { uid: 40, ..ack.clone() }).unwrap(),
         },
     )
     .await
@@ -266,7 +223,7 @@ async fn production_upsert_and_generic_ack_retry_keep_one_durable_result() {
     assert_eq!(stored.2, None);
 
     let failed = crate::data_sync::integrated_library::acknowledge_item(&executor, &raw_iri).await;
-    assert!(failed.unwrap_err().contains("mark Seen"));
+    assert!(failed.unwrap_err().contains("occurrence"));
     let after_failure = stored_entities(&executor, &raw_iri).await;
     assert_eq!(after_failure.0, stored.0);
     assert_eq!(
@@ -277,22 +234,17 @@ async fn production_upsert_and_generic_ack_retry_keep_one_durable_result() {
         after_failure.2.as_deref(),
         Some("source_acknowledgement_failed")
     );
-    let commands = failed_server.join().expect("join failed fake IMAP server");
-    assert!(
-        commands
-            .iter()
-            .any(|command| command.contains("UID STORE 41 +FLAGS")),
-        "{commands:?}"
-    );
-
     drop(executor);
     let reopened = crate::owl::Connection::open(&db_path).expect("reopen temporary SQLite");
     executor = DbExecutor::new(reopened, db_path.clone());
 
-    let (retry_port, retry_server) = fake_imap_server(91, false);
-    let retry_data_source_iri =
-        configure_data_source(&executor, source_account_identifier, retry_port).await;
-    assert_eq!(retry_data_source_iri, data_source_iri);
+    let raw = raw_iri.clone();
+    executor.write(move |conn| {
+        let reference = serde_json::to_string(&ack).unwrap();
+        crate::owl::replace_all_property_literals(conn, &raw, "foundation:rawSourceRef", &[&reference], "test")
+            .map_err(|e|e.to_string())?;
+        Ok(String::new())
+    }).await.unwrap();
     let retry_entities = transform_entities();
     let source = data_source_iri.clone();
     let raw = raw_iri.clone();
@@ -307,16 +259,6 @@ async fn production_upsert_and_generic_ack_retry_keep_one_durable_result() {
     crate::data_sync::integrated_library::acknowledge_item(&executor, &raw_iri)
         .await
         .expect("generic acknowledgement should succeed on retry");
-    let commands = retry_server
-        .join()
-        .expect("join successful fake IMAP server");
-    assert!(
-        commands
-            .iter()
-            .any(|command| command.contains("UID STORE 41 +FLAGS")),
-        "{commands:?}"
-    );
-
     let final_state = stored_entities(&executor, &raw_iri).await;
     assert_eq!(
         final_state.0, stored.0,
@@ -356,31 +298,217 @@ async fn stored_entities(
 
 #[tokio::test]
 async fn packaged_imap_code_task_creates_shared_conversation_and_message() {
-    use crate::process_automation::code_task::{json_value_to_dynamic, register_rhai_json_helpers};
     let (_dir, _path, executor) = temp_executor().await;
-    executor.write(|conn| {
-        crate::owl::assert_raw_triples_with_tx(conn, &[
-            crate::owl::Triple::new("foundation:ThisUser", "rdf:type", crate::owl::Object::Iri("foundation:Person".into())),
-        ], "test").map_err(|e| e.to_string())?;
-        crate::core_ontology::semantic_catalog::sync_schema(conn)?;
-        crate::core_ontology::semantic_catalog::sync(conn).map_err(|e| e.to_string())?;
-        crate::core_ontology::shared_conversation::sync_schema(conn)?;
-        Ok(String::new())
-    }).await.expect("install shared conversation schema");
+    executor
+        .write(|conn| {
+            crate::owl::assert_raw_triples_with_tx(
+                conn,
+                &[crate::owl::Triple::new(
+                    "foundation:ThisUser",
+                    "rdf:type",
+                    crate::owl::Object::Iri("foundation:Person".into()),
+                )],
+                "test",
+            )
+            .map_err(|e| e.to_string())?;
+            crate::core_ontology::semantic_catalog::sync_schema(conn)?;
+            // An upgraded installation already has its editable feature template.
+            // Seed that unrelated spec, then install the real active catalog and
+            // the same conversation schema and CodeTask as the production setup.
+            Individual::new("foundation:JsonRenderSpec_SoftwareFeature")
+                .assert_without_icon(conn, "foundation:JsonRenderSpec", "Fixture feature", "test")
+                .map_err(|e| e.to_string())?;
+            crate::core_ontology::semantic_catalog::sync(conn).map_err(|e| e.to_string())?;
+            crate::core_ontology::shared_conversation::sync_schema(conn)?;
+            // This optional Message -> Message property exists in the installed
+            // ontology and is absent from older base snapshots.
+            crate::owl::Property::new("foundation:inReplyToMessage")
+                .assert(
+                    conn,
+                    crate::owl::PropertyType::ObjectProperty,
+                    "In Reply To Message",
+                    None,
+                    &["foundation:Message"],
+                    Some("foundation:Message"),
+                    None,
+                    "test",
+                )
+                .map_err(|e| e.to_string())?;
+            crate::core_ontology::imap_transform_contract::sync(conn)?;
+            Ok(String::new())
+        })
+        .await
+        .expect("install shared conversation schema");
     let source = configure_data_source(&executor, "synthetic-script-account", 1).await;
+    let account = source.clone();
+    executor
+        .write(move |conn| {
+            let cfg = crate::owl::get_literal_property(
+                conn,
+                &account,
+                "foundation:integratedLibraryConfig",
+            )
+            .unwrap()
+            .unwrap();
+            let mut cfg: serde_json::Value = serde_json::from_str(&cfg).unwrap();
+            cfg["aliases"] = serde_json::json!([" mine@example.test "]);
+            crate::owl::replace_all_property_literals(
+                conn,
+                &account,
+                "foundation:integratedLibraryConfig",
+                &[&cfg.to_string()],
+                "test",
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(String::new())
+        })
+        .await
+        .unwrap();
     let payload = serde_json::json!({
-        "message_id": "<fixture@example.test>", "conversation_key": "fixture",
-        "from": "sender@example.test", "to": ["synthetic-user", "recipient@example.test"],
+        "canonical_message_id": "object:obj10", "message_id": "fixture@example.test", "conversation_key": "fixture",
+        "from": "sender@example.test", "to": ["synthetic-user", "mine@example.test", "recipient@example.test"],
         "subject": "Fixture", "body": "Hello", "body_html": "<p>Hello</p>",
         "date": "2026-12-24T12:00:00Z", "attachments": [], "in_reply_to": ["unknown@example.test"]
     }).to_string();
-    let raw = crate::data_sync::staging::stage_structured_event(&executor, StructuredEventInput {
-        data_source_iri: &source, structured_payload: payload,
-        external_id: Some("fixture".into()), revision: None, source_ref: "fixture".into(),
-    }).await.expect("stage fixture");
+    let mut captured = Vec::new();
+    let followup = payload
+        .replace("sender@example.test", "mine@example.test")
+        .replace("obj10", "obj11")
+        .replace("fixture@", "followup@")
+        .replace("unknown@", "fixture@");
+    for (folder, uid, body) in [
+        ("INBOX", 1, payload.clone()),
+        ("Outbox", 2, payload.clone()),
+        ("Outbox", 3, followup.clone()),
+        (
+            "INBOX",
+            4,
+            payload
+                .replace("obj10", "obj12")
+                .replace("Hello", "Different"),
+        ),
+        (
+            "Outbox",
+            5,
+            followup
+                .replace("obj11", "obj13")
+                .replace("followup@", "another@"),
+        ),
+    ] {
+        let ack = crate::imap::sync_worker::DataSyncImapAckContext {
+            account_iri: "synthetic-script-account".into(),
+            folder: folder.into(),
+            uid,
+            uid_validity: 99,
+        };
+        let raw = crate::data_sync::staging::stage_structured_event(
+            &executor,
+            StructuredEventInput {
+                data_source_iri: &source,
+                structured_payload: body,
+                external_id: Some(format!("imap:synthetic-script-account:{folder}:99:{uid}")),
+                revision: None,
+                source_ref: serde_json::to_string(&ack).unwrap(),
+            },
+        )
+        .await
+        .expect("stage fixture");
+        run_imap_transform(&executor, &raw).await;
+        crate::data_sync::integrated_library::acknowledge_item(&executor, &raw)
+            .await
+            .unwrap();
+        let (links, status, _) = stored_entities(&executor, &raw).await;
+        assert_eq!(
+            status.as_deref(),
+            Some(crate::core_ontology::data_sync::STATUS_TRANSFORMED)
+        );
+        let msg = links
+            .iter()
+            .find(|iri| iri.contains("Message"))
+            .unwrap()
+            .clone();
+        let key = msg.clone();
+        let sender = executor
+            .read(move |conn| {
+                crate::owl::get_iri_property(conn, &key, "foundation:sender")
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            sender.as_deref() == Some("foundation:ThisUser"),
+            matches!(uid, 3 | 5)
+        );
+        captured.push((raw, msg));
+    }
+    assert_ne!(captured[0].0, captured[1].0);
+    assert_eq!(captured[0].1, captured[1].1);
+    assert_ne!(captured[0].1, captured[2].1);
+    let reply_key = captured[2].1.clone();
+    let target = executor
+        .read(move |conn| {
+            crate::owl::get_iri_property(conn, &reply_key, "foundation:inReplyToMessage")
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap();
+    assert_eq!(target.as_deref(), Some(captured[0].1.as_str()));
+    assert_ne!(
+        captured[0].1, captured[3].1,
+        "a conflicting ID cannot merge two different items"
+    );
+    let ambiguous = captured[4].1.clone();
+    let target = executor
+        .read(move |conn| {
+            crate::owl::get_iri_property(conn, &ambiguous, "foundation:inReplyToMessage")
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap();
+    assert!(target.is_none(), "ambiguous parent must not be guessed");
+    let raw = captured[0].0.clone();
+    let (links, status, _) = stored_entities(&executor, &raw).await;
+    assert!(links.iter().any(|iri| iri.contains("Message")));
+    assert!(links.iter().any(|iri| iri.contains("Conversation")));
+    assert!(links.iter().any(|iri| iri.contains("ConversationThread")));
+    assert_eq!(
+        status.as_deref(),
+        Some(crate::core_ontology::data_sync::STATUS_TRANSFORMED)
+    );
+    let message = links
+        .iter()
+        .find(|iri| iri.contains("Message"))
+        .unwrap()
+        .clone();
+    let (receivers, html, thread, reply) = executor
+        .read(move |conn| {
+            Ok((
+                crate::owl::get_all_iri_properties(conn, &message, "foundation:receiver")
+                    .map_err(|e| e.to_string())?,
+                crate::owl::get_literal_property(conn, &message, "foundation:messageHtmlContent")
+                    .map_err(|e| e.to_string())?,
+                crate::owl::get_iri_property(conn, &message, "foundation:messageThread")
+                    .map_err(|e| e.to_string())?,
+                crate::owl::get_iri_property(conn, &message, "foundation:inReplyToMessage")
+                    .map_err(|e| e.to_string())?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(receivers.len(), 2);
+    assert_eq!(html.as_deref(), Some("<p>Hello</p>"));
+    assert!(thread.is_some());
+    assert!(
+        reply.is_none(),
+        "An unknown reply target must not be guessed"
+    );
+}
+
+async fn run_imap_transform(executor: &DbExecutor, raw: &str) {
+    use crate::process_automation::code_task::{json_value_to_dynamic, register_rhai_json_helpers};
     let runtime = tokio::runtime::Handle::current();
     let executor_for_script = executor.clone();
-    let raw_for_script = raw.clone();
+    let raw_for_script = raw.to_owned();
     tokio::task::spawn_blocking(move || {
         let conn = runtime.block_on(executor_for_script.read({
             let raw = raw_for_script.clone();
@@ -439,22 +567,4 @@ async fn packaged_imap_code_task_creates_shared_conversation_and_message() {
         });
         engine.eval::<String>(&conn).expect("execute packaged IMAP CodeTask");
     }).await.expect("join CodeTask");
-    let (links, status, _) = stored_entities(&executor, &raw).await;
-    assert!(links.iter().any(|iri| iri.contains("Message")));
-    assert!(links.iter().any(|iri| iri.contains("Conversation")));
-    assert!(links.iter().any(|iri| iri.contains("ConversationThread")));
-    assert_eq!(status.as_deref(), Some("foundation:Pending"));
-    let message = links.iter().find(|iri| iri.contains("Message")).unwrap().clone();
-    let (receivers, html, thread, reply) = executor.read(move |conn| {
-        Ok((
-            crate::owl::get_all_iri_properties(conn, &message, "foundation:receiver").map_err(|e| e.to_string())?,
-            crate::owl::get_literal_property(conn, &message, "foundation:messageHtmlContent").map_err(|e| e.to_string())?,
-            crate::owl::get_iri_property(conn, &message, "foundation:messageThread").map_err(|e| e.to_string())?,
-            crate::owl::get_iri_property(conn, &message, "foundation:inReplyToMessage").map_err(|e| e.to_string())?,
-        ))
-    }).await.unwrap();
-    assert_eq!(receivers.len(), 2);
-    assert_eq!(html.as_deref(), Some("<p>Hello</p>"));
-    assert!(thread.is_some());
-    assert!(reply.is_none(), "An unknown reply target must not be guessed");
 }

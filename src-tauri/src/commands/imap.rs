@@ -104,6 +104,14 @@ pub async fn imap__test_connection(
     let config = provider_config.unwrap_or(default_config);
     let settings: crate::data_sync::source::ImapDataSourceSettings = serde_json::from_value(config.clone())
         .map_err(|error| format!("IMAP DataSource config is invalid: {error}"))?;
+    if let Some(aliases) = config.get("aliases") {
+        if !aliases.as_array().is_some_and(|items| items.iter().all(|alias| {
+            alias.as_str().is_some_and(|s| !s.chars().any(char::is_whitespace)
+                && s.split_once('@').is_some_and(|(a,b)| !a.is_empty() && !b.is_empty() && !b.contains('@')))
+        })) {
+            return Err("Confira os endereços adicionais da conta IMAP.".into());
+        }
+    }
     if settings.host != input.host
         || settings.port != input.port
         || settings.use_tls != input.use_tls
@@ -170,13 +178,79 @@ pub fn connect_and_login(
     Ok(())
 }
 
+#[derive(Serialize, Debug, PartialEq)]
+pub struct ImapFolder {
+    name: String,
+    sent: bool,
+}
+
+fn selectable_folders(mut response: &[u8]) -> Result<Vec<ImapFolder>, String> {
+    use imap_proto::{MailboxDatum, NameAttribute, Response};
+    let mut folders = Vec::new();
+    while !response.is_empty() {
+        let (rest, item) = imap_proto::parser::parse_response(response)
+            .map_err(|_| "Invalid IMAP LIST response")?;
+        response = rest;
+        if let Response::MailboxData(MailboxDatum::List {
+            name_attributes,
+            name,
+            ..
+        }) = item
+        {
+            if !name_attributes.contains(&NameAttribute::NoSelect) {
+                folders.push(ImapFolder {
+                    name: name.to_string(),
+                    sent: name_attributes.contains(&NameAttribute::Sent),
+                });
+            }
+        }
+    }
+    Ok(folders)
+}
+
+fn discover_folders<T: std::io::Read + std::io::Write>(
+    session: &mut imap::Session<T>,
+) -> Result<Vec<ImapFolder>, String> {
+    let capabilities = session.capabilities().map_err(|e| e.to_string())?;
+    // RFC 6154 also permits special-use attributes on a plain LIST.
+    if capabilities.has_str("SPECIAL-USE") {
+        match session.run_command_and_read_response(r#"LIST "" "*" RETURN (SPECIAL-USE)"#) {
+            Ok(data) => return selectable_folders(&data),
+            Err(imap::error::Error::No(_) | imap::error::Error::Bad(_)) => (),
+            Err(_) => return Err("IMAP folder discovery failed".into()),
+        }
+    }
+    let data = session
+        .run_command_and_read_response(r#"LIST "" "*""#)
+        .map_err(|e| e.to_string())?;
+    selectable_folders(&data)
+}
+
+#[test]
+fn imap_special_use_is_a_hint_not_a_folder_name_or_an_automatic_subscription() {
+    let folders = selectable_folders(b"* LIST (\\Noselect) \"/\" Archive\r\n* LIST (\\Sent) \"/\" \"Correio/Saida\"\r\n* LIST () \"/\" Sent\r\n").unwrap();
+    assert_eq!(
+        folders,
+        [
+            ImapFolder {
+                name: "Correio/Saida".into(),
+                sent: true
+            },
+            ImapFolder {
+                name: "Sent".into(),
+                sent: false
+            },
+        ]
+    );
+}
+
 pub fn list_imap_folders(
     host: &str,
     port: u16,
     use_tls: bool,
     username: &str,
     password: &str,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<ImapFolder>, String> {
     let addr = (host, port);
     let timeout = std::time::Duration::from_secs(CONNECTION_TIMEOUT_SECS);
 
@@ -186,30 +260,24 @@ pub fn list_imap_folders(
         tcp.set_write_timeout(Some(timeout)).ok();
         let tls = native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
         let tls_stream = tls.connect(host, tcp).map_err(|e| format!("TLS: {}", e))?;
-        let mut session = imap::Client::new(tls_stream)
+        let mut client = imap::Client::new(tls_stream);
+        client.read_greeting().map_err(|e| e.to_string())?;
+        let mut session = client
             .login(username, password)
             .map_err(|(e, _)| format!("login: {}", e))?;
-        let names = session
-            .list(Some(""), Some("*"))
-            .map_err(|e| e.to_string())?
-            .iter()
-            .map(|n| n.name().to_string())
-            .collect::<Vec<_>>();
+        let names = discover_folders(&mut session)?;
         session.logout().ok();
         names
     } else {
         let stream = std::net::TcpStream::connect(addr).map_err(|e| format!("TCP: {}", e))?;
         stream.set_read_timeout(Some(timeout)).ok();
         stream.set_write_timeout(Some(timeout)).ok();
-        let mut session = imap::Client::new(stream)
+        let mut client = imap::Client::new(stream);
+        client.read_greeting().map_err(|e| e.to_string())?;
+        let mut session = client
             .login(username, password)
             .map_err(|(e, _)| format!("login: {}", e))?;
-        let names = session
-            .list(Some(""), Some("*"))
-            .map_err(|e| e.to_string())?
-            .iter()
-            .map(|n| n.name().to_string())
-            .collect::<Vec<_>>();
+        let names = discover_folders(&mut session)?;
         session.logout().ok();
         names
     };
@@ -229,17 +297,19 @@ pub async fn imap__list_folders(
     password: String,
     data_source_iri: Option<String>,
     executor: State<'_, DbExecutor>,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<ImapFolder>, String> {
     let password = if password.is_empty() {
         let source = data_source_iri.ok_or("Informe a senha da conta IMAP.")?;
         let (host, username) = (host.clone(), username.clone());
-        executor.read(move |conn| {
-            existing_test_password(conn, &source, &host, port, use_tls, &username)
-        }).await?
+        executor
+            .read(move |conn| {
+                existing_test_password(conn, &source, &host, port, use_tls, &username)
+            })
+            .await?
     } else {
         password
     };
-    tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(move || -> Result<Vec<ImapFolder>, String> {
         let folders = list_imap_folders(&host, port, use_tls, &username, &password)?;
         Ok(folders)
     })
