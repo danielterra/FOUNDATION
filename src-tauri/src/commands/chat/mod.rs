@@ -14,6 +14,7 @@ mod recovery;
 pub mod retention;
 mod retry_trace;
 pub mod settings;
+pub(crate) mod step_intent;
 mod stopwords;
 mod structured_question;
 mod subconscious;

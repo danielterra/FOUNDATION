@@ -60,7 +60,7 @@ pub(crate) fn safe_action_label(reason: &str) -> Option<String> {
         "especialistas responsável equipe agenda calendário disponibilidade automação automações ",
         "importação sincronização lousa painel painéis visualização quadro gráficos widget widgets ",
         "medição requisitos critérios prioridade prioridades prazos prazo configuração validação ",
-        "origem destino ",
+        "origem destino candidatura candidaturas vagas inscrição inscrições respostas ",
     );
     let mut parts = Vec::<String>::new();
     for word in words {

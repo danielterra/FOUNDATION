@@ -91,3 +91,15 @@ test('measured reply duration retains subsecond precision and uses the same long
  assert.equal(formatGenerationDuration(-1),'');
  for (const n of [59,60,120,3599,3600,3661]) assert.equal(formatGenerationDuration(n*1000),formatElapsed(n));
 });
+
+test('specialist uses the same safe intent during the wait, actual execution takes precedence',()=>{
+ const state={...active,intent:'applicationsStatus'};
+ assert.equal(activityPresentation(state,121000).label,'Conferindo o andamento das candidaturas');
+ const call={...state,phase:'tool',caption:'Buscando candidaturas recentes'};
+ assert.equal(activityPresentation(call,121000).label,'Buscando candidaturas recentes');
+ assert.equal(activityPresentation(call,121000).clock,activityPresentation(state,121000).clock);
+ assert.equal(activityPresentation({...state,phase:'thinking',intent:'reviewResults'},121000).label,'Conferindo os resultados');
+ for(const phase of ['stepError','completed','rejected','cancelled','report']) {
+   assert.equal(activityPresentation({...state,phase},121000).label,activityPresentation({...active,phase},121000).label);
+ }
+});

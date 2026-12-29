@@ -9,6 +9,7 @@ use crate::owl::{get_iri_property, get_literal_property, DbExecutor};
 use rusqlite::{Connection, OptionalExtension};
 use std::{collections::HashMap, sync::Mutex};
 use tauri::{AppHandle, Emitter, Manager};
+use crate::commands::chat::step_intent::{self, Purpose};
 
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +20,7 @@ pub(crate) struct Activity {
     agent: String,
     phase: &'static str,
     caption: Option<String>,
+    intent: Option<Purpose>,
     attempt: i64,
     started_ms: Option<i64>,
 }
@@ -149,6 +151,7 @@ fn snapshot(
         agent,
         phase,
         caption: None,
+        intent: None,
         attempt,
         started_ms: None,
     }))
@@ -179,6 +182,7 @@ pub(super) fn begin(
     child: &str,
     agent: String,
     attempt: i64,
+    purpose: Option<Purpose>,
 ) {
     let Some(live) = app.try_state::<Live>() else {
         return;
@@ -190,6 +194,7 @@ pub(super) fn begin(
         agent,
         phase: "thinking",
         caption: None,
+        intent: purpose,
         attempt,
         started_ms: Some(chrono::Utc::now().timestamp_millis()),
     };
@@ -228,7 +233,7 @@ pub(super) fn begin(
 
 // @ac foundation:AcceptanceCriterion_1798544685757
 fn safe_caption(name: &str, reason: Option<&str>) -> String {
-    if let Some(caption) = reason.and_then(crate::commands::chat::safe_action_label) {
+    if let Some(caption) = reason.and_then(|text| step_intent::action(name, text)) {
         return caption;
     }
     match name {
@@ -265,6 +270,11 @@ pub(super) fn advance(
         if entry.phase == phase && entry.caption == caption {
             return;
         }
+        entry.intent = match (entry.phase, phase) {
+            ("tool", "thinking") => Some(Purpose::ReviewResults),
+            ("stepError", "thinking") => Some(Purpose::ReviewError),
+            _ => None,
+        };
         entry.phase = phase;
         entry.caption = caption;
         entry.clone()
@@ -285,6 +295,7 @@ pub(super) fn preparing(app: &AppHandle, task: &str, parent: &str, agent: &str) 
         child: None,
         phase: "preparing",
         caption: None,
+        intent: None,
         attempt: 0,
         started_ms: None,
     };
@@ -442,6 +453,7 @@ mod lifecycle {
                 agent: "agent".into(),
                 phase,
                 caption: None,
+                intent: None,
                 attempt: i,
                 started_ms: Some(200),
             };

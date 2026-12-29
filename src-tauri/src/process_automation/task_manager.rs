@@ -552,7 +552,8 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
         .parse::<i64>().map_err(|e| e.to_string())?;
 
     if let Some((parent, agent)) = viewer {
-        super::task_activity::begin(app, task_iri, parent, &conv_iri, agent, start_tx);
+        let purpose = crate::commands::chat::step_intent::delegated(&description);
+        super::task_activity::begin(app, task_iri, parent, &conv_iri, agent, start_tx, purpose);
     }
 
     let current_datetime = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();

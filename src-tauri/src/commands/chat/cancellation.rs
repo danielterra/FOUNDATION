@@ -176,7 +176,29 @@ impl AiCancellationState {
         reason: Option<&str>,
         avatar: Option<&str>,
     ) -> Option<serde_json::Value> {
-        let caption = reason.and_then(super::tool_execution::safe_action_label);
+        self.publish(id, phase, status, avatar, reason, None)
+    }
+
+    // @ac foundation:AcceptanceCriterion_1798553558110
+    pub(super) fn generation(
+        &self,
+        id: &str,
+        avatar: &str,
+        intent: Option<super::step_intent::Purpose>,
+    ) -> Option<serde_json::Value> {
+        self.publish(id, "llm", "Waiting for response...", Some(avatar), None, intent)
+    }
+
+    fn publish(
+        &self,
+        id: &str,
+        phase: &str,
+        status: &str,
+        avatar: Option<&str>,
+        reason: Option<&str>,
+        intent: Option<super::step_intent::Purpose>,
+    ) -> Option<serde_json::Value> {
+        let caption = reason.and_then(|text| super::step_intent::action(status, text));
         let mut map = self.convs.lock().unwrap();
         let turn = map.get_mut(id)?;
         if turn.tx.as_ref()?.is_closed() {
@@ -184,7 +206,7 @@ impl AiCancellationState {
         }
         let payload = serde_json::json!({
             "conversationId":id, "phase":phase, "status":status, "avatarPhase":avatar,
-            "startedAt":turn.started_at, "actionLabel":caption,
+            "startedAt":turn.started_at, "actionLabel":caption, "intent":intent,
         });
         turn.activity = Some(payload.clone());
         Some(payload)

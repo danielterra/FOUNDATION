@@ -705,7 +705,7 @@
 			? Math.min(now, event.startedAt) : now;
 		const attemptStart = existing?.aiStatus?.attemptStart ?? reported;
 		const aiStatus = {
-			status: chatPhaseStatusLabel(status, phase, event.actionLabel),
+			status: chatPhaseStatusLabel(status, phase, event.actionLabel, event.intent),
 			phase, attemptStart, avatarPhase: event.avatarPhase ?? null
 		};
 		if (!existing?.isLoading) {

@@ -557,9 +557,10 @@ pub async fn run_conversation_loop(
         } else {
             if !silent {
                 let avatar = if request.thinking.is_some() { "thinking" } else { "typing" };
-                if let Some(event) = cancellation.activity(
-                    conversation_id, "llm", "Waiting for response...", None, Some(avatar),
-                ) {
+                // Only a public purpose, independent of the selected provider or chat scope.
+                let intent = history.last().filter(|m| m.role == "user")
+                    .and_then(|m| super::step_intent::for_step(&m.content));
+                if let Some(event) = cancellation.generation(conversation_id, avatar, intent) {
                     app.emit("ai-status", event).ok();
                 }
             }

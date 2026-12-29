@@ -136,3 +136,16 @@ test('no synthetic zero usage or totals across missing usage, retries or other o
  assert.equal(groupChatActivities([valid,end]).at(-1).output_tokens,32);
  assert.equal(groupChatActivities([u,{...valid,is_routing:true},fixed])[1].input_tokens,null);
 });
+
+// @ac foundation:AcceptanceCriterion_1798553558110
+test('a verified intent precedes the action but never overrides execution or displays provider input', () => {
+  assert.equal(label('Waiting for response...', 'llm', null, 'applicationsStatus'), 'Conferindo o andamento das candidaturas');
+  assert.equal(label('search', 'tool', 'Buscando candidaturas recentes', 'applicationsStatus'), 'Buscando candidaturas recentes');
+  assert.equal(label('read_property_page', 'tool', null, 'applicationsStatus'), 'Lendo mais detalhes');
+  assert.equal(label('Waiting for response...', 'llm', null, 'reviewResults'), 'Conferindo os resultados');
+  assert.equal(label('Waiting for response...', 'llm', null, 'reviewError'), 'Conferindo o que houve');
+  for (const untrusted of ['__proto__','constructor','private payload','<think>','email@example.invalid',null,{}]) {
+    assert.equal(label('Waiting for response...', 'llm', 'payload', untrusted), 'Pensando');
+  }
+  assert.equal(label('Preparando retry...', 'prep', null, 'reviewResults'), 'Tentando novamente');
+});

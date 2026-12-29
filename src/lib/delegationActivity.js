@@ -43,7 +43,9 @@ export function activityPresentation(activity, now) {
 	const clock = running && activity?.startedMs && Number.isFinite(elapsed)
 		? formatElapsed(elapsed) : '';
 	return {
-		label: phase === 'tool' ? chatPhaseStatusLabel('', 'tool', activity.caption) : labels[phase] ?? labels.checking,
+		label: phase === 'tool' ? chatPhaseStatusLabel('', 'tool', activity.caption)
+			: phase === 'thinking' ? chatPhaseStatusLabel('', 'llm', null, activity.intent)
+			: labels[phase] ?? labels.checking,
 		phase: !running ? null : phase === 'report' ? 'typing' : phase === 'tool' ? 'tool' : 'thinking',
 		clock,
 		running

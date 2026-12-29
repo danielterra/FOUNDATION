@@ -36,7 +36,18 @@ const actions = new Map([
 
 // @ac foundation:AcceptanceCriterion_1780782291065
 // @ac foundation:AcceptanceCriterion_1780782291101
-export function chatPhaseStatusLabel(status, phase, actionLabel = null) {
+// @ac foundation:AcceptanceCriterion_1798553558110
+// Fixed public purposes, separate from the observed action and its result.
+const purposes = new Map([
+	['applicationsStatus', 'Conferindo o andamento das candidaturas'],
+	['scopeReview', 'Analisando o escopo do projeto'],
+	['report', 'Preparando o relatório'],
+	['reviewResults', 'Conferindo os resultados'],
+	['reviewError', 'Conferindo o que houve'],
+]);
+
+export function chatPhaseStatusLabel(status, phase, actionLabel = null, intent = null) {
+	if (phase === 'llm' && purposes.has(intent)) return purposes.get(intent);
 	if (phase !== 'tool') return phases.get(status) ?? 'Pensando';
 	// Only the allowlisted presentation field is eligible, never tool input or raw reason.
 	if (typeof actionLabel === 'string' && /^[\p{L}][\p{L} \d]{2,55}$/u.test(actionLabel)) return actionLabel;
