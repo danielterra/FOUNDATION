@@ -1,4 +1,5 @@
 use super::{batch, individual, ToolResult};
+pub(crate) mod retry;
 use crate::ai::providers::ToolDefinition;
 use crate::commands::chat::{focus, focus_identity::primary_objective};
 use crate::owl::{get_iri_property, is_instance_of, Connection};
@@ -93,6 +94,13 @@ pub(crate) fn create(
     input: &Value,
     app: Option<&tauri::AppHandle>,
 ) -> ToolResult {
+    transact(conn, conversation, assistant_message, user_message, input, app, false)
+}
+
+fn transact(
+    conn: &mut Connection, conversation: &str, assistant_message: &str, user_message: &str,
+    input: &Value, app: Option<&tauri::AppHandle>, reconcile_only: bool,
+) -> ToolResult {
     let request: Delegation = match serde_json::from_value(input.clone()) {
         Ok(request) => request,
         Err(error) => return failure(format!("Invalid delegation arguments: {error}")),
@@ -178,6 +186,9 @@ pub(crate) fn create(
                     return Err("This request has a prior task with a different Objective selection or origin. Review the existing task before delegating again.".into());
                 }
                 return Ok(json!({"iri":task,"objective_iri":objective,"reused":true}));
+            }
+            if reconcile_only {
+                return Err("No matching verified receipt. Do not dispatch this request again.".into());
             }
             let title: String = expected.lines().next().unwrap_or(expected).chars().take(96).collect();
             let task = asserted_iri(individual::assert_individual_one(

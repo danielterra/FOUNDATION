@@ -467,7 +467,8 @@ pub async fn run_conversation_loop(
             super::build_blackboard_context(executor, conversation_id).await
         };
 
-        let tools = build_conversation_tools_for_scope(&agent_config.tool_scope);
+        let mut tools = build_conversation_tools_for_scope(&agent_config.tool_scope);
+        super::delegation_routing::after_failed_dispatch(&cached_history, &mut system_prompt, &mut tools);
         if let Some(trace) = super::retry_trace::current() {
             trace.mark("prompt_and_tools", preparation_started);
         }
@@ -478,7 +479,7 @@ pub async fn run_conversation_loop(
             temperature: None,
             system: Some(system_prompt),
             blackboard_context,
-            tools: Some(tools),
+            tools: (!tools.is_empty()).then_some(tools),
             supports_web_tools: agent_config.supports_web_tools,
             thinking: if thinking_enabled {
                 Some(crate::ai::ThinkingConfig::Adaptive)

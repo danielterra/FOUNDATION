@@ -43,6 +43,8 @@ pub struct FocusState {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub delegation_requests: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) dispatch_attempts: BTreeMap<String, crate::ai::functions::delegation::retry::Attempt>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub delegation_origins: BTreeMap<String, DelegationOrigin>,
     #[serde(default)]
     pub task_status: BTreeMap<String, String>,
@@ -828,6 +830,7 @@ mod tests {
             last_focus: vec!["B".into()],
             task_origins: BTreeMap::new(),
             delegation_requests: BTreeMap::new(),
+            dispatch_attempts: BTreeMap::new(),
             delegation_origins: BTreeMap::new(),
             task_status: BTreeMap::new(),
             task_receipts: BTreeMap::new(),

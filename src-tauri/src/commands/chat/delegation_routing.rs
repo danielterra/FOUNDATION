@@ -554,7 +554,7 @@ fn is_direct_widget_request(text: &str) -> bool {
         })
 }
 
-pub(super) fn latest_receipt(history: &[AIConversationMessage]) -> Option<String> {
+fn single_dispatch(history: &[AIConversationMessage]) -> Option<(&[ContentBlock], &str)> {
     let [.., sender, result] = history else {
         return None;
     };
@@ -574,36 +574,39 @@ pub(super) fn latest_receipt(history: &[AIConversationMessage]) -> Option<String
     }
     result.content.iter().any(|block| {
         matches!(block, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id)
-    }).then(|| receipt(&result.content, id))
+    }).then_some((&result.content, id))
 }
 
-// @ac foundation:AcceptanceCriterion_1798552801752
-fn target_question(candidates: &serde_json::Value) -> String {
-    let Some(items) = candidates.as_array() else {
-        return "Qual objetivo devo usar para este pedido?".into();
-    };
-    let names = items
-        .iter()
-        .filter_map(|v| v["title"].as_str())
-        .filter(|title| {
-            !title.is_empty()
-                && title.chars().count() <= 64
-                && title
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || " -.,()".contains(c))
-        })
-        .take(3)
-        .map(|s| format!("“{s}”"))
-        .collect::<Vec<_>>();
-    match names.as_slice() {
-        [a, b] if items.len() == 2 && a != b => format!("Qual objetivo devo usar, {a} ou {b}?"),
-        [a, b, c] if items.len() == 3 => format!("Qual objetivo devo usar, {a}, {b} ou {c}?"),
-        [a, b, ..] => format!("Qual objetivo devo usar, {a}, {b} ou outro?"),
-        _ => "Qual objetivo devo usar para este pedido?".into(),
+// @ac foundation:AcceptanceCriterion_1798557666752
+pub(super) fn latest_receipt(history: &[AIConversationMessage]) -> Option<String> {
+    let (blocks, id) = single_dispatch(history)?;
+    receipt(blocks, id)
+}
+
+// Keep the original correlated ToolResult (including clarification candidates)
+// in the provider transcript. Only a confirmed receipt can finish without a model.
+pub(super) fn after_failed_dispatch(
+    history: &[AIConversationMessage], system: &mut String, tools: &mut Vec<crate::ai::providers::ToolDefinition>,
+) {
+    let Some((blocks, id)) = single_dispatch(history) else { return };
+    if receipt(blocks, id).is_some() { return; }
+    let retryable = blocks.iter().any(|b| match b {
+        ContentBlock::ToolResult { tool_use_id, content, is_error: Some(true), .. } if tool_use_id == id =>
+            serde_json::from_str::<ToolResult>(content).ok()
+                .is_some_and(|result| !result.success && result.result.is_some_and(|v| v["recovery"] == "correct_once")),
+        _ => false,
+    });
+    system.push_str("\nDelegation is unconfirmed. Use the actual tool error. Never claim success or bypass it with another write. ");
+    if retryable {
+        tools.retain(|t| matches!(t.name.as_str(), "delegate_task" | "search" | "describe_individual" | "ask_question"));
+        system.push_str("One correction only, if verified. Preserve the request. If unsure ask a short question.");
+    } else {
+        tools.clear();
+        system.push_str("Do not retry. Explain the actual issue briefly in the user's language or ask for missing clarification.");
     }
 }
 
-fn receipt(blocks: &[ContentBlock], call_id: &str) -> String {
+fn receipt(blocks: &[ContentBlock], call_id: &str) -> Option<String> {
     for block in blocks {
         let ContentBlock::ToolResult {
             tool_use_id,
@@ -618,11 +621,6 @@ fn receipt(blocks: &[ContentBlock], call_id: &str) -> String {
             continue;
         }
         if let Ok(result) = serde_json::from_str::<ToolResult>(content) {
-            if !result.success && *is_error == Some(true) {
-                if let Some(value) = result.result.as_ref().filter(|v| v["code"] == "objective_required") {
-                    return target_question(&value["candidates"]);
-                }
-            }
             if result.success && *is_error == Some(false) {
                 if let Some(task) = result
                     .result
@@ -630,13 +628,13 @@ fn receipt(blocks: &[ContentBlock], call_id: &str) -> String {
                     .and_then(|value| value["results"][0]["iri"].as_str())
                     .filter(|iri| !iri.is_empty())
                 {
-                    return format!("Encaminhei a tarefa `{task}` ao especialista. O resultado volta nesta conversa.");
+                    return Some(format!("Encaminhei a tarefa `{task}` ao especialista. O resultado volta nesta conversa."));
                 }
             }
         }
         break;
     }
-    "A ferramenta não confirmou o envio da tarefa ao especialista. Consulte o resultado da chamada para verificar o motivo.".into()
+    None
 }
 
 #[cfg(test)]
@@ -645,7 +643,7 @@ mod tests {
     use crate::eavto::{Object, Triple};
 
     #[test]
-    fn omitted_target_receipt_asks_instead_of_confirming() {
+    fn omitted_target_leaves_clarification_to_the_model() {
         let question = receipt(&[ContentBlock::ToolResult {
             tool_use_id: "ask".into(),
             content: json!({"success":false,"error":"objective missing","result":{
@@ -654,8 +652,7 @@ mod tests {
             is_error: Some(true),
             duration_ms: None,
         }], "ask");
-        assert_eq!(question, "Qual objetivo devo usar, “Publicar versão” ou “Preparar suporte”?");
-        assert!(!target_question(&json!([{"title":"<bad>"},{"title":"Outro"}])).contains("<bad>"));
+        assert!(question.is_none());
     }
 
     const REQUEST: &str = "mudando de assunto… aplica kanban no widget do foundation:Project ao invés destas listas, vai ficar mais claro. Um kanban para cada classe";
@@ -1110,7 +1107,7 @@ mod tests {
             is_error: Some(true),
             duration_ms: None,
         };
-        assert!(receipt(&[rejected], id).contains("não confirmou"));
+        assert!(receipt(&[rejected], id).is_none());
     }
 
     #[test]
@@ -1258,10 +1255,36 @@ mod tests {
         let mut generated = sender.clone();
         generated.model = Some("test:provider".into());
         generated.content.insert(0, ContentBlock::Text { text: "Delegado".into() });
-        assert!(latest_receipt(&[generated, failed.clone()]).unwrap().contains("não confirmou"));
-        assert!(latest_receipt(&[sender, failed])
-            .unwrap()
-            .contains("não confirmou"));
+        // @ac foundation:AcceptanceCriterion_1798557666752
+        assert!(latest_receipt(&[generated, failed.clone()]).is_none());
+        let check = |messages: &[AIConversationMessage]| {
+            let mut system = String::new();
+            let mut tools = vec![crate::ai::functions::delegation::definition()];
+            after_failed_dispatch(messages, &mut system, &mut tools);
+            (system, tools.len())
+        };
+        let mut mixed = sender.clone();
+        mixed.content.push(ContentBlock::ToolUse {
+            id: "lookup".into(), name: "search".into(), input: json!({}), reason: None,
+        });
+        assert_eq!(check(&[mixed,failed.clone()]),(String::new(),1));
+        let mut unrelated = failed.clone();
+        unrelated.content = vec![ContentBlock::Text { text: "new request".into() }];
+        assert_eq!(check(&[sender.clone(),unrelated]),(String::new(),1));
+        let mut recoverable = failed.clone();
+        let mut err = crate::ai::functions::ToolResult {
+            success:false, error:Some("Invalid Objective".into()),
+            result: Some(json!({"recovery":"correct_once"})), concept:None,
+        };
+        recoverable.content = vec![result_block(serde_json::to_string(&err).unwrap(),true)];
+        let (prompt,count) = check(&[sender.clone(),recoverable.clone()]);
+        assert!(count==1 && prompt.contains("One correction"));
+        err.result = Some(json!({"recovery":"stop"}));
+        recoverable.content = vec![result_block(serde_json::to_string(&err).unwrap(),true)];
+        let (prompt,count) = check(&[sender.clone(),recoverable]);
+        assert!(count==0 && prompt.contains("Do not retry"));
+        assert_eq!(check(&[sender.clone(),failed.clone()]).1,0);
+        assert!(latest_receipt(&[sender, failed]).is_none());
     }
     fn people_fixture() -> Connection {
         use crate::eavto::{Object, Triple};
@@ -1466,10 +1489,10 @@ mod tests {
         let mut wrong = input.clone();
         wrong["objective_iri"] = json!("test:unknown");
         let refused = action(&mut conn,&wrong);
-        assert!(!refused.success && ack(&refused).contains("não confirmou"));
+        assert!(!refused.success && ack(&refused).is_none());
         let first = action(&mut conn,input);
         assert!(first.success, "{:?}", first.error);
-        let message = ack(&first);
+        let message = ack(&first).unwrap();
         let task = first.result.unwrap()["results"][0]["iri"].as_str().unwrap().to_owned();
         assert!(message.starts_with("Encaminhei") && message.contains(&task) && !message.contains("reorganizei"));
         let retry = action(&mut conn,input).result.unwrap();

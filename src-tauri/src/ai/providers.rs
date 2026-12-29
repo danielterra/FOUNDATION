@@ -1555,3 +1555,38 @@ mod objective_provider_parity {
         assert_parity_payload(&openrouter);
     }
 }
+
+// @story foundation:UserStory_1798410400966
+// @ac foundation:AcceptanceCriterion_1798557666801
+#[cfg(test)]
+#[test]
+fn dispatch_recovery_keeps_provider_call_id_and_original_error() {
+    use crate::ai::functions::delegation::{fixture, retry::dispatch};
+    use crate::commands::{chat::message_to_api_format, chat_storage::{AIConversationMessage, ContentBlock as Stored}};
+    let mut conn = fixture();
+    for (i, id) in ["call_one", "call_two"].into_iter().enumerate() {
+        let input = serde_json::json!({"agent_iri":"test:widget-designer",
+            "instruction":"Review", "expected_result":"Notes", "objective_iri":format!("test:missing_{i}")});
+        let response = dispatch(&mut conn, "test:conversation", "test:assistant", "test:user", &input, true, true, None);
+        assert!(!response.success);
+        let raw = serde_json::to_string(&response).unwrap();
+        let message = |role:&str,block| message_to_api_format(&AIConversationMessage {
+            iri: format!("test:{role}"), role: role.into(), content: vec![block],
+            timestamp: 0, token_count: None, model: None, stop_reason: None,
+            input_tokens: None, output_tokens: None, tool_result_refs: Vec::new(),
+        });
+        let pair = vec![
+            message("assistant",Stored::ToolUse { id:id.into(),name:"delegate_task".into(),input,reason:Some("Encaminhar revisão".into()) }),
+            message("user",Stored::ToolResult { tool_use_id:id.into(),content:raw.clone(),is_error:Some(true),duration_ms:None }),
+        ];
+        let claude = claude_messages(pair.clone());
+        assert_eq!(claude[0].content[0]["id"],id);
+        assert_eq!(claude[1].content[0]["tool_use_id"],id);
+        assert_eq!(claude[1].content[0]["content"],raw);
+        let router = build_openai_messages(None,None,pair);
+        assert_eq!(router[0]["tool_calls"][0]["id"],id);
+        assert_eq!(router[1]["tool_call_id"],id);
+        assert_eq!(router[1]["content"],raw);
+        assert!(raw.contains("wrong type") && raw.contains(if i==0 {"correct_once"} else {"stop"}));
+    }
+}

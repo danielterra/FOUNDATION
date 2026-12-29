@@ -150,6 +150,7 @@ pub(super) async fn execute_tools_from_message(
     // This can happen when the recovery path re-executes tools that already ran.
     // Single JOIN query per tool_use_id avoids loading all conversation messages (N+1).
     let conv_id_check = conversation_id.to_string();
+    let single = tool_use_ids.len() == 1;
     let ids_to_check = tool_use_ids;
     let existing_iri = executor
         .read(move |conn| {
@@ -218,7 +219,7 @@ pub(super) async fn execute_tools_from_message(
                 }
                 continue; // a valid question is answered via UI
             }
-            if reason.is_none() {
+            if reason.is_none() && name != "delegate_task" {
                 let err_msg = "Missing required 'reason' field. Every tool call MUST include a 'reason' field with a ≤6 word PT-BR description of your intent. Retry the same tool call but include the 'reason' field this time.";
                 log_backend(
                     "warn",
@@ -247,7 +248,7 @@ pub(super) async fn execute_tools_from_message(
                 &format!("[ENGINE] tool '{}' started (id={})", name, id),
             );
             let (content, is_error) = if name == "delegate_task" {
-                execute_delegation(executor, app, conversation_id, &assistant_message.iri, user_message_iri, input).await
+                execute_delegation(executor, app, conversation_id, &assistant_message.iri, user_message_iri, input, single, reason.is_some()).await
             } else {
                 execute_tool(executor, app, conversation_id, name, input,
                     scope.chat_allows("describe_individual") && scope.catalog_allows("describe_individual")).await
@@ -369,6 +370,8 @@ async fn execute_delegation(
     assistant_message: &str,
     user_message: Option<&str>,
     input: &serde_json::Value,
+    single: bool,
+    has_reason: bool,
 ) -> (String, bool) {
     let Some(user_message) = user_message else {
         return ("Delegation requires an originating user message.".into(), true);
@@ -376,8 +379,8 @@ async fn execute_delegation(
     let (conversation, assistant_message, user_message, input, app) =
         (conversation.to_owned(), assistant_message.to_owned(), user_message.to_owned(), input.clone(), app.clone());
     match executor.write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
-        let result = crate::ai::functions::delegation::create(
-            conn, &conversation, &assistant_message, &user_message, &input, Some(&app),
+        let result = crate::ai::functions::delegation::retry::dispatch(
+            conn, &conversation, &assistant_message, &user_message, &input, single, has_reason, Some(&app),
         );
         serde_json::to_string(&result).map_err(|error| error.to_string())
     }).await {

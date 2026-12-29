@@ -782,16 +782,16 @@ mod tests {
                         duration_ms: None,
                     },
                 ),
-            ])
-            .unwrap();
+            ]);
             if !valid {
-                assert!(receipt.contains("não confirmou") && !receipt.contains("Encaminhei"));
+                assert!(receipt.is_none());
                 assert!(focus::load(&conn, conversation)
                     .unwrap()
                     .task_origins
                     .is_empty());
                 continue;
             }
+            let receipt = receipt.unwrap();
             let result = result.result.unwrap();
             let task = result["results"][0]["iri"].as_str().unwrap();
             assert!(
