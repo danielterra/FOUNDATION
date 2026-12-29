@@ -127,7 +127,11 @@ impl OpenAIResponsesProvider {
         }
     }
 
-    fn request_body(&self, request: &GenerateRequest) -> Result<Value, String> {
+    pub(super) fn tokenizer(&self) -> Option<&'static tiktoken_rs::CoreBPE> {
+        tiktoken_rs::bpe_for_model(&self.model).ok()
+    }
+
+    pub(super) fn request_body(&self, request: &GenerateRequest) -> Result<Value, String> {
         let mut instructions = Vec::new();
         if let Some(system) = &request.system {
             instructions.push(system.clone());

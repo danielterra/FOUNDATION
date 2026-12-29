@@ -334,7 +334,7 @@ async fn step(app: &AppHandle, conv: &str) -> Result<Step, String> {
     let mut metadata = None;
     let mut text = None;
     let mut measuring = None;
-    if let Some(request) = job.request() {
+    if let Some(mut request) = job.request() {
         let mut cancel = turns.begin(conv);
         if let Some(event) = turns.activity(conv, "llm", "Pensando", None, Some("thinking")) {
             app.emit("ai-status", event).ok();
@@ -350,6 +350,7 @@ async fn step(app: &AppHandle, conv: &str) -> Result<Step, String> {
                 return Err::<_, String>("Unverified agent".into());
             }
             let provider = engine::chat_provider(app, &ex, &cfg).await?;
+            crate::ai::context_budget::admit(&provider, &mut request, cfg.budget, false)?;
             let reply = provider.generate(request).await?;
             Ok((cfg.model_identifier, reply))
         };

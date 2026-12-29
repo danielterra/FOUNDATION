@@ -33,6 +33,7 @@ const DEFAULT_TEMPERATURE: f32 = 0.3;
 const DEFAULT_MAX_ITERATIONS: usize = 100;
 
 pub struct ToolLoopConfig {
+    pub(crate) budget: crate::ai::context_budget::Budget,
     pub(crate) procedure: super::procedures::Advice,
     pub system: Option<String>,
     pub tools: Vec<ToolDefinition>,
@@ -75,15 +76,10 @@ pub struct ToolLoopConfig {
 
 // @ac foundation:AcceptanceCriterion_1798510956797
 fn compaction_budget(config: &ToolLoopConfig) -> u32 {
-    if config.task_prompt_after_compaction.is_some() {
-        // The final answer reserve is not the size of the task input window.
-        config.context_window.saturating_sub(config.max_tokens).max(1)
-    } else {
-        config.max_tokens
-    }
+    // Already resolved at entry. Only a shared capacity pays the output reserve.
+    config.context_window
 }
 
-// @ac foundation:AcceptanceCriterion_1780782291910
 fn compaction_ratio(input_tokens: u32, max_tokens: u32) -> Option<f32> {
     (max_tokens > 0).then(|| input_tokens as f32 / max_tokens as f32)
 }
@@ -104,6 +100,7 @@ impl Default for ToolLoopConfig {
     fn default() -> Self {
         Self {
             procedure: Default::default(),
+            budget: Default::default(),
             system: None,
             tools: Vec::new(),
             max_iterations: DEFAULT_MAX_ITERATIONS,
@@ -201,8 +198,12 @@ pub async fn run_tool_loop(
     app: Option<&tauri::AppHandle>,
     provider: &AiProvider,
     initial_messages: Vec<ChatMessage>,
-    config: ToolLoopConfig,
+    mut config: ToolLoopConfig,
 ) -> Result<ToolLoopOutput> {
+    let (mut budget, reserve) = config.budget.for_provider(provider, config.max_tokens)?;
+    budget.preference = budget.preference.or(Some(config.context_window as usize));
+    config.max_tokens = reserve;
+    config.context_window = budget.input(reserve)?.0.min(u32::MAX as usize) as u32;
     let mut messages = initial_messages;
     let mut last_text = String::new();
     let mut completion: Option<CompletionResult> = None;
@@ -260,7 +261,8 @@ pub async fn run_tool_loop(
             ((compaction_budget(&config) as f32 * config.compaction_threshold) as usize)
                 .saturating_add(config.max_tokens as usize)
         } else { config.context_window as usize };
-        config.procedure.apply(&mut request, watermark.min(config.context_window as usize));
+        config.procedure.apply(&mut request, watermark);
+        crate::ai::context_budget::admit(provider, &mut request, budget, false)?;
         let response = call_with_empty_retry(provider, request, iteration, &config).await?;
         if let Some((before, after)) = take_compaction_usage(
             &mut pending_compaction_before,
@@ -285,14 +287,14 @@ pub async fn run_tool_loop(
 
         if config.compaction_threshold > 0.0 {
             let input_tokens = response.usage.as_ref().map(|u| u.input_tokens).unwrap_or(0);
-            let budget = compaction_budget(&config);
-            let ratio = compaction_ratio(input_tokens, budget).unwrap_or(0.0);
+            let input_budget = compaction_budget(&config);
+            let ratio = compaction_ratio(input_tokens, input_budget).unwrap_or(0.0);
             if ratio >= config.compaction_threshold && messages.len() > 2 {
                 crate::commands::log_backend(
                     "info",
                     &format!(
                         "[TASK COMPACTION] input_tokens={} budget={} ratio={:.2} — compacting {} messages",
-                        input_tokens, budget,
+                        input_tokens, input_budget,
                         ratio,
                         messages.len()
                     ),
@@ -303,6 +305,7 @@ pub async fn run_tool_loop(
                     config.system.as_deref(),
                     config.max_tokens,
                     config.task_prompt_after_compaction.as_deref(),
+                    budget,
                 )
                 .await
                 {
@@ -566,7 +569,7 @@ pub async fn run_tool_loop(
         }
 
         if completion.is_none() {
-            let tool_result_msg = ChatMessage {
+            let mut tool_result_msg = ChatMessage {
                 tool_result_refs: Vec::new(),
                 is_context_summary: false,
                 is_context_continuation: false,
@@ -574,7 +577,12 @@ pub async fn run_tool_loop(
                 content: MessageContent::ContentBlocks(result_blocks),
             };
             if let Some(ref p) = config.persist_to {
-                persist_message(executor, &p.conv_iri, &tool_result_msg, None).await;
+                let saved = compact_multimodal_tool_results(&tool_result_msg.content);
+                let blocks = super::agent_task::to_storage_blocks(&saved);
+                let (_, refs) = crate::commands::chat_storage::create_message_with_result_refs(
+                    executor, &p.conv_iri, "user", blocks,
+                ).await?;
+                tool_result_msg.tool_result_refs = refs;
             }
             messages.push(tool_result_msg);
         }
@@ -930,6 +938,7 @@ async fn compact_messages(
     system: Option<&str>,
     max_tokens: u32,
     task_prompt: Option<&str>,
+    budget: crate::ai::context_budget::Budget,
 ) -> Option<Vec<ChatMessage>> {
     let history = compaction_history(messages);
 
@@ -940,7 +949,7 @@ async fn compact_messages(
         history
     );
 
-    let req = GenerateRequest {
+    let mut req = GenerateRequest {
         messages: vec![ChatMessage {
             tool_result_refs: Vec::new(),
             is_context_summary: false,
@@ -958,6 +967,7 @@ async fn compact_messages(
         tool_choice: None,
     };
 
+    crate::ai::context_budget::admit(provider, &mut req, budget, false).ok()?;
     let response = provider.generate(req).await.ok()?;
     let summary = response.content;
     if summary.is_empty() {
@@ -1683,13 +1693,13 @@ mod compaction_policy_tests {
     }
 
     #[test]
-    fn coordination_task_reserves_output_without_shrinking_unrelated_loops() {
+    fn compaction_uses_resolved_input_for_all_loops() {
         let mut cfg = super::ToolLoopConfig { context_window: 32768, max_tokens: 4096, ..Default::default() };
-        assert_eq!(super::compaction_budget(&cfg), 4096);
+        assert_eq!(super::compaction_budget(&cfg), 32768);
         cfg.task_prompt_after_compaction = Some("A".into());
-        assert_eq!(super::compaction_budget(&cfg), 28672);
+        assert_eq!(super::compaction_budget(&cfg), 32768);
         cfg.context_window = 12_000;
-        assert_eq!(super::compaction_budget(&cfg), 7904);
+        assert_eq!(super::compaction_budget(&cfg), 12000);
     }
 
     #[test]

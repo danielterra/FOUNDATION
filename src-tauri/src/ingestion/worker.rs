@@ -1352,6 +1352,7 @@ fn ingestion_tool_loop_config(
                 source_items.join("\0")
             )
         }),
+        budget: config.budget,
         context_window: config.max_input_tokens.min(u32::MAX as usize) as u32,
         persist_to: Some(PersistConfig {
             conv_iri: conv_iri.to_string(),
@@ -3329,6 +3330,7 @@ mod tests {
                 model_identifier: "fixture".into(),
                 system_prompt: "Fixture".into(),
                 max_input_tokens: 32000,
+                budget: Default::default(),
             };
             let worker_executor = executor.clone();
             let mut worker = tokio::spawn(async move {

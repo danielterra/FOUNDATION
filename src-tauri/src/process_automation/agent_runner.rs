@@ -16,6 +16,7 @@ pub struct AgentConfig {
     pub model_identifier: String,
     pub system_prompt: String,
     pub max_input_tokens: usize,
+    pub(crate) budget: crate::ai::context_budget::Budget,
 }
 
 /// Resolves a fully configured AiProvider for the given agent IRI,
@@ -99,6 +100,7 @@ async fn resolve_agent_config_inner(
         timeout_secs,
         system_prompt,
         max_input_tokens,
+        budget,
         tool_scope,
     ) = executor
         .read(move |conn| {
@@ -159,35 +161,19 @@ async fn resolve_agent_config_inner(
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| format!("Model {} has no modelIdentifier", model_iri))?;
 
-            let model = Individual::get(conn, &model_iri)
-                .map_err(|error| format!("Failed to read model context limit: {error}"))?
-                .ok_or_else(|| format!("Model {} not found", model_iri))?;
             let agent = Individual::get(conn, &agent_iri)
                 .map_err(|error| format!("Failed to read agent context preference: {error}"))?
                 .ok_or_else(|| format!("Agent {} not found", agent_iri))?;
-            let max_input_tokens = agent
-                .properties
-                .iter()
+            let preference = agent.properties.iter()
                 .find(|(property, _)| property == "foundation:maxInputTokensPreference")
                 .and_then(|(_, value)| match value {
                     crate::owl::Object::Integer(value) => usize::try_from(*value).ok(),
-                    crate::owl::Object::Literal { value, .. } => value.parse::<usize>().ok(),
+                    crate::owl::Object::Literal { value, .. } => value.parse().ok(),
                     _ => None,
-                })
-                .or_else(|| {
-                    model
-                        .properties
-                        .iter()
-                        .find(|(property, _)| property == "foundation:maxInputTokens")
-                        .and_then(|(_, value)| match value {
-                            crate::owl::Object::Integer(value) => usize::try_from(*value).ok(),
-                            crate::owl::Object::Literal { value, .. } => {
-                                value.parse::<usize>().ok()
-                            }
-                            _ => None,
-                        })
-                })
-                .unwrap_or(180_000);
+                }).filter(|&n| n > 0);
+            let limits = crate::ai::context_budget::profile::profile(conn, &service_iri, &model_iri)?.effective();
+            let budget = crate::ai::context_budget::Budget { limits, preference };
+            let max_input_tokens = preference.into_iter().chain(limits.input.map(|n|n as usize)).min().unwrap_or(180_000);
 
             let fallback_models: Vec<String> =
                 get_literal_property(conn, &service_iri, "foundation:fallbackModelIdentifiers")
@@ -229,6 +215,7 @@ async fn resolve_agent_config_inner(
                 timeout_secs,
                 system_prompt,
                 max_input_tokens,
+                budget,
                 tool_scope,
             ))
         })
@@ -243,6 +230,7 @@ async fn resolve_agent_config_inner(
             model_identifier,
             system_prompt,
             max_input_tokens,
+            budget,
         });
     }
     if authentication_mode == "chatgpt_plan" {
@@ -270,6 +258,7 @@ async fn resolve_agent_config_inner(
         model_identifier,
         system_prompt,
         max_input_tokens,
+        budget,
     })
 }
 

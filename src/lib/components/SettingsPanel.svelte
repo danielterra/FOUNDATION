@@ -11,6 +11,7 @@
 	import * as Select from '#lib/components/ui/select';
 	import * as Tooltip from '#lib/components/ui/tooltip';
 	import OpenRouterModelSelector from '#lib/components/OpenRouterModelSelector.svelte';
+	import ModelContextLimits from './ModelContextLimits.svelte';
 	import ChatGPTSubscriptionSettings from '#lib/components/ChatGPTSubscriptionSettings.svelte';
 	import { aiServiceDisplayName } from '#lib/utils/aiServiceDisplayName';
 	import openRouterLogo from '#lib/assets/providers/openrouter.svg';
@@ -1501,6 +1502,11 @@
 							{/if}
 
 						</div>
+						{#if selectedServiceIri && loadedModelIri && !savedOpenAiModelUnavailable}
+							{#key JSON.stringify([selectedServiceIri, loadedModelIri, loadedBaseUrl, loadedFallbackModelIds])}
+								<ModelContextLimits serviceIri={selectedServiceIri} modelIri={loadedModelIri} />
+							{/key}
+						{/if}
 					</section>
 					{/if}
 				{:else}

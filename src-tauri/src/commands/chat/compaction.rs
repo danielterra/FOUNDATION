@@ -10,7 +10,7 @@ use crate::commands::chat_storage::{
 use crate::owl::DbExecutor;
 use tauri::Emitter;
 
-const COMPACTION_THRESHOLD: f64 = 0.80;
+const COMPACTION_THRESHOLD: f64 = crate::ai::context_budget::WATERMARK;
 
 /// Track background work independently from interactive status.
 struct ActiveCompaction {
@@ -155,6 +155,7 @@ pub fn schedule_compaction(
 
 /// Minimal config snapshot passed to the background task — avoids holding AgentConfig across await.
 pub struct CompactionConfig {
+    budget: crate::ai::context_budget::Budget,
     pub max_tokens: usize,
     pub is_local: bool,
     pub api_key: String,
@@ -166,9 +167,10 @@ pub struct CompactionConfig {
 }
 
 impl CompactionConfig {
-    pub fn from_agent_config(cfg: &AgentConfig) -> Self {
+    pub fn from_agent_config(cfg: &AgentConfig, input_target: usize) -> Self {
         Self {
-            max_tokens: cfg.max_tokens,
+            budget: cfg.budget,
+            max_tokens: input_target,
             is_local: cfg.is_local,
             api_key: cfg.api_key.clone(),
             base_url: cfg.base_url.clone(),
@@ -212,7 +214,7 @@ async fn run_compaction(
     );
 
     let provider = build_provider(&cfg, &executor, &app).await?;
-    let request = GenerateRequest {
+    let mut request = GenerateRequest {
         messages: vec![ChatMessage::text("user", &prompt)],
         max_tokens: Some(2048),
         temperature: Some(0.3),
@@ -224,6 +226,7 @@ async fn run_compaction(
         tool_choice: None,
     };
 
+    crate::ai::context_budget::admit(&provider, &mut request, cfg.budget, false)?;
     let response = provider.generate(request).await?;
     let summary_text = response.content.trim().to_string();
 

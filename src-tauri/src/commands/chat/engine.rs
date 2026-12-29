@@ -106,6 +106,9 @@ pub async fn run_conversation_loop(
     let mut cancel_rx = cancel_rx.unwrap_or_else(|| cancellation.begin(conversation_id));
 
     let provider = chat_provider(app, executor, agent_config).await?;
+    let (budget, reserve) = agent_config.budget.for_provider(&provider, agent_config.max_output_tokens)?;
+    let (input_target, _) = budget.input(reserve)?;
+    let mut last_preflight = 0;
 
     let mut memory = super::subconscious::TurnMemory::default();
     let mut procedure = None;
@@ -156,7 +159,7 @@ pub async fn run_conversation_loop(
     let history_start = std::time::Instant::now();
     // Keep per-message identity for receipt, epoch and quarantine checks on every provider.
     let (mut cached_history, mut cached_tokens) = load_conversation_history_preserving_turns(
-        executor, conversation_id, agent_config.max_tokens,
+        executor, conversation_id, input_target,
     ).await?;
     let (human_conversation, coordinator) = executor.read({
         let conversation = conversation_id.to_owned();
@@ -470,7 +473,7 @@ pub async fn run_conversation_loop(
 
         let mut request = crate::ai::GenerateRequest {
             messages: api_messages,
-            max_tokens: Some(agent_config.max_output_tokens),
+            max_tokens: Some(reserve),
             temperature: None,
             system: Some(system_prompt),
             blackboard_context,
@@ -484,11 +487,11 @@ pub async fn run_conversation_loop(
             tool_choice: None,
         };
         if scoped || human_conversation {
-            crate::ai::objective_context::prepare_conversation(
+            crate::ai::objective_context::attach_index(
                 &mut request, &selected_focus, &focus_state.context_index(&selected_focus, &personal),
                 &agent_config.agent_iri, &format!("{conversation_id}:{}", focus_state.history_through_tx),
-                agent_config.max_tokens, &work, prior_dispatch,
-            )?;
+                &work, prior_dispatch,
+            );
         }
 
         // @ac foundation:AcceptanceCriterion_1798553945480
@@ -512,7 +515,7 @@ pub async fn run_conversation_loop(
                     procedure = Some((message.iri.clone(), hint));
                 }
                 if let Some((id, hint)) = &procedure {
-                    if id == &message.iri { hint.apply(&mut request, agent_config.max_tokens); }
+                    if id == &message.iri { hint.apply(&mut request, input_target.saturating_add(reserve as usize)); }
                 }
             }
         }
@@ -547,6 +550,17 @@ pub async fn run_conversation_loop(
             .filter(|_| is_first_iteration && loop_count == 1)
             .and_then(|ctx| ctx.routed_delegation.as_ref());
         let deterministic = routed_delegation.is_some();
+        if !deterministic {
+            // The same path handles normal sends, post-tool rounds and recovery.
+            match crate::ai::context_budget::admit(&provider, &mut request, budget, true) {
+                Ok(report) => last_preflight = report.before,
+                Err(error) => {
+                    loop_error = Some(error);
+                    termination_reason = "context_budget";
+                    break 'main;
+                }
+            }
+        }
         let api_result = if let Some((call, _)) = routed_delegation {
             let response = GenerateResponse {
                 content: String::new(),
@@ -860,7 +874,7 @@ pub async fn run_conversation_loop(
                 execute_tools_from_message(executor, app, cancellation, conversation_id, &assistant_msg,
                     routed_delegation.map(|(_, origin)| origin.as_str())
                         .or_else(|| super::tool_execution::initiating_user_message(&cached_history)),
-                    agent_config.is_local, &agent_config.tool_scope).await?;
+                    agent_config.tool_scope.chat_allows("read_property_page"), &agent_config.tool_scope).await?;
 
             if scoped && !tool_result_msg.content.is_empty() {
                 super::focus::link_message(executor, conversation_id, &tool_result_msg_iri, &selected_focus, false, None).await?;
@@ -923,8 +937,8 @@ pub async fn run_conversation_loop(
             executor.clone(),
             app.clone(),
             conversation_id.to_string(),
-            super::compaction::CompactionConfig::from_agent_config(agent_config),
-            cached_tokens,
+            super::compaction::CompactionConfig::from_agent_config(agent_config, input_target),
+            last_preflight.max(cached_tokens),
         );
     }
     match loop_error {

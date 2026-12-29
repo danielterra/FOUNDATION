@@ -1056,21 +1056,13 @@ pub async fn ai__ensure_openrouter_model(
                     &model_iri,
                     "foundation:modelIdentifier",
                     Object::Literal {
-                        value: model_id,
+                        value: model_id.clone(),
                         datatype: Some("xsd:string".to_string()),
                         language: None,
                     },
                 ),
-                Triple::new(&model_iri, "foundation:offeredBy", Object::Iri(service_iri)),
+                Triple::new(&model_iri, "foundation:offeredBy", Object::Iri(service_iri.clone())),
             ];
-            if let Some(context_length) = context_length {
-                props.push(Triple::new(
-                    &model_iri,
-                    "foundation:maxInputTokens",
-                    Object::Integer(context_length),
-                ));
-            }
-
             // estimate_call_cost reads price per million tokens, so convert from OR's per-token values
             if let Some(input_price_per_million) = input_price_per_million {
                 props.push(Triple::new(
@@ -1101,6 +1093,12 @@ pub async fn ai__ensure_openrouter_model(
             crate::owl::assert_raw_triples(conn, &props, "ai")
                 .map_err(|e| format!("Failed to persist model properties: {}", e))?;
 
+            if let Some(total) = context_length.filter(|&n| n > 0) {
+                crate::ai::context_budget::profile::record_catalog_window(
+                    conn, &service_iri, &model_iri, &model_id,
+                    u32::try_from(total).map_err(|_| "Invalid catalog context length")?,
+                )?;
+            }
             Ok(model_iri)
         })
         .await
@@ -1927,4 +1925,29 @@ pub async fn ai__chatgpt_list_models(
 #[tauri::command]
 pub async fn ai__chatgpt_disconnect(executor: State<'_, DbExecutor>) -> Result<(), String> {
     crate::ai::chatgpt_auth::disconnect(executor.inner()).await
+}
+
+// @solution foundation:Solution_1798564647382
+#[tauri::command]
+#[allow(non_snake_case)]
+pub(crate) async fn ai__context_limits(
+    service_iri: String, model_iri: String, executor: State<'_, DbExecutor>,
+) -> Result<crate::ai::context_budget::profile::Profile, String> {
+    executor.read(move |conn| {
+        super::validate_setup_ai_model(conn, &model_iri, &service_iri)?;
+        crate::ai::context_budget::profile::profile(conn, &service_iri, &model_iri)
+    }).await
+}
+
+#[tauri::command]
+#[allow(non_snake_case)]
+pub(crate) async fn ai__save_context_limits(
+    service_iri: String, model_iri: String, route: String,
+    limits: crate::ai::context_budget::profile::Limits, executor: State<'_, DbExecutor>,
+) -> Result<crate::ai::context_budget::profile::Profile, String> {
+    let saved = executor.write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
+        let settings = crate::ai::context_budget::profile::save(conn, &service_iri, &model_iri, &route, limits)?;
+        serde_json::to_string(&settings).map_err(|e| e.to_string())
+    }).await?;
+    serde_json::from_str(&saved).map_err(|e| e.to_string())
 }

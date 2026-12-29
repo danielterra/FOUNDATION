@@ -957,7 +957,7 @@ mod tests {
         s.quarantined_messages.insert("unresolved".into());
         let mut history = vec![
             msg("unresolved", "user", "isolated"),
-            msg("old", "user", &"different subject ".repeat(2000)),
+            msg("old", "user", &"different subject ".repeat(8000)),
             msg("prior", "user", "Review synthetic duplicates"),
             msg("question", "assistant", "Retry the evaluation?"),
             msg("confirmation", "user", "Ok!"),
@@ -983,9 +983,10 @@ mod tests {
         ).unwrap();
         let input = crate::ai::objective_context::estimate(&req);
         assert!(input > crate::ai::objective_context::INPUT_TARGET && input + 2048 <= limit);
-        assert_eq!(req.messages.len(), 3);
-        assert!(req.messages[2].is_context_continuation);
-        assert!(req.messages[0].tool_result_refs.iter().any(|(_, s)| !s.is_empty()));
+        assert_eq!(req.messages.len(), 4);
+        assert!(req.messages[0].is_context_summary);
+        assert!(req.messages[3].is_context_continuation);
+        assert!(req.messages[1].tool_result_refs.iter().any(|(_, s)| !s.is_empty()));
         assert_eq!(req.max_tokens, Some(2048));
 
         s.links.insert("prior".into(), vec!["elsewhere".into()]);

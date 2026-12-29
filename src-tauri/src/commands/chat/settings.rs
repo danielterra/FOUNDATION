@@ -1,6 +1,5 @@
 use crate::owl::{Connection, DbExecutor, Individual, Object};
 
-const DEFAULT_MAX_INPUT_TOKENS: usize = 30000;
 const DEFAULT_TIMEOUT_SECS: u64 = 900;
 
 pub struct AgentConfig {
@@ -15,6 +14,7 @@ pub struct AgentConfig {
     pub model_identifier: String,
     pub base_system_prompt: String,
     pub system_prompt: String,
+    pub(crate) budget: crate::ai::context_budget::Budget,
     pub max_tokens: usize,
     pub max_output_tokens: u32,
     pub supports_web_tools: bool,
@@ -117,7 +117,7 @@ pub fn load_agent_config(
 
     let max_output_tokens = agent_value("foundation:maxOutputTokens")?.and_then(|v| {
         if let Object::Integer(n) = v {
-            Some(n as u32)
+            u32::try_from(n).ok().filter(|&n| n > 0)
         } else {
             None
         }
@@ -126,26 +126,21 @@ pub fn load_agent_config(
     if !Individual::exists(conn, &model_iri).map_err(|e| format!("Failed to get model: {}", e))? {
         return Err(format!("Model {} not found", model_iri));
     }
-    let model_value = |property| {
-        Individual::first_property_value_as_of(conn, &model_iri, property, snapshot_tx)
-            .map_err(|e| format!("Failed to read model property {property}: {e}"))
-    };
-
-    let preferred_tokens =
-        agent_value("foundation:maxInputTokensPreference")?.and_then(|v| match v {
-            Object::Integer(n) => Some(n as usize),
-            Object::Literal { value, .. } => value.parse::<usize>().ok(),
-            _ => None,
-        });
-    let model_tokens = model_value("foundation:maxInputTokens")?.and_then(|v| match v {
-        Object::Integer(n) => Some(n as usize),
+    let preference = agent_value("foundation:maxInputTokensPreference")?.and_then(|v| match v {
+        Object::Integer(n) => usize::try_from(n).ok(),
+        Object::Literal { value, .. } => value.parse().ok(),
         _ => None,
+    }).filter(|&n| n > 0);
+    let limits = crate::ai::context_budget::profile::profile(conn, &service_iri, &model_iri)?.effective();
+    let budget = crate::ai::context_budget::Budget { limits, preference };
+    let max_output_tokens = max_output_tokens.unwrap_or_else(|| {
+        let default = crate::commands::chat::MAX_OUTPUT_TOKENS;
+        default.min(limits.output.unwrap_or(default))
     });
-    let max_tokens = match (preferred_tokens, model_tokens) {
-        (Some(preference), Some(capacity)) => preference.min(capacity),
-        (Some(value), None) | (None, Some(value)) => value,
-        _ => DEFAULT_MAX_INPUT_TOKENS,
-    };
+    let max_output_tokens = if is_local {
+        max_output_tokens.min(crate::ai::local::LOCAL_MAX_OUTPUT_TOKENS)
+    } else { max_output_tokens };
+    let (max_tokens, _) = budget.input(max_output_tokens)?;
 
     let supports_web_tools = crate::owl::entity_predicate_values_as_of(
         conn,
@@ -201,7 +196,8 @@ pub fn load_agent_config(
         base_system_prompt,
         system_prompt,
         max_tokens,
-        max_output_tokens: max_output_tokens.unwrap_or(crate::commands::chat::MAX_OUTPUT_TOKENS),
+        max_output_tokens,
+        budget,
         supports_web_tools,
         timeout_secs,
     })

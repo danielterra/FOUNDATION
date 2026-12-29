@@ -437,6 +437,7 @@ async fn measured_chat_path(db: crate::owl::Connection, cases: &[(String, Vec<St
         model_identifier: "fixture".into(),
         base_system_prompt: String::new(),
         system_prompt: String::new(),
+        budget: Default::default(),
         max_tokens: 32000,
         max_output_tokens: 64,
         supports_web_tools: false,

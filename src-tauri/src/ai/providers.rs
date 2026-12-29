@@ -240,14 +240,7 @@ fn add_cache_breakpoint(message: &mut ClaudeMessage) {
 
 impl ClaudeProvider {
     /// Stream a request via SSE, emitting Tauri events for each delta.
-    pub async fn generate_stream(
-        &self,
-        request: GenerateRequest,
-        app: &tauri::AppHandle,
-        conversation_id: &str,
-    ) -> Result<GenerateResponse, String> {
-        use tauri::Emitter;
-
+    pub(super) fn stream_body(&self, request: crate::ai::GenerateRequest) -> Result<serde_json::Value, String> {
         let mut messages = claude_messages(request.messages);
 
         // System prompt + tools use 2 of the 4 available cache slots, leaving 2 for messages.
@@ -337,10 +330,22 @@ impl ClaudeProvider {
         .map_err(|e| format!("Failed to serialize request: {}", e))?;
 
         claude_request["stream"] = serde_json::Value::Bool(true);
+        Ok(claude_request)
+    }
 
+    pub async fn generate_stream(
+        &self,
+        request: GenerateRequest,
+        app: &tauri::AppHandle,
+        conversation_id: &str,
+    ) -> Result<GenerateResponse, String> {
+        use tauri::Emitter;
+
+        let web = request.supports_web_tools;
+        let claude_request = self.stream_body(request)?;
         crate::commands::log_backend("info", "[CLAUDE API] Sending streaming request...");
 
-        let beta_header = if request.supports_web_tools {
+        let beta_header = if web {
             "prompt-caching-2024-07-31,code-execution-web-tools-2026-02-09"
         } else {
             "prompt-caching-2024-07-31"
@@ -587,7 +592,7 @@ impl ClaudeProvider {
     }
 
     /// Non-streaming request for integration tests and simple single-turn use cases.
-    pub async fn generate(&self, request: GenerateRequest) -> Result<GenerateResponse, String> {
+    pub(super) fn completion_body(&self, request: crate::ai::GenerateRequest) -> Result<serde_json::Value, String> {
         let messages = claude_messages(request.messages);
 
         let model = self
@@ -620,7 +625,11 @@ impl ClaudeProvider {
                 .map(|tc| serde_json::to_value(tc).unwrap_or_default()),
         })
         .map_err(|e| format!("Failed to serialize request: {}", e))?;
+        Ok(claude_request)
+    }
 
+    pub async fn generate(&self, request: GenerateRequest) -> Result<GenerateResponse, String> {
+        let claude_request = self.completion_body(request)?;
         let http_response = self
             .client
             .post("https://api.anthropic.com/v1/messages")
@@ -911,14 +920,7 @@ impl OpenRouterProvider {
     // @ac foundation:AcceptanceCriterion_1780781585314
     // @story foundation:UserStory_1780683854083
     // @ac foundation:AcceptanceCriterion_1780782616832
-    pub async fn generate_stream(
-        &self,
-        request: crate::ai::GenerateRequest,
-        app: &tauri::AppHandle,
-        conversation_id: &str,
-    ) -> Result<crate::ai::GenerateResponse, String> {
-        use tauri::Emitter;
-
+    pub(super) fn stream_body(&self, request: crate::ai::GenerateRequest) -> Result<serde_json::Value, String> {
         let model = self.model_identifier.clone().ok_or_else(|| {
             "No AI model configured. Please configure a model in Settings.".to_string()
         })?;
@@ -962,13 +964,20 @@ impl OpenRouterProvider {
             body["tool_choice"] = tool_choice.unwrap_or(serde_json::json!("auto"));
         }
         inject_openrouter_web_tools(&mut body, &self.base_url);
+        Ok(body)
+    }
 
+    pub async fn generate_stream(
+        &self,
+        request: crate::ai::GenerateRequest,
+        app: &tauri::AppHandle,
+        conversation_id: &str,
+    ) -> Result<crate::ai::GenerateResponse, String> {
+        use tauri::Emitter;
+
+        let body = self.stream_body(request)?;
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         crate::commands::log_backend("info", "[OPENROUTER API] Sending streaming request...");
-        crate::commands::log_backend(
-            "debug",
-            &format!("[OPENROUTER API] Request body (streaming): {}", body),
-        );
 
         let http_response = self
             .client
@@ -1248,10 +1257,7 @@ impl OpenRouterProvider {
     // @ac foundation:AcceptanceCriterion_1780781585161
     // @story foundation:UserStory_1780683854083
     // @ac foundation:AcceptanceCriterion_1780782616832
-    pub async fn generate(
-        &self,
-        request: crate::ai::GenerateRequest,
-    ) -> Result<crate::ai::GenerateResponse, String> {
+    pub(super) fn completion_body(&self, request: crate::ai::GenerateRequest) -> Result<serde_json::Value, String> {
         let model = self
             .model_identifier
             .clone()
@@ -1286,15 +1292,18 @@ impl OpenRouterProvider {
             body["tool_choice"] = tool_choice.unwrap_or(serde_json::json!("auto"));
         }
         inject_openrouter_web_tools(&mut body, &self.base_url);
+        Ok(body)
+    }
 
+    pub async fn generate(
+        &self,
+        request: crate::ai::GenerateRequest,
+    ) -> Result<crate::ai::GenerateResponse, String> {
+        let body = self.completion_body(request)?;
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         crate::commands::log_backend(
             "info",
-            &format!("[OPENROUTER API] Sending request... model={}", model),
-        );
-        crate::commands::log_backend(
-            "debug",
-            &format!("[OPENROUTER API] Request body (non-stream): {}", body),
+            "[OPENROUTER API] Sending request...",
         );
 
         let http_response = self

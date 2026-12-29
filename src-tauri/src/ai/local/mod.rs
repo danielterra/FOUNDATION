@@ -42,7 +42,7 @@ lazy_static::lazy_static! {
 }
 
 const LOCAL_CONTEXT_WINDOW: u32 = 65536;
-const LOCAL_MAX_OUTPUT_TOKENS: u32 = 2048;
+pub(crate) const LOCAL_MAX_OUTPUT_TOKENS: u32 = 2048;
 const CACHED_CONTEXT_GROWTH_TOKENS: u32 = 512;
 const SESSION_CACHE_IDLE_LIMIT: Duration = Duration::from_secs(120);
 const SESSION_CACHE_PRESSURE_INTERVAL: Duration = Duration::from_secs(2);
@@ -214,6 +214,40 @@ fn get_or_init_backend() -> Result<Arc<LlamaBackend>, String> {
     Ok(backend)
 }
 
+// @solution foundation:Solution_1798564647382
+// Only committed reads with a unique call, result and persisted reference qualify.
+// Receipts, errors, writes and already paged evidence are indivisible.
+pub(super) fn project_largest_read(turn: &mut [ChatMessage]) -> Option<()> {
+    let mut positions = Vec::new();
+    let mut candidates = Vec::new();
+    for (message_index, message) in turn.iter().enumerate() {
+        let MessageContent::ContentBlocks(blocks) = &message.content else { continue; };
+        for (block_index, block) in blocks.iter().enumerate() {
+            let crate::ai::providers::ContentBlock::ToolResult {
+                tool_use_id, content, ..
+            } = block else { continue; };
+            let Some(text) = content.as_str() else { continue; };
+            let Some(iri) = verified_read(turn, message_index, tool_use_id) else { continue };
+            let reference = result_reference_text(iri);
+            if text.len() <= reference.len() || text.starts_with(&reference) { continue; }
+            let iri = Some(iri);
+            let index = positions.len();
+            positions.push((message_index, block_index));
+            candidates.push((index, text, iri));
+        }
+    }
+    let (index, iri) = result_projection::largest_readable_result(candidates)?;
+    let iri = iri.to_owned();
+    let (message_index, block_index) = positions[index];
+    if let MessageContent::ContentBlocks(blocks) = &mut turn[message_index].content {
+        if let crate::ai::providers::ContentBlock::ToolResult { content, .. } = &mut blocks[block_index] {
+            let replacement = compact_result(&iri, content.as_str()?);
+            *content = serde_json::Value::String(replacement);
+        }
+    }
+    Some(())
+}
+
 fn result_reference_text(iri: &str) -> String {
     let args = serde_json::json!({
         "individual_iri": iri,
@@ -221,7 +255,7 @@ fn result_reference_text(iri: &str) -> String {
         "paging": {"mode":"legacy","page":1,"page_size":2000,"value_index":0}
     });
     format!(
-        "Tool result omitted from this local context because it is too large. To read a bounded page, use read_property_page with {}. Do not repeat the original tool call. If has_next_page is true and you need more data, advance paging.page using the same block and page size. Stop at the last page. Report an unavailable page if the read fails.",
+        "Tool result omitted from this context because it is too large. To read a bounded page, use read_property_page with {}. Do not repeat the original tool call. If has_next_page is true and you need more data, advance paging.page using the same block and page size. Stop at the last page. Report an unavailable page if the read fails.",
         args
     )
 }
@@ -478,42 +512,9 @@ impl LocalHistory {
     }
 
     fn project_result(&self) -> Option<Self> {
-        // Each step reduces one recoverable read. The adapter measures again before reducing more.
-        // The original history and the remote provider request stay unchanged.
-        // @ac foundation:AcceptanceCriterion_1798384693871
-        if !self.readable_results {
-            return None;
-        }
-        let turn = self.turns.last()?;
-        let mut positions = Vec::new();
-        let mut candidates = Vec::new();
-        for (message_index, message) in turn.iter().enumerate() {
-            let MessageContent::ContentBlocks(blocks) = &message.content else { continue; };
-            for (block_index, block) in blocks.iter().enumerate() {
-                let crate::ai::providers::ContentBlock::ToolResult {
-                    tool_use_id, content, ..
-                } = block else { continue; };
-                let Some(text) = content.as_str() else { continue; };
-                let Some(iri) = verified_read(turn, message_index, tool_use_id) else { continue };
-                let reference = result_reference_text(iri);
-                if text.len() <= reference.len() || text.starts_with(&reference) { continue; }
-                let iri = Some(iri);
-                let index = positions.len();
-                positions.push((message_index, block_index));
-                candidates.push((index, text, iri));
-            }
-        }
-        let (index, iri) = result_projection::largest_readable_result(candidates)?;
-        let iri = iri.to_owned();
-        let (message_index, block_index) = positions[index];
+        if !self.readable_results {return None;}
         let mut projected = self.clone();
-        let message = &mut projected.turns.last_mut().unwrap()[message_index];
-        if let MessageContent::ContentBlocks(blocks) = &mut message.content {
-            if let crate::ai::providers::ContentBlock::ToolResult { content, .. } = &mut blocks[block_index] {
-                let replacement = compact_result(&iri, content.as_str()?);
-                *content = serde_json::Value::String(replacement);
-            }
-        }
+        project_largest_read(projected.turns.last_mut()?)?;
         Some(projected)
     }
 

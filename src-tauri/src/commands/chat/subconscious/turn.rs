@@ -331,8 +331,7 @@ pub(super) fn admit(request: &mut GenerateRequest, selected: &[Entity], limit: u
     };
     let previous = request.messages[at].content.clone();
     inject_subconscious_context(&mut request.messages, &context);
-    let reserved = request.max_tokens.unwrap_or(0) as usize;
-    if objective_context::estimate(request).saturating_add(reserved) > limit {
+    if objective_context::estimate(request) > limit {
         request.messages[at].content = previous;
         return false;
     }

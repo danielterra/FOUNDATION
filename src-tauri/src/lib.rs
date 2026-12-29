@@ -248,6 +248,8 @@ pub fn run() {
             commands::ai__list_openrouter_models,
             commands::ai__list_openrouter_benchmarks,
             commands::ai__ensure_openrouter_model,
+            commands::ai__context_limits,
+            commands::ai__save_context_limits,
             commands::ai__get_fallback_models,
             commands::ai__save_fallback_models,
             commands::ai__validate_provider_key,

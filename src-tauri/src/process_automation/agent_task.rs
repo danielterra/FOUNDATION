@@ -435,6 +435,7 @@ pub async fn execute_agent_task(
     ).await;
     let loop_config = ToolLoopConfig {
         procedure,
+        budget: agent_config.budget,
         system: Some(agent_config.system_prompt),
         tools,
         max_iterations: 50,

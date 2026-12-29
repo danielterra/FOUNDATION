@@ -80,10 +80,11 @@ mod tests {
             ChatMessage::text("user", "current"),
         ]);
         prepare(&mut req, &["A".into()], "active", "agent").unwrap();
-        assert_eq!(req.messages.len(), 3);
-        assert!(serde_json::to_string(&message_view(&req.messages))
-            .unwrap()
-            .contains("current"));
+        assert_eq!(req.messages.len(), 4);
+        assert!(req.messages[0].is_context_summary);
+        let recent = serde_json::to_string(&message_view(&req.messages[1..])).unwrap();
+        assert!(recent.contains("current") && recent.contains("recent reply"));
+        assert!(!recent.contains("old reply"));
     }
     #[test]
     fn blocks_reprepare_without_duplicating_or_changing_tool_pairs() {
@@ -158,8 +159,11 @@ mod tests {
         for need in ["KITE","current request","data result","report ready","e aí?"] {
             assert!(body.contains(need),"{need}");
         }
-        assert!(!body.contains("superseded"));
-        assert!(estimate(&req)+2048 <= capacity);
+        // An old reply may occur only inside an explicitly marked extract.
+        assert!(req.messages.iter().filter(|m| !m.is_context_summary)
+            .all(|m| !serde_json::to_string(&m.content).unwrap().contains("superseded")));
+        assert!(estimate(&req) <= capacity);
+        assert_eq!(req.max_tokens, Some(2048));
         let key=cache_scope(&req.messages).unwrap().1.to_owned();
         prepare_conversation(&mut req,&["new".into()],"[]","agent","chat:1",capacity,&[],None).unwrap();
         assert_eq!(cache_scope(&req.messages).unwrap().1,key);
@@ -261,11 +265,7 @@ fn message_view(messages: &[ChatMessage]) -> Vec<(&str, &MessageContent)> {
 // This is a conservative projection for providers without a local tokenizer.
 // The local adapter must also enforce its actual rendered-token and memory limits.
 pub(crate) fn estimate(request: &GenerateRequest) -> usize {
-    estimate_without(request, 0..0)
-}
-
-fn estimate_without(request: &GenerateRequest, skip: std::ops::Range<usize>) -> usize {
-    let visible = request.messages[..skip.start].iter().chain(&request.messages[skip.end..])
+    let visible = request.messages.iter()
         .map(|m| (m.role.as_str(), &m.content)).collect::<Vec<_>>();
     let bytes = serde_json::to_vec(&(
         &request.system, &request.tools, &request.blackboard_context, &visible,
@@ -333,18 +333,14 @@ pub(crate) fn prepare(
     agent_id: &str,
 ) -> Result<(), String> {
     prepare_conversation(request, focus_ids, index_text, agent_id, "test:conversation",
-        INPUT_TARGET + request.max_tokens.unwrap_or_default() as usize, &[], None)
+        INPUT_TARGET, &[], None)
 }
 
 // @solution foundation:Solution_1798560208111
-// A conversation, not a topic label, scopes the request. Authorization and
-// reset boundaries are applied by the storage loader before projection.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn prepare_conversation(
+pub(crate) fn attach_index(
     request: &mut GenerateRequest, focus_ids: &[String], index_text: &str,
-    agent_id: &str, conversation: &str, capacity: usize,
-    work: &[serde_json::Value], prior_dispatch: Option<&str>,
-) -> Result<(), String> {
+    agent_id: &str, conversation: &str, work: &[serde_json::Value], prior_dispatch: Option<&str>,
+) {
     for message in &mut request.messages {
         remove_index(message);
     }
@@ -356,11 +352,10 @@ pub(crate) fn prepare_conversation(
             seen_request = true;
         }
     }
-    let budget = capacity.saturating_sub(request.max_tokens.unwrap_or_default() as usize);
     let Some(current) = request.messages.iter().rposition(is_request) else {
         // Some resumptions contain a tool result only. Never require or
         // fabricate a human utterance solely to attach optional metadata.
-        return check_required(request, budget);
+        return;
     };
     let digest = scope_digest(conversation, agent_id, request);
     // Encode as data so an objective title cannot introduce template markers.
@@ -380,36 +375,31 @@ pub(crate) fn prepare_conversation(
     }
     request.messages[current]
         .tool_result_refs
-        .push((SCOPE_REF.into(), digest.clone()));
+        .push((SCOPE_REF.into(), digest));
 
-    if estimate(request) <= budget { return Ok(()); }
-    let starts: Vec<_> = request.messages.iter().enumerate()
-        .filter_map(|(pos, m)| is_request(m).then_some(pos)).collect();
-    let first = starts[0];
-    let previous = starts[starts.len().saturating_sub(2)];
-    if estimate_without(request, first..previous) > budget && prior_dispatch.is_none() {
-        // A large, optional index must not evict the exchange being answered.
-        remove_index(&mut request.messages[current]);
-        request.messages[current].tool_result_refs.push((SCOPE_REF.into(), digest));
-    }
-    let mut lo = 0;
-    let mut hi = starts.len() - 1;
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        if estimate_without(request, first..starts[mid]) > budget { lo = mid + 1; } else { hi = mid; }
-    }
-    if lo != 0 { request.messages.drain(first..starts[lo]); }
-    if estimate(request) > budget { request.messages.retain(|m| !m.is_context_summary); }
-    check_required(request, budget)
 }
 
-// Never send a fragment of the current turn. Provider adapters may enforce
-// a stricter boundary with their own tokenizer and rendered model template.
-fn check_required(request: &GenerateRequest, budget: usize) -> Result<(), String> {
-    if estimate(request) > budget {
-        return Err("The complete current turn and output reservation exceed the configured context.".into());
-    }
-    Ok(())
+// A conversation, not a topic label, scopes the request. Authorization and
+// reset boundaries are applied by the storage loader before projection.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_conversation(
+    request: &mut GenerateRequest, focus_ids: &[String], index_text: &str,
+    agent_id: &str, conversation: &str, capacity: usize,
+    work: &[serde_json::Value], prior_dispatch: Option<&str>,
+) -> Result<(), String> {
+    attach_index(request,focus_ids,index_text,agent_id,conversation,work,prior_dispatch);
+    let provider = crate::ai::AiProvider::OpenAIResponses(
+        crate::ai::openai_responses::OpenAIResponsesProvider::new(String::new(), "fixture".into(), 30)
+    );
+    let budget = crate::ai::context_budget::Budget {
+        limits: crate::ai::context_budget::profile::Limits {
+            input: Some(capacity.try_into().unwrap()),
+            ..Default::default()
+        },
+        preference: Some(capacity),
+    };
+    crate::ai::context_budget::admit(&provider, request, budget, true).map(|_| ())
 }
 
 #[cfg(test)]
@@ -496,4 +486,44 @@ pub(crate) fn assert_objective_sequence(mut render: impl FnMut(GenerateRequest) 
     assert_eq!(prefixes[3], prefixes[4]);
     assert_eq!(scopes[1], scopes[6]); // Delayed A does not change B.
     assert_eq!(prefixes[1], prefixes[6]);
+}
+
+#[cfg(test)]
+mod adaptive_regression {
+    use super::*;
+    // Same observed sizes, unrelated synthetic tokens. The previous provider usage
+    // is a measurement of the previous request only.
+    #[test]
+    fn independent_input_preference_does_not_reserve_output_twice() {
+        let usage = 33_214usize;
+        let evidence = "x".repeat(7110);
+        let mut request = GenerateRequest {
+            max_tokens: Some(64_000), system: Some(" fixture".repeat(usage)),
+            messages: vec![
+                ChatMessage::text("user","Verify the synthetic example"),
+                ChatMessage::with_blocks("assistant",vec![ContentBlock::ToolUse {
+                    id:"a".into(),name:"assert_individual".into(), input: serde_json::json!({})
+                }]),
+                ChatMessage::with_blocks("user",vec![ContentBlock::ToolResult {
+                    tool_use_id:"a".into(),content:serde_json::json!(evidence),is_error:Some(true)
+                }]),
+            ],
+            temperature:None, blackboard_context:None, tools:None, supports_web_tools:false,
+            thinking:None,tool_choice:None,
+        };
+        // Calibrate a synthetic input segment to the observed count. Its text
+        // and the error bytes are not reconstructed from the original conversation.
+        let baseline = crate::commands::chat_storage::tokenize_text(request.system.as_deref().unwrap());
+        assert_eq!(baseline,usage);
+        assert!(estimate(&request)>56_000);
+        attach_index(&mut request,&[],"[]","test:agent","test:conversation",&[],None);
+        let provider = crate::ai::AiProvider::OpenAIResponses(
+            crate::ai::openai_responses::OpenAIResponsesProvider::new(String::new(),"fixture".into(),30)
+        );
+        let limits=crate::ai::context_budget::Budget{preference:Some(120_000),..Default::default()};
+        let report=crate::ai::context_budget::admit(&provider,&mut request,limits,true).unwrap();
+        assert!(report.after<120_000);
+        assert_eq!(request.max_tokens,Some(64_000));
+        assert_eq!(request.messages.len(),3);
+    }
 }

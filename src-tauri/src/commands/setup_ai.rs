@@ -1898,6 +1898,45 @@ mod setup_ai_mode_tests {
     }
 
     #[test]
+    fn context_budget_per_route_roundtrip_keeps_ambiguous_legacy_values() {
+        use crate::ai::context_budget::profile::{Limits,profile,save,record_catalog_window};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("budget.db");
+        let open = || crate::eavto::connection::initialize_db_with_emit_deferred(
+            &path, None::<fn(&str, serde_json::Value)>,
+        ).unwrap();
+        let mut conn = open();
+        crate::owl::seed_icon_library(&mut conn);
+        let svc = "test:OpenRouterService";
+        let model = "test:OpenRouterModel";
+        add_test_service(&mut conn, svc, Some("https://openrouter.ai/api/v1"));
+        add_test_model(&mut conn, model, svc);
+        crate::eavto::store::assert_triples(&mut conn, &[
+            Triple::new(model, "foundation:modelIdentifier", Object::Literal {
+                value: "fixture/v1".into(), datatype: Some("xsd:string".into()), language: None,
+            }),
+            Triple::new(model, "foundation:maxInputTokens", Object::Integer(120000)),
+        ], "test").unwrap();
+        let p = profile(&conn,svc,model).unwrap();
+        assert_eq!(p.declared.input,Some(120000));
+        assert_eq!(p.declared.shared,None);
+        let settings = Limits{input:None,output:Some(10000),shared:Some(150000)};
+        assert!(save(&mut conn,svc,model,"stale",settings).is_err());
+        save(&mut conn,svc,model,&p.route,settings).unwrap();
+        drop(conn);
+        let mut conn=open();
+        assert_eq!(profile(&conn,svc,model).unwrap().configured,settings);
+        assert_eq!(crate::owl::get_iri_property(&conn,&p.route,"foundation:hasStatus").unwrap().as_deref(),Some("foundation:Completed"));
+        assert!(save(&mut conn,svc,"test:missing",&p.route,settings).is_err());
+        record_catalog_window(&mut conn,svc,model,"fixture/v1",128000).unwrap();
+        let loaded = profile(&conn,svc,model).unwrap();
+        assert_eq!(loaded.effective().shared,Some(128000));
+        assert_eq!(loaded.legacy_input,Some(120000));
+        save(&mut conn,svc,model,&p.route,Limits::default()).unwrap();
+        assert_eq!(profile(&conn,svc,model).unwrap().configured,Limits::default());
+    }
+
+    #[test]
     fn configured_models_migrate_and_switch_independently_by_service() {
         let mut conn = setup_ai_test_db();
         add_test_service(

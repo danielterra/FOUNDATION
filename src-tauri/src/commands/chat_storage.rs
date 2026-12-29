@@ -2717,7 +2717,7 @@ fn estimate_call_cost(
     Some(cost)
 }
 
-fn get_tokenizer() -> Result<&'static tiktoken_rs::CoreBPE, String> {
+pub(crate) fn get_tokenizer() -> Result<&'static tiktoken_rs::CoreBPE, String> {
     static TOKENIZER: std::sync::OnceLock<tiktoken_rs::CoreBPE> = std::sync::OnceLock::new();
     if let Some(bpe) = TOKENIZER.get() {
         return Ok(bpe);

@@ -608,6 +608,7 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     ).await;
     let loop_config = super::tool_loop::ToolLoopConfig {
         procedure,
+        budget: agent_config.budget,
         context_window: task_context_window(&agent_config.provider, agent_config.max_input_tokens),
         system: Some(agent_config.system_prompt.clone()),
         tools: task_mgr_tools,
