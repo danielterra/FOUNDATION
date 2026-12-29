@@ -107,7 +107,12 @@ impl Tool {
         self.function.name == name
             && self.function.parameters.get("required").and_then(Value::as_array)
                 .into_iter().flatten().all(|field| {
-                    field.as_str().is_some_and(|name| arguments.get(name).is_some())
+                    field.as_str().is_some_and(|key| {
+                        arguments.get(key).is_some()
+                            || crate::commands::chat::loop_tools::accepts_omitted_argument(
+                                name, key, arguments,
+                            )
+                    })
                 })
     }
 

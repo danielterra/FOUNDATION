@@ -330,3 +330,90 @@ fn agent_pages_preserve_the_native_and_splash_tool_contract() {
         assert_eq!(schema("read_property_page")["properties"]["cursor"]["properties"]["snapshot_tx"]["type"],"integer");
     }
 }
+
+// @solution foundation:Solution_1798560751913
+#[test]
+fn structured_question_preserves_strict_schema_and_accepts_legacy_text_frames() {
+    use crate::commands::{chat, chat_storage::ContentBlock};
+    let definition = chat::loop_tools::build_conversation_tools()
+        .into_iter()
+        .find(|t| t.name == "ask_question")
+        .unwrap();
+    let tools = [Tool::new(
+        &definition.name,
+        &definition.description,
+        definition.input_schema,
+    )];
+    let wire = wire_tools(&tools);
+    let function = &wire[0]["function"];
+    assert_eq!(function["strict"], true);
+    assert_eq!(function["parameters"], *tools[0].parameters());
+    let schema = &function["parameters"];
+    assert!(schema["required"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("options")));
+    assert_eq!(
+        schema["properties"]["options"]["type"],
+        json!(["array", "null"])
+    );
+    assert_eq!(schema["additionalProperties"], false);
+
+    let decode = |args: serde_json::Value| {
+        let mut stream = Stream::default();
+        let args = args.to_string();
+        let (first, rest) = args.split_at(4);
+        for frame in [
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"q1",
+              "function":{"name":"ask_question","arguments":first}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,
+              "function":{"arguments":rest}}]},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}),
+        ] {
+            for byte in format!("data: {frame}\n\n").as_bytes() {
+                stream
+                    .push(&[*byte], |_| panic!("no partial text"))
+                    .unwrap();
+            }
+        }
+        stream.push(b"data: [DONE]\n\n", |_| panic!()).unwrap();
+        stream.finish(&tools)
+    };
+    let text = json!({"type":"text","question":"Qual ação?","reason":"Escolher ação"});
+    for value in [Some(json!(null)), Some(json!([])), None] {
+        let mut args = text.clone();
+        if let Some(v) = value {
+            args["options"] = v;
+        }
+        let response = decode(args.clone()).unwrap();
+        assert!(tools[0].accepts("ask_question", &args));
+        let blocks = chat::response_content_to_blocks("", &response.tool_calls, &[]).unwrap();
+        let [ContentBlock::ToolUse {
+            id,
+            name,
+            input,
+            reason,
+        }] = blocks.as_slice()
+        else {
+            panic!("one complete question expected")
+        };
+        assert_eq!(id, "q1");
+        assert_eq!(name, "ask_question");
+        assert_eq!(*input, json!({"type":"text","question":"Qual ação?"}));
+        assert_eq!(reason.as_deref(), Some("Escolher ação"));
+    }
+    for key in ["question", "type", "reason"] {
+        let mut incomplete = text.clone();
+        incomplete.as_object_mut().unwrap().remove(key);
+        assert!(decode(incomplete).is_err(), "{key}");
+    }
+    for mode in ["single", "multi", "unknown"] {
+        let mut other = text.clone();
+        other["type"] = json!(mode);
+        assert!(decode(other).is_err(), "{mode}");
+    }
+    let unrelated = Tool::new("other", "", schema.clone());
+    assert!(!unrelated.accepts("other", &text));
+    assert!(!unrelated.accepts("ask_question", &text));
+    assert_eq!(wire, wire_tools(&tools));
+}

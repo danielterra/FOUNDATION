@@ -110,6 +110,19 @@ fn make_object_strict(obj: &mut serde_json::Map<String, serde_json::Value>) {
     obj.insert("additionalProperties".to_string(), serde_json::json!(false));
 }
 
+/// A strict provider schema can require an explicit null for a field that
+/// older calls omit. Accept only inputs the shared question parser can normalize.
+pub(crate) fn accepts_omitted_argument(
+    tool: &str,
+    field: &str,
+    arguments: &serde_json::Value,
+) -> bool {
+    tool == "ask_question"
+        && field == "options"
+        && super::structured_question::normalize(arguments)
+            .is_some_and(|question| question.get(field).is_none())
+}
+
 // @ac foundation:AcceptanceCriterion_1798555052541
 pub(super) fn build_conversation_tools_for_scope(
     scope: &crate::ai::tool_scope::Scope,
