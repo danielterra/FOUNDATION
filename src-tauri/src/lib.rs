@@ -345,6 +345,8 @@ pub fn run() {
         .map(|app| {
             app.run(|handle, event| match event {
                 tauri::RunEvent::Exit => {
+                    #[cfg(all(target_os="macos",target_arch="aarch64"))]
+                    crate::ai::local::splash::shutdown();
                     foundation_core::eavto::executor::shutdown_wal_checkpoint_workers();
                 }
                 #[cfg(target_os = "macos")]

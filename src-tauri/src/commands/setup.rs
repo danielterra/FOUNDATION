@@ -707,9 +707,17 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
                 })
                 .await;
 
+    // @story foundation:UserStory_1776021428165
+    // @ac foundation:AcceptanceCriterion_1798500192048
+    // File availability is checked outside the writer. The existing local model
+    // and service selection stay intact, including when the package is absent.
+    let splash_ready = crate::commands::local_model::installed_splash(&app);
     let catalog_updates = executor
-        .write(|conn| {
+        .write(move |conn| {
             let ai_services_created = crate::core_ontology::ai_services::sync(conn)?;
+            if crate::core_ontology::ai_services::offer_installed_splash(conn,splash_ready).is_err() {
+                super::log_backend("warn","[LOCAL AI] Optional Splash model registration skipped.");
+            }
             crate::core_ontology::semantic_catalog::sync_schema(conn)?;
             let source_migration = crate::core_ontology::spec_source_migration::migrate_spec_sources(conn)?;
             let catalog_summary = crate::core_ontology::semantic_catalog::sync(conn)?;

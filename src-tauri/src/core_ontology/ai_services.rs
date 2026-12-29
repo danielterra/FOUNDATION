@@ -49,7 +49,20 @@ pub fn sync(conn: &mut Connection) -> Result<usize, String> {
 /// Foundation local service. The E4B model identifies that service without
 /// hard-coding a user's service IRI.
 fn ensure_local_gemma_12b(conn: &mut Connection) -> Result<(), String> {
-    let identifier = LOCAL_GEMMA_12B;
+    offer_local_model(
+        conn,
+        LOCAL_GEMMA_12B,
+        "foundation:AIModel_Gemma4_12B_Instruct",
+        "Gemma 4 12B Instruct (Q4_K_M)",
+    )
+}
+
+fn offer_local_model(
+    conn: &mut Connection,
+    identifier: &str,
+    iri: &str,
+    label: &str,
+) -> Result<(), String> {
     let existing = Individual::find_by_class_and_properties(
         conn,
         "foundation:AIModel",
@@ -66,6 +79,13 @@ fn ensure_local_gemma_12b(conn: &mut Connection) -> Result<(), String> {
         &[("foundation:modelIdentifier", LOCAL_GEMMA_E4B)],
     )
     .map_err(|error| error.to_string())?;
+    let optional = identifier == crate::ai::local::splash::QWEN;
+    if optional
+        && (e4b.len() != 1 || Individual::exists(conn, iri).map_err(|error| error.to_string())?)
+    {
+        // Ambiguous service or reserved IRI collision. Never overwrite an existing record.
+        return Ok(());
+    }
     let Some(e4b_iri) = e4b.first() else {
         return Ok(());
     };
@@ -83,17 +103,25 @@ fn ensure_local_gemma_12b(conn: &mut Connection) -> Result<(), String> {
         return Ok(());
     };
 
+    if optional
+        && (model
+            .properties
+            .iter()
+            .filter(|(p, _)| p == "foundation:offeredBy")
+            .count()
+            != 1
+            || owl::get_literal_property(conn, &service, "foundation:apiBaseUrl")
+                .map_err(|error| error.to_string())?
+                .is_some_and(|url| !url.trim().is_empty()))
+    {
+        return Ok(());
+    }
+
     owl::with_transaction(conn, |conn| {
-        let iri = "foundation:AIModel_Gemma4_12B_Instruct";
         let model = Individual::new(iri);
         if !Individual::exists(conn, iri).map_err(|error| error.to_string())? {
             model
-                .assert_without_icon(
-                    conn,
-                    "foundation:AIModel",
-                    "Gemma 4 12B Instruct (Q4_K_M)",
-                    "core_ontology_sync",
-                )
+                .assert_without_icon(conn, "foundation:AIModel", label, "core_ontology_sync")
                 .map_err(|error| error.to_string())?;
         }
         for (property, value) in [
@@ -117,6 +145,20 @@ fn ensure_local_gemma_12b(conn: &mut Connection) -> Result<(), String> {
         }
         Ok(())
     })
+}
+
+// @story foundation:UserStory_1776021428165
+// @ac foundation:AcceptanceCriterion_1798500192048
+pub(crate) fn offer_installed_splash(conn: &mut Connection, ready: bool) -> Result<(), String> {
+    if !ready {
+        return Ok(());
+    }
+    offer_local_model(
+        conn,
+        crate::ai::local::splash::QWEN,
+        "foundation:AIModel_Qwen4_35B_A3B_UD_IQ3_XXS",
+        "Qwen4 35B A3B (UD-IQ3_XXS · Splash)",
+    )
 }
 
 fn ensure_model_catalog_properties(conn: &mut Connection) -> Result<(), String> {

@@ -351,7 +351,7 @@ fn completed_setting(conn: &Connection, key: &str) -> Result<Option<String>, Str
 // @story foundation:UserStory_1798410400966
 // @ac foundation:AcceptanceCriterion_1798424593827
 fn plan_widget(conn: &Connection, agent: &str, text: &str) -> Result<Option<ToolCall>, String> {
-    if !is_direct_widget_request(text) {
+    if !is_direct_widget_request(text) && !explicit_widget_handoff(conn, text) {
         return Ok(None);
     }
 
@@ -377,6 +377,33 @@ fn plan_widget(conn: &Connection, agent: &str, text: &str) -> Result<Option<Tool
             "expected_result": format!("{title}\n\nApresente evidência para cada entrega solicitada e preserve quantidade, agrupamento, autorização e dados existentes.")
         }),
     }))
+}
+
+// A named target may precede the request. Keep the original wording rather
+// than asking the model to reconstruct quantity and grouping from a summary.
+fn explicit_widget_handoff(conn: &Connection, text: &str) -> bool {
+    let text = super::focus::explicit_new_topic(text).unwrap_or(text).trim();
+    let Some((target, body)) = text.split_once(',') else { return false };
+    let Some((prefix, iri)) = target.trim().rsplit_once(char::is_whitespace) else { return false };
+    if !matches!(words(prefix).as_str(), "para o widget de" | "para o widget do" | "para o widget da")
+        || !referenced_entities(iri).contains(iri)
+        || text.contains('?')
+        || no_delegation(&words(text))
+    {
+        return false;
+    }
+    let Some((intent, command)) = body.trim_end_matches(['.', '!']).rsplit_once(['.', '!']) else {
+        return false;
+    };
+    let intent = words(intent);
+    let command = words(command);
+    let affirmative = ["quero ", "preciso ", "gostaria de "].iter()
+        .any(|start| intent.starts_with(start));
+    let directed = ["encaminhe ", "delegue "].iter().any(|start| command.starts_with(start))
+        && ["ao especialista", "ao widget designer"].iter().any(|target| command.ends_with(target));
+    affirmative && directed && !intent.contains("não ") && !intent.contains("quero saber")
+        && (crate::owl::Class::exists(conn, iri)
+            || crate::owl::Individual::exists(conn, iri).unwrap_or(false))
 }
 
 fn is_direct_widget_request(text: &str) -> bool {
@@ -705,7 +732,21 @@ mod tests {
         )
         .unwrap();
 
+        crate::owl::assert_raw_triples(&mut conn, &[
+            iri("foundation:Project", "rdf:type", "owl:Class"),
+        ], "test").unwrap();
+        let explicit = "Para o widget de foundation:Project, quero um Kanban para cada classe. Encaminhe esse ajuste visual ao especialista.";
+        let call = plan_widget(&conn, "test:nova", explicit).unwrap().expect("keep the complete request");
+        assert_eq!(call.input["instruction"], explicit);
+        assert!(call.input["expected_result"].as_str().unwrap().contains("um Kanban para cada classe"));
         for ignored in [
+            "Para o widget de foundation:Project, quero saber se devo delegar.",
+            "Para o widget de test:Missing, quero um calendário. Encaminhe ao especialista.",
+            "Para o widget de foundation:Project, quero uma lista. Não encaminhe ao especialista.",
+            "Para o widget de foundation:Project, quero saber se pode mudar. Encaminhe ao especialista.",
+            "Para o widget de foundation:Project, não encaminhe nenhum pedido.",
+            "Para o widget de foundation:Project, quero um quadro. Encaminhe ao especialista?",
+            "Para o widget de foundation:Project, quero um quadro. Encaminhe ao financeiro.",
             "O widget tem Kanban?",
             "Não aplique Kanban no widget.",
             "Aplique Kanban no widget sem delegar.",

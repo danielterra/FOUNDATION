@@ -106,7 +106,7 @@ fn has_setup_local_runtime_model(conn: &Connection, service: &Individual) -> Res
             .and_then(|(_, value)| value.as_literal());
         if model_identifier
             .as_deref()
-            .is_some_and(|id| crate::commands::local_model::resolve_local_model(id).is_ok())
+            .is_some_and(|id| crate::ai::local::splash::backend(id).is_ok())
         {
             return Ok(true);
         }
@@ -778,6 +778,26 @@ fn validate_setup_ai_service_selection_with_local_model(
     }
 }
 
+// @ac foundation:AcceptanceCriterion_1798500192048
+fn check_optional_package(
+    conn: &Connection,
+    service: &str,
+    model: &str,
+    ready: bool,
+) -> Result<(), String> {
+    let id = owl::get_literal_property(conn, model, "foundation:modelIdentifier")
+        .map_err(|error| error.to_string())?;
+    if id.as_deref() == Some(crate::ai::local::splash::QWEN)
+        && (!ready
+            || owl::get_literal_property(conn, service, "foundation:apiBaseUrl")
+                .map_err(|error| error.to_string())?
+                .is_some_and(|url| !url.trim().is_empty()))
+    {
+        return Err("This offline Qwen4 model needs a compatible local package and service. The previous model is still selected.".into());
+    }
+    Ok(())
+}
+
 pub fn validate_setup_ai_model(
     conn: &Connection,
     model_iri: &str,
@@ -1402,13 +1422,16 @@ pub async fn setup__save_ai_service(
 #[tauri::command]
 #[allow(non_snake_case)]
 pub async fn setup__save_ai_model(
+    app: AppHandle,
     model_iri: String,
     executor: State<'_, DbExecutor>,
 ) -> Result<(), String> {
+    let splash_ready = crate::commands::local_model::installed_splash(&app);
     executor
         .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             let service_iri = crate::commands::chat::settings::get_ai_service_iri(conn)?
                 .ok_or_else(|| "AI service must be selected before saving a model".to_string())?;
+            check_optional_package(conn,&service_iri,&model_iri,splash_ready)?;
             set_setup_ai_model_for_service(conn, &service_iri, &model_iri)?;
             sync_active_ai_model_setting(conn, &service_iri, Some(&model_iri))?;
 
@@ -1424,13 +1447,16 @@ pub async fn setup__save_ai_model(
 // @ac foundation:AcceptanceCriterion_1780672137309
 // @ac foundation:AcceptanceCriterion_1780672137392
 pub async fn setup__save_ai_configuration(
+    app: AppHandle,
     service_iri: String,
     model_iri: String,
     executor: State<'_, DbExecutor>,
 ) -> Result<serde_json::Value, String> {
+    let splash_ready = crate::commands::local_model::installed_splash(&app);
     let result = executor
         .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
             validate_setup_ai_model(conn, &model_iri, &service_iri)?;
+            check_optional_package(conn,&service_iri,&model_iri,splash_ready)?;
 
             if let Some(current_service_iri) =
                 crate::commands::chat::settings::get_ai_service_iri(conn)?
@@ -2443,6 +2469,147 @@ mod setup_ai_mode_tests {
         )
         .unwrap_err()
         .contains("no configured local runtime model"));
+    }
+
+    #[test]
+    fn packaged_splash_is_optional_idempotent_and_never_becomes_the_default() {
+        use crate::ai::local::splash::QWEN;
+        use crate::core_ontology::ai_services::{offer_installed_splash, LOCAL_GEMMA_E4B};
+        let mut conn = setup_ai_test_db();
+        let service = "test:LocalService";
+        let old = "test:LocalModel";
+        Class::new("foundation:Status")
+            .assert(
+                &mut conn,
+                ClassType::OwlClass,
+                "Status",
+                "https://example.com/icon.svg",
+                None,
+                "test",
+            )
+            .unwrap();
+        Property::new("foundation:hasStatus")
+            .assert(
+                &mut conn,
+                PropertyType::ObjectProperty,
+                "Status",
+                None,
+                &["foundation:AIModel"],
+                Some("foundation:Status"),
+                None,
+                "test",
+            )
+            .unwrap();
+        Property::new("foundation:modelIdentifier")
+            .assert(
+                &mut conn,
+                PropertyType::DatatypeProperty,
+                "Identifier",
+                None,
+                &["foundation:AIModel"],
+                Some("xsd:string"),
+                None,
+                "test",
+            )
+            .unwrap();
+        Individual::new("foundation:Completed")
+            .assert_without_icon(&mut conn, "foundation:Status", "Completed", "test")
+            .unwrap();
+        add_test_service(&mut conn, service, None);
+        Individual::new(old)
+            .assert_without_icon(&mut conn, "foundation:AIModel", "Gemma", "test")
+            .unwrap();
+        crate::eavto::store::assert_triples(
+            &mut conn,
+            &[
+                Triple::new(old, "foundation:offeredBy", Object::Iri(service.into())),
+                Triple::new(
+                    old,
+                    "foundation:modelIdentifier",
+                    Object::Literal {
+                        value: LOCAL_GEMMA_E4B.into(),
+                        datatype: Some("xsd:string".into()),
+                        language: None,
+                    },
+                ),
+                Triple::new(
+                    service,
+                    "foundation:configuredModel",
+                    Object::Iri(old.into()),
+                ),
+            ],
+            "test",
+        )
+        .unwrap();
+        let offered = |conn: &crate::owl::Connection| {
+            Individual::find_by_class_and_properties(
+                conn,
+                "foundation:AIModel",
+                &[("foundation:modelIdentifier", QWEN)],
+            )
+            .unwrap()
+        };
+        offer_installed_splash(&mut conn, false).unwrap();
+        assert!(offered(&conn).is_empty());
+        offer_installed_splash(&mut conn, true).unwrap();
+        offer_installed_splash(&mut conn, true).unwrap();
+        let ids = offered(&conn);
+        assert_eq!(ids.len(), 1);
+        let choice = &ids[0];
+        assert_eq!(
+            get_setup_ai_model_for_service(&conn, service)
+                .unwrap()
+                .as_deref(),
+            Some(old)
+        );
+        validate_setup_ai_selection_with_local_model(
+            &conn,
+            SetupAIIntegrationMode::Chat,
+            Some(service),
+            Some(choice),
+            true,
+        )
+        .unwrap();
+        assert!(validate_setup_ai_selection_with_local_model(
+            &conn,
+            SetupAIIntegrationMode::Chat,
+            Some(service),
+            Some(choice),
+            false
+        )
+        .is_err());
+        assert_eq!(
+            get_setup_ai_model_for_service(&conn, service)
+                .unwrap()
+                .as_deref(),
+            Some(old)
+        );
+        assert!(super::check_optional_package(&conn, service, choice, false).is_err());
+        assert!(super::check_optional_package(&conn, service, old, false).is_ok());
+        assert!(super::check_optional_package(&conn, service, choice, true).is_ok());
+        add_test_service(&mut conn, "test:Remote", Some("https://example.com/v1"));
+        assert!(super::check_optional_package(&conn, "test:Remote", choice, true).is_err());
+        assert_eq!(
+            get_setup_ai_model_for_service(&conn, service)
+                .unwrap()
+                .as_deref(),
+            Some(old)
+        );
+        super::set_setup_ai_model_for_service(&mut conn, service, choice).unwrap();
+        assert_eq!(
+            get_setup_ai_model_for_service(&conn, service)
+                .unwrap()
+                .as_ref(),
+            Some(choice)
+        );
+        offer_installed_splash(&mut conn, false).unwrap();
+        assert_eq!(
+            get_setup_ai_model_for_service(&conn, service)
+                .unwrap()
+                .as_ref(),
+            Some(choice)
+        );
+        assert_eq!(offered(&conn), ids);
     }
 
     #[test]

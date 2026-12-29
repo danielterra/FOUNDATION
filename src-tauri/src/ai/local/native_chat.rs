@@ -100,6 +100,9 @@ struct Function {
 }
 
 impl Tool {
+    #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+    pub(super) fn parameters(&self) -> &Value { &self.function.parameters }
+
     pub(super) fn accepts(&self, name: &str, arguments: &Value) -> bool {
         self.function.name == name
             && self.function.parameters.get("required").and_then(Value::as_array)

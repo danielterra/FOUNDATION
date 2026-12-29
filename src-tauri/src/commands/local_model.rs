@@ -1,4 +1,4 @@
-use crate::ai::local::LocalChatProtocol;
+use crate::ai::local::{splash, LocalChatProtocol};
 use futures_util::StreamExt;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -122,7 +122,15 @@ fn resource_model_path(app: &AppHandle, identifier: &str) -> std::path::PathBuf 
         .join(identifier)
 }
 
+// @story foundation:UserStory_1776021428165
+// @ac foundation:AcceptanceCriterion_1798500192048
 pub fn resolve_model_path(app: &AppHandle, identifier: &str) -> Result<PathBuf, String> {
+    if identifier == splash::QWEN {
+        if let LocalModelAvailability::Ready { path, .. } = local_model_availability(app, identifier)? {
+            return Ok(path);
+        }
+        return Err("Select an installed local model. This Qwen4 package or runtime is unavailable.".into());
+    }
     let model = resolve_local_model(identifier)?;
     Ok(resolve_model_path_from_paths(
         user_model_path(app, model.identifier).as_deref(),
@@ -137,10 +145,26 @@ fn resolve_model_path_from_paths(user_path: Option<&Path>, resource_path: &Path)
         .unwrap_or_else(|| resource_path.to_path_buf())
 }
 
+pub(crate) fn installed_splash(app: &AppHandle) -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && local_model_availability(app, splash::QWEN).is_ok_and(|value| value.is_ready())
+}
+
 pub(crate) fn local_model_availability(
     app: &AppHandle,
     identifier: &str,
 ) -> Result<LocalModelAvailability, String> {
+    if identifier == splash::QWEN {
+        let path = resolve_model_path_from_paths(
+            user_model_path(app, identifier).as_deref(),
+            &resource_model_path(app, identifier),
+        );
+        return Ok(if splash::available(&path) {
+            LocalModelAvailability::Ready { path, size_bytes: splash::TOTAL_BYTES }
+        } else {
+            LocalModelAvailability::Missing
+        });
+    }
     let model = resolve_local_model(identifier)?;
     Ok(inspect_local_model_paths(
         user_model_path(app, model.identifier).as_deref(),
@@ -241,6 +265,19 @@ pub async fn setup__get_local_model_status(
     model_identifier: String,
     download_state: State<'_, LocalModelDownloadState>,
 ) -> Result<serde_json::Value, String> {
+    // This offline package contains two GGUF shards and a draft model.
+    // Never pass it to the single-file downloader.
+    if model_identifier == splash::QWEN {
+        let (exists, path, size) = local_model_availability(&app, &model_identifier)?.status_fields();
+        if !exists { return Err("The offline Qwen4 package or its compatible local runtime is missing.".into()); }
+        return Ok(serde_json::json!({
+            "identifier": model_identifier, "exists": exists, "path": path,
+            "sizeBytes": size, "sizeHuman": format!("{:.1} GiB", splash::TOTAL_BYTES as f64 / 1_073_741_824.0),
+            "expectedSizeBytes": splash::TOTAL_BYTES, "partialBytes": 0, "isDownloading": false,
+            "physicalMemoryBytes": physical_memory_bytes(), "estimatedMemoryBytes": null,
+            "memoryCompatible": null
+        }));
+    }
     let model = resolve_local_model(&model_identifier)?;
     let (exists, path, size_bytes) =
         local_model_availability(&app, model.identifier)?.status_fields();

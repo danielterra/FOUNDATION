@@ -25,6 +25,7 @@ mod native_chat;
 mod native_runtime;
 mod structured_exchange;
 mod protocol;
+pub(crate) mod splash;
 pub(crate) use protocol::LocalChatProtocol;
 use protocol::{LoadedChatProtocol, ProtocolCacheIdentity};
 mod result_projection;
@@ -544,11 +545,12 @@ impl LocalProvider {
         let tools = request.tools.as_deref().unwrap_or(&[]);
         let mut history = LocalHistory::new(request.system.clone(), "", &request.messages);
         history.readable_results = tools.iter().any(|tool| tool.name == "read_property_page");
-        let supports_thinking = std::path::Path::new(&self.model_path)
+        let identifier = std::path::Path::new(&self.model_path)
             .file_name()
             .and_then(|name| name.to_str())
-            .and_then(|identifier| resolve_local_model(identifier).ok())
-            .is_some_and(|model| model.protocol.supports_thinking());
+            .unwrap_or_default();
+        let supports_thinking = identifier == splash::QWEN || resolve_local_model(identifier)
+            .is_ok_and(|model| model.protocol.supports_thinking());
         let thinking = request.thinking.is_some() && supports_thinking;
         let mut thoughts = {
             let mut previous = self.thoughts.lock().await;
@@ -582,10 +584,22 @@ impl LocalProvider {
                 thinking,
             });
 
+        // @story foundation:UserStory_1776021428165
+        // @ac foundation:AcceptanceCriterion_1798500192048
+        if identifier == splash::QWEN {
+            splash::backend(identifier)?;
+            #[cfg(all(target_os="macos",target_arch="aarch64"))]
+            return splash::generate(model_path.into(),cache_key,&request,app,conversation_id).await;
+            #[cfg(not(all(target_os="macos",target_arch="aarch64")))]
+            return Err("Unsupported Qwen4 runtime.".into());
+        }
+
         crate::commands::log_backend("info", "[LOCAL AI] Starting inference...");
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let mut resident = RESIDENT_MODEL.lock().await;
+        #[cfg(all(target_os="macos",target_arch="aarch64"))]
+        splash::shutdown();
         let worker = tokio::task::spawn_blocking(move || {
             run_inference_for_session(
                 &mut resident,
@@ -2120,6 +2134,8 @@ fn cache_context_fits(
 
 // @ac foundation:AcceptanceCriterion_1798497907947
 pub(crate) fn forget_conversation(conversation: &str) {
+    #[cfg(all(target_os="macos",target_arch="aarch64"))]
+    splash::forget(conversation);
     let mut active = SESSION_KV_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let mut parked = PARKED_KV_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for slot in [&mut *active, &mut *parked] {
@@ -2129,7 +2145,7 @@ pub(crate) fn forget_conversation(conversation: &str) {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test,all(target_arch="aarch64",target_os="macos")))]
 fn clear_session_kv_cache() {
     match SESSION_KV_CACHE.lock() {
         Ok(mut cache) => *cache = None,
