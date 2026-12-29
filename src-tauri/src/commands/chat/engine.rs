@@ -40,8 +40,8 @@ pub struct FirstTurnContext {
 
 /// The single shared conversation loop used by both chat__send_and_reply and recovery.
 ///
-/// Callers must call `cancellation.begin(conversation_id)` before calling this function
-/// so that the cancel_rx is registered. This function retrieves it internally.
+/// Recovery carries its cancellation handle across preparation and provider dispatch.
+/// Never reset a Stop received while loading the agent or executing a pending tool.
 // @story foundation:UserStory_1796701884929
 // @ac foundation:AcceptanceCriterion_1796701856234
 pub async fn run_conversation_loop(
@@ -54,9 +54,10 @@ pub async fn run_conversation_loop(
     thinking_enabled: bool,
     measure_generation: bool,
     cancellation: &AiCancellationState,
+    cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<(), String> {
     super::compaction::cancel_compaction(conversation_id);
-    let mut cancel_rx = cancellation.begin(conversation_id);
+    let mut cancel_rx = cancel_rx.unwrap_or_else(|| cancellation.begin(conversation_id));
 
     let provider = if agent_config.is_local {
         let model_path =

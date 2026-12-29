@@ -24,3 +24,11 @@ test('final emotions cannot impersonate a runtime phase', () => {
 	assert.equal(avatarPresentation({ feedback, lastActivity: 100, now: 200 }).action, 'success');
 	assert.equal(avatarPresentation({ feedback, lastActivity: 100, now: 2700 }).action, 'idle');
 });
+
+// @ac foundation:AcceptanceCriterion_1798507219817
+test('a resumed operation stays visibly active before the first new provider event', () => {
+	const state = { phase: 'busy', lastActivity: 0, now: 600000 };
+	assert.equal(avatarPresentation(state).action, 'waiting-bloom');
+	assert.equal(avatarPresentation({ ...state, phase: 'tool' }).action, 'inspect');
+	assert.equal(avatarPresentation({ ...state, phase: null, lastActivity: state.now }).action, 'idle');
+});

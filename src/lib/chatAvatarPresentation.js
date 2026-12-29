@@ -29,7 +29,7 @@ export function avatarPresentation({ phase, feedback, lastActivity, now }) {
 		case 'thinking': return { action: 'waiting-bloom' };
 		case 'typing': return { action: 'input' };
 		case 'tool': return { action: 'inspect' };
-		case 'busy': return { action: 'idle' };
+		case 'busy': return { action: 'waiting-bloom' };
 	}
 	const emotion = feedback?.technical ? feedback.next : feedback;
 	if (emotion && emotion.until > now) {

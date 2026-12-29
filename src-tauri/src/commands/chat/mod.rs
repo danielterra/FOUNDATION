@@ -474,6 +474,7 @@ pub async fn chat__send_and_reply(
         thinking_enabled.unwrap_or(false),
         true,
         &cancellation,
+        None,
     )
     .await?;
 
@@ -486,9 +487,9 @@ pub async fn chat__get_recent_messages(
     conversation_id: String,
     executor: State<'_, DbExecutor>,
     processing: State<'_, ConversationProcessingState>,
+    cancellation: State<'_, CancellationState>,
 ) -> Result<serde_json::Value, String> {
-    let conv_id = conversation_id;
-    let actually_processing = processing.is_active(&conv_id);
+    let conv_id = conversation_id.clone();
 
     let display_units = executor.read(move |conn| {
         // Over-fetch raw messages to account for intermediate tool_result / tool_use messages
@@ -835,6 +836,9 @@ pub async fn chat__get_recent_messages(
         }))
     }).await?;
 
+    // @ac foundation:AcceptanceCriterion_1798507219817
+    // Sample after the potentially slow history read, including direct / resumed turns.
+    let actually_processing = processing.is_processing(&cancellation, &conversation_id);
     // is_processing comes from in-memory state, not DB inference.
     // DB-based heuristics (e.g. "last message is user text") incorrectly return true after
     // app restart when nothing is actually running, blocking retry and edit buttons.
@@ -845,6 +849,10 @@ pub async fn chat__get_recent_messages(
             m.insert(
                 "is_processing".to_string(),
                 serde_json::Value::Bool(actually_processing),
+            );
+            m.insert(
+                "compaction_execution_id".to_owned(),
+                serde_json::json!(compaction::current_execution(&conversation_id)),
             );
             serde_json::Value::Object(m)
         })
@@ -1193,6 +1201,10 @@ pub async fn chat__recover_pending_tools(
         &format!("[RECOVERY] Most recent conversation: {}", conv_id),
     );
 
+    let processing = app.state::<ConversationProcessingState>();
+    if !processing.can_recover(&cancellation, &conv_id) || history_reset::is_reserved(&conv_id) {
+        return Ok(0);
+    }
     let _action = history_reset::reserve(&conv_id, false)?;
     let (history, _) = load_conversation_history(&executor, &conv_id, max_tokens).await?;
 
@@ -1294,6 +1306,18 @@ pub async fn chat__recover_pending_tools(
         return Ok(0);
     }
 
+    if !processing.can_recover(&cancellation, &conv_id) {
+        return Ok(0);
+    }
+
+    // @ac foundation:AcceptanceCriterion_1798507219817
+    // Subscribe observers to the same phases as a direct turn, including
+    // a scoped terminal event if tool recovery fails before entering the engine.
+    let _resume = RecoveryStatus(&app, &conv_id);
+    let mut cancel_rx = cancellation.begin(&conv_id);
+    app.emit("ai-status", serde_json::json!({
+        "status": "Retomando...", "phase": "prep", "conversationId": conv_id
+    })).ok();
     if last_msg.role == "assistant" && has_tool_use {
         if has_truncated_tool {
             super::log_backend(
@@ -1341,25 +1365,33 @@ pub async fn chat__recover_pending_tools(
         }
     }
 
-    run_conversation_from_current_state(
+    if cancel_rx.try_recv().is_ok() {
+        return Ok(0);
+    }
+    recovery::run_with_optional_replay(
         app.clone(),
         executor.inner().clone(),
         conv_id.clone(),
         &cancellation,
-        true,
+        false,
+        None,
+        Some(cancel_rx),
     )
     .await?;
-
-    // Always clear the ai-status chip after recovery regardless of silent mode — the chip
-    // may be stuck showing a stale status from the previous interrupted run.
-    use tauri::Emitter;
-    app.emit(
-        "ai-status",
-        serde_json::json!({ "status": null, "conversationId": conv_id }),
-    )
-    .ok();
-
     Ok(1)
+}
+
+// @ac foundation:AcceptanceCriterion_1798507219953
+struct RecoveryStatus<'a>(&'a tauri::AppHandle, &'a str);
+
+impl Drop for RecoveryStatus<'_> {
+    fn drop(&mut self) {
+        if !self.0.state::<CancellationState>().has_running_turn(self.1) {
+            self.0.emit("ai-status", serde_json::json!({
+                "status": null, "conversationId": self.1
+            })).ok();
+        }
+    }
 }
 
 #[tauri::command]

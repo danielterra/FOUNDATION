@@ -119,6 +119,13 @@
 	});
 	let convLoading = $state({}); // {[iri]: {isLoading, aiStatus, elapsedSeconds, elapsedInterval}}
 	let compactions = $state({});
+	// @ac foundation:AcceptanceCriterion_1798507219817
+	// A history snapshot may resolve after a newer event for the same chat.
+	const activityChanges = new Map();
+	const compactionChanges = new Map();
+	function changed(versions, iri) {
+		versions.set(iri, (versions.get(iri) ?? 0) + 1);
+	}
 	let activeOperation = $derived(convLoading[activeConversationIri]?.isLoading
 		? convLoading[activeConversationIri] : compactions[activeConversationIri]);
 	let aiStatus = $derived(activeOperation?.aiStatus ??
@@ -234,8 +241,6 @@
 	}
 	let loadMessagesVersion = 0;
 	let loadMoreMessagesVersion = 0;
-	let unlistenToolRefresh = null;
-	let unlistenHistoryReset = null;
 	let requestToolRefresh = null;
 	let chatDestroyed = false;
 	onDestroy(() => {
@@ -245,8 +250,6 @@
 		objectiveSub.destroy();
 		modelLoader.invalidate();
 		window.removeEventListener('foundation:settings-closed', onSettingsClosed);
-		unlistenToolRefresh?.();
-		unlistenHistoryReset?.();
 	});
 	let thinkingEnabled = $state(localStorage.getItem('thinking_enabled') !== 'false');
 	$effect(() => {
@@ -388,29 +391,50 @@
 		loadMessages();
 	});
 
+	// Svelte only runs synchronous onMount disposers. An unmounted panel must
+	// never receive a later recovery event or start a second initialization.
+	const chatListeners = [];
+	onDestroy(() => {
+		for (const unlisten of chatListeners) unlisten();
+		clearStreaming();
+		retryTraceStarts.clear();
+		conversationSub.destroy();
+		for (const entry of Object.values(compactions)) clearInterval(entry.interval);
+		for (const entry of Object.values(convLoading)) clearInterval(entry.elapsedInterval);
+	});
+
 	onMount(async () => {
 		requestLocation();
 
 		window.addEventListener('foundation:settings-closed', onSettingsClosed);
 
-		const { listen } = await import('@tauri-apps/api/event');
+		const events = await import('@tauri-apps/api/event');
+		async function listen(name, receive) {
+			if (chatDestroyed) return;
+			const off = await events.listen(name, event => {
+				if (!chatDestroyed) receive(event);
+			});
+			if (chatDestroyed) off();
+			else chatListeners.push(off);
+		}
 
 		const initializeApp = async () => {
 			const t0 = performance.now();
 			console.debug('[INIT] initializeApp start');
 			await modelLoader.load(activeConversationIri);
 			console.debug(`[INIT] loadActiveModelInfo=${Math.round(performance.now() - t0)}ms`);
+			if (chatDestroyed) return;
 			await initializeAI();
+			if (chatDestroyed) return;
 			console.debug(`[INIT] initializeAI=${Math.round(performance.now() - t0)}ms`);
 			await loadMessages();
 		};
 
-		const unlistenClear = await listen('chat-history-cleared', ({ payload }) => {
+		await listen('chat-history-cleared', ({ payload }) => {
 			if (!clearing) resetTimeline(payload.conversationId);
 		});
-		if (chatDestroyed) unlistenClear();
-		else unlistenHistoryReset = unlistenClear;
-		const unlistenImport = await listen('import-complete', async () => {
+
+		await listen('import-complete', async () => {
 			await initializeApp();
 		});
 
@@ -442,17 +466,14 @@
 			}
 		};
 		requestToolRefresh = refreshTools;
-		const unlistenMessages = await listen('chat-message-added', async (event) => {
+		await listen('chat-message-added', async (event) => {
 			if (event.payload?.conversationId && event.payload.conversationId === activeConvIriRef) {
 				await refreshTools();
 			}
 		});
-		if (chatDestroyed) unlistenMessages();
-		else unlistenToolRefresh = unlistenMessages;
 
-		await initializeApp();
 
-		const unlistenDelta = await listen('chat-ai-delta', (event) => {
+		await listen('chat-ai-delta', (event) => {
 			const { conversationId, type, text } = event.payload;
 			if (chatDestroyed || conversationId !== activeConvIriRef) return;
 			const state = convLoading[conversationId];
@@ -468,26 +489,12 @@
 			if (type === 'speak' && typeof text === 'string') onConfirmedAnswerChunk(text);
 		});
 
-		const unlistenCompaction = await listen('chat-compaction-status', (event) => {
+		await listen('chat-compaction-status', (event) => {
 			const { conversationId, executionId, active } = event.payload ?? {};
-			if (!conversationId || executionId == null) return;
-			const old = compactions[conversationId];
-			noteAvatarActivity(conversationId);
-			if (active) {
-				if (old?.interval) clearInterval(old.interval);
-				const start = Date.now();
-				const interval = setInterval(() => {
-					if (compactions[conversationId]?.executionId !== executionId) return;
-					compactions[conversationId].elapsedSeconds = Math.floor((Date.now() - start) / 1000);
-				}, 1000);
-				compactions[conversationId] = { executionId, interval, elapsedSeconds: 0 };
-			} else if (old?.executionId === executionId) {
-				clearInterval(old.interval);
-				delete compactions[conversationId];
-			}
+			syncCompaction(conversationId, executionId, active);
 		});
 
-		const unlistenAIStatus = await listen('ai-status', (event) => {
+		await listen('ai-status', (event) => {
 			// @story foundation:UserStory_1780070472153
 			// @ac foundation:AcceptanceCriterion_1780782291065
 			// @ac foundation:AcceptanceCriterion_1780782291134
@@ -503,13 +510,14 @@
 			}
 		});
 
-		const unlistenAIError = await listen('ai-error', (event) => {
-			stopAIStatus(activeConvIriRef);
+		await listen('ai-error', (event) => {
+			// Recovery reports failure separately from its scoped terminal status.
+			if (event.payload?.conversationId && event.payload.conversationId !== activeConvIriRef) return;
 			if (event.payload?.message) {
 				showError(event.payload.message);
 			}
 		});
-		const unlistenRetryDispatch = await listen('chat-retry-provider-dispatch', (event) => {
+		await listen('chat-retry-provider-dispatch', (event) => {
 			const id = event.payload?.attemptId;
 			const started = retryTraceStarts.get(id);
 			if (started === undefined) return;
@@ -521,23 +529,12 @@
 			inputText += (inputText ? ' ' : '') + e.detail.text;
 			textareaElement?.focus();
 		}
+		if (chatDestroyed) return;
 		document.addEventListener('chat-inject', handleChatInject);
+		chatListeners.push(() => document.removeEventListener('chat-inject', handleChatInject));
 
-		return () => {
-			unlistenImport();
-			unlistenDelta();
-			unlistenAIStatus();
-			unlistenCompaction();
-			for (const entry of Object.values(compactions)) clearInterval(entry.interval);
-			unlistenAIError();
-			unlistenRetryDispatch();
-			retryTraceStarts.clear();
-			document.removeEventListener('chat-inject', handleChatInject);
-			conversationSub.destroy();
-			for (const state of Object.values(convLoading)) {
-				if (state.elapsedInterval) clearInterval(state.elapsedInterval);
-			}
-		};
+		// ai__initialize can resume a turn immediately. Listen before invoking it.
+		await initializeApp();
 	});
 
 	function autoResizeTextarea() {
@@ -609,6 +606,8 @@
 		}
 		const version = ++loadMessagesVersion;
 		const convIri = activeConversationIri;
+		const generation = activityChanges.get(convIri);
+		const compaction = compactionChanges.get(convIri);
 		try {
 			// Serial fetch: snapshotTx must be captured AFTER get_recent_messages so it
 			// represents a TX <= the max TX already present in the returned messages —
@@ -621,7 +620,7 @@
 			const snapTx = await invoke('chat__get_conversation_snapshot_tx', {
 				conversationId: convIri,
 			}).catch(() => 0);
-			if (version !== loadMessagesVersion || activeConversationIri !== convIri) return;
+			if (chatDestroyed || version !== loadMessagesVersion || activeConversationIri !== convIri) return;
 			hasMoreMessages = result.messages.length === messageLimit;
 			messages = result.messages;
 			snapshotTx = /** @type {number} */ (snapTx);
@@ -629,7 +628,16 @@
 			conversationSub.setSinceTx(snapshotTx);
 			conversationSub.replayMissed();
 			isLoadingMessages = false;
-			syncLoadingFromDb(result.is_processing, activeConversationIri);
+			if (generation === activityChanges.get(convIri)) {
+				syncLoadingFromDb(result.is_processing, convIri);
+			}
+			if (compaction === compactionChanges.get(convIri) && 'compaction_execution_id' in result) {
+				const id = result.compaction_execution_id;
+				const old = compactions[convIri]?.executionId;
+				if (id !== old && (id != null || old != null)) {
+					syncCompaction(convIri, id ?? old, id != null);
+				}
+			}
 		} catch (err) {
 			if (version !== loadMessagesVersion) return;
 			console.error('Failed to load messages:', err);
@@ -690,7 +698,27 @@
 		}
 	}
 
+	function syncCompaction(conversationId, executionId, active) {
+		changed(compactionChanges, conversationId);
+		if (!conversationId || executionId == null) return;
+		const old = compactions[conversationId];
+		noteAvatarActivity(conversationId);
+		if (active) {
+			if (old?.interval) clearInterval(old.interval);
+			const start = Date.now();
+			const interval = setInterval(() => {
+				if (compactions[conversationId]?.executionId !== executionId) return;
+				compactions[conversationId].elapsedSeconds = Math.floor((Date.now() - start) / 1000);
+			}, 1000);
+			compactions[conversationId] = { executionId, interval, elapsedSeconds: 0 };
+		} else if (old?.executionId === executionId) {
+			clearInterval(old.interval);
+			delete compactions[conversationId];
+		}
+	}
+
 	function startAIStatus(status, iri = activeConversationIri, phase = 'llm', avatarPhase = null) {
+		changed(activityChanges, iri);
 		noteAvatarActivity(iri, phase === 'prep' ? null : undefined);
 		const existing = convLoading[iri];
 		if (existing?.elapsedInterval) clearInterval(existing.elapsedInterval);
@@ -715,6 +743,7 @@
 	}
 
 	function stopAIStatus(iri = activeConversationIri) {
+		changed(activityChanges, iri);
 		const existing = convLoading[iri];
 		if (!existing) return;
 		if (existing.aiStatus) noteAvatarActivity(iri);
@@ -760,7 +789,7 @@
 
 	async function retryMessage(iri) {
 		const convIri = activeConversationIri;
-		if (clearing || (convLoading[convIri]?.isLoading ?? false) || !isInitialized) return;
+		if (clearing || activeOperation || !isInitialized) return;
 		if (iri.startsWith('optimistic_')) return;
 
 		const attemptId = crypto.randomUUID();

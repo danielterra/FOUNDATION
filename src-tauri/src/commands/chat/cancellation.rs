@@ -101,4 +101,57 @@ impl ConversationProcessingState {
             .unwrap_or_else(|e| e.into_inner())
             .contains(conv_id)
     }
+
+    // @story foundation:UserStory_1780070472153
+    // @ac foundation:AcceptanceCriterion_1798507219817
+    // Direct sends, edits and startup recovery run outside the background queue.
+    pub(super) fn is_processing(&self, turns: &AiCancellationState, id: &str) -> bool {
+        self.is_active(id) || turns.has_running_turn(id)
+    }
+
+    // @ac foundation:AcceptanceCriterion_1798507219953
+    // A queued initialization (e.g. another view mounted) must not replay a
+    // user's Stop. A new explicit turn resets this flag in begin().
+    pub(super) fn can_recover(&self, turns: &AiCancellationState, id: &str) -> bool {
+        !self.is_processing(turns, id) && !turns.is_cancelled(id)
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+
+    #[test]
+    fn reopening_recognizes_a_direct_turn_outside_the_queue_and_its_end() {
+        let queue = ConversationProcessingState::new();
+        let turns = AiCancellationState::new();
+        let rx = turns.begin("chat:a");
+        assert!(!queue.is_active("chat:a"));
+        assert!(queue.is_processing(&turns, "chat:a"));
+        assert!(!queue.is_processing(&turns, "chat:b"));
+        drop(rx);
+        assert!(!queue.is_processing(&turns, "chat:a"));
+        assert!(queue.try_acquire("chat:a"));
+        assert!(queue.is_processing(&turns, "chat:a"));
+        queue.release("chat:a");
+        assert!(!queue.is_processing(&turns, "chat:a"));
+    }
+
+    #[test]
+    fn reopening_never_restarts_a_live_or_explicitly_stopped_turn() {
+        let queue = ConversationProcessingState::new();
+        let turns = AiCancellationState::new();
+        let mut rx = turns.begin("chat:a");
+        assert!(!queue.can_recover(&turns, "chat:a"));
+        turns.cancel("chat:a");
+        assert!(rx.try_recv().is_ok());
+        assert!(!queue.is_processing(&turns, "chat:a"));
+        assert!(!queue.can_recover(&turns, "chat:a"));
+        assert!(queue.can_recover(&turns, "chat:b"));
+        let next = turns.begin("chat:a");
+        assert!(queue.is_processing(&turns, "chat:a"));
+        drop(next);
+        assert!(queue.can_recover(&turns, "chat:a"));
+        assert!(!ConversationProcessingState::new().is_processing(&AiCancellationState::new(), "chat:a"));
+    }
 }

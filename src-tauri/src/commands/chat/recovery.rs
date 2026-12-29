@@ -357,7 +357,7 @@ pub async fn run_conversation_from_current_state(
     cancellation: &AiCancellationState,
     silent: bool,
 ) -> Result<(), String> {
-    run_with_optional_replay(app, executor, conversation_id, cancellation, silent, None).await
+    run_with_optional_replay(app, executor, conversation_id, cancellation, silent, None, None).await
 }
 
 pub(super) async fn run_conversation_after_replay(
@@ -367,16 +367,17 @@ pub(super) async fn run_conversation_after_replay(
     cancellation: &AiCancellationState,
     replay: ReplayOptions,
 ) -> Result<(), String> {
-    run_with_optional_replay(app, executor, conversation_id, cancellation, false, Some(replay)).await
+    run_with_optional_replay(app, executor, conversation_id, cancellation, false, Some(replay), None).await
 }
 
-async fn run_with_optional_replay(
+pub(super) async fn run_with_optional_replay(
     app: tauri::AppHandle,
     executor: DbExecutor,
     conversation_id: String,
     cancellation: &AiCancellationState,
     silent: bool,
     replay: Option<ReplayOptions>,
+    cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<(), String> {
     let validation_started = std::time::Instant::now();
     let conv_id_for_validation = conversation_id.clone();
@@ -467,6 +468,7 @@ async fn run_with_optional_replay(
         thinking,
         measure_generation,
         cancellation,
+        cancel_rx,
     )
     .await
 }

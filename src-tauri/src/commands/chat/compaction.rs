@@ -27,7 +27,12 @@ fn active_compactions(
 }
 
 pub(super) fn is_compacting(conversation: &str) -> bool {
-    active_compactions().lock().unwrap_or_else(|e| e.into_inner()).contains_key(conversation)
+    current_execution(conversation).is_some()
+}
+
+pub(super) fn current_execution(conversation: &str) -> Option<u64> {
+    active_compactions().lock().unwrap_or_else(|e| e.into_inner())
+        .get(conversation).map(|entry| entry.id)
 }
 
 struct CompactionGuard {

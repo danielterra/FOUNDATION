@@ -16,6 +16,12 @@ const EXPIRED: &str = "Esta mensagem pertence ao histórico anterior.";
 static ACTIVE: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
 pub(super) struct Reservation(String);
 
+// A remount may request recovery while a submitted message is still being
+// prepared. Do not reclaim the same message or cancel its live provider.
+pub(super) fn is_reserved(id: &str) -> bool {
+    ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).contains_key(id)
+}
+
 pub(super) fn reserve(id: &str, exclusive: bool) -> Result<Reservation, String> {
     let mut map = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
     match map.get_mut(id) {
@@ -110,8 +116,7 @@ pub async fn chat__clear_history(
     processing: State<'_, ConversationProcessingState>,
 ) -> Result<(), String> {
     let _reservation = reserve(&conversation_id, true)?;
-    if processing.is_active(&conversation_id)
-        || cancellation.has_running_turn(&conversation_id)
+    if processing.is_processing(&cancellation, &conversation_id)
         || compaction::is_compacting(&conversation_id)
     {
         return Err(BUSY.into());
