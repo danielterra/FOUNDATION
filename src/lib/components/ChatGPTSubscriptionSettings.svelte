@@ -5,6 +5,7 @@
 	import { Button } from '#lib/components/ui/button';
 	import { Input } from '#lib/components/ui/input';
 	import * as Dialog from '#lib/components/ui/dialog';
+	import OpenAIReasoningEffort from './OpenAIReasoningEffort.svelte';
 	import chatgptLogo from '#lib/assets/providers/chatgpt-logo-white.svg';
 
 	let {
@@ -31,6 +32,7 @@
 	let disconnecting = $state(false);
 	let statusError = $state('');
 	let models = $state([]);
+	let modelsServiceIri = $state('');
 	let modelsLoading = $state(false);
 	let modelsError = $state('');
 	let modelPickerOpen = $state(false);
@@ -46,6 +48,12 @@
 	let destroyed = false;
 
 	let selectedModel = $derived(models.find((model) => model.iri === selectedModelId) ?? null);
+
+	$effect(() => {
+		if (connection.status === 'connected' && connection.planUsageEnabled && serviceIri && serviceIri !== modelsServiceIri) {
+			void loadModels();
+		}
+	});
 
 	$effect(() => {
 		onConnectionStatusChange?.({
@@ -156,6 +164,7 @@
 
 	async function loadModels() {
 		const loadSequence = ++modelLoadSequence;
+		modelsServiceIri = serviceIri;
 		modelsLoading = true;
 		modelsError = '';
 		try {
@@ -381,6 +390,9 @@
 					<strong>{selectedModel.label}</strong>
 					{#if selectedModel.ownedBy}<span>{selectedModel.ownedBy}</span>{/if}
 				</div>
+				{#if serviceIri && modelsServiceIri === serviceIri}
+					<OpenAIReasoningEffort {serviceIri} modelIri={selectedModelId} disabled={modelSaving || disconnecting} />
+				{/if}
 			{:else if selectedModelId}
 				<div class="chatgpt-error" role="status">
 					O modelo configurado{selectedModelName ? ` (${selectedModelName})` : ''} não está disponível nesta conta. Escolha explicitamente outro modelo para continuar.

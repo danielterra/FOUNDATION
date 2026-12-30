@@ -505,8 +505,10 @@ pub(crate) fn execution_instructions(
     ), assignee);
     if scope.allows("define_property") {
         instructions.push_str(concat!(
-            "For authorized schema work, inspect compatible definitions, reuse or implement them, ",
-            "and check materialized results before declaring a capability missing. "
+            "For authorized schema work, apply the smallest valid missing definition once the ",
+            "inputs are known. A missing direct operator does not rule out composition. Check ",
+            "a keyed owner, filtered references, separate aggregate and derived formula. ",
+            "Inspect the resulting definitions and materialized output. "
         ));
     }
     instructions.push_str(concat!(

@@ -454,6 +454,7 @@ async fn measured_chat_path(db: crate::owl::Connection, cases: &[(String, Vec<St
         base_url: "test:fake".into(),
         fallback_models: vec![],
         model_identifier: "fixture".into(),
+        reasoning_effort: None,
         base_system_prompt: String::new(),
         system_prompt: String::new(),
         budget: Default::default(),

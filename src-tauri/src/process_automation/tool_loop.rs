@@ -497,13 +497,11 @@ pub(crate) async fn run_with_generator(
                     reviewed = true;
                     result_blocks.push(ContentBlock::ToolResult {
                         tool_use_id: tc.id.clone(),
-                        content: serde_json::Value::String(concat!(
-                            "No report or status was saved. Review remaining gaps once. ",
-                            "You are the assignee. Check the actual tool contracts and existing patterns. ",
-                            "If already verified, finish for final report collection. Otherwise use a viable authorized alternative and verify it. ",
-                            "Never repeat an effect or bypass a restriction. If none is safe, submit the ",
-                            "rejection with evidence, the precise blocker, partial work and next action."
-                        ).into()),
+                        content: serde_json::Value::String(
+                            crate::ai::functions::specialist_review::review(
+                                &config.tools, config.control_modeling.is_some(),
+                            ),
+                        ),
                         is_error: Some(true),
                     });
                     continue;
@@ -1039,6 +1037,15 @@ async fn compact_messages(
         tool_choice: None,
     };
 
+    // The summary is not the final response to the pending tool call.
+    let isolated;
+    let provider = match provider {
+        AiProvider::OpenAIResponses(active) => {
+            isolated = AiProvider::OpenAIResponses(active.for_summary());
+            &isolated
+        }
+        other => other,
+    };
     crate::ai::context_budget::admit(provider, &mut req, budget, false).ok()?;
     let response = provider.generate(req).await.ok()?;
     let summary = response.content;

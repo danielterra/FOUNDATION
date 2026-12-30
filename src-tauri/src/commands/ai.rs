@@ -1821,6 +1821,30 @@ pub async fn ai__chatgpt_acknowledge_plan_use(
 
 #[tauri::command]
 #[allow(non_snake_case)]
+pub async fn ai__chatgpt_get_reasoning_effort(
+    serviceIri: String, modelIri: String, executor: State<'_, DbExecutor>,
+) -> Result<serde_json::Value, String> {
+    executor.read(move |conn| {
+        validate_openai_model_catalog_service(conn, &serviceIri)?;
+        crate::ai::openai_effort::read(conn, &serviceIri, &modelIri)
+    }).await
+}
+
+#[tauri::command]
+#[allow(non_snake_case)]
+pub async fn ai__chatgpt_set_reasoning_effort(
+    serviceIri: String, modelIri: String, effort: String, executor: State<'_, DbExecutor>,
+) -> Result<serde_json::Value, String> {
+    let saved = executor.write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
+        validate_openai_model_catalog_service(conn, &serviceIri)?;
+        let settings = crate::ai::openai_effort::save(conn, &serviceIri, &modelIri, &effort)?;
+        serde_json::to_string(&settings).map_err(|e| e.to_string())
+    }).await?;
+    serde_json::from_str(&saved).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(non_snake_case)]
 pub async fn ai__chatgpt_list_models(
     serviceIri: String,
     executor: State<'_, DbExecutor>,

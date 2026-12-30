@@ -251,7 +251,8 @@ Format: {"targetClass":"<class_iri>","filters":[...],"orderBy":[{"propertyIri":"
 
 orderBy is an optional array of property IRIs and directions (asc or desc; default asc). limit is an optional non-negative integer limiting the selected results. Ordering determines selection; stored references are a set, so consumers must request their desired reading order separately.
 
-Each filter: {"propertyIri":"<prop_iri>","operator":"<op>","value":"<literal>"}
+Filters combine with AND. Values can be IRIs. For grouping, use one owner per confirmed combination of keys. Match each source field to its owner field, e.g. from eq {{self.ex:owner}}, to eq {{self.ex:peer}}, unit eq {{self.ex:unit}}. Swap the first two bindings for the reverse direction. Omit limit for complete totals.
+Each filter: {"propertyIri":"<prop_iri>","operator":"<op>","value":"<literal or IRI>"}
 Operators: eq, neq, gt, lt, gte, lte, between, exists, not_exists
 - eq/neq/gt/lt/gte/lte: compare property value to "value" (literal or {{self.prop_iri}} to read from the owner instance)
 - between: requires "valueFrom" and "valueTo" instead of "value"
@@ -1632,6 +1633,8 @@ mod query_config_description_tests {
             assert!(field.contains("same property"), "{field}");
             assert!(field.contains("SOMA({{ex:items}}.ex:amount)"), "{field}");
         }
+        assert!(description.contains("combine with AND"));
+        assert!(description.contains("{{self.ex:peer}}"));
         assert!(description.contains("orderBy"));
         assert!(description.contains("propertyIri"));
         assert!(description.contains("direction"));

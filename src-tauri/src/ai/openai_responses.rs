@@ -6,10 +6,15 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use tauri::Emitter;
 
+mod reasoning;
+use reasoning::ReasoningReplay;
+
 pub struct OpenAIResponsesProvider {
     bearer_token: String,
     model: String,
     client: reqwest::Client,
+    reasoning_effort: Option<String>,
+    replay: ReasoningReplay,
 }
 
 enum StreamEvent {
@@ -53,17 +58,21 @@ impl ResponseStreamAccumulator {
         .min_by_key(|(index, _)| *index)
     }
 
-    fn finish(mut self) -> Result<(GenerateResponse, Vec<String>), String> {
+    fn finish(
+        mut self,
+        replay: &ReasoningReplay,
+    ) -> Result<(GenerateResponse, Vec<String>), String> {
         let mut trailing_deltas = Vec::new();
         if self.buffer.iter().any(|byte| !byte.is_ascii_whitespace()) {
             let event_block = std::mem::take(&mut self.buffer);
             self.process_event_block(&event_block, &mut trailing_deltas)?;
         }
 
-        let mut response =
-            OpenAIResponsesProvider::parse_completed(self.completed.as_ref().ok_or_else(
-                || "OpenAI Responses stream ended without response.completed".to_string(),
-            )?)?;
+        let completed = self.completed.as_ref().ok_or_else(|| {
+            "OpenAI Responses stream ended without response.completed".to_string()
+        })?;
+        let mut response = OpenAIResponsesProvider::parse_completed(completed)?;
+        replay.capture(completed, &response.tool_calls);
         if !self.text.is_empty() {
             response.content = self.text;
         }
@@ -113,6 +122,8 @@ impl OpenAIResponsesProvider {
             bearer_token,
             model,
             client,
+            reasoning_effort: None,
+            replay: ReasoningReplay::default(),
         }
     }
 
@@ -125,7 +136,28 @@ impl OpenAIResponsesProvider {
             bearer_token,
             model,
             client,
+            reasoning_effort: None,
+            replay: ReasoningReplay::default(),
         }
+    }
+
+    // A side request can finish between tool selection and execution. Share
+    // transport settings, never the active turn's encrypted continuation.
+    pub(crate) fn for_summary(&self) -> Self {
+        Self {
+            bearer_token: self.bearer_token.clone(),
+            model: self.model.clone(),
+            client: self.client.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
+            replay: ReasoningReplay::default(),
+        }
+    }
+
+    pub(crate) fn with_effort(mut self, effort: Option<String>) -> Self {
+        self.reasoning_effort = effort.filter(|level| {
+            crate::ai::openai_effort::options(&self.model).contains(&level.as_str())
+        });
+        self
     }
 
     pub(super) fn tokenizer(&self) -> Option<&'static tiktoken_rs::CoreBPE> {
@@ -173,6 +205,8 @@ impl OpenAIResponsesProvider {
             }
         }
 
+        // Only a real result authorizes replay. Orphan repair comes afterwards.
+        self.replay.inject(&mut input);
         let repaired_call_ids = repair_missing_function_call_outputs(&mut input);
         for call_id in &repaired_call_ids {
             crate::commands::log_backend(
@@ -190,6 +224,9 @@ impl OpenAIResponsesProvider {
             "stream": true,
             "max_output_tokens": request.max_tokens.unwrap_or(4096),
         });
+        if let Some(effort) = &self.reasoning_effort {
+            body["reasoning"] = json!({"effort": effort});
+        }
         if !instructions.is_empty() {
             body["instructions"] = json!(instructions.join("\n\n"));
         }
@@ -247,6 +284,25 @@ impl OpenAIResponsesProvider {
         Some(retry_body)
     }
 
+    // Only dispatch emits this trace. Budget probes may build the same body many times.
+    fn dispatch_metadata(body: &Value, streaming: bool) -> Option<String> {
+        let model = body["model"].as_str()?;
+        let levels = crate::ai::openai_effort::options(model);
+        if levels.is_empty() {
+            return None;
+        }
+        let effort = body["reasoning"]["effort"].as_str()
+            .filter(|level| levels.contains(level)).unwrap_or("default");
+        let input = body["input"].as_array()?;
+        let count = |kind: &str| input.iter().filter(|v| v["type"] == kind).count();
+        let opaque_bytes: usize = input.iter().filter_map(|v| v["encrypted_content"].as_str())
+            .map(str::len).sum();
+        Some(format!(
+            "[OPENAI RESPONSES] model={model} effort={effort} stream_ui={streaming} tool_outputs={} opaque_items={} opaque_bytes={opaque_bytes}",
+            count("function_call_output"), count("reasoning")
+        ))
+    }
+
     async fn send_with_temperature_compatibility_retry(
         &self,
         body: Value,
@@ -300,6 +356,7 @@ impl OpenAIResponsesProvider {
     }
 
     async fn collect_stream(
+        &self,
         response: reqwest::Response,
         mut on_text_delta: impl FnMut(&str),
     ) -> Result<GenerateResponse, String> {
@@ -312,7 +369,7 @@ impl OpenAIResponsesProvider {
                 on_text_delta(&delta);
             }
         }
-        let (response, trailing_deltas) = accumulator.finish()?;
+        let (response, trailing_deltas) = accumulator.finish(&self.replay)?;
         for delta in trailing_deltas {
             on_text_delta(&delta);
         }
@@ -321,10 +378,13 @@ impl OpenAIResponsesProvider {
 
     pub async fn generate(&self, request: GenerateRequest) -> Result<GenerateResponse, String> {
         let body = self.request_body(&request)?;
+        if let Some(metadata) = Self::dispatch_metadata(&body, false) {
+            crate::commands::log_backend("debug", &metadata);
+        }
         let response = self
             .send_with_temperature_compatibility_retry(body, "OpenAI Responses request failed")
             .await?;
-        Self::collect_stream(response, |_| {}).await
+        self.collect_stream(response, |_| {}).await
     }
 
     pub async fn generate_stream(
@@ -334,10 +394,13 @@ impl OpenAIResponsesProvider {
         conversation_id: &str,
     ) -> Result<GenerateResponse, String> {
         let body = self.request_body(&request)?;
+        if let Some(metadata) = Self::dispatch_metadata(&body, true) {
+            crate::commands::log_backend("debug", &metadata);
+        }
         let response = self
             .send_with_temperature_compatibility_retry(body, "OpenAI Responses stream failed")
             .await?;
-        Self::collect_stream(response, |delta| {
+        self.collect_stream(response, |delta| {
             app.emit(
                 "chat-ai-delta",
                 json!({"conversationId":conversation_id,"type":"text","text":delta}),
@@ -722,6 +785,176 @@ mod tests {
     }
 
     #[test]
+    fn effort_is_optional_and_scoped_to_supported_models() {
+        let p = OpenAIResponsesProvider::new_without_request_deadline(
+            "fixture".into(),
+            "gpt-6-luna".into(),
+        );
+        assert!(p
+            .request_body(&request())
+            .unwrap()
+            .get("reasoning")
+            .is_none());
+        let p = p.with_effort(Some("high".into()));
+        assert_eq!(
+            p.request_body(&request()).unwrap()["reasoning"],
+            json!({"effort":"high"})
+        );
+        let mut wire = p.request_body(&request()).unwrap();
+        wire["input"] = json!([
+            {"type":"function_call_output","output":"private"},
+            {"type":"reasoning","encrypted_content":"opaque-value"}
+        ]);
+        assert_eq!(OpenAIResponsesProvider::dispatch_metadata(&wire, true).unwrap(),
+            "[OPENAI RESPONSES] model=gpt-6-luna effort=high stream_ui=true tool_outputs=1 opaque_items=1 opaque_bytes=12");
+        wire["model"] = json!("unknown");
+        assert!(OpenAIResponsesProvider::dispatch_metadata(&wire, false).is_none());
+        for effort in [None, Some("auto".into()), Some("invalid".into())] {
+            let p = OpenAIResponsesProvider::new("fixture".into(), "gpt-6-luna".into(), 5)
+                .with_effort(effort);
+            assert!(p
+                .request_body(&request())
+                .unwrap()
+                .get("reasoning")
+                .is_none());
+        }
+    }
+
+    // @ac foundation:AcceptanceCriterion_1798645833213
+    #[test]
+    fn encrypted_reasoning_stays_on_wire_and_tracks_only_complete_tool_pairs() {
+        let new = || OpenAIResponsesProvider::new("fixture".into(), "model".into(), 5);
+        let provider = new();
+        let complete = |output: Value| {
+            let mut stream = ResponseStreamAccumulator::default();
+            let provisional = event(json!({"type":"response.output_item.added",
+                "item":{"type":"reasoning","id":"rs_tmp","encrypted_content":"provisional"}}));
+            let done = event(
+                json!({"type":"response.completed","response":{"status":"completed","output":output}}),
+            );
+            for chunk in (provisional + done.as_str()).as_bytes().chunks(7) {
+                assert!(stream.push(chunk).unwrap().is_empty());
+            }
+            let (response, deltas) = stream.finish(&provider.replay).unwrap();
+            assert!(deltas.is_empty() && response.thinking_blocks.is_empty());
+            let exported = serde_json::to_string(&response).unwrap();
+            assert!(!exported.contains("secret") && !exported.contains("cipher"));
+            response
+        };
+        let opaque = |id: &str| {
+            json!({"type":"reasoning","id":id,"encrypted_content":format!("cipher-{id}"),
+            "summary":[{"type":"summary_text","text":"secret"}],"content":[{"text":"secret"}]})
+        };
+        let call = |id: &str| json!({"type":"function_call","call_id":id,"name":"search","arguments":"{}"});
+        let calls = |ids: &[&str]| {
+            ChatMessage::with_blocks(
+                "assistant",
+                ids.iter()
+                    .map(|id| ContentBlock::ToolUse {
+                        id: id.to_string(),
+                        name: "search".into(),
+                        input: json!({}),
+                    })
+                    .collect(),
+            )
+        };
+        let results = |ids: &[&str]| {
+            ChatMessage::with_blocks(
+                "user",
+                ids.iter()
+                    .map(|id| ContentBlock::ToolResult {
+                        tool_use_id: id.to_string(),
+                        content: json!("ok"),
+                        is_error: None,
+                    })
+                    .collect(),
+            )
+        };
+
+        let first = complete(json!([
+            opaque("rs_a"),
+            opaque("rs_a"),
+            call("a"),
+            call("b")
+        ]));
+        assert_eq!(first.tool_calls.len(), 2);
+        let mut req = request();
+        req.messages
+            .extend([calls(&["a", "b"]), results(&["b", "a"])]);
+        // Task compaction may finish after tools are proposed but before they run.
+        // The summary request must neither export nor clear the active continuation.
+        let summary = provider.for_summary();
+        assert!(!summary.request_body(&req).unwrap().to_string().contains("cipher"));
+        summary.replay.capture(&json!({"output":[]}), &[]);
+        let mut interrupted = request();
+        interrupted.messages.extend([calls(&["a"]), ChatMessage::with_blocks("user", vec![
+            ContentBlock::ToolResult {
+                tool_use_id: "a".to_string(),
+                content: json!("Tool execution was interrupted before its result could be confirmed."),
+                is_error: Some(true),
+            },
+        ])]);
+        assert!(!provider.request_body(&interrupted).unwrap().to_string().contains("cipher"));
+        let body = provider.request_body(&req).unwrap();
+        assert_eq!(body, provider.request_body(&req).unwrap()); // budget probe is read-only
+        assert_eq!(body["store"], false);
+        assert!(body.get("include").is_none());
+        assert_eq!(
+            body["input"][1],
+            json!({"type":"reasoning","id":"rs_a","summary":[],"encrypted_content":"cipher-rs_a"})
+        );
+        assert_eq!(body["input"][2]["call_id"], "a");
+        assert_eq!(body["input"][3]["call_id"], "b");
+        assert_eq!(body["input"].as_array().unwrap().len(), 6);
+        assert!(!new()
+            .request_body(&req)
+            .unwrap()
+            .to_string()
+            .contains("cipher"));
+        for blocks in [
+            vec![calls(&["a"])], // repair must not authorize replay
+            vec![results(&["a"])],
+            vec![calls(&["other"]), results(&["other"])],
+            vec![calls(&["a"]), results(&["a", "a"])],
+            vec![results(&["a"]), calls(&["a"])],
+            vec![
+                calls(&["a"]),
+                results(&["a"]),
+                ChatMessage::text("user", "new turn"),
+            ],
+        ] {
+            let mut unrelated = request();
+            unrelated.messages.extend(blocks);
+            assert!(!provider
+                .request_body(&unrelated)
+                .unwrap()
+                .to_string()
+                .contains("cipher"));
+        }
+        complete(
+            json!([{"type":"reasoning","id":"rs_raw","content":[{"text":"secret"}]},
+            opaque("rs_c"), call("c"), opaque("rs_d"), call("d"), opaque("rs_unused")]),
+        );
+        req.messages
+            .extend([calls(&["c", "d"]), results(&["c", "d"])]);
+        let body = provider.request_body(&req).unwrap();
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 12);
+        assert_eq!(input[1]["id"], "rs_a");
+        assert_eq!(input[6]["id"], "rs_c");
+        assert_eq!(input[7]["call_id"], "c");
+        assert_eq!(input[8]["id"], "rs_d");
+        assert_eq!(input[9]["call_id"], "d");
+        assert!(!body.to_string().contains("secret"));
+        complete(json!([{"type":"message","content":[{"type":"output_text","text":"done"}]}]));
+        assert!(!provider
+            .request_body(&req)
+            .unwrap()
+            .to_string()
+            .contains("cipher"));
+    }
+
+    #[test]
     fn agent_paging_uses_the_common_schema_in_responses() {
         let provider = OpenAIResponsesProvider::new("token".into(), "model".into(), 30);
         let mut req = request();
@@ -891,7 +1124,7 @@ mod tests {
         for chunk in tool_call.as_bytes().chunks(7) {
             accumulator.push(chunk).unwrap();
         }
-        let (response, trailing_deltas) = accumulator.finish().unwrap();
+        let (response, trailing_deltas) = accumulator.finish(&Default::default()).unwrap();
 
         assert!(trailing_deltas.is_empty());
         assert_eq!(response.content, "Relatório pronto");
@@ -931,7 +1164,8 @@ mod tests {
             }
         });
         let response = reqwest::get(format!("http://{address}/stream")).await.unwrap();
-        let result = OpenAIResponsesProvider::collect_stream(response, |_| {}).await.unwrap();
+        let provider = OpenAIResponsesProvider::new("token".into(), "model".into(), 30);
+        let result = provider.collect_stream(response, |_| {}).await.unwrap();
         server.join().unwrap();
         assert_eq!(result.tool_calls.len(), 1);
         assert_eq!(result.tool_calls[0].input["query"], "test");
@@ -949,7 +1183,7 @@ mod tests {
             .unwrap_err()
             .contains("provider rejected request"));
 
-        let incomplete = ResponseStreamAccumulator::default().finish().unwrap_err();
+        let incomplete = ResponseStreamAccumulator::default().finish(&Default::default()).unwrap_err();
         assert!(incomplete.contains("without response.completed"));
     }
 
@@ -968,7 +1202,7 @@ mod tests {
             deltas.extend(accumulator.push(chunk).unwrap());
         }
 
-        let (response, trailing_deltas) = accumulator.finish().unwrap();
+        let (response, trailing_deltas) = accumulator.finish(&Default::default()).unwrap();
         deltas.extend(trailing_deltas);
         assert_eq!(deltas, vec!["OK"]);
         assert_eq!(response.content, "OK");
@@ -988,7 +1222,7 @@ mod tests {
             deltas.extend(accumulator.push(chunk).unwrap());
         }
 
-        let (response, trailing_deltas) = accumulator.finish().unwrap();
+        let (response, trailing_deltas) = accumulator.finish(&Default::default()).unwrap();
         deltas.extend(trailing_deltas);
         assert_eq!(deltas, vec!["ação 🚀"]);
         assert_eq!(response.content, "ação 🚀");

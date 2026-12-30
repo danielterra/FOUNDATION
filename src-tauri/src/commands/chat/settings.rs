@@ -12,6 +12,7 @@ pub struct AgentConfig {
     pub base_url: String,
     pub fallback_models: Vec<String>,
     pub model_identifier: String,
+    pub reasoning_effort: Option<String>,
     pub base_system_prompt: String,
     pub system_prompt: String,
     pub(crate) budget: crate::ai::context_budget::Budget,
@@ -189,6 +190,9 @@ pub fn load_agent_config(
         api_key,
         authentication_mode,
         is_local,
+        reasoning_effort: crate::ai::openai_effort::resolve(
+            conn, &service_iri, &model_iri, &model_identifier, &base_url,
+        )?,
         base_url,
         fallback_models,
         model_identifier,

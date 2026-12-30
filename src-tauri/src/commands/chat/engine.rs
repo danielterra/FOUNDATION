@@ -65,7 +65,7 @@ pub(super) async fn chat_provider(
             token,
             agent_config.model_identifier.clone(),
             agent_config.timeout_secs,
-        ))
+        ).with_effort(agent_config.reasoning_effort.clone()))
     } else if agent_config.base_url.contains("openrouter.ai") {
         AiProvider::OpenRouter(OpenRouterProvider::with_model(
             agent_config.api_key.clone(),
@@ -184,6 +184,10 @@ pub async fn run_conversation_loop(
         ),
     );
 
+    // Only a dispatch executed in this fresh human turn can receive an
+    // acceptance acknowledgement. Recovery and explicit retries reconcile separately.
+    let new_turn_start = (human_conversation && !silent && accepted_at.is_some()
+        && super::retry_trace::current().is_none()).then_some(cached_history.len());
     let mut iter_start = std::time::Instant::now();
 
     'main: loop {
@@ -462,7 +466,14 @@ pub async fn run_conversation_loop(
         let mut tools = build_conversation_tools_for_scope(&agent_config.tool_scope);
         super::delegation_routing::after_failed_dispatch(&cached_history, &mut system_prompt, &mut tools);
         let prior_dispatch = first_turn_ctx.as_ref().and_then(|ctx| ctx.confirmed_delegation.as_deref());
-        let receipt_only = prior_dispatch.is_some() || super::delegation_routing::latest_receipt(&cached_history).is_some();
+        // @ac foundation:AcceptanceCriterion_1798645832979
+        let acceptance = if prior_dispatch.is_none() {
+            super::delegation_routing::fresh_dispatch_confirmation(&cached_history, new_turn_start, &work)
+        } else {
+            None
+        };
+        let receipt_only = prior_dispatch.is_some() || acceptance.is_some()
+            || super::delegation_routing::latest_receipt(&cached_history).is_some();
         if receipt_only {
             tools.clear();
             system_prompt.push_str("\nUse only verified dispatch state. Explain conflicts, failures or pending work briefly. Do not dispatch again or claim an outcome without evidence.");
@@ -498,7 +509,7 @@ pub async fn run_conversation_loop(
         // @ac foundation:AcceptanceCriterion_1798553945480
         // Recover only against the human request actually present in this projection.
         // No lookup on automatic receipts, tool results, or direct dispatch.
-        if human_conversation && !direct && !silent {
+        if human_conversation && !direct && !silent && acceptance.is_none() {
             let human = |m: &AIConversationMessage| m.role=="user" && !is_task_receipt(m,&focus_state)
                 && m.content.iter().any(|b| !matches!(b,ContentBlock::ToolResult{..}));
             if let Some(message) = cached_history.iter().rev().find(|m| human(m))
@@ -552,7 +563,7 @@ pub async fn run_conversation_loop(
         let routed_delegation = first_turn_ctx.as_ref()
             .filter(|_| is_first_iteration && loop_count == 1)
             .and_then(|ctx| ctx.routed_delegation.as_ref());
-        let deterministic = routed_delegation.is_some();
+        let deterministic = routed_delegation.is_some() || acceptance.is_some();
         if !deterministic {
             // The same path handles normal sends, post-tool rounds and recovery.
             match memory_preflight.map(Ok).unwrap_or_else(||
@@ -565,15 +576,17 @@ pub async fn run_conversation_loop(
                 }
             }
         }
-        let api_result = if let Some((call, _)) = routed_delegation {
-            let response = GenerateResponse {
+        let routed_response = acceptance.or_else(|| {
+            routed_delegation.map(|(call, _)| GenerateResponse {
                 content: String::new(),
                 tool_calls: vec![call.clone()],
                 thinking_blocks: Vec::new(),
                 stop_reason: Some("tool_use".into()),
                 usage: None,
                 model_used: None,
-            };
+            })
+        });
+        let api_result = if let Some(response) = routed_response {
             tokio::select! {
                 biased;
                 _ = &mut cancel_rx => {
@@ -677,7 +690,7 @@ pub async fn run_conversation_loop(
             "info",
             &format!(
             "[ENGINE] {} in {}ms (stop_reason={}, in={}, out={}, iter_since_last={}ms)",
-            if deterministic { "Widget delegation resolved" } else { "LLM responded" },
+            if deterministic { "Delegation resolved" } else { "LLM responded" },
             llm_ms,
             stop_reason,
             usage.map(|u| u.input_tokens).unwrap_or(0),

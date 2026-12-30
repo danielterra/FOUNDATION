@@ -102,6 +102,7 @@ async fn resolve_agent_config_inner(
         max_input_tokens,
         budget,
         tool_scope,
+        reasoning_effort,
     ) = executor
         .read(move |conn| {
             #[cfg(test)]
@@ -206,6 +207,9 @@ async fn resolve_agent_config_inner(
             };
 
             let tool_scope = crate::ai::tool_scope::load_scope(conn, &agent_iri)?;
+            let reasoning_effort = crate::ai::openai_effort::resolve(
+                conn, &service_iri, &model_iri, &model_identifier, &base_url,
+            )?;
             Ok((
                 api_key,
                 authentication_mode,
@@ -217,6 +221,7 @@ async fn resolve_agent_config_inner(
                 max_input_tokens,
                 budget,
                 tool_scope,
+                reasoning_effort,
             ))
         })
         .await?;
@@ -251,6 +256,10 @@ async fn resolve_agent_config_inner(
             &fallback_models,
             timeout_secs,
         )
+    };
+    let provider = match provider {
+        AiProvider::OpenAIResponses(p) => AiProvider::OpenAIResponses(p.with_effort(reasoning_effort)),
+        provider => provider,
     };
     Ok(AgentConfig {
         provider,

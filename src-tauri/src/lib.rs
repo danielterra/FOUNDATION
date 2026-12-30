@@ -260,6 +260,8 @@ pub fn run() {
             commands::ai__chatgpt_get_connection_status,
             commands::ai__chatgpt_acknowledge_plan_use,
             commands::ai__chatgpt_list_models,
+            commands::ai__chatgpt_get_reasoning_effort,
+            commands::ai__chatgpt_set_reasoning_effort,
             commands::ai__chatgpt_disconnect,
             commands::ai__initialize,
             commands::chat__attach_file,

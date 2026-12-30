@@ -12,6 +12,8 @@
 	import * as Tooltip from '#lib/components/ui/tooltip';
 	import OpenRouterModelSelector from '#lib/components/OpenRouterModelSelector.svelte';
 	import ModelContextLimits from './ModelContextLimits.svelte';
+	import OpenAIReasoningEffort from './OpenAIReasoningEffort.svelte';
+	import { isOpenAIEffortEndpoint } from '#lib/chatgptReasoningEffort.js';
 	import ChatGPTSubscriptionSettings from '#lib/components/ChatGPTSubscriptionSettings.svelte';
 	import { aiServiceDisplayName } from '#lib/utils/aiServiceDisplayName';
 	import openRouterLogo from '#lib/assets/providers/openrouter.svg';
@@ -130,6 +132,12 @@
 	let selectedServiceIsChatGPT = $derived(selectedServiceLabel.toLowerCase().includes('chatgpt'));
 	let selectedServiceIsOpenAI = $derived(selectedServiceLabel.toLowerCase().includes('openai'));
 	let selectedServiceIsOpenAiApi = $derived(selectedServiceIsOpenAI && !selectedServiceIsChatGPT);
+	let showApiEffort = $derived(
+		selectedServiceIsOpenAiApi && !selectedServiceIsLocal && !selectedServiceIsOpenRouter
+			&& !apiKeyLoading && !!loadedApiKey.trim() && isOpenAIEffortEndpoint(loadedBaseUrl)
+			&& selectedServiceIri === loadedServiceIri && selectedModelIri === loadedModelIri
+			&& models.some((model) => model.iri === loadedModelIri)
+	);
 	let loadedServiceLabel = $derived(
 		loadedServiceIri
 			? aiServiceDisplayName(services.find((service) => service.iri === loadedServiceIri) ?? {})
@@ -1502,6 +1510,9 @@
 							{/if}
 
 						</div>
+						{#if showApiEffort}
+							<OpenAIReasoningEffort serviceIri={loadedServiceIri} modelIri={loadedModelIri} disabled={aiSaving || apiKeyDeleting} />
+						{/if}
 						{#if selectedServiceIri && loadedModelIri && !savedOpenAiModelUnavailable}
 							{#key JSON.stringify([selectedServiceIri, loadedModelIri, loadedBaseUrl, loadedFallbackModelIds])}
 								<ModelContextLimits serviceIri={selectedServiceIri} modelIri={loadedModelIri} />

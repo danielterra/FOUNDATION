@@ -536,6 +536,46 @@ pub(super) fn latest_receipt(history: &[AIConversationMessage]) -> Option<String
     receipt(blocks, id)
 }
 
+// @bug foundation:Bug_1798645844159
+// @ac foundation:AcceptanceCriterion_1798645832979
+// The tool transaction confirms acceptance only. The task-return worker owns
+// the outcome. Never ask the provider to predict it from an older receipt.
+pub(super) fn fresh_dispatch_confirmation(
+    history: &[AIConversationMessage],
+    new_turn_start: Option<usize>,
+    recent_work: &[serde_json::Value],
+) -> Option<crate::ai::GenerateResponse> {
+    let start = new_turn_start?;
+    let generated = history.get(start..)?;
+    let [earlier @ .., _, _] = generated else { return None };
+    let (blocks, id) = single_dispatch(generated)?;
+    if id.is_empty() || blocks.len() != 1 || earlier.iter().any(|m| {
+        m.content.iter().any(|b| matches!(b, ContentBlock::ToolUse { name, .. } if name == "delegate_task"))
+    }) {
+        return None;
+    }
+    let output = dispatch_result(blocks, id)?;
+    let [row] = output["results"].as_array()?.as_slice() else { return None };
+    let task = row["iri"].as_str()?;
+    let user = super::tool_execution::initiating_user_message(history)?;
+    // recent_work checks the Task, conversation, request revision, assignee
+    // and current status against the same ontology snapshot.
+    if task.trim().is_empty() || row["reused"].as_bool() != Some(false) || !recent_work.iter().any(|entry| {
+        entry["task"] == task && entry["request"] == user
+            && matches!(entry["status"].as_str(), Some("foundation:Pending" | "foundation:InProgress"))
+    }) {
+        return None;
+    }
+    Some(crate::ai::GenerateResponse {
+        content: format!("Encaminhei a tarefa `{task}` ao especialista. O resultado volta nesta conversa."),
+        tool_calls: vec![],
+        thinking_blocks: vec![],
+        stop_reason: Some("end_turn".into()),
+        usage: None,
+        model_used: None,
+    })
+}
+
 // Keep the original correlated ToolResult (including clarification candidates)
 // in the provider transcript. A receipt supplies evidence, never a canned final answer.
 pub(super) fn after_failed_dispatch(
@@ -560,6 +600,11 @@ pub(super) fn after_failed_dispatch(
 }
 
 fn receipt(blocks: &[ContentBlock], call_id: &str) -> Option<String> {
+    dispatch_result(blocks, call_id)?["results"][0]["iri"]
+        .as_str().filter(|iri| !iri.is_empty()).map(str::to_owned)
+}
+
+fn dispatch_result(blocks: &[ContentBlock], call_id: &str) -> Option<serde_json::Value> {
     for block in blocks {
         let ContentBlock::ToolResult {
             tool_use_id,
@@ -575,14 +620,7 @@ fn receipt(blocks: &[ContentBlock], call_id: &str) -> Option<String> {
         }
         if let Ok(result) = serde_json::from_str::<ToolResult>(content) {
             if result.success && *is_error == Some(false) {
-                if let Some(task) = result
-                    .result
-                    .as_ref()
-                    .and_then(|value| value["results"][0]["iri"].as_str())
-                    .filter(|iri| !iri.is_empty())
-                {
-                    return Some(task.to_owned());
-                }
+                return result.result;
             }
         }
         break;
@@ -609,6 +647,79 @@ mod tests {
     }
 
     const REQUEST: &str = "mudando de assunto… aplica kanban no widget do foundation:Project ao invés destas listas, vai ficar mais claro. Um kanban para cada classe";
+
+    // @ac foundation:AcceptanceCriterion_1798645832979
+    #[test]
+    fn only_a_new_verified_dispatch_acknowledges_acceptance_without_a_model_outcome() {
+        use crate::ai::functions::delegation;
+        let mut db = delegation::fixture();
+        let input = json!({"agent_iri":"test:widget-designer", "instruction":"Revisar o quadro",
+                           "expected_result":"Quadro validado"});
+        let create = |db: &mut Connection| delegation::create(
+            db, "test:conversation", "test:assistant", "test:user", &input, None,
+        );
+        let accepted = create(&mut db);
+        let task = accepted.result.as_ref().unwrap()["results"][0]["iri"].as_str().unwrap();
+        let state = super::super::focus::load(&db, "test:conversation").unwrap();
+        let work = state.recent_work(&db, "test:conversation", &["test:user".into()]).unwrap();
+        let message = |role: &str, iri: &str, content| AIConversationMessage {
+            iri: iri.into(), role: role.into(), content, timestamp: 0, token_count: None,
+            model: None, stop_reason: None, input_tokens: None, output_tokens: None,
+            tool_result_refs: vec![],
+        };
+        let result = |r: &ToolResult| message("user", "test:output", vec![ContentBlock::ToolResult {
+            tool_use_id: "call".into(), content: serde_json::to_string(r).unwrap(),
+            is_error: Some(!r.success), duration_ms: None,
+        }]);
+        let mut history = vec![
+            message("assistant", "test:older", vec![ContentBlock::Text {
+                text: "O especialista não conseguiu concluir o pedido. Consulte a tarefa test:older.".into(),
+            }]),
+            message("user", "test:user", vec![ContentBlock::Text { text: "Revise o quadro".into() }]),
+            message("assistant", "test:assistant", vec![ContentBlock::ToolUse {
+                id: "call".into(), name: "delegate_task".into(), input: input.clone(),
+                reason: Some("Revisar quadro".into()),
+            }]),
+            result(&accepted),
+        ];
+        history[0].stop_reason = Some(crate::commands::chat_storage::TASK_RECEIPT_STOP_REASON.into());
+        let check = fresh_dispatch_confirmation;
+        let ack = check(&history, Some(2), &work).unwrap();
+        assert_eq!(ack.content, format!("Encaminhei a tarefa `{task}` ao especialista. O resultado volta nesta conversa."));
+        assert_eq!(ack.stop_reason.as_deref(), Some("end_turn"));
+        assert!(ack.tool_calls.is_empty() && ack.thinking_blocks.is_empty() && ack.usage.is_none());
+        assert!(check(&history, None, &work).is_none(), "manual retry");
+        assert!(check(&history, Some(history.len()), &work).is_none(), "reopened history");
+        assert!(check(&history, Some(2), &[]).is_none(), "unverified task");
+        let mut pending = work.clone();
+        pending[0]["status"] = json!("foundation:Pending");
+        assert_eq!(check(&history, Some(2), &pending).unwrap().content, ack.content);
+        for (key, value) in [("task", "test:other"), ("request", "test:other"),
+            ("status", "foundation:Rejected"), ("status", "foundation:Completed")] {
+            let mut other = work.clone();
+            other[0][key] = json!(value);
+            assert!(check(&history, Some(2), &other).is_none());
+        }
+        let mut wrong_call = history.clone();
+        if let ContentBlock::ToolResult { tool_use_id, .. } = &mut wrong_call[3].content[0] {
+            *tool_use_id = "unrelated".into();
+        }
+        assert!(check(&wrong_call, Some(2), &work).is_none());
+        let mut retry = history.clone();
+        if let ContentBlock::ToolResult { is_error, .. } = &mut retry[3].content[0] {
+            *is_error = Some(true);
+        }
+        assert!(check(&retry, Some(2), &work).is_none());
+        retry.extend_from_slice(&history[2..]);
+        assert!(check(&retry, Some(2), &work).is_none(), "recovery after a failed dispatch");
+        history[3] = result(&create(&mut db));
+        assert!(check(&history, Some(2), &work).is_none(), "reused dispatch");
+        history[3] = result(&accepted);
+        history[2].content.push(ContentBlock::ToolUse {
+            id: "other".into(), name: "search".into(), input: json!({}), reason: None,
+        });
+        assert!(check(&history, Some(2), &work).is_none(), "mixed batch");
+    }
 
     fn configure_specialist(conn: &mut Connection) {
         let iri = |s, p, o: &str| Triple::new(s, p, Object::Iri(o.into()));

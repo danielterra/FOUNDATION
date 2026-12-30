@@ -44,6 +44,8 @@ fn separate_query_and_sum_isolate_counterparties_currencies_and_one_payment() {
     for class in [
         "test:Party",
         "test:Balance",
+        "test:Currency",
+        "test:Status",
         "test:Obligation",
         "test:Payment",
     ] {
@@ -58,23 +60,54 @@ fn separate_query_and_sum_isolate_counterparties_currencies_and_one_payment() {
             )
             .unwrap();
     }
-    let query = json!({
-        "targetClass": "test:Obligation",
-        "filters": [
-            {"propertyIri":"test:debtor","operator":"eq","value":"{{self.test:debtor}}"},
-            {"propertyIri":"test:creditor","operator":"eq","value":"{{self.test:creditor}}"},
-            {"propertyIri":"test:currency","operator":"eq","value":"{{self.test:currency}}"}
-        ]
-    })
-    .to_string();
-    let sum = "SOMA({{test:matches}}.test:outstanding)";
-    let common = ["test:Balance", "test:Obligation"];
+    let open = |debtor: &str, creditor: &str| {
+        json!({
+            "targetClass": "test:Obligation",
+            "filters": [
+                {"propertyIri":"test:debtor","operator":"eq","value":debtor},
+                {"propertyIri":"test:creditor","operator":"eq","value":creditor},
+                {"propertyIri":"test:currency","operator":"eq","value":"{{self.test:currency}}"},
+                {"propertyIri":"test:status","operator":"eq","value":"test:open"}
+            ]
+        })
+        .to_string()
+    };
+    let party = "{{self.test:party}}";
+    let peer = "{{self.test:peer}}";
+    let payable_sum = "SOMA({{test:payables}}.test:outstanding)";
+    // Apply the exact review template with the confirmed synthetic names.
+    // This catches incompatible query_config encoding, filters or order of definitions.
+    let mut recipe = super::specialist_review::grouped_measure_example().to_string();
+    for (from, to) in [
+        ("ex:owner", "test:party"),
+        ("ex:peer", "test:peer"),
+        ("ex:unit", "test:currency"),
+        ("ex:from", "test:debtor"),
+        ("ex:total", "test:toPay"),
+        ("ex:to", "test:creditor"),
+        ("ex:state", "test:status"),
+        ("ex:active", "test:open"),
+        ("ex:Item", "test:Obligation"),
+        ("ex:Group", "test:Balance"),
+        ("ex:items", "test:payables"),
+        ("ex:measure", "test:outstanding"),
+    ] {
+        recipe = recipe.replace(from, to);
+    }
+    let adapted: Value = serde_json::from_str(&recipe).unwrap();
+    let adapted = &adapted["operations"];
+    assert_eq!(adapted[0]["query_config"], open(party, peer));
+    assert_eq!(adapted[1]["aggregation"], payable_sum);
     let result = define(
         &mut conn,
         json!([
-            {"iri":"test:debtor","label":"Debtor","property_type":"object","domains":common,"range":"test:Party"},
-            {"iri":"test:creditor","label":"Creditor","property_type":"object","domains":common,"range":"test:Party"},
-            {"iri":"test:currency","label":"Currency","property_type":"datatype","domains":common,"range":"xsd:string"},
+            {"iri":"test:party","label":"Party","property_type":"object","domains":["test:Balance"],"range":"test:Party"},
+            {"iri":"test:peer","label":"Peer","property_type":"object","domains":["test:Balance"],"range":"test:Party"},
+            {"iri":"test:debtor","label":"Debtor","property_type":"object","domains":["test:Obligation"],"range":"test:Party"},
+            {"iri":"test:creditor","label":"Creditor","property_type":"object","domains":["test:Obligation"],"range":"test:Party"},
+            {"iri":"test:status","label":"Status","property_type":"object","domains":["test:Obligation"],"range":"test:Status"},
+            {"iri":"test:currency","label":"Currency","property_type":"object","range":"test:Currency",
+             "domains":["test:Balance","test:Obligation"]},
             {"iri":"test:amount","label":"Amount","property_type":"datatype","range":"xsd:decimal","unit":"unit:UNITLESS",
              "domains":["test:Obligation","test:Payment"]},
             {"iri":"test:settles","label":"Settles","property_type":"object","range":"test:Obligation",
@@ -83,10 +116,14 @@ fn separate_query_and_sum_isolate_counterparties_currencies_and_one_payment() {
              "domains":["test:Obligation"],"aggregation":"SOMA({{test:settles}}.test:amount)"},
             {"iri":"test:outstanding","label":"Outstanding","property_type":"datatype","range":"xsd:decimal","unit":"unit:UNITLESS",
              "domains":["test:Obligation"],"formula":"{{test:amount}} - {{test:paid}}"},
-            {"iri":"test:matches","label":"Matches","property_type":"object","range":"test:Obligation",
-             "domains":["test:Balance"],"query_config":query},
-            {"iri":"test:total","label":"Total","property_type":"datatype","range":"xsd:decimal","unit":"unit:UNITLESS",
-             "domains":["test:Balance"],"aggregation":sum}
+            adapted[0],
+            {"iri":"test:receivables","label":"Receivables","property_type":"object","range":"test:Obligation",
+             "domains":["test:Balance"],"query_config":open(peer, party)},
+            adapted[1],
+            {"iri":"test:toReceive","label":"To receive","property_type":"datatype","range":"xsd:decimal","unit":"unit:UNITLESS",
+             "domains":["test:Balance"],"aggregation":"SOMA({{test:receivables}}.test:outstanding)"},
+            {"iri":"test:net","label":"Net","property_type":"datatype","range":"xsd:decimal","unit":"unit:UNITLESS",
+             "domains":["test:Balance"],"formula":"{{test:toReceive}} - {{test:toPay}}"}
         ]),
     );
     assert!(result.success, "{:?}", result.error);
@@ -94,39 +131,99 @@ fn separate_query_and_sum_isolate_counterparties_currencies_and_one_payment() {
         &mut conn,
         json!([{
             "iri":"test:mixed","label":"Mixed","property_type":"datatype","range":"xsd:decimal","unit":"unit:UNITLESS",
-            "domains":["test:Balance"],"query_config":query,"aggregation":sum
+            "domains":["test:Balance"],"query_config":open(party, peer),"aggregation":payable_sum
         }]),
     );
     assert!(!invalid.success);
     assert!(invalid.error.unwrap().contains("same property"));
     assert!(Property::get(&conn, "test:mixed").unwrap().is_none());
 
-    let stored = Property::get(&conn, "test:matches").unwrap().unwrap();
-    let config = query_property::parse_query_config(&stored.query_config.unwrap()).unwrap();
+    let directions = [
+        ("test:payables", "test:toPay"),
+        ("test:receivables", "test:toReceive"),
+    ]
+    .map(|(refs, total)| {
+        let stored = Property::get(&conn, refs).unwrap().unwrap();
+        let config = query_property::parse_query_config(&stored.query_config.unwrap()).unwrap();
+        (refs, total, config)
+    });
     let obligations = [
-        ("test:o1", "test:a", "test:b", "USD", "100"),
-        ("test:o2", "test:a", "test:b", "USD", "20"),
-        ("test:o3", "test:b", "test:a", "USD", "31"),
-        ("test:o4", "test:a", "test:b", "EUR", "41"),
-        ("test:o5", "test:b", "test:a", "EUR", "51"),
-        ("test:other", "test:a", "test:c", "USD", "900"),
+        (
+            "test:o1",
+            "test:a",
+            "test:b",
+            "test:USD",
+            "100",
+            "test:open",
+        ),
+        ("test:o2", "test:a", "test:b", "test:USD", "20", "test:open"),
+        ("test:o3", "test:b", "test:a", "test:USD", "31", "test:open"),
+        ("test:o4", "test:a", "test:b", "test:EUR", "41", "test:open"),
+        ("test:o5", "test:b", "test:a", "test:EUR", "51", "test:open"),
+        (
+            "test:o6",
+            "test:a",
+            "test:c",
+            "test:USD",
+            "900",
+            "test:open",
+        ),
+        ("test:o7", "test:c", "test:a", "test:USD", "11", "test:open"),
+        (
+            "test:o8",
+            "test:a",
+            "test:b",
+            "test:USD",
+            "88",
+            "test:closed",
+        ),
+        (
+            "test:o9",
+            "test:b",
+            "test:a",
+            "test:EUR",
+            "99",
+            "test:closed",
+        ),
     ];
     let mut facts = ["test:a", "test:b", "test:c"]
         .map(|party| link(party, "rdf:type", "test:Party"))
         .to_vec();
-    for (id, debtor, creditor, currency, amount) in obligations {
+    facts.extend(["test:USD", "test:EUR"].map(|id| link(id, "rdf:type", "test:Currency")));
+    facts.extend(["test:open", "test:closed"].map(|id| link(id, "rdf:type", "test:Status")));
+    for (id, debtor, creditor, currency, amount, status) in obligations {
         facts.extend([
             link(id, "rdf:type", "test:Obligation"),
             link(id, "test:debtor", debtor),
             link(id, "test:creditor", creditor),
-            literal(id, "test:currency", currency, "xsd:string"),
+            link(id, "test:currency", currency),
+            link(id, "test:status", status),
             literal(id, "test:amount", amount, "xsd:decimal"),
+        ]);
+    }
+    for (id, party, peer, currency) in [
+        ("test:abUsd", "test:a", "test:b", "test:USD"),
+        ("test:abEur", "test:a", "test:b", "test:EUR"),
+        ("test:caUsd", "test:c", "test:a", "test:USD"),
+    ] {
+        facts.extend([
+            link(id, "rdf:type", "test:Balance"),
+            link(id, "test:party", party),
+            link(id, "test:peer", peer),
+            link(id, "test:currency", currency),
         ]);
     }
     owl::assert_raw_triples_with_tx(&mut conn, &facts, "test").unwrap();
 
     // Run the worker evaluators synchronously. Reapply the same payment IRI on pass three.
-    for (pass, usd_total) in ["120", "95", "95"].into_iter().enumerate() {
+    for (pass, usd) in [
+        ["120", "31", "-89"],
+        ["95", "31", "-64"],
+        ["95", "31", "-64"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
         if pass > 0 {
             let payment = [
                 link("test:p1", "rdf:type", "test:Payment"),
@@ -143,66 +240,46 @@ fn separate_query_and_sum_isolate_counterparties_currencies_and_one_payment() {
                 formula::evaluate_formula_for_instance_raw(&conn, id, "test:outstanding").unwrap();
             save_number(&mut conn, id, "test:outstanding", &due);
         }
-        for (id, debtor, creditor, currency, members, expected) in [
+        for (id, members, expected) in [
             (
                 "test:abUsd",
-                "test:a",
-                "test:b",
-                "USD",
-                vec!["test:o1", "test:o2"],
-                usd_total,
-            ),
-            (
-                "test:baUsd",
-                "test:b",
-                "test:a",
-                "USD",
-                vec!["test:o3"],
-                "31",
+                [vec!["test:o1", "test:o2"], vec!["test:o3"]],
+                usd,
             ),
             (
                 "test:abEur",
-                "test:a",
-                "test:b",
-                "EUR",
-                vec!["test:o4"],
-                "41",
+                [vec!["test:o4"], vec!["test:o5"]],
+                ["41", "51", "10"],
             ),
             (
-                "test:baEur",
-                "test:b",
-                "test:a",
-                "EUR",
-                vec!["test:o5"],
-                "51",
+                "test:caUsd",
+                [vec!["test:o7"], vec!["test:o6"]],
+                ["11", "900", "889"],
             ),
         ] {
-            if pass == 0 {
-                let owner = [
-                    link(id, "rdf:type", "test:Balance"),
-                    link(id, "test:debtor", debtor),
-                    link(id, "test:creditor", creditor),
-                    literal(id, "test:currency", currency, "xsd:string"),
-                ];
-                owl::assert_raw_triples_with_tx(&mut conn, &owner, "test").unwrap();
+            for (&(refs, total, ref config), expected_refs) in directions.iter().zip(members) {
+                let matches = query_property::evaluate_query(&conn, id, config).unwrap();
+                let links: Vec<_> = matches.iter().map(|m| link(id, refs, m)).collect();
+                owl::assert_raw_triples_with_tx(&mut conn, &links, "test").unwrap();
+                let mut actual = owl::get_all_iri_properties(&conn, id, refs).unwrap();
+                actual.sort();
+                assert_eq!(actual, expected_refs, "{id} {refs}, pass {pass}");
+                let value =
+                    aggregation::evaluate_aggregation_for_instance(&conn, id, total).unwrap();
+                save_number(&mut conn, id, total, &value);
             }
-            let matches = query_property::evaluate_query(&conn, id, &config).unwrap();
-            let links: Vec<_> = matches
-                .iter()
-                .map(|m| link(id, "test:matches", m))
-                .collect();
-            owl::assert_raw_triples_with_tx(&mut conn, &links, "test").unwrap();
-            let mut refs = owl::get_all_iri_properties(&conn, id, "test:matches").unwrap();
-            refs.sort();
-            assert_eq!(refs, members, "{id}, pass {pass}");
-            let total =
-                aggregation::evaluate_aggregation_for_instance(&conn, id, "test:total").unwrap();
-            save_number(&mut conn, id, "test:total", &total);
-            assert_eq!(
-                owl::get_all_property_values(&conn, id, "test:total").unwrap(),
-                [expected],
-                "{id}, pass {pass}"
-            );
+            let net = formula::evaluate_formula_for_instance_raw(&conn, id, "test:net").unwrap();
+            save_number(&mut conn, id, "test:net", &net);
+            for (property, amount) in ["test:toPay", "test:toReceive", "test:net"]
+                .into_iter()
+                .zip(expected)
+            {
+                assert_eq!(
+                    owl::get_all_property_values(&conn, id, property).unwrap(),
+                    [amount],
+                    "{id} {property}, pass {pass}"
+                );
+            }
         }
     }
 }
@@ -258,7 +335,10 @@ async fn task_loop_checks_one_rejection_then_executes_an_alternative_or_records_
             ]}),
         )
     };
-    let provider = || OpenAIResponsesProvider::new("fixture".into(), "gpt-4o".into(), 5);
+    let provider = || {
+        OpenAIResponsesProvider::new("fixture".into(), "gpt-6-luna".into(), 5)
+            .with_effort(Some("high".into()))
+    };
     let diagnosis =
         "Class verified. No schema write permission. Request an authorized schema change.";
     for (writable, split) in [(true, false), (true, true), (false, false), (false, true)] {
@@ -355,6 +435,9 @@ async fn task_loop_checks_one_rejection_then_executes_an_alternative_or_records_
         .await
         .unwrap();
         let requests = model.requests.lock().unwrap();
+        assert!(requests
+            .iter()
+            .all(|r| r["model"] == "gpt-6-luna" && r["reasoning"]["effort"] == "high"));
         let first = &requests[0];
         assert!(first["input"][0]["content"]
             .as_str()
@@ -380,6 +463,11 @@ async fn task_loop_checks_one_rejection_then_executes_an_alternative_or_records_
                 .to_string()
         };
         assert!(result("early").contains("No report or status was saved"));
+        assert_eq!(result("early").contains("{{self.ex:peer}}"), writable);
+        assert!(
+            !super::specialist_review::review(&super::get_tool_definitions(), true)
+                .contains("ex:Group")
+        );
         if writable {
             assert!(
                 result("verify").contains("SOMA"),
