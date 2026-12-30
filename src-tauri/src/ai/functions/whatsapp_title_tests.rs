@@ -399,3 +399,155 @@ async fn whatsapp_title_restart_consumes_only_pending_metadata_for_authenticated
     .await
     .unwrap();
 }
+
+// @solution foundation:Solution_1798584977684
+mod direct {
+    use super::*;
+    const CHAT: &str = "781234567@lid";
+    const PN: &str = "5511999990000@s.whatsapp.net";
+    fn live(outgoing: bool, push: &str) -> Value {
+        let sender = if outgoing { "701@lid" } else { CHAT };
+        let mut source = json!({"chat":CHAT,"sender":sender,"is_from_me":outgoing});
+        source[if outgoing {
+            "recipient_alt"
+        } else {
+            "sender_alt"
+        }] = json!(PN);
+        json!({"info":{"source":source,"push_name":push},"message":{"conversation":"sample"}})
+    }
+    fn event(conn: &mut Connection, ds: &str, raw: &str, payload: Value) -> String {
+        add_guard_raw(conn, ds, raw);
+        for (property, value) in [
+            ("foundation:rawSourceRef", "whatsapp-live".to_owned()),
+            ("foundation:rawPayload", payload.to_string()),
+        ] {
+            owl::replace_all_property_literals(conn, raw, property, &[&value], "fixture").unwrap();
+        }
+        let key = crate::files::sha256_hex(format!("{ds}|{CHAT}").as_bytes());
+        let peer = format!("foundation:DataSyncPerson_{key}");
+        let push = payload["info"]["push_name"].as_str().unwrap();
+        let name = if payload["info"]["source"]["is_from_me"] == true {
+            "Contato WhatsApp"
+        } else {
+            push
+        };
+        let person=parse_datasync_entity_write(&json!({
+            "class_iri":"foundation:Person","external_id":format!("participant|{CHAT}"),"target_iri":peer,
+            "properties":{"label":name,"foundation:name":name,"foundation:hasStatus":"foundation:Status_1797789231006"}
+        })).unwrap();
+        let conversation=parse_datasync_entity_write(&json!({
+            "class_iri":"foundation:Conversation","external_id":format!("conversation|{}|{CHAT}",crate::files::sha256_hex(ds.as_bytes())),
+            "properties":{"label":push,"foundation:hasStatus":"foundation:Status_1773183515321","foundation:conversationDirectPeer":{"@iri":peer}},
+            "resolve_unique":{"property_iri":"foundation:conversationDirectPeer","value":{"@iri":peer},
+              "create_iri":format!("foundation:Conversation_{}",crate::files::sha256_hex(peer.as_bytes())),"require_single_value":true}
+        })).unwrap();
+        let ids: Vec<String> = serde_json::from_str(
+            &write_datasync_entities(conn, ds, raw, &[person, conversation], true).unwrap(),
+        )
+        .unwrap();
+        ids[1].clone()
+    }
+    #[test]
+    fn outbound_uses_peer_phone_and_never_sender() {
+        let (mut conn, ds, _) = setup();
+        configure_direct_conversation_resolution(&mut conn);
+        let id = event(&mut conn, ds, "test:out", live(true, "Own Name"));
+        assert_eq!(labels(&conn, &id), ["+55 11 99999-0000"]);
+    }
+    #[test]
+    fn confirmed_peer_can_improve_generated_titles_without_renaming_known_conversations() {
+        let (mut conn, ds, _) = setup();
+        configure_direct_conversation_resolution(&mut conn);
+        let id = event(&mut conn, ds, "test:sent", live(true, "Own"));
+        assert_eq!(labels(&conn, &id), ["+55 11 99999-0000"]);
+        assert_eq!(
+            event(&mut conn, ds, "test:received", live(false, "Amostra")),
+            id
+        );
+        assert_eq!(labels(&conn, &id), ["Amostra"]);
+        let tx = owl::query_by_entity_predicate(&conn, &id, "rdfs:label")
+            .unwrap()
+            .triples[0]
+            .tx;
+        assert_eq!(
+            event(&mut conn, ds, "test:later", live(true, "Still own")),
+            id
+        );
+        assert_eq!(
+            event(&mut conn, ds, "test:another", live(false, "Other display")),
+            id
+        );
+        assert_eq!(labels(&conn, &id), ["Amostra"]);
+        assert_eq!(
+            owl::query_by_entity_predicate(&conn, &id, "rdfs:label")
+                .unwrap()
+                .triples[0]
+                .tx,
+            tx
+        );
+        // Even a manual label that happens to match a fallback is not ours.
+        owl::replace_all_property_literals(&mut conn, &id, "rdfs:label", &[CHAT], "manual")
+            .unwrap();
+        assert_eq!(
+            event(&mut conn, ds, "test:recv2", live(false, "New display")),
+            id
+        );
+        assert_eq!(labels(&conn, &id), [CHAT]);
+    }
+
+    #[test]
+    fn conflicting_or_missing_peer_number_falls_back_to_jid_and_cannot_cross_sources() {
+        let (mut conn, ds, _) = setup();
+        configure_direct_conversation_resolution(&mut conn);
+        let mut payload = live(true, "Own");
+        payload["info"]["peer_recipient_pn"] = json!("555499990000@s.whatsapp.net");
+        let id = event(&mut conn, ds, "test:conflict", payload);
+        assert_eq!(labels(&conn, &id), [CHAT]);
+        let peer = owl::get_iri_property(&conn, &id, "foundation:conversationDirectPeer")
+            .unwrap()
+            .unwrap();
+        for prop in ["rdfs:label", "foundation:name"] {
+            owl::replace_all_property_literals(
+                &mut conn,
+                &peer,
+                prop,
+                &["Contato confirmado"],
+                "manual",
+            )
+            .unwrap();
+        }
+        event(&mut conn, ds, "test:later", live(true, "Own"));
+        assert_eq!(labels(&conn, &id), ["Contato confirmado"]);
+        let ds2 = "foundation:DataSource_second";
+        add_source_raw(&mut conn, ds2, "test:initial");
+        owl::replace_all_property_literals(
+            &mut conn,
+            ds2,
+            "foundation:syncNamespace",
+            &["test_secondary"],
+            "fixture",
+        )
+        .unwrap();
+        let mut payload = live(true, "Own");
+        payload["info"]["source"]["recipient_alt"] = Value::Null;
+        payload["info"]["source"]["sender_alt"] = json!(PN);
+        let other = event(&mut conn, ds2, "test:other", payload);
+        assert_ne!(other, id);
+        assert_eq!(labels(&conn, &other), [CHAT]);
+        assert_eq!(labels(&conn, &id), ["Contato confirmado"]);
+    }
+
+    #[test]
+    #[ignore = "Run alone with its own ephemeral Tantivy index"]
+    fn find_direct_conversation_by_formatted_number() {
+        let (mut conn, ds, _) = setup();
+        configure_direct_conversation_resolution(&mut conn);
+        let id = event(&mut conn, ds, "test:sent_lookup", live(true, "Own"));
+        let dir = tempfile::tempdir().unwrap();
+        crate::search::init(&dir.path().join("index"), &conn);
+        assert!(crate::search::is_initialized());
+        assert!(
+            crate::search::search("99999 0000", Some("foundation:Conversation"), 5).contains(&id)
+        );
+    }
+}

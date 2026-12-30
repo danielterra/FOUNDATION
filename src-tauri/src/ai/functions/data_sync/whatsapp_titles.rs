@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 const EVENT: &str = "explicit-transform:whatsapp-group-title";
-const HISTORY: &str = "whatsapp-history-message";
-const RECOVERY: &str = "explicit-transform:whatsapp-history-message";
+pub(super) const HISTORY: &str = "whatsapp-history-message";
+pub(super) const RECOVERY: &str = "explicit-transform:whatsapp-history-message";
 const APPLIED: &str = "foundation:syncLastAppliedRawRecord";
 pub(super) const GENERIC: &str = "Grupo do WhatsApp";
 
@@ -21,7 +21,7 @@ fn group_id(chat: &str) -> bool {
             && key.bytes().any(|b| b.is_ascii_digit())
     })
 }
-fn external(source: &str, chat: &str) -> String {
+pub(super) fn external(source: &str, chat: &str) -> String {
     format!(
         "conversation|{}|{chat}",
         crate::files::sha256_hex(source.as_bytes())

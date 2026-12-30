@@ -102,11 +102,12 @@ let content = message_text(msg);
     }
     let participants = [#{"@iri":account_iri}];
     if !from_me || (!group_chat && !is_status) { participants.push(#{"@iri":peer_iri}); }
-    let conversation_label = if is_status { "WhatsApp Status" } else if group_chat { "" } else { display };
+    let direct_chat = !is_status && (chat.ends_with("@lid") || chat.ends_with("@s.whatsapp.net"));
+    let conversation_label = if direct_chat { "" } else if is_status { "WhatsApp Status" } else if group_chat { "" } else { display };
     let conversation_props = #{"foundation:hasStatus":"foundation:Status_1773183515321",
         "foundation:hasParticipant":participants};
-    // Group subjects are resolved atomically from source metadata by DataSync.
-    if !group_chat { conversation_props["label"] = conversation_label; }
+    // DataSync resolves direct titles from peer evidence and group subjects from metadata.
+    if !group_chat && !direct_chat { conversation_props["label"] = conversation_label; }
     if !group_chat && !is_status {
         conversation_props["foundation:conversationDirectPeer"] = #{"@iri":peer_iri};
     }

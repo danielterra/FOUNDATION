@@ -12,6 +12,7 @@ const ORIGIN: &str = "imap_transform_contract";
 const WHATSAPP_TASK: &str = "foundation:automation_CodeTask_1797820406169";
 const WHATSAPP_PREVIOUS_HASH: &str = "598d5bf7e717f6db400d87ce304e889ad2bf9350d99083aacc42df31ec1b1f3a";
 const WHATSAPP_PACKAGED_V2: &str = "3a720568adf01d63478cf599e1c8a048a57ad81e04fdfa6ea72166399450f01f";
+const WHATSAPP_BEFORE_PEER_TITLES: &str = "952dc47c792028b1d98d0973bfd7adcde21dae7f7b1328747a92c7413f523f83";
 const WHATSAPP_SCRIPT: &str = include_str!("contracts/whatsapp_transform_v2.rhai");
 
 fn fingerprint(script: &str) -> String {
@@ -82,7 +83,7 @@ pub fn sync(conn: &mut Connection) -> Result<(), String> {
         let Some(current) = owl::get_literal_property(conn, WHATSAPP_TASK, "foundation:script")
             .map_err(|error| error.to_string())? else { return Ok(()); };
         let current_hash = fingerprint(&current);
-        if is_previous_script(&current, include_str!("contracts/whatsapp_transform_v1.rhai"), WHATSAPP_PREVIOUS_HASH) || current_hash == WHATSAPP_PACKAGED_V2 || current_hash == WHATSAPP_BEFORE_OUTCOMES {
+        if is_previous_script(&current, include_str!("contracts/whatsapp_transform_v1.rhai"), WHATSAPP_PREVIOUS_HASH) || current_hash == WHATSAPP_PACKAGED_V2 || current_hash == WHATSAPP_BEFORE_OUTCOMES || current_hash == WHATSAPP_BEFORE_PEER_TITLES {
             owl::replace_all_property_literals(conn, WHATSAPP_TASK, "foundation:script", &[WHATSAPP_SCRIPT], ORIGIN)
                 .map_err(|error| error.to_string())?;
         } else if current_hash != fingerprint(WHATSAPP_SCRIPT) {

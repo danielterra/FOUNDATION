@@ -111,11 +111,12 @@ let content = message_text(msg);
     if !from_me || (!group_chat && !is_status) { participants.push(#{"@iri":peer_iri}); }
     let display_label = display.to_string();
     display_label.trim();
-    let conversation_label = if is_status && !contact_thread { "WhatsApp Status" } else if group_chat { "" } else if display_label != "" { display_label.sub_string(0, 60) } else { "Conversa do WhatsApp" };
+    let direct_chat = !is_status && (chat.ends_with("@lid") || chat.ends_with("@s.whatsapp.net"));
+    let conversation_label = if direct_chat { "" } else if is_status && !contact_thread { "WhatsApp Status" } else if group_chat { "" } else if display_label != "" { display_label.sub_string(0, 60) } else { "Conversa do WhatsApp" };
     let conversation_props = #{"foundation:hasStatus":"foundation:Status_1773183515321",
         "foundation:hasParticipant":participants};
-    // Group subjects are resolved atomically from source metadata by DataSync.
-    if !group_chat { conversation_props["label"] = conversation_label; }
+    // DataSync resolves direct titles from peer evidence and group subjects from metadata.
+    if !group_chat && !direct_chat { conversation_props["label"] = conversation_label; }
     if contact_thread {
         conversation_props["foundation:conversationDirectPeer"] = #{"@iri":peer_iri};
     }

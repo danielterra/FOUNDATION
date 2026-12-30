@@ -208,6 +208,10 @@ async fn send_page(
 }
 
 async fn apply(db: &DbExecutor, raw: &str, media: Option<&str>) {
+    apply_script(db, raw, media, MATERIALIZE).await
+}
+
+async fn apply_script(db: &DbExecutor, raw: &str, media: Option<&str>, materializer: &'static str) {
     let iri = raw.to_owned();
     let db = db.clone();
     let file = media.map(str::to_owned);
@@ -247,7 +251,7 @@ async fn apply(db: &DbExecutor, raw: &str, media: Option<&str>) {
         let value: Value = serde_json::from_str(&encoded).unwrap();
         let script = match value["kind"].as_str() {
             Some("unsupported") => include_str!("../../../core_ontology/contracts/whatsapp_unsupported.rhai"),
-            Some("text" | "image") => MATERIALIZE,
+            Some("text" | "image") => materializer,
             _ => panic!("unexpected synthetic route"),
         };
         engine.register_fn("owl_get_one", move |_: rhai::ImmutableString, prop: rhai::ImmutableString| {
@@ -640,4 +644,70 @@ async fn unsupported_notice_is_terminal_without_advancing_imported_through() {
     assert!(resume_pages(&db, &ds).await.unwrap().is_empty());
     let state = import_cursor(&db, &ds).await;
     assert!(state["imported_through"].is_null() && state["recapture_from"].is_null());
+}
+
+// @solution foundation:Solution_1798584977684
+#[tokio::test]
+async fn direct_titles_follow_peer_in_installed_and_distributed_scripts() {
+    const BUNDLED: &str =
+        include_str!("../../../core_ontology/contracts/whatsapp_transform_v2.rhai");
+    let tmp = tempfile::tempdir().unwrap();
+    let db = fixture(&tmp.path().join("synthetic.db")).await;
+    let (_, ds) = capture(&db).await;
+    db.write(|conn| {
+        if !owl::is_instance_of(conn, "foundation:ThisUser", "foundation:Person") {
+            Individual::new("foundation:ThisUser")
+                .assert_without_icon(conn, "foundation:Person", "Synthetic", "fixture")
+                .unwrap();
+        }
+        Ok(String::new())
+    })
+    .await
+    .unwrap();
+    for (index, script) in [MATERIALIZE, BUNDLED].into_iter().enumerate() {
+        let chat = format!("71{index}@lid");
+        let external = format!(
+            "conversation|{}|{chat}",
+            crate::files::sha256_hex(ds.as_bytes())
+        );
+        let mut identity = None;
+        for (seq, (own, expected)) in [
+            (true, "+55 11 4000-0000"),
+            (false, "Interlocutor"),
+            (true, "Interlocutor"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let event = format!("direct_{index}_{seq}");
+            let alt = json!({"user":"551140000000","server":"s.whatsapp.net"});
+            let mut source = json!({"chat":{"user":format!("71{index}"),"server":"lid"},"sender":if own{"8@lid"}else{&chat},"is_from_me":own,"is_group":false});
+            source[if own { "recipient_alt" } else { "sender_alt" }] = alt.clone();
+            let raw=stage_structured_event(&db,StructuredEventInput{
+                data_source_iri:&ds,external_id:Some(event.clone()),revision:None,source_ref:"whatsapp-live".into(),
+                structured_payload:json!({"info":{"id":event,"source":source,"timestamp":301+seq,"peer_recipient_pn":if own{alt}else{Value::Null},"push_name":if own{"Remetente local"}else{"Interlocutor"}},"message":{"conversation":"Amostra"}}).to_string()
+            }).await.unwrap();
+            apply_script(&db, &raw, None, script).await;
+            let (key, source) = (external.clone(), ds.clone());
+            let target = db
+                .read(move |conn| {
+                    let target = sync::lookup_sync_record_target(conn, &source, &key)?.unwrap();
+                    assert_eq!(
+                        owl::get_literal_property(conn, &target, "rdfs:label")
+                            .unwrap()
+                            .as_deref(),
+                        Some(expected)
+                    );
+                    let status = sync::inspect_raw_record(conn, &raw)?;
+                    assert_eq!(
+                        status.transform_status.as_deref(),
+                        Some(sync::STATUS_TRANSFORMED)
+                    );
+                    Ok(target)
+                })
+                .await
+                .unwrap();
+            assert_eq!(identity.get_or_insert(target.clone()), &target);
+        }
+    }
 }
