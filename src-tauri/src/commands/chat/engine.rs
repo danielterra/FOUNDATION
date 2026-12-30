@@ -494,6 +494,7 @@ pub async fn run_conversation_loop(
             );
         }
 
+        let mut memory_preflight = None;
         // @ac foundation:AcceptanceCriterion_1798553945480
         // Recover only against the human request actually present in this projection.
         // No lookup on automatic receipts, tool results, or direct dispatch.
@@ -505,8 +506,6 @@ pub async fn run_conversation_loop(
                 let text=message.content.iter().filter_map(|b|match b {
                     ContentBlock::Text{text}=>Some(text.as_str()),_=>None
                 }).collect::<Vec<_>>().join(" ");
-                memory.apply(Some((app,cancellation)),executor,conversation_id,agent_config,&message.iri,&text,
-                    scoped,direct,&mut request).await;
                 if procedure.is_none() && super::subconscious::should_retrieve(&text, scoped, direct) {
                     let step = crate::process_automation::procedures::Work::Chat { origin: conversation_id.into() };
                     let hint = crate::process_automation::procedures::retrieve(
@@ -517,6 +516,10 @@ pub async fn run_conversation_loop(
                 if let Some((id, hint)) = &procedure {
                     if id == &message.iri { hint.apply(&mut request, input_target.saturating_add(reserve as usize)); }
                 }
+                // @solution foundation:Solution_1798584301314
+                // Measure the complete candidate, including procedure hints, just once.
+                memory_preflight = memory.apply(Some((app,cancellation)), executor, conversation_id,
+                    agent_config, &message.iri, &text, scoped, direct, &mut request, &provider, budget).await;
             }
         }
         if cancellation.is_cancelled(conversation_id) {
@@ -552,7 +555,8 @@ pub async fn run_conversation_loop(
         let deterministic = routed_delegation.is_some();
         if !deterministic {
             // The same path handles normal sends, post-tool rounds and recovery.
-            match crate::ai::context_budget::admit(&provider, &mut request, budget, true) {
+            match memory_preflight.map(Ok).unwrap_or_else(||
+                crate::ai::context_budget::admit(&provider, &mut request, budget, true)) {
                 Ok(report) => last_preflight = report.before,
                 Err(error) => {
                     loop_error = Some(error);

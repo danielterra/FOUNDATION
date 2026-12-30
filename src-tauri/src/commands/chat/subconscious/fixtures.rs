@@ -13,6 +13,20 @@ use crate::{
 };
 use std::time::{Duration, Instant};
 
+fn provider() -> ai::AiProvider {
+    ai::AiProvider::OpenAIResponses(ai::openai_responses::OpenAIResponsesProvider::new(
+        String::new(),
+        "fixture".into(),
+        30,
+    ))
+}
+fn budget(input: usize) -> ai::context_budget::Budget {
+    ai::context_budget::Budget {
+        preference: Some(input),
+        ..Default::default()
+    }
+}
+
 fn fact(name: &str) -> SubconsciousEntity {
     SubconsciousEntity {
         iri: format!("test:{name}"),
@@ -169,13 +183,16 @@ fn facts_do_not_replace_requests_or_enter_results_or_leak_instructions() {
         let previous =
             serde_json::to_string(&req.messages.iter().map(|m| &m.content).collect::<Vec<_>>())
                 .unwrap();
-        assert!(!turn::admit(&mut req, &[e.clone()], 1));
+        assert!(matches!(
+            turn::admit(&req, &[e.clone()], &provider(), budget(1)),
+            Err(turn::Omission::NoSpace)
+        ));
         assert_eq!(
             previous,
             serde_json::to_string(&req.messages.iter().map(|m| &m.content).collect::<Vec<_>>())
                 .unwrap()
         );
-        assert!(turn::admit(&mut req, &[e.clone()], 8192));
+        let (req, _) = turn::admit(&req, &[e.clone()], &provider(), budget(8192)).unwrap();
         assert!(serde_json::to_string(&req.messages[0].content)
             .unwrap()
             .contains("test:note"));
@@ -347,7 +364,9 @@ async fn labeled_associative_index() {
                 set.filter(q, &Selector("lexical")).await.0
             };
             if !selected.is_empty() {
-                assert!(turn::admit(&mut request, &selected, 32000));
+                request = turn::admit(&request, &selected, &provider(), budget(32000))
+                    .unwrap()
+                    .0;
             }
             for e in &selected {
                 assert!(crate::owl::is_instance_of(&db, &e.iri, "test:Topic"));
@@ -438,7 +457,6 @@ async fn measured_chat_path(db: crate::owl::Connection, cases: &[(String, Vec<St
         base_system_prompt: String::new(),
         system_prompt: String::new(),
         budget: Default::default(),
-        max_tokens: 32000,
         max_output_tokens: 64,
         supports_web_tools: false,
         timeout_secs: 1,
@@ -481,6 +499,8 @@ async fn measured_chat_path(db: crate::owl::Connection, cases: &[(String, Vec<St
                 !ids.is_empty(),
                 false,
                 &mut req,
+                &provider(),
+                agent.budget,
             )
             .await;
             // Same in-process first-text sink for all cases; no external inference.
@@ -514,4 +534,262 @@ async fn measured_chat_path(db: crate::owl::Connection, cases: &[(String, Vec<St
         .await
         .unwrap();
     assert_eq!(writes, cases.len() as i64);
+    pending_then_admitted(&executor, &agent, &cases[0].0).await;
+}
+
+#[test]
+fn qa731_after_compaction() {
+    let p = provider();
+    let selected = Candidates::new("Consultar QA731", vec![fact("QA731")]).deterministic();
+    assert_eq!(selected.len(), 1);
+    for tokens in [0, 96_000, 114_000] {
+        let mut r = prompt("Consultar QA731");
+        r.max_tokens = Some(64_000);
+        for i in 0..if tokens == 0 { 0 } else { 15 } {
+            r.messages.insert(
+                0,
+                ChatMessage::text("assistant", " sample".repeat(tokens / 15)),
+            );
+            r.messages
+                .insert(0, ChatMessage::text("user", format!("Earlier {i}")));
+        }
+        let original = r.messages.len();
+        let legacy = ai::objective_context::estimate(&r);
+        let start = Instant::now();
+        let (admitted, report) = turn::admit(&r, &selected, &p, budget(120_000)).unwrap();
+        let wire = |req: &GenerateRequest| {
+            serde_json::to_string(&req.messages.iter().map(|m| &m.content).collect::<Vec<_>>())
+                .unwrap()
+        };
+        eprintln!("QA731 requested={tokens} legacy={legacy} before={} after={} compacted={} selected={} elapsed_ms={}",report.before,report.after,report.turns,selected.len(),start.elapsed().as_millis());
+        assert_eq!(admitted.max_tokens, Some(64_000));
+        assert_eq!(report.turns, if tokens == 0 { 0 } else { 14 });
+        assert!(report.after < 96_000);
+        assert_eq!(wire(&admitted).matches("test:QA731").count(), 1);
+        assert!(wire(&admitted).contains("Consultar QA731"));
+        assert_eq!(r.messages.len(), original);
+        assert!(!wire(&r).contains("Memory Context"));
+    }
+}
+
+#[test]
+fn known_and_unknown_limits_defer_only_optional_facts() {
+    use ai::{
+        context_budget::{self, profile::Limits, Budget},
+        local::LocalProvider,
+        providers::{ClaudeProvider, OpenRouterProvider},
+        AiProvider,
+    };
+    let providers = [
+        provider(),
+        AiProvider::Claude(ClaudeProvider::with_model(
+            String::new(),
+            "fixture".into(),
+            30,
+        )),
+        AiProvider::OpenRouter(OpenRouterProvider::with_model(
+            String::new(),
+            "https://openrouter.ai/api/v1".into(),
+            "fixture".into(),
+            vec![],
+            30,
+        )),
+        AiProvider::Local(LocalProvider::new("fixture.gguf".into())),
+    ];
+    let selected = [fact("QA731")];
+    for p in providers {
+        let mut req = prompt("Consultar QA731");
+        req.system = Some(" sample".repeat(300));
+        let base = context_budget::admit(&p, &mut req, budget(8192), true)
+            .unwrap()
+            .after;
+        // Allow the mandatory request with the 5% unknown-tokenizer margin.
+        let cap = (base * 20).div_ceil(19);
+        for b in [
+            budget(cap),
+            Budget {
+                limits: Limits {
+                    shared: Some(cap as u32 + 64),
+                    ..Default::default()
+                },
+                preference: None,
+            },
+        ] {
+            assert!(matches!(
+                turn::admit(&req, &selected, &p, b),
+                Err(turn::Omission::NoSpace)
+            ));
+            let mut original = req.clone();
+            assert_eq!(
+                context_budget::admit(&p, &mut original, b, true)
+                    .unwrap()
+                    .after,
+                base
+            );
+            assert_eq!(original.max_tokens, Some(64));
+            assert!(!serde_json::to_string(&original.messages[0].content)
+                .unwrap()
+                .contains("Memory Context"));
+        }
+        let (mut fit, report) = turn::admit(&req, &selected, &p, budget(8192)).unwrap();
+        assert_eq!(
+            context_budget::admit(&p, &mut fit, budget(8192), true)
+                .unwrap()
+                .after,
+            report.after
+        );
+        assert!(report.after > base);
+        let hard = Budget {
+            limits: Limits {
+                input: Some(80),
+                ..Default::default()
+            },
+            preference: None,
+        };
+        assert!(context_budget::admit(&p, &mut req, hard, true).is_err());
+        assert!(context_budget::admit(&p, &mut req, budget(80), true).is_ok());
+    }
+}
+
+#[test]
+fn selection_size_and_target_are_validated_separately() {
+    let candidates = Candidates::new(
+        "Consultar QA731",
+        (0..20)
+            .map(|n| {
+                let mut e = fact(&format!("fact_{n}"));
+                e.label = format!("Registro QA731 {n}");
+                e
+            })
+            .collect(),
+    );
+    assert_eq!(candidates.facts.len(), 12);
+    let chosen = candidates.deterministic();
+    assert_eq!(chosen.len(), 4);
+    assert!(tokenize_text(&format_context(&chosen).unwrap()) <= 512);
+    let mut r = prompt("Consultar QA731");
+    let p = provider();
+    let facts = vec![fact("QA731"); 5];
+    assert!(matches!(
+        turn::admit(&r, &facts, &p, budget(8192)),
+        Err(turn::Omission::InvalidSelection)
+    ));
+    let mut over = fact("QA731");
+    over.label = " word".repeat(600);
+    assert!(matches!(
+        turn::admit(&r, &[over], &p, budget(8192)),
+        Err(turn::Omission::InvalidSelection)
+    ));
+    r.messages[0].is_context_continuation = true;
+    assert!(matches!(
+        turn::admit(&r, &facts[..1], &p, budget(8192)),
+        Err(turn::Omission::NoRequest)
+    ));
+}
+
+async fn pending_then_admitted(
+    db: &crate::owl::DbExecutor,
+    agent: &crate::commands::chat::settings::AgentConfig,
+    q: &str,
+) {
+    let p = provider();
+    let msg = "test:m0";
+    for restart in [false, true] {
+        let mut memory = TurnMemory::default();
+        let mut request = prompt(q);
+        request.system = Some(" sample".repeat(300));
+        let base = ai::context_budget::admit(&p, &mut request, budget(8192), true)
+            .unwrap()
+            .after;
+        let constrained = budget((base * 20).div_ceil(19));
+        let result = memory
+            .apply(
+                None,
+                db,
+                "test:chat",
+                agent,
+                msg,
+                q,
+                false,
+                false,
+                &mut request,
+                &p,
+                constrained,
+            )
+            .await;
+        assert!(result.is_none());
+        assert_eq!(
+            ai::context_budget::admit(&p, &mut request, constrained, true)
+                .unwrap()
+                .after,
+            base
+        );
+        let inspect = || {
+            db.read(move |conn| {
+                crate::owl::get_literal_property(conn, msg, "foundation:subconsciousContext")
+                    .map_err(|err| err.to_string())
+            })
+        };
+        let raw = inspect().await.unwrap().unwrap();
+        let (status, rows) = turn::presentation(Some(&raw));
+        assert_eq!(status, Some("deferred"));
+        assert!(rows.is_empty());
+        if restart {
+            memory = TurnMemory::default();
+        }
+        let mut next = prompt(q);
+        next.messages.push(ChatMessage::with_blocks(
+            "assistant",
+            vec![ContentBlock::ToolUse {
+                id: "a".into(),
+                name: "search".into(),
+                input: serde_json::json!({}),
+            }],
+        ));
+        next.messages.push(ChatMessage::with_blocks(
+            "user",
+            vec![ContentBlock::ToolResult {
+                tool_use_id: "a".into(),
+                content: "OK".into(),
+                is_error: Some(false),
+            }],
+        ));
+        let before = next.clone();
+        let report = memory
+            .apply(
+                None,
+                db,
+                "test:chat",
+                agent,
+                msg,
+                q,
+                false,
+                false,
+                &mut next,
+                &p,
+                budget(8192),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            report.after,
+            ai::context_budget::admit(&p, &mut next.clone(), budget(8192), true)
+                .unwrap()
+                .after
+        );
+        let body = serde_json::to_string(&next.messages[0].content).unwrap();
+        assert_eq!(body.matches("Memory Context").count(), 1);
+        assert!(body.contains("test:AZ100"));
+        for i in [1, 2] {
+            assert_eq!(
+                serde_json::to_value(&before.messages[i].content).unwrap(),
+                serde_json::to_value(&next.messages[i].content).unwrap()
+            );
+        }
+        let raw = inspect().await.unwrap().unwrap();
+        let (status, rows) = turn::presentation(Some(&raw));
+        assert_eq!(status, Some("found"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].iri, "test:AZ100");
+    }
 }

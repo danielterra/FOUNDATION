@@ -6,7 +6,12 @@ use super::{
     should_retrieve, SubconsciousEntity as Entity,
 };
 use crate::{
-    ai::{objective_context, tool_scope::load_scope, GenerateRequest},
+    ai::{
+        context_budget::{self, Budget, Report},
+        objective_context,
+        tool_scope::load_scope,
+        AiProvider, GenerateRequest,
+    },
     commands::{
         chat::{message_utils::inject_subconscious_context, settings::AgentConfig},
         chat_storage::{load_content_blocks, ContentBlock},
@@ -21,6 +26,8 @@ pub(super) struct Snapshot {
     binding: String,
     pub(super) selected: Vec<Entity>,
     pub(super) route: String,
+    #[serde(skip)]
+    deferred: bool,
 }
 fn binding(message: &str, text: &str, agent: &str, model: &str, endpoint: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -39,18 +46,21 @@ struct SavedFact {
     route: String,
 }
 // @ac foundation:AcceptanceCriterion_1798557125916
-// Empty outcomes carry no synthetic fact. Only a verified, bound miss may be replayed.
+// A miss and a selection waiting for room are distinct. Never expose pending facts to the UI.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum NoFacts {
     Empty,
     Skipped,
     Failed,
+    Deferred,
 }
 #[derive(Serialize, Deserialize)]
 struct WithoutFacts {
     binding: String,
     state: NoFacts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<Snapshot>,
 }
 impl NoFacts {
     fn status(self) -> &'static str {
@@ -58,6 +68,7 @@ impl NoFacts {
             Self::Empty => "empty",
             Self::Skipped => "skipped",
             Self::Failed => "failed",
+            Self::Deferred => "deferred",
         }
     }
 }
@@ -79,13 +90,22 @@ type Feedback<'a> = (
     &'a tauri::AppHandle,
     &'a crate::commands::chat::cancellation::AiCancellationState,
 );
-fn signal(live: Option<Feedback<'_>>, conversation: &str, message: &str, state: &str) {
+fn signal(
+    live: Option<Feedback<'_>>,
+    conversation: &str,
+    message: &str,
+    state: &str,
+    reassessed: bool,
+) {
     let Some((app, turns)) = live else { return };
     if state == "skipped" {
         return;
     }
     if let Some(mut event) = turns.activity(conversation, "recall", state, None, Some("thinking")) {
         event["messageId"] = serde_json::json!(message);
+        if reassessed {
+            event["reassessed"] = serde_json::json!(true);
+        }
         app.emit("ai-status", event).ok();
     }
 }
@@ -110,7 +130,7 @@ async fn without_facts(
     key: String,
     state: NoFacts,
 ) {
-    signal(live, conversation, msg, state.status());
+    signal(live, conversation, msg, state.status(), false);
     let id = msg.to_owned();
     let expected = text.to_owned();
     let saved = db
@@ -121,6 +141,7 @@ async fn without_facts(
             let value = serde_json::to_string(&WithoutFacts {
                 binding: key,
                 state,
+                pending: None,
             })
             .map_err(|e| e.to_string())?;
             if crate::owl::get_literal_property(conn, &id, "foundation:subconsciousContext")
@@ -145,10 +166,15 @@ async fn without_facts(
 
 impl Snapshot {
     fn encode(&self) -> Result<String, String> {
-        if self.selected.is_empty() {
+        if self.selected.is_empty() || self.deferred {
             return serde_json::to_string(&WithoutFacts {
                 binding: self.binding.clone(),
-                state: NoFacts::Empty,
+                state: if self.deferred {
+                    NoFacts::Deferred
+                } else {
+                    NoFacts::Empty
+                },
+                pending: self.deferred.then(|| self.clone()),
             })
             .map_err(|e| e.to_string());
         }
@@ -165,10 +191,23 @@ impl Snapshot {
     }
     fn decode(raw: &str, key: &str) -> Option<Self> {
         if let Ok(s) = serde_json::from_str::<WithoutFacts>(raw) {
-            return (s.state == NoFacts::Empty && s.binding == key).then(|| Self {
+            if s.binding != key {
+                return None;
+            }
+            if s.state == NoFacts::Deferred {
+                let mut snapshot = s.pending?;
+                if snapshot.binding != key || snapshot.selected.is_empty() {
+                    return None;
+                }
+                snapshot.deferred = true;
+                snapshot.route = "replay".into();
+                return Some(snapshot);
+            }
+            return (s.state == NoFacts::Empty).then(|| Self {
                 binding: s.binding,
                 selected: vec![],
                 route: "replay".into(),
+                deferred: false,
             });
         }
         let rows = serde_json::from_str::<Vec<SavedFact>>(raw).ok()?;
@@ -181,6 +220,7 @@ impl Snapshot {
         Some(Self {
             binding: key.to_owned(),
             route: "replay".into(),
+            deferred: false,
             selected: rows.into_iter().map(|r| r.fact).collect(),
         })
     }
@@ -287,7 +327,9 @@ fn lookup(conn: &Connection, msg: &str, text: &str, key: &str, agent: &str) -> R
         return Read::Unavailable;
     }
     match recall_candidates(text, Some(msg), conn) {
-        Some(items) if crate::search::is_initialized() => Read::Search(Candidates::new(text, items)),
+        Some(items) if crate::search::is_initialized() => {
+            Read::Search(Candidates::new(text, items))
+        }
         _ => Read::Unavailable,
     }
 }
@@ -309,33 +351,48 @@ fn store_raw(conn: &mut Connection, msg: &str, value: String) -> Result<(), Stri
         .map_err(|e| e.to_string())
 }
 
-pub(super) fn admit(request: &mut GenerateRequest, selected: &[Entity], limit: usize) -> bool {
-    let Some(context) = format_context(selected) else {
-        return false;
-    };
+// @solution foundation:Solution_1798584301314
+// Build a disposable projection. Only replace the real outgoing request after
+// the provider's budget and the source/permission checks both succeed.
+#[derive(Debug, PartialEq)]
+pub(super) enum Omission {
+    NoRequest,
+    InvalidSelection,
+    Measurement,
+    NoSpace,
+}
+impl Omission {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::NoRequest => "no_request",
+            Self::InvalidSelection => "invalid_selection",
+            Self::Measurement => "measurement_failed",
+            Self::NoSpace => "no_space",
+        }
+    }
+}
+pub(super) fn admit(
+    request: &GenerateRequest,
+    selected: &[Entity],
+    provider: &AiProvider,
+    budget: Budget,
+) -> Result<(GenerateRequest, Report), Omission> {
     if !request.messages.iter().any(objective_context::is_request) {
-        return false;
+        return Err(Omission::NoRequest);
     }
-    let extra = crate::commands::chat_storage::tokenize_text(&context);
-    if !(1..=512).contains(&extra) {
-        return false;
+    if !(1..=4).contains(&selected.len()) {
+        return Err(Omission::InvalidSelection);
     }
-    // Project only after the mandatory turn and history have been prepared.
-    // A memory can be omitted, never evict a tool pair or user request for it.
-    let Some(at) = request
-        .messages
-        .iter()
-        .rposition(objective_context::is_request)
-    else {
-        return false;
-    };
-    let previous = request.messages[at].content.clone();
-    inject_subconscious_context(&mut request.messages, &context);
-    if objective_context::estimate(request) > limit {
-        request.messages[at].content = previous;
-        return false;
+    let context = format_context(selected).ok_or(Omission::InvalidSelection)?;
+    if !(1..=512).contains(&crate::commands::chat_storage::tokenize_text(&context)) {
+        return Err(Omission::InvalidSelection);
     }
-    true
+    let mut candidate = request.clone();
+    inject_subconscious_context(&mut candidate.messages, &context);
+    let report = context_budget::admit_optional(provider, &mut candidate, budget, true)
+        .map_err(|_| Omission::Measurement)?
+        .ok_or(Omission::NoSpace)?;
+    Ok((candidate, report))
 }
 
 // One instance per run of the shared send/retry/recovery loop. Never attach
@@ -346,6 +403,8 @@ pub(in crate::commands::chat) struct TurnMemory {
     snapshot: Option<(String, Snapshot)>,
 }
 impl TurnMemory {
+    // Some(report) means the exact final request has already passed preflight.
+    // None leaves the original untouched for normal mandatory admission.
     pub(in crate::commands::chat) async fn apply(
         &mut self,
         app: Option<Feedback<'_>>,
@@ -357,9 +416,12 @@ impl TurnMemory {
         scoped: bool,
         direct: bool,
         request: &mut GenerateRequest,
-    ) {
-        if self.done && self.snapshot.is_none() {
-            return;
+        provider: &AiProvider,
+        budget: Budget,
+    ) -> Option<Report> {
+        let cancelled = || app.is_some_and(|(_, turns)| turns.is_cancelled(conversation));
+        if cancelled() || (self.done && self.snapshot.is_none()) {
+            return None;
         }
         let start = std::time::Instant::now();
         let key = binding(
@@ -377,32 +439,39 @@ impl TurnMemory {
                 self.done = true;
                 without_facts(app, db, conversation, msg, text, key, NoFacts::Skipped).await;
             }
-            return;
+            return None;
         }
         let q = text.to_owned();
         let actor = agent.agent_iri.clone();
         let id = msg.to_owned();
-        if let Some((ref original, ref snapshot)) = self.snapshot {
+        let resumed = self.snapshot.is_some();
+        let read = if let Some((original, snapshot)) = &self.snapshot {
             if original != msg {
-                return;
+                return None;
             }
             let saved = snapshot.clone();
-            if db
-                .read(move |conn| Ok(saved.valid(conn, &q, &key, &actor)))
+            let fingerprint = key.clone();
+            db.read(move |conn| {
+                if message_text(conn, &id).as_deref() == Some(q.as_str())
+                    && saved.valid(conn, &q, &fingerprint, &actor)
+                {
+                    Ok(Read::Cached(saved))
+                } else {
+                    Ok(Read::Unavailable)
+                }
+            })
+            .await
+        } else {
+            self.done = true;
+            signal(app, conversation, msg, "looking", false);
+            let fingerprint = key.clone();
+            db.read(move |conn| Ok(lookup(conn, &id, &q, &fingerprint, &actor)))
                 .await
-                .unwrap_or(false)
-            {
-                admit(request, &snapshot.selected, agent.max_tokens);
-            }
-            return;
+        };
+        if cancelled() {
+            return None;
         }
-        self.done = true;
-        signal(app, conversation, msg, "looking");
-        let fingerprint = key.clone();
-        let read = db
-            .read(move |conn| Ok(lookup(conn, &id, &q, &fingerprint, &actor)))
-            .await;
-        let (snapshot, cached) = match read {
+        let (mut snapshot, cached) = match read {
             Ok(Read::Cached(s)) => (s, true),
             Ok(Read::Search(set)) => {
                 let (selected, route) =
@@ -415,28 +484,54 @@ impl TurnMemory {
                         binding: key.clone(),
                         selected,
                         route: route.to_owned(),
+                        deferred: false,
                     },
                     false,
                 )
             }
             _ => {
+                self.snapshot = None;
                 without_facts(app, db, conversation, msg, text, key, NoFacts::Failed).await;
-                return;
+                return None;
             }
         };
-        let at = request
-            .messages
-            .iter()
-            .rposition(objective_context::is_request);
-        let before = at.map(|i| (i, request.messages[i].content.clone()));
-        let included = admit(request, &snapshot.selected, agent.max_tokens);
-        if !included && !snapshot.selected.is_empty() {
-            // Headroom can change on retry. Never display an unadmitted reference.
-            without_facts(app, db, conversation, msg, text, key, NoFacts::Failed).await;
-            crate::commands::log_backend("debug", "[associative] no headroom");
-            return;
+        if cancelled() {
+            return None;
         }
-        if !cached {
+        let previous = snapshot.deferred;
+        let mut omission = None;
+        let candidate = if snapshot.selected.is_empty() {
+            None
+        } else {
+            match admit(request, &snapshot.selected, provider, budget) {
+                Ok(ready) => Some(ready),
+                Err(reason) => {
+                    omission = Some(reason);
+                    None
+                }
+            }
+        };
+        if cancelled() {
+            return None;
+        }
+        if let Some(reason) = &omission {
+            crate::commands::log_backend(
+                "debug",
+                &format!(
+                    "[associative] omitted={} selected={}",
+                    reason.reason(),
+                    snapshot.selected.len()
+                ),
+            );
+            if *reason != Omission::NoSpace {
+                self.snapshot = None;
+                without_facts(app, db, conversation, msg, text, key, NoFacts::Failed).await;
+                return None;
+            }
+        }
+        snapshot.deferred = omission.is_some();
+        let changed = !cached || previous != snapshot.deferred;
+        if changed {
             let id = msg.to_owned();
             let q = text.to_owned();
             let actor = agent.agent_iri.clone();
@@ -454,37 +549,53 @@ impl TurnMemory {
                 .await
                 .is_err()
             {
-                if let Some((i, content)) = before {
-                    request.messages[i].content = content;
-                }
-                signal(app, conversation, msg, "failed");
+                self.snapshot = None;
+                signal(app, conversation, msg, "failed", false);
                 crate::commands::log_backend(
                     "warn",
                     "[associative] selection invalidated or storage unavailable",
                 );
-                return;
+                return None;
             }
             notify(app, conversation, msg);
         }
-        signal(
-            app,
-            conversation,
-            msg,
-            if included { "found" } else { "empty" },
-        );
+        if cancelled() {
+            return None;
+        }
+        let status = if snapshot.deferred {
+            NoFacts::Deferred.status()
+        } else if candidate.is_some() {
+            "found"
+        } else {
+            "empty"
+        };
+        if !resumed || changed {
+            signal(
+                app,
+                conversation,
+                msg,
+                status,
+                resumed && previous && candidate.is_some(),
+            );
+        }
         crate::commands::log_backend(
             "debug",
             &format!(
-                "[associative] cache={} route={} selected={} elapsed_ms={}",
+                "[associative] cache={} route={} selected={} outcome={} elapsed_ms={}",
                 cached,
                 snapshot.route,
                 snapshot.selected.len(),
+                status,
                 start.elapsed().as_millis()
             ),
         );
-        if included {
+        if !snapshot.selected.is_empty() {
             self.snapshot = Some((msg.to_owned(), snapshot));
         }
+        candidate.map(|(ready, report)| {
+            *request = ready;
+            report
+        })
     }
 }
 
@@ -502,6 +613,7 @@ pub(in crate::commands::chat) fn test_cached_recovery(
         binding: key.clone(),
         selected: vec![entity],
         route: "fixture".into(),
+        deferred: false,
     };
     store(conn, msg, &cached).unwrap();
     super::MEMORY_SEARCHES.with(|c| c.set(0));
@@ -554,6 +666,7 @@ mod state_tests {
             let v = serde_json::to_string(&WithoutFacts {
                 binding: "A".into(),
                 state,
+                pending: None,
             })
             .unwrap();
             let (label, facts) = presentation(Some(&v));

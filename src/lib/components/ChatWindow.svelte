@@ -740,11 +740,13 @@
 		const serverStart = event.startedAt ?? existing?.aiStatus?.serverStart;
 		if (iri === activeConvIriRef) {
 			if (phase === 'recall' && status !== 'looking' && label) {
-				recallCaption = { label, startedAt: serverStart, conversationId: iri };
-			} else if (phase !== 'llm' || event.intent) recallCaption = null;
+				recallCaption = { label, startedAt: serverStart, conversationId: iri, deferred: status === 'deferred' };
+			} else if (phase !== 'llm' || (event.intent && !recallCaption?.deferred)) recallCaption = null;
 		}
 		const aiStatus = {
 			status: label, serverStart,
+			deferredRecall: phase === 'recall'
+				? (status === 'deferred' ? event.messageId : null) : existing?.aiStatus?.deferredRecall,
 			recallSettled: phase === 'recall' ? status !== 'looking' : !!existing?.aiStatus?.recallSettled,
 			phase, attemptStart, avatarPhase: event.avatarPhase ?? null
 		};

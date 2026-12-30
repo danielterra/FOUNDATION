@@ -216,6 +216,40 @@ pub(crate) fn admit(
     budget: Budget,
     stream: bool,
 ) -> Result<Report, String> {
+    let check = project(provider, request, budget, stream, false)?;
+    if let Some(reason) = check.blocked {
+        return Err(format!("A entrada estimada com margem excede a capacidade configurada ({reason}). O histórico está preservado. Revise os limites ou retome a leitura em etapas, sem repetir operações já confirmadas."));
+    }
+    Ok(check.report)
+}
+
+// @solution foundation:Solution_1798584301314
+// A disposable candidate uses exactly the same wire meter and compactor as
+// the final request. An operational target can defer an optional addition,
+// but only a confirmed bound can stop the underlying conversation.
+pub(crate) fn admit_optional(
+    provider: &AiProvider,
+    candidate: &mut GenerateRequest,
+    budget: Budget,
+    stream: bool,
+) -> Result<Option<Report>, String> {
+    let check = project(provider, candidate, budget, stream, true)?;
+    Ok(check.fits.then_some(check.report))
+}
+
+struct Projection {
+    report: Report,
+    blocked: Option<&'static str>,
+    fits: bool,
+}
+
+fn project(
+    provider: &AiProvider,
+    request: &mut GenerateRequest,
+    budget: Budget,
+    stream: bool,
+    optional: bool,
+) -> Result<Projection, String> {
     let start = Instant::now();
     let meter = Meter { provider, stream };
     let configured = budget;
@@ -309,13 +343,15 @@ pub(crate) fn admit(
     } else {
         "fit"
     };
-    log_backend(if blocked{"warn"}else{"info"},&format!(
-        "[CONTEXT] provider={} estimate={} before={} after={} target={} hard={:?} reserve={} margin={} turns={} pages={} optional_removed={} elapsed_ms={} reason={}",
-        meter.name(),if mapped{"model_bpe"}else{"cl100k"},report.before,report.after,target,hard,reserve,margin,report.turns,report.pages,report.optional_removed,start.elapsed().as_millis(),reason));
-    if blocked {
-        return Err(format!("A entrada estimada com margem excede a capacidade configurada ({reason}). O histórico está preservado. Revise os limites ou retome a leitura em etapas, sem repetir operações já confirmadas."));
-    }
-    Ok(report)
+    let fits = !blocked && report.after <= threshold;
+    log_backend(if blocked && !optional {"warn"}else{"info"},&format!(
+        "[CONTEXT] provider={} estimate={} before={} after={} target={} hard={:?} reserve={} margin={} turns={} pages={} optional_removed={} elapsed_ms={} reason={} optional_candidate={}",
+        meter.name(),if mapped{"model_bpe"}else{"cl100k"},report.before,report.after,target,hard,reserve,margin,report.turns,report.pages,report.optional_removed,start.elapsed().as_millis(),reason,optional));
+    Ok(Projection {
+        report,
+        blocked: blocked.then_some(reason),
+        fits,
+    })
 }
 
 #[cfg(test)]

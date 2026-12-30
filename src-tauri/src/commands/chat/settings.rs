@@ -15,7 +15,6 @@ pub struct AgentConfig {
     pub base_system_prompt: String,
     pub system_prompt: String,
     pub(crate) budget: crate::ai::context_budget::Budget,
-    pub max_tokens: usize,
     pub max_output_tokens: u32,
     pub supports_web_tools: bool,
     pub timeout_secs: u64,
@@ -140,7 +139,7 @@ pub fn load_agent_config(
     let max_output_tokens = if is_local {
         max_output_tokens.min(crate::ai::local::LOCAL_MAX_OUTPUT_TOKENS)
     } else { max_output_tokens };
-    let (max_tokens, _) = budget.input(max_output_tokens)?;
+    budget.input(max_output_tokens)?;
 
     let supports_web_tools = crate::owl::entity_predicate_values_as_of(
         conn,
@@ -195,7 +194,6 @@ pub fn load_agent_config(
         model_identifier,
         base_system_prompt,
         system_prompt,
-        max_tokens,
         max_output_tokens,
         budget,
         supports_web_tools,

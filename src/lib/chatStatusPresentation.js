@@ -48,8 +48,10 @@ const purposes = new Map([
 
 // @story foundation:UserStory_1773680943014
 // @ac foundation:AcceptanceCriterion_1798557125916
+// @solution foundation:Solution_1798584301314
 const recall = new Map([
 	['looking', 'Deixa eu lembrar…'], ['found', 'Acho que lembrei de algo…'],
+	['deferred', 'Lembrei de algo, mas não consegui incluir agora…'],
 	['empty', 'Não me veio nada à cabeça…'], ['failed', 'Não tô conseguindo lembrar agora…'],
 ]);
 
@@ -57,9 +59,12 @@ const recall = new Map([
 export function acceptsRecall(operation, event) {
 	if (!operation?.isLoading || operation.cancelPending || !recall.has(event?.status)) return false;
 	const active = operation.aiStatus;
-	return !!active && active.phase !== 'tool' && active.phase !== 'compaction'
-		&& (!active.serverStart || active.serverStart === event.startedAt)
-		&& !active.recallSettled;
+	if (!active || active.phase === 'compaction' || (active.serverStart && active.serverStart !== event.startedAt)) return false;
+	// Only the backend's post-tool preflight can replace a settled deferral.
+	if (event.reassessed) {
+		return !!active.serverStart && !!event.messageId && active.deferredRecall === event.messageId && event.status === 'found';
+	}
+	return active.phase !== 'tool' && !active.recallSettled;
 }
 
 export function chatPhaseStatusLabel(status, phase, actionLabel = null, intent = null) {
