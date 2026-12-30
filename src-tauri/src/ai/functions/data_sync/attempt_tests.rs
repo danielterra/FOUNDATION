@@ -359,3 +359,226 @@ fn ten_starts_and_a_missing_outcome_cannot_launch_another_workflow() {
     );
     assert!(sync::validate_retryable(&db, r).is_err());
 }
+
+#[test]
+fn original_process_at_trigger_counts_even_after_process_link_was_removed() {
+    let (mut db, source, raw) = historical(10);
+    for n in 0..10 {
+        crate::owl::Individual::clear_property(
+            &mut db,
+            &format!("foundation:WorkflowExecution_{n}"),
+            "foundation:executesProcess",
+            "fixture",
+        )
+        .unwrap();
+    }
+    let h = sync::attempts::history(&db, source, raw).unwrap();
+    assert_eq!((h.starts, h.completed, h.unproven), (10, 10, false));
+    let review = proposal(&mut db, source, raw, 10);
+    assert_eq!(call(&mut db, &review)["would_change"], true);
+}
+
+#[test]
+fn historical_transform_needs_reciprocal_evidence_when_direct_link_never_existed() {
+    for evidence in [
+        "control",
+        "step",
+        "wrong_raw",
+        "wrong_owner",
+        "neither",
+        "other_process",
+    ] {
+        let (mut db, source, raw) = historical(8);
+        let id = "foundation:WorkflowExecution_legacy";
+        let iri = |x: &str| Object::Iri(x.to_owned());
+        let mut rows = vec![
+            Triple::new(id, "rdf:type", iri("foundation:WorkflowExecution")),
+            Triple::new(id, "foundation:triggeredBy", iri(raw)),
+            Triple::new(id, "foundation:hasStatus", iri("foundation:Completed")),
+            Triple::new(
+                id,
+                "foundation:hasStartTime",
+                Object::Literal {
+                    value: "2026-12-01T00:00:00Z".into(),
+                    datatype: Some("xsd:dateTime".into()),
+                    language: None,
+                },
+            ),
+            Triple::new(PROCESS, "foundation:controlClass", iri("test:Control")),
+        ];
+        if matches!(evidence, "control" | "wrong_raw" | "other_process") {
+            rows.extend([
+                Triple::new(id, "foundation:controlInstance", iri("test:control")),
+                Triple::new("test:control", "rdf:type", iri("test:Control")),
+                Triple::new(
+                    "test:control",
+                    "foundation:selectedDataSyncRawRecord",
+                    iri(if evidence == "wrong_raw" {
+                        "test:other"
+                    } else {
+                        raw
+                    }),
+                ),
+            ]);
+        }
+        if evidence == "other_process" {
+            rows.push(Triple::new(
+                id,
+                "foundation:executesProcess",
+                iri("test:other_process"),
+            ));
+        }
+        if matches!(evidence, "step" | "wrong_owner") {
+            rows.extend([
+                Triple::new(id, "foundation:hasStepExecutions", iri("test:step")),
+                Triple::new(
+                    "test:step",
+                    "foundation:belongsToExecution",
+                    iri(if evidence == "step" { id } else { "test:other" }),
+                ),
+                Triple::new("test:step", "foundation:executesStep", iri("test:node")),
+                Triple::new("test:node", "foundation:partOfProcess", iri(PROCESS)),
+            ]);
+        }
+        assert_triples(&mut db, &rows, "fixture").unwrap();
+        let confirmed = matches!(evidence, "control" | "step");
+        let n = if confirmed { 9 } else { 8 };
+        let uncertain = !confirmed && evidence != "other_process";
+        let h = sync::attempts::history(&db, source, raw).unwrap();
+        assert_eq!(
+            (h.starts, h.completed, h.unproven),
+            (n, n, uncertain),
+            "{evidence}"
+        );
+        let review = proposal(&mut db, source, raw, n);
+        assert_eq!(
+            call(&mut db, &review)["would_change"],
+            !uncertain,
+            "{evidence}"
+        );
+    }
+}
+
+#[test]
+fn changing_configured_transform_cannot_reset_a_raw_budget() {
+    let (mut db, source, raw) = historical(10);
+    owl::replace_all_property_iris(
+        &mut db,
+        source,
+        "foundation:transformAutomation",
+        &["test:replacement"],
+        "fixture",
+    )
+    .unwrap();
+    let h = sync::attempts::history(&db, source, raw).unwrap();
+    assert_eq!((h.starts, h.completed, h.unproven), (10, 10, false));
+    for n in 0..10 {
+        crate::owl::Individual::clear_property(
+            &mut db,
+            &format!("foundation:WorkflowExecution_{n}"),
+            "foundation:executesProcess",
+            "fixture",
+        )
+        .unwrap();
+    }
+    let h = sync::attempts::history(&db, source, raw).unwrap();
+    assert_eq!((h.starts, h.completed, h.unproven), (10, 10, false));
+    assert!(
+        !owl::with_transaction(&mut db, |db| sync::attempts::reserve(
+            db,
+            raw,
+            "test:replacement"
+        ))
+        .unwrap()
+    );
+}
+
+#[test]
+fn a_failed_typed_transform_was_started_even_if_interrupted_before_the_first_step() {
+    let (mut db, source, raw) = historical(9);
+    let iri = |v: &str| Object::Iri(v.to_owned());
+    let id = "test:interrupted";
+    assert_triples(
+        &mut db,
+        &[
+            Triple::new(
+                PROCESS,
+                "foundation:controlClass",
+                iri("foundation:DataSyncTransformExecution"),
+            ),
+            Triple::new(id, "rdf:type", iri("foundation:WorkflowExecution")),
+            Triple::new(id, "foundation:triggeredBy", iri(raw)),
+            Triple::new(
+                id,
+                "foundation:hasStartTime",
+                Object::Literal {
+                    value: "2026-12-01T00:00:00Z".into(),
+                    datatype: Some("xsd:dateTime".into()),
+                    language: None,
+                },
+            ),
+            Triple::new(id, "foundation:controlInstance", iri("test:binding")),
+            Triple::new(
+                "test:binding",
+                "rdf:type",
+                iri("foundation:DataSyncTransformExecution"),
+            ),
+            Triple::new(
+                id,
+                "foundation:hasStatus",
+                iri("foundation:Status_1772993026091"),
+            ),
+        ],
+        "fixture",
+    )
+    .unwrap();
+    let h = sync::attempts::history(&db, source, raw).unwrap();
+    assert_eq!((h.starts, h.completed, h.unproven), (10, 9, false));
+    assert!(!sync::attempts::retry_allowed(&db, source, raw).unwrap());
+}
+
+#[test]
+fn typed_transform_stays_chargeable_across_retired_automation_identity() {
+    // The archived run names a different process. Only its typed control
+    // with an exact backlink proves it transformed this same RAW.
+    for matching in [true, false] {
+        let (mut db, source, raw) = historical(9);
+        let id = "test:archived";
+        let iri = |x: &str| Object::Iri(x.to_owned());
+        assert_triples(
+            &mut db,
+            &[
+                Triple::new(id, "rdf:type", iri("foundation:WorkflowExecution")),
+                Triple::new(id, "foundation:triggeredBy", iri(raw)),
+                Triple::new(id, "foundation:executesProcess", iri("test:retired")),
+                Triple::new(id, "foundation:controlInstance", iri("test:typed")),
+                Triple::new(
+                    "test:typed",
+                    "rdf:type",
+                    iri("foundation:DataSyncTransformExecution"),
+                ),
+                Triple::new(
+                    "test:typed",
+                    "foundation:selectedDataSyncRawRecord",
+                    iri(if matching { raw } else { "test:other" }),
+                ),
+                Triple::new(
+                    id,
+                    "foundation:hasStartTime",
+                    Object::Literal {
+                        value: "2026-12-01T00:00:00Z".into(),
+                        datatype: Some("xsd:dateTime".into()),
+                        language: None,
+                    },
+                ),
+                Triple::new(id, "foundation:hasStatus", iri("foundation:Completed")),
+            ],
+            "fixture",
+        )
+        .unwrap();
+        let h = sync::attempts::history(&db, source, raw).unwrap();
+        assert_eq!(h.starts, if matching { 10 } else { 9 });
+        assert_eq!(h.linked_starts, 10);
+        assert!(!sync::attempts::retry_allowed(&db, source, raw).unwrap());
+    }
+}

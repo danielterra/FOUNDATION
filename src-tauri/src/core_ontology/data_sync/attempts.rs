@@ -20,6 +20,11 @@ pub(crate) struct History {
     pub active: bool,
     pub completed: u32,
     pub unproven: bool,
+    // Independent census for the operator. A link alone grants no retry.
+    pub previews: u32,
+    pub missing_start: u32,
+    pub linked_starts: u32,
+    pub linked_completed: u32,
 }
 
 #[derive(Default)]
@@ -29,6 +34,144 @@ struct Run {
     started: bool,
     status: Option<String>,
     first_step: Option<String>,
+}
+
+enum Evidence {
+    Transform,
+    Other,
+    Uncertain,
+}
+
+// The original process edge can disappear when an automation definition
+// is replaced. Resolve it at the trigger transaction, without restoring or
+// modifying any historical data. A retained typed transform control and a
+// reciprocal RAW binding also survive retirement of a process identity.
+fn transform_evidence(
+    conn: &Connection,
+    source: &str,
+    process: Option<&str>,
+    raw: &str,
+    id: &str,
+    run: &Run,
+) -> Result<Evidence, String> {
+    use Evidence::*;
+    if run.processes.len() > 1 {
+        return Ok(Uncertain);
+    }
+    if id.starts_with(RUN_PREFIX) {
+        return Ok(Transform);
+    }
+    let Some(expected) = process else {
+        return Ok(Uncertain);
+    };
+    if run.processes.first().map(String::as_str) == Some(expected) {
+        return Ok(Transform);
+    }
+    let tx = owl::current_snapshot_tx(conn)?;
+    let at = |predicate: &str, snapshot| {
+        owl::entity_predicate_values_as_of(conn, id, predicate, snapshot).map_err(|e| e.to_string())
+    };
+    let trigger = at("foundation:triggeredBy", tx)?;
+    let [edge] = trigger.as_slice() else {
+        return Ok(Uncertain);
+    };
+    if edge.object.as_iri() != Some(raw) {
+        return Ok(Uncertain);
+    }
+    // A source may have replaced the transform since this run. Use the
+    // binding in force when it started. An unrelated process is not a debit.
+    let binding =
+        owl::entity_predicate_values_as_of(conn, source, "foundation:transformAutomation", edge.tx)
+            .map_err(|e| e.to_string())?;
+    let prior = match binding.as_slice() {
+        [v] => v.object.as_iri(),
+        [] => None,
+        _ => return Ok(Uncertain),
+    };
+    let matches = |candidate: &str| candidate == expected || Some(candidate) == prior;
+    let original = at("foundation:executesProcess", edge.tx)?;
+    let original = match original.as_slice() {
+        [triple] => triple.object.as_iri(),
+        [] => None,
+        _ => return Ok(Uncertain),
+    };
+    if original.is_some_and(matches) {
+        return Ok(Transform);
+    }
+    let different = !run.processes.is_empty() || original.is_some();
+    // Some earlier executions only recorded a step or typed control.
+    // A step must point back to this run and belong to the selected process.
+    let one = |subject: &str, predicate: &str| -> Result<Option<String>, String> {
+        let mut links =
+            owl::get_all_iri_properties(conn, subject, predicate).map_err(|e| e.to_string())?;
+        Ok(if links.len() == 1 { links.pop() } else { None })
+    };
+    if let Some(control) = one(id, "foundation:controlInstance")? {
+        let typed = owl::has_property_iri(
+            conn,
+            &control,
+            "rdf:type",
+            "foundation:DataSyncTransformExecution",
+        );
+        // A custom control class only disambiguates missing edges. An
+        // arbitrary workflow of that same class may be a different process.
+        let custom = !different
+            && one(expected, "foundation:controlClass")?
+                .is_some_and(|class| owl::has_property_iri(conn, &control, "rdf:type", &class));
+        if typed || custom {
+            let selected =
+                owl::get_all_iri_properties(conn, &control, "foundation:selectedDataSyncRawRecord")
+                    .map_err(|e| e.to_string())?;
+            // An interrupted transform may have started before step one
+            // could set selectedDataSyncRawRecord on its control.
+            if selected == [raw]
+                || (selected.is_empty()
+                    && typed
+                    && run.first_step.is_none()
+                    && run.status.as_deref() == Some("foundation:Status_1772993026091"))
+            {
+                return Ok(Transform);
+            }
+            if typed {
+                // A shared control or a replaced selection alone cannot
+                // authorize another start. Check independent step evidence.
+                return Ok(if reciprocal_step(conn, id, run, matches)? {
+                    Transform
+                } else {
+                    Uncertain
+                });
+            }
+        }
+    }
+    if different {
+        return Ok(Other);
+    }
+    if reciprocal_step(conn, id, run, matches)? {
+        return Ok(Transform);
+    }
+    Ok(Uncertain)
+}
+
+fn reciprocal_step(
+    conn: &Connection,
+    id: &str,
+    run: &Run,
+    matches: impl Fn(&str) -> bool,
+) -> Result<bool, String> {
+    let Some(step) = run.first_step.as_deref() else {
+        return Ok(false);
+    };
+    let values = |subject: &str, predicate: &str| {
+        owl::get_all_iri_properties(conn, subject, predicate).map_err(|e| e.to_string())
+    };
+    if values(step, "foundation:belongsToExecution")? != [id] {
+        return Ok(false);
+    }
+    let nodes = values(step, "foundation:executesStep")?;
+    let [node] = nodes.as_slice() else {
+        return Ok(false);
+    };
+    Ok(matches!(values(node,"foundation:partOfProcess")?.as_slice(),[owner] if matches(owner)))
 }
 
 // A DataSource can change its transform. New dedicated execution identities
@@ -102,20 +245,37 @@ pub(crate) fn history(conn: &Connection, source: &str, raw: &str) -> Result<Hist
             }
         }
         for (id, run) in runs {
-            if run.first_step.is_some_and(|step| dry_steps.contains(&step)) {
+            if !run.workflow {
                 continue;
             }
-            if !run.workflow || id.starts_with(PREVIEW_PREFIX) {
-                continue;
-            }
-            if !id.starts_with(RUN_PREFIX)
-                && !run.processes.iter().any(|s| Some(s) == process.as_ref())
+            if id.starts_with(PREVIEW_PREFIX)
+                || run
+                    .first_step
+                    .as_ref()
+                    .is_some_and(|step| dry_steps.contains(step))
             {
+                h.previews += 1;
                 continue;
             }
-            if !run.started || run.processes.len() != 1 {
-                h.unproven = true;
-                continue;
+            if !run.started {
+                h.missing_start += 1;
+            }
+            if run.started {
+                h.linked_starts = h
+                    .linked_starts
+                    .checked_add(1)
+                    .ok_or("Workflow count overflow")?;
+                if run.status.as_deref() == Some("foundation:Completed") {
+                    h.linked_completed += 1;
+                }
+            }
+            match transform_evidence(conn, source, process.as_deref(), raw, &id, &run)? {
+                Evidence::Other => continue,
+                Evidence::Transform if run.started => {}
+                _ => {
+                    h.unproven = true;
+                    continue;
+                }
             }
             h.starts = h.starts.checked_add(1).ok_or("Workflow count overflow")?;
             match run.status.as_deref() {

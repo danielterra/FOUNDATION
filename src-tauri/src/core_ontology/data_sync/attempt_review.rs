@@ -87,6 +87,8 @@ pub(crate) fn reconcile(
             let has_deadline =
                 super::optional_literal(conn, raw, "foundation:rawNextRetryAt")?.is_some();
             let mut result = json!({"iri":raw,"starts":h.starts,"completed":h.completed,"active":h.active,
+                "previews":h.previews,"missing_start":h.missing_start,
+                "linked_starts":h.linked_starts,"linked_completed":h.linked_completed,"unproven":h.unproven,
                 "status":status,"has_deadline":has_deadline,"marked":false,"would_change":false});
             let skip = if status != STATUS_SKIPPED || reasons != [reason] || has_deadline {
                 Some("state_changed")
