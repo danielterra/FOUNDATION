@@ -28,7 +28,7 @@ pub(crate) struct Receipt {
 
 // Only the legacy repair recognizes the old persisted classification. A
 // free-form reason or the name of a source is never a new terminal decision.
-fn legacy_classification(reason: &str) -> bool {
+pub(super) fn legacy_classification(reason: &str) -> bool {
     reason.strip_prefix("unsupported:").is_some_and(|code| {
         !code.is_empty()
             && code
@@ -37,7 +37,7 @@ fn legacy_classification(reason: &str) -> bool {
     })
 }
 
-fn one_iri(conn: &Connection, raw: &str, predicate: &str) -> Result<String, String> {
+pub(super) fn one_iri(conn: &Connection, raw: &str, predicate: &str) -> Result<String, String> {
     match owl::get_all_iri_properties(conn, raw, predicate)
         .map_err(|e| e.to_string())?
         .as_slice()
@@ -49,7 +49,7 @@ fn one_iri(conn: &Connection, raw: &str, predicate: &str) -> Result<String, Stri
 
 // Compare versions as well as values: even a retry that returns to the same
 // Pending/reason pair invalidates an earlier review.
-fn unchanged(conn: &Connection, raw: &str, snapshot: i64) -> Result<bool, String> {
+pub(super) fn unchanged(conn: &Connection, raw: &str, snapshot: i64) -> Result<bool, String> {
     let now = owl::current_snapshot_tx(conn)?;
     if snapshot <= 0 || snapshot > now {
         return Err("Invalid RAW review snapshot".into());

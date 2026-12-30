@@ -421,7 +421,7 @@ async fn missing_media_keeps_import_open_while_live_and_targeted_retry_work() {
         let record = inspect_raw_record(conn, &raw)?;
         assert_eq!(record.transform_status.as_deref(), Some(STATUS_PENDING));
         assert_eq!(record.raw_source_ref.as_deref(), Some(RECOVERY_RAW_SOURCE));
-        assert_eq!(record.retry_count, Some(1));
+        assert_eq!(record.retry_count, Some(0), "media deferral did not start a workflow");
         assert!(record
             .transform_error
             .as_deref()

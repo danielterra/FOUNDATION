@@ -238,11 +238,19 @@ pub fn datasync_mark_raw_error(conn: &mut Connection, args: &Value) -> ToolResul
             serde_json::from_value::<Outcome>(args["outcome"].clone())
                 .map_err(|_| "outcome must be error, deferred or ignored")?
         };
-        let review = serde_json::from_value::<Option<Reconcile>>(args["reconcile"].clone())
-            .map_err(|_| "reconcile requires snapshot_tx and dry_run")?;
         if args.get("dry_run").is_some() || args.get("snapshot_tx").is_some() {
             return Err("Pass dry_run and snapshot_tx inside reconcile".into());
         }
+        if args["reconcile"].get("attempts").is_some() {
+            if args["outcome"].is_null() { return Err("An explicit review outcome is required".into()); }
+            let review = serde_json::from_value(args["reconcile"].clone())
+                .map_err(|_| "Invalid workflow review")?;
+            return crate::core_ontology::data_sync::attempt_review::reconcile(
+                conn, source, raw, reason, outcome, review,
+            );
+        }
+        let review = serde_json::from_value::<Option<Reconcile>>(args["reconcile"].clone())
+            .map_err(|_| "reconcile requires snapshot_tx and dry_run")?;
         let receipt = raw_outcome::record(conn, source, raw, reason, outcome, review)?;
         Ok(serde_json::json!({"marked":receipt.marked,"would_change":receipt.would_change}))
     })())
@@ -265,6 +273,9 @@ pub fn datasync_requeue_deferred(conn: &mut Connection, args: &Value) -> ToolRes
                     || detail.raw_source_ref.as_deref() == Some(wa_recovery::RECOVERY_RAW_SOURCE)
                     || !detail.transform_error.as_deref().is_some_and(|r| r.starts_with("deferred_dependency:"))
                 {
+                    return Ok(false);
+                }
+                if !crate::core_ontology::data_sync::attempts::retry_allowed(conn, &data_source_iri, &raw_iri)? {
                     return Ok(false);
                 }
                 requeue_raw_for_retry(conn, &raw_iri)?;
@@ -655,7 +666,8 @@ pub(crate) fn retry_lane(
 
 pub(crate) fn requeue_raw_for_retry(conn: &mut Connection, raw_iri: &str) -> Result<String, String> {
     crate::core_ontology::data_sync::validate_retryable(conn, raw_iri)?;
-    crate::core_ontology::data_sync::increment_retry_count_in_transaction(conn, raw_iri)?;
+    Individual::clear_property(conn, raw_iri, "foundation:rawNextRetryAt", "data_sync")
+        .map_err(|error| error.to_string())?;
     // A record heading back to Pending carries no verdict yet — leaving the
     // old error behind makes a queued record read as still-failed.
     Individual::clear_property(conn, raw_iri, "foundation:transformError", "data_sync")
@@ -675,7 +687,7 @@ pub async fn trigger_transform(app: &AppHandle, ds_iri: &str) -> bool {
     trigger_transform_automation(app, ds_iri).await.is_some()
 }
 
-fn transform_failure_reason(error: Option<&str>) -> &'static str {
+pub(crate) fn transform_failure_reason(error: Option<&str>) -> &'static str {
     let detail = error.unwrap_or("").to_ascii_lowercase();
     if detail.contains("datasync_identity_conflict") {
         "datasync_identity_conflict"
@@ -1138,51 +1150,17 @@ fn trigger_transform_automation_inner<'a>(
                         continue;
                     }
                 };
-                if !result.success {
-                    // Classify without logging arbitrary tool errors, which may contain payloads or secrets.
-                    let reason = transform_failure_reason(result.error.as_deref());
-                    crate::commands::log_backend("warn", &format!("[datasync] RAW {raw_iri}: {reason}; deferring"));
-                    let deferred_raw = raw_iri.clone();
-                    let deferred_source = source_key.clone();
-                    let deferred = app_clone.state::<crate::owl::DbExecutor>().write(move |conn| {
-                        crate::owl::with_transaction(conn, |conn| {
-                            crate::core_ontology::data_sync::defer_raw_retry_in_transaction(
-                                conn, &deferred_source, &deferred_raw, reason, chrono::Utc::now(),
-                            ).map(|_| String::new())
-                        })
-                    }).await;
-                    if let Err(error) = deferred {
-                        crate::commands::log_backend("warn", &format!("[datasync] failed to defer RAW after execution: {error}"));
-                    }
-                    continue;
-                }
-                // Success must either complete the RAW, explicitly defer it, or
-                // report a terminal outcome. A no-op must not spin indefinitely.
+                // Normally settled by the executor before releasing ownership.
+                // Preflight failures did not start a workflow and must not spend
+                // an attempt. Never replace a committed decision or deadline.
+                if result.success { continue; }
+                let reason = transform_failure_reason(result.error.as_deref());
                 let checked_raw = raw_iri.clone();
                 let checked_source = source_key.clone();
                 let outcome = app_clone.state::<crate::owl::DbExecutor>().write(move |conn| {
                     crate::owl::with_transaction(conn, |conn| {
-                        let raw = crate::core_ontology::data_sync::inspect_raw_record(conn, &checked_raw)?;
-                        if raw.data_source_iri.as_deref() != Some(checked_source.as_str())
-                            || raw.transform_status.as_deref() != Some("foundation:Pending") {
-                            return Ok(String::new());
-                        }
-                        let reason = crate::owl::get_literal_property(conn, &checked_raw, "foundation:transformError")
-                            .map_err(|error| error.to_string())?;
-                        if reason.as_deref().is_some_and(|value| value.starts_with("unsupported")) {
-                            return Ok(String::new());
-                        }
-                        let next = crate::owl::get_literal_property(conn, &checked_raw, "foundation:rawNextRetryAt")
-                            .map_err(|error| error.to_string())?;
-                        if let Some(value) = next.as_deref() {
-                            match crate::core_ontology::data_sync::raw_retry_is_eligible(Some(value), chrono::Utc::now()) {
-                                Ok(false) => return Ok(String::new()),
-                                Ok(true) => {},
-                                Err(error) => return Err(format!("RAW {checked_raw}: invalid rawNextRetryAt: {error}")),
-                            }
-                        }
-                        crate::core_ontology::data_sync::defer_raw_retry_in_transaction(
-                            conn, &checked_source, &checked_raw, "transform_completed_without_result", chrono::Utc::now(),
+                        crate::core_ontology::data_sync::attempts::finish_pending(
+                            conn, &checked_source, &checked_raw, reason,
                         ).map(|_| String::new())
                     })
                 }).await;
@@ -3495,11 +3473,11 @@ mod sync_run_tests {
 }
 
 #[cfg(test)]
-mod multi_entity_transform_tests {
+pub(crate) mod multi_entity_transform_tests {
     use super::*;
     use crate::eavto::test_helpers::setup_test_db;
 
-    fn define(conn: &mut Connection, name: &str, args: Value) {
+    pub(crate) fn define(conn: &mut Connection, name: &str, args: Value) {
         let result = crate::ai::functions::execute_tool(
             conn,
             &crate::ai::functions::ToolCall { name: name.to_string(), arguments: args },
@@ -3509,7 +3487,7 @@ mod multi_entity_transform_tests {
         assert!(result.success, "{} failed: {:?}", name, result.error);
     }
 
-    fn setup() -> (Connection, &'static str, &'static str) {
+    pub(crate) fn setup() -> (Connection, &'static str, &'static str) {
         let mut conn = setup_test_db();
         let properties = [
             ("foundation:belongsToDataSource", "object", "owl:Thing"),
@@ -4766,7 +4744,7 @@ mod multi_entity_transform_tests {
         let detail = crate::core_ontology::data_sync::inspect_raw_record(&conn, raw).unwrap();
         assert_eq!(detail.transform_error.as_deref(), Some("unsupported:retry_limit"));
         assert_eq!(detail.transform_status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_SKIPPED));
-        assert_eq!(detail.retry_count, Some(1));
+        assert_eq!(detail.retry_count, None, "no workflow started in this fixture");
         assert_eq!(crate::owl::get_literal_property(&conn, raw, "foundation:rawNextRetryAt").unwrap(), None);
         let (eligible, _) = crate::core_ontology::data_sync::list_eligible_raw_iris(
             &conn, source, 10, chrono::Utc::now(), &std::collections::HashSet::new()
@@ -4835,6 +4813,11 @@ mod multi_entity_transform_tests {
                 .unwrap().transform_status.as_deref(),
             Some(crate::core_ontology::data_sync::STATUS_PENDING),
         );
+    }
+
+    mod attempt_tests {
+        use super::*;
+        include!("data_sync/attempt_tests.rs");
     }
 
     mod ignored_tests {
@@ -5252,7 +5235,7 @@ mod multi_entity_transform_tests {
         let detail = crate::core_ontology::data_sync::inspect_raw_record(&conn, raw).unwrap();
         assert_eq!(detail.transform_status.as_deref(), Some("foundation:Pending"));
         assert!(detail.transform_error.is_none());
-        assert_eq!(detail.retry_count, Some(1));
+        assert_eq!(detail.retry_count, None, "no workflow started in this fixture");
 
         assert!(datasync_mark_raw_error(
             &mut conn,

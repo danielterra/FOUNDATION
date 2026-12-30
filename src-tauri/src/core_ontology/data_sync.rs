@@ -1,4 +1,6 @@
+pub(crate) mod attempt_review;
 pub(crate) mod raw_outcome;
+pub(crate) mod attempts;
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
@@ -1609,7 +1611,11 @@ pub fn validate_retryable(conn: &Connection, raw_iri: &str) -> Result<String, St
         return Err(format!("record {raw_iri} has status {status} — only Error records can be retried"));
     }
 
-    required_iri(conn, raw_iri, SOURCE_PREDICATE)
+    let source = required_iri(conn, raw_iri, SOURCE_PREDICATE)?;
+    if !attempts::retry_allowed(conn, &source, raw_iri)? {
+        return Err(format!("RAW {raw_iri}: exhausted or unresolved transform history"));
+    }
+    Ok(source)
 }
 
 pub fn error_records_of_source(
@@ -2514,24 +2520,12 @@ pub fn mark_raw_error(
     raw_iri: &str,
     error_msg: &str,
 ) -> Result<(), String> {
-    let ind = Individual::new(raw_iri);
-
-    ind.add_property(
-        conn,
-        "foundation:hasStatus",
-        vec![Object::Iri(STATUS_ERROR.to_string())],
-        "data_sync",
-    )
-    .map_err(|e| format!("mark_raw_error hasStatus: {}", e))?;
-
-    ind.add_property(
-        conn,
-        "foundation:transformError",
-        vec![str_lit(error_msg)],
-        "data_sync",
-    )
-    .map_err(|e| format!("mark_raw_error transformError: {}", e))?;
-
+    Individual::clear_property(conn, raw_iri, "foundation:rawNextRetryAt", "data_sync")
+        .map_err(|e| e.to_string())?;
+    crate::owl::replace_all_property_iris(conn, raw_iri, STATUS_PREDICATE, &[STATUS_ERROR], "data_sync")
+        .map_err(|e| e.to_string())?;
+    crate::owl::replace_all_property_literals(conn, raw_iri, "foundation:transformError", &[error_msg], "data_sync")
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -2550,15 +2544,15 @@ pub(crate) fn defer_raw_retry_in_transaction(
     if optional_iri(conn, raw_iri, STATUS_PREDICATE)?.as_deref() != Some(STATUS_PENDING) {
         return Err(format!("{raw_iri} is not Pending"));
     }
-    let previous = optional_i64(conn, raw_iri, "foundation:retryCount")?.unwrap_or(0);
-    let attempt = u32::try_from(previous).map_err(|_| format!("{raw_iri} has invalid retryCount"))?
-        .checked_add(1).ok_or("retryCount overflow")?;
+    let attempt = attempts::history(conn, source, raw_iri)?.starts;
+    if attempt >= attempts::MAX_STARTS {
+        return mark_raw_error(conn, raw_iri, reason);
+    }
     let deadline = now.checked_add_signed(chrono::Duration::seconds(raw_retry_delay_seconds(attempt) as i64))
         .ok_or("rawNextRetryAt overflow")?.to_rfc3339();
     for (predicate, value) in [
         ("foundation:hasStatus", Object::Iri(STATUS_PENDING.to_string())),
         ("foundation:transformError", str_lit(reason)),
-        ("foundation:retryCount", Object::Literal { value: attempt.to_string(), datatype: Some("xsd:integer".into()), language: None }),
         ("foundation:rawNextRetryAt", Object::Literal { value: deadline, datatype: Some("xsd:dateTime".into()), language: None }),
     ] {
         Individual::clear_property(conn, raw_iri, predicate, "data_sync")
@@ -2577,7 +2571,8 @@ pub fn increment_retry_count(
     crate::owl::with_transaction(conn, |conn| increment_retry_count_in_transaction(conn, raw_iri))
 }
 
-pub(crate) fn increment_retry_count_in_transaction(
+#[cfg(test)]
+fn increment_retry_count_in_transaction(
     conn: &mut Connection,
     raw_iri: &str,
 ) -> Result<u32, String> {
@@ -2586,6 +2581,10 @@ pub(crate) fn increment_retry_count_in_transaction(
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let next = current.checked_add(1).ok_or("retryCount overflow")?;
+    write_retry_count(conn, raw_iri, next)
+}
+
+fn write_retry_count(conn: &mut Connection, raw_iri: &str, next: u32) -> Result<u32, String> {
     Individual::clear_property(conn, raw_iri, "foundation:retryCount", "data_sync")
         .map_err(|e| format!("retryCount clear: {e}"))?;
     Individual::new(raw_iri)

@@ -24,6 +24,7 @@
     received_at: string | null;
     transform_status: string;
     retry_count: number | null;
+    retry_exhausted?: boolean;
   }
 
   interface ListResponse {
@@ -248,7 +249,8 @@
   // ── Reprocessamento ───────────────────────────────────────────────────────
 
   async function retryRecord(iri: string) {
-    if (retryingMap[iri]) return;
+    const row = records.find(record => record.iri === iri);
+    if (retryingMap[iri] || row?.transform_status !== STATUS_ERROR || row.retry_exhausted) return;
     retryingMap = { ...retryingMap, [iri]: true };
     retryError  = { ...retryError,  [iri]: null  };
     try {
@@ -345,7 +347,10 @@
                 </td>
                 <td class="cell-center">{record.retry_count ?? '—'}</td>
                 <td class="cell-actions">
-                  {#if record.transform_status === STATUS_ERROR}
+                  {#if record.transform_status === STATUS_ERROR && record.retry_exhausted}
+                    <span class="attempt-limit material-symbols-outlined" role="img"
+                      aria-label="Limite de tentativas atingido" title="Limite de tentativas atingido">block</span>
+                  {:else if record.transform_status === STATUS_ERROR}
                     <button
                       class="retry-btn"
                       class:retrying={isRetrying}
@@ -722,6 +727,12 @@
   }
 
   /* ── Botão de retry ── */
+
+  .attempt-limit {
+    font-size: 16px;
+    opacity: 0.7;
+    vertical-align: middle;
+  }
 
   .retry-btn {
     display: inline-flex;

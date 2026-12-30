@@ -98,7 +98,7 @@ fn retrofit_preserves_evidence_and_counts_and_is_repeatable() {
     assert_eq!(after.transform_error, before.transform_error);
     assert_eq!(after.data_source_iri, before.data_source_iri);
     assert_eq!(after.retry_count, before.retry_count);
-    assert_eq!(after.retry_count, Some(1));
+    assert_eq!(after.retry_count, None, "no workflow started in this fixture");
     assert!(
         crate::owl::get_literal_property(&db, raw, "foundation:rawNextRetryAt")
             .unwrap()

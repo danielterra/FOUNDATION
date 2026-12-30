@@ -1544,10 +1544,17 @@ Example — find all active Tasks whose due date is before this Project's deadli
                 },
                 Parameter {
                     name: "reconcile".into(), param_type: "object".into(),
-                    description: "Only when repairing a legacy unsupported Pending RAW: use ignored and the exact persisted reason. Preview with dry_run=true, then commit the same snapshot only if unchanged.".into(),
+                    description: "Reviewed legacy correction only. Preview dry_run first. Use ignored for an old unsupported Pending RAW. For a reviewed target retry limit only, require the exact prior reason, automation_iri and 1–8 named attempts with expected_starts on commit. Error at ten or deferred with verified remaining budget.".into(),
                     required: false,
                     schema: Some(serde_json::json!({"type":"object","additionalProperties":false,
-                        "required":["snapshot_tx","dry_run"],"properties":{"snapshot_tx":{"type":"integer","minimum":1},"dry_run":{"type":"boolean"}}})),
+                        "required":["snapshot_tx","dry_run"],"properties":{
+                            "snapshot_tx":{"type":"integer","minimum":1},"dry_run":{"type":"boolean"},
+                            "automation_iri":{"type":"string"},
+                            "attempts":{"type":"array","minItems":1,"maxItems":8,"items":{
+                                "type":"object","additionalProperties":false,"required":["iri"],
+                                "properties":{"iri":{"type":"string"},"expected_starts":{"type":"integer","minimum":0}}
+                            }}
+                        }})),
                 },
             ],
         },

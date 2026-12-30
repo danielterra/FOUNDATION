@@ -138,30 +138,29 @@ pub async fn datasync__list_raw(
 
     let result = executor
         .read(move |conn| {
-            crate::core_ontology::data_sync::list_raw_records(
+            let page = crate::core_ontology::data_sync::list_raw_records(
                 conn,
                 &data_source_iri,
                 status_filter.as_deref(),
                 effective_limit,
                 snapshot_tx,
                 after_tx,
-            )
+            )?;
+            let mut rows = Vec::with_capacity(page.records.len());
+            for r in &page.records {
+                let exhausted = r.transform_status == crate::core_ontology::data_sync::STATUS_ERROR
+                    && crate::core_ontology::data_sync::attempts::history(conn, &data_source_iri, &r.iri)?
+                        .exhausted(r.retry_count);
+                rows.push(serde_json::json!({
+                    "iri":r.iri, "external_id":r.external_id, "received_at":r.received_at,
+                    "transform_status":r.transform_status, "retry_count":r.retry_count,
+                    "retry_exhausted":exhausted,
+                }));
+            }
+            Ok((page,rows))
         })
         .await?;
-
-    let records_json: Vec<serde_json::Value> = result
-        .records
-        .iter()
-        .map(|r| {
-            serde_json::json!({
-                "iri": r.iri,
-                "external_id": r.external_id,
-                "received_at": r.received_at,
-                "transform_status": r.transform_status,
-                "retry_count": r.retry_count,
-            })
-        })
-        .collect();
+    let (result, records_json) = result;
 
     let counts_by_status: serde_json::Map<String, serde_json::Value> = result
         .counts_by_status

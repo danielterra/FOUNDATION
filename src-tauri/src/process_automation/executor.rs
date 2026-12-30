@@ -1,3 +1,4 @@
+mod raw_limit;
 use chrono::Utc;
 use futures_util::FutureExt;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -345,7 +346,12 @@ fn create_control_instance(
         .rsplit_once(':')
         .map(|(_, l)| l)
         .unwrap_or(&class_iri);
-    let instance_iri = format!("foundation:{}__{}", class_local, now_ms);
+    // Millisecond-only identities can conflate two controls when multiple
+    // RAWs start in a burst. Bind each new RAW control to its unique run.
+    let instance_iri = match exec_iri.strip_prefix(crate::core_ontology::data_sync::attempts::RUN_PREFIX) {
+        Some(id) => format!("foundation:{class_local}__{now_ms}_{id}"),
+        None => format!("foundation:{}__{}", class_local, now_ms),
+    };
 
     let process_label = crate::owl::get_literal_property(conn, process_iri, "rdfs:label")
         .ok()
@@ -878,23 +884,17 @@ pub async fn run_process_with_context(
 
     // Direct and driver invocations share the same per-RAW guard. Dry runs
     // are excluded because they do not modify domain records.
-    let _datasync_raw_guard = if ctx.get("dryRun").map(String::as_str) != Some("true") {
-        if let Some(input) = ctx.get("inputIRIs").cloned() {
-            let raw = input.clone();
-            let process = process_iri.clone();
-            let is_transform = executor.read(move |conn| {
-                if !crate::owl::is_instance_of(conn, &raw, "foundation:RawDataRecord") { return Ok(false); }
-                let record = crate::core_ontology::data_sync::inspect_raw_record(conn, &raw)?;
-                let Some(source) = record.data_source_iri else { return Ok(false); };
-                Ok(crate::owl::get_iri_property(conn, &source, "foundation:transformAutomation")
-                    .map_err(|error| error.to_string())?.as_deref() == Some(process.as_str()))
-            }).await?;
-            if is_transform {
-                Some(try_acquire_datasync_raw_guard(&input)?
-                    .ok_or_else(|| DATASYNC_RAW_BUSY_ERROR.to_string())?)
-            } else { None }
-        } else { None }
+    let dry_run = ctx.get("dryRun").map(String::as_str) == Some("true");
+    let transform = if let Some(raw) = ctx.get("inputIRIs").cloned() {
+        let input = raw.clone();
+        let process = process_iri.clone();
+        executor.read(move |conn| raw_limit::transform_source(conn, &input, &process))
+            .await?.map(|source| (source, raw))
     } else { None };
+    let live_transform = transform.clone().filter(|_| !dry_run);
+    let _datasync_raw_guard = live_transform.as_ref().map(|(_, raw)|
+        try_acquire_datasync_raw_guard(raw)?.ok_or_else(|| DATASYNC_RAW_BUSY_ERROR.to_string())
+    ).transpose()?;
 
     let triggered_by = ctx.get("inputIRIs").cloned();
     let idempotency_key = ctx.get("__executionIdempotencyKey").cloned();
@@ -902,8 +902,17 @@ pub async fn run_process_with_context(
         .write({
             let process_iri = process_iri.clone();
             move |conn| {
-                let deterministic_exec_iri =
-                    idempotency_key.as_deref().map(deterministic_execution_iri);
+                if let Some((_, raw)) = transform.as_ref().filter(|_| !dry_run) {
+                    let start = raw_limit::begin(conn, raw, &process_iri, idempotency_key.as_deref())?;
+                    return serde_json::to_string(&start).map_err(|e| e.to_string());
+                }
+                let deterministic_exec_iri = if transform.is_some() {
+                    let suffix = idempotency_key.as_deref().map(deterministic_execution_iri)
+                        .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+                    Some(format!("{}{suffix}", crate::core_ontology::data_sync::attempts::PREVIEW_PREFIX))
+                } else {
+                    idempotency_key.as_deref().map(deterministic_execution_iri)
+                };
                 if let Some(existing_iri) = deterministic_exec_iri.as_deref() {
                     if Individual::get(conn, existing_iri)
                         .map_err(|error| error.to_string())?
@@ -939,7 +948,8 @@ pub async fn run_process_with_context(
         })
         .await?;
     let (exec_iri, control_instance_iri, started): (String, String, bool) =
-        serde_json::from_str(&init_json).map_err(|e| e.to_string())?;
+        serde_json::from_str::<Option<_>>(&init_json).map_err(|e| e.to_string())?
+            .ok_or(crate::core_ontology::data_sync::attempts::EXHAUSTED)?;
     if !started {
         wait_for_execution_terminal(&executor, &exec_iri).await?;
         return Ok(None);
@@ -978,24 +988,19 @@ pub async fn run_process_with_context(
         active.insert(&exec_iri);
     }
 
-    let (nodes, adjacency) = executor
+    let flow = executor
         .read({
             let process_iri = process_iri.clone();
             move |conn| load_flow_nodes(conn, &process_iri)
         })
-        .await?;
+        .await;
 
-    let run_result = execute_nodes(
-        app,
-        &process_iri,
-        &exec_iri,
-        nodes,
-        adjacency,
-        ctx,
-        HashSet::new(),
-        None,
-    )
-    .await;
+    let run_result = match flow {
+        Err(e) => Err(e),
+        Ok((nodes, adjacency)) => execute_nodes(
+            app, &process_iri, &exec_iri, nodes, adjacency, ctx, HashSet::new(), None,
+        ).await,
+    };
     let cancelled_reason = ctx.get("__executionCancelled").cloned();
 
     if let Some(active) = app.try_state::<ActiveExecutions>() {
@@ -1009,27 +1014,37 @@ pub async fn run_process_with_context(
             let error = run_result.as_ref().err().cloned();
             let cancelled_reason = cancelled_reason.clone();
             move |conn| {
-                if let Some(reason) = cancelled_reason.as_deref() {
-                    finish_execution_cancelled_record(conn, &exec_iri, reason)?;
-                } else {
-                    finish_execution_record(conn, &exec_iri, error.as_deref())?;
-                }
-                let terminal_status = if cancelled_reason.is_some() {
-                    STATUS_CANCELLED
-                } else if error.is_none() {
-                    STATUS_COMPLETED
-                } else {
-                    STATUS_FAILED
+                let finish = |conn: &mut rusqlite::Connection| {
+                    if let Some(reason) = cancelled_reason.as_deref() {
+                        finish_execution_cancelled_record(conn, &exec_iri, reason)?;
+                    } else {
+                        finish_execution_record(conn, &exec_iri, error.as_deref())?;
+                    }
+                    let terminal_status = if cancelled_reason.is_some() {
+                        STATUS_CANCELLED
+                    } else if error.is_none() {
+                        STATUS_COMPLETED
+                    } else {
+                        STATUS_FAILED
+                    };
+                    crate::owl::replace_all_property_iris(
+                        conn,
+                        &control_instance_iri,
+                        "foundation:hasStatus",
+                        &[terminal_status],
+                        "process_automation",
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if let Some((source,raw)) = live_transform.as_ref() {
+                        raw_limit::finalize(conn,source,raw,error.as_deref().or(cancelled_reason.as_deref()))?;
+                    }
+                    Ok(exec_iri)
                 };
-                crate::owl::replace_all_property_iris(
-                    conn,
-                    &control_instance_iri,
-                    "foundation:hasStatus",
-                    &[terminal_status],
-                    "process_automation",
-                )
-                .map_err(|e| e.to_string())?;
-                Ok(exec_iri)
+                if live_transform.is_some() {
+                    crate::owl::with_transaction(conn, finish)
+                } else {
+                    finish(conn)
+                }
             }
         })
         .await?;
@@ -2273,6 +2288,10 @@ async fn dispatch_ai_task(
 
 async fn resume_workflow_execution(app: &AppHandle, exec_iri: &str) -> Result<()> {
     let executor = app.state::<DbExecutor>();
+
+    if raw_limit::recover(&executor, exec_iri).await? {
+        return Ok(());
+    }
 
     let result = executor
         .read({
