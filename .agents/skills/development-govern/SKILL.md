@@ -9,7 +9,14 @@ NOVA owns product discovery, product scope, and UX planning. Codex owns software
 
 ## Before execution
 
-Follow [OPS coordination](../ops-coordinate/SKILL.md) for Objective, Problem and Solution records. Check the decision and update each affected state at diagnosis, approval, execution, validation and delivery.
+Follow [OPS coordination](../ops-coordinate/SKILL.md) for Objective, Problem and Solution records. Start with a [read-only integrity audit](../product-integrity-audit/SKILL.md) of the affected scope. Use existing evidence. Report unknowns before a transition.
+
+### Decision gates
+
+1. Verify the owner and outcome. Require the [measurement contract](../ops-coordinate/references/problem-metrics.md) for every Problem. Register a new Problem as `Pending` and investigate even when its typed metric is unavailable. Defer confirmation until the measurement contract is complete. Preserve legacy states.
+2. Daniel confirms the diagnosis before anyone proposes a remedy. Daniel then approves the specific Solution. Record each decision separately. A confirmation, priority or implementation assignment cannot supply a missing approval.
+3. Hand approved product work to [incorporation](../solution-incorporate/SKILL.md) and [planning](../solution-plan/SKILL.md). Check product scope and applicable design approvals separately. Only the coordinator starts [new assignments](../project-dispatch/SKILL.md). Execution and resumption use only the [read-only receipt check](../project-dispatch/SKILL.md#read-only-assignment-check). Preserve valid decisions for unchanged scope.
+4. At actual start, update only the assigned items. At independent review, use [delivery validation](../delivery-validate/SKILL.md). After delivery, [verify the original metric](../solution-verify/SKILL.md) before closing the Solution or Problem. [Review the Objective](../objective-review/SKILL.md) separately.
 
 ### Work classification
 
@@ -30,7 +37,7 @@ Follow [OPS coordination](../ops-coordinate/SKILL.md) for Objective, Problem and
 ### Verify the worktree before writing
 
 - Immediately before each file edit, patch application, or Git mutation, verify that `git -C <absolute-worktree> rev-parse --show-toplevel` and `git -C <absolute-worktree> branch --show-current` match the assigned absolute worktree and expected branch. Stop if either differs. Run Git mutations with `git -C` using that verified absolute path, and use absolute paths for file edits and patch targets.
-- Mutate the checkout watched by the running app only during an intentional Code Delivery step for that checkout. Creating another worktree leaves the command’s working directory where it was.
+- Follow the temporary V22 rule in [AGENTS.md](../../../AGENTS.md#temporary-v22-workflow) while active. Otherwise, change the watched checkout only during an intentional Code Delivery step for that checkout.
 
 ### Ontology changes from Codex
 
@@ -40,26 +47,26 @@ Follow [OPS coordination](../ops-coordinate/SKILL.md) for Objective, Problem and
 ### Mandatory status gate
 
 - Before work starts or resumes, the coordinator reads the current status rules for each affected record class through the local Foundation MCP. For a Bug, read `foundation:Bug.aiBehaviorRules`. Use the live class rule to decide when a transition applies.
-- When work changes phase, the coordinator must update the affected Bug, assigned ACs, and related User Story as applicable through the local Foundation MCP. Record the evidence for the change or blocker and read back each write. Luna reports the phase change and evidence to the coordinator when it happens.
+- When work changes phase, the coordinator checks the affected records. The authorized role updates each one through the local Foundation MCP. Record the evidence for the change or blocker and read back each write. The coder reports phase changes and evidence immediately.
 - Before reporting progress or delivering a task, the coordinator must verify these records against the actual phase and evidence. Reconcile missed transitions and report any status that could not be verified or updated.
 
 ### Validation and evidence
 
-- The coordinator sets assigned ACs to `foundation:Status_1796152263544` at start and `foundation:Status_1796152263613` after implementation and required checks. Record evidence and read back each change.
+- The assigned developer owns AC implementation evidence. The coordinator records the developer's transitions through MCP for the assigned scope. Use `foundation:Status_1796152263544` when implementation starts and `foundation:Status_1796152263613` after the required checks pass. Read back each change. Only the primary agent records independent validation and terminal AC outcomes.
 - Keep the User Story `foundation:InProgress` during implementation and validation. The primary agent records independent AC validation through `foundation:hasValidationEvidence`.
-- Set an AC to Completed only after observed validation. Use Rejected for a confirmed failure and Blocked for an external blocker. Set a User Story to Completed only when all in-scope ACs pass.
+- Set an AC to Completed only after observed validation. Use Rejected for a confirmed failure and Blocked for an external blocker. Set a User Story to Completed only when all in-scope ACs pass. If a criterion fails, return the affected parent to Mudança Pendente. For a Bug, use InProgress when correction resumes.
 - Read back the Feature, affected stories, all linked ACs, and evidence before handoff. Report partial or inconsistent writes.
 - Validate the main user-visible outcome with a focused smoke check or targeted test. Add depth for data integrity, security, migration, persistence, and observed failures.
 - Apply the Foundation access rules in `AGENTS.md` to every assignment and handoff. Use only the in-app browser (IAB) for UI checks in development or an isolated fixture. Use only local Foundation MCP for the live ontology.
 - The coder supplies reproducible steps. The coordinator records the IAB result and any simulated dependencies. Keep a compiled-window check in QA for Dan. Record the exact action and expected result. Never use a fixture pass as evidence of that check.
-- After validation, use `code-deliver` for an approved Bug or User Story package. Merges into `main`, pull-request merges, and deployment require an explicit user command.
+- Follow the delivery trigger for the assigned workflow. When a Bug needs the integrated build for validation, keep it in QA through Code Delivery. Merges into `main`, pull-request merges and deployment require an explicit user command.
 
 ## Refactors and defects
 
 - For an implementation-only refactor, preserve Feature, User Story, and AC scope and statuses. Track the approved work in `foundation:SoftwareRefactoring`. Validate the preserved behavior and record evidence.
 - For uncertain refactor scope, perform evidence-only discovery before production edits. Escalate a behavior change to NOVA or the user.
 - Register a broken accepted behavior as a Bug. Link it to the affected story and violated criteria. Use the approved scope for a quick fix when it covers the correction.
-- For the V22 campaign, check each report against its contract. Link Bugs to `foundation:Project_1797081541083` through `foundation:bugQueueProject`. Link new or revised stories and criteria through `foundation:relatedTo`. Read back links.
+- For V22, verify the contract and [project links](../project-scope/SKILL.md) for `foundation:Project_1797081541083`. Preserve the scope of other projects.
 - Distinguish implementation checks, delivery, and runtime validation. Do not call a Bug complete based only on a patch, build, or unit test.
 
 ### Scheduled review of local logs

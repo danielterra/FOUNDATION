@@ -5,7 +5,8 @@
 
 ## Operating model
 - NOVA owns product discovery, product scope, and UX planning in Foundation.
-- The coordinator classifies work through the local Foundation MCP. Follow `.agents/skills/development-govern/SKILL.md` for work classification, ontology writes, and the mandatory status gate.
+- Use [OPS coordination](.agents/skills/ops-coordinate/SKILL.md) to route a need through diagnosis, solution, project planning, delivery and outcome review. Every Problem must have an objective measurement. Daniel confirms the diagnosis before solution design. He approves the solution separately before implementation.
+- Follow [development governance](.agents/skills/development-govern/SKILL.md) for classification, authority and status changes. Use [product integrity audit](.agents/skills/product-integrity-audit/SKILL.md) for a read-only review. Keep decisions separate from execution.
 - The coordinator must use the local Foundation MCP on the Mac for all backlog, Feature, User Story, Acceptance Criterion, and UX records. Keep these records on the Mac.
 - Codex owns software architecture, repository inspection, implementation, and independent technical validation.
 - Codex must report missing or conflicting product scope to NOVA or the user. Codex must not silently redefine product scope.

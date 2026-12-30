@@ -1,6 +1,6 @@
 ---
 name: product-integrity-audit
-description: "Run a read-only integrity audit of Foundation Features, User Stories, Acceptance Criteria, statuses, scope, and validation evidence. Use after feature code sync and before release preparation."
+description: "Run a read-only integrity audit of Foundation Features, User Stories, Acceptance Criteria, statuses, scope, and validation evidence. Use at intake, after feature code sync and before release preparation."
 ---
 
 # Product Integrity Audit
@@ -10,6 +10,14 @@ description: "Run a read-only integrity audit of Foundation Features, User Stori
 Use `.agents/skills/architecture-plan/SKILL.md` and `.agents/skills/development-govern/SKILL.md` for technical scope, statuses, criteria, and evidence. Use `.agents/skills/ontology-model/SKILL.md` for class and property semantics. NOVA owns product scope decisions.
 
 Run a read-only audit of the product graph. This procedure reports inconsistencies; it never changes status, criteria, scope, or changelog values.
+
+## Initial scope check
+
+For intake, limit the review to the requested outcome, linked records and relevant siblings. If the request has no product yet, check the need and closest matching records only. Report what you inspected. Never certify a whole product from this sample.
+
+- Follow [OPS coordination](../ops-coordinate/SKILL.md) to identify missing owner, scope, decision or delivery evidence. Verify each Problem's [typed metric and baseline](../ops-coordinate/references/problem-metrics.md). Check the original comparison and observation for a claimed resolution. Report legacy gaps without rewriting them.
+- Check direct links, inbound relations and [project panel coverage](../project-scope/SKILL.md) separately. Identify unsupported properties or orders. Distinguish a missing link from a query that cannot show an existing link.
+- Return discrepancies and the first unverified gate to the coordinator. This audit grants no approval. Use the full traversal below for a product or release audit.
 
 ## Data sources
 
@@ -23,7 +31,7 @@ Run a read-only audit of the product graph. This procedure reports inconsistenci
 ## Checks
 
 1. Every Feature, User Story, and Acceptance Criterion reached in the product traversal has exactly one current canonical status allowed for its class.
-2. Every traversed User Story points back to the Feature being inspected, and every Acceptance Criterion points to its User Story; report missing or conflicting links.
+2. Verify each incoming User Story through its `partOfFeature`. Verify each criterion through the parent's `hasAcceptanceCriterion`. Include Bug parents when applicable. Report missing or conflicting links.
 3. A Completed User Story has every current in-scope AC Completed, no Pending or Rejected AC, and validation evidence for each AC.
 4. A Completed Feature has an explicitly identified delivered scope, and every User Story in that scope is Completed through primary-agent validation. A linked story alone does not prove that it belongs to the delivered scope.
 5. A User Story remains In Progress until the primary agent has reviewed evidence for every AC. Completed ACs under an In Progress parent are valid while other checks remain.

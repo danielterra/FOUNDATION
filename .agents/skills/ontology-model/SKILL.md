@@ -14,6 +14,12 @@ Use for schema design, entity identity, ontology tools, or Foundation product-do
 - NEVER create Foundation backlog, bug, task, or test-case records for behavior confined to one configured application; configure it in that application's ontology, automation, or semantic widget.
 - ALWAYS store AI-created widget component schemas and examples as ontology individuals; keep `foundation:WidgetType.widgetUsageNote` as a short pointer and retrieve the catalog on demand.
 
+## Missing typed contracts
+
+Check the live property domain, range, behavior rules and consumers. Preserve legacy data when rules, queries and the writable schema disagree. Report the exact unsupported operation. Propose the smallest compatible extension and its validation steps for Daniel's separate decision. Do not add a class, widen a domain or change a required field under a workflow approval alone.
+
+For Problem measures use the [measurement contract](../ops-coordinate/references/problem-metrics.md). For Project membership and rank use [scope](../project-scope/SKILL.md) and [priority](../project-prioritize/SKILL.md). Do not replace missing structured data with prose. Resume only the affected transition after an authorized change and schema readback.
+
 ## Foundation vocabulary
 - Write all `foundation:SoftwareFeature`, `foundation:UserStory`, and `foundation:AcceptanceCriterion` labels and active scope fields in en-US. Keep historical changelog entries unchanged. Write user-facing chat in the user's language.
 - ALWAYS use `foundation:Persona` for product users. Foundation CORE serves software developers such as Daniel using its APIs. Foundation Desktop serves João by default, Daniel as a power user, and the AI Agent when acting on an end user's behalf. The primary agent and coder are execution tooling, not product personas.

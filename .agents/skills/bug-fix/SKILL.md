@@ -9,6 +9,8 @@ description: "Investigate and fix a Foundation bug by IRI through evidence, appr
 
 Use this workflow only for reusable Foundation behavior. A defect confined to one configured application belongs in that application's ontology, automation, or widget. Keep application-specific names and personal data out of generic Foundation records.
 
+Verify the [assignment receipt](../project-dispatch/SKILL.md#read-only-assignment-check) in read-only mode. Never dispatch from this skill.
+
 ## Workflow
 
 ```text
@@ -18,9 +20,9 @@ Bug identified → evidence → approved scope → implementation/checks → cod
 1. Resolve an existing Bug by symptom. If none exists, the primary agent records it in the ontology before implementation. Capture reproduction, expected behavior, impact, and known cause; link it to the affected User Story through `foundation:bugOfUserStory` and to each violated Acceptance Criterion through `foundation:hasAcceptanceCriterion`. Do not create a new User Story or AC for a correction already covered by approved scope.
 2. Reuse concrete evidence already available. The primary agent performs only the reproduction or diagnosis still needed to establish the cause; do not repeat completed investigation.
 3. Check the approved Feature records and affected User Story ACs. If the current plan covers the correction, use it as-is. The primary agent prepares and obtains approval for any material scope or contract changes before marking the Bug Ready for Development.
-4. Apply the status gate in `.agents/skills/development-govern/SKILL.md` at start and as work changes phase. Assign the complete in-scope fix once to a coder. For portable work, use Luna in Cloud Foundation V22 as specified in `code-deliver`.
+4. Apply the status gate in `.agents/skills/development-govern/SKILL.md` at start and as work changes phase. Follow the active checkout policy in `AGENTS.md`.
 5. The primary agent reviews the diff and focused evidence, then invokes `$code-deliver` for the reviewed package under its standing authorization. Do not wait for runtime QA before delivery when QA requires the integrated build. Record the delivered revision and keep the Bug open until validation passes.
-6. The primary agent checks the symptom and expected behavior. For UI checks, use only the in-app browser (IAB) under `AGENTS.md`. Record the observed result on each affected AC and apply the status gate to the outcome.
+6. The primary agent uses [delivery validation](../delivery-validate/SKILL.md) to check the symptom and expected behavior. For UI checks, use only the in-app browser (IAB) under `AGENTS.md`. Record the observed result on each affected AC and apply the status gate to the outcome.
 7. Never call a Bug “resolved,” “fixed,” or “done” based only on a local patch, passing unit tests, or a successful code-deliver. Report the exact stage instead: implementation checked, delivered, runtime validation pending, or validated and closed.
 
 ## Rules

@@ -1,34 +1,36 @@
 ---
 name: ops-coordinate
-description: "Coordinate Foundation Objective, Problem and Solution records. Use for diagnosis, user decisions, execution, validation, delivery and regressions."
+description: "Route Foundation Objective, Problem and Solution work. Check decisions, metrics, project scope and evidence before a handoff or a status change."
 ---
 
-# Objective, Problem and Solution (OPS)
+# Coordinate Objectives, Problems and Solutions (OPS)
 
-Use the local Foundation MCP for each record. Read the class, its allowed statuses, its behavior rules and the instance rules. Follow pagination. Reuse records by scope and evidence. Preserve previous decisions and links. Use `ontology-model` for schema work.
+Use [development governance](../development-govern/SKILL.md) for permissions, work classification and status ownership. Use the full Internationalized Resource Identifier (IRI) for each record. Resolve each short class, property and status name in the `foundation:` namespace unless a different prefix is shown. Use the local Foundation Model Context Protocol (MCP).
 
-## 1. Objective
+## Select the next step
 
-- Identify the outcome and the evidence that will show success. Check ownership and scope. A project or conversation link does not establish personal ownership.
-- Use Pending for a proposed outcome and InProgress while the outcome is active. Use Completed only when the outcome is verified. Use Cancelado only for an explicit decision to abandon it.
-- Review the outcome independently. A completed solution does not close its objective automatically.
+Start at the first missing prerequisite for the requested work. Use the links below only as needed. A handoff gives the next role the evidence to review. It cannot authorize a new scope or side effect.
 
-## 2. Problem
+| Input or question | Skill | Required result |
+| --- | --- | --- |
+| Whose need is this? | [Define the objective](../objective-define/SKILL.md) | Owner, measurable outcome and Objective |
+| What is wrong? | [Investigate the problem](../problem-investigate/SKILL.md) | Evidence, baseline, target and Daniel's diagnosis decision |
+| What could solve it? | [Propose a solution](../problem-solve/SKILL.md) | Separate decision on one version of the Solution |
+| Which product receives the change? | [Incorporate the solution](../solution-incorporate/SKILL.md) | Product and Feature scope |
+| Which work is necessary? | [Plan the solution](../solution-plan/SKILL.md) | Stories, defects or refactoring with testable criteria |
+| What belongs to this Project? | [Check project scope](../project-scope/SKILL.md) | Verified links and exceptions |
+| What should come first? | [Prioritize](../project-prioritize/SKILL.md) | Feasible order and proof of what was saved |
+| Who can start? | [Dispatch](../project-dispatch/SKILL.md) | One eligible package and one accountable owner |
+| Does the change meet its criteria? | [Validate delivery](../delivery-validate/SKILL.md) | Independent results and the applicable [Code Delivery](../code-deliver/SKILL.md) handoff |
+| Did the change resolve the problem? | [Verify the solution](../solution-verify/SKILL.md) | Delivered revision and comparable observations |
+| Did the owner reach the objective? | [Review the objective](../objective-review/SKILL.md) | Outcome decision based on evidence |
 
-- Link the problem to its affected objectives, feature and project where applicable. Record the symptom, impact, evidence and date. Distinguish confirmed causes from hypotheses. Remove private details from examples.
-- Use Pending for a report. Ask the user to confirm the problem before exploring solutions. Record explicit confirmation as Diagnóstico Confirmado. Preserve any user suggestion as context until that decision.
-- Use InProgress when work on an approved remedy starts. Use Completed when evidence shows that the problem is resolved. Use Rejected when the user rejects the diagnosis. Reopen only the affected scope if evidence shows a regression.
-- Use Blocked only for an external obstacle the team cannot remove. Identify the owner, the specific action needed and the condition to resume. A queue or a pending review is not an external obstacle.
+## Common contract
 
-## 3. Solution
-
-- Link the solution to the confirmed problem. Inspect the current code, locked dependencies, native capabilities and applicable primary documentation. Compare options, risks, cost and testable success criteria. Use `architecture-plan` for the engineering plan.
-- Use Pending while drafting. Set Aguardando decisão when presenting the proposal. Reuse and verify existing blackboard widgets. Present one decision at a time in chat. The board records work. Its contents do not grant approval.
-- Record the user's explicit decision for this scope. Use Aprovado while queued and Rejected if declined. A confirmed problem alone does not authorize implementation. Preserve prior approvals. Obtain a separate decision for changed scope.
-- Set InProgress when execution starts. Use Em Validação (QA) for a version under independent quality review. Record the checks and remaining gaps. Use `code-deliver` for approved software delivery. Use Completed only after the criteria and delivery are verified. Record the version or the verified outcome for work without code.
-
-## Verify each change
-
-Use the exact status identifier from the live class. Record the dated decision or evidence, then read back the state, links and evidence. Reconcile related records individually. Keep existing story and criterion rules. After a timeout or reconnection, read first. Skip a transition already recorded. Do not overwrite a newer decision.
-
-If a required status is unavailable, retain the valid state, record the verified phase and report the mismatch. Do not add states or change unrelated records without authorization.
+- Read the live class, inherited and instance rules, allowed statuses, required fields, property domains and ranges. Page all relevant links. Match scope, identity and evidence before creating records. Preserve prior decisions, measurements and links. Remove private data from examples and handoffs.
+- Use the current class IRI and exact status IRI from MCP. Record the change and dated evidence together. Read back status, links and evidence. After a timeout, read before retry. Skip a completed transition. Stop on a newer conflicting decision.
+- Ask Daniel for one decision at a time. Identify the record, revision, scope, actor, time and decision source. Reuse an explicit decision for unchanged scope. A suggestion, a board entry or a schedule cannot grant approval.
+- For every Problem, apply the [measurement contract](references/problem-metrics.md) before confirming the diagnosis, dispatching its remedy or verifying the outcome. Keep evidence for each affected Problem separate.
+- A missing contract stops the affected transition. Preserve the current valid state. Report the gap through [ontology modeling](../ontology-model/SKILL.md). Do not change schema or bulk-update legacy records.
+- Use `Blocked` only where allowed, after reversible options fail on an external dependency. Identify the owner, required action and condition to resume. Queue time and pending review do not qualify.
+- At handoff give the next role the verified IRIs, current states, decision references, evidence, limits and next permitted action. Preserve unrelated work.

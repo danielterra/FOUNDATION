@@ -9,11 +9,13 @@ Use the mandatory state consistency check in `.agents/skills/development-govern/
 
 Use this skill only for approved `foundation:SoftwareRefactoring` records in a Foundation Project. Planning or an implementation request with unclear scope must first use `$refactor-plan`.
 
-## Before dispatch
+Verify the [assignment receipt](../project-dispatch/SKILL.md#read-only-assignment-check) in read-only mode. Never dispatch from this skill. Use [delivery validation](../delivery-validate/SKILL.md) for the independent check. Keep product criteria unchanged and record the result on the refactor.
+
+## Before implementation
 
 1. Resolve the Project and approved refactoring records through Foundation MCP. Read each `refactoringPlan`, linked User Story and complete AC set, source files, dependencies, ADRs, status, and approval history. Follow pagination.
-2. Confirm every assigned record is `Aprovado`, its story links and source scope are clear, and its plan preserves existing product behavior. Do not alter Feature, User Story, or AC scope or statuses to track refactoring work. If implementation reveals a behavior gap or unclear unlinked infrastructure slice, stop that portion and report evidence to the primary agent before expanding the plan.
-3. Select one explicitly approved delivery set. Assign the complete set once to one coder subagent.
+2. Check `Aprovado` for a new start or `Em Progresso` for a verified resumption. Verify the story links, source scope and preserved behavior. Do not alter Feature, User Story, or AC scope or statuses to track refactoring work. If implementation reveals a behavior gap or unclear unlinked infrastructure slice, stop that portion and report evidence to the primary agent before expanding the plan.
+3. Use the approved set and the coder identified by the receipt.
    Include `.agents/skills/fullstack-implement/SKILL.md`, `.agents/skills/development-govern/SKILL.md`, and `.agents/skills/ontology-model/SKILL.md`.
    Include applicable frontend and backend skills, linked stories and ACs, source ownership, ADRs, and approved plan IRIs.
    Do not split a cross-layer slice.

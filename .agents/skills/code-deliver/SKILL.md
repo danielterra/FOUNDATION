@@ -11,6 +11,8 @@ Read `.agents/skills/devops-manage/SKILL.md` and `AGENTS.md`. The coordinator is
 
 Inspect the branch, upstream, `git status --short`, and `git diff --stat HEAD`. Verify the work branch and version destination. Review a requested PR or branch range read-only unless its write actions were authorized. Review-only, commit-only, and push-only requests authorize only their requested actions. If the user requested delivery after development, continue directly when the work passes its applicable checks and primary-agent validation. When invoked by `userstory-implement`, `feature-implement`, or `bug-fix` after the primary agent approves the completed work, deliver the approved package once to the version branch. Do not request confirmation again.
 
+Use the [independent validation](../delivery-validate/SKILL.md) handoff for product work. Preserve any integrated checks that remain open. Return the delivered revision and evidence to [solution verification](../solution-verify/SKILL.md) when the applicable checks pass. This procedure does not certify resolution or achievement of an Objective.
+
 ## Route work from the Mac
 
 Apply the temporary V22 workflow in `AGENTS.md` while it is active. The sole editor works in the current Mac checkout on `0.22.0`. Check the working tree and remote first, stage only task files, and deliver the reviewed commit directly. Skip Cloud dispatch and task branch and worktree procedures. Clean only test artifacts created exclusively for the task.
