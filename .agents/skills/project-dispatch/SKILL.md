@@ -26,6 +26,8 @@ Only the coordinator may continue from here. Require an authorized assignment an
 
 ## Send one package
 
+Apply [first principles](../../../AGENTS.md#first-principles-for-all-agents) in the assignment. State the outcome and fixed constraints. Distinguish approved decisions from suggestions and unverified causes. Ask the specialist to report contrary evidence and return any change of scope for a decision.
+
 Keep one local record per package. Include the receipt, owner, Project, version, product, work item and criterion IRIs. Include the Objective, Problem, metric, Solution, Feature and plan when applicable. Record evidence, targets, exclusions, dependencies, repository, base revision, exclusive paths and interfaces, tests and permitted effects. Never create a Foundation agent for the coordinator.
 
 Check [Cloud readiness and isolation](../code-deliver/SKILL.md#route-work-from-the-mac) for each package. Keep the full record on the Mac. Use a fresh context for each Luna worker. Send only the approved technical slice, safe trace markers, expected results, synthetic fixtures, test commands and [access rules](../../../AGENTS.md#foundation-access-for-all-agents). Never forward the coordinator conversation, raw MCP output, profiles, credentials, private logs, real data or ontology exports.

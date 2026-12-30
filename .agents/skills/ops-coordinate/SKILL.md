@@ -29,7 +29,8 @@ Start at the first missing prerequisite for the requested work. Use the links be
 
 ## Common contract
 
-- Read the live class, inherited and instance rules, allowed statuses, required fields, property domains and ranges. Page all relevant links. Match scope, identity and evidence before creating records. Preserve prior decisions, measurements and links. Remove private data from examples and handoffs.
+- Read the live class, inherited and instance rules, allowed statuses, required fields, property domains and ranges. Match scope, identity and evidence before creating records. Preserve prior decisions, measurements and links. Remove private data from examples and handoffs.
+- Check coverage at each level before you create a record or report a missing item. Follow all relevant search pages and property cursors, including nested links. Compare distinct identifiers with the expected set when available. If you only need a total, use a verified exact count. Report gaps in your evidence separately from gaps in the work under review.
 - Use the current class IRI and exact status IRI from MCP. Record the change and dated evidence together. Read back status, links and evidence. After a timeout, read before retry. Skip a completed transition. Stop on a newer conflicting decision.
 - Ask Daniel for one decision at a time. Identify the record, revision, scope, actor, time and decision source. Reuse an explicit decision for unchanged scope. A suggestion, a board entry or a schedule cannot grant approval.
 - For every Problem, apply the [measurement contract](references/problem-metrics.md) before confirming the diagnosis, dispatching its remedy or verifying the outcome. Keep evidence for each affected Problem separate.

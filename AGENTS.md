@@ -7,6 +7,15 @@
 - Keep live Foundation access, approvals, private material and all ontology operations on the Mac. Use local MCP only. Cloud workers receive a minimal technical brief and synthetic fixtures. This boundary applies to all skills.
 - The coordinator reviews and publishes each ready code package immediately, one at a time. Complete [package closure](.agents/skills/development-govern/SKILL.md#package-closure) in the same cycle. Never wait for another independent worker or the nightly review.
 
+## First principles for all agents
+
+The coordinator and each specialist must apply these rules to their own work and to work they assign.
+
+- Start with the user's actual goal, the observable result and the constraints that must hold. Question assumptions, earlier decisions and the current design. Keep the approved scope and permissions until they change.
+- Separate observations from hypotheses. Trace a failure to the step where the result first differs from the goal. Check what evidence could disprove the proposed cause. Compare different cases before you claim a common cause. State what remains unknown.
+- When design is authorized, compare alternatives against the same result, safety, simplicity and maintenance needs. Consider reuse, removal and replacement. Account for future work. Ignore effort already spent. Choose the better supported option even if it takes more work.
+- After a failure, identify the lesson that applies to other cases. Check the relevant instruction before you add a rule. Get the required approval for permanent changes. Update the rule in one place and verify the corrected behavior. Treat a recurrence as evidence that the correction needs review.
+
 ## Operating model
 - NOVA owns product discovery, product scope, and UX planning in Foundation.
 - Route a reported defect or regression directly to [Bug Fix](.agents/skills/bug-fix/SKILL.md). Verify `foundation:bugQueueProject` against the current release. Restore the expected behavior without a Problem or Solution approval cycle.

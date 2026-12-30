@@ -68,6 +68,7 @@ For the first five real product deliveries under `cc9235f4` or a reviewed succes
 
 ### Validation and evidence
 
+- If a failure recurs, apply [first principles](../../../AGENTS.md#first-principles-for-all-agents) to the earlier fix. Check which assumption or test missed the failure. Verify the correction on the failing case and a different case that must still work. If a check is unsafe, use a safe reproduction and record what remains unverified.
 - The assigned developer owns AC implementation evidence. The coordinator records the developer's transitions through MCP for the assigned scope. Use `foundation:Status_1796152263544` when implementation starts and `foundation:Status_1796152263613` after the required checks pass. Read back each change. Only the primary agent records independent validation and terminal AC outcomes.
 - Keep the User Story `foundation:InProgress` during implementation and validation. The primary agent records independent AC validation through `foundation:hasValidationEvidence`.
 - For code changes, verify publication and all required post-delivery checks before any `Completed` transition. Set an AC to `Completed` only after observed validation and evidence readback. Use Rejected for a confirmed failure and Blocked for an external blocker. Set a User Story to Completed only when all in-scope ACs pass. If a criterion fails, return the affected parent to Mudança Pendente. For a Bug, use InProgress when correction resumes.
