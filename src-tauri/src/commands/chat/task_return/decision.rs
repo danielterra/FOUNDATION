@@ -29,6 +29,41 @@ fn verification(name: &str) -> bool {
 }
 
 impl Job {
+    // @ac foundation:AcceptanceCriterion_1798672831032
+    // The projection is bound to this immutable pending receipt. Never
+    // expose the private focus record or treat listed IRIs as verified reads.
+    fn target_text(&self) -> Option<String> {
+        let scope = &self.context.scope;
+        if !scope.chat_allows("read_property_page") || !scope.chat_allows("describe_individual") {
+            return None;
+        }
+        let effects = self.pending.effects.as_ref()?;
+        Some(
+            effects
+                .targets
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+
+    fn observed_effects(&self) -> Option<Value> {
+        let mut view = self.pending.effects.as_ref()?.preview();
+        if view["has_more"] == true {
+            if let Some(text) = self.target_text() {
+                let reference =
+                    functions::text_ref(&self.task, "foundation:result", self.pending.run, &text);
+                view["formato_dos_alvos"] = json!("Uma IRI por linha. Junte as páginas sem separador antes de dividir as linhas. A lista não comprova o estado atual.");
+                view["leitura_de_todos_os_alvos"] = json!({
+                    "individual_iri":self.task,"property_iri":"foundation:result",
+                    "paging":{"mode":"text","text_ref":format!("effects:{reference}"),"page":1}
+                });
+            }
+        }
+        Some(view)
+    }
+
     pub(super) fn request(&self) -> Option<GenerateRequest> {
         self.request_with_preview(8192)
     }
@@ -98,7 +133,7 @@ impl Job {
             "pedido":question, "escopo_original":ctx.instruction,"tarefa_original":ctx.root,
             "especialista_original":ctx.initial_agent,
             "tarefa":self.task,"especialista":ctx.specialist,"objetivo":ctx.objective,
-            "estado":self.pending.status, "efeitos_observados":self.pending.effects,
+            "estado":self.pending.status, "efeitos_observados":self.observed_effects(),
             "incerteza":self.pending.effects.as_ref().is_none_or(evidence::Effects::uncertain),
             "cobertura":{
                 "relatorio":if short {"prévia"}else{"integral"},
@@ -257,7 +292,21 @@ async fn read(
     ex.read(move |conn| {
         item.unchanged(conn)?;
         let snapshot = owl::current_snapshot_tx(conn)?;
-        let result = if let Some(candidates) = candidates {
+        let result = if call.name == "read_property_page"
+            && call.arguments["paging"]["text_ref"]
+                .as_str()
+                .is_some_and(|r| r.starts_with("effects:"))
+        {
+            let text = item.target_text().ok_or("Receipt targets unavailable.")?;
+            functions::read_receipt_projection(
+                conn,
+                &call.arguments,
+                &item.task,
+                item.pending.run,
+                snapshot,
+                &text,
+            )
+        } else if let Some(candidates) = candidates {
             functions::individual::search_with_candidates(conn, &call.arguments, Some(candidates))
         } else {
             functions::execute_agent_read(

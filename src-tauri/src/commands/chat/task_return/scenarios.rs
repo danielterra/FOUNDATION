@@ -1443,3 +1443,119 @@ async fn mixed_read_needs_a_receipt_even_when_the_model_claims_a_dispatch() {
         assert_eq!(model.history.lock().unwrap().len(), 2);
     }
 }
+
+// @bug foundation:Bug_1798672816580
+// @ac foundation:AcceptanceCriterion_1798672831032
+// @ac foundation:AcceptanceCriterion_1798672831086
+#[tokio::test]
+async fn receipt_reopens_all_targets_with_bounded_preview_and_scoped_pages() {
+    let mut e = evidence::Effects::default();
+    e.writes = 5;
+    e.targets = (0..50)
+        .map(|i| format!("test:item_{i:02}_{}", "w".repeat(40)))
+        .collect();
+    let (db, _) = project(DONE, Some(e.clone()));
+    let (dir, ex) = executor(db);
+    drop(ex);
+    let path = dir.path().join("flow.db");
+    let ex = DbExecutor::new(Connection::open(&path).unwrap(), path);
+    let job = reopen(&ex).await;
+    assert_eq!(job.pending.effects.as_ref(), Some(&e));
+    let request_data = |job: &Job| {
+        let req = job.request().unwrap();
+        let MessageContent::Text(user) = &req.messages[0].content else {
+            panic!()
+        };
+        serde_json::from_str::<Value>(user).unwrap()
+    };
+    let data = request_data(&job);
+    let view = &data["efeitos_observados"];
+    assert_eq!(view["target_count"], 50);
+    assert_eq!(view["targets"].as_array().unwrap().len(), 16);
+    assert_eq!(view["has_more"], true);
+    assert_eq!(data["incerteza"], false);
+    assert_eq!(data["cobertura"]["entrega_integral_verificada"], false);
+    let mut read = view["leitura_de_todos_os_alvos"].clone();
+    read["reason"] = json!("Conferir registros");
+    let mut second = read.clone();
+    second["paging"]["page"] = json!(2);
+    let mut prior = job.clone();
+    prior.pending.run -= 1;
+    let mut stale = request_data(&prior)["efeitos_observados"]["leitura_de_todos_os_alvos"].clone();
+    stale["reason"] = json!("Conferir tentativa anterior");
+    assert_ne!(stale["paging"]["text_ref"], read["paging"]["text_ref"]);
+    for grant in ["read_property_page", "describe_individual"] {
+        let mut limited = job.clone();
+        limited.context.scope =
+            crate::ai::tool_scope::Scope::from_names(true, vec![grant.to_owned()]);
+        assert!(
+            request_data(&limited)["efeitos_observados"]["leitura_de_todos_os_alvos"].is_null()
+        );
+    }
+    let mut other = read.clone();
+    other["individual_iri"] = json!("test:unrelated");
+    let model = Model::new(vec![
+        reply(
+            "",
+            vec![
+                call("one", "read_property_page", read),
+                call("two", "read_property_page", second),
+                call("stale", "read_property_page", stale),
+                call("other", "read_property_page", other),
+            ],
+            "tool_use",
+        ),
+        reply("Ainda faltam verificações.", vec![], "stop"),
+    ]);
+    let text = run(&ex, &job, &model).await.unwrap();
+    assert!(!text.contains("ainda precisa de confirmação"));
+    {
+        let history = model.history.lock().unwrap();
+        let MessageContent::ContentBlocks(blocks) = &history[1].messages[2].content else {
+            panic!()
+        };
+        let mut joined = String::new();
+        for (i, b) in blocks.iter().enumerate() {
+            let ContentBlock::ToolResult {
+                content, is_error, ..
+            } = b
+            else {
+                panic!()
+            };
+            assert_eq!(*is_error, Some(i >= 2), "{content}");
+            if i < 2 {
+                let result: Value = serde_json::from_str(content.as_str().unwrap()).unwrap();
+                assert!(result["result"]["snapshot_tx"].as_i64().unwrap() > job.pending.run);
+                assert_eq!(result["result"]["source"], "receipt_targets");
+                joined.push_str(result["result"]["value"].as_str().unwrap());
+            }
+        }
+        assert_eq!(
+            joined.lines().collect::<Vec<_>>(),
+            e.targets.iter().collect::<Vec<_>>()
+        );
+    }
+    store(&ex, &job, &text).await.unwrap();
+    let stored = load(&ex).await;
+    assert_eq!(
+        stored.receipt_effects.values().collect::<Vec<_>>(),
+        vec![&e]
+    );
+    assert!(stored.pending_returns.is_empty());
+}
+
+#[test]
+fn receipt_preview_cannot_authorize_the_unseen_seventeenth_target() {
+    let mut e = evidence::Effects::default();
+    e.writes = 1;
+    e.targets = (0..17).map(|i| format!("test:target{i:02}")).collect();
+    let (mut db, job) = project(DONE, Some(e.clone()));
+    for id in &e.targets {
+        add(&mut db, &[link(id, "rdf:type", "test:Thing")]);
+    }
+    let tx = owl::current_snapshot_tx(&db).unwrap();
+    let mut checked = e.targets.iter().take(16).map(|s| (s.clone(), tx)).collect();
+    assert!(job.authorize_stage(&db, O, None, &checked).is_err());
+    checked.insert(e.targets.last().unwrap().clone(), tx);
+    assert!(job.authorize_stage(&db, O, None, &checked).is_ok());
+}

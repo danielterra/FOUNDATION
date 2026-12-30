@@ -1356,12 +1356,12 @@ fn assert_individual_preserves_conditional_status_and_batch_atomicity() {
 
     let mut missing = valid.clone();
     missing["properties"][0]["values"] = serde_json::json!([null]);
-    let rejected = assert_individual(&mut conn, &serde_json::json!([valid.clone(), missing]), None);
+    let rejected = assert_individual(&mut conn, &serde_json::json!([valid.clone(), missing]), None, &mut false);
     assert!(!rejected.success);
     assert!(rejected.error.unwrap().contains("Operation 1 failed"));
     assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), before);
 
-    let created = assert_individual(&mut conn, &serde_json::json!([valid]), None);
+    let created = assert_individual(&mut conn, &serde_json::json!([valid]), None, &mut false);
     assert!(created.success, "{:?}", created.error);
     let body = created.result.unwrap();
     let iri = body["results"][0]["iri"].as_str().unwrap();

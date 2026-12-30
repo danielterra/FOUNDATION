@@ -13,7 +13,7 @@ mod file;
 pub(crate) mod individual;
 mod projection;
 mod text_page;
-pub(crate) use text_page::text_ref;
+pub(crate) use text_page::{read_receipt_projection, text_ref};
 mod property;
 pub(crate) mod specialist_review;
 #[cfg(test)]
@@ -403,7 +403,7 @@ pub(crate) fn execute_tool_observed(
     match call.name.as_str() {
         "define_class" => class::define_class(conn, args, app, rolled_back),
         "define_property" => property::define_property(conn, args, app, rolled_back),
-        "assert_individual" => individual::assert_individual(conn, args, app),
+        "assert_individual" => individual::assert_individual(conn, args, app, rolled_back),
         "add_property_values" => individual::add_property_values(conn, args, app),
         "replace_property_values" => individual::replace_property_values(conn, args, app),
         "remove_property_values" => individual::remove_property_values(conn, args, app),

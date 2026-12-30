@@ -1219,8 +1219,9 @@ pub fn assert_individual(
     conn: &mut Connection,
     args: &Value,
     app: Option<&tauri::AppHandle>,
+    rolled_back: &mut bool,
 ) -> ToolResult {
-    super::batch::run_atomic(conn, args, app, assert_individual_one)
+    super::batch::run_atomic_observed(conn, args, app, rolled_back, assert_individual_one)
 }
 
 pub(super) fn reserved_mutation(args: &Value) -> Option<ToolResult> {

@@ -295,6 +295,45 @@ fn read_text(conn: &Connection, subject: &str, property: &str, query: &Text) -> 
     range_or_find(value.as_str().ok_or(INVALID)?, tx, query)
 }
 
+// @ac foundation:AcceptanceCriterion_1798672831032
+// Only the origin-scoped return can supply this derived text. Reuse the
+// existing read limits and grant checks without adding a stored literal.
+pub(crate) fn read_receipt_projection(
+    conn: &Connection,
+    args: &Value,
+    task: &str,
+    run: i64,
+    snapshot_tx: i64,
+    text: &str,
+) -> ToolResult {
+    let read = || -> Result<Value> {
+        let req = Request::parse(args)?;
+        let Paging::Text(q) = req.paging else {
+            return Err(INVALID.into());
+        };
+        if req.individual_iri != task
+            || req.property_iri != "foundation:result"
+            || q.text_ref != format!("effects:{}", text_ref(task, &req.property_iri, run, text))
+        {
+            return Err(INVALID.into());
+        }
+        check_access(conn, task, &req.property_iri)?;
+        // The attempt starts before the writes. Report the actual read snapshot.
+        let mut view = range_or_find(text, snapshot_tx, &q)?;
+        view["source"] = json!("receipt_targets");
+        Ok(view)
+    };
+    match read() {
+        Ok(result) => ToolResult {
+            success: true,
+            result: Some(result),
+            error: None,
+            concept: None,
+        },
+        Err(e) => tool_error(e),
+    }
+}
+
 pub(super) fn read(conn: &Connection, a: &Value, can_describe: bool) -> ToolResult {
     let request = match Request::parse(a) {
         Ok(request) => request,
