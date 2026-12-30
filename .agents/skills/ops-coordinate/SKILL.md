@@ -9,6 +9,8 @@ Use [development governance](../development-govern/SKILL.md) for permissions, wo
 
 ## Select the next step
 
+Route a reported regression or failure of expected behavior directly to [Bug Fix](../bug-fix/SKILL.md#intake-on-the-mac). Use its release and AC checks without opening an OPS cycle. Use the following path for new needs or changes to the expected outcome.
+
 Start at the first missing prerequisite for the requested work. Use the links below only as needed. A handoff gives the next role the evidence to review. It cannot authorize a new scope or side effect.
 
 | Input or question | Skill | Required result |
@@ -17,7 +19,7 @@ Start at the first missing prerequisite for the requested work. Use the links be
 | What is wrong? | [Investigate the problem](../problem-investigate/SKILL.md) | Evidence, baseline, target and Daniel's diagnosis decision |
 | What could solve it? | [Propose a solution](../problem-solve/SKILL.md) | Separate decision on one version of the Solution |
 | Which product receives the change? | [Incorporate the solution](../solution-incorporate/SKILL.md) | Product and Feature scope |
-| Which work is necessary? | [Plan the solution](../solution-plan/SKILL.md) | Stories, defects or refactoring with testable criteria |
+| Which work is necessary? | [Plan the solution](../solution-plan/SKILL.md) | Stories or refactoring with testable criteria |
 | What belongs to this Project? | [Check project scope](../project-scope/SKILL.md) | Verified links and exceptions |
 | What should come first? | [Prioritize](../project-prioritize/SKILL.md) | Feasible order and proof of what was saved |
 | Who can start? | [Dispatch](../project-dispatch/SKILL.md) | One eligible package and one accountable owner |
@@ -34,4 +36,4 @@ Start at the first missing prerequisite for the requested work. Use the links be
 - A missing contract stops the affected transition. Preserve the current valid state. Report the gap through [ontology modeling](../ontology-model/SKILL.md). Do not change schema or bulk-update legacy records.
 - Use `Blocked` only where allowed, after reversible options fail on an external dependency. Identify the owner, required action and condition to resume. Queue time and pending review do not qualify.
 - At handoff give the next role the verified IRIs, current states, decision references, evidence, limits and next permitted action. Preserve unrelated work.
-- Keep one coordinator responsible from dispatch through [package closure](../development-govern/SKILL.md#package-closure). A receipt confirms assignment only. A developer handoff starts independent review immediately.
+- Keep the local coordinator responsible for each independent package from dispatch through [package closure](../development-govern/SKILL.md#package-closure). A receipt confirms assignment only. A developer handoff starts independent review immediately. Track each receipt separately. Parallel development does not merge scopes or authorize concurrent publication.

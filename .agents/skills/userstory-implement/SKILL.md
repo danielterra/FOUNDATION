@@ -45,7 +45,7 @@ For a behavior-preserving implementation refactor tracked by `foundation:Softwar
 ## Execution
 
 1. Resolve the approved plan IRIs, covered ACs, and planned contract changes from the Feature. Compare those records with the existing assignment.
-2. Use the assigned coder and the same receipt for the complete slice. At actual start, the primary agent moves the assigned stories to `InProgress` and verifies them. Give clear file ownership, all ACs, and the approved plan. The coder implements those requirements together, returns one handoff, and may investigate and fix issues within scope without returning for routine decisions. Escalate only material scope, contract, migration, or user decisions.
+2. Use the assigned coder and the same receipt for the complete slice. At actual start, the primary agent moves the assigned stories to `InProgress` and verifies them. Give exclusive file ownership and a [sanitized brief](../project-dispatch/SKILL.md#send-one-package) covering all applicable criteria and plan constraints. The coder implements those requirements together, returns one handoff, and may investigate and fix issues within scope without returning for routine decisions. Escalate only material scope, contract, migration, or user decisions.
 3. Require focused checks. For UI changes, inspect the interface only in the in-app browser (IAB) under `AGENTS.md`. Collect the changed production source paths by repository, actual contract signatures or removals keyed by plan IRI, affected story and AC IRIs, status readbacks, evidence, and reproducible steps.
 4. The primary agent performs the final review and a focused validation of what matters to the user. Prefer a short app smoke test for expensive end-to-end workflows. Skip exhaustive edge cases unless there is meaningful data-loss, security, migration, or reliability risk. Do not claim a behavior was validated without observing it.
 5. Verify the Feature contracts and record the checks for the reviewed candidate. Keep the story open through delivery. Correct failures in the same assignment.
@@ -61,5 +61,5 @@ For a confirmed defect covered by an existing AC and plan, the primary agent che
 - Never implement app-specific behavior as a Foundation Feature/User Story; configure it in that application's ontology, automation, or widget.
 - Never let the coder set final AC/User Story outcomes.
 - Never mark an AC complete based only on source code or a passing build; validate the main user-visible outcome.
-- Do not reset, stash, or revert. Commit and push only through the `$code-deliver` step above, which delivers only the reviewed package.
+- Do not reset, stash or revert. The assigned coder may commit locally on the isolated task branch for handoff. Only the Mac coordinator integrates and publishes through `$code-deliver`.
 - Respond to the user in Portuguese.

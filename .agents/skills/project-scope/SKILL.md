@@ -5,7 +5,7 @@ description: "Verify and link the authorized Foundation work set to one Project.
 
 # Check project scope
 
-**Input** — The Project, product, approved Solution and planned work from [solution planning](../solution-plan/SKILL.md). Apply the [shared rules](../ops-coordinate/SKILL.md#common-contract). Check `Project.delivers` against the actual product. Scope only the authorized slice.
+**Input** — The Project and product with either a [reported Bug](../bug-fix/SKILL.md) or the approved work from [solution planning](../solution-plan/SKILL.md). Apply the [shared rules](../ops-coordinate/SKILL.md#common-contract). Check `Project.delivers` against the actual product. Scope only the authorized slice.
 
 ## Verify the graph
 
@@ -19,7 +19,7 @@ Read both ends of each link. Use the exact direction and the current domain and 
 | Feature | Check `partOfSolution` and `partOfProduct`. Use `relatedTo` for an authorized Project association if no compatible dedicated link exists. Check the exception below. |
 | User Story | Verify `partOfFeature`. Use `UserStory.partOfProject` for the owning Project and `relatedTo` for the V22 panel scope. |
 | Acceptance Criterion | Verify its story or Bug through incoming `hasAcceptanceCriterion`. Use `relatedTo` for direct V22 scope. Preserve shared parents. |
-| Bug | Check `bugOfUserStory` and `bugQueueProject`. Do not move a Bug from another queue without authorization. |
+| Bug | Verify the current release from the active product and version assignment through MCP. V22 currently uses `foundation:Project_1797081541083`. Resolve the Project again for each release. Require exactly one `foundation:bugQueueProject` for that release. Check `bugOfUserStory` when applicable. A panel link or rank cannot supply membership. Reconcile a conflicting queue explicitly before transfer. Preserve unrelated history. |
 | Refactor | Verify `Project.hasSoftwareRefactoring`, `refactorsUserStory` and `refactorsSourceFile`. Check the panel's `relatedTo` link. |
 
 ## Check the panel separately

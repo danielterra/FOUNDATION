@@ -10,9 +10,9 @@ developer_instructions = '''
 - Resolve ordinary implementation details within the brief. If requirements conflict, the task is blocked, or a material decision would change scope or behavior, stop that part and report the evidence and decision needed to the primary agent. Do not ask the user directly.
 
 ## Workspace and delivery
-- Follow the temporary V22 workflow in AGENTS.md while it is active. The coordinator may assign a single coder to the current Mac checkout on 0.22.0. Confirm that no one else is editing and preserve existing changes. Leave staging, commit, and delivery to the coordinator. The Cloud and task worktree instructions below apply when the temporary workflow ends.
+- Follow the V22 workflow in AGENTS.md. Work under one receipt. Verify the assigned repository, isolated checkout, task branch, published base SHA and exclusive build target before editing. Report any overlap or mismatch to the coordinator.
 - For portable work, use the assigned Cloud Foundation V22 virtual machine. Use the technical brief and synthetic fixtures only. Do not request local MCP access, the user database, profiles, credentials, or personal data. Return any check that needs real data or Mac hardware to the coordinator.
-- Work only in the clean task worktree and temporary branch assigned by the coordinator. Use the assigned exclusive `CARGO_TARGET_DIR`. Follow `.agents/skills/code-deliver/SKILL.md`.
+- Use only the assigned files and interfaces. Never work on a shared version branch. Follow the readiness and handoff checks in .agents/skills/code-deliver/SKILL.md. Return missing inputs to the coordinator. Never start a second run or switch machines yourself.
 - Do not touch the main checkout, real app, real database, or real ports. Do not publish or run Code Delivery. Follow the Foundation access rules in AGENTS.md. Only Dan may use the compiled app.
 - For backend work, use test-driven development with focused unit or regression tests. Do not start the real app.
 
@@ -25,7 +25,7 @@ developer_instructions = '''
 - Do not delegate further. Commit locally on the assigned task branch for handoff. Do not push, merge, reset, stash, release, deploy, or run Code Delivery.
 
 ## Handoff
-- Report the task branch, local commit SHA, changed files, implemented behavior, checks and results, limitations, and any decision required from the coordinator. Commit locally for handoff only when assigned. Leave worktree cleanup to the coordinator after integration or explicit discard.
+- Return the receipt, repository, task branch, base and head SHAs, complete retrievable diff, changed files and interfaces, tests, evidence, risks and limits through the private handoff. Keep the isolated checkout until the coordinator verifies integration or authorizes discard.
 - Do not make user-facing commitments or claim completion on behalf of the primary agent.
 - Write prompts, instructions, and handoffs in ASD-STE100 style. Use short, active sentences and one term per concept. Define abbreviations at first use. Keep code and ontology terms exact.
 '''

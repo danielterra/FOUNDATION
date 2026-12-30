@@ -38,8 +38,7 @@ Use for Rust/Tauri, ontology command, storage, and platform integration work. Al
 ### Core vs app
 - `foundation-core` is a separate public, infrastructure-agnostic repository for EAVTO, OWL, the base ontology, and generic `foundation:*` vocabulary. Its `assets/ontology.sql` is embedded through `include_str!()` in its EAVTO connection module.
 - Foundation owns renderer UI, semantic manifests, `JsonRenderSpec`, visual component contracts, and local schema/catalog synchronization. Core must not package renderer/UI/catalog schemas or contracts.
-- Treat sibling `../foundation-core` as part of Foundation work. Review and update it when needed. Preserve its dirty work.
-  Test and commit Core changes separately. Then update and verify the app's pinned Git revision.
+- Preserve the sibling `../foundation-core`. Edit Core only in its assigned checkout and authorized scope. The coordinator tests and publishes the reviewed Core revision before a dependent Desktop pin update. Verify the published pin and lockfile separately.
 - Upgrade and validate Core before aligning its dependency in Foundation. Keep native-link crates (for example `rusqlite` and `libsqlite3-sys`) on compatible versions.
 
 ### Query performance
@@ -57,6 +56,7 @@ Use for Rust/Tauri, ontology command, storage, and platform integration work. Al
   Record the reason, upstream base, and pinned revision. Review the choice when upstream releases change.
 - For local sibling development, use a platform-appropriate Cargo `paths` override outside the repositories. Verify the effective manifest with `cargo metadata --locked`; do not assume a Windows or macOS path.
 - Before diagnosing a build, verify Core's effective `manifest_path` and revision. If the local override selects an incompatible checkout, validate from `/tmp` with a temporary CLI `--config 'paths=["<pinned-checkout>"]'` override. Never reset or replace a dirty sibling checkout to make a build pass.
+- Cloud workers use only published sources and synthetic inputs. Never set a live database path, access the registry or export ontology data in Cloud. Return live work to the Mac coordinator. The following seed procedures require separate authorization and run locally only.
 - When canonical Core ontology changes, use the active Foundation ontology as the source for the shared base. Register approved portable components in `foundation:CoreOntologyRegistry`.
   Set `FOUNDATION_DB` to the intended Foundation database. Then run `scripts/dump-ontology` to create the Core seed.
   Check the output path first. The command writes to the sibling Core seed path. Preserve the source ontology and unrelated registry entries.

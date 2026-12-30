@@ -1,6 +1,6 @@
 ---
 name: solution-plan
-description: "Turn an approved Solution and Feature into a testable plan for User Stories, Bugs or behavior-preserving SoftwareRefactoring."
+description: "Turn an approved Solution and Feature into a testable plan for User Stories or behavior-preserving SoftwareRefactoring."
 ---
 
 # Plan the approved work
@@ -10,7 +10,7 @@ description: "Turn an approved Solution and Feature into a testable plan for Use
 ## Choose the work record
 
 - **New or changed outcome.** Reuse the persona's story when the need matches. Use `UserStory.partOfFeature`, `partOfProduct` and explicit `implementationScope`. Record the persona, capability and benefit. Start a new draft in `Rascunho`. Return changed accepted scope to `Mudança Pendente`. Use `Remoção Pendente` only for an approved removal.
-- **Broken accepted behavior.** Reuse or record a `Pending` Bug with `reportedBy`, reproduction, impact and expected behavior. Link `bugOfUserStory` to the affected story. Reuse the violated criteria. Use `Pronto para Desenvolvimento` only after the fix scope is approved. Reserve `Planejado` for scheduled work.
+- **Broken accepted behavior.** Route the defect to [Bug Fix](../bug-fix/SKILL.md#intake-on-the-mac). Use that intake even when the defect appears during an approved plan. A standalone correction does not require a Solution.
 - **Unchanged outcome.** Use [refactor planning](../refactor-plan/SKILL.md). Preserve story and criterion states. The primary agent takes `SoftwareRefactoring` from `Rascunho` to `Aprovado` only for the accepted plan.
 
 ## Define the checks

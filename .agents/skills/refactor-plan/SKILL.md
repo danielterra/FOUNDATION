@@ -20,6 +20,6 @@ Use this skill when the requested change restructures or replaces implementation
 
 - Follow `.agents/skills/development-govern/SKILL.md` for evidence-only discovery and approval boundaries.
 - Follow `.agents/skills/ontology-model/SKILL.md` for `SoftwareRefactoring` identity, links, status, source inventory, and missing-story handling.
-- Use `.agents/skills/architecture-plan/SKILL.md` to document material technical decisions. After approval, `$refactor-execute` assigns the complete delivery set once to one coder subagent.
+- Use `.agents/skills/architecture-plan/SKILL.md` to document material technical decisions. After approval, send the complete set to [project dispatch](../project-dispatch/SKILL.md). `$refactor-execute` verifies the existing receipt.
 
 Respond to the user in Portuguese. Write technical plans and ontology descriptions in English.

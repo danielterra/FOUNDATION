@@ -9,33 +9,32 @@ Read `.agents/skills/devops-manage/SKILL.md` and `AGENTS.md`. The coordinator is
 
 ## Scope and authorization
 
-Inspect the branch, upstream, `git status --short`, and `git diff --stat HEAD`. Verify the work branch and version destination. Review a requested PR or branch range read-only unless its write actions were authorized. Review-only, commit-only, and push-only requests authorize only their requested actions. If the user requested delivery after development, continue directly when the work passes its applicable checks and primary-agent validation. When invoked by `userstory-implement`, `feature-implement`, or `bug-fix` after the primary agent approves the reviewed revision for delivery, deliver it once to the version branch. Do not require a terminal product status before integration. Do not request confirmation again.
+Inspect the branch, upstream, `git status --short`, and `git diff --stat HEAD`. Verify the work branch and version destination. Review a requested PR or branch range read-only unless its write actions were authorized. Review-only, commit-only, and push-only requests authorize only their requested actions. Each approved code package triggers this workflow immediately on handoff. Review it now. Publish as soon as independent pre-delivery checks pass under the applicable authorization. Keep each package separate. Never wait for a batch, another independent worker or 23:00. When invoked by `userstory-implement`, `feature-implement`, or `bug-fix` after the primary agent approves the reviewed revision for delivery, deliver it once to the version branch. Do not require a terminal product status before integration. Do not request confirmation again.
 
 For product work, use the [independent validation](../delivery-validate/SKILL.md) handoff. Return the verified commit, checks and limits to the same coordinator for [package closure](../development-govern/SKILL.md#package-closure). Resume any integrated checks immediately. This skill verifies publication only.
 
 ## Route work from the Mac
 
-Apply the temporary V22 workflow in `AGENTS.md` while it is active. The sole editor works in the current Mac checkout on `0.22.0`. Check the working tree and remote first, stage only task files, and deliver the reviewed commit directly. Skip Cloud dispatch and task branch and worktree procedures. Clean only test artifacts created exclusively for the task.
-
-- The coordinator stays on the Mac. Read and update product records only through the local Foundation MCP. Include the Foundation access rules from `AGENTS.md` in each dispatch. Keep migrations, private data, and hardware-specific checks on the Mac.
-- Verify private publication and a successful smoke test before dispatch. Until then, queue new portable tasks. Existing local deliveries may finish. On each fresh virtual machine, activate the pinned setup and verify the baseline revisions, Rust, Node, the native smoke check, and a short synthetic test. Fetch the latest V22 branch and the exact Core revision from the Desktop lockfile before creating the task branch. Do not use the setup baseline as the delivery base.
-- Give Luna a separate Cloud virtual machine and task branch for each portable implementation, heavy build, or synthetic test. Send only the minimum technical brief, the verified version revision, synthetic cases, and required checks. Exclude database copies, MCP exports, credentials, user profiles, personal data, and private logs.
-- If a Cloud assignment cannot start or its approved worktree is read-only, keep the task queued while the coordinator resolves provisioning. Run new portable implementations and Linux tests only with Luna in a writable Cloud VM. The coordinator continues integration and hardware-specific validation on the Mac for work already delivered.
-- Before Luna edits or builds, verify the assigned worktree and branch, read a tracked file, and create, read back, then remove one uniquely named temporary file in that worktree. Verify the task-specific build destination when the assignment needs it. If any check is denied, report the exact failed check and stop that assignment.
-- Retrieve the task commit and test evidence through the private handoff. The coordinator verifies the revision and evidence locally, then rebases and integrates one task at a time. If Cloud checks cannot exercise Mac hardware or real data, the coordinator performs the required checks on the Mac. Record the result through the local MCP.
-- Keep the task environment until the handoff is verified. Apply the cleanup checklist to the isolated environment and the local integration worktree. Release only resources owned by the completed task.
+1. The Mac coordinator checks approval, conflicts, private handoff capability and available capacity. Verify each authorized remote and record the published `0.22.0` SHA. Verify the exact Core pin for Desktop. Keep MCP, local data, credentials, migrations, Mac hardware checks and live validation on the Mac.
+2. Before dispatch, list saved Cloud environments through all pages. Verify the intended private Foundation V22 configuration, ready state, runnable flag, authorized repository mounts and available Luna execution route. Record the result. A payment, model listing or saved revision cannot prove execution access.
+3. Reserve a separate Cloud workspace, writable checkout, task branch and exclusive `CARGO_TARGET_DIR` per independent package. Send only the [sanitized assignment](../project-dispatch/SKILL.md#send-one-package). Verify the environment and base before starting implementation. If the saved ref differs, use the exact published SHA from the coordinator. Respect checkout-only access. Never add credentials or bypass network policy.
+4. If Cloud is unavailable, or the task requires local access, record the reason and local owner under the same assignment. Confirm that the remote run never started or has stopped. Recover any partial work and verify its state before transfer. An uncertain send or timeout requires reconciliation first. Do not start a competing copy. Use an isolated local checkout for fallback development. Keep the shared version checkout for the coordinator only.
+5. Keep the task environment until the coordinator verifies the handoff. Preserve unrelated work. Release only resources owned by this package.
 
 ## Check the private V22 Linux virtual machine
 
-Run this check only in the assigned Linux virtual machine. Run it in the Desktop repository before a build. Compare the fetched `origin/0.22.0` revision with the current SHA from the coordinator. If they differ, report the mismatch and wait for an updated base. Do not use `main`.
+In the assigned Cloud workspace, verify the actual repository path and access policy. Use the pinned setup for the configured image. For each repository, verify the coordinator's exact published base and the authorized remote. Fetch the version branch only if permitted and necessary. If the assigned base is missing, stop before editing and report it. Never fall back to the default branch. Run the following block only on first entry to the clean task checkout. On resumption, verify the same receipt, repository, branch, original base, last recorded revision and any pending diff. Preserve work in progress. Stop on unexplained changes. Never reset the checkout to pass a first-entry check.
 
 ```sh
-. /workspace/v22/activate || exit 1
-git fetch origin 0.22.0 || exit 1
-git rev-parse --verify origin/0.22.0 || exit 1
+test -n "$ASSIGNED_BRANCH" && test -n "$BASE_SHA" || exit 1
+test "$(git branch --show-current)" = "$ASSIGNED_BRANCH" || exit 1
+case "$ASSIGNED_BRANCH" in main|0.22.0) exit 1 ;; esac
+test "$(git rev-parse HEAD)" = "$BASE_SHA" || exit 1
+changes=$(git status --porcelain) || exit 1
+test -z "$changes" || exit 1
 ```
 
-After the SHA matches, check the Core path that `build.rs` uses. Stop and report any error. Never replace an existing path.
+Verify the writable checkout with a unique temporary file. Read it back and remove only that file. Check the assigned build target, Rust and Node versions and run a small synthetic smoke check. For Desktop verify the exact Core revision, effective Cargo source and assets path used by `build.rs`. In the V22 image with `/workspace/v22/activate`, activate that setup before the checks. Use this path check only for its matching layout. Do not replace an existing path.
 
 ```sh
 core=/workspace/foundation-core
@@ -52,14 +51,19 @@ fi
 
 ## Delivery scope
 
-The coordinator creates a clean worktree and temporary branch per task from the current V22 (0.22.0) version branch. Give each task a named, exclusive `CARGO_TARGET_DIR` outside the shared checkout and shared targets. Luna works only in that worktree. Parallelize independent tasks within available RAM and CPU. Luna must not use the main checkout, real app, real database or ports, publish, or run Code Delivery. For backend work, use test-driven development with focused unit or regression tests; do not start the real app. Luna may commit locally and must return the branch, SHA, changed paths, checks, and limits to the coordinator. Review and deliver only that package to the version branch. Preserve unrelated WIP and unpublished commits. Verify the outgoing range before pushing; stop if it contains unreviewed changes. Never force-push. Bug packages require focused unit tests; reuse valid evidence and complete all outstanding independent checks.
+One coder owns each approved slice. Use focused regression tests for backend changes. Never use the live app, live ports or user data. A worker may commit locally on its isolated branch. Only the coordinator can publish. Return the receipt, repository, branch, base and head SHAs, complete diff, file and interface changes, commands, results, risks and unverified checks. Use a retrievable private commit or a verified patch. A SHA that the coordinator cannot retrieve is insufficient.
 
 ## Integrate one task at a time
 
-- The coordinator checks scope, task evidence, and uncommitted or unintegrated work. Update the version base from the verified remote. Rebase the task branch in its worktree onto the current version branch. Resolve conflicts without discarding user work; stop for a material conflict.
-- Revalidate checks affected by the rebase. Use only the in-app browser (IAB) for UI checks on a development page or isolated fixture. Leave compiled-window checks in QA for Dan. Record the exact approved SHA.
-- Deliver only that SHA to the version branch by fast-forward or an appropriate merge. Never force-push the version branch. Verify the remote result and return the main checkout to a clean version branch without overwriting existing work. If it is dirty, preserve the work and report the blocker.
+- The Mac coordinator serializes integration and publication. Take a ready package immediately. Use agreed priority and then receipt ID among simultaneous independent returns. Check its receipt, allowed paths, base, patch and tests. If work begins to overlap, pause the affected scope and reconcile ownership. Never include unrelated edits.
+- Refresh the remote immediately before integration. If the package is already published, resume [reconciliation](../development-govern/SKILL.md#package-closure) without another push. Otherwise rebase the private task branch or cherry-pick the reviewed commits onto a clean current version base. Verify patch content if the original commit is unavailable. Record the mapping from the returned revision to the integrated SHA.
+- Resolve mechanical conflicts within approved scope. Escalate incompatible contracts or changed requirements. Review the final diff and rerun affected checks, including interactions with earlier packages. Publish only the reviewed range by normal fast-forward. On remote movement, refresh, integrate and revalidate again. Never force-push.
+- Verify the remote revision. Return to [independent validation](../delivery-validate/SKILL.md) for required integrated QA and MCP reconciliation immediately. Keep external checks assigned. Release the integration slot for independent packages without losing follow-up. Use only IAB for development pages or isolated UI fixtures. Leave compiled-window checks to Dan.
 - Only the coordinator may perform authorized managed updates, restarts, and migrations for Dan. Verify startup through local logs and MCP. Never open, inspect, or interact with the compiled window. Do not start a second instance for QA.
+
+## Nightly reconciliation
+
+At 23:00 America/Sao_Paulo the existing routine reconciles receipts, open checks, MCP and published revisions. Deliver a ready, authorized, unpublished package through the same single integration queue. Do not create new assignments, duplicate notices or start a second publisher. Recheck an uncertain push against the remote. Keep incomplete work with its owner and next check. This routine never delays daytime delivery.
 
 ## Review and correct
 
@@ -76,8 +80,8 @@ Before staging, identify reproducible artifacts from this and earlier deliveries
 
 ### Task cleanup checklist
 
-- Before cleanup, verify `git merge-base --is-ancestor <approved-SHA> origin/<version-branch>` after fetching the version branch. For V22, use `origin/0.22.0` if that is the verified version branch. Alternatively, confirm explicit task discard. Record free space. Inspect task and main checkout status, branch, and `git worktree list`. Inspect tracked, untracked, and ignored files in the task worktree before removal. Preserve any user files or unintegrated work. Confirm no dirty or unintegrated changes remain. For discarded work, confirm the discard scope explicitly.
-- Stop only processes owned by the task. Remove the clean task worktree without force. Delete its temporary branch only after confirming integration or explicit discard. Remove only the task-owned Rust target with `cargo clean --target-dir <task-target>` or remove it with the worktree if it is inside it.
+- Before cleanup, verify the revision mapping and `git merge-base --is-ancestor <integrated-SHA> origin/<version-branch>` after fetching the version branch. For V22, use `origin/0.22.0` if that is the verified version branch. Alternatively, confirm explicit task discard. Record free space. Inspect task and main checkout status, branch, and `git worktree list`. Inspect tracked, untracked, and ignored files in the task worktree before removal. Preserve any user files or unintegrated work. Confirm no dirty or unintegrated changes remain. For discarded work, confirm the discard scope explicitly.
+- Stop only processes owned by the task. Remove the clean task worktree without force. Delete its temporary branch only after confirming integration or explicit discard. Preserve a branch if normal deletion refuses it. Remove only the task-owned Rust target with `cargo clean --target-dir <task-target>` or remove it with the worktree if it is inside it.
 - Never force-remove a dirty worktree or delete global caches, active targets, user files, Foundation data, or another task’s artifacts. For a failed task, clean only after confirming it is disposable. Keep uncertain work and report it. Record `git status --short --branch`, `git worktree list`, and free space (`df -h`) before and after in the delivery checklist.
 
 ## Commit and push
