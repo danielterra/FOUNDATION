@@ -7,6 +7,8 @@ use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+mod reference_filters;
+
 const MAX_PROPERTIES_PER_SNAPSHOT: usize = 100;
 const MAX_PROPERTY_PAGE_SIZE: usize = 100;
 const MAX_PROJECTED_PROPERTIES_PER_REFERENCE: usize = 25;
@@ -227,10 +229,8 @@ pub fn get_entity_records_page(
         .iter()
         .any(|source| source.direction.as_deref() == Some("incoming"));
     if incoming {
-        if request.sources.len() != 1 || !request.filters.is_empty() {
-            return Err(
-                "Incoming Records currently requires one source and no post-query filters".into(),
-            );
+        if request.sources.len() != 1 {
+            return Err("Incoming Records requires one source".into());
         }
         let source = &request.sources[0];
         let class_iri = source.class_iri.as_deref().ok_or_else(|| {
@@ -254,17 +254,8 @@ pub fn get_entity_records_page(
         let total_count_hint = decoded_cursor
             .as_ref()
             .and_then(|cursor| cursor.total_count);
-        let page = owl::get_incoming_relation_page(
-            conn,
-            &request.entity_iri,
-            &source.property_iri,
-            class_iri,
-            sort_property,
-            &request.sort.direction,
-            after,
-            total_count_hint,
-            page_size,
-            snapshot_tx,
+        let page = reference_filters::incoming_page(
+            conn, request, class_iri, sort_property, after, total_count_hint, page_size, snapshot_tx,
         )?;
         let mut rows = Vec::with_capacity(page.items.len());
         for (entity_iri, _) in &page.items {
@@ -408,7 +399,7 @@ pub fn get_entity_records_page(
     }
     let mut filtered = Vec::with_capacity(rows.len());
     for row in rows {
-        if records_row_matches_filters(&row, &request.filters)? {
+        if reference_filters::matches(&row, &request.filters)? {
             filtered.push(row);
         }
     }
@@ -1085,28 +1076,6 @@ fn project_whatsapp_record_senders(
     Ok(())
 }
 
-fn records_row_matches_filters(
-    row: &EntityRecordRow,
-    filters: &[EntityRecordsFilter],
-) -> Result<bool, String> {
-    for filter in filters {
-        let Some(values) = row.values.get(&filter.column_id) else {
-            return Ok(false);
-        };
-        let mut matched = false;
-        for value in values {
-            if record_value_matches_filter(value, &filter.operator, &filter.value)? {
-                matched = true;
-                break;
-            }
-        }
-        if !matched {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 fn record_value_matches_filter(
     value: &SnapshotPropertyValue,
     operator: &str,
@@ -1121,6 +1090,9 @@ fn record_value_matches_filter(
                 .is_some_and(|label| label.to_lowercase().contains(&target)));
     }
     if operator == "equals" {
+        if value.value_type == "iri" {
+            return Ok(value.value == target);
+        }
         return Ok(value.value.eq_ignore_ascii_case(target)
             || value
                 .label
@@ -1931,13 +1903,18 @@ mod tests {
         assert!(get_entity_property_snapshot(&conn, "test:entity", &[], None, 0, None).is_err());
     }
 
-    #[test]
-    fn incoming_records_query_projects_and_pages_entities_linked_to_owner() {
-        let mut conn = setup_test_db();
+    pub(super) fn incoming_test_db() -> Connection {
+        let conn = setup_test_db();
         conn.execute_batch(
             "CREATE INDEX idx_pos ON triples(predicate, object, object_value, subject, tx, origin_id)",
         )
         .unwrap();
+        conn
+    }
+
+    #[test]
+    fn incoming_records_query_projects_and_pages_entities_linked_to_owner() {
+        let mut conn = incoming_test_db();
         let triples = [
             Triple::new(
                 "test:message-a",
@@ -2286,3 +2263,6 @@ mod tests {
         .is_err());
     }
 }
+
+#[cfg(test)]
+mod reference_filter_tests;

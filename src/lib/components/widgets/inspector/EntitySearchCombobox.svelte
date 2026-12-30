@@ -16,6 +16,10 @@
     disabled = false,
     saving = false,
     multiple = false,
+    showIri = false,
+    searchOnFocus = false,
+    autoFocus = true,
+    accessibleLabel,
   }: {
     searchFn: (query: string) => Promise<SearchResult[]>
     debounceMs?: number
@@ -26,11 +30,18 @@
     disabled?: boolean
     saving?: boolean
     multiple?: boolean
+    showIri?: boolean
+    searchOnFocus?: boolean
+    autoFocus?: boolean
+    accessibleLabel?: string
   } = $props()
 
   let inputValue = $state('')
   let results = $state<SearchResult[]>([])
   let searching = $state(false)
+  let failed = $state(false)
+  let requestId = 0
+  let blurTimer: ReturnType<typeof setTimeout> | null = null
   let listOpen = $state(false)
   let activeIndex = $state(-1)
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
@@ -42,6 +53,8 @@
   let listTop = $state(0)
   let listLeft = $state(0)
   let listWidth = $state(0)
+  let listHeight = $state(220)
+  let openAbove = $state(false)
 
   function isIconUrl(icon: string): boolean {
     return inspectorIconSource(icon) !== null
@@ -54,98 +67,115 @@
   function updateListPosition() {
     if (!inputEl) return
     const rect = inputEl.getBoundingClientRect()
-    listTop = rect.bottom + 2
+    const below = window.innerHeight - rect.bottom - 6
+    openAbove = showIri && below < 180 && rect.top > below
+    listHeight = showIri ? Math.max(0, Math.min(220, openAbove ? rect.top - 6 : below)) : 220
+    listTop = openAbove ? rect.top - 2 : rect.bottom + 2
     listLeft = rect.left
     listWidth = rect.width
   }
 
+  function invalidateSearch() {
+    requestId++
+    if (debounceTimer) clearTimeout(debounceTimer)
+    debounceTimer = null
+    searching = false
+    failed = false
+    activeIndex = -1
+  }
+
   async function runSearch(q: string) {
-    if (!q.trim()) {
-      results = []
-      searching = false
-      listOpen = false
-      return
-    }
+    const request = ++requestId
+    results = []
     searching = true
+    failed = false
     listOpen = true
     updateListPosition()
     try {
-      results = await searchFn(q)
+      const found = await searchFn(q)
+      if (request === requestId) results = found
     } catch {
-      results = []
+      if (request === requestId) failed = true
     } finally {
-      searching = false
+      if (request === requestId) searching = false
     }
-    activeIndex = -1
   }
 
   function handleInput(e: Event) {
     const q = (e.target as HTMLInputElement).value
     inputValue = q
-    if (debounceTimer) clearTimeout(debounceTimer)
-    if (!q.trim()) {
-      results = []
-      listOpen = false
-      return
-    }
-    debounceTimer = setTimeout(() => runSearch(q), debounceMs)
+    invalidateSearch()
+    results = []
+    listOpen = false
+    if (!q.trim() && !searchOnFocus) return
+    debounceTimer = setTimeout(() => { debounceTimer = null; void runSearch(q) }, debounceMs)
   }
 
   function selectItem(item: SearchResult) {
+    closeList()
+    inputValue = ''
+    results = []
     onSelect(item)
     if (multiple) {
-      inputValue = ''
-      results = []
-      listOpen = false
-      activeIndex = -1
-      if (debounceTimer) clearTimeout(debounceTimer)
-      // Keep focus for next search
-      setTimeout(() => inputEl?.focus(), 0)
-    } else {
-      inputValue = ''
-      results = []
-      listOpen = false
-      activeIndex = -1
+      if (searchOnFocus) inputEl?.focus()
+      else setTimeout(() => inputEl?.focus(), 0)
     }
   }
 
   function closeList() {
+    invalidateSearch()
     listOpen = false
-    activeIndex = -1
   }
 
   function handleKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape' && (listOpen || debounceTimer)) {
+      e.preventDefault()
+      e.stopPropagation()
+      closeList()
+      return
+    }
+    if (!listOpen && searchOnFocus && e.key === 'ArrowDown') {
+      e.preventDefault()
+      invalidateSearch()
+      void runSearch(inputValue)
+      return
+    }
     if (!listOpen) return
 
     const itemCount = results.length
 
     if (e.key === 'ArrowDown') {
       e.preventDefault()
-      activeIndex = activeIndex < itemCount - 1 ? activeIndex + 1 : 0
+      if (itemCount) activeIndex = activeIndex < itemCount - 1 ? activeIndex + 1 : 0
     } else if (e.key === 'ArrowUp') {
       e.preventDefault()
-      activeIndex = activeIndex > 0 ? activeIndex - 1 : itemCount - 1
+      if (itemCount) activeIndex = activeIndex > 0 ? activeIndex - 1 : itemCount - 1
     } else if (e.key === 'Enter') {
       e.preventDefault()
       if (activeIndex >= 0 && activeIndex < itemCount) {
         selectItem(results[activeIndex])
       }
-    } else if (e.key === 'Escape') {
-      e.preventDefault()
-      closeList()
+    }
+    if (activeIndex >= 0) {
+      document.getElementById(listId + '-' + activeIndex)?.scrollIntoView?.({ block: 'nearest' })
     }
   }
 
   function handleFocus() {
-    if (inputValue.trim() && (results.length > 0 || searching)) {
+    if (blurTimer) clearTimeout(blurTimer)
+    if (searchOnFocus && !listOpen) {
+      invalidateSearch()
+      void runSearch(inputValue)
+    } else if (inputValue.trim() && (results.length > 0 || searching)) {
       listOpen = true
       updateListPosition()
     }
   }
 
-  function handleBlur(e: FocusEvent) {
+  function handleBlur() {
+    if (blurTimer) clearTimeout(blurTimer)
     // Delay to allow click on list items to register before closing
-    setTimeout(() => {
+    blurTimer = setTimeout(() => {
       if (!listEl?.contains(document.activeElement)) {
         closeList()
       }
@@ -154,8 +184,9 @@
 
   // Auto-focus when mounted
   $effect(() => {
-    if (inputEl) {
-      setTimeout(() => inputEl?.focus(), 0)
+    if (inputEl && autoFocus) {
+      const timer = setTimeout(() => inputEl?.focus(), 0)
+      return () => clearTimeout(timer)
     }
   })
 
@@ -182,7 +213,8 @@
   }
 
   onDestroy(() => {
-    if (debounceTimer) clearTimeout(debounceTimer)
+    invalidateSearch()
+    if (blurTimer) clearTimeout(blurTimer)
   })
 </script>
 
@@ -199,10 +231,13 @@
       oninput={handleInput}
       onkeydown={handleKeydown}
       onfocus={handleFocus}
+      onclick={() => { if (searchOnFocus && !listOpen && !debounceTimer) handleFocus() }}
       onblur={handleBlur}
       autocomplete="off"
       spellcheck={false}
       role="combobox"
+      aria-label={accessibleLabel ?? placeholder}
+      aria-activedescendant={listOpen && activeIndex >= 0 ? listId + '-' + activeIndex : undefined}
       aria-expanded={listOpen}
       aria-autocomplete="list"
       aria-haspopup="listbox"
@@ -220,6 +255,8 @@
       id={listId}
       class="esc-dropdown z-dropdown"
       style:top="{listTop}px"
+      style:max-height="{listHeight}px"
+      style:transform={openAbove ? 'translateY(-100%)' : undefined}
       style:left="{listLeft}px"
       style:width="{listWidth}px"
       role="listbox"
@@ -230,6 +267,8 @@
         <div class="esc-loading">
           <span class="material-symbols-outlined esc-spinner">progress_activity</span>
         </div>
+      {:else if failed}
+        <div class="esc-empty" role="alert">Não foi possível buscar. Tente novamente.</div>
       {:else if results.length === 0}
         <div class="esc-empty">{emptyText}</div>
       {:else}
@@ -237,6 +276,8 @@
           <Button
             variant="ghost"
             class={`esc-item${i === activeIndex ? ' esc-item-active' : ''}`}
+            type="button"
+            id={listId + '-' + i}
             role="option"
             aria-selected={i === activeIndex}
             tabindex={-1}
@@ -250,7 +291,14 @@
                 <span class="material-symbols-outlined esc-item-icon">{inspectorIconSymbol(item.icon)}</span>
               {/if}
             {/if}
-            <span class="esc-item-label">{item.label ?? item.id}</span>
+            {#if showIri}
+              <span class="esc-reference">
+                <span class="esc-item-label">{item.label || item.id}</span>
+                {#if item.label && item.label !== item.id}<small>{item.id}</small>{/if}
+              </span>
+            {:else}
+              <span class="esc-item-label">{item.label ?? item.id}</span>
+            {/if}
           </Button>
         {/each}
       {/if}
@@ -370,6 +418,26 @@
     height: 16px;
     object-fit: cover;
     flex-shrink: 0;
+  }
+
+  :global(.esc-item:has(.esc-reference)) {
+    height: auto;
+    min-height: 2.75rem;
+  }
+
+  :global(.esc-reference) {
+    display: grid;
+    min-width: 0;
+    flex: 1;
+    gap: 2px;
+    text-align: left;
+  }
+
+  :global(.esc-reference small) {
+    overflow-wrap: anywhere;
+    white-space: normal;
+    font-size: var(--type-label);
+    color: var(--color-neutral-secondary);
   }
 
   :global(.esc-item-label) {

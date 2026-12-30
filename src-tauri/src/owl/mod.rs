@@ -1,6 +1,6 @@
 // App-crate OWL façade: re-exports the ontology primitives from foundation-core.
 pub use foundation_core::eavto::query::{
-    AsOfPageRow, BacklinkReference, RelatedCollectionCursor, RelatedCollectionField,
+    AsOfPageRow, BacklinkReference, IncomingRelationPage, RelatedCollectionCursor, RelatedCollectionField,
     RelatedCollectionFieldKind, RelatedCollectionItem, RelatedCollectionPage,
     RelatedCollectionValue, RelatedProjectionField, RelatedProjectionRow,
 };
@@ -370,7 +370,7 @@ pub fn get_incoming_relation_page(
     total_count_hint: Option<usize>,
     limit: usize,
     snapshot_tx: i64,
-) -> std::result::Result<foundation_core::eavto::query::IncomingRelationPage, String> {
+) -> std::result::Result<IncomingRelationPage, String> {
     foundation_core::eavto::query::get_incoming_relation_page(
         conn,
         target_iri,

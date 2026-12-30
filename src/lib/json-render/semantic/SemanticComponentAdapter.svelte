@@ -11,7 +11,7 @@
   import QueryConfigEditor from '#lib/components/widgets/inspector/QueryConfigEditor.svelte';
   import RecurrenceEditor from '#lib/components/widgets/inspector/RecurrenceEditor.svelte';
   import OntologyEntityReferenceChip from '#lib/components/widgets/inspector/OntologyEntityReferenceChip.svelte';
-  import { ENTITY_BINDING_CONTEXT, type BoundPropertyItem, type EntityBindingContext, type OptimisticOutgoingMessage, type SemanticRecordsCriteria, type SemanticRecordsRow } from './entityBindingContext';
+  import { ENTITY_BINDING_CONTEXT, type BoundPropertyItem, type EntityBindingContext, type OptimisticOutgoingMessage, type SemanticRecordsColumn, type SemanticRecordsRow } from './entityBindingContext';
   import { semanticCatalog } from './catalog';
   import { informationFactLabelVisible, informationPrimaryChildSpans as shouldSpanPrimaryInformationChild, informationSummaryVisible, SEMANTIC_COMPONENT_CONTRACT_VERSIONS } from './runtimeSpec';
   import { createSemanticDomIds } from './domIds';
@@ -23,6 +23,8 @@
   import { isTranscriptionAtBottom, resolveIncomingTranscriptionScrollTop } from './transcriptionScroll.js';
   import ArchitectureRelationshipBinding from '#lib/components/widgets/ArchitectureRelationshipBinding.svelte';
   import BooleanSwitch from './BooleanSwitch.svelte';
+  import RecordsFilters from './RecordsFilters.svelte';
+  import type { FilterBinding } from './recordsReferenceFilters';
   import RecordsPresentation from './RecordsPresentation.svelte';
   import { legacyWhatsAppPlaceholderMediaType, transcriptionAvatarInitials, transcriptionExtractionStatusMessage, transcriptionFileReady, transcriptionIngestionPresentation, transcriptionIsStatus, transcriptionScopeLabel, transcriptionCountLabel, transcriptionMediaPresentation, transcriptionMediaStatusMessage, transcriptionPayloadHasMedia, transcriptionPayloadPresentation } from './transcriptionPresentation';
 
@@ -111,7 +113,7 @@
   let distributionProjection = $derived(distributionProjectionBindings.collection ?? {});
   let recordsElementId = $derived(String(props.__semanticElementId ?? ''));
   let recordsPage = $derived(recordsElementId ? entityBindingContext?.getRecords(recordsElementId) : undefined);
-  let recordsColumns = $derived((Array.isArray(props.columns) ? props.columns : []) as Array<{ id: string; label: string; valueType: string; unit?: string; sortable?: boolean; filterOperators?: string[] }>);
+  let recordsColumns = $derived((Array.isArray(props.columns) ? props.columns : []) as SemanticRecordsColumn[]);
   let recordsPresentation = $derived((props.presentation ?? {}) as {
     mode?: 'table' | 'list' | 'grid' | 'kanban' | 'timeline' | 'gallery';
     titleColumn?: string; previewColumn?: string; timestampColumn?: string; groupColumn?: string; imageColumn?: string;
@@ -385,19 +387,7 @@
     }
   }
   let recordsFilterOpen = $state(false);
-  let recordsFilterField: HTMLSelectElement | undefined = $state();
-  let recordsFilterColumn = $state('');
-  let recordsFilterValue = $state('');
-  let recordsFilterOperator = $state('contains');
-  $effect(() => {
-    if (componentType !== 'Records') return;
-    const filter = recordsPage?.criteria.filters[0];
-    if (!filter) return;
-    recordsFilterOpen = true;
-    recordsFilterColumn = filter.columnId;
-    recordsFilterOperator = filter.operator;
-    recordsFilterValue = filter.value;
-  });
+  let recordsFilterField = $state<ReturnType<typeof RecordsFilters>>();
   let relativeNow = $state(Date.now());
   onMount(() => {
     const timer = setInterval(() => relativeNow = Date.now(), 60_000);
@@ -513,27 +503,6 @@
       return;
     }
     recordsFilterOpen = !recordsFilterOpen;
-  }
-
-  function recordsOperatorLabel(operator: string) {
-    return ({ contains: 'Contém', equals: 'Igual a', gt: 'Maior que', gte: 'Maior ou igual a', lt: 'Menor que', lte: 'Menor ou igual a' } as Record<string, string>)[operator] ?? operator;
-  }
-
-  function submitRecordsFilter() {
-    if (!recordsElementId || !recordsPage || !recordsFilterColumn || !recordsFilterValue.trim()) return;
-    entityBindingContext?.loadRecords(recordsElementId, {
-      filters: [{ columnId: recordsFilterColumn, operator: recordsFilterOperator as SemanticRecordsCriteria['filters'][number]['operator'], value: recordsFilterValue.trim() }],
-      sort: recordsPage.criteria.sort,
-    });
-  }
-
-  function clearRecordsFilter() {
-    if (!recordsElementId || !recordsPage) return;
-    recordsFilterValue = '';
-    recordsFilterColumn = '';
-    recordsFilterOperator = 'contains';
-    recordsFilterOpen = false;
-    entityBindingContext?.loadRecords(recordsElementId, { filters: [], sort: recordsPage.criteria.sort });
   }
 
   function sortRecords(columnId: string) {
@@ -1177,36 +1146,13 @@
     {#if recordsPage}
       <div id={`${semanticDomIds.recordsFilterColumn}-panel`} hidden={!recordsFilterOpen && !recordsPage.criteria.filters.length}>
         {#if recordsFilterOpen || recordsPage.criteria.filters.length}
-          <form class="records-filters" onsubmit={(event) => { event.preventDefault(); submitRecordsFilter(); }}>
-            <label>Campo
-              <select bind:this={recordsFilterField} id={semanticDomIds.recordsFilterColumn} class="semantic-input" bind:value={recordsFilterColumn} required onchange={(event) => {
-                recordsFilterColumn = event.currentTarget.value;
-                recordsFilterValue = '';
-                recordsFilterOperator = recordsColumns.find((column) => column.id === recordsFilterColumn)?.filterOperators?.[0] ?? 'equals';
-              }}>
-                <option value="">Selecione um campo</option>
-                {#each recordsColumns.filter((column) => column.filterOperators?.length) as column (column.id)}
-                  <option value={column.id}>{column.label}</option>
-                {/each}
-              </select>
-            </label>
-            {#if recordsFilterColumn}
-              <label>Condição
-                <select id={semanticDomIds.recordsFilterOperator} class="semantic-input" bind:value={recordsFilterOperator}>
-                  {#each recordsColumns.find((column) => column.id === recordsFilterColumn)?.filterOperators ?? [] as operator (operator)}
-                    <option value={operator}>{recordsOperatorLabel(operator)}</option>
-                  {/each}
-                </select>
-              </label>
-              <label>Valor
-                <input id={semanticDomIds.recordsFilterValue} class="semantic-input" type={recordsColumns.find((column) => column.id === recordsFilterColumn)?.valueType === 'date' ? 'date' : ['number', 'currency', 'percentage'].includes(recordsColumns.find((column) => column.id === recordsFilterColumn)?.valueType ?? '') ? 'number' : 'search'} value={recordsFilterValue} oninput={(event) => recordsFilterValue = event.currentTarget.value} required />
-              </label>
-            {/if}
-            <div class="records-filter-actions">
-              <Button type="submit" variant="outline" size="sm" disabled={!recordsFilterColumn || !recordsFilterValue.trim() || (recordsPage.loading && !recordsPage.rows.length)}><span class="material-symbols-outlined" aria-hidden="true">filter_alt</span>Aplicar filtro</Button>
-              {#if recordsPage.criteria.filters.length}<Button type="button" variant="ghost" size="sm" onclick={clearRecordsFilter}><span class="material-symbols-outlined" aria-hidden="true">filter_alt_off</span>Limpar filtro</Button>{/if}
-            </div>
-          </form>
+          {#key JSON.stringify([recordsElementId, entityBindingContext?.getSourceEntityIri?.()])}
+            <RecordsFilters bind:this={recordsFilterField} columns={recordsColumns} page={recordsPage}
+              binding={props.__ontologyRecordsBinding as FilterBinding | undefined} ids={semanticDomIds}
+              apply={(filters) => {
+                if (recordsPage) entityBindingContext?.loadRecords(recordsElementId, { ...recordsPage.criteria, filters });
+              }} />
+          {/key}
         {/if}
       </div>
       {#if recordsPage.loading && !recordsPage.rows.length}
@@ -1639,10 +1585,6 @@
   .distribution-total { display: flex; justify-content: space-between; gap: var(--spacing-section); padding-block-start: var(--spacing-control-internal); border-block-start: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); color: var(--text-primary); }
   .distribution-total strong { text-align: end; }
   .records-filter-count { color: var(--text-accent); font-size: var(--type-label); }
-  .records-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr)); align-items: end; gap: var(--spacing-control-internal); padding: var(--spacing-control-internal); background: var(--color-surface-2); }
-  .records-filters label { display: grid; gap: var(--spacing-label-to-value); min-width: 0; color: var(--text-secondary); font-size: var(--type-label); }
-  .records-filters .semantic-input { min-width: 0; max-width: 100%; font-size: var(--type-body); }
-  .records-filter-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-inline-related); }
   .records-block > .comparison-heading { align-items: center; }
   .records-table-scroll { overflow-x: auto; container-type: inline-size; }
   @container (max-width: 38rem) {
