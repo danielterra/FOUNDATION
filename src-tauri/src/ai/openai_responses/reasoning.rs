@@ -136,12 +136,7 @@ impl ReasoningReplay {
             if call["type"] != "function_call"
                 || call["name"] != item.name
                 || output["type"] != "function_call_output"
-                || output["output"] == "Tool result unavailable (conversation was interrupted)"
-                || output["output"].as_str().is_some_and(|value| {
-                    value.starts_with(
-                        "Tool execution was interrupted before its result could be confirmed.",
-                    )
-                })
+                || super::unconfirmed_output(&output["output"])
             {
                 continue;
             }

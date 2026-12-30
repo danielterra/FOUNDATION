@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use tauri::Emitter;
 
 mod reasoning;
+mod socket;
 use reasoning::ReasoningReplay;
 
 pub struct OpenAIResponsesProvider {
@@ -15,6 +16,8 @@ pub struct OpenAIResponsesProvider {
     client: reqwest::Client,
     reasoning_effort: Option<String>,
     replay: ReasoningReplay,
+    socket: socket::Session,
+    deadline: Option<std::time::Duration>,
 }
 
 enum StreamEvent {
@@ -112,9 +115,13 @@ impl ResponseStreamAccumulator {
     }
 }
 
-pub(crate) fn enter_generation(provider: &crate::ai::AiProvider) -> Option<reasoning::LoopScope<'_>> {
+pub(crate) fn enter_generation(
+    provider: &crate::ai::AiProvider,
+) -> Option<(reasoning::LoopScope<'_>, socket::Scope<'_>)> {
     match provider {
-        crate::ai::AiProvider::OpenAIResponses(active) => Some(active.replay.enter()),
+        crate::ai::AiProvider::OpenAIResponses(active) => {
+            Some((active.replay.enter(), active.socket.enter()))
+        }
         _ => None,
     }
 }
@@ -130,7 +137,9 @@ impl OpenAIResponsesProvider {
             model,
             client,
             reasoning_effort: None,
-            replay: ReasoningReplay::default(),
+            replay: Default::default(),
+            socket: Default::default(),
+            deadline: Some(std::time::Duration::from_secs(timeout_secs)),
         }
     }
 
@@ -144,7 +153,9 @@ impl OpenAIResponsesProvider {
             model,
             client,
             reasoning_effort: None,
-            replay: ReasoningReplay::default(),
+            replay: Default::default(),
+            socket: Default::default(),
+            deadline: None,
         }
     }
 
@@ -156,12 +167,15 @@ impl OpenAIResponsesProvider {
             model: self.model.clone(),
             client: self.client.clone(),
             reasoning_effort: self.reasoning_effort.clone(),
-            replay: ReasoningReplay::default(),
+            replay: Default::default(),
+            socket: Default::default(),
+            deadline: self.deadline,
         }
     }
 
     pub(crate) fn reset_generation(&self) {
         self.replay.clear();
+        self.socket.reset();
     }
 
     pub(crate) fn with_effort(mut self, effort: Option<String>) -> Self {
@@ -318,6 +332,14 @@ impl OpenAIResponsesProvider {
         ))
     }
 
+    fn http_endpoint(&self) -> &str {
+        #[cfg(test)]
+        if let Some(endpoint) = self.socket.test_http.as_deref() {
+            return endpoint;
+        }
+        "https://api.openai.com/v1/responses"
+    }
+
     async fn send_with_temperature_compatibility_retry(
         &self,
         body: Value,
@@ -325,7 +347,7 @@ impl OpenAIResponsesProvider {
     ) -> Result<reqwest::Response, String> {
         let response = self
             .client
-            .post("https://api.openai.com/v1/responses")
+            .post(self.http_endpoint())
             .bearer_auth(&self.bearer_token)
             .json(&body)
             .send()
@@ -352,7 +374,7 @@ impl OpenAIResponsesProvider {
         );
         let retry_response = self
             .client
-            .post("https://api.openai.com/v1/responses")
+            .post(self.http_endpoint())
             .bearer_auth(&self.bearer_token)
             .json(&retry_body)
             .send()
@@ -396,10 +418,31 @@ impl OpenAIResponsesProvider {
         if let Some(metadata) = Self::dispatch_metadata(&body, false) {
             crate::commands::log_backend("debug", &metadata);
         }
+        self.dispatch(body, |_| {}).await
+    }
+
+    async fn dispatch(
+        &self,
+        body: Value,
+        mut on_text: impl FnMut(&str),
+    ) -> Result<GenerateResponse, String> {
+        if let Some(response) = self.socket.attempt(self, &body, &mut on_text).await? {
+            return Ok(response);
+        }
+        let prior_ids: HashSet<String> = body["input"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v["call_id"].as_str().map(str::to_owned))
+            .collect();
         let response = self
             .send_with_temperature_compatibility_retry(body, "OpenAI Responses request failed")
             .await?;
-        self.collect_stream(response, |_| {}).await
+        let result = self.collect_stream(response, on_text).await?;
+        if result.tool_calls.iter().any(|c| prior_ids.contains(&c.id)) {
+            return Err("Responses returned an already dispatched call ID".into());
+        }
+        Ok(result)
     }
 
     pub async fn generate_stream(
@@ -412,10 +455,7 @@ impl OpenAIResponsesProvider {
         if let Some(metadata) = Self::dispatch_metadata(&body, true) {
             crate::commands::log_backend("debug", &metadata);
         }
-        let response = self
-            .send_with_temperature_compatibility_retry(body, "OpenAI Responses stream failed")
-            .await?;
-        self.collect_stream(response, |delta| {
+        self.dispatch(body, |delta| {
             app.emit(
                 "chat-ai-delta",
                 json!({"conversationId":conversation_id,"type":"text","text":delta}),
@@ -562,7 +602,12 @@ fn response_pdf_file(source_type: &str, media_type: &str, data: &str) -> Result<
 // @ac foundation:AcceptanceCriterion_1796921202550
 fn response_tool_output(content: &Value) -> Result<Value, String> {
     let Value::Array(parts) = content else {
-        return Ok(content.clone());
+        // Responses accepts a string or content blocks, never a raw JSON
+        // object, scalar or null. Do not double-encode existing strings.
+        return Ok(match content {
+            Value::String(_) => content.clone(),
+            value => Value::String(value.to_string()),
+        });
     };
 
     // The chat tool bridge stores Claude-style document/image blocks as a
@@ -625,12 +670,20 @@ fn response_function_call_output(call_id: &str, content: &Value) -> Result<Value
     }))
 }
 
+fn unconfirmed_output(output: &Value) -> bool {
+    output == "Tool result unavailable (conversation was interrupted)"
+        || output.as_str().is_some_and(|value| {
+            value.starts_with("Tool execution was interrupted before its result could be confirmed.")
+        })
+}
+
+const INTERRUPTED_OUTPUT: &str = "Tool execution was interrupted before its result could be confirmed. Do not repeat the call if it may have changed data; explain that the result is unknown.";
+
 /// Ensure every function_call serialized into Responses input has exactly an
 /// addressable output item, even when recovery encountered a partially persisted
 /// tool turn. The synthetic output prevents an API-level pairing error without
 /// claiming the tool's side effect completed.
 fn repair_missing_function_call_outputs(input: &mut Vec<Value>) -> Vec<String> {
-    const INTERRUPTED_OUTPUT: &str = "Tool execution was interrupted before its result could be confirmed. Do not repeat the call if it may have changed data; explain that the result is unknown.";
 
     let output_ids: HashSet<String> = input
         .iter()
@@ -1052,6 +1105,17 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn response_outputs_preserve_typed_values_as_json_text_without_double_encoding() {
+        for value in [json!({"value":17}), json!(false), json!(0), Value::Null] {
+            let wire = super::response_function_call_output("fixture", &value).unwrap();
+            let s = wire["output"].as_str().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(s).unwrap(), value);
+        }
+        let text = json!("{\"value\":17}");
+        assert_eq!(super::response_tool_output(&text).unwrap(), text);
     }
 
     #[test]

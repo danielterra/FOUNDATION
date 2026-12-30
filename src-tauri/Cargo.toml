@@ -63,7 +63,8 @@ axum-server = { version = "0.9", features = ["tls-rustls"] }  # HTTPS for MCP
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
 rcgen = "0.14"  # Self-signed TLS certificate generation
 reqwest = { version = "0.13", features = ["blocking", "json", "stream", "form"] }  # For HTTP API calls
-futures-util = "0.3"  # For SSE stream processing
+futures-util = { version = "0.3", features = ["sink"] }
+tokio-websockets = { version = "0.13.4", features = ["client", "ring", "rand", "rustls-platform-verifier"] }
 async-trait = "0.1"  # For async trait definitions
 bytes = "1"
 jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
@@ -105,6 +106,7 @@ llama-cpp-2 = { version = "0.1.143", features = ["metal", "sampler", "common"] }
 llama-cpp-2 = { version = "0.1.143", features = ["sampler", "common"] }
 
 [dev-dependencies]
+tokio-websockets = { version = "0.13.4", features = ["server"] }
 rusqlite = { version = "0.43", features = ["trace"] }
 foundation-core = { git = "https://github.com/danielterra/foundation-core.git", rev = "ef10e0e691afae6aa80c01f1de9da34e78fa8eb9", features = ["test-helpers"] }
 whatsapp-rust = { version = "=0.8.0", default-features = false, features = ["test-support"] }
