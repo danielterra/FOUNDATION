@@ -16,7 +16,7 @@ description: "Implement an approved Foundation User Story or execute the common 
 The primary agent owns product scope, final review and validation. Verify the [assignment receipt](../project-dispatch/SKILL.md#read-only-assignment-check) in read-only mode. Never dispatch from this skill. The implementation path is:
 
 ```text
-Planned → In Progress → coder implements → primary agent validates → Completed / Pending Change / Blocked
+Planned → In Progress → developer checks → independent review → delivery → required integrated checks → reconciliation
 ```
 
 Before implementation and after handoff, apply the mandatory Feature → User Story → complete AC state consistency check in `.agents/skills/development-govern/SKILL.md`. Do not start from stale status snapshots or claim completion before reading back every affected record.
@@ -48,9 +48,9 @@ For a behavior-preserving implementation refactor tracked by `foundation:Softwar
 2. Use the assigned coder and the same receipt for the complete slice. At actual start, the primary agent moves the assigned stories to `InProgress` and verifies them. Give clear file ownership, all ACs, and the approved plan. The coder implements those requirements together, returns one handoff, and may investigate and fix issues within scope without returning for routine decisions. Escalate only material scope, contract, migration, or user decisions.
 3. Require focused checks. For UI changes, inspect the interface only in the in-app browser (IAB) under `AGENTS.md`. Collect the changed production source paths by repository, actual contract signatures or removals keyed by plan IRI, affected story and AC IRIs, status readbacks, evidence, and reproducible steps.
 4. The primary agent performs the final review and a focused validation of what matters to the user. Prefer a short app smoke test for expensive end-to-end workflows. Skip exhaustive edge cases unless there is meaningful data-loss, security, migration, or reliability risk. Do not claim a behavior was validated without observing it.
-5. Reconcile the delivered Feature records with the code and update the source graph for changed production paths. Persist the primary agent's evidence and final status for each AC, then read back the affected records and statuses. Use `Completed` only when all in-scope ACs are verified; use `Pending Change` when a fix is needed; use `Blocked` only for a concrete external blocker.
-6. When this story is the whole delivery, invoke `$code-deliver` once immediately after the primary agent approves it as Completed. Do not wait for another user request. When the story belongs to an approved set delivered by `$feature-implement`, that skill invokes `$code-deliver` once after the whole set is completed. Deliver only the reviewed package to the version branch following code-deliver. Stop for any ambiguity or delivery blocker. Do not reset, stash, or revert.
-7. Never merge into `main`, merge a pull request, or deploy unless the user explicitly commands that action. Routine User Story delivery ends after the reviewed commit is integrated and pushed to the version branch.
+5. Verify the Feature contracts and record the checks for the reviewed candidate. Keep the story open through delivery. Correct failures in the same assignment.
+6. For an isolated story, invoke `$code-deliver` once when the primary agent approves the reviewed revision for delivery. For a Feature set, return the review to `$feature-implement` for one delivery of the set. Follow the existing authorization. Do not wait for a separate request.
+7. Continue [package closure](../development-govern/SKILL.md#package-closure) immediately after delivery. Verify source links against the final commit. Close the story only after all applicable checks and evidence pass. Never merge into `main`, merge a pull request or deploy without an explicit user command.
 
 ## Quick-fix path
 

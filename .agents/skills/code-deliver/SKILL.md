@@ -1,6 +1,6 @@
 ---
 name: code-deliver
-description: Deliver completed FOUNDATION changes from review and fixes through artifact cleanup, commit, and push. Use for reviewed package delivery.
+description: Deliver the reviewed FOUNDATION revision through checks, cleanup, commit and push. Return publication evidence for package reconciliation.
 ---
 
 # Code Delivery
@@ -9,9 +9,9 @@ Read `.agents/skills/devops-manage/SKILL.md` and `AGENTS.md`. The coordinator is
 
 ## Scope and authorization
 
-Inspect the branch, upstream, `git status --short`, and `git diff --stat HEAD`. Verify the work branch and version destination. Review a requested PR or branch range read-only unless its write actions were authorized. Review-only, commit-only, and push-only requests authorize only their requested actions. If the user requested delivery after development, continue directly when the work passes its applicable checks and primary-agent validation. When invoked by `userstory-implement`, `feature-implement`, or `bug-fix` after the primary agent approves the completed work, deliver the approved package once to the version branch. Do not request confirmation again.
+Inspect the branch, upstream, `git status --short`, and `git diff --stat HEAD`. Verify the work branch and version destination. Review a requested PR or branch range read-only unless its write actions were authorized. Review-only, commit-only, and push-only requests authorize only their requested actions. If the user requested delivery after development, continue directly when the work passes its applicable checks and primary-agent validation. When invoked by `userstory-implement`, `feature-implement`, or `bug-fix` after the primary agent approves the reviewed revision for delivery, deliver it once to the version branch. Do not require a terminal product status before integration. Do not request confirmation again.
 
-Use the [independent validation](../delivery-validate/SKILL.md) handoff for product work. Preserve any integrated checks that remain open. Return the delivered revision and evidence to [solution verification](../solution-verify/SKILL.md) when the applicable checks pass. This procedure does not certify resolution or achievement of an Objective.
+For product work, use the [independent validation](../delivery-validate/SKILL.md) handoff. Return the verified commit, checks and limits to the same coordinator for [package closure](../development-govern/SKILL.md#package-closure). Resume any integrated checks immediately. This skill verifies publication only.
 
 ## Route work from the Mac
 
@@ -52,7 +52,7 @@ fi
 
 ## Delivery scope
 
-The coordinator creates a clean worktree and temporary branch per task from the current V22 (0.22.0) version branch. Give each task a named, exclusive `CARGO_TARGET_DIR` outside the shared checkout and shared targets. Luna works only in that worktree. Parallelize independent tasks within available RAM and CPU. Luna must not use the main checkout, real app, real database or ports, publish, or run Code Delivery. For backend work, use test-driven development with focused unit or regression tests; do not start the real app. Luna may commit locally and must return the branch, SHA, changed paths, checks, and limits to the coordinator. Review and deliver only that package to the version branch. Preserve unrelated WIP and unpublished commits. Verify the outgoing range before pushing; stop if it contains unreviewed changes. Never force-push. Bug packages require focused unit tests; reuse valid evidence without an additional validation round.
+The coordinator creates a clean worktree and temporary branch per task from the current V22 (0.22.0) version branch. Give each task a named, exclusive `CARGO_TARGET_DIR` outside the shared checkout and shared targets. Luna works only in that worktree. Parallelize independent tasks within available RAM and CPU. Luna must not use the main checkout, real app, real database or ports, publish, or run Code Delivery. For backend work, use test-driven development with focused unit or regression tests; do not start the real app. Luna may commit locally and must return the branch, SHA, changed paths, checks, and limits to the coordinator. Review and deliver only that package to the version branch. Preserve unrelated WIP and unpublished commits. Verify the outgoing range before pushing; stop if it contains unreviewed changes. Never force-push. Bug packages require focused unit tests; reuse valid evidence and complete all outstanding independent checks.
 
 ## Integrate one task at a time
 

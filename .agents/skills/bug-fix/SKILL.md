@@ -21,8 +21,8 @@ Bug identified → evidence → approved scope → implementation/checks → cod
 2. Reuse concrete evidence already available. The primary agent performs only the reproduction or diagnosis still needed to establish the cause; do not repeat completed investigation.
 3. Check the approved Feature records and affected User Story ACs. If the current plan covers the correction, use it as-is. The primary agent prepares and obtains approval for any material scope or contract changes before marking the Bug Ready for Development.
 4. Apply the status gate in `.agents/skills/development-govern/SKILL.md` at start and as work changes phase. Follow the active checkout policy in `AGENTS.md`.
-5. The primary agent reviews the diff and focused evidence, then invokes `$code-deliver` for the reviewed package under its standing authorization. Do not wait for runtime QA before delivery when QA requires the integrated build. Record the delivered revision and keep the Bug open until validation passes.
-6. The primary agent uses [delivery validation](../delivery-validate/SKILL.md) to check the symptom and expected behavior. For UI checks, use only the in-app browser (IAB) under `AGENTS.md`. Record the observed result on each affected AC and apply the status gate to the outcome.
+5. On handoff the primary agent starts [delivery validation](../delivery-validate/SKILL.md) and reviews the diff and focused evidence. Invoke `$code-deliver` under standing authorization when the required pre-delivery checks pass. Keep the Bug in QA for checks that require integration.
+6. After delivery, verify the symptom and expected behavior. Complete [package closure](../development-govern/SKILL.md#package-closure) with the existing receipt. Record the observed result on each affected AC. Apply the status gate to the outcome.
 7. Never call a Bug “resolved,” “fixed,” or “done” based only on a local patch, passing unit tests, or a successful code-deliver. Report the exact stage instead: implementation checked, delivered, runtime validation pending, or validated and closed.
 
 ## Rules

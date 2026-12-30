@@ -34,3 +34,4 @@ Start at the first missing prerequisite for the requested work. Use the links be
 - A missing contract stops the affected transition. Preserve the current valid state. Report the gap through [ontology modeling](../ontology-model/SKILL.md). Do not change schema or bulk-update legacy records.
 - Use `Blocked` only where allowed, after reversible options fail on an external dependency. Identify the owner, required action and condition to resume. Queue time and pending review do not qualify.
 - At handoff give the next role the verified IRIs, current states, decision references, evidence, limits and next permitted action. Preserve unrelated work.
+- Keep one coordinator responsible from dispatch through [package closure](../development-govern/SKILL.md#package-closure). A receipt confirms assignment only. A developer handoff starts independent review immediately.
