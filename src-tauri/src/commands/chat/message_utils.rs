@@ -40,7 +40,13 @@ pub fn message_to_api_format(msg: &AIConversationMessage) -> ChatMessage {
                     file_name,
                     ai_summary,
                     ..
-                } => Some(if let Some(summary) = ai_summary {
+                } => Some(if is_summary {
+                    // A historical reference is not a current attachment.
+                    // Do not let binary injection replace it with another file.
+                    ApiContentBlock::Text {
+                        text: historical_summary(&format!("[File: {} | IRI: {}]", file_name, file_iri)),
+                    }
+                } else if let Some(summary) = ai_summary {
                     ApiContentBlock::Text {
                         text: format!("[File: {} | IRI: {}]\n{}", file_name, file_iri, summary),
                     }
@@ -696,4 +702,28 @@ fn tool_result_content_to_value(s: &str) -> serde_json::Value {
         }
     }
     serde_json::Value::String(s.to_string())
+}
+
+#[test]
+fn historical_file_reference_cannot_receive_current_attachment_bytes() {
+    let file = |iri: &str| ContentBlock::FileRef {
+        file_iri: iri.into(), file_name: "sample.pdf".into(), token_estimate: 0, ai_summary: None,
+    };
+    let msg = |iri: &str, content| AIConversationMessage {
+        iri: iri.into(), role: "user".into(), content, timestamp: 0, token_count: None,
+        model: None, stop_reason: None, input_tokens: None, output_tokens: None,
+        tool_result_refs: Vec::new(),
+    };
+    let mut messages = vec![
+        message_to_api_format(&msg("synthetic:summary_verified_test", vec![file("test:old")])),
+        message_to_api_format(&msg("test:new", vec![file("test:new")])),
+    ];
+    inject_file_binaries_into_placeholders(&mut messages, &[("application/pdf".into(), "YWJj".into())]);
+    let MessageContent::ContentBlocks(old) = &messages[0].content else { panic!("Expected blocks") };
+    assert_eq!(old.len(), 1);
+    assert!(matches!(&old[0], ApiContentBlock::Text { text }
+        if text.contains("test:old") && !text.starts_with("[Attached file:")));
+    let MessageContent::ContentBlocks(new) = &messages[1].content else { panic!("Expected blocks") };
+    assert_eq!(new.len(), 1);
+    assert!(matches!(&new[0], ApiContentBlock::Document { source } if source.data == "YWJj"));
 }

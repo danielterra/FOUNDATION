@@ -155,6 +155,19 @@ impl FocusState {
             })
     }
 
+    pub(crate) fn has_quarantine(&self) -> bool {
+        !self.quarantined_messages.is_empty()
+    }
+
+    // Bind a reconstructed projection to the exact safety state and clear
+    // epoch. A cached projection must not survive a change to either.
+    pub(crate) fn verified_summary_id(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let bytes = serde_json::to_vec(&(self.history_through_tx, &self.quarantined_messages))
+            .expect("Serialize quarantine identifiers");
+        format!("synthetic:summary_verified_{}", hex::encode(Sha256::digest(bytes)))
+    }
+
     pub(crate) fn is_quarantined(&self, message: &str) -> bool {
         self.quarantined_messages.contains(message)
     }
@@ -280,9 +293,14 @@ pub fn select_history<'a>(
     // The loader already enforces conversation ownership and the clear epoch.
     // Topic labels are metadata, never an ACL. Preserve order and message identity.
     let _ = ids;
+    let verified_id = state.verified_summary_id();
     history.iter().filter(|m| {
         !state.is_quarantined(&m.iri)
-            && (!m.iri.starts_with("synthetic:summary_") || state.quarantined_messages.is_empty())
+            && if m.iri.starts_with("synthetic:summary_verified_") {
+                state.has_quarantine() && m.iri == verified_id
+            } else {
+                !m.iri.starts_with("synthetic:summary_") || !state.has_quarantine()
+            }
     }).collect()
 }
 
@@ -378,6 +396,15 @@ fn project_focus(
     state.last_focus = normalize_ids(&state.last_focus);
     state.objectives = canonical;
     Ok((state, unresolved))
+}
+
+// A missing focus record has no legacy links to quarantine. If a record exists,
+// use the canonical projection, including newly detected invalid links.
+pub(crate) fn load_history_safety(conn: &Connection, conversation: &str) -> Result<FocusState, String> {
+    if stored_focus(conn, conversation)?.is_none() {
+        return Ok(FocusState::default());
+    }
+    load(conn, conversation)
 }
 
 pub fn load(conn: &Connection, conversation: &str) -> Result<FocusState, String> {
@@ -1425,5 +1452,33 @@ mod owner_tests {
             .contains("Horta comunitária"));
         let answer = state.context_index(&[], &updated);
         assert!(answer.contains("Plantar ervas") && !answer.contains("Horta comunitária"));
+    }
+}
+
+#[cfg(test)]
+mod verified_summary_tests {
+    use super::*;
+    use crate::commands::chat_storage::{AIConversationMessage, ContentBlock};
+
+    #[test]
+    fn cached_summary_requires_same_quarantine_and_epoch() {
+        let mut state = FocusState::default();
+        state.quarantined_messages.insert("test:bad".into());
+        let summary = AIConversationMessage {
+            iri: state.verified_summary_id(), role: "user".into(),
+            content: vec![ContentBlock::Text { text: "safe".into() }],
+            timestamp: 0, token_count: None, model: None, stop_reason: None,
+            input_tokens: None, output_tokens: None, tool_result_refs: Vec::new(),
+        };
+        let history = [summary];
+        assert_eq!(select_history(&history, &state, &[]).len(), 1);
+        state.quarantined_messages.insert("test:later".into());
+        assert!(select_history(&history, &state, &[]).is_empty());
+        state.quarantined_messages.remove("test:later");
+        state.history_through_tx = 1;
+        assert!(select_history(&history, &state, &[]).is_empty());
+        state.history_through_tx = 0;
+        state.quarantined_messages.clear();
+        assert!(select_history(&history, &state, &[]).is_empty());
     }
 }

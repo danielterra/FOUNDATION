@@ -1755,6 +1755,134 @@ pub async fn load_conversation_history(
     load_conversation_history_impl(executor, conversation_id, max_tokens, false).await
 }
 
+fn summary_cutoff(
+    conn: &Connection,
+    conversation: &str,
+    window: &super::chat::history_reset::Window,
+) -> Result<Option<(String, String)>, String> {
+    let Some(id) = crate::owl::get_iri_property(conn, conversation, "foundation:summaryUpToMessage")
+        .map_err(|e| e.to_string())? else { return Ok(None) };
+    if !window.visible(&id) || crate::owl::get_iri_property(conn, &id, "foundation:partOfConversation")
+        .map_err(|e| e.to_string())?.as_deref() != Some(conversation)
+        || !crate::owl::is_instance_of(conn, &id, "foundation:AIConversationMessage")
+    {
+        return Ok(None);
+    }
+    Ok(crate::owl::get_literal_property(conn, &id, "foundation:sentAt")
+        .map_err(|e| e.to_string())?
+        .filter(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok())
+        .map(|sent| (id, sent)))
+}
+
+// Read a narrow projection. In particular, never load document bytes, tool
+// results or reasoning to recover the text and file identities.
+fn summary_fields(
+    conn: &Connection, subjects: &[String], predicates: &[&str],
+) -> Result<std::collections::HashMap<String, Vec<Triple>>, String> {
+    let mut fields = std::collections::HashMap::<String, Vec<Triple>>::new();
+    for chunk in subjects.chunks(128) {
+        for (id, predicate, object) in crate::owl::get_predicates_for_subjects(conn, chunk, predicates)
+            .map_err(|e| e.to_string())?
+        {
+            fields.entry(id.clone()).or_default().push(Triple::new(&id, &predicate, object));
+        }
+    }
+    Ok(fields)
+}
+
+// A persisted summary has no per-message provenance. Reconstruct only from
+// visible originals. File references have a separate budget so a long recent
+// exchange cannot displace an older attachment. Never truncate an IRI.
+// @ac foundation:AcceptanceCriterion_1798639932216
+// @ac foundation:AcceptanceCriterion_1798639932232
+fn verified_compacted_history(
+    conn: &Connection,
+    conversation: &str,
+    cutoff: &str,
+    window: &super::chat::history_reset::Window,
+    safety: &super::chat::focus::FocusState,
+) -> Result<AIConversationMessage, String> {
+    let mut ids = crate::core_ontology::chat::find_compaction_messages(conn, conversation, None)
+        .map_err(|e| e.to_string())?;
+    let start = ids.iter().position(|id| id == cutoff)
+        .ok_or("The summary cutoff is outside the current conversation window")?;
+    ids.drain(..start);
+    ids.retain(|id| window.visible(id) && !safety.is_quarantined(id));
+    let mut lines = Vec::new();
+    let mut files = Vec::new();
+    let mut seen_files = std::collections::HashSet::new();
+    // Keep the previous summary below the 4096 byte input budget at 8k.
+    let (mut text_left, mut file_left) = (1500usize, 1500usize);
+    for batch in ids.chunks(64) {
+        if text_left < 16 && (files.len() == 16 || file_left < 16) { break; }
+        let messages = summary_fields(conn, batch, &["foundation:role", "foundation:hasContentBlock"])?;
+        let blocks: Vec<_> = messages.values()
+            .flat_map(|t| triple_iris(t, "foundation:hasContentBlock")).collect();
+        let predicates = if text_left >= 16 {
+            &["rdf:type", "foundation:blockIndex", "anthropic:text", "foundation:fileRef", "foundation:attachedFileName"][..]
+        } else {
+            &["rdf:type", "foundation:blockIndex", "foundation:fileRef", "foundation:attachedFileName"][..]
+        };
+        let fields = summary_fields(conn, &blocks, predicates)?;
+        for id in batch {
+            let Some(t) = messages.get(id) else { continue };
+            let Some(role) = triple_str(t, "foundation:role") else { continue };
+            if role != "user" && role != "assistant" { continue; }
+            let mut parts = triple_iris(t, "foundation:hasContentBlock");
+            parts.sort_by_key(|b| fields.get(b).and_then(|f| triple_int(f, "foundation:blockIndex")).unwrap_or(0));
+            for block in parts.into_iter().rev() {
+                let Some(f) = fields.get(&block) else { continue };
+                match triple_iri(f, "rdf:type") {
+                    Some("anthropic:TextBlock") if text_left >= 16 => {
+                        if let Some(mut value) = triple_str(f, "anthropic:text") {
+                            let prefix = format!("[{role}] ");
+                            let bytes = (text_left - prefix.len() - 1).min(750);
+                            value.truncate(value.floor_char_boundary(bytes));
+                            if !value.is_empty() {
+                                text_left -= prefix.len() + value.len() + 1;
+                                lines.push(format!("{prefix}{value}"));
+                            }
+                        }
+                    }
+                    Some("foundation:FileRefBlock") if files.len() < 16 => {
+                        let Some(iri) = triple_iri(f, "foundation:fileRef") else { continue };
+                        if iri.is_empty() || iri.len() + 16 > file_left || !seen_files.insert(iri.to_owned()) {
+                            continue;
+                        }
+                        let mut name = triple_str(f, "foundation:attachedFileName").unwrap_or_default();
+                        name.truncate(name.floor_char_boundary(96.min(file_left - iri.len() - 16)));
+                        file_left -= iri.len() + name.len() + 16;
+                        files.push(ContentBlock::FileRef {
+                            file_iri: iri.to_owned(), file_name: name, token_estimate: 0, ai_summary: None,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    lines.reverse();
+    let mut content = vec![ContentBlock::Text {
+        text: format!("[Resumo do contexto anterior]\n{}", lines.join("\n")),
+    }];
+    content.extend(files.into_iter().rev());
+    let mut message = AIConversationMessage {
+        iri: safety.verified_summary_id(), role: "user".into(), content,
+        timestamp: 0, token_count: None, model: None, stop_reason: None,
+        input_tokens: None, output_tokens: None, tool_result_refs: Vec::new(),
+    };
+    let api = super::chat::message_to_api_format(&message);
+    if let crate::ai::providers::MessageContent::ContentBlocks(parts) = api.content {
+        if let Ok(bpe) = get_tokenizer() {
+            message.token_count = Some(parts.iter().map(|b| match b {
+                crate::ai::providers::ContentBlock::Text { text } => bpe.encode_with_special_tokens(text).len(),
+                _ => 0,
+            }).sum());
+        }
+    }
+    Ok(message)
+}
+
 /// Load the oldest unsummarized messages in a bounded block. Keep the latest
 /// messages live. Only identifiers and message metadata are scanned outside
 /// the block, and the persisted originals are never changed.
@@ -1769,22 +1897,23 @@ pub async fn load_compaction_block(
         let snapshot = conn.unchecked_transaction().map_err(|error| error.to_string())?;
         let conn = &*snapshot;
         let window = super::chat::history_reset::load_window(conn, &conversation_id)?;
-        let cutoff = crate::owl::get_iri_property(conn, &conversation_id, "foundation:summaryUpToMessage")
-            .map_err(|e| e.to_string())?
-            .filter(|iri| window.visible(iri))
-            .and_then(|iri| crate::owl::get_literal_property(conn, &iri, "foundation:sentAt").ok().flatten());
-        let has_cutoff = cutoff.is_some();
+        let boundary = summary_cutoff(conn, &conversation_id, &window)?;
+        let cutoff = boundary.as_ref().map(|(_, sent)| sent.as_str());
+        let has_cutoff = boundary.is_some();
         // @ac foundation:AcceptanceCriterion_1798406795248
-        let mut ids = crate::core_ontology::chat::find_compaction_messages(conn, &conversation_id, cutoff.as_deref())
+        let mut ids = crate::core_ontology::chat::find_compaction_messages(conn, &conversation_id, cutoff)
             .map_err(|e| e.to_string())?;
         window.retain(&mut ids);
+        let safety = super::chat::focus::load_history_safety(conn, &conversation_id)?;
+        // Do not let quarantined rows consume the next compaction block.
+        ids.retain(|id| !safety.is_quarantined(id));
         let (summary, selected) = select_compaction_ids(&ids, |chunk| {
             let triples = crate::eavto::query::batch_load_triples_for_subjects(conn, chunk)
                 .map_err(|e| e.to_string())?;
             Ok(chunk.iter().map(|id| {
                 triples.get(id).and_then(|t| triple_str(t, "foundation:role"))
             }).collect())
-        }, BLOCK, LIVE_TAIL, has_cutoff)?;
+        }, BLOCK, LIVE_TAIL, has_cutoff && !safety.has_quarantine())?;
         let mut selected_with_summary = selected.clone();
         if let Some(ref id) = summary { selected_with_summary.push(id.clone()); }
         let messages = crate::eavto::query::batch_load_triples_for_subjects(conn, &selected_with_summary)
@@ -1798,9 +1927,18 @@ pub async fn load_compaction_block(
             .filter_map(|tr| tr.object.as_iri().map(str::to_owned))).collect();
         let tool_map = crate::eavto::query::batch_load_triples_for_subjects(conn, &tool_uses)
             .map_err(|e| e.to_string())?;
-        let previous = summary.and_then(|id| messages.get(&id).and_then(|t|
-            triple_iris(t, "foundation:hasContentBlock").iter()
-                .find_map(|b| block_map.get(b).and_then(|t| triple_str(t, "foundation:summaryText")))));
+        let previous = if let Some((id, _)) = boundary.as_ref().filter(|_| safety.has_quarantine()) {
+            let verified = verified_compacted_history(conn, &conversation_id, id, &window, &safety)?;
+            Some(verified.content.iter().filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.clone()),
+                ContentBlock::FileRef { file_iri, .. } => Some(format!("File: {file_iri}")),
+                _ => None,
+            }).collect::<Vec<_>>().join("\n"))
+        } else {
+            summary.and_then(|id| messages.get(&id).and_then(|t|
+                triple_iris(t, "foundation:hasContentBlock").iter()
+                    .find_map(|b| block_map.get(b).and_then(|t| triple_str(t, "foundation:summaryText")))))
+        };
         let mut result = Vec::new();
         for id in selected {
             let triples = messages.get(&id).ok_or_else(|| "Missing compaction message".to_string())?;
@@ -2058,7 +2196,7 @@ async fn load_conversation_history_impl(
 
     let conversation_id = conversation_id.to_string();
     let t_read_start = std::time::Instant::now();
-    let selected = executor.read(move |conn| {
+    let selected = executor.read(move |conn| crate::owl::with_read_snapshot(conn, |conn, _| {
         let t0 = std::time::Instant::now();
         let allow_result_refs = preserve_turns && result_refs_allowed(conn);
 
@@ -2066,22 +2204,23 @@ async fn load_conversation_history_impl(
         // The compaction message itself is included because its sentAt > summaryUpToMessage.sentAt.
         // This avoids batch-loading thousands of already-summarized messages.
         let window = super::chat::history_reset::load_window(conn, &conversation_id)?;
-        let since_rfc = crate::owl::get_iri_property(conn, &conversation_id, "foundation:summaryUpToMessage")
-            .ok()
-            .flatten()
-            .filter(|iri| window.visible(iri))
-            .and_then(|iri| crate::owl::get_literal_property(conn, &iri, "foundation:sentAt").ok().flatten());
+        let safety = super::chat::focus::load_history_safety(conn, &conversation_id)?;
+        let boundary = summary_cutoff(conn, &conversation_id, &window)?;
+        let since_rfc = boundary.as_ref().map(|(_, sent)| sent.as_str());
 
-        let mut iris_desc = match since_rfc.as_deref() {
+        let mut iris_desc = match since_rfc {
             Some(since) => crate::core_ontology::chat::find_messages_by_conversation_since(conn, &conversation_id, since)
                 .map_err(|e| format!("Failed to query messages since cutoff: {}", e))?,
             None => crate::core_ontology::chat::find_messages_by_conversation(conn, &conversation_id, usize::MAX, 0)
                 .map_err(|e| format!("Failed to query messages: {}", e))?,
         };
         window.retain(&mut iris_desc);
+        if safety.has_quarantine() {
+            iris_desc.retain(|id| !safety.is_quarantined(id));
+        }
         let t1 = std::time::Instant::now();
 
-        if iris_desc.is_empty() {
+        if iris_desc.is_empty() && !(boundary.is_some() && safety.has_quarantine()) {
             return Ok::<(Vec<AIConversationMessage>, usize), String>((Vec::new(), 0));
         }
 
@@ -2133,57 +2272,50 @@ async fn load_conversation_history_impl(
                 .as_deref() == Some("compaction")
         });
 
-        if let Some(compaction_iri) = last_compaction_iri {
-            let compaction_ts = msg_triples_map.get(compaction_iri.as_str())
-                .and_then(|t| t.iter()
-                    .find(|tr| tr.predicate == "foundation:sentAt")
+        // A verified boundary is sufficient even when the summary row itself
+        // was quarantined. Never use that row to reconstruct previous text.
+        if let Some((cutoff, since)) = boundary.as_ref().filter(|_| safety.has_quarantine() || last_compaction_iri.is_some()) {
+            let compaction_iri = last_compaction_iri.map(String::as_str).unwrap_or_default();
+            // The query above excludes the cutoff itself. Read its verified
+            // timestamp from since_rfc, not from the result batch. A user
+            // message can arrive before the asynchronous summary is saved.
+            let cutoff_ts = chrono::DateTime::parse_from_rfc3339(since)
+                .map_err(|e| e.to_string())?.timestamp_millis();
+            let summary_msg = if safety.has_quarantine() {
+                verified_compacted_history(conn, &conversation_id, cutoff, &window, &safety)?
+            } else {
+                let summary_text = triple_iris(
+                    msg_triples_map.get(compaction_iri).map(|v| v.as_slice()).unwrap_or_default(),
+                    "foundation:hasContentBlock",
+                ).iter().find_map(|block_iri| {
+                    block_triples_map.get(block_iri)
+                        .and_then(|bt| triple_str(bt, "foundation:summaryText"))
+                }).unwrap_or_default();
+
+                let compaction_ts = msg_triples_map.get(compaction_iri)
+                    .and_then(|t| t.iter().find(|tr| tr.predicate == "foundation:sentAt"))
                     .and_then(|tr| if let Object::DateTime(rfc) = &tr.object {
                         chrono::DateTime::parse_from_rfc3339(rfc).ok().map(|dt| dt.timestamp_millis())
-                    } else { None }))
-                .unwrap_or(0);
-
-            // The compaction message is saved after the user's last message, so filtering by
-            // compaction_ts would exclude that message. Use summaryUpToMessage's sentAt instead —
-            // everything after the last summarized message is "recent".
-            let summary_up_to_iri: Option<String> = crate::owl::get_iri_property(conn, &conversation_id, "foundation:summaryUpToMessage")
-                .ok()
-                .flatten();
-
-            let cutoff_ts = summary_up_to_iri
-                .as_deref()
-                .and_then(|iri| msg_triples_map.get(iri))
-                .and_then(|t| t.iter()
-                    .find(|tr| tr.predicate == "foundation:sentAt")
-                    .and_then(|tr| if let Object::DateTime(rfc) = &tr.object {
-                        chrono::DateTime::parse_from_rfc3339(rfc).ok().map(|dt| dt.timestamp_millis())
-                    } else { None }))
-                .unwrap_or(compaction_ts);
-
-            let summary_text = triple_iris(
-                msg_triples_map.get(compaction_iri.as_str()).map(|v| v.as_slice()).unwrap_or_default(),
-                "foundation:hasContentBlock",
-            ).iter().find_map(|block_iri| {
-                block_triples_map.get(block_iri)
-                    .and_then(|bt| triple_str(bt, "foundation:summaryText"))
-            }).unwrap_or_default();
-
-            let summary_ts = compaction_ts.saturating_sub(1);
-            let summary_msg = AIConversationMessage {
-                tool_result_refs: Vec::new(),
-                iri: format!("synthetic:summary_{}", compaction_ts),
-                role: "user".to_string(),
-                content: vec![ContentBlock::Text {
-                    text: format!("[Resumo do contexto anterior]\n{}", summary_text),
-                }],
-                timestamp: summary_ts,
-                token_count: None,
-                model: None,
-                stop_reason: None,
-                input_tokens: None,
-                output_tokens: None,
+                    } else { None }).unwrap_or(cutoff_ts);
+                let summary_ts = compaction_ts.saturating_sub(1);
+                AIConversationMessage {
+                    tool_result_refs: Vec::new(),
+                    iri: format!("synthetic:summary_{}", compaction_ts),
+                    role: "user".to_string(),
+                    content: vec![ContentBlock::Text {
+                        text: format!("[Resumo do contexto anterior]\n{}", summary_text),
+                    }],
+                    timestamp: summary_ts,
+                    token_count: None,
+                    model: None,
+                    stop_reason: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                }
             };
 
-            // Collect all normal messages that came AFTER the compaction message, within max_tokens.
+            // Collect messages after the verified cutoff, including messages
+            // sent while the compaction was running.
             let recent_iris: Vec<&String> = iris_desc.iter()
                 .filter(|iri| {
                     let role = msg_triples_map.get(*iri)
@@ -2210,7 +2342,8 @@ async fn load_conversation_history_impl(
                 .collect();
             recent_msgs.sort_by_key(|m| m.timestamp);
 
-            let total_tokens = recent_msgs.iter().map(|m| m.token_count.unwrap_or(0)).sum::<usize>();
+            let total_tokens = recent_msgs.iter().map(|m| m.token_count.unwrap_or(0)).sum::<usize>()
+                .saturating_add(summary_msg.token_count.unwrap_or(0));
             let mut result = vec![summary_msg];
             result.extend(recent_msgs);
 
@@ -2249,6 +2382,11 @@ async fn load_conversation_history_impl(
             let iri = &iris_desc[i];
             if msg_triples_map.get(iri).map(|t| t.is_empty()).unwrap_or(true) {
                 failed_count += 1;
+                i += 1;
+                continue;
+            }
+            if msg_triples_map.get(iri)
+                .and_then(|t| triple_str(t, "foundation:role")).as_deref() == Some("compaction") {
                 i += 1;
                 continue;
             }
@@ -2317,7 +2455,7 @@ async fn load_conversation_history_impl(
 
         selected.reverse();
         Ok::<(Vec<AIConversationMessage>, usize), String>((selected, total_tokens))
-    }).await?;
+    })).await?;
 
     let t_read_ms = t_read_start.elapsed().as_millis();
     let (mut selected, total_tokens) = selected;
@@ -3030,5 +3168,136 @@ mod response_duration_tests {
             assert_eq!(response_generation_duration_ms(&triples), None);
             Ok(String::new())
         }).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod quarantine_summary_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reload_recovers_only_visible_authorized_file_after_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let mut conn = crate::owl::initialize_db(&path).unwrap();
+        let iri = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        let lit = |s: &str, p: &str, v: &str| Triple::new(s, p, Object::Literal {
+            value: v.into(), datatype: Some("xsd:string".into()), language: None,
+        });
+        let at = |s: &str, sec: usize| Triple::new(s, "foundation:sentAt",
+            Object::DateTime(format!("2026-01-01T00:00:{sec:02}Z")));
+        let mut rows = vec![
+            iri("foundation:AIConversation", "rdf:type", "owl:Class"),
+            iri("foundation:conversationFocusState", "rdf:type", "owl:DatatypeProperty"),
+            iri("foundation:conversationFocusState", "rdfs:domain", "foundation:AIConversation"),
+            iri("foundation:conversationFocusState", "rdfs:range", "xsd:string"),
+            iri("test:chat", "rdf:type", "foundation:AIConversation"),
+            iri("test:other", "rdf:type", "foundation:AIConversation"),
+            iri("test:chat", "foundation:summaryUpToMessage", "test:cutoff"),
+            lit("test:chat", "foundation:conversationFocusState",
+                r#"{"quarantinedMessages":["test:bad"]}"#),
+            iri("test:summary", "foundation:hasContentBlock", "test:summaryblock"),
+            lit("test:summaryblock", "foundation:summaryText", "TAINTED_SENTINEL"),
+            iri("test:early", "foundation:hasContentBlock", "test:fileblock"),
+            iri("test:cutoff", "foundation:hasContentBlock", "test:unicode"),
+            iri("test:unicode", "rdf:type", "anthropic:TextBlock"),
+            lit("test:unicode", "anthropic:text", &"漢ç".repeat(4096)),
+            iri("test:fileblock", "rdf:type", "foundation:FileRefBlock"),
+            iri("test:fileblock", "foundation:fileRef", "test:allowed-pdf"),
+            lit("test:fileblock", "foundation:attachedFileName", "allowed.pdf"),
+            iri("test:bad", "foundation:hasContentBlock", "test:badblock"),
+            iri("test:badblock", "rdf:type", "foundation:FileRefBlock"),
+            iri("test:badblock", "foundation:fileRef", "test:secret-pdf"),
+            iri("test:othermsg", "foundation:hasContentBlock", "test:otherblock"),
+            iri("test:otherblock", "rdf:type", "foundation:FileRefBlock"),
+            iri("test:otherblock", "foundation:fileRef", "test:other-pdf"),
+            iri("test:new", "foundation:hasContentBlock", "test:newtext"),
+            iri("test:newtext", "rdf:type", "anthropic:TextBlock"),
+            lit("test:newtext", "anthropic:text", "Leia o arquivo anterior"),
+        ];
+        for (id, chat, role, sec) in [
+            ("test:early", "test:chat", "user", 0),
+            ("test:bad", "test:chat", "user", 1),
+            ("test:othermsg", "test:other", "user", 2),
+            ("test:cutoff", "test:chat", "user", 3),
+            ("test:new", "test:chat", "user", 4),
+            ("test:summary", "test:chat", "compaction", 5),
+        ] {
+            rows.extend([
+                iri(id, "rdf:type", "foundation:AIConversationMessage"),
+                iri(id, "foundation:partOfConversation", chat),
+                lit(id, "foundation:role", role), at(id, sec),
+            ]);
+        }
+        // A legitimate file can precede hundreds of newer text messages.
+        for n in 0..260 {
+            let id = format!("test:msg{n:03}");
+            rows.extend([
+                iri(&id, "rdf:type", "foundation:AIConversationMessage"),
+                iri(&id, "foundation:partOfConversation", "test:chat"),
+                lit(&id, "foundation:role", "user"), at(&id, 2),
+            ]);
+        }
+        crate::owl::assert_raw_triples(&mut conn, &rows, "test").unwrap();
+        drop(conn);
+        let conn = crate::owl::initialize_db(&path).unwrap();
+        let safety = super::super::chat::focus::load_history_safety(&conn, "test:chat").unwrap();
+        let executor = DbExecutor::new(conn, path);
+        for _ in 0..2 {
+            let (history, _) = load_conversation_history_preserving_turns(&executor, "test:chat", 8192)
+                .await.unwrap();
+            let mut refs = Vec::new();
+            let mut text = String::new();
+            for message in &history {
+                for block in &message.content {
+                    match block {
+                        ContentBlock::FileRef { file_iri, .. } => refs.push(file_iri.clone()),
+                        ContentBlock::Text { text: value } => text.push_str(value),
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(refs, ["test:allowed-pdf"]);
+            assert!(!text.contains("TAINTED_SENTINEL"));
+            assert!(!text.contains("secret-pdf") && !text.contains("other-pdf"));
+            assert!(text.contains("Leia o arquivo anterior"));
+            // The follow-up arrived before the compaction message was saved.
+            assert!(history.iter().any(|m| m.iri == "test:new"));
+            let selected = super::super::chat::focus::select_history(&history, &safety, &[]);
+            for claude in [true, false] {
+                let request = crate::ai::GenerateRequest {
+                    messages: selected.iter().map(|m| super::super::chat::message_to_api_format(m)).collect(),
+                    system: None, blackboard_context: None, max_tokens: Some(200), temperature: None,
+                    tools: None, supports_web_tools: false, thinking: None, tool_choice: None,
+                };
+                let wire = crate::ai::providers::procedural_fixture_request(request, claude);
+                assert_eq!(wire.matches("test:allowed-pdf").count(), 1);
+                assert!(wire.contains("Leia o arquivo anterior"));
+                assert!(!wire.contains("test:secret-pdf") && !wire.contains("TAINTED_SENTINEL"));
+            }
+        }
+        let (previous, _) = load_compaction_block(&executor, "test:chat").await.unwrap();
+        let previous = previous.unwrap();
+        assert!(previous.contains("test:allowed-pdf"));
+        assert!(previous.contains("漢ç") && previous.len() < 4096);
+        assert!(!previous.contains("TAINTED_SENTINEL") && !previous.contains("secret-pdf"));
+
+        // An unrelated cutoff cannot authorize a summary or hide this chat's
+        // current request. Fall back to its bounded, visible original history.
+        executor.write(|conn| {
+            Individual::clear_property(conn, "test:chat", "foundation:summaryUpToMessage", "test")
+                .map_err(|e| e.to_string())?;
+            crate::owl::assert_raw_triples(conn, &[Triple::new(
+                "test:chat", "foundation:summaryUpToMessage", Object::Iri("test:othermsg".into()),
+            )], "test").map_err(|e| e.to_string())?;
+            Ok(String::new())
+        }).await.unwrap();
+        let (history, _) = load_conversation_history_preserving_turns(&executor, "test:chat", 8192)
+            .await.unwrap();
+        let selected = super::super::chat::focus::select_history(&history, &safety, &[]);
+        let wire = serde_json::to_string(&selected.iter()
+            .map(|m| super::super::chat::message_to_api_format(m).content).collect::<Vec<_>>()).unwrap();
+        assert!(wire.contains("Leia o arquivo anterior"));
+        assert!(!wire.contains("test:other-pdf") && !wire.contains("TAINTED_SENTINEL"));
     }
 }
