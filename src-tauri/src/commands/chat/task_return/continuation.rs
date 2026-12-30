@@ -136,11 +136,20 @@ impl Context {
             if resume {
                 recipients.insert(initial_agent.clone());
             } else {
+                // Only a rejected, demonstrably read-only run can have its
+                // own specialist finish a distinct gap. A failed or rolled
+                // back write is not a read-only run.
+                let read_only = p.status == "foundation:Rejected"
+                    && no_effect
+                    && p.effects.as_ref().is_some_and(|e| {
+                        e.reads > 0 && e.operations.is_empty() && e.targets.is_empty()
+                    });
                 for r in delegation_routing::configured_routes(conn, &p.agent) {
                     if r.agent_iri != p.agent
-                        && r.agent_iri != initial_agent
+                        && (r.agent_iri != initial_agent || read_only)
                         && !state.delegation_origins.iter().any(|(id, o)| {
-                            o == &origin
+                            id != task
+                                && o == &origin
                                 && state.delegation_specialists.get(id) == Some(&r.agent_iri)
                         })
                         && iri(conn, &r.agent_iri, "foundation:hasStatus")?.as_deref()
@@ -234,7 +243,8 @@ impl Job {
         if !effects.targets.iter().all(|id| rechecked(id)) {
             return Err("Check the latest state of every affected entity.".into());
         }
-        if self.context.resume
+        let own_gap = !self.context.resume && agent == self.context.initial_agent;
+        if (self.context.resume || own_gap)
             && !checked.keys().any(|id| {
                 id != &self.task
                     && id != &stage.root
@@ -248,7 +258,13 @@ impl Job {
         {
             return Err("Verify the corrected prerequisite before resuming.".into());
         }
-        Ok(stage.clone())
+        let mut next = stage.clone();
+        if own_gap {
+            // This is the final, narrowly scoped stage, never a correction
+            // followed by another execution of the original assignment.
+            next.original_unexecuted = false;
+        }
+        Ok(next)
     }
     pub(crate) fn human(&self) -> &str {
         &self.context.origin.user_message

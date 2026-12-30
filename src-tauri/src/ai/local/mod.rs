@@ -263,7 +263,7 @@ fn result_reference_text(iri: &str) -> String {
 // @ac foundation:AcceptanceCriterion_1798510945453
 // Require one successful, persisted read with a matching earlier call. Never
 // let a duplicate ID, an error or a write qualify by the size of its payload.
-fn verified_read<'a>(
+pub(crate) fn verified_read<'a>(
     turn: &'a [ChatMessage],
     position: usize,
     tool_use_id: &str,

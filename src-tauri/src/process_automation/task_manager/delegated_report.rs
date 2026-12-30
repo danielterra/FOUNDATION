@@ -8,8 +8,11 @@ use crate::ai::{functions::ToolResult, providers::ToolDefinition, ToolCall};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod reads;
+
 pub(crate) const INSTRUCTIONS: &str = concat!(
     "Use submit_task_report alone to finish. Never write this task's result or status directly. ",
+    "For large sets, request only needed fields in small batches. Follow relevant pages or narrow the projection. Verify each group before proceeding. ",
     "Finish every authorized part you can verify, even if one group is blocked. ",
     "For working fields, definitions alone are insufficient. Check actual values and coverage. ",
     "A sum can omit missing inputs. Compare the source references with the populated measures. ",
@@ -27,7 +30,7 @@ pub(crate) fn definition() -> ToolDefinition {
             "properties":{
                 "status":{"type":"string","enum":["completed","rejected"]},
                 "result":{"type":"string","description":"Verified work and scope covered, including partial work. Use the request language."},
-                "verification":{"type":"string","description":"Actual checks and evidence or attempted alternatives and their observed failure. Include verified references where relevant."},
+                "verification":{"type":"string","description":"Actual checks with verified references, attempted alternatives and observed failures. For a rule conflict, identify the exact requirements that cannot both be met. Never bypass a restriction."},
                 "remaining":{"type":"string","description":"Specific unmet requirement and cause. Empty only if all requested deliverables are verified."},
                 "next_action":{"type":"string","description":"Smallest necessary next action if blocked. Empty on completion."}
             }
@@ -53,6 +56,7 @@ pub(crate) struct Assignment {
     changed_fields: BTreeMap<String, BTreeSet<String>>,
     failed_without_check: bool,
     reviewed: bool,
+    reads: reads::Reads,
 }
 
 impl Assignment {
@@ -65,6 +69,7 @@ impl Assignment {
             changed_fields: Default::default(),
             failed_without_check: false,
             reviewed: false,
+            reads: Default::default(),
         }
     }
 
@@ -92,6 +97,9 @@ impl Assignment {
     }
 
     pub(crate) fn observe(&mut self, name: &str, args: &Value, result: &ToolResult) {
+        if name == "read_property_page" {
+            self.reads.observe(name, args, result);
+        }
         if !result.success {
             self.failed_without_check = true;
             return;
@@ -207,12 +215,18 @@ impl Assignment {
                         .collect::<BTreeSet<_>>();
                     return Err(format!("Read back the created or changed entities by exact IRI before completion: {missing:?}. For individuals request property_iris {fields:?}. Verify actual outputs when requested. Do not recreate them."));
                 }
+                self.reads.review(tools, &status, can_continue)?;
             }
             ReportStatus::Rejected => {
                 if remaining.is_empty() || next.is_empty() {
                     return Err("State the precise unmet requirement and the smallest necessary next action.".into());
                 }
-                if !self.reviewed && can_continue {
+                let review = self.reads.review(tools, &status, can_continue);
+                if review.is_err() {
+                    self.reviewed = true;
+                }
+                let gap = review?;
+                if !self.reviewed && can_continue && gap.is_none() {
                     self.reviewed = true;
                     return Err(crate::ai::functions::specialist_review::review(
                         tools,
@@ -220,6 +234,9 @@ impl Assignment {
                     ));
                 }
                 text.push_str(&format!("\n\n{remaining}\n{next}"));
+                if let Some(note) = gap {
+                    text.push_str(&format!("\n\n{note}"));
+                }
             }
         }
         Ok(TaskReport {

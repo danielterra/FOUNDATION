@@ -474,10 +474,11 @@ async fn step(app: &AppHandle, conv: &str) -> Result<Step, String> {
             job.stop(&ex).await?;
         }
         // The writer may have committed just before cancellation or loss of
-        // its response. Resolve the durable stage before publishing a fallback.
-        if text.is_none() {
+        // its response. A committed stage also takes precedence over
+        // an inconclusive or denied acknowledgment from the coordinator.
+        if text.is_none() || job.context.next_stage.is_some() {
             let item = job.clone();
-            text = ex
+            let committed = ex
                 .read(move |conn| {
                     let state = focus::load(conn, &item.conversation)?;
                     Ok(state
@@ -486,6 +487,7 @@ async fn step(app: &AppHandle, conv: &str) -> Result<Step, String> {
                         .find_map(|(id, s)| s.from_attempt(&item).then(|| item.confirmation(id))))
                 })
                 .await?;
+            text = committed.or(text);
         }
         measuring = Some(started.elapsed().as_millis() as i64);
     }

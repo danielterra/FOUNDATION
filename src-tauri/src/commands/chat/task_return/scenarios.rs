@@ -1116,3 +1116,330 @@ async fn rewrite_obeys_budget_and_logs_only_a_static_failure_category() {
     );
     assert!(load(&ex).await.return_stages.is_empty());
 }
+
+// @bug foundation:Bug_1798643381066
+// @ac foundation:AcceptanceCriterion_1798643381166
+#[tokio::test]
+async fn rejected_dispatch_returns_paired_denial_then_accepts_one_corrected_stage() {
+    let (db, job) = project(FAIL, Some(Default::default()));
+    let (_dir, ex) = executor(db);
+    let model = Model::new(vec![tool("wrong", FIRST), tool("correct", O)]);
+    let text = run(&ex, &job, &model).await.unwrap();
+    let state = load(&ex).await;
+    assert_eq!(state.return_stages.len(), 1);
+    let child = state.return_stages.keys().next().unwrap();
+    assert_eq!(state.delegation_specialists[child], O);
+    assert!(text.contains(child));
+    let history = model.history.lock().unwrap();
+    assert_eq!(history.len(), 2);
+    let messages = &history[1].messages;
+    let MessageContent::ContentBlocks(calls) = &messages[1].content else {
+        panic!()
+    };
+    let MessageContent::ContentBlocks(results) = &messages[2].content else {
+        panic!()
+    };
+    assert!(matches!(&calls[..], [ContentBlock::ToolUse {id, ..}] if id == "wrong"));
+    assert!(
+        matches!(&results[..], [ContentBlock::ToolResult {tool_use_id, content, is_error:Some(true)}]
+        if tool_use_id == "wrong" && content.to_string().contains("destinatários"))
+    );
+}
+
+#[tokio::test]
+async fn repeated_stage_denial_preserves_the_actual_reason_without_claiming_a_dispatch() {
+    let (db, job) = project(FAIL, Some(Default::default()));
+    let (_dir, ex) = executor(db);
+    let model = Model::new(vec![
+        tool("first", FIRST),
+        tool("second", FIRST),
+        reply(
+            "Encaminhei a continuação, já está em execução.",
+            vec![],
+            "stop",
+        ),
+    ]);
+    let text = run(&ex, &job, &model).await.unwrap();
+    assert!(text.contains("especialista não pode") && text.contains("não concluiu"));
+    assert!(!text.contains("Encaminhei") && !text.contains("em execução"));
+    assert!(load(&ex).await.return_stages.is_empty());
+    let history = model.history.lock().unwrap();
+    assert_eq!(history.len(), 2);
+}
+
+// @ac foundation:AcceptanceCriterion_1798643381166
+#[tokio::test]
+async fn denial_for_missing_evidence_can_read_the_exact_target_before_correcting() {
+    let mut effects = evidence::Effects::default();
+    effects.writes = 1;
+    effects.targets.insert("test:objective".into());
+    let (db, job) = project(FAIL, Some(effects));
+    let (_dir, ex) = executor(db);
+    let model = Model::new(vec![
+        tool("too-early", O),
+        read_target("verify", "test:objective"),
+        tool("verified", O),
+    ]);
+    let answer = run(&ex, &job, &model).await.unwrap();
+    assert!(answer.contains("Encaminhei"));
+    assert_eq!(load(&ex).await.return_stages.len(), 1);
+    let history = model.history.lock().unwrap();
+    let MessageContent::ContentBlocks(results) = &history[1].messages[2].content else {
+        panic!()
+    };
+    assert!(
+        matches!(&results[..], [ContentBlock::ToolResult {tool_use_id, content, is_error:Some(true)}]
+        if tool_use_id == "too-early" && content.to_string().contains("leitura"))
+    );
+}
+
+fn read_target(id: &str, iri: &str) -> GenerateResponse {
+    reply(
+        "",
+        vec![call(
+            id,
+            "describe_individual",
+            json!({"iris":[iri],"reason":"Conferir referência"}),
+        )],
+        "tool_calls",
+    )
+}
+
+fn own_route(status: &str, effects: evidence::Effects) -> (Connection, Job) {
+    let (mut db, id, run) = tests::setup(false);
+    add(
+        &mut db,
+        &[
+            link("test:nova", "foundation:hasStatus", ACTIVE),
+            lit("test:user", "foundation:sentAt", "2026-01-01T03:00:00Z"),
+            link("test:routes", "rdf:type", "foundation:SoftwareSetting"),
+            link("test:routes", "foundation:hasStatus", DONE),
+            lit(
+                "test:routes",
+                "foundation:settingKey",
+                "specialistDelegationRoutes:test:nova",
+            ),
+            lit(
+                "test:routes",
+                "foundation:settingValue",
+                r#"[{"agent_iri":"test:widget-designer","capability":"Cobertura","request_starts":[],"required_terms":[]}]"#,
+            ),
+        ],
+    );
+    owl::replace_all_property_literals(
+        &mut db,
+        &id,
+        "foundation:result",
+        &["Sete itens. Falta o período anterior de test:objective."],
+        "test",
+    )
+    .unwrap();
+    if status != DONE {
+        owl::replace_all_property_iris(&mut db, &id, "foundation:hasStatus", &[status], "test")
+            .unwrap();
+    }
+    enqueue_observed(&mut db, C, &id, run, status, Some(effects)).unwrap();
+    let job = next(&db, C).unwrap().unwrap();
+    (db, job)
+}
+
+fn only_reads() -> evidence::Effects {
+    let mut e = evidence::Effects::default();
+    e.reads = 2;
+    e
+}
+
+#[tokio::test]
+async fn own_specialist_can_only_fill_one_verified_distinct_gap_after_a_read_only_rejection() {
+    let (db, job) = own_route(FAIL, only_reads());
+    let (_dir, ex) = executor(db);
+    let continuation = |instruction: &str| {
+        let mut data = input(FIRST);
+        data["instruction"] = json!(instruction);
+        data["expected_result"] = json!("Cobertura exclusiva do período anterior");
+        reply(
+            "",
+            vec![call("continue", "delegate_task", data)],
+            "tool_calls",
+        )
+    };
+    let narrow = "Confira somente o período anterior de test:objective.";
+    for bad in [
+        vec![continuation(narrow)],
+        vec![read_target("other", FIRST), continuation(narrow)],
+        vec![
+            read_target("check", "test:objective"),
+            continuation("Revisar totais da horta. test:objective"),
+        ],
+        vec![
+            read_target("check", "test:objective"),
+            continuation("Confira outro período."),
+        ],
+    ] {
+        let bad_model = Model::new(bad);
+        assert!(run(&ex, &job, &bad_model).await.is_err());
+        assert!(load(&ex).await.return_stages.is_empty());
+    }
+    let model = Model::new(vec![
+        read_target("check", "test:objective"),
+        continuation(narrow),
+    ]);
+    let text = run(&ex, &job, &model).await.unwrap();
+    let state = load(&ex).await;
+    assert_eq!(state.return_stages.len(), 1);
+    let id = state.return_stages.keys().next().unwrap();
+    assert_eq!(state.delegation_specialists[id], FIRST);
+    assert!(text.contains(id));
+    let recovered = reopen(&ex).await;
+    assert!(recovered.request().is_none());
+    assert!(store(&ex, &recovered, &text).await.is_some());
+    complete(
+        &ex,
+        id,
+        "Cobertura conferida em test:objective.",
+        only_reads(),
+    )
+    .await;
+    assert!(reopen(&ex).await.context.next_stage.is_none());
+}
+
+#[test]
+fn original_recipient_stays_closed_without_positive_read_only_proof() {
+    let mut writes = only_reads();
+    writes.writes = 1;
+    writes.targets.insert("test:objective".into());
+    let mut unknown = only_reads();
+    unknown.uncertain = true;
+    let mut attempted = only_reads();
+    attempted.operations.insert("define_property".into());
+    for (status, evidence) in [
+        (DONE, only_reads()),
+        (FAIL, Default::default()),
+        (FAIL, writes),
+        (FAIL, unknown),
+        (FAIL, attempted),
+    ] {
+        let (_, job) = own_route(status, evidence);
+        assert!(!job.context.recipients.contains(FIRST));
+    }
+}
+
+// @bug foundation:Bug_1798643381066
+#[tokio::test]
+async fn mixed_calls_cannot_bypass_the_single_correction_or_act_during_final_diagnosis() {
+    let (db, job) = project(FAIL, Some(Default::default()));
+    let (_dir, ex) = executor(db);
+    let mixed = |id: &str| {
+        reply(
+            "",
+            vec![
+                call(id, "delegate_task", input(O)),
+                call(
+                    &format!("{id}-read"),
+                    "describe_individual",
+                    json!({"iris":["test:objective"],"reason":"Conferir referência"}),
+                ),
+            ],
+            "tool_calls",
+        )
+    };
+    let model = Model::new(vec![mixed("one"), mixed("two"), tool("forbidden", O)]);
+    let message = run(&ex, &job, &model).await.unwrap();
+    assert!(message.contains("separadamente"));
+    let state = load(&ex).await;
+    assert!(state.return_stages.is_empty());
+    assert_eq!(state.delegation_origins.len(), 1);
+    assert_eq!(model.history.lock().unwrap().len(), 2);
+}
+
+// @ac foundation:AcceptanceCriterion_1798643381166
+#[tokio::test]
+async fn own_gap_cannot_swap_original_assignment_and_acceptance() {
+    let (db, job) = own_route(FAIL, only_reads());
+    let (_dir, ex) = executor(db);
+    let mut proposal = input(FIRST);
+    proposal["instruction"] = json!("Total e cobertura test:objective");
+    proposal["expected_result"] = json!("Relate a produção da horta.");
+    let model = Model::new(vec![
+        read_target("check", "test:objective"),
+        reply(
+            "",
+            vec![call("repeat", "delegate_task", proposal)],
+            "tool_calls",
+        ),
+    ]);
+    assert!(run(&ex, &job, &model).await.is_err());
+    assert!(load(&ex).await.return_stages.is_empty());
+}
+
+#[tokio::test]
+async fn unconfirmed_writer_cannot_claim_a_dispatch_without_a_receipt() {
+    let (db, job) = project(FAIL, Some(Default::default()));
+    let (_dir, ex) = executor(db);
+    let mut args = input(O);
+    args["synthetic_marker"] = json!("private");
+    let model = Model::new(vec![
+        reply(
+            "",
+            vec![call("unconfirmed", "delegate_task", args)],
+            "tool_calls",
+        ),
+        reply(
+            "Encaminhei a continuação, já está em execução.",
+            vec![],
+            "stop",
+        ),
+    ]);
+    let text = run(&ex, &job, &model).await.unwrap();
+    assert!(load(&ex).await.return_stages.is_empty());
+    assert!(!text.contains("Encaminhei") && !text.contains("em execução"));
+    assert!(
+        text.contains("antes de repetir")
+            && !text.contains("private")
+            && !text.contains("synthetic_marker")
+    );
+    assert_eq!(model.history.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn mixed_read_needs_a_receipt_even_when_the_model_claims_a_dispatch() {
+    let (db, job) = project(DONE, Some(Default::default()));
+    let (_dir, ex) = executor(db);
+    for (text, ask) in [
+        ("Encaminhei a continuação, já está em execução.", false),
+        (
+            "Encaminhei a continuação, quer incluir o período anterior?",
+            false,
+        ),
+        (
+            "Encaminhei a continuação — quer incluir o período anterior?",
+            false,
+        ),
+        (
+            "Encaminhei a continuação. Quer incluir o período anterior?",
+            true,
+        ),
+    ] {
+        let model = Model::new(vec![
+            reply(
+                "",
+                vec![
+                    call(
+                        "r",
+                        "describe_individual",
+                        json!({"iris":["test:objective"],"reason":"Conferir referência"}),
+                    ),
+                    call("d", "delegate_task", input(O)),
+                ],
+                "tool_calls",
+            ),
+            reply(text, vec![], "stop"),
+        ]);
+        let answer = run(&ex, &job, &model).await.unwrap();
+        assert!(!answer.contains("Encaminhei") && !answer.contains("em execução"));
+        assert!(answer.contains("Não criei outra tarefa"));
+        assert_eq!(answer.contains("Quer incluir o período anterior?"), ask);
+        assert!(load(&ex).await.return_stages.is_empty());
+        assert_eq!(model.history.lock().unwrap().len(), 2);
+    }
+}

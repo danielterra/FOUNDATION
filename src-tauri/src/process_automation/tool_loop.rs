@@ -9,6 +9,8 @@ use crate::ai::{AiProvider, ChatMessage, GenerateOnce, GenerateRequest, Generate
 use crate::owl::DbExecutor;
 use tauri::Emitter;
 
+mod working_set;
+
 type Result<T> = std::result::Result<T, String>;
 
 pub(crate) async fn dispatch_sync_db_tool<R, W>(
@@ -291,8 +293,14 @@ pub(crate) async fn run_with_generator(
             ((compaction_budget(&config) as f32 * config.compaction_threshold) as usize)
                 .saturating_add(config.max_tokens as usize)
         } else { config.context_window as usize };
+        if let Some(assignment) = &mut config.assignment {
+            working_set::prepare(assignment, &mut request.messages, &config.tools);
+        }
         config.procedure.apply(&mut request, watermark);
         crate::ai::context_budget::admit(provider, &mut request, budget, false)?;
+        if let Some(assignment) = &mut config.assignment {
+            working_set::observe_admitted(assignment, &request.messages);
+        }
         let response = call_with_empty_retry(generator, request, iteration, &config).await?;
         if let Some((before, after)) = take_compaction_usage(
             &mut pending_compaction_before,
