@@ -6,6 +6,11 @@ use super::{
     MessageContent,
 };
 use crate::commands::log_backend;
+use base64::Engine;
+use serde_json::Value;
+use std::cell::RefCell;
+use std::collections::{hash_map::DefaultHasher, HashMap};
+use std::hash::{Hash, Hasher};
 use std::time::Instant;
 pub(crate) mod profile;
 use profile::Limits;
@@ -82,8 +87,63 @@ fn count_chunks(tokenizer: &tiktoken_rs::CoreBPE, text: &str) -> usize {
 struct Meter<'a> {
     provider: &'a AiProvider,
     stream: bool,
+    pdf_estimates: RefCell<HashMap<(usize, u64), usize>>,
 }
-impl Meter<'_> {
+
+// Replace only native PDF content in a disposable request-body copy. The
+// actual request retains its file_data. Never inspect function arguments or
+// ordinary text for data URIs.
+fn measure_responses_pdfs(body: &mut Value, estimates: &mut HashMap<(usize, u64), usize>) -> usize {
+    fn measure_parts(parts: &mut Value, estimates: &mut HashMap<(usize, u64), usize>) -> usize {
+        let Some(parts) = parts.as_array_mut() else { return 0 };
+        let mut total = 0usize;
+        for part in parts {
+            if part.get("type").and_then(Value::as_str) != Some("input_file") {
+                continue;
+            }
+            let Some(data) = part.get("file_data").and_then(Value::as_str) else { continue };
+            let Some(encoded) = data.strip_prefix("data:application/pdf;base64,") else { continue };
+            let mut hasher = DefaultHasher::new();
+            encoded.hash(&mut hasher);
+            let key = (encoded.len(), hasher.finish());
+            let estimate = if let Some(&estimate) = estimates.get(&key) {
+                estimate
+            } else {
+                let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) else { continue };
+                if !bytes.starts_with(b"%PDF-") {
+                    continue;
+                }
+                let estimate = crate::commands::estimate_native_pdf_tokens(&bytes);
+                estimates.insert(key, estimate);
+                estimate
+            };
+            total = total.saturating_add(estimate);
+            part["file_data"] = Value::String(String::new());
+        }
+        total
+    }
+
+    let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else { return 0 };
+    let mut total = 0usize;
+    for item in input {
+        let field = if item.get("type").and_then(Value::as_str) == Some("function_call_output") {
+            "output"
+        } else if item.get("role").is_some() {
+            "content"
+        } else {
+            continue;
+        };
+        if let Some(parts) = item.get_mut(field) {
+            total = total.saturating_add(measure_parts(parts, estimates));
+        }
+    }
+    total
+}
+impl<'a> Meter<'a> {
+    fn new(provider: &'a AiProvider, stream: bool) -> Self {
+        Self { provider, stream, pdf_estimates: RefCell::default() }
+    }
+
     fn name(&self) -> &'static str {
         match self.provider {
             AiProvider::OpenAIResponses(_) => "responses",
@@ -99,7 +159,7 @@ impl Meter<'_> {
         }
     }
     fn measure(&self, request: &GenerateRequest) -> Result<usize, String> {
-        let body = match self.provider {
+        let mut body = match self.provider {
             AiProvider::OpenAIResponses(p) => p.request_body(request)?,
             AiProvider::Claude(p) if self.stream => p.stream_body(request.clone())?,
             AiProvider::Claude(p) => p.completion_body(request.clone())?,
@@ -126,7 +186,12 @@ impl Meter<'_> {
             Some(bpe) => bpe,
             None => crate::commands::chat_storage::get_tokenizer()?,
         };
-        Ok(count_chunks(tokenizer, &body.to_string()))
+        let pdf_tokens = if matches!(self.provider, AiProvider::OpenAIResponses(_)) {
+            measure_responses_pdfs(&mut body, &mut self.pdf_estimates.borrow_mut())
+        } else {
+            0
+        };
+        Ok(count_chunks(tokenizer, &body.to_string()).saturating_add(pdf_tokens))
     }
 }
 
@@ -251,7 +316,7 @@ fn project(
     optional: bool,
 ) -> Result<Projection, String> {
     let start = Instant::now();
-    let meter = Meter { provider, stream };
+    let meter = Meter::new(provider, stream);
     let configured = budget;
     let (budget, reserve) = budget.for_provider(provider, request.max_tokens.unwrap_or(4096))?;
     let (target, hard) = budget.input(reserve)?;

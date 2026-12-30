@@ -495,14 +495,21 @@ async fn execute_tool(
                         Err(e) => {
                             crate::commands::log_backend(
                                 "warn",
-                                &format!("{name}: page_path '{from_path}' could not be read ({e}); falling back to raw JSON tool result"),
+                                &format!("{name}: could not read the generated media ({e})"),
                             );
-                            String::new()
+                            return (serde_json::json!({
+                                "success": false, "error": "The generated media could not be read."
+                            }).to_string(), true);
                         }
                     }
                 } else {
                     String::new()
                 };
+                if data.is_empty() && media_type == "application/pdf" {
+                    return (serde_json::json!({
+                        "success": false, "error": "The PDF tool returned no document data."
+                    }).to_string(), true);
+                }
                 if !data.is_empty() {
                     if media_type.starts_with("image/") {
                         let blocks = serde_json::json!([

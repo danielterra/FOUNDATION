@@ -293,6 +293,23 @@ fn pdf_fingerprint(conn: &Connection, file_iri: &str, file_path: &str) -> String
         .unwrap_or_else(|| "nofp".to_string())
 }
 
+// @ac foundation:AcceptanceCriterion_1798639932251
+fn retain_pdf_page(doc: &mut lopdf::Document, page: u32) {
+    let to_delete: Vec<u32> = doc.get_pages().into_keys().filter(|n| *n != page).collect();
+    doc.delete_pages(&to_delete);
+    // The extracted page must not carry document-wide attachments, titles
+    // or actions through the trailer. Leave page resources intact for rendering.
+    doc.trailer.remove(b"Info");
+    if let Ok(catalog) = doc.catalog_mut() {
+        for key in ["Metadata", "Names", "Outlines", "OpenAction", "AA", "AF", "AcroForm", "StructTreeRoot"] {
+            catalog.remove(key.as_bytes());
+        }
+    }
+    // Deleted pages can leave their content streams in the serialized object
+    // table. Remove objects no longer reachable from the retained document.
+    doc.prune_objects();
+}
+
 pub fn read_pdf_page(conn: &Connection, args: &Value) -> ToolResult {
     // @story foundation:UserStory_1775358937174
     // @ac foundation:AcceptanceCriterion_1780780300399
@@ -357,8 +374,7 @@ pub fn read_pdf_page(conn: &Connection, args: &Value) -> ToolResult {
         };
     }
 
-    let to_delete: Vec<u32> = pages.into_keys().filter(|n| *n != page).collect();
-    doc.delete_pages(&to_delete);
+    retain_pdf_page(&mut doc, page);
 
     // Inlining the page bytes (base64) in the JSON tool result balloons context for any
     // caller that relays it as text — instead, persist to the OS temp dir (cleared by
@@ -1005,6 +1021,37 @@ mod tests {
     use crate::owl::{Individual, Object};
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn retained_pdf_page_does_not_contain_other_page_streams() {
+        use lopdf::{dictionary, Document, Object, Stream};
+        let mut doc = Document::with_version("1.5");
+        let pages = doc.new_object_id();
+        let first = doc.add_object(Stream::new(dictionary! {}, b"PRIVATE_PAGE_ONE_QA".to_vec()));
+        let second = doc.add_object(Stream::new(dictionary! {}, b"REQUESTED_PAGE_TWO_QA".to_vec()));
+        let first_page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => first
+        });
+        let second_page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => second
+        });
+        doc.objects.insert(pages, Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![first_page.into(), second_page.into()], "Count" => 2
+        }));
+        let metadata = doc.add_object(Stream::new(dictionary! {}, b"PRIVATE_METADATA_QA".to_vec()));
+        let catalog = doc.add_object(dictionary! {
+            "Type" => "Catalog", "Pages" => pages, "Metadata" => metadata
+        });
+        doc.trailer.set("Info", dictionary! {"Title" => Object::string_literal("PRIVATE_TITLE_QA")});
+        doc.trailer.set("Root", catalog);
+        retain_pdf_page(&mut doc, 2);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        assert!(bytes.windows(b"REQUESTED_PAGE_TWO_QA".len()).any(|w| w == b"REQUESTED_PAGE_TWO_QA"));
+        assert!(!bytes.windows(b"PRIVATE_".len()).any(|w| w == b"PRIVATE_"));
+        assert!(!bytes.windows(b"PRIVATE_PAGE_ONE_QA".len()).any(|w| w == b"PRIVATE_PAGE_ONE_QA"));
+        assert_eq!(Document::load_mem(&bytes).unwrap().get_pages().len(), 1);
+    }
 
     fn write_temp_file(lines: &[&str]) -> NamedTempFile {
         let mut f = NamedTempFile::new().expect("create temp file");

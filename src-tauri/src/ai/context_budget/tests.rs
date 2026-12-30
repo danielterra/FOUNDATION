@@ -6,6 +6,80 @@ use crate::ai::{
 };
 use serde_json::json;
 
+#[test]
+fn native_pdf_budget_counts_content_not_encoded_binary() {
+    use base64::Engine;
+    use lopdf::{dictionary, Document, Object, Stream};
+    let mut doc = Document::with_version("1.5");
+    let pages = doc.new_object_id();
+    let font = doc.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"
+    });
+    let contents = doc.add_object(Stream::new(dictionary! {},
+        b"BT /F1 12 Tf 10 10 Td (MARKER_PAGE_731) Tj ET".to_vec()));
+    let binary: Vec<u8> = (0..200_000).map(|n| ((n * 73 + n / 7) % 256) as u8).collect();
+    let image = doc.add_object(Stream::new(dictionary! {
+        "Type" => "XObject", "Subtype" => "Image", "Width" => 200_000,
+        "Height" => 1, "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8
+    }, binary));
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages, "Contents" => contents,
+        "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font },
+            "XObject" => dictionary! { "Im1" => image } }
+    });
+    doc.objects.insert(pages, Object::Dictionary(dictionary! {
+        "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1
+    }));
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    doc.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    let uri = format!("data:application/pdf;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
+    let file = json!({"type":"input_file","filename":"document.pdf","file_data":uri});
+    let wire = json!({"input":[
+        {"role":"user","content":[file.clone()]},
+        {"type":"function_call_output","call_id":"page-731","output":[file.clone()]},
+        {"type":"function_call","arguments":uri},
+        {"role":"user","content":[{"type":"input_text","text":uri}]}
+    ]});
+    let mut envelope = wire.clone();
+    let mut cache = std::collections::HashMap::new();
+    let count = measure_responses_pdfs(&mut envelope, &mut cache);
+    assert!((4_000..4_100).contains(&count));
+    assert_eq!(cache.len(), 1);
+    assert_eq!(envelope["input"][0]["content"][0]["file_data"], "");
+    assert_eq!(envelope["input"][1]["output"][0]["file_data"], "");
+    assert_eq!(envelope["input"][2]["arguments"], wire["input"][2]["arguments"]);
+    assert_eq!(envelope["input"][3], wire["input"][3]);
+    assert_eq!(wire["input"][0]["content"][0], file);
+    assert!(wire.to_string().len() > 200_000);
+    assert!(envelope.to_string().len() > 200_000); // Unrelated text remains fully counted.
+    let mut pdf_only = json!({"input":[{"role":"user","content":[file]}]});
+    assert_eq!(measure_responses_pdfs(&mut pdf_only, &mut cache) * 2, count);
+    assert!(pdf_only.to_string().len() < 1_000);
+}
+
+#[test]
+fn textless_pdf_uses_nonzero_fallback_estimate() {
+    use lopdf::{dictionary, Document, Object, Stream};
+    let mut doc = Document::with_version("1.5");
+    let pages = doc.new_object_id();
+    let contents = doc.add_object(Stream::new(dictionary! {}, b"q Q".to_vec()));
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages, "Contents" => contents,
+        "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()]
+    });
+    doc.objects.insert(pages, Object::Dictionary(dictionary! {
+        "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1
+    }));
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    doc.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    assert!(crate::commands::estimate_native_pdf_tokens(&bytes) >= 2_000);
+}
+
 fn adapters() -> Vec<AiProvider> {
     vec![
         AiProvider::OpenAIResponses(OpenAIResponsesProvider::new(
@@ -126,10 +200,7 @@ fn full_request_and_confirmed_reads_fit_every_adapter_with_replay() {
     for p in adapters() {
         for stream in [true, false] {
             let mut attempt = r.clone();
-            let meter = Meter {
-                provider: &p,
-                stream,
-            };
+            let meter = Meter::new(&p, stream);
             let stats = admit(&p, &mut attempt, budget(6000), stream).unwrap();
             assert_eq!(stats.pages, 2);
             assert!(stats.before > 6000 && stats.after < 5700);

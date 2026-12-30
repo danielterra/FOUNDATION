@@ -1,5 +1,6 @@
 use crate::ai::providers::{ContentBlock, MessageContent, UsageInfo};
 use crate::ai::{GenerateRequest, GenerateResponse, ToolCall};
+use base64::Engine;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -155,13 +156,17 @@ impl OpenAIResponsesProvider {
                                 "arguments":arguments.to_string()
                             })),
                             ContentBlock::ToolResult { tool_use_id, content, is_error: _ } => {
-                                input.push(response_function_call_output(tool_use_id, content))
+                                input.push(response_function_call_output(tool_use_id, content)?)
                             }
                             ContentBlock::Image { source } => input.push(json!({
                                 "role": message.role,
                                 "content": [{"type":"input_image", "image_url":format!("data:{};base64,{}", source.media_type, source.data)}]
                             })),
-                            ContentBlock::Document { .. } | ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {}
+                            ContentBlock::Document { source } => input.push(json!({
+                                "role": message.role,
+                                "content": [response_pdf_file(&source.source_type, &source.media_type, &source.data)?]
+                            })),
+                            ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {}
                         }
                     }
                 }
@@ -452,6 +457,24 @@ impl OpenAIResponsesProvider {
     }
 }
 
+// @ac foundation:AcceptanceCriterion_1798639932243
+// @ac foundation:AcceptanceCriterion_1798639932251
+fn response_pdf_file(source_type: &str, media_type: &str, data: &str) -> Result<Value, String> {
+    if source_type != "base64" || media_type != "application/pdf" {
+        return Err("Unsupported document source for OpenAI Responses; expected a base64 PDF".into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data)
+        .map_err(|_| "Invalid base64 PDF for OpenAI Responses".to_string())?;
+    if !bytes.starts_with(b"%PDF-") {
+        return Err("Invalid PDF document for OpenAI Responses".into());
+    }
+    Ok(json!({
+        "type": "input_file",
+        "filename": "document.pdf",
+        "file_data": format!("data:application/pdf;base64,{data}")
+    }))
+}
+
 /// Preserve arrays as Responses multimodal output only when every entry is a
 /// supported, explicitly typed block. Tool results often contain JSON arrays
 /// as ordinary data (for example, a list of ontology widgets); passing those
@@ -459,10 +482,47 @@ impl OpenAIResponsesProvider {
 // @story foundation:UserStory_1796921202375
 // @ac foundation:AcceptanceCriterion_1796921202503
 // @ac foundation:AcceptanceCriterion_1796921202550
-fn response_tool_output(content: &Value) -> Value {
+fn response_tool_output(content: &Value) -> Result<Value, String> {
     let Value::Array(parts) = content else {
-        return content.clone();
+        return Ok(content.clone());
     };
+
+    // The chat tool bridge stores Claude-style document/image blocks as a
+    // JSON array. Convert these blocks at the provider boundary, not to text.
+    if parts.iter().any(|part| {
+        matches!(part.get("type").and_then(Value::as_str), Some("document" | "image"))
+            && part.get("source").is_some()
+    }) {
+        let mut converted = Vec::with_capacity(parts.len());
+        for part in parts {
+            match part.get("type").and_then(Value::as_str) {
+                Some("document") => {
+                    let source = &part["source"];
+                    converted.push(response_pdf_file(
+                        source["type"].as_str().unwrap_or(""),
+                        source["media_type"].as_str().unwrap_or(""),
+                        source["data"].as_str().unwrap_or(""),
+                    )?);
+                }
+                Some("image") => {
+                    let source = &part["source"];
+                    let media_type = source["media_type"].as_str().unwrap_or("");
+                    let data = source["data"].as_str().unwrap_or("");
+                    if source["type"] != "base64" || !media_type.starts_with("image/") || data.is_empty() {
+                        return Err("Invalid image source in tool output".into());
+                    }
+                    converted.push(json!({"type":"input_image", "image_url":format!("data:{media_type};base64,{data}")}));
+                }
+                Some("text") => {
+                    let text = part["text"].as_str().ok_or("Invalid text block in tool output")?;
+                    converted.push(json!({"type":"input_text", "text":text}));
+                }
+                Some("input_text" | "input_image" | "input_file") => converted.push(part.clone()),
+                _ => return Err("Unsupported content block alongside a document or image in tool output".into()),
+            }
+        }
+        return Ok(Value::Array(converted));
+    }
 
     let is_multimodal_output = !parts.is_empty()
         && parts.iter().all(|part| {
@@ -473,18 +533,18 @@ fn response_tool_output(content: &Value) -> Value {
         });
 
     if is_multimodal_output {
-        content.clone()
+        Ok(content.clone())
     } else {
-        Value::String(content.to_string())
+        Ok(Value::String(content.to_string()))
     }
 }
 
-fn response_function_call_output(call_id: &str, content: &Value) -> Value {
-    json!({
+fn response_function_call_output(call_id: &str, content: &Value) -> Result<Value, String> {
+    Ok(json!({
         "type": "function_call_output",
         "call_id": call_id,
-        "output": response_tool_output(content)
-    })
+        "output": response_tool_output(content)?
+    }))
 }
 
 /// Ensure every function_call serialized into Responses input has exactly an
@@ -525,7 +585,7 @@ fn repair_missing_function_call_outputs(input: &mut Vec<Value>) -> Vec<String> {
     for (index, call_id) in missing.iter().rev() {
         input.insert(
             index + 1,
-            response_function_call_output(call_id, &Value::String(INTERRUPTED_OUTPUT.to_string())),
+            json!({"type":"function_call_output", "call_id":call_id, "output":INTERRUPTED_OUTPUT}),
         );
     }
 
@@ -546,6 +606,94 @@ mod tests {
     };
     use crate::ai::{ChatMessage, GenerateRequest};
     use serde_json::{json, Value};
+
+    #[test]
+    fn records_with_type_names_are_still_json() {
+        let data = json!([{"type":"document","id":42},{"type":"image","id":43}]);
+        assert_eq!(super::response_tool_output(&data).unwrap(), Value::String(data.to_string()));
+    }
+
+    fn synthetic_pdf() -> String {
+        use base64::Engine;
+        use lopdf::{dictionary, Document, Object, Stream};
+        let mut doc = Document::with_version("1.5");
+        let pages = doc.new_object_id();
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding"
+        });
+        let stream = doc.add_object(Stream::new(
+            dictionary! {}, b"BT /F1 12 Tf 10 10 Td (SYNTHETIC_PAGE_2_QA731) Tj ET".to_vec(),
+        ));
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => stream,
+            "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } }
+        });
+        doc.objects.insert(pages, Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1
+        }));
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    fn assert_pdf_marker(file_data: &Value) {
+        use base64::Engine;
+        let encoded = file_data.as_str().unwrap().strip_prefix("data:application/pdf;base64,").unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
+        let doc = lopdf::Document::load_mem(&bytes).unwrap();
+        assert_eq!(doc.get_pages().len(), 1);
+        assert!(doc.extract_text(&[1]).unwrap().contains("SYNTHETIC_PAGE_2_QA731"));
+    }
+
+    #[test]
+    fn direct_pdf_is_a_native_responses_file() {
+        let provider = OpenAIResponsesProvider::new("token".into(), "model".into(), 30);
+        let mut req = request();
+        req.messages = vec![ChatMessage::with_blocks("user", vec![ContentBlock::Document {
+            source: crate::ai::providers::DocumentSource {
+                source_type: "base64".into(), media_type: "application/pdf".into(), data: synthetic_pdf(),
+            },
+        }])];
+        let body = provider.request_body(&req).unwrap();
+        let file = &body["input"][0]["content"][0];
+        assert_eq!(file["type"], "input_file");
+        assert_eq!(file["filename"], "document.pdf");
+        assert_pdf_marker(&file["file_data"]);
+    }
+
+    #[test]
+    fn pdf_tool_result_is_native_and_keeps_call_identity() {
+        let stored = json!([{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":synthetic_pdf()}}]).to_string();
+        // message_to_api_format parses the persisted tool result array.
+        let content: Value = serde_json::from_str(&stored).unwrap();
+        let provider = OpenAIResponsesProvider::new("token".into(), "model".into(), 30);
+        let mut req = request();
+        req.messages = vec![ChatMessage::with_blocks("user", vec![ContentBlock::ToolResult {
+            tool_use_id: "call-page-2".into(), content, is_error: Some(false),
+        }])];
+        let body = provider.request_body(&req).unwrap();
+        let output = &body["input"][0];
+        assert_eq!(output["call_id"], "call-page-2");
+        assert_eq!(output["output"][0]["type"], "input_file");
+        assert_pdf_marker(&output["output"][0]["file_data"]);
+        assert!(output["output"].is_array());
+    }
+
+    #[test]
+    fn malformed_pdf_is_an_explicit_request_error() {
+        let provider = OpenAIResponsesProvider::new("token".into(), "model".into(), 30);
+        let mut req = request();
+        req.messages = vec![ChatMessage::with_blocks("user", vec![ContentBlock::ToolResult {
+            tool_use_id: "call-bad-page".into(),
+            content: json!([{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"not-base64!"}}]),
+            is_error: Some(false),
+        }])];
+        assert!(provider.request_body(&req).is_err());
+    }
 
     #[test]
     fn cached_input_count_distinguishes_missing_zero_and_nonzero() {
@@ -656,7 +804,7 @@ mod tests {
             {"type":"input_text", "text":"Profile photo"},
             {"type":"input_image", "image_url":"data:image/png;base64,aGVsbG8="}
         ]);
-        let output = response_function_call_output("call-read-image", &content);
+        let output = response_function_call_output("call-read-image", &content).unwrap();
 
         assert_eq!(output["type"], "function_call_output");
         assert_eq!(output["output"][1]["type"], "input_image");
@@ -671,7 +819,7 @@ mod tests {
         let tool_result = json!([
             {"entity_iri":"foundation:WhatsAppSession_local","widget_type":"whatsapp_hub"}
         ]);
-        let output = response_function_call_output("call-list-widgets", &tool_result);
+        let output = response_function_call_output("call-list-widgets", &tool_result).unwrap();
 
         assert_eq!(output["type"], "function_call_output");
         assert_eq!(output["call_id"], "call-list-widgets");
@@ -684,7 +832,7 @@ mod tests {
         let value = json!([{"type":"ontology_entity","iri":"foundation:Person_1"}]);
 
         assert_eq!(
-            response_tool_output(&value),
+            response_tool_output(&value).unwrap(),
             Value::String(value.to_string())
         );
     }

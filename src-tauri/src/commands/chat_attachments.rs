@@ -235,6 +235,16 @@ fn estimate_pdf_tokens(raw: &[u8]) -> usize {
     }
 }
 
+// Responses processes both extracted text and a page image. Reuse the
+// attachment fallback per page for the visual part. This is an estimate,
+// never provider usage. Do not charge each encoded byte as ordinary text.
+pub(crate) fn estimate_native_pdf_tokens(raw: &[u8]) -> usize {
+    let pages = lopdf::Document::load_mem(raw).map(|d| d.get_pages().len()).unwrap_or(1);
+    let text = pdf_extract::extract_text_from_mem(raw)
+        .map(|s| super::chat_storage::tokenize_text(&s)).unwrap_or_default();
+    pages.max(1).saturating_mul(PDF_FALLBACK_TOKENS).saturating_add(text)
+}
+
 fn is_csv(mime_type: &str, file_name: &str) -> bool {
     mime_type == "text/csv"
         || mime_type == "application/csv"
