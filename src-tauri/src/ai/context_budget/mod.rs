@@ -12,6 +12,8 @@ use std::cell::RefCell;
 use std::collections::{hash_map::DefaultHasher, HashMap};
 use std::hash::{Hash, Hasher};
 use std::time::Instant;
+mod generation;
+pub(crate) use generation::{Generation, Source};
 pub(crate) mod profile;
 use profile::Limits;
 
@@ -281,7 +283,10 @@ pub(crate) fn admit(
     budget: Budget,
     stream: bool,
 ) -> Result<Report, String> {
-    let check = project(provider, request, budget, stream, false)?;
+    require(project(provider, request, budget, stream, false, 0)?)
+}
+
+fn require(check: Projection) -> Result<Report, String> {
     if let Some(reason) = check.blocked {
         return Err(format!("A entrada estimada com margem excede a capacidade configurada ({reason}). O histórico está preservado. Revise os limites ou retome a leitura em etapas, sem repetir operações já confirmadas."));
     }
@@ -298,7 +303,7 @@ pub(crate) fn admit_optional(
     budget: Budget,
     stream: bool,
 ) -> Result<Option<Report>, String> {
-    let check = project(provider, candidate, budget, stream, true)?;
+    let check = project(provider, candidate, budget, stream, true, 0)?;
     Ok(check.fits.then_some(check.report))
 }
 
@@ -314,6 +319,7 @@ fn project(
     budget: Budget,
     stream: bool,
     optional: bool,
+    locked: usize,
 ) -> Result<Projection, String> {
     let start = Instant::now();
     let meter = Meter::new(provider, stream);
@@ -334,7 +340,7 @@ fn project(
         after: before,
         ..Default::default()
     };
-    if report.after > soft {
+    if locked == 0 && report.after > soft {
         if request.blackboard_context.is_some() {
             request.blackboard_context = None;
             report.optional_removed = true;
@@ -382,7 +388,7 @@ fn project(
     if report.after > threshold && can_page {
         let current = request.messages.iter().rposition(is_request).unwrap_or(0);
         while report.after > threshold
-            && super::local::project_largest_read(&mut request.messages[current..]).is_some()
+            && super::local::project_unsent_read(&mut request.messages[current..], locked.saturating_sub(current)).is_some()
         {
             report.pages += 1;
             report.after = meter.measure(request)?;

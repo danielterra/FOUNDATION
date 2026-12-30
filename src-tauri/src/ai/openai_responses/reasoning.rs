@@ -1,7 +1,7 @@
 //! Ephemeral Responses wire items. Never put them in a message, usage record or log.
 use crate::ai::ToolCall;
 use serde_json::{json, Value};
-use std::{collections::VecDeque, sync::Mutex};
+use std::sync::{atomic::{AtomicBool, Ordering}, Mutex};
 
 // @ac foundation:AcceptanceCriterion_1798645833213
 const MAX_ITEMS: usize = 32;
@@ -15,7 +15,20 @@ struct Item {
 }
 
 #[derive(Default)]
-pub(super) struct ReasoningReplay(Mutex<VecDeque<Item>>);
+pub(super) struct ReasoningReplay {
+    items: Mutex<Vec<Item>>,
+    in_loop: AtomicBool,
+}
+
+// A model can answer with text before its required report. Keep the
+// opaque items only for this loop, including reminder and empty retries.
+pub(crate) struct LoopScope<'a>(&'a ReasoningReplay);
+impl Drop for LoopScope<'_> {
+    fn drop(&mut self) {
+        self.0.clear();
+        self.0.in_loop.store(false, Ordering::Release);
+    }
+}
 
 fn identifier(value: &Value) -> Option<&str> {
     value
@@ -24,11 +37,22 @@ fn identifier(value: &Value) -> Option<&str> {
 }
 
 impl ReasoningReplay {
+    pub(super) fn enter(&self) -> LoopScope<'_> {
+        self.clear();
+        self.in_loop.store(true, Ordering::Release);
+        LoopScope(self)
+    }
+    pub(super) fn clear(&self) {
+        if let Ok(mut saved) = self.items.lock() {
+            saved.clear();
+        }
+    }
+
     // Both generate paths consume the same final SSE event. Never use provisional items.
     pub(super) fn capture(&self, completed: &Value, calls: &[ToolCall]) {
-        let Ok(mut saved) = self.0.lock() else { return };
+        let Ok(mut saved) = self.items.lock() else { return };
         if calls.is_empty() {
-            saved.clear();
+            if !self.in_loop.load(Ordering::Acquire) { saved.clear(); }
             return;
         }
         if completed.get("status").is_some_and(|s| s != "completed") {
@@ -74,13 +98,14 @@ impl ReasoningReplay {
                 {
                     continue;
                 }
-                while saved.len() >= MAX_ITEMS
+                if saved.len() >= MAX_ITEMS
                     || saved.iter().map(|i| i.encrypted.len()).sum::<usize>() + encrypted.len()
                         > MAX_BYTES
                 {
-                    saved.pop_front();
+                    // Never evict an item already included in this generation.
+                    continue;
                 }
-                saved.push_back(Item {
+                saved.push(Item {
                     id: id.into(),
                     encrypted: encrypted.into(),
                     call_id: call_id.into(),
@@ -91,15 +116,11 @@ impl ReasoningReplay {
     }
 
     // Budgeting and compatibility retries may build the same request repeatedly.
-    pub(super) fn inject(&self, input: &mut Vec<Value>) {
-        let Ok(saved) = self.0.lock() else { return };
+    pub(super) fn inject(&self, input: &mut Vec<Value>, start: usize) {
+        let Ok(saved) = self.items.lock() else { return };
         if saved.is_empty() {
             return;
         }
-        let start = input
-            .iter()
-            .rposition(|v| v["role"] == "user")
-            .map_or(0, |i| i + 1);
         let mut insertions = Vec::new();
         for item in saved.iter() {
             let mut matching = input

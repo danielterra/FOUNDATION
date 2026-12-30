@@ -461,3 +461,139 @@ async fn durable_result_reloads_and_pages_without_replaying_effects() {
     assert_eq!(source, reconstructed);
     assert!(pages > 1);
 }
+
+// @ac foundation:AcceptanceCriterion_1798665136834
+#[test]
+fn successive_requests_never_rewrite_a_sent_read() {
+    let p = adapters().remove(0);
+    let AiProvider::OpenAIResponses(api) = &p else { unreachable!() };
+    for stream in [false, true] {
+        let mut r = request();
+        pair(&mut r, 1, "search", &" evidence".repeat(3100), false);
+        let mut first = r.clone();
+        let mut generation = Generation::default();
+        let source = Source::capture(&first.messages, &[]);
+        assert_eq!(generation.resume(&p, &source, &mut first), 0);
+        generation.admit(&p, &mut first, budget(6000), stream, source, r.messages.len(), None).unwrap();
+        let wire = api.request_body(&first).unwrap();
+        assert!(view(&first).contains(" evidence"));
+        pair(&mut r, 2, "describe_individual", &" delta".repeat(2700), false);
+        let mut next = r.clone();
+        let source = Source::capture(&next.messages, &[]);
+        assert_eq!(generation.resume(&p, &source, &mut next), 3);
+        generation.admit(&p, &mut next, budget(6000), stream, source, r.messages.len(), None).unwrap();
+        let sent = api.request_body(&next).unwrap();
+        assert!(sent["input"].as_array().unwrap().starts_with(wire["input"].as_array().unwrap()));
+        assert!(view(&next).contains("ToolResultBlock_123_2"));
+        assert!(view(&r).contains(" delta"));
+    }
+}
+// @ac foundation:AcceptanceCriterion_1798665136851
+#[test]
+fn edited_sources_and_changed_policy_never_reuse_frozen_facts() {
+    let p = adapters().remove(0);
+    for boundary in [
+        "edit",
+        "id",
+        "tools",
+        "system",
+        "compaction",
+        "recall_access",
+    ] {
+        let mut generation = Generation::default();
+        let mut r = request();
+        let source = Source::capture(&r.messages, &["id:a"]);
+        let mut current = r.clone();
+        current.blackboard_context = Some("old fact".into());
+        generation
+            .admit(&p, &mut current, budget(6000), true, source, 1, None)
+            .unwrap();
+        match boundary {
+            "edit" => {
+                r.messages[0] = ChatMessage::text("user", "Verify the records for test:Omega.")
+            }
+            "id" => (),
+            "tools" => r.tools = None,
+            "system" => r.system = Some("Read only.".into()),
+            _ => generation.reset(&p, boundary),
+        }
+        let key = if boundary == "id" { "id:b" } else { "id:a" };
+        let source = Source::capture(&r.messages, &[key]);
+        assert_eq!(generation.resume(&p, &source, &mut r), 0, "{boundary}");
+        assert!(!generation.active());
+        assert!(r.blackboard_context.is_none());
+    }
+}
+
+// @ac foundation:AcceptanceCriterion_1798665136859
+#[test]
+fn only_new_confirmed_reads_can_shrink_after_first_dispatch() {
+    for p in adapters() {
+        let mut generation = Generation::default();
+        let mut original = request();
+        let mut first = original.clone();
+        first.blackboard_context = Some("authorized snapshot".into());
+        let input = Source::capture(&original.messages, &[]);
+        generation
+            .admit(&p, &mut first, budget(6000), true, input, 1, None)
+            .unwrap();
+        pair(&mut original, 1, "search", &" abcdef".repeat(6200), false);
+        let mut second = original.clone();
+        let source = Source::capture(&original.messages, &[]);
+        assert_eq!(generation.resume(&p, &source, &mut second), 1);
+        let accepted = generation
+            .admit(&p, &mut second, budget(6000), true, source, 3, None)
+            .unwrap();
+        assert_eq!(accepted.pages, 1);
+        assert_eq!(second.blackboard_context, first.blackboard_context);
+        assert!(view(&second).contains("ToolResultBlock_123_1"));
+        assert!(view(&original).contains(" abcdef"));
+        pair(
+            &mut original,
+            2,
+            "assert_individual",
+            &" uncertain".repeat(7100),
+            true,
+        );
+        let mut third = original.clone();
+        let source = Source::capture(&original.messages, &[]);
+        assert_eq!(generation.resume(&p, &source, &mut third), 3);
+        assert!(generation
+            .admit(&p, &mut third, budget(6000), true, source, 5, None)
+            .is_err());
+        assert!(view(&third).contains(" uncertain"));
+        third.messages.truncate(3);
+        assert_eq!(view(&third), view(&second));
+    }
+}
+
+#[test]
+fn transient_nudge_and_initial_compaction_preserve_the_next_pair() {
+    let p = adapters().remove(0);
+    let mut run = Generation::default();
+    let mut r = request();
+    r.messages.insert(0, ChatMessage::text("user", " earlier".repeat(6200)));
+    r.messages.insert(1, ChatMessage::text("assistant", "old"));
+    let mut req = r.clone();
+    let source = Source::capture(&r.messages, &[]);
+    let before = req.messages.len();
+    let first = run.admit(&p, &mut req, budget(6000), true, source, before, None).unwrap();
+    assert_eq!(first.turns, 1);
+    let at = r.messages.len();
+    let mut expected = req.messages.len();
+    for step in 0..=1 {
+        if step == 1 {
+            pair(&mut r, 1, "search", "fixture answer", false);
+        }
+        req = r.clone();
+        let source = Source::capture(&r.messages, &[]);
+        req.messages.insert(at, ChatMessage::text("user", "transient nudge"));
+        let before = req.messages.len();
+        assert_eq!(run.resume(&p, &source, &mut req), expected);
+        run.admit(&p, &mut req, budget(6000), true, source, before, None).unwrap();
+        expected = req.messages.len();
+    }
+    assert_eq!(view(&req).matches("transient nudge").count(), 1);
+    assert_eq!(view(&req).matches("call1").count(), 2);
+    assert!(view(&req).contains("fixture answer"));
+}

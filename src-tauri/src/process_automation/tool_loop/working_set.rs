@@ -77,6 +77,7 @@ pub(super) fn prepare(
     job: &mut Assignment,
     messages: &mut [ChatMessage],
     tools: &[ToolDefinition],
+    locked: usize,
 ) {
     if !["describe_individual", "read_property_page"]
         .iter()
@@ -84,7 +85,7 @@ pub(super) fn prepare(
     {
         return;
     }
-    for pos in 0..messages.len() {
+    for pos in locked..messages.len() {
         if messages[pos].tool_result_refs.is_empty() {
             continue;
         }
@@ -357,9 +358,9 @@ mod tests {
         let mut job = Assignment::new("test:job", 1, "test:agent");
         let tools = crate::ai::functions::get_tool_definitions();
         let mut copy = messages.clone();
-        prepare(&mut job, &mut copy, &[]);
+        prepare(&mut job, &mut copy, &[], 0);
         assert_eq!(data(&copy), source);
-        prepare(&mut job, &mut copy, &tools);
+        prepare(&mut job, &mut copy, &tools, 0);
         assert_eq!(data(&copy), compact_projected_rows(&source, REF).unwrap());
         assert_eq!(data(&messages), source);
         for duplicate in [false, true] {
@@ -371,7 +372,7 @@ mod tests {
             } else {
                 invalid[1].tool_result_refs.clear();
             }
-            prepare(&mut job, &mut invalid, &tools);
+            prepare(&mut job, &mut invalid, &tools, 0);
             assert_eq!(data(&invalid), source);
         }
     }

@@ -218,9 +218,15 @@ fn get_or_init_backend() -> Result<Arc<LlamaBackend>, String> {
 // Only committed reads with a unique call, result and persisted reference qualify.
 // Receipts, errors, writes and already paged evidence are indivisible.
 pub(super) fn project_largest_read(turn: &mut [ChatMessage]) -> Option<()> {
+    project_unsent_read(turn, 0)
+}
+
+// Verify call and receipt identity against the whole exchange. Never replace
+// a read that was already sent in this generation.
+pub(super) fn project_unsent_read(turn: &mut [ChatMessage], locked: usize) -> Option<()> {
     let mut positions = Vec::new();
     let mut candidates = Vec::new();
-    for (message_index, message) in turn.iter().enumerate() {
+    for (message_index, message) in turn.iter().enumerate().skip(locked) {
         let MessageContent::ContentBlocks(blocks) = &message.content else { continue; };
         for (block_index, block) in blocks.iter().enumerate() {
             let crate::ai::providers::ContentBlock::ToolResult {

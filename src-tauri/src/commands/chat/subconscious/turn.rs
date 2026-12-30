@@ -403,6 +403,22 @@ pub(in crate::commands::chat) struct TurnMemory {
     snapshot: Option<(String, Snapshot)>,
 }
 impl TurnMemory {
+    // An admitted fact is frozen only while the source and permissions still match.
+    pub(in crate::commands::chat) async fn still_authorized(
+        &self, db: &DbExecutor, agent: &AgentConfig,
+    ) -> bool {
+        let Some((id, snapshot)) = &self.snapshot else { return true };
+        if snapshot.deferred { return true; }
+        let (id, saved) = (id.clone(), snapshot.clone());
+        let actor = agent.agent_iri.clone();
+        let model = agent.model_identifier.clone();
+        let endpoint = agent.base_url.clone();
+        db.read(move |conn| {
+            let Some(text) = message_text(conn, &id) else { return Ok(false) };
+            Ok(saved.valid(conn, &text, &binding(&id, &text, &actor, &model, &endpoint), &actor))
+        }).await.unwrap_or(false)
+    }
+
     // Some(report) means the exact final request has already passed preflight.
     // None leaves the original untouched for normal mandatory admission.
     pub(in crate::commands::chat) async fn apply(

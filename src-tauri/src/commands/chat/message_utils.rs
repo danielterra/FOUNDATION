@@ -727,3 +727,87 @@ fn historical_file_reference_cannot_receive_current_attachment_bytes() {
     assert_eq!(new.len(), 1);
     assert!(matches!(&new[0], ApiContentBlock::Document { source } if source.data == "YWJj"));
 }
+// @ac foundation:AcceptanceCriterion_1798665136834
+#[test]
+fn nova_tool_round_keeps_the_timestamp_and_original_index() {
+    use crate::ai::{
+        context_budget::{Budget, Generation, Source},
+        AiProvider, GenerateRequest,
+    };
+    let provider =
+        AiProvider::OpenAIResponses(crate::ai::openai_responses::OpenAIResponsesProvider::new(
+            String::new(),
+            "fixture".into(),
+            5,
+        ));
+    let mut run = Generation::default();
+    let mut req = GenerateRequest {
+        messages: vec![ChatMessage::text("user", "fixture")],
+        system: Some("fixture".to_string()),
+        tools: None,
+        blackboard_context: None,
+        thinking: None,
+        temperature: None,
+        max_tokens: None,
+        tool_choice: None,
+        supports_web_tools: false,
+    };
+    let original = req.messages.clone();
+    let source = Source::capture(&req.messages, &["a"]);
+    inject_datetime_context(&mut req.messages);
+    crate::ai::objective_context::attach_index(
+        &mut req,
+        &[],
+        "original",
+        "actor",
+        "fixture",
+        &[],
+        None,
+    );
+    run.admit(
+        &provider,
+        &mut req,
+        Budget::default(),
+        true,
+        source,
+        1,
+        None,
+    )
+    .unwrap();
+    let expected = serde_json::to_value(&req.messages[0].content).unwrap();
+    assert!(expected.to_string().contains("Current date/time"));
+    req.messages = original;
+    req.messages.push(ChatMessage::with_blocks(
+        "assistant",
+        vec![ApiContentBlock::ToolUse {
+            id: "c1".into(),
+            name: "search".into(),
+            input: serde_json::json!({}),
+        }],
+    ));
+    req.messages.push(ChatMessage::with_blocks(
+        "user",
+        vec![ApiContentBlock::ToolResult {
+            tool_use_id: "c1".into(),
+            content: serde_json::json!("ok"),
+            is_error: Some(false),
+        }],
+    ));
+    let source = Source::capture(&req.messages, &["a", "b", "c"]);
+    inject_datetime_context(&mut req.messages);
+    crate::ai::objective_context::attach_index(
+        &mut req,
+        &[],
+        "other",
+        "actor",
+        "fixture",
+        &[],
+        None,
+    );
+    assert_eq!(run.resume(&provider, &source, &mut req), 1);
+    assert_eq!(
+        serde_json::to_value(&req.messages[0].content).unwrap(),
+        expected
+    );
+    assert_eq!(req.messages.len(), 3);
+}

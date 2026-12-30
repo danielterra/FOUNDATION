@@ -106,11 +106,14 @@ pub async fn run_conversation_loop(
     let mut cancel_rx = cancel_rx.unwrap_or_else(|| cancellation.begin(conversation_id));
 
     let provider = chat_provider(app, executor, agent_config).await?;
+    let _replay_scope = crate::ai::openai_responses::enter_generation(&provider);
     let (budget, reserve) = agent_config.budget.for_provider(&provider, agent_config.max_output_tokens)?;
     let (input_target, _) = budget.input(reserve)?;
     let mut last_preflight = 0;
 
     let mut memory = super::subconscious::TurnMemory::default();
+    let mut generation = crate::ai::context_budget::Generation::default();
+    let mut generation_epoch = None;
     let mut procedure = None;
     let direct = first_turn_ctx.as_ref().is_some_and(|c| c.routed_delegation.is_some() || c.confirmed_delegation.is_some());
     let mut loop_count = 0;
@@ -118,6 +121,7 @@ pub async fn run_conversation_loop(
     let mut is_first_iteration = true;
     let mut none_stop_retries = 0usize;
     let mut empty_end_nudged = false;
+    let mut nudge_at = None;
     let mut tool_fingerprints: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
 
@@ -331,6 +335,14 @@ pub async fn run_conversation_loop(
                 api_message
             }).collect();
 
+        let source = crate::ai::context_budget::Source::capture(
+            &api_messages, &history.iter().map(|m| m.iri.as_str()).collect::<Vec<_>>(),
+        );
+        if generation_epoch.replace(focus_state.history_through_tx)
+            .is_some_and(|old| old != focus_state.history_through_tx) {
+            termination_reason = "history_changed";
+            break 'main;
+        }
         // File binaries: re-inject on every iteration. On iterations 2+ the history
         // is reloaded from DB (which only stores FileRef, not the binary), so
         // message_to_api_format produces an [Attached file:] placeholder. The function
@@ -354,7 +366,10 @@ pub async fn run_conversation_loop(
         inject_datetime_context(&mut api_messages);
 
         if empty_end_nudged {
-            api_messages.push(crate::ai::ChatMessage {
+            // Keep this synthetic item in its original position if the model
+            // answers the nudge with another tool call.
+            let at = *nudge_at.get_or_insert(api_messages.len());
+            api_messages.insert(at.min(api_messages.len()), crate::ai::ChatMessage {
                 tool_result_refs: Vec::new(),
                 is_context_summary: false,
                 is_context_continuation: true,
@@ -505,11 +520,16 @@ pub async fn run_conversation_loop(
             );
         }
 
+        if generation.active() && !memory.still_authorized(executor, agent_config).await {
+            generation.reset(&provider, "recall_access");
+        }
+        let raw_len = request.messages.len();
+        let locked = generation.resume(&provider, &source, &mut request);
         let mut memory_preflight = None;
         // @ac foundation:AcceptanceCriterion_1798553945480
         // Recover only against the human request actually present in this projection.
         // No lookup on automatic receipts, tool results, or direct dispatch.
-        if human_conversation && !direct && !silent && acceptance.is_none() {
+        if locked == 0 && human_conversation && !direct && !silent && acceptance.is_none() {
             let human = |m: &AIConversationMessage| m.role=="user" && !is_task_receipt(m,&focus_state)
                 && m.content.iter().any(|b| !matches!(b,ContentBlock::ToolResult{..}));
             if let Some(message) = cached_history.iter().rev().find(|m| human(m))
@@ -566,8 +586,7 @@ pub async fn run_conversation_loop(
         let deterministic = routed_delegation.is_some() || acceptance.is_some();
         if !deterministic {
             // The same path handles normal sends, post-tool rounds and recovery.
-            match memory_preflight.map(Ok).unwrap_or_else(||
-                crate::ai::context_budget::admit(&provider, &mut request, budget, true)) {
+            match generation.admit(&provider, &mut request, budget, true, source, raw_len, memory_preflight) {
                 Ok(report) => last_preflight = report.before,
                 Err(error) => {
                     loop_error = Some(error);
@@ -642,6 +661,7 @@ pub async fn run_conversation_loop(
                         e
                     ),
                 );
+                generation.reset(&provider, "thinking_policy");
                 strip_thinking = true;
                 is_first_iteration = false;
                 continue;

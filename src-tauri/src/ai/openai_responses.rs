@@ -112,6 +112,13 @@ impl ResponseStreamAccumulator {
     }
 }
 
+pub(crate) fn enter_generation(provider: &crate::ai::AiProvider) -> Option<reasoning::LoopScope<'_>> {
+    match provider {
+        crate::ai::AiProvider::OpenAIResponses(active) => Some(active.replay.enter()),
+        _ => None,
+    }
+}
+
 impl OpenAIResponsesProvider {
     pub fn new(bearer_token: String, model: String, timeout_secs: u64) -> Self {
         let client = reqwest::Client::builder()
@@ -153,6 +160,10 @@ impl OpenAIResponsesProvider {
         }
     }
 
+    pub(crate) fn reset_generation(&self) {
+        self.replay.clear();
+    }
+
     pub(crate) fn with_effort(mut self, effort: Option<String>) -> Self {
         self.reasoning_effort = effort.filter(|level| {
             crate::ai::openai_effort::options(&self.model).contains(&level.as_str())
@@ -174,7 +185,11 @@ impl OpenAIResponsesProvider {
         }
 
         let mut input = Vec::new();
+        let mut replay_from = 0;
         for message in &request.messages {
+            if crate::ai::objective_context::is_request(message) {
+                replay_from = input.len();
+            }
             match &message.content {
                 MessageContent::Text(text) => {
                     input.push(json!({"role": message.role, "content": text}))
@@ -206,7 +221,7 @@ impl OpenAIResponsesProvider {
         }
 
         // Only a real result authorizes replay. Orphan repair comes afterwards.
-        self.replay.inject(&mut input);
+        self.replay.inject(&mut input, replay_from);
         let repaired_call_ids = repair_missing_function_call_outputs(&mut input);
         for call_id in &repaired_call_ids {
             crate::commands::log_backend(
@@ -871,6 +886,7 @@ mod tests {
             )
         };
 
+        let scope = provider.replay.enter();
         let first = complete(json!([
             opaque("rs_a"),
             opaque("rs_a"),
@@ -947,6 +963,13 @@ mod tests {
         assert_eq!(input[9]["call_id"], "d");
         assert!(!body.to_string().contains("secret"));
         complete(json!([{"type":"message","content":[{"type":"output_text","text":"done"}]}]));
+        let mut reminded = req.clone();
+        let mut reminder = ChatMessage::text("user", "report");
+        reminder.is_context_continuation = true;
+        reminded.messages.push(reminder);
+        let next = provider.request_body(&reminded).unwrap();
+        assert!(next["input"].as_array().unwrap().starts_with(input));
+        drop(scope);
         assert!(!provider
             .request_body(&req)
             .unwrap()

@@ -225,7 +225,9 @@ pub(crate) async fn run_with_generator(
     budget.preference = budget.preference.or(Some(config.context_window as usize));
     config.max_tokens = reserve;
     config.context_window = budget.input(reserve)?.0.min(u32::MAX as usize) as u32;
+    let _replay_scope = crate::ai::openai_responses::enter_generation(provider);
     let mut messages = initial_messages;
+    let mut generation = crate::ai::context_budget::Generation::default();
     let mut last_text = String::new();
     let mut report = None;
     let mut reminded = false;
@@ -293,11 +295,15 @@ pub(crate) async fn run_with_generator(
             ((compaction_budget(&config) as f32 * config.compaction_threshold) as usize)
                 .saturating_add(config.max_tokens as usize)
         } else { config.context_window as usize };
+        let source = crate::ai::context_budget::Source::capture(&messages, &[]);
+        let locked = generation.resume(provider, &source, &mut request);
         if let Some(assignment) = &mut config.assignment {
-            working_set::prepare(assignment, &mut request.messages, &config.tools);
+            working_set::prepare(assignment, &mut request.messages, &config.tools, locked);
         }
-        config.procedure.apply(&mut request, watermark);
-        crate::ai::context_budget::admit(provider, &mut request, budget, false)?;
+        if locked == 0 {
+            config.procedure.apply(&mut request, watermark);
+        }
+        generation.admit(provider, &mut request, budget, false, source, messages.len(), None)?;
         if let Some(assignment) = &mut config.assignment {
             working_set::observe_admitted(assignment, &request.messages);
         }
@@ -355,6 +361,7 @@ pub(crate) async fn run_with_generator(
                         ),
                     );
                     pending_compaction_before = Some(input_tokens);
+                    generation.reset(provider, "compaction");
                     messages = compacted;
                 }
             }
@@ -412,7 +419,9 @@ pub(crate) async fn run_with_generator(
                 && iteration + 1 < config.max_iterations
             {
                 reminded = true;
-                messages.push(ChatMessage::text("user", super::task_manager::delegated_report::INSTRUCTIONS));
+                let mut reminder = ChatMessage::text("user", super::task_manager::delegated_report::INSTRUCTIONS);
+                reminder.is_context_continuation = true;
+                messages.push(reminder);
                 continue;
             }
             if stop_reason.is_empty() && !response.tool_calls.is_empty() {
