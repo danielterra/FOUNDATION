@@ -407,7 +407,7 @@ fn task_report_tool() -> crate::ai::providers::ToolDefinition {
                 "status": {
                     "type": "string",
                     "enum": ["completed", "rejected"],
-                    "description": "Use completed for a deliverable that satisfies the request, including a valid partial report when requested. Use rejected if an essential part cannot be delivered."
+                    "description": "Use completed for a deliverable that satisfies the request, including a valid partial report when requested. Use rejected only for an essential gap with no remaining authorized path."
                 },
                 "result": {
                     "type": "string",
@@ -488,6 +488,43 @@ fn task_context_window(provider: &crate::ai::AiProvider, configured: usize) -> u
     }
 }
 
+// @ac foundation:AcceptanceCriterion_1798643381142
+// @ac foundation:AcceptanceCriterion_1798643381157
+pub(crate) fn execution_instructions(
+    assignee: &str,
+    task: &str,
+    scope: &crate::ai::tool_scope::Scope,
+) -> String {
+    let mut instructions = format!(concat!(
+        "You are the assigned specialist ({0}). Own the requested outcome. ",
+        "Use the relevant authorized tools in this turn. Do not refer your own work back to yourself. ",
+        "A tool being available does not grant permission. Respect read-only requests. ",
+        "Check the actual schema and working patterns. If a lookup or approach fails, identify why ",
+        "and try a materially different authorized path when available. Never repeat an uncertain effect. ",
+        "Verify the deliverable by reading it back. A plan, task status or report is not the requested change. "
+    ), assignee);
+    if scope.allows("define_property") {
+        instructions.push_str(concat!(
+            "For authorized schema work, inspect compatible definitions, reuse or implement them, ",
+            "and check materialized results before declaring a capability missing. "
+        ));
+    }
+    instructions.push_str(concat!(
+        "Reject only if no safe authorized path remains. Report verified work, evidence, ",
+        "alternatives tried or ruled out, the precise blocker and the smallest next action. "
+    ));
+    if scope.allows("replace_property_values") {
+        instructions.push_str(&format!(concat!(
+            "When ready, record foundation:result on {0} via replace_property_values. ",
+            "For terminal inability include foundation:hasStatus = foundation:Rejected ",
+            "in the same isolated operations batch on that task. Never mix the report with domain writes."
+        ), task));
+    } else {
+        instructions.push_str("Present the verified report. The executor collects it in a separate read-only step.");
+    }
+    instructions
+}
+
 async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     let executor = app.state::<DbExecutor>();
 
@@ -551,9 +588,9 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
         .await?
         .parse::<i64>().map_err(|e| e.to_string())?;
 
-    if let Some((parent, agent)) = viewer {
+    if let Some((parent, agent)) = &viewer {
         let purpose = crate::commands::chat::step_intent::delegated(&description);
-        super::task_activity::begin(app, task_iri, parent, &conv_iri, agent, start_tx, purpose);
+        super::task_activity::begin(app, task_iri, parent.clone(), &conv_iri, agent.clone(), start_tx, purpose);
     }
 
     let current_datetime = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -563,19 +600,11 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
         format!("\n\n## Behavior Rules\n{}", ai_behavior_rules)
     };
 
-    let final_step = if agent_config.tool_scope.allows("replace_property_values") {
-        format!(concat!(
-            "When the outcome is ready, call replace_property_values on {} ",
-            "with property_iri foundation:result and values containing the detailed report. ",
-            "If the task could not be completed, record the missing evidence in that report ",
-            "and set the task status to foundation:Rejected.",
-        ), task_iri)
-    } else {
-        "Finish the investigation by presenting a report of verified findings and missing evidence. The executor collects the final report in a separate, read-only step.".to_owned()
-    };
+    let assignee = viewer.as_ref().map(|(_, name)| name.as_str()).unwrap_or(&agent_iri);
+    let instructions = execution_instructions(assignee, task_iri, &agent_config.tool_scope);
     let task_prompt = format!(
-        "currentDateTime: {}\n\nYou are executing the task: **{}**\n\n## Task Description\n{}{}\n\n## Required Final Step\n{}\n\nPreserve the original task instructions.",
-        current_datetime, label, description, behavior_section, final_step
+        "currentDateTime: {}\n\nYou are executing the task: **{}**\n\n## Task Description\n{}{}\n\n## Execution and final report\n{}\n\nPreserve the original task instructions.",
+        current_datetime, label, description, behavior_section, instructions
     );
 
     let initial_messages = vec![ChatMessage {
@@ -662,7 +691,7 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
                         "Finalize the current task using verified observations in this conversation. ",
                         "Call submit_task_report exactly once to record your outcome. ",
                         "Use completed only when the requested deliverable is ready, including a partial report when the request allows one. ",
-                        "Use rejected if an essential part cannot be delivered. ",
+                        "Use rejected only for an essential gap with no remaining authorized path. State the attempts, precise blocker and next action. ",
                         "Write a useful report separating verified findings from missing evidence. ",
                         "Use the original request's language. Only submit the report; take no other action.",
                     )));

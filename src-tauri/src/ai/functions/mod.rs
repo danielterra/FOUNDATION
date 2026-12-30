@@ -15,6 +15,8 @@ mod projection;
 mod text_page;
 pub(crate) use text_page::text_ref;
 mod property;
+#[cfg(test)]
+mod specialist_balance_tests;
 
 pub use definitions::{get_available_tools, get_tool_definitions};
 pub(crate) use definitions::ASSERT_STATUS_EXAMPLE;

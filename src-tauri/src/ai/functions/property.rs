@@ -207,6 +207,12 @@ pub(super) fn define_property_one(conn: &mut Connection, args: &Value) -> ToolRe
         let has_formula = args.get("formula").and_then(|v| v.as_str()).is_some();
         let has_aggregation = args.get("aggregation").and_then(|v| v.as_str()).is_some();
 
+        if (has_formula || has_aggregation) && args.get("query_config").and_then(Value::as_str).is_some() {
+            return Err(crate::owl::OwlError::ValidationError(
+                "query_config cannot share the same property with formula or aggregation. Use a query ObjectProperty and a separate DatatypeProperty for the calculation.".into(),
+            ));
+        }
+
         if has_formula && has_aggregation {
             return Err(crate::owl::OwlError::ValidationError(
                 "A property cannot have both 'formula' and 'aggregation' at the same time. \
@@ -275,11 +281,6 @@ pub(super) fn define_property_one(conn: &mut Connection, args: &Value) -> ToolRe
             if property_type != PropertyType::ObjectProperty {
                 return Err(crate::owl::OwlError::ValidationError(
                     "query_config is only supported on object properties".to_string(),
-                ));
-            }
-            if has_formula || has_aggregation {
-                return Err(crate::owl::OwlError::ValidationError(
-                    "query_config cannot be combined with formula or aggregation".to_string(),
                 ));
             }
             let config = crate::owl::query_property::parse_query_config(query_config_str)

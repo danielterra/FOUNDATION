@@ -203,6 +203,17 @@ pub async fn run_tool_loop(
     app: Option<&tauri::AppHandle>,
     provider: &AiProvider,
     initial_messages: Vec<ChatMessage>,
+    config: ToolLoopConfig,
+) -> Result<ToolLoopOutput> {
+    run_with_generator(executor, app, provider, provider, initial_messages, config).await
+}
+
+pub(crate) async fn run_with_generator(
+    executor: &DbExecutor,
+    app: Option<&tauri::AppHandle>,
+    provider: &AiProvider,
+    generator: &impl GenerateOnce,
+    initial_messages: Vec<ChatMessage>,
     mut config: ToolLoopConfig,
 ) -> Result<ToolLoopOutput> {
     let (mut budget, reserve) = config.budget.for_provider(provider, config.max_tokens)?;
@@ -214,6 +225,12 @@ pub async fn run_tool_loop(
     let mut completion: Option<CompletionResult> = None;
     let mut pending_compaction_before = None;
     let mut search_hint = SearchRecoveryHint::default();
+    // @ac foundation:AcceptanceCriterion_1798643381157
+    // Review a proposed rejection once, before any write. Never replay a tool,
+    // split a report/status batch, or spend the last available turn on review.
+    let mut reviewed = false;
+    let mut review_available = config.task_effects.is_some()
+        && config.tools.iter().any(|t| is_read_only_tool(&t.name) && t.name != "unzip_file");
 
     let conv_label = config
         .persist_to
@@ -268,7 +285,7 @@ pub async fn run_tool_loop(
         } else { config.context_window as usize };
         config.procedure.apply(&mut request, watermark);
         crate::ai::context_budget::admit(provider, &mut request, budget, false)?;
-        let response = call_with_empty_retry(provider, request, iteration, &config).await?;
+        let response = call_with_empty_retry(generator, request, iteration, &config).await?;
         if let Some((before, after)) = take_compaction_usage(
             &mut pending_compaction_before,
             response.usage.as_ref().map(|usage| usage.input_tokens),
@@ -388,6 +405,7 @@ pub async fn run_tool_loop(
             }
         }
 
+        let mut collect_report = false;
         let mut result_blocks: Vec<ContentBlock> = Vec::new();
 
         for tc in &response.tool_calls {
@@ -457,6 +475,40 @@ pub async fn run_tool_loop(
                 "debug",
                 &format!("[tool_loop] iter={} tool={}", iteration, tc.name),
             );
+            // A bare result normally implies success. After a provisional refusal,
+            // route ambiguous reports to the existing typed, read-only finalizer.
+            if reviewed && config.task_effects.as_ref().is_some_and(|o| o.defer_result(&tc.name, &tc.input)) {
+                collect_report = response.tool_calls.len() == 1;
+                result_blocks.push(ContentBlock::ToolResult {
+                    tool_use_id: tc.id.clone(),
+                    content: serde_json::Value::String(
+                        "No report saved. No operation in this batch ran. The executor collects the final outcome separately.".into(),
+                    ),
+                    is_error: Some(true),
+                });
+                continue;
+            }
+            if review_available && (!is_read_only_tool(&tc.name) || tc.name == "unzip_file") {
+                review_available = false;
+                if response.tool_calls.len() == 1
+                    && iteration + 1 < config.max_iterations
+                    && config.task_effects.as_ref().is_some_and(|o| o.needs_review(&tc.name, &tc.input))
+                {
+                    reviewed = true;
+                    result_blocks.push(ContentBlock::ToolResult {
+                        tool_use_id: tc.id.clone(),
+                        content: serde_json::Value::String(concat!(
+                            "No report or status was saved. Review remaining gaps once. ",
+                            "You are the assignee. Check the actual tool contracts and existing patterns. ",
+                            "If already verified, finish for final report collection. Otherwise use a viable authorized alternative and verify it. ",
+                            "Never repeat an effect or bypass a restriction. If none is safe, submit the ",
+                            "rejection with evidence, the precise blocker, partial work and next action."
+                        ).into()),
+                        is_error: Some(true),
+                    });
+                    continue;
+                }
+            }
             let call = FunctionToolCall {
                 name: tc.name.clone(),
                 arguments: tc.input.clone(),
@@ -574,7 +626,7 @@ pub async fn run_tool_loop(
             if hint {
                 if let Some(text) = content.as_str() {
                     content = serde_json::Value::String(format!(
-                        "{text}\nDiscovery hint: If useful, look up a known class with describe_class({{\"iris\":[\"foundation:ClassName\"]}}), or inspect its relationships with class_graph({{\"class_iri\":\"foundation:ClassName\",\"max_depth\":1}}). You may report a limitation and finish when evidence is unavailable."
+                        "{text}\nDiscovery hint: Empty searches do not prove absence. Check a known IRI, schema or relationship with the available read tools. Correct the class, terms or filters and test a different authorized approach. Do not repeat the same search."
                     ));
                 }
             }
@@ -602,6 +654,9 @@ pub async fn run_tool_loop(
                 tool_result_msg.tool_result_refs = refs;
             }
             messages.push(tool_result_msg);
+            if collect_report {
+                break;
+            }
         }
     }
 

@@ -63,6 +63,43 @@ impl Observer {
                     })
             })
     }
+    // @ac foundation:AcceptanceCriterion_1798643381157
+    fn rejection_batch(&self, name: &str, args: &Value) -> bool {
+        self.report_only(name, args)
+            && args["operations"].as_array().is_some_and(|ops| {
+                ops.len() == 2
+                    && ops.iter().any(|op| {
+                        op["property_iri"] == "foundation:result"
+                            && op["values"][0].as_str().is_some_and(|s| !s.trim().is_empty())
+                    })
+                    && ops.iter().any(|op| {
+                        op["property_iri"] == "foundation:hasStatus"
+                            && op["values"] == serde_json::json!(["foundation:Rejected"])
+                    })
+            })
+    }
+
+    pub(crate) fn defer_result(&self, name: &str, args: &Value) -> bool {
+        name == "replace_property_values"
+            && args["operations"].as_array().is_some_and(|ops| {
+                ops.iter().any(|op| {
+                    op["iri"] == self.task && op["property_iri"] == "foundation:result"
+                })
+            })
+            && !self.rejection_batch(name, args)
+    }
+
+    pub(crate) fn needs_review(&self, name: &str, args: &Value) -> bool {
+        // A separate report can precede a rejection. After a failed read
+        // review it before the write. Never hold back a lone status change.
+        self.rejection_batch(name, args)
+            || (self.report_only(name, args)
+                && args["operations"].as_array().is_some_and(|ops| {
+                    ops.len() == 1 && ops[0]["property_iri"] == "foundation:result"
+                })
+                && self.effects.lock().is_ok_and(|e| e.failed_reads > 0))
+    }
+
     pub(crate) fn start(&self, name: &str, args: &Value) {
         if (!is_read_only_tool(name) || name == "unzip_file") && !self.report_only(name, args) {
             if let Ok(mut e) = self.effects.lock() {

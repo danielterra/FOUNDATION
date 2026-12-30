@@ -172,9 +172,14 @@ async fn rejection_corrects_then_verifies_before_one_resumption_no_replay_on_reo
     assert!(run(&ex, &job, &Model::new(vec![tool("replay", FIRST)]))
         .await
         .is_err());
-    let first = run(&ex, &job, &Model::new(vec![tool("correct", O)]))
-        .await
-        .unwrap();
+    let correction_model = Model::new(vec![tool("correct", O)]);
+    let first = run(&ex, &job, &correction_model).await.unwrap();
+    {
+        let requests = correction_model.history.lock().unwrap();
+        let policy = requests[0].system.as_deref().unwrap();
+        assert!(policy.contains("confronte o impedimento"));
+        assert!(policy.contains("nem repita a abordagem"));
+    }
     let state = load(&ex).await;
     assert_eq!(state.return_stages.len(), 1);
     assert_eq!(state.dispatch_attempts, original.dispatch_attempts);
@@ -411,6 +416,28 @@ async fn both_provider_budgets_deliver_the_utf8_excerpt_and_keep_the_tool_pair()
     }
 }
 
+// @ac foundation:AcceptanceCriterion_1798643381157
+#[test]
+fn report_review_never_holds_a_lone_status_or_another_tasks_report() {
+    let o = evidence::Observer::new("test:t");
+    let tool = "replace_property_values";
+    let report = json!({"iri":"test:t","property_iri":"foundation:result","values":["Evidence"]});
+    let status = json!({"iri":"test:t","property_iri":"foundation:hasStatus","values":[FAIL]});
+    let other = json!({"iri":"test:other","property_iri":"foundation:result","values":["Other"]});
+    let rejection = json!({"operations":[report,status]});
+    assert!(o.needs_review(tool, &rejection));
+    assert!(!o.defer_result(tool, &rejection));
+    assert!(o.defer_result(tool, &json!({"operations":[report, other]})));
+    for ops in [json!([status]), json!([other])] {
+        let args = json!({"operations": ops});
+        assert!(!o.needs_review(tool, &args));
+        assert!(!o.defer_result(tool, &args));
+    }
+    let normal = json!({"operations":[report]});
+    assert!(!o.needs_review(tool, &normal));
+    assert!(o.defer_result(tool, &normal));
+}
+
 #[test]
 fn typed_observation_distinguishes_the_task_report_from_other_writes_and_unknown_outcomes() {
     let (mut db, job) = project(FAIL, None);
@@ -451,6 +478,24 @@ fn typed_observation_distinguishes_the_task_report_from_other_writes_and_unknown
         &[link("test:other-exec", "foundation:generatedByTask", t)],
     );
     assert!(evidence::Observer::new(t).finish_run(&db, exec).uncertain());
+}
+
+// @ac foundation:AcceptanceCriterion_1798643381166
+#[tokio::test]
+async fn rejected_with_uncertain_effects_reports_a_specific_next_step_without_another_assignment() {
+    let mut effects = evidence::Effects::default();
+    effects.uncertain = true;
+    let (db, job) = project(FAIL, Some(effects));
+    let (_dir, ex) = executor(db);
+    let model = Model::new(vec![reply(
+        "A alteração não foi confirmada. Confira a referência da horta antes de tentar novamente.",
+        vec![], "stop",
+    )]);
+    let answer = run(&ex, &job, &model).await.unwrap();
+    assert!(answer.contains("não concluiu") && answer.contains("Confira a referência"));
+    assert!(load(&ex).await.return_stages.is_empty());
+    assert!(store(&ex, &job, &answer).await.is_some());
+    assert!(store(&ex, &job, &answer).await.is_none());
 }
 
 #[tokio::test]
