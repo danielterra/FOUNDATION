@@ -26,7 +26,7 @@ fn digest(parts: &[&str]) -> String {
     hex::encode(hash.finalize())
 }
 
-fn text_ref(subject: &str, property: &str, tx: i64, value: &str) -> String {
+pub(crate) fn text_ref(subject: &str, property: &str, tx: i64, value: &str) -> String {
     format!(
         "t1:{tx}:{}",
         digest(&[subject, property, &tx.to_string(), value])

@@ -52,6 +52,11 @@ pub struct FocusState {
     pub task_status: BTreeMap<String, String>,
     #[serde(default)]
     pub task_receipts: BTreeMap<String, (String, String)>,
+    // @ac foundation:AcceptanceCriterion_1798601004089
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) return_stages: BTreeMap<String, super::task_return::Stage>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) receipt_effects: BTreeMap<String, super::task_return::evidence::Effects>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) pending_returns: BTreeMap<String, super::task_return::Pending>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -662,7 +667,12 @@ pub fn record_receipt(
         state.quarantined_messages.insert(message.to_owned());
     }
     if state.pending_returns.get(task).is_some_and(|p| p.run == run) {
-        state.pending_returns.remove(task);
+        // @ac foundation:AcceptanceCriterion_1798601004105
+        // Retain bounded executor evidence under the same attempt key as
+        // the receipt. Never retain prompts, payloads or model reasoning.
+        if let Some(observed) = state.pending_returns.remove(task).and_then(|p| p.effects) {
+            state.receipt_effects.insert(receipt_key(task, run), observed);
+        }
     }
     state.task_receipts.insert(
         receipt_key(task, run),
@@ -833,6 +843,8 @@ mod tests {
             delegation_specialists: BTreeMap::new(),
             task_status: BTreeMap::new(),
             task_receipts: BTreeMap::new(),
+            return_stages: BTreeMap::new(),
+            receipt_effects: BTreeMap::new(),
             pending_returns: BTreeMap::new(),
             quarantined_messages: BTreeSet::new(),
             quarantined_tasks: BTreeSet::new(),

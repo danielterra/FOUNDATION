@@ -23,7 +23,7 @@ use crate::owl::DbExecutor;
 use std::time::Instant;
 use tauri::Emitter;
 
-const MAX_TOOL_LOOPS: usize = 200;
+pub(super) const MAX_TOOL_LOOPS: usize = 200;
 
 /// Context injected only on the first API call of a new user turn.
 /// During recovery loops this is None — history already contains everything.

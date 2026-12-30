@@ -13,6 +13,7 @@ mod file;
 pub(crate) mod individual;
 mod projection;
 mod text_page;
+pub(crate) use text_page::text_ref;
 mod property;
 
 pub use definitions::{get_available_tools, get_tool_definitions};

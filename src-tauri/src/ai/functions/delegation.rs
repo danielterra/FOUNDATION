@@ -3,6 +3,8 @@ pub(crate) mod retry;
 use crate::ai::providers::ToolDefinition;
 use crate::commands::chat::{focus, focus_identity::primary_objective};
 use crate::owl::{get_iri_property, is_instance_of, Connection};
+use crate::commands::chat::task_return::Job as ReturnJob;
+use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -103,6 +105,35 @@ fn transact(
     input: &Value, app: Option<&tauri::AppHandle>, reconcile_only: bool,
     rejected_without_effects: &mut bool,
 ) -> ToolResult {
+    transact_scoped(
+        conn, conversation, Some(assistant_message), user_message, input, app, reconcile_only,
+        rejected_without_effects, None,
+    )
+}
+
+// @story foundation:UserStory_1798410400966
+// @ac foundation:AcceptanceCriterion_1798601004089
+// Only the task-return executor holds this capability. No external tool argument
+// can opt into a continuation, reset the original attempt or supply its origin.
+pub(crate) fn continue_work(
+    conn: &mut Connection, job: &ReturnJob, verified: &BTreeMap<String, i64>, input: &Value,
+    app: Option<&tauri::AppHandle>,
+) -> ToolResult {
+    transact_scoped(
+        conn, &job.conversation, None, job.human(), input, app, false, &mut false, Some((job, verified)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transact_scoped(
+    conn: &mut Connection, conversation: &str, assistant_message: Option<&str>, user_message: &str,
+    input: &Value, app: Option<&tauri::AppHandle>, reconcile_only: bool,
+    rejected_without_effects: &mut bool,
+    continuation: Option<(&ReturnJob, &BTreeMap<String, i64>)>,
+) -> ToolResult {
+    if assistant_message.is_some() == continuation.is_some() {
+        return failure("Missing or ambiguous delegation provenance.");
+    }
     let request: Delegation = match serde_json::from_value(input.clone()) {
         Ok(request) => request,
         Err(error) => return failure(format!("Invalid delegation arguments: {error}")),
@@ -120,7 +151,7 @@ fn transact(
     let outcome = batch::run_atomic_observed(conn, &json!([null]), app, &mut rolled_back, |conn, _| {
         let result = (|| -> Result<Value, String> {
             let mut state = focus::load(conn, conversation)?;
-            for message in [assistant_message, user_message] {
+            for message in assistant_message.into_iter().chain([user_message]) {
                 let owner = get_iri_property(conn, message, "foundation:partOfConversation")
                     .map_err(|error| error.to_string())?;
                 if owner.as_deref() != Some(conversation) {
@@ -138,12 +169,21 @@ fn transact(
             let origin = focus::DelegationOrigin::load(conn, user_message)?;
             // @ac foundation:AcceptanceCriterion_1798552801736
             let window = crate::commands::chat::history_reset::load_window(conn, conversation)?;
-            if !window.visible(user_message) || !window.visible(assistant_message)
-                || state.is_quarantined(user_message) || state.is_quarantined(assistant_message)
+            if !window.visible(user_message) || state.is_quarantined(user_message)
+                || assistant_message.is_some_and(|m| !window.visible(m) || state.is_quarantined(m))
                 || state.is_task_receipt(user_message) {
                 return Err("Delegation origin is no longer available.".into());
             }
             let objective = primary_objective(conn, &state, user_message, request.objective_iri.as_deref())?;
+            let stage = continuation.map(|(job, verified)| {
+                if app.is_some_and(|h| {
+                    tauri::Manager::state::<crate::commands::chat::AiCancellationState>(h)
+                        .is_cancelled(conversation)
+                }) {
+                    return Err("Continuation cancelled.".into());
+                }
+                job.authorize_stage(conn, &agent, objective.as_deref(), verified)
+            }).transpose()?;
             // Identity is conversation + exact request revision + specialist + work.
             // Objective metadata may neither authorize nor duplicate a dispatch.
             let digest = |value: Value| hex::encode(Sha256::digest(value.to_string().as_bytes()));
@@ -197,7 +237,11 @@ fn transact(
                     "properties":properties,
                 }),
             ))?;
-            retry::record_commit(&mut state, conversation, &origin, &task);
+            if let Some(link) = stage {
+                state.return_stages.insert(task.clone(), link);
+            } else {
+                retry::record_commit(&mut state, conversation, &origin, &task);
+            }
             state.delegation_origins.insert(task.clone(), origin);
             state.delegation_specialists.insert(task.clone(), agent.clone());
             let ids: Vec<_> = objective.iter().cloned().collect();
@@ -300,6 +344,15 @@ impl TaskDelegation {
         let mut active = Vec::new();
         let mut labels = std::collections::BTreeMap::new();
         for recipient in recipients {
+            // A corrective assignment cannot bypass the coordinator's
+            // verification by subdelegating straight back to earlier work.
+            if state.return_stages.contains_key(parent)
+                && state.delegation_origins.iter().any(|(id, prior)| {
+                    prior == turn && state.delegation_specialists.get(id) == Some(&recipient)
+                })
+            {
+                continue;
+            }
             if recipient != sender && recipient != coordinator
                 && is_instance_of(conn, &recipient, "foundation:SoftwareAgent")
                 && link(&recipient, "foundation:hasStatus")?.as_deref() == Some(ACTIVE_AGENT)

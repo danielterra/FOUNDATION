@@ -1,0 +1,823 @@
+// @story foundation:UserStory_1798410400966
+// @ac foundation:AcceptanceCriterion_1798601004089
+// @ac foundation:AcceptanceCriterion_1798601004105
+// @ac foundation:AcceptanceCriterion_1798601004112
+use super::*;
+use crate::ai::{
+    functions,
+    providers::{ContentBlock, MessageContent},
+    GenerateOnce, ToolCall, UsageInfo,
+};
+use crate::eavto::{Object, Triple};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Mutex;
+
+const C: &str = "test:conversation";
+const O: &str = "test:ontologist";
+const FIRST: &str = "test:widget-designer";
+const ACTIVE: &str = "foundation:Status_1773183515321";
+const DONE: &str = "foundation:Completed";
+const FAIL: &str = "foundation:Rejected";
+
+fn link(id: &str, p: &str, v: &str) -> Triple {
+    Triple::new(id, p, Object::Iri(v.into()))
+}
+fn lit(id: &str, p: &str, v: &str) -> Triple {
+    Triple::new(
+        id,
+        p,
+        Object::Literal {
+            value: v.into(),
+            datatype: Some("xsd:string".into()),
+            language: None,
+        },
+    )
+}
+fn add(db: &mut Connection, facts: &[Triple]) {
+    owl::assert_raw_triples_with_tx(db, facts, "synthetic").unwrap();
+}
+fn project(status: &str, effects: Option<evidence::Effects>) -> (Connection, Job) {
+    let (mut db, id, run) = tests::setup(false);
+    add(
+        &mut db,
+        &[
+            link("test:nova", "foundation:hasStatus", ACTIVE),
+            link(O, "rdf:type", "foundation:SoftwareAgent"),
+            link(O, "foundation:hasStatus", ACTIVE),
+            lit("test:user", "foundation:sentAt", "2026-01-01T03:00:00Z"),
+            link("test:routes", "rdf:type", "foundation:SoftwareSetting"),
+            link("test:routes", "foundation:hasStatus", DONE),
+            lit(
+                "test:routes",
+                "foundation:settingKey",
+                "specialistDelegationRoutes:test:nova",
+            ),
+            lit(
+                "test:routes",
+                "foundation:settingValue",
+                r#"[{"agent_iri":"test:ontologist","capability":"Modelagem","request_starts":[],"required_terms":[]}]"#,
+            ),
+        ],
+    );
+    if status != DONE {
+        owl::replace_all_property_iris(&mut db, &id, "foundation:hasStatus", &[status], "test")
+            .unwrap();
+    }
+    enqueue_observed(&mut db, C, &id, run, status, effects).unwrap();
+    let job = next(&db, C).unwrap().unwrap();
+    (db, job)
+}
+
+fn call(id: &str, name: &str, args: Value) -> ToolCall {
+    ToolCall {
+        id: id.into(),
+        name: name.into(),
+        input: args,
+    }
+}
+fn reply(content: &str, calls: Vec<ToolCall>, stop: &str) -> GenerateResponse {
+    GenerateResponse {
+        content: content.into(),
+        tool_calls: calls,
+        thinking_blocks: vec![],
+        stop_reason: Some(stop.into()),
+        usage: Some(UsageInfo {
+            input_tokens: 120,
+            output_tokens: 10,
+            cache_read_input_tokens: 70,
+            cache_creation_input_tokens: 0,
+        }),
+        model_used: None,
+    }
+}
+
+struct Model {
+    replies: Mutex<VecDeque<GenerateResponse>>,
+    history: Mutex<Vec<GenerateRequest>>,
+}
+impl Model {
+    fn new(replies: Vec<GenerateResponse>) -> Self {
+        Self {
+            replies: Mutex::new(replies.into()),
+            history: Mutex::new(vec![]),
+        }
+    }
+}
+impl GenerateOnce for Model {
+    async fn generate_once(&self, req: GenerateRequest) -> Result<GenerateResponse, String> {
+        self.history.lock().unwrap().push(req);
+        self.replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or("No more simulated responses.".into())
+    }
+}
+fn input(agent: &str) -> Value {
+    json!({"agent_iri":agent,"objective_iri":null,"instruction":"Conferir a referência ausente da horta.",
+        "expected_result":"Referência verificada","authorization_quote":"Relate a produção da horta.","reason":"Conferir referência"})
+}
+fn tool(id: &str, agent: &str) -> GenerateResponse {
+    reply(
+        "",
+        vec![call(id, "delegate_task", input(agent))],
+        "tool_use",
+    )
+}
+async fn run(ex: &DbExecutor, job: &Job, model: &Model) -> Result<String, String> {
+    decision::coordinate(
+        job,
+        ex,
+        None,
+        model,
+        job.request().ok_or("Not eligible.")?,
+        |_| Ok(()),
+        "test",
+        &mut None,
+    )
+    .await
+}
+async fn load(ex: &DbExecutor) -> focus::FocusState {
+    ex.read(|conn| focus::load(conn, C)).await.unwrap()
+}
+async fn reopen(ex: &DbExecutor) -> Job {
+    ex.read(|db| next(db, C)).await.unwrap().unwrap()
+}
+async fn complete(ex: &DbExecutor, id: &str, report: &str, effects: evidence::Effects) {
+    let task = id.to_string();
+    let text = report.to_owned();
+    ex.write(move |db| {
+        let run = owl::current_snapshot_tx(db)?;
+        add(db, &[lit(&task, "foundation:result", &text)]);
+        owl::replace_all_property_iris(db, &task, "foundation:hasStatus", &[DONE], "test").unwrap();
+        enqueue_observed(db, C, &task, run, DONE, Some(effects))?;
+        Ok(String::new())
+    })
+    .await
+    .unwrap();
+}
+async fn store(ex: &DbExecutor, job: &Job, text: &str) -> Option<String> {
+    chat_storage::publish_task_return(ex, job.clone(), text, None, None, None)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn rejection_corrects_then_verifies_before_one_resumption_no_replay_on_reopen() {
+    let (db, job) = project(FAIL, Some(Default::default()));
+    assert!(job.context.next_stage.is_some(), "{:?}", job.context);
+    let original = focus::load(&db, C).unwrap();
+    let (dir, ex) = executor(db);
+    assert!(run(&ex, &job, &Model::new(vec![tool("replay", FIRST)]))
+        .await
+        .is_err());
+    let first = run(&ex, &job, &Model::new(vec![tool("correct", O)]))
+        .await
+        .unwrap();
+    let state = load(&ex).await;
+    assert_eq!(state.return_stages.len(), 1);
+    assert_eq!(state.dispatch_attempts, original.dispatch_attempts);
+    let correction = state.return_stages.keys().next().unwrap().clone();
+    let corrective_task = correction.clone();
+    ex.write(move |db| {
+        add(db, &[link(O, "foundation:delegates", FIRST)]);
+        let bypass = functions::delegation::TaskDelegation::load(db, &corrective_task, O)?;
+        assert!(bypass.is_none());
+        Ok(String::new())
+    })
+    .await
+    .unwrap();
+    assert!(first.contains(&correction));
+    assert_eq!(
+        state.delegation_origins[&job.task],
+        state.delegation_origins[&correction]
+    );
+    assert_eq!(state.task_origins[&correction], Vec::<String>::new());
+    // Stop after the scheduling transaction, before the assistant receipt.
+    drop(ex);
+    let path = dir.path().join("flow.db");
+    let ex = DbExecutor::new(Connection::open(&path).unwrap(), path);
+    let recovered = reopen(&ex).await;
+    assert!(recovered.request().is_none());
+    assert_eq!(
+        recovered.context.previous.as_deref(),
+        Some(correction.as_str())
+    );
+    let mut duplicate = input(O);
+    duplicate["instruction"] = json!("Variação textual da primeira etapa.");
+    assert!(run(
+        &ex,
+        &job,
+        &Model::new(vec![reply(
+            "",
+            vec![call("new", "delegate_task", duplicate)],
+            "tool_calls"
+        )])
+    )
+    .await
+    .is_err());
+    assert!(store(&ex, &recovered, &first).await.is_some());
+    assert!(store(&ex, &job, &first).await.is_none());
+    complete(
+        &ex,
+        &correction,
+        "Conferi a referência test:objective.",
+        Default::default(),
+    )
+    .await;
+    let middle = reopen(&ex).await;
+    assert!(middle.context.resume);
+    assert!(
+        run(&ex, &middle, &Model::new(vec![tool("premature", FIRST)]))
+            .await
+            .is_err()
+    );
+    let unrelated = reply(
+        "",
+        vec![call(
+            "other",
+            "describe_individual",
+            json!({"iris":["test:widget-designer"],"reason":"Conferir especialista"}),
+        )],
+        "tool_use",
+    );
+    assert!(run(
+        &ex,
+        &middle,
+        &Model::new(vec![unrelated, tool("unrelated", FIRST)])
+    )
+    .await
+    .is_err());
+    let inspect = reply(
+        "",
+        vec![call(
+            "read",
+            "describe_individual",
+            json!({"iris":["test:objective"],"reason":"Conferir referência"}),
+        )],
+        "tool_calls",
+    );
+    let model = Model::new(vec![inspect, tool("resume", FIRST)]);
+    let resumed = run(&ex, &middle, &model).await.unwrap();
+    let state = load(&ex).await;
+    let child = state
+        .return_stages
+        .keys()
+        .find(|id| **id != correction)
+        .unwrap()
+        .clone();
+    assert!(resumed.contains(&child));
+    assert!(store(&ex, &middle, &resumed).await.is_some());
+    complete(
+        &ex,
+        &child,
+        "Sete, sem a última semana.",
+        Default::default(),
+    )
+    .await;
+    let final_job = reopen(&ex).await;
+    assert!(final_job.context.next_stage.is_none());
+    assert!(run(&ex, &final_job, &Model::new(vec![tool("third", O)]))
+        .await
+        .is_err());
+    let answer = run(
+        &ex,
+        &final_job,
+        &Model::new(vec![reply(
+            "Sete, ainda falta a última semana.",
+            vec![],
+            "end_turn",
+        )]),
+    )
+    .await
+    .unwrap();
+    assert!(store(&ex, &final_job, &answer).await.is_some());
+    assert!(store(&ex, &final_job, &answer).await.is_none());
+    let final_state = load(&ex).await;
+    assert_eq!(final_state.task_receipts.len(), 3);
+    assert_eq!(
+        final_state.receipt_effects.keys().collect::<Vec<_>>(),
+        final_state.task_receipts.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(final_state.delegation_origins.len(), 3);
+    assert_eq!(final_state.return_stages.len(), 2);
+    assert!(final_state.pending_returns.is_empty());
+}
+
+#[tokio::test]
+async fn both_provider_budgets_deliver_the_utf8_excerpt_and_keep_the_tool_pair() {
+    use crate::ai::{
+        context_budget::{self, profile::Limits, Budget},
+        providers::{ClaudeProvider, OpenRouterProvider},
+        AiProvider,
+    };
+    for (provider, stop) in [
+        (
+            AiProvider::Claude(ClaudeProvider::with_model(
+                String::new(),
+                "synthetic-claude".into(),
+                1,
+            )),
+            "tool_use",
+        ),
+        (
+            AiProvider::OpenRouter(OpenRouterProvider::with_model(
+                String::new(),
+                "https://example.invalid".into(),
+                "synthetic-chat".into(),
+                vec![],
+                1,
+            )),
+            "tool_calls",
+        ),
+    ] {
+        let (mut db, previous) = project(DONE, None);
+        let id = &previous.task;
+        let run = owl::current_snapshot_tx(&db).unwrap();
+        let large = format!(
+            "{}Cobertura ainda sem abril.{}",
+            "🟢 janeiro. ".repeat(1400),
+            "produção ".repeat(1600)
+        );
+        add(&mut db, &[lit(id, "foundation:result", &large)]);
+        enqueue_observed(&mut db, C, id, run, DONE, Some(Default::default())).unwrap();
+        let job = next(&db, C).unwrap().unwrap();
+        assert_eq!(job.report.len(), large.len());
+        let mut req = job.request().unwrap();
+        req.max_tokens = Some(512);
+        let MessageContent::Text(user) = &req.messages[0].content else {
+            panic!()
+        };
+        assert!(!user.contains("sem abril") && user.contains("trecho omitido"));
+        let data: Value = serde_json::from_str(user).unwrap();
+        let mut read = data["leitura_integral"].clone();
+        read["paging"]["find"] = json!("sem abril");
+        read["reason"] = json!("Conferir cobertura");
+        let model = Model::new(vec![
+            reply("", vec![call("scan", "read_property_page", read)], stop),
+            reply("Ainda falta abril.", vec![], "stop"),
+        ]);
+        let (_dir, ex) = executor(db);
+        let budget = Budget {
+            limits: Limits {
+                input: Some(24000),
+                shared: Some(24512),
+                output: Some(512),
+            },
+            preference: None,
+        };
+        let mut metrics = None;
+        let result = decision::coordinate(
+            &job,
+            &ex,
+            None,
+            &model,
+            req,
+            |wire| context_budget::admit(&provider, wire, budget, false).map(|_| ()),
+            "fixture",
+            &mut metrics,
+        )
+        .await
+        .unwrap();
+        assert!(result.contains("falta abril") && result.contains(id));
+        let u = metrics.unwrap().1.unwrap();
+        assert_eq!(
+            (u.input_tokens, u.output_tokens, u.cache_read_input_tokens),
+            (240, 20, 140)
+        );
+        let history = model.history.lock().unwrap();
+        assert_eq!(history.len(), 2);
+        let msgs = &history[1].messages;
+        assert_eq!(msgs.len(), 3);
+        let MessageContent::ContentBlocks(tools) = &msgs[1].content else {
+            panic!()
+        };
+        let MessageContent::ContentBlocks(results) = &msgs[2].content else {
+            panic!()
+        };
+        assert!(matches!(&tools[0],ContentBlock::ToolUse{id,..} if id=="scan"));
+        let ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+        } = &results[0]
+        else {
+            panic!()
+        };
+        assert_eq!(tool_use_id, "scan");
+        assert_eq!(is_error, &Some(false), "{content}");
+        assert!(content.to_string().contains("sem abril") && content.to_string().len() < 3000);
+    }
+}
+
+#[test]
+fn typed_observation_distinguishes_the_task_report_from_other_writes_and_unknown_outcomes() {
+    let (mut db, job) = project(FAIL, None);
+    let t = &job.task;
+    let exec = "test:exec";
+    add(&mut db, &[link(exec, "foundation:generatedByTask", t)]);
+    let o = evidence::Observer::new(t);
+    let mut r = functions::ToolResult {
+        success: true,
+        result: Some(json!({"results":[{"iri":"test:objective"}]})),
+        concept: None,
+        error: None,
+    };
+    let mut args = json!({"operations":[{"iri":t,"property_iri":"foundation:result","values":["No effects."]},{"iri":t,"property_iri":"foundation:hasStatus","values":[FAIL]}]});
+    for _ in 0..14 {
+        o.start("search", &Value::Null);
+        o.finish("search", &Value::Null, &r);
+    }
+    o.start("replace_property_values", &args);
+    o.finish("replace_property_values", &args, &r);
+    let e = o.finish_run(&db, exec);
+    assert_eq!(e.reads, 14);
+    assert!(e.no_effect());
+    args["operations"][1]["iri"] = json!("test:objective");
+    o.start("replace_property_values", &args);
+    assert!(o.finish_run(&db, exec).uncertain());
+    o.finish("replace_property_values", &args, &r);
+    let e = o.finish_run(&db, exec);
+    assert_eq!(e.writes, 1);
+    assert!(!e.no_effect() && !e.uncertain());
+    assert!(e.targets.contains("test:objective"));
+    r.success = false;
+    o.start("run_automation", &args);
+    o.finish("run_automation", &args, &r);
+    assert!(o.finish_run(&db, exec).uncertain());
+    add(
+        &mut db,
+        &[link("test:other-exec", "foundation:generatedByTask", t)],
+    );
+    assert!(evidence::Observer::new(t).finish_run(&db, exec).uncertain());
+}
+
+#[tokio::test]
+async fn incomplete_unauthorized_or_unverified_effects_never_allow_dispatch() {
+    let mut unknown = evidence::Effects::default();
+    unknown.uncertain = true;
+    for effects in [None, Some(unknown)] {
+        let (db, job) = project(FAIL, effects);
+        let (_dir, ex) = executor(db);
+        let req = job.request().unwrap();
+        assert!(!req.tools.unwrap().iter().any(|t| t.name == "delegate_task"));
+        assert!(run(&ex, &job, &Model::new(vec![tool("malicious", O)]))
+            .await
+            .is_err());
+        assert_eq!(load(&ex).await.delegation_origins.len(), 1);
+    }
+    let (db, job) = project(DONE, Some(Default::default()));
+    let (_dir, ex) = executor(db);
+    for mut forged in [
+        call("write", "assert_individual", json!({})),
+        call("quote", "delegate_task", input(O)),
+    ] {
+        forged.input["authorization_quote"] = json!("Sete itens.");
+        assert!(run(
+            &ex,
+            &job,
+            &Model::new(vec![reply("", vec![forged], "tool_calls")])
+        )
+        .await
+        .is_err());
+    }
+    let fragment = reply("", vec![call("cut", "delegate_task", input(O))], "length");
+    assert!(run(&ex, &job, &Model::new(vec![fragment])).await.is_err());
+    let model = Model::new(vec![tool("out-of-budget", O)]);
+    assert!(decision::coordinate(
+        &job,
+        &ex,
+        None,
+        &model,
+        job.request().unwrap(),
+        |_| Err("no budget".into()),
+        "test",
+        &mut None
+    )
+    .await
+    .is_err());
+    assert!(model.history.lock().unwrap().is_empty());
+    assert_eq!(load(&ex).await.delegation_origins.len(), 1);
+}
+
+#[test]
+fn later_human_request_edit_revocation_and_cancel_invalidate_in_flight_authorization() {
+    for action in ["topic", "edit", "role", "scope", "cancel"] {
+        let (mut db, job) = project(FAIL, Some(Default::default()));
+        assert!(job.context.next_stage.is_some());
+        match action {
+            "topic" => add(
+                &mut db,
+                &[
+                    link("test:later", "foundation:partOfConversation", C),
+                    lit("test:later", "foundation:sentAt", "2026-03-01T04:00:00Z"),
+                    lit("test:later", "foundation:role", "user"),
+                    link(
+                        "test:later",
+                        "foundation:hasContentBlock",
+                        "test:later-block",
+                    ),
+                    link("test:later-block", "rdf:type", "anthropic:TextBlock"),
+                    lit("test:later-block", "anthropic:text", "Outro assunto"),
+                ],
+            ),
+            "edit" => add(&mut db, &[lit("test:source", "anthropic:text", "Desisti.")]),
+            "role" => add(&mut db, &[lit("test:user", "foundation:role", "assistant")]),
+            "scope" => add(
+                &mut db,
+                &[lit("test:nova", "foundation:restrictTools", "true")],
+            ),
+            _ => {
+                owl::replace_all_property_iris(
+                    &mut db,
+                    &job.task,
+                    "foundation:hasStatus",
+                    &["foundation:Status_1772570972069"],
+                    "test",
+                )
+                .unwrap();
+            }
+        }
+        assert!(
+            job.authorize_stage(&db, O, None, &BTreeMap::new()).is_err(),
+            "{action}"
+        );
+        if action == "topic" {
+            let later = next(&db, C).unwrap().unwrap();
+            assert!(!later.context.current_topic);
+            let r = later.request().unwrap();
+            let MessageContent::Text(text) = &r.messages[0].content else {
+                panic!()
+            };
+            assert!(!text.contains("Outro assunto"));
+            assert!(later.context.next_stage.is_none());
+        }
+        assert!(focus::load(&db, C).unwrap().return_stages.is_empty());
+    }
+}
+
+fn executor(db: Connection) -> (tempfile::TempDir, DbExecutor) {
+    // new_in_memory intentionally gives every read an unrelated empty DB.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flow.db");
+    db.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+        .unwrap();
+    drop(db);
+    let ex = DbExecutor::new(Connection::open(&path).unwrap(), path);
+    (dir, ex)
+}
+
+#[tokio::test]
+async fn stopping_in_flight_is_durable_and_preserves_only_the_linked_receipt() {
+    let (db, mut job) = project(FAIL, Some(Default::default()));
+    let (dir, ex) = executor(db);
+    let before = job.clone();
+    job.stop(&ex).await.unwrap();
+    drop(ex);
+    let path = dir.path().join("flow.db");
+    let ex = DbExecutor::new(Connection::open(&path).unwrap(), path);
+    let stopped = reopen(&ex).await;
+    assert!(stopped.pending.stopped && stopped.request().is_none());
+    assert!(run(&ex, &before, &Model::new(vec![tool("stale", O)]))
+        .await
+        .is_err());
+    assert!(store(&ex, &before, "stale").await.is_none());
+    assert!(store(&ex, &stopped, &stopped.fallback(true))
+        .await
+        .is_some());
+    let s = load(&ex).await;
+    assert!(s.pending_returns.is_empty() && s.return_stages.is_empty());
+    assert_eq!(s.task_receipts.len(), 1);
+}
+
+#[test]
+fn known_partial_writes_require_recent_checks_and_prevent_rerunning_original() {
+    let mut e = evidence::Effects::default();
+    e.writes = 1;
+    e.targets.insert("test:objective".into());
+    let (mut db, job) = project(DONE, Some(e));
+    let mut checks = BTreeMap::new();
+    assert!(job.authorize_stage(&db, O, None, &checks).is_err());
+    checks.insert(
+        "test:objective".into(),
+        owl::current_snapshot_tx(&db).unwrap(),
+    );
+    assert!(job.authorize_stage(&db, FIRST, None, &checks).is_err());
+    assert!(job.authorize_stage(&db, O, None, &checks).is_ok());
+    add(
+        &mut db,
+        &[lit("test:objective", "rdfs:label", "Título alterado")],
+    );
+    assert!(job.authorize_stage(&db, O, None, &checks).is_err());
+}
+
+#[tokio::test]
+async fn concurrent_completion_events_cannot_duplicate_a_single_stage_or_touch_other_work() {
+    let (db, job) = project(FAIL, Some(Default::default()));
+    let (_dir, ex) = executor(db);
+    let left = Model::new(vec![tool("a", O)]);
+    let right = Model::new(vec![tool("b", O)]);
+    let (a, b) = tokio::join!(run(&ex, &job, &left), run(&ex, &job, &right));
+    assert_ne!(a.is_ok(), b.is_ok());
+    let state = load(&ex).await;
+    assert_eq!(state.return_stages.len(), 1);
+    assert_eq!(state.delegation_origins.len(), 2);
+    assert_eq!(state.last_focus, vec!["test:b"]);
+}
+
+#[tokio::test]
+async fn automator_rejection_then_ontologist_write_requires_real_class_read_before_resuming() {
+    // This is a second independent human turn on the same synthetic board.
+    let (mut db, _, _) = tests::setup(false);
+    let human = "test:automation-user";
+    let owner = "test:automator";
+    let authority = "Crie a automação da horta e a classe de controle necessária.";
+    let class = "foundation:SyntheticGardenControl";
+    add(
+        &mut db,
+        &[
+            link("test:nova", "foundation:hasStatus", ACTIVE),
+            link(
+                "foundation:AutomationExecutionControl",
+                "rdf:type",
+                "owl:Class",
+            ),
+            link(owner, "rdf:type", "foundation:SoftwareAgent"),
+            link(owner, "foundation:hasStatus", ACTIVE),
+            link(O, "rdf:type", "foundation:SoftwareAgent"),
+            link(O, "foundation:hasStatus", ACTIVE),
+            link("test:routes", "rdf:type", "foundation:SoftwareSetting"),
+            link("test:routes", "foundation:hasStatus", DONE),
+            lit(
+                "test:routes",
+                "foundation:settingKey",
+                "specialistDelegationRoutes:test:nova",
+            ),
+            lit(
+                "test:routes",
+                "foundation:settingValue",
+                r#"[{"agent_iri":"test:ontologist","capability":"Modelagem","request_starts":[],"required_terms":[]}]"#,
+            ),
+            link(human, "foundation:partOfConversation", C),
+            lit(human, "foundation:sentAt", "2026-04-02T12:00:00Z"),
+            lit(human, "foundation:role", "user"),
+            link(human, "foundation:hasContentBlock", "test:automation-text"),
+            link("test:automation-text", "rdf:type", "anthropic:TextBlock"),
+            lit("test:automation-text", "anthropic:text", authority),
+        ],
+    );
+    let r = functions::delegation::create(
+        &mut db,
+        C,
+        "test:assistant",
+        human,
+        &json!({"agent_iri":owner,"instruction":authority,"expected_result":"Automação da horta","objective_iri":"test:objective"}),
+        None,
+    );
+    assert!(r.success, "{:?}", r.error);
+    let id = r.result.unwrap()["results"][0]["iri"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let run_id = owl::current_snapshot_tx(&db).unwrap();
+    add(
+        &mut db,
+        &[lit(
+            &id,
+            "foundation:result",
+            "Não criei a automação. Falta a classe de controle.",
+        )],
+    );
+    owl::replace_all_property_iris(&mut db, &id, "foundation:hasStatus", &[FAIL], "test").unwrap();
+    enqueue_observed(&mut db, C, &id, run_id, FAIL, Some(Default::default())).unwrap();
+    let job = next(&db, C).unwrap().unwrap();
+    let (_dir, ex) = executor(db);
+    let stage = |recipient: &str, instruction: &str| {
+        reply(
+            "",
+            vec![call(
+                "stage",
+                "delegate_task",
+                json!({
+                    "agent_iri":recipient,"instruction":instruction,"expected_result":"Etapa conferida",
+                    "authorization_quote":authority,"reason":"Encaminhar etapa"
+                }),
+            )],
+            "tool_use",
+        )
+    };
+    let text = run(
+        &ex,
+        &job,
+        &Model::new(vec![stage(
+            O,
+            "Definir somente a classe de controle e informar IRI.",
+        )]),
+    )
+    .await
+    .unwrap();
+    let corrected = load(&ex).await.return_stages.keys().next().unwrap().clone();
+    store(&ex, &job, &text).await.unwrap();
+    let execution = corrected.clone();
+    ex.write(move|db|{
+        let run_id=owl::current_snapshot_tx(db)?;
+        add(db,&[link("test:correction","foundation:generatedByTask",&execution)]);
+        let observer=evidence::Observer::new(&execution);
+        let call=functions::ToolCall{name:"define_class".into(),arguments:json!({"operations":[{"iri":class,"label":"Garden control","icon":"bolt","super_classes":["foundation:AutomationExecutionControl"]}]})};
+        observer.start(&call.name,&call.arguments);
+        let response=functions::execute_tool(db,&call,None,None);
+        assert!(response.success,"{:?}",response.error);
+        observer.finish(&call.name,&call.arguments,&response);
+        let effects=observer.finish_run(db,"test:correction");
+        assert_eq!(effects.writes,1);
+        assert!(effects.targets.contains(class) && !effects.uncertain());
+        add(db,&[lit(&execution,"foundation:result","Classe de controle criada.")]);
+        owl::replace_all_property_iris(db,&execution,"foundation:hasStatus",&[DONE],"test").unwrap();
+        enqueue_observed(db,C,&execution,run_id,DONE,Some(effects))?;
+        Ok(String::new())
+    }).await.unwrap();
+    let job = reopen(&ex).await;
+    assert!(job.context.resume);
+    let verify = reply(
+        "",
+        vec![call(
+            "class",
+            "describe_class",
+            json!({"iris":[class],"reason":"Conferir classe"}),
+        )],
+        "tool_calls",
+    );
+    let model = Model::new(vec![
+        verify,
+        stage(owner, "Não substituir o pedido original."),
+    ]);
+    let text = run(&ex, &job, &model).await.unwrap();
+    store(&ex, &job, &text).await.unwrap();
+    let state = load(&ex).await;
+    assert_eq!(state.return_stages.len(), 2);
+    for id in state.return_stages.keys() {
+        assert_eq!(state.delegation_origins[id].user_message, human);
+        assert_eq!(state.task_origins[id], ["test:objective"]);
+    }
+    let resumed = state
+        .return_stages
+        .keys()
+        .find(|id| **id != corrected)
+        .unwrap()
+        .clone();
+    assert_eq!(state.delegation_specialists[&resumed], owner);
+    assert_eq!(state.receipt_effects.len(), 2);
+    let observed = state
+        .receipt_effects
+        .values()
+        .find(|e| e.writes == 1)
+        .unwrap();
+    assert!(observed.targets.contains(class));
+    assert!(!serde_json::to_string(observed).unwrap().contains(authority));
+    ex.read(move |db| {
+        let work = owl::get_literal_property(db, &resumed, "rdfs:comment")
+            .unwrap()
+            .unwrap();
+        assert!(work.contains(authority) && !work.contains("Não substituir"));
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn combined_reads_and_stage_wait_for_a_decision_and_never_run_a_report_command() {
+    let (db, job) = project(DONE, Some(Default::default()));
+    let (_dir, ex) = executor(db);
+    let model = Model::new(vec![
+        reply(
+            "",
+            vec![
+                call(
+                    "r",
+                    "describe_individual",
+                    json!({"iris":["test:objective"],"reason":"Conferir referência"}),
+                ),
+                call("d", "delegate_task", input(O)),
+            ],
+            "tool_calls",
+        ),
+        reply(
+            "Faltou o período anterior. Quer incluir também esse período?",
+            vec![],
+            "stop",
+        ),
+    ]);
+    let answer = run(&ex, &job, &model).await.unwrap();
+    assert!(answer.contains("Faltou") && answer.contains(&job.task));
+    assert!(load(&ex).await.return_stages.is_empty());
+    let history = model.history.lock().unwrap();
+    let MessageContent::ContentBlocks(blocks) = &history[1].messages[2].content else {
+        panic!()
+    };
+    assert_eq!(blocks.len(), 2);
+    assert!(
+        matches!(&blocks[1],ContentBlock::ToolResult{tool_use_id,is_error:Some(true),..} if tool_use_id=="d")
+    );
+}

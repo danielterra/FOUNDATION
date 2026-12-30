@@ -33,6 +33,8 @@ const DEFAULT_TEMPERATURE: f32 = 0.3;
 const DEFAULT_MAX_ITERATIONS: usize = 100;
 
 pub struct ToolLoopConfig {
+    // @ac foundation:AcceptanceCriterion_1798601004105
+    pub(crate) task_effects: Option<crate::commands::chat::task_return::evidence::Observer>,
     pub(crate) budget: crate::ai::context_budget::Budget,
     pub(crate) procedure: super::procedures::Advice,
     pub system: Option<String>,
@@ -117,6 +119,7 @@ impl Default for ToolLoopConfig {
             compaction_threshold: 0.80,
             context_window: 180_000,
             persist_to: None,
+            task_effects: None,
             empty_response_max_retries: 3,
             empty_response_backoff_initial_ms: 500,
             empty_response_backoff_ceiling_ms: 4_000,
@@ -472,6 +475,9 @@ pub async fn run_tool_loop(
             )
             .await?;
             let tc_id = tc.id.clone();
+            if let Some(observer) = &config.task_effects {
+                observer.start(&tc.name, &tc.input);
+            }
             let result_json = if call.name == super::task_delegation::TOOL_NAME {
                 let delegation = config.task_delegation.as_ref().ok_or(
                     "Specialist delegation is unavailable in this task."
@@ -539,6 +545,9 @@ pub async fn run_tool_loop(
                     error: Some(result_json.clone()),
                     concept: None,
                 });
+            if let Some(observer) = &config.task_effects {
+                observer.finish(&tc.name, &tc.input, &tool_result);
+            }
             emit_progress(
                 executor,
                 app,

@@ -608,7 +608,10 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
         &executor, super::procedures::Work::Task { task: task_iri.into() },
         &agent_iri, &label, &task_mgr_tools,
     ).await;
+    // @ac foundation:AcceptanceCriterion_1798601004105
+    let observer = crate::commands::chat::task_return::evidence::Observer::new(task_iri);
     let loop_config = super::tool_loop::ToolLoopConfig {
+        task_effects: Some(observer.clone()),
         procedure,
         budget: agent_config.budget,
         context_window: task_context_window(&agent_config.provider, agent_config.max_input_tokens),
@@ -691,6 +694,7 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
         }
         Err(error) => (String::new(), Some(error), None),
     };
+    let execution = conv_iri.clone();
     let task_iri_done = task_iri.to_string();
     let outcome = executor
         .write(move |conn| -> Result<String> {
@@ -705,7 +709,10 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
                 if let Some(origin) = get_iri_property(conn, &task_iri_done, "foundation:delegatedFromConversation")
                     .map_err(|e| e.to_string())?
                 {
-                    crate::commands::chat::task_return::enqueue(conn, &origin, &task_iri_done, start_tx, &outcome.1)?;
+                    let effects = observer.finish_run(conn, &execution);
+                    crate::commands::chat::task_return::enqueue_observed(
+                        conn, &origin, &task_iri_done, start_tx, &outcome.1, Some(effects),
+                    )?;
                 }
                 Ok(outcome)
             })?;
