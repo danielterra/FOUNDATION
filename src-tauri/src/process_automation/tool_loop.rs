@@ -346,7 +346,6 @@ pub(crate) async fn run_with_generator(
                 if let Some(compacted) = compact_messages(
                     provider,
                     &messages,
-                    config.system.as_deref(),
                     config.max_tokens,
                     config.task_prompt_after_compaction.as_deref(),
                     budget,
@@ -1048,28 +1047,106 @@ fn compact_tool_result_content(content: &serde_json::Value) -> Option<String> {
     (!descriptions.is_empty()).then(|| descriptions.join(" "))
 }
 
-fn compaction_history(messages: &[ChatMessage]) -> String {
-    messages
-        .iter()
-        .map(|m| {
-            let role = &m.role;
-            let text = match &m.content {
-                MessageContent::Text(t) => t.clone(),
-                MessageContent::ContentBlocks(blocks) => blocks
-                    .iter()
-                    .filter_map(|b| match b {
-                        ContentBlock::Text { text } => Some(text.as_str()),
-                        ContentBlock::ToolResult { content, .. } => content.as_str(),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            };
-            let end = text.floor_char_boundary(500);
-            format!("[{role}]: {}", &text[..end])
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+// @ac foundation:AcceptanceCriterion_1798665136865
+fn compaction_history(messages: &[ChatMessage]) -> Option<crate::ai::summary::History> {
+    let mut history = crate::ai::summary::History::default();
+    let mut pending = std::collections::BTreeMap::new();
+    let mut calls = Vec::new();
+    let mut group = String::new();
+    for (index, m) in messages.iter().enumerate() {
+        let mut parts = Vec::new();
+        match &m.content {
+            MessageContent::Text(t) => parts.push(t.clone()),
+            MessageContent::ContentBlocks(blocks) => {
+                for block in blocks {
+                    match block {
+                        ContentBlock::Text { text } => parts.push(text.clone()),
+                        ContentBlock::ToolUse { id, name, input } => {
+                            if pending.insert(id, name.as_str()).is_some() {
+                                return None;
+                            }
+                            calls.push(id.as_str());
+                            parts.push(format!("Call {id} {name} {input}"));
+                        }
+                        ContentBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            is_error,
+                        } => {
+                            let tool = pending.remove(tool_use_id)?;
+                            let reference = m
+                                .tool_result_refs
+                                .iter()
+                                .find(|(id, _)| id == tool_use_id)
+                                .map(|(_, iri)| iri.as_str())
+                                .unwrap_or("not persisted");
+                            let data = summary_result(content, tool);
+                            parts.push(format!("Result {tool_use_id} error={is_error:?} original={reference}\n{data}"));
+                        }
+                        ContentBlock::Image { source } => {
+                            parts.push(format!("Image {} at message {index}", source.media_type))
+                        }
+                        ContentBlock::Document { source } => {
+                            parts.push(format!("Document {} at message {index}", source.media_type))
+                        }
+                        ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {}
+                    }
+                }
+            }
+        }
+        if !parts.is_empty() {
+            group.push_str(&format!("[{}] {}\n", m.role, parts.join("\n")));
+        }
+        if pending.is_empty() && !group.is_empty() {
+            history.push(
+                format!("message {index} calls {}", calls.join(",")),
+                std::mem::take(&mut group),
+            );
+            calls.clear();
+        }
+    }
+    pending.is_empty().then_some(history)
+}
+
+// Encode native attachments by reference. Preserve non-media objects, including
+// unknown fields and text blocks in a mixed result.
+fn summary_result(content: &serde_json::Value, tool: &str) -> String {
+    use serde_json::Value;
+    let original = || content.as_str().map(str::to_owned).unwrap_or_else(|| content.to_string());
+    if !matches!(tool, "read_binary_file" | "read_pdf_page") {
+        return original();
+    }
+    let mut parts = match content.as_str() {
+        Some(text) => match serde_json::from_str(text) {
+            Ok(value) => value,
+            Err(_) => return original(),
+        },
+        None => content.clone(),
+    };
+    let mut changed = false;
+    let items = match &mut parts {
+        Value::Array(items) => items.as_mut_slice(),
+        part => std::slice::from_mut(part),
+    };
+    for item in items {
+        let field = match item["type"].as_str() {
+            Some("input_file" | "input_image") => {
+                let key = if item["type"] == "input_file" { "file_data" } else { "image_url" };
+                if !item[key].as_str().is_some_and(|v| v.starts_with("data:") && v.contains(";base64,")) {
+                    continue;
+                }
+                &mut item[key]
+            }
+            Some("image" | "document") if item["source"]["type"] == "base64"
+                && item["source"]["data"].is_string() => &mut item["source"]["data"],
+            _ if item["media_type"].as_str().is_some_and(|m| m == "application/pdf" || m.starts_with("image/"))
+                && item["data"].is_string() => &mut item["data"],
+            _ => continue,
+        };
+        *field = Value::String("[binary in original file]".into());
+        changed = true;
+    }
+    if changed { parts.to_string() } else { original() }
 }
 
 fn compacted_progress(summary: &str, task_prompt: Option<&str>) -> String {
@@ -1087,53 +1164,12 @@ fn compacted_progress(summary: &str, task_prompt: Option<&str>) -> String {
 async fn compact_messages(
     provider: &AiProvider,
     messages: &[ChatMessage],
-    system: Option<&str>,
     max_tokens: u32,
     task_prompt: Option<&str>,
     budget: crate::ai::context_budget::Budget,
 ) -> Option<Vec<ChatMessage>> {
-    let history = compaction_history(messages);
-
-    let compaction_prompt = format!(
-        "Summarise the following task execution history. Preserve: the original task objective, \
-         items already processed, items still pending, and key decisions made. \
-         Discard intermediate tool call details that are no longer needed.\n\n{}",
-        history
-    );
-
-    let mut req = GenerateRequest {
-        messages: vec![ChatMessage {
-            tool_result_refs: Vec::new(),
-            is_context_summary: false,
-            is_context_continuation: false,
-            role: "user".to_string(),
-            content: MessageContent::Text(compaction_prompt),
-        }],
-        max_tokens: Some((max_tokens / 4).max(512)),
-        temperature: Some(0.1),
-        system: system.map(str::to_string),
-        blackboard_context: None,
-        tools: None,
-        supports_web_tools: false,
-        thinking: None,
-        tool_choice: None,
-    };
-
-    // The summary is not the final response to the pending tool call.
-    let isolated;
-    let provider = match provider {
-        AiProvider::OpenAIResponses(active) => {
-            isolated = AiProvider::OpenAIResponses(active.for_summary());
-            &isolated
-        }
-        other => other,
-    };
-    crate::ai::context_budget::admit(provider, &mut req, budget, false).ok()?;
-    let response = provider.generate(req).await.ok()?;
-    let summary = response.content;
-    if summary.is_empty() {
-        return None;
-    }
+    let history = compaction_history(messages)?;
+    let summary = history.summarize(provider, budget, (max_tokens / 4).clamp(512, 2048)).await.ok()?;
 
     Some(vec![ChatMessage {
         tool_result_refs: Vec::new(),
@@ -1821,21 +1857,51 @@ mod compaction_policy_tests {
     }
 
     #[test]
-    fn task_compaction_snippet_preserves_utf8_when_byte_limit_splits_a_character() {
+    fn native_pdf_summary_keeps_the_reference_and_text_only() {
+        let result = super::summary_result(&serde_json::json!([
+            {"type":"input_text","text":"test:file"},
+            {"type":"input_file","filename":"sample.pdf","file_data":"data:application/pdf;base64,NOT_TEXT"},
+            {"type":"other","extra":"other fact"}
+        ]), "read_pdf_page");
+        assert!(result.contains("test:file") && result.contains("sample.pdf") && result.contains("other fact"));
+        assert!(!result.contains("NOT_TEXT"));
+    }
+
+    #[test]
+    fn binary_detection_keeps_ordinary_data_and_native_text() {
+        use serde_json::json;
+        let text = json!({"media_type":"text/plain","data":"✓ final"});
+        let file = json!([text, {"type":"document","source":{"type":"base64","data":"PRIVATE_BYTES"}}]);
+        for value in [file.clone(), json!(file.to_string())] {
+            let out = super::summary_result(&value, "read_pdf_page");
+            assert!(out.contains("✓ final") && !out.contains("PRIVATE_BYTES"));
+            assert_eq!(super::summary_result(&value, "search"), file.to_string());
+        }
+        for value in [text.clone(), json!(text.to_string())] {
+            assert_eq!(super::summary_result(&value, "read_binary_file"), text.to_string());
+        }
+    }
+
+    #[test]
+    fn task_summary_preserves_utf8_and_tool_pairs() {
         use crate::ai::{ChatMessage, providers::ContentBlock};
-        let prefix = "a".repeat(499);
-        let text = format!("{prefix}ó saldo");
+        let mut result = ChatMessage::with_blocks("user", vec![ContentBlock::ToolResult {
+            tool_use_id: "fixture-tool".into(), content: serde_json::json!({"amount":0,"unknown":null,"cursor":"cursor42"}),
+            is_error: Some(true),
+        }]);
+        result.tool_result_refs.push(("fixture-tool".into(), "test:full-result".into()));
         let messages = [
-            ChatMessage::text("assistant", &text),
-            ChatMessage::with_blocks("user", vec![ContentBlock::ToolResult {
-                tool_use_id: "fixture-tool".into(), content: serde_json::Value::String(text), is_error: None,
+            ChatMessage::text("user", format!("before{}ó after", "a".repeat(493))),
+            ChatMessage::with_blocks("assistant", vec![ContentBlock::ToolUse {
+                id: "fixture-tool".into(), name: "read_demo".into(), input: serde_json::json!({"file":"demo:file"}),
             }]),
-            ChatMessage::text("assistant", format!("{}ó fora", "a".repeat(498))),
+            result,
         ];
-        let history = super::compaction_history(&messages);
-        assert_eq!(history.lines().next(), Some(format!("[assistant]: {prefix}").as_str()));
-        assert_eq!(history.lines().nth(1), Some(format!("[user]: {prefix}").as_str()));
-        assert!(history.lines().nth(2).unwrap().ends_with('ó'));
+        let history = super::compaction_history(&messages).unwrap().text();
+        for expected in ["before", "ó after", "read_demo", "fixture-tool", "demo:file", "cursor42",
+                         "test:full-result", "true", "null", "0"] {
+            assert!(history.contains(expected), "missing {expected}");
+        }
     }
 
     #[test]

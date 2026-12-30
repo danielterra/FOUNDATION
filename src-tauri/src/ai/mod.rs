@@ -8,6 +8,7 @@ pub mod objective_context;
 pub(crate) mod openai_effort;
 pub mod openai_responses;
 pub mod providers;
+pub(crate) mod summary;
 pub mod tool_scope;
 
 use providers::{ContentBlock, MessageContent};

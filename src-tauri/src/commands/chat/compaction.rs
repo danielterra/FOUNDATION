@@ -2,7 +2,7 @@ use super::super::log_backend;
 use crate::ai::local::LocalProvider;
 use crate::ai::openai_responses::OpenAIResponsesProvider;
 use crate::ai::providers::{ClaudeProvider, OpenRouterProvider};
-use crate::ai::{AiProvider, ChatMessage, GenerateRequest};
+use crate::ai::AiProvider;
 use crate::commands::chat::settings::AgentConfig;
 use crate::commands::chat_storage::{
     create_compaction_message, load_compaction_block, ContentBlock,
@@ -198,41 +198,14 @@ async fn run_compaction(
     // @ac foundation:AcceptanceCriterion_1780782290909
     let (previous_summary, messages) = load_compaction_block(&executor, &conversation_id).await?;
     let (history_text, summary_up_to_iri) =
-        compaction_text(previous_summary.as_deref(), &messages, cfg.max_tokens)?;
+        compaction_text(previous_summary.as_deref(), &messages)?;
     let Some(summary_up_to_iri) = summary_up_to_iri else {
         log_backend("info", "[COMPACTION] No complete block to summarize");
         return Ok(());
     };
 
-    let prompt = format!(
-        "Create a compact summary of this conversation preserving: the user's goals, \
-         decisions made, important technical context, and relevant IRIs/entities mentioned. \
-         Record past instructions and reported actions as attributed history. Distinguish verified outcomes from claims. \
-         Write densely and factually, without introduction or conclusion.\n\n\
-         CONVERSATION:\n{}",
-        history_text
-    );
-
     let provider = build_provider(&cfg, &executor, &app).await?;
-    let mut request = GenerateRequest {
-        messages: vec![ChatMessage::text("user", &prompt)],
-        max_tokens: Some(2048),
-        temperature: Some(0.3),
-        system: None,
-        blackboard_context: None,
-        tools: None,
-        supports_web_tools: false,
-        thinking: None,
-        tool_choice: None,
-    };
-
-    crate::ai::context_budget::admit(&provider, &mut request, cfg.budget, false)?;
-    let response = provider.generate(request).await?;
-    let summary_text = response.content.trim().to_string();
-
-    if summary_text.is_empty() {
-        return Err("Model returned empty summary".to_string());
-    }
+    let summary_text = history_text.summarize(&provider, cfg.budget, 2048).await?;
 
     let compaction_iri = create_compaction_message(
         &executor,
@@ -295,68 +268,110 @@ async fn build_provider(
     }
 }
 
-// Never advance the marker past a message that did not fit in the prompt.
-// A byte limit is conservative for local tokenizers and reserves output space.
+// @story foundation:UserStory_1798665132447
+// Leave the open tail in the live history. Nothing within the committed
+// prefix may be dropped or replaced by a preview before the model sees it.
 fn compaction_text(
     previous: Option<&str>,
     messages: &[crate::commands::chat_storage::AIConversationMessage],
-    max_tokens: usize,
-) -> Result<(String, Option<String>), String> {
-    let limit = max_tokens.saturating_sub(4096).min(24_000);
-    let mut text = String::new();
+) -> Result<(crate::ai::summary::History, Option<String>), String> {
+    let mut history = crate::ai::summary::History::default();
     if let Some(previous) = previous.filter(|s| !s.trim().is_empty()) {
-        let line = format!("[Previous summary]: {previous}\n");
-        if line.len() > limit {
-            return Err("Previous summary exceeds compaction budget".into());
-        }
-        text.push_str(&line);
+        history.push("previous".into(), previous.to_owned());
     }
     let mut cutoff = None;
-    let mut safe_len = text.len();
-    let mut pending = std::collections::HashSet::new();
+    let mut safe_len = history.len();
+    let mut pending = std::collections::BTreeSet::new();
+    let mut group = String::new();
+    let mut calls = Vec::new();
     for msg in messages {
         let mut parts = Vec::new();
         for block in &msg.content {
             match block {
-                ContentBlock::Text { text } => parts.push(text.clone()),
+                ContentBlock::Text { text } | ContentBlock::CompactionSummary { text } => {
+                    parts.push(text.clone())
+                }
                 ContentBlock::ToolUse {
-                    id, name, input, ..
+                    id,
+                    name,
+                    input,
+                    reason,
                 } => {
-                    pending.insert(id.clone());
-                    parts.push(format!("Tool {name} ({id}): {input}"));
+                    if !pending.insert(id) {
+                        return Err("Duplicate call in summary".into());
+                    }
+                    calls.push(id.as_str());
+                    parts.push(format!("Call {id} {name} {input} reason={reason:?}"));
                 }
                 ContentBlock::ToolResult {
                     tool_use_id,
                     content,
+                    is_error,
                     ..
                 } => {
-                    pending.remove(tool_use_id);
-                    if content.len() <= 4096 {
-                        parts.push(format!("Result {tool_use_id}: {content}"));
-                    } else {
-                        parts.push(format!("Result {tool_use_id} in message {}", msg.iri));
+                    if !pending.remove(tool_use_id) {
+                        return Err("Unpaired tool result in summary".into());
                     }
+                    let reference = msg
+                        .tool_result_refs
+                        .iter()
+                        .find(|(id, _)| id == tool_use_id)
+                        .map(|(_, iri)| iri.as_str())
+                        .unwrap_or(msg.iri.as_str());
+                    parts.push(format!(
+                        "Result {tool_use_id} error={is_error:?} original={reference}\n{content}"
+                    ));
                 }
-                ContentBlock::FileRef { file_iri, .. } => parts.push(format!("File: {file_iri}")),
+                ContentBlock::QuestionOutput {
+                    id,
+                    question,
+                    question_type,
+                    options,
+                } => {
+                    // Some providers persist only the question, others also
+                    // persist the corresponding ask_question call.
+                    let paired = msg.content.iter().any(|b| {
+                        matches!(b, ContentBlock::ToolUse { id: key, .. } if key == id)
+                    });
+                    if !paired && pending.insert(id) {
+                        calls.push(id.as_str());
+                    }
+                    parts.push(format!(
+                        "Question {id} {question_type} {question} {options:?}"
+                    ));
+                }
+                ContentBlock::FileRef {
+                    file_iri,
+                    file_name,
+                    ..
+                } => parts.push(format!("File: {file_iri} {file_name}")),
                 ContentBlock::Image { .. }
                 | ContentBlock::Document { .. }
                 | ContentBlock::CameraRef { .. } => {
                     parts.push(format!("Attachment in message {}", msg.iri))
                 }
-                _ => {}
+                ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {}
             }
         }
-        let line = format!("[{}]: {}\n", msg.role, parts.join(" "));
-        if text.len().saturating_add(line.len()) > limit {
-            if cutoff.is_none() {
-                return Err("No complete turn fits the compaction budget".into());
-            }
-            break;
+        if !parts.is_empty() {
+            group.push_str(&format!(
+                "[{} {}] {}\n",
+                msg.iri,
+                msg.role,
+                parts.join("\n")
+            ));
         }
-        text.push_str(&line);
-        // A final assistant message closes the turn only after all tools returned.
+        if !pending.is_empty() {
+            continue;
+        }
+        if !group.is_empty() {
+            history.push(
+                format!("message {} calls {}", msg.iri, calls.join(",")),
+                std::mem::take(&mut group),
+            );
+            calls.clear();
+        }
         if msg.role == "assistant"
-            && pending.is_empty()
             && !msg
                 .content
                 .iter()
@@ -367,11 +382,11 @@ fn compaction_text(
                 .any(|b| matches!(b, ContentBlock::Text { text } if !text.trim().is_empty()))
         {
             cutoff = Some(msg.iri.clone());
-            safe_len = text.len();
+            safe_len = history.len();
         }
     }
-    text.truncate(safe_len);
-    Ok((text, cutoff))
+    history.keep(safe_len);
+    Ok((history, cutoff))
 }
 
 #[cfg(test)]
@@ -398,10 +413,65 @@ mod background_tests {
         let mut first = message("a", "first");
         first.role = "assistant".into();
         let messages = vec![first, message("b", &"x".repeat(100))];
-        let (text, cutoff) = compaction_text(Some("earlier"), &messages, 4150).unwrap();
+        let (text, cutoff) = compaction_text(Some("earlier"), &messages).unwrap();
+        let text = text.text();
+        assert!(!text.contains("xxxxxxxx"));
         assert!(text.contains("earlier") && text.contains("first"));
         assert_eq!(cutoff.as_deref(), Some("a"));
-        assert!(compaction_text(None, &messages[1..], 4140).is_err());
+        assert!(compaction_text(None, &messages[1..]).unwrap().1.is_none());
+    }
+
+    #[test]
+    fn long_result_and_referenced_pdf_are_included_before_marker() {
+        let mut call = message("call", "");
+        call.role = "assistant".into();
+        call.content = vec![ContentBlock::ToolUse {
+            id:"a1".into(), name:"search".into(), input:serde_json::json!({"iri":"test:subject"}),reason:None,
+        }];
+        let mut result=message("row", "");
+        result.content = vec![ContentBlock::ToolResult {
+            tool_use_id:"a1".into(), content:format!("{}✓ last", "a".repeat(24_500)), is_error:Some(false),duration_ms:None
+        }, ContentBlock::FileRef {
+            file_iri:"test:pdf".into(),file_name:"synthetic.pdf".into(),token_estimate:12,ai_summary:None
+        }];
+        result.tool_result_refs.push(("a1".into(),"test:result".into()));
+        let mut done=message("done", "verified");
+        done.role="assistant".into();
+        let (text,cutoff)=compaction_text(None,&[call,result,done]).unwrap();
+        assert_eq!(cutoff.as_deref(),Some("done"));
+        let raw=text.text();
+        for marker in ["test:pdf","test:subject","test:result","✓ last","verified"] {
+            assert!(raw.contains(marker));
+        }
+    }
+
+    #[test]
+    fn unanswered_question_is_not_a_cutoff_even_with_text() {
+        for with_call in [true, false] {
+            let mut q = message("q", "Choose");
+            q.role = "assistant".into();
+            q.content.push(ContentBlock::QuestionOutput {
+                id: "id".into(), question: "Which?".into(), question_type: "text".into(),
+                options: vec![],
+            });
+            if with_call {
+                q.content.push(ContentBlock::ToolUse {
+                    id: "id".into(), name: "ask_question".into(),
+                    input: serde_json::json!({}), reason: None,
+                });
+            }
+            assert!(compaction_text(None, std::slice::from_ref(&q)).unwrap().1.is_none());
+            let mut r = message("r", "");
+            r.content = vec![ContentBlock::ToolResult {
+                tool_use_id: "id".into(), content: "chosen".into(),
+                is_error: Some(false), duration_ms: None,
+            }];
+            let mut done = message("done", "ok");
+            done.role = "assistant".into();
+            let (text, cutoff) = compaction_text(None, &[q, r, done]).unwrap();
+            assert_eq!(cutoff.as_deref(), Some("done"));
+            assert!(text.text().contains("Which?") && text.text().contains("chosen"));
+        }
     }
 
     #[test]
@@ -414,8 +484,8 @@ mod background_tests {
             input: serde_json::json!({}),
             reason: None,
         }];
-        let (text, cutoff) = compaction_text(None, &[call], 8000).unwrap();
-        assert!(text.is_empty());
+        let (text, cutoff) = compaction_text(None, &[call]).unwrap();
+        assert!(text.text().is_empty());
         assert!(cutoff.is_none());
     }
 
@@ -439,6 +509,6 @@ mod background_tests {
 
     #[test]
     fn empty_block_does_not_advance_marker() {
-        assert_eq!(compaction_text(Some("earlier"), &[], 8000).unwrap().1, None);
+        assert_eq!(compaction_text(Some("earlier"), &[]).unwrap().1, None);
     }
 }
