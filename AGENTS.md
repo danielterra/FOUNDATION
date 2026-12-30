@@ -15,7 +15,7 @@
 - The coordinator must use the local Foundation MCP on the Mac for all backlog, Feature, User Story, Acceptance Criterion, and UX records. Keep these records on the Mac.
 - Codex owns software architecture, repository inspection, implementation, and independent technical validation.
 - Codex must report missing or conflicting product scope to NOVA or the user. Codex must not silently redefine product scope.
-- Iaia coordinates with the local engineering coordinator, GPT-6.2 Sol with medium reasoning. The coordinator owns planning, dispatch, independent review, quality assurance, integration, Code Delivery and communication. Use the existing 23:00 America/Sao_Paulo routine only for [reconciliation](.agents/skills/code-deliver/SKILL.md#nightly-reconciliation).
+- Iaia coordinates with the local engineering coordinator, GPT-6.2 Sol with medium reasoning. The coordinator owns planning, dispatch, independent review, quality assurance, integration, Code Delivery and communication. Use the existing 23:00 America/Sao_Paulo routine for [delivery reconciliation and a clean Rust rebuild](.agents/skills/code-deliver/SKILL.md#nightly-reconciliation) every day, even when there is no new delivery.
 - Follow `.agents/skills/code-deliver/SKILL.md` for the canonical worktree, integration, and cleanup procedure. Only the coordinator integrates, runs Code Delivery, and manages authorized updates and migrations.
 - A `coder` must work within the assigned scope. It must report blockers and results to the primary agent.
 - Keep task-specific procedures in self-contained skills.
