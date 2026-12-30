@@ -40,6 +40,65 @@ pub(crate) struct Job {
     report: String,
 }
 
+// @ac foundation:AcceptanceCriterion_1798643381166
+// Match direct reads to their actual input. A search result is discovery, not
+// evidence of a definition. The caller binds each IRI to the read snapshot.
+pub(crate) fn exact_iris(
+    name: &str,
+    args: &serde_json::Value,
+    result: &crate::ai::functions::ToolResult,
+) -> std::collections::BTreeSet<String> {
+    let mut ids = std::collections::BTreeSet::new();
+    let Some(data) = result
+        .result
+        .as_ref()
+        .filter(|_| result.success && result.error.is_none())
+    else {
+        return ids;
+    };
+    let (requested, rows) = match name {
+        "describe_property" => (&args["operations"], &data["results"]),
+        "describe_individual" => (&args["iris"], &data["individuals"]),
+        "describe_class" => (&args["iris"], &data["classes"]),
+        "get_automation" => {
+            if let Some(id) = args["automation_iri"].as_str().filter(|id| !id.is_empty()) {
+                if data.as_str().is_some_and(|text| !text.trim().is_empty()) {
+                    ids.insert(id.to_owned());
+                }
+            }
+            return ids;
+        }
+        _ => return ids,
+    };
+    let (Some(requested), Some(rows)) = (requested.as_array(), rows.as_array()) else {
+        return ids;
+    };
+    if requested.len() != rows.len() {
+        return ids;
+    }
+    for (op, row) in requested.iter().zip(rows) {
+        let expected = if name == "describe_property" {
+            if !op["query"].is_null()
+                || !matches!(
+                    row["property_type"].as_str(),
+                    Some("object" | "datatype" | "annotation" | "rdf")
+                )
+            {
+                continue;
+            }
+            op["iri"].as_str()
+        } else {
+            op.as_str()
+        };
+        if let Some(id) = expected.filter(|id| !id.trim().is_empty()) {
+            if row["iri"] == id && row["error"].is_null() && row["found"] != false {
+                ids.insert(id.to_owned());
+            }
+        }
+    }
+    ids
+}
+
 fn version(conn: &Connection, task: &str, predicate: &str) -> Result<i64, String> {
     let snapshot = owl::current_snapshot_tx(conn)?;
     Ok(
@@ -268,12 +327,12 @@ impl Job {
     fn fallback(&self, stopped: bool) -> String {
         let message = match self.pending.status.as_str() {
             "foundation:Rejected" if stopped => "O especialista não concluiu o pedido. A verificação foi interrompida.",
-            "foundation:Rejected" => "O especialista não conseguiu concluir o pedido.",
+            "foundation:Rejected" => "O especialista não concluiu o pedido. Não consegui verificar o impedimento. Confira o que ficou pendente antes de tentar novamente.",
             "foundation:Completed" if stopped => {
                 "A verificação foi interrompida. O resultado do especialista está disponível."
             }
             "foundation:Completed" => {
-                "O especialista entregou o resultado, mas não consegui confirmar se o pedido foi atendido."
+                "O especialista registrou um relatório. Não consegui confirmar se o pedido foi atendido. Confira a cobertura antes de repetir qualquer ação."
             }
             "foundation:Status_1772570972069" => "A tarefa foi cancelada.",
             _ => "A tarefa foi interrompida.",
@@ -282,26 +341,37 @@ impl Job {
     }
 }
 
-fn answer(r: &GenerateResponse) -> Option<&str> {
-    let text = r.content.trim();
-    if text.contains("://")
-        || !r.tool_calls.is_empty()
-        || !matches!(
+fn finished_text(r: &GenerateResponse) -> bool {
+    r.tool_calls.is_empty()
+        && matches!(
             r.stop_reason.as_deref(),
             Some("stop" | "end_turn" | "completed" | "stop_sequence")
         )
-        || text.is_empty()
-        || text.chars().count() > 900
-        || [
-            "<think",
-            "</think",
-            "<tool",
-            "<|",
-            "<start_of_turn>",
-            "foundation:",
-        ]
-        .iter()
-        .any(|tag| text.contains(tag))
+        && !r.content.trim().is_empty()
+}
+
+fn answer(r: &GenerateResponse) -> Option<&str> {
+    let text = r.content.trim();
+    if !finished_text(r) || text.chars().count() > 900 {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    if [
+        "://",
+        "www.",
+        "@",
+        "<think",
+        "</think",
+        "<tool",
+        "</tool",
+        "<|",
+        "<start_of_turn>",
+        "<end_of_turn>",
+        "foundation:",
+    ]
+    .iter()
+    .any(|tag| lower.contains(tag))
+        || text.chars().any(|c| c.is_control() && !c.is_whitespace())
     {
         return None;
     }
@@ -393,7 +463,12 @@ async fn step(app: &AppHandle, conv: &str) -> Result<Step, String> {
         tokio::select! {
             biased;
             _=&mut cancel=>{stopped=true;}
-            result=decision::run(app,&ex,&job,request,&mut metadata)=>{ text=result.ok(); }
+            result=decision::run(app,&ex,&job,request,&mut metadata)=> {
+                match result {
+                    Ok(summary) => text = Some(summary),
+                    Err(category) => log_backend("warn", &format!("[TASK_RETURN] decision={category}")),
+                }
+            }
         }
         if stopped {
             job.stop(&ex).await?;

@@ -137,6 +137,7 @@ async fn run(ex: &DbExecutor, job: &Job, model: &Model) -> Result<String, String
         &mut None,
     )
     .await
+    .map_err(str::to_owned)
 }
 async fn load(ex: &DbExecutor) -> focus::FocusState {
     ex.read(|conn| focus::load(conn, C)).await.unwrap()
@@ -489,7 +490,8 @@ async fn rejected_with_uncertain_effects_reports_a_specific_next_step_without_an
     let (_dir, ex) = executor(db);
     let model = Model::new(vec![reply(
         "A alteração não foi confirmada. Confira a referência da horta antes de tentar novamente.",
-        vec![], "stop",
+        vec![],
+        "stop",
     )]);
     let answer = run(&ex, &job, &model).await.unwrap();
     assert!(answer.contains("não concluiu") && answer.contains("Confira a referência"));
@@ -865,4 +867,252 @@ async fn combined_reads_and_stage_wait_for_a_decision_and_never_run_a_report_com
     assert!(
         matches!(&blocks[1],ContentBlock::ToolResult{tool_use_id,is_error:Some(true),..} if tool_use_id=="d")
     );
+}
+
+// @bug foundation:Bug_1798643381066
+// @ac foundation:AcceptanceCriterion_1798643381166
+#[tokio::test]
+async fn only_exact_typed_property_reads_verify_a_stage_after_partial_writes() {
+    let mut effects = evidence::Effects::default();
+    effects.writes = 1;
+    effects.targets.insert("test:yield".into());
+    let (mut db, job) = project(FAIL, Some(effects));
+    add(
+        &mut db,
+        &[
+            link("test:yield", "rdf:type", "owl:DatatypeProperty"),
+            link("test:yield", "rdfs:range", "xsd:integer"),
+            lit("test:yield", "rdfs:label", "Garden yield"),
+        ],
+    );
+    let (_dir, ex) = executor(db);
+    let inspect = |ops: Value| {
+        reply(
+            "",
+            vec![call(
+                "verify",
+                "describe_property",
+                json!({"operations":ops,"reason":"Conferir propriedade"}),
+            )],
+            "tool_use",
+        )
+    };
+    for ops in [
+        json!([{"query":"Garden yield"}]),
+        json!([{"iri":"test:yield"},{"iri":"test:missing"}]),
+    ] {
+        let model = Model::new(vec![inspect(ops), tool("no", O)]);
+        assert!(run(&ex, &job, &model).await.is_err());
+        assert!(load(&ex).await.return_stages.is_empty());
+    }
+    let exact = inspect(json!([{"iri":"test:yield","query":null,"offset":null,"limit":null}]));
+    let model = Model::new(vec![exact, tool("continue", O)]);
+    let result = run(&ex, &job, &model).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(load(&ex).await.return_stages.len(), 1);
+}
+
+#[tokio::test]
+async fn failed_verification_cannot_authorize_a_stage_without_known_writes() {
+    let (db, job) = project(FAIL, Some(Default::default()));
+    let (_dir, ex) = executor(db);
+    let model = Model::new(vec![
+        reply(
+            "",
+            vec![call(
+                "bad",
+                "describe_property",
+                json!({"operations":[{"iri":"test:missing"}],"reason":"Conferir propriedade"}),
+            )],
+            "tool_use",
+        ),
+        reply(
+            "",
+            vec![call(
+                "unrelated",
+                "describe_individual",
+                json!({"iris":["test:objective"],"reason":"Conferir objetivo"}),
+            )],
+            "tool_use",
+        ),
+        tool("no", O),
+    ]);
+    assert!(run(&ex, &job, &model).await.is_err());
+    assert!(load(&ex).await.return_stages.is_empty());
+}
+
+#[tokio::test]
+async fn invalid_final_gets_one_tool_free_rewrite_with_evidence_and_billed_usage() {
+    let (db, job) = project(FAIL, Some(Default::default()));
+    let (_dir, ex) = executor(db);
+    let mut invalid = reply(
+        "Faltou conferir foundation:Hidden_101.",
+        vec![],
+        "completed",
+    );
+    invalid
+        .thinking_blocks
+        .push(crate::ai::ThinkingBlock::RedactedThinking {
+            data: "private-marker".into(),
+        });
+    let model = Model::new(vec![
+        reply(
+            "",
+            vec![call(
+                "check",
+                "describe_individual",
+                json!({"iris":["test:objective"],"reason":"Conferir referência"}),
+            )],
+            "tool_use",
+        ),
+        invalid,
+        reply(
+            "Falta o período anterior. Verifique o registro da colheita.",
+            vec![],
+            "end_turn",
+        ),
+    ]);
+    let mut metrics = None;
+    let mut req = job.request().unwrap();
+    req.max_tokens = Some(512);
+    let text = decision::coordinate(
+        &job,
+        &ex,
+        None,
+        &model,
+        req,
+        |_| Ok(()),
+        "test",
+        &mut metrics,
+    )
+    .await
+    .unwrap();
+    assert!(text.contains("Falta o período anterior") && text.contains("não concluiu"));
+    assert!(!text.contains("Hidden_101"));
+    let usage = metrics.unwrap().1.unwrap();
+    assert_eq!(
+        (
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_input_tokens
+        ),
+        (360, 30, 210)
+    );
+    assert!(load(&ex).await.return_stages.is_empty());
+    let history = model.history.lock().unwrap();
+    assert_eq!(history.len(), 3);
+    let final_req = &history[2];
+    assert!(
+        final_req.tools.is_none()
+            && final_req.tool_choice.is_none()
+            && !final_req.supports_web_tools
+    );
+    assert!(final_req.max_tokens.is_some_and(|limit| limit <= 512));
+    let context = format!("{:?}", final_req.messages);
+    assert!(context.contains("período anterior") && context.contains("test:objective"));
+    assert!(!context.contains("Hidden_101") && !context.contains("private-marker"));
+}
+
+#[tokio::test]
+async fn rewrite_never_runs_a_tool_or_exceeds_one_attempt_and_skips_incomplete_stops() {
+    for (stop, repair, count) in [
+        ("stop", tool("forbidden", O), 2),
+        (
+            "end_turn",
+            reply("foundation:Hidden_102", vec![], "stop"),
+            2,
+        ),
+        ("length", reply("Não deve ser usado", vec![], "stop"), 1),
+    ] {
+        let (db, job) = project(DONE, Some(Default::default()));
+        let (_dir, ex) = executor(db);
+        let model = Model::new(vec![reply(&"x".repeat(901), vec![], stop), repair]);
+        let result = run(&ex, &job, &model).await;
+        let text = result.unwrap_or_else(|_| job.fallback(false));
+        assert!(
+            text.contains(&job.task)
+                && !text.contains("Hidden_102")
+                && !text.contains("Não deve ser usado")
+        );
+        assert!(!text.contains("entregou o resultado"));
+        assert_eq!(model.history.lock().unwrap().len(), count);
+        assert!(load(&ex).await.return_stages.is_empty());
+    }
+}
+
+#[test]
+fn property_proof_needs_the_matching_typed_row_and_a_current_snapshot() {
+    let property = "test:yield";
+    let args = json!({"operations":[{"iri":property}]});
+    let response = |data: Value| functions::ToolResult {
+        success: true,
+        result: Some(data),
+        concept: None,
+        error: None,
+    };
+    let row = json!({"iri":property,"property_type":"datatype"});
+    for data in [
+        json!({"results":[{"properties":[row]}]}),
+        json!({"results":[{"iri":"test:other","property_type":"datatype"}]}),
+        json!({"results":[{"iri":property}]}),
+        json!({"results":[row,row]}),
+        json!({"results":[{"iri":property,"property_type":"object","error":"missing"}]}),
+    ] {
+        assert!(exact_iris("describe_property", &args, &response(data)).is_empty());
+    }
+    let read = response(json!({"results":[row]}));
+    assert!(exact_iris("search", &args, &read).is_empty());
+    let mut effects = evidence::Effects::default();
+    effects.writes = 1;
+    effects.targets.insert(property.into());
+    let (mut db, job) = project(FAIL, Some(effects));
+    add(
+        &mut db,
+        &[link(property, "rdf:type", "owl:DatatypeProperty")],
+    );
+    let snapshot = owl::current_snapshot_tx(&db).unwrap();
+    let verified = exact_iris("describe_property", &args, &read)
+        .into_iter()
+        .map(|id| (id, snapshot))
+        .collect();
+    assert!(job.authorize_stage(&db, O, None, &verified).is_ok());
+    add(&mut db, &[link(property, "rdfs:range", "xsd:integer")]);
+    assert!(job.authorize_stage(&db, O, None, &verified).is_err());
+}
+
+#[tokio::test]
+async fn rewrite_obeys_budget_and_logs_only_a_static_failure_category() {
+    let (db, job) = project(FAIL, Some(Default::default()));
+    let (_dir, ex) = executor(db);
+    let model = Model::new(vec![reply(
+        "Contato: synthetic@example.invalid",
+        vec![],
+        "stop",
+    )]);
+    let result = decision::coordinate(
+        &job,
+        &ex,
+        None,
+        &model,
+        job.request().unwrap(),
+        |wire| {
+            if wire.tools.is_none() {
+                Err("sensitive-marker".into())
+            } else {
+                Ok(())
+            }
+        },
+        "test",
+        &mut None,
+    )
+    .await;
+    assert_eq!(result.unwrap_err(), "context_budget");
+    assert_eq!(model.history.lock().unwrap().len(), 1);
+    let text = job.fallback(false);
+    assert!(
+        text.contains("não concluiu")
+            && !text.contains("synthetic@")
+            && !text.contains("sensitive-marker")
+    );
+    assert!(load(&ex).await.return_stages.is_empty());
 }

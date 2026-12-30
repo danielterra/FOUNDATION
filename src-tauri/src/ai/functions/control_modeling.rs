@@ -124,18 +124,30 @@ impl TaskControls {
         fields(name).is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn execute(
         &self,
         conn: &mut Connection,
         call: &ToolCall,
         app: Option<&tauri::AppHandle>,
     ) -> ToolResult {
+        self.execute_observed(conn, call, app, &mut false)
+    }
+
+    pub(crate) fn execute_observed(
+        &self,
+        conn: &mut Connection,
+        call: &ToolCall,
+        app: Option<&tauri::AppHandle>,
+        rolled_back: &mut bool,
+    ) -> ToolResult {
+        *rolled_back = false;
         let Ok(mut created) = self.created.lock() else {
             return denied("Control ownership unavailable");
         };
         let operations = &call.arguments["operations"];
         let class_call = call.name == "define_class";
-        let result = batch::run_atomic(conn, operations, app, |conn, op| {
+        let result = batch::run_atomic_observed(conn, operations, app, rolled_back, |conn, op| {
             if let Err(error) = self.validate(conn, &call.name, op, &created) {
                 return denied(error);
             }

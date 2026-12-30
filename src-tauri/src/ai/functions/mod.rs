@@ -377,6 +377,20 @@ pub fn execute_tool(
     app: Option<&tauri::AppHandle>,
     conversation_id: Option<&str>,
 ) -> ToolResult {
+    execute_tool_observed(conn, call, app, conversation_id, &mut false)
+}
+
+// @ac foundation:AcceptanceCriterion_1798643381166
+// This evidence belongs to one local invocation. Never take it from tool
+// arguments or include it in the result sent to MCP or a model.
+pub(crate) fn execute_tool_observed(
+    conn: &mut Connection,
+    call: &ToolCall,
+    app: Option<&tauri::AppHandle>,
+    conversation_id: Option<&str>,
+    rolled_back: &mut bool,
+) -> ToolResult {
+    *rolled_back = false;
     let is_array_mode = get_available_tools()
         .iter()
         .any(|t| t.name == call.name && t.array_mode);
@@ -387,8 +401,8 @@ pub fn execute_tool(
     };
 
     match call.name.as_str() {
-        "define_class" => class::define_class(conn, args, app),
-        "define_property" => property::define_property(conn, args, app),
+        "define_class" => class::define_class(conn, args, app, rolled_back),
+        "define_property" => property::define_property(conn, args, app, rolled_back),
         "assert_individual" => individual::assert_individual(conn, args, app),
         "add_property_values" => individual::add_property_values(conn, args, app),
         "replace_property_values" => individual::replace_property_values(conn, args, app),

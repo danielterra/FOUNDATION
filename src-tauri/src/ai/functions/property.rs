@@ -12,8 +12,9 @@ pub fn define_property(
     conn: &mut Connection,
     args: &Value,
     app: Option<&tauri::AppHandle>,
+    rolled_back: &mut bool,
 ) -> ToolResult {
-    super::batch::run_atomic(conn, args, app, define_property_one)
+    super::batch::run_atomic_observed(conn, args, app, rolled_back, define_property_one)
 }
 
 // The base ontology defines hasStatus on these four domains. A single

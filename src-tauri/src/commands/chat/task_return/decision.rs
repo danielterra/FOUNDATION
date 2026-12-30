@@ -179,32 +179,11 @@ fn status(app: Option<&AppHandle>, job: &Job, phase: &str, label: &str, action: 
     }
 }
 
-fn record_entities(
-    result: &functions::ToolResult,
-    checked: &mut BTreeMap<String, i64>,
-    snapshot: i64,
-) {
-    if !result.success {
-        return;
-    }
-    if let Some(v) = &result.result {
-        for key in ["individuals", "classes", "properties"] {
-            for item in v[key].as_array().into_iter().flatten() {
-                if item.get("error").is_none() && item["found"] != false {
-                    if let Some(id) = item["iri"].as_str() {
-                        checked.insert(id.into(), snapshot);
-                    }
-                }
-            }
-        }
-    }
-}
-
 async fn read(
     ex: &DbExecutor,
     job: &Job,
     call: functions::ToolCall,
-) -> Result<(functions::ToolResult, i64), String> {
+) -> Result<(functions::ToolResult, i64, BTreeSet<String>), String> {
     let item = job.clone();
     let candidates = if call.name == "search" {
         functions::individual::prepare_search_candidates(&call.arguments).await
@@ -223,7 +202,8 @@ async fn read(
                 item.context.scope.chat_allows("describe_individual"),
             )
         };
-        Ok((result, snapshot))
+        let ids = exact_iris(&call.name, &call.arguments, &result);
+        Ok((result, snapshot, ids))
     })
     .await
 }
@@ -271,6 +251,8 @@ fn add_usage(total: &mut Option<UsageInfo>, usage: Option<UsageInfo>) {
     }
 }
 
+// Return only static categories to the receipt worker. Provider errors and
+// read failures can contain private prompts, report fragments or tool input.
 pub(super) async fn coordinate<G: GenerateOnce>(
     job: &Job,
     ex: &DbExecutor,
@@ -280,23 +262,34 @@ pub(super) async fn coordinate<G: GenerateOnce>(
     admit: impl Fn(&mut GenerateRequest) -> Result<(), String>,
     model: &str,
     metadata: &mut Option<(String, Option<UsageInfo>)>,
-) -> Result<String, String> {
+) -> Result<String, &'static str> {
     let mut checked = BTreeMap::new();
+    let mut failed_verification = false;
+    let mut missing_checks = BTreeSet::new();
+    let mut rewriting = false;
     for round in 0..engine::MAX_TOOL_LOOPS {
         status(app, job, "llm", "Pensando", None);
         let item = job.clone();
-        ex.read(move |db| item.unchanged(db)).await?;
+        ex.read(move |db| item.unchanged(db))
+            .await
+            .map_err(|_| "origin_or_scope_changed")?;
         let mut wire = request.clone();
-        if let Err(e) = admit(&mut wire) {
+        if admit(&mut wire).is_err() {
             if round != 0 || job.report.len() <= 1024 {
-                return Err(e);
+                return Err("context_budget");
             }
             wire = request.clone();
-            wire.messages = job.request_with_preview(1024).ok_or(e)?.messages;
+            wire.messages = job
+                .request_with_preview(1024)
+                .ok_or("context_budget")?
+                .messages;
             request.messages = wire.messages.clone();
-            admit(&mut wire)?;
+            admit(&mut wire).map_err(|_| "context_budget")?;
         }
-        let reply = provider.generate_once(wire).await?;
+        let reply = provider
+            .generate_once(wire)
+            .await
+            .map_err(|_| "provider_generation")?;
         let metrics = metadata.get_or_insert_with(|| {
             (
                 reply.model_used.clone().unwrap_or_else(|| model.into()),
@@ -304,14 +297,42 @@ pub(super) async fn coordinate<G: GenerateOnce>(
             )
         });
         add_usage(&mut metrics.1, reply.usage.clone());
+        if rewriting {
+            // Never dispatch a call supplied in a formatting-only response.
+            return job.summary(&reply).ok_or("invalid_rewrite");
+        }
         if reply.tool_calls.is_empty() {
-            return job.summary(&reply).ok_or("No verifiable answer.".into());
+            if let Some(text) = job.summary(&reply) {
+                return Ok(text);
+            }
+            if !finished_text(&reply) {
+                return Err("incomplete_answer");
+            }
+            // Keep the original evidence and matched call/result pairs. Do not
+            // echo the untrusted draft or any reasoning into the next request.
+            // This consumes one of the existing rounds under the same budget.
+            rewriting = true;
+            request.tools = None;
+            request.tool_choice = None;
+            request.supports_web_tools = false;
+            request.max_tokens = Some(request.max_tokens.unwrap_or(2048).min(2048));
+            request
+                .system
+                .get_or_insert_with(String::new)
+                .push_str(concat!(
+                    "\n\nA resposta anterior não passou na verificação de formato. ",
+                    "Escreva apenas a síntese final, em até 900 caracteres, sem ferramentas. ",
+                    "Preserve o diagnóstico, o que foi comprovado, a lacuna e o próximo passo. ",
+                    "Não exponha dados pessoais, identificadores, links, comandos ou raciocínio. ",
+                    "Não anuncie êxito sem comprovação."
+                ));
+            continue;
         }
         if !matches!(
             reply.stop_reason.as_deref(),
             Some("tool_use" | "tool_calls" | "function_call")
         ) {
-            return Err("Incomplete tool request.".into());
+            return Err("incomplete_tool_request");
         }
         let mut seen = BTreeSet::new();
         let mut calls = vec![];
@@ -323,7 +344,7 @@ pub(super) async fn coordinate<G: GenerateOnce>(
                 || !seen.insert(id.clone())
                 || !request.tools.iter().flatten().any(|t| t.name == name)
             {
-                return Err("Invalid or unavailable tool.".into());
+                return Err("invalid_or_unavailable_tool");
             }
             calls.push(ContentBlock::ToolUse {
                 id: id.clone(),
@@ -334,7 +355,7 @@ pub(super) async fn coordinate<G: GenerateOnce>(
             let reason = args
                 .as_object_mut()
                 .and_then(|m| m.remove("reason"))
-                .ok_or("Missing action label.")?;
+                .ok_or("missing_action_label")?;
             let action = step_intent::action(&name, reason.as_str().unwrap_or_default());
             if name == "delegate_task" {
                 if combined {
@@ -349,7 +370,7 @@ pub(super) async fn coordinate<G: GenerateOnce>(
                 continue;
             }
             if !verification(&name) {
-                return Err("Only verification reads are permitted.".into());
+                return Err("unavailable_verification");
             }
             status(
                 app,
@@ -358,12 +379,27 @@ pub(super) async fn coordinate<G: GenerateOnce>(
                 "Conferindo informações",
                 action.as_deref(),
             );
-            let automation = if name == "get_automation" {
-                args["automation_iri"].as_str().map(str::to_owned)
-            } else {
-                None
+            let targets: Vec<String> = match name.as_str() {
+                "describe_property" => args["operations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|op| op["iri"].as_str().map(str::to_owned))
+                    .collect(),
+                "describe_class" | "describe_individual" => args["iris"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|id| id.as_str().map(str::to_owned))
+                    .collect(),
+                "get_automation" => args["automation_iri"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .into_iter()
+                    .collect(),
+                _ => Vec::new(),
             };
-            let (result, snapshot) = read(
+            let (result, snapshot, ids) = read(
                 ex,
                 job,
                 functions::ToolCall {
@@ -371,12 +407,20 @@ pub(super) async fn coordinate<G: GenerateOnce>(
                     arguments: args,
                 },
             )
-            .await?;
-            record_entities(&result, &mut checked, snapshot);
-            if let Some(id) = automation.filter(|_| result.success) {
-                checked.insert(id, snapshot);
+            .await
+            .map_err(|_| "verification_read")?;
+            if !result.success || result.error.is_some() {
+                // A failed verification invalidates earlier proof. A subsequent
+                // search cannot restore it. Recheck the affected entities.
+                failed_verification = true;
+                missing_checks.extend(targets);
+                checked.clear();
+            } else if !ids.is_empty() {
+                missing_checks.retain(|id| !ids.contains(id));
+                failed_verification = !missing_checks.is_empty();
+                checked.extend(ids.into_iter().map(|id| (id, snapshot)));
             }
-            let text = serde_json::to_string(&result).map_err(|e| e.to_string())?;
+            let text = serde_json::to_string(&result).map_err(|_| "verification_encoding")?;
             results.push(ContentBlock::ToolResult {
                 tool_use_id: id,
                 content: Value::String(text),
@@ -384,6 +428,9 @@ pub(super) async fn coordinate<G: GenerateOnce>(
             });
         }
         if let Some((mut args, action)) = dispatch {
+            if failed_verification {
+                return Err("verification_failed");
+            }
             status(
                 app,
                 job,
@@ -391,7 +438,9 @@ pub(super) async fn coordinate<G: GenerateOnce>(
                 "Encaminhando ao especialista",
                 action.as_deref(),
             );
-            let child = delegate(ex, job, app, &checked, &mut args).await?;
+            let child = delegate(ex, job, app, &checked, &mut args)
+                .await
+                .map_err(|_| "stage_not_verified")?;
             return Ok(job.confirmation(&child));
         }
         request
@@ -401,7 +450,7 @@ pub(super) async fn coordinate<G: GenerateOnce>(
             .messages
             .push(ChatMessage::with_blocks("user", results));
     }
-    Err("Tool round budget exhausted.".into())
+    Err("round_budget")
 }
 
 pub(super) async fn run(
@@ -410,7 +459,7 @@ pub(super) async fn run(
     job: &Job,
     mut request: GenerateRequest,
     metadata: &mut Option<(String, Option<UsageInfo>)>,
-) -> Result<String, String> {
+) -> Result<String, &'static str> {
     let name = job.conversation.clone();
     let handle = app.clone();
     let (cfg, system) = ex
@@ -429,16 +478,22 @@ pub(super) async fn run(
             system.push_str(POLICY);
             Ok((cfg, system))
         })
-        .await?;
+        .await
+        .map_err(|_| "configuration")?;
     if cfg.agent_iri != job.pending.agent
         || cfg.tool_scope != job.context.scope
         || cfg.model_identifier.is_empty()
     {
-        return Err("Unverified agent.".into());
+        return Err("unverified_agent");
     }
     request.system = Some(system);
-    let provider = engine::chat_provider(app, ex, &cfg).await?;
-    let (budget, reserve) = cfg.budget.for_provider(&provider, cfg.max_output_tokens)?;
+    let provider = engine::chat_provider(app, ex, &cfg)
+        .await
+        .map_err(|_| "provider_setup")?;
+    let (budget, reserve) = cfg
+        .budget
+        .for_provider(&provider, cfg.max_output_tokens)
+        .map_err(|_| "provider_budget")?;
     request.max_tokens = Some(reserve);
     coordinate(
         job,

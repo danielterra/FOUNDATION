@@ -8,6 +8,8 @@ use crate::owl::{get_iri_property, get_literal_property, DbExecutor, Individual}
 
 type Result<T> = std::result::Result<T, String>;
 
+pub(crate) mod delegated_report;
+
 const MAX_TOOL_LOOPS: usize = 50;
 
 /// Statuses that permanently block execution — do not auto-start even if
@@ -356,7 +358,12 @@ fn finalize_task_result(
     }
     let (result, status) = match (result, loop_error) {
         (Some(result), None) => {
-            let status = if previous_status.as_deref() == Some("foundation:Rejected") {
+            // A delegated run can succeed only through the verified report
+            // path. A stand-alone task retains its existing literal contract.
+            let status = if previous_status.as_deref() == Some("foundation:Rejected")
+                || get_iri_property(conn, task_iri, "foundation:delegatedFromConversation")
+                    .map_err(|e| e.to_string())?.is_some()
+            {
                 "foundation:Rejected"
             } else {
                 "foundation:Completed"
@@ -388,7 +395,7 @@ enum ReportStatus {
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TaskReport {
+pub(crate) struct TaskReport {
     status: ReportStatus,
     result: String,
 }
@@ -478,6 +485,38 @@ fn store_task_report(
     Ok(())
 }
 
+// @ac foundation:AcceptanceCriterion_1798643381157
+// Caller owns the same transaction as the durable return receipt.
+fn commit_outcome(
+    conn: &mut rusqlite::Connection, task: &str, start: i64, delegated: bool,
+    report: Option<&TaskReport>, last_text: &str, error: Option<&str>,
+) -> Result<Option<(String, String)>> {
+    if delegated && delegated_report::superseded(conn, task, start)? {
+        return Ok(None);
+    }
+    let status = get_iri_property(conn, task, "foundation:hasStatus").map_err(|e| e.to_string())?;
+    if status.as_deref() == Some(CANCELLED) {
+        return Ok(Some((String::new(), CANCELLED.into())));
+    }
+    if delegated {
+        if status.as_deref() != Some("foundation:InProgress") {
+            return Ok(None);
+        }
+        if let (Some(report), None) = (report, error) {
+            let status = match report.status {
+                ReportStatus::Completed => "foundation:Completed",
+                ReportStatus::Rejected => "foundation:Rejected",
+            };
+            set_result(conn, task, &report.result)?;
+            set_status(conn, task, status)?;
+            return Ok(Some((report.result.clone(), status.into())));
+        }
+    } else if let Some(report) = report {
+        store_task_report(conn, task, start, report)?;
+    }
+    finalize_task_result(conn, task, start, last_text, error).map(Some)
+}
+
 // @ac foundation:AcceptanceCriterion_1798510956797
 fn task_context_window(provider: &crate::ai::AiProvider, configured: usize) -> u32 {
     let preference = u32::try_from(configured).unwrap_or(u32::MAX);
@@ -494,6 +533,7 @@ pub(crate) fn execution_instructions(
     assignee: &str,
     task: &str,
     scope: &crate::ai::tool_scope::Scope,
+    delegated: bool,
 ) -> String {
     let mut instructions = format!(concat!(
         "You are the assigned specialist ({0}). Own the requested outcome. ",
@@ -515,7 +555,9 @@ pub(crate) fn execution_instructions(
         "Reject only if no safe authorized path remains. Report verified work, evidence, ",
         "alternatives tried or ruled out, the precise blocker and the smallest next action. "
     ));
-    if scope.allows("replace_property_values") {
+    if delegated {
+        instructions.push_str(delegated_report::INSTRUCTIONS);
+    } else if scope.allows("replace_property_values") {
         instructions.push_str(&format!(concat!(
             "When ready, record foundation:result on {0} via replace_property_values. ",
             "For terminal inability include foundation:hasStatus = foundation:Rejected ",
@@ -553,7 +595,7 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
                 // @ac foundation:AcceptanceCriterion_1798544685724
                 // A missing presentation link must not make the task fail.
                 let viewer = get_iri_property(conn, &task_iri, "foundation:delegatedFromConversation")
-                    .ok().flatten().map(|parent| {
+                    .map_err(|e| e.to_string())?.map(|parent| {
                         let name = get_literal_property(conn, &agent_iri, "rdfs:label")
                             .ok().flatten().unwrap_or_else(|| "Especialista".into());
                         (parent, name)
@@ -603,7 +645,8 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     };
 
     let assignee = viewer.as_ref().map(|(_, name)| name.as_str()).unwrap_or(&agent_iri);
-    let instructions = execution_instructions(assignee, task_iri, &agent_config.tool_scope);
+    let delegated = viewer.is_some();
+    let instructions = execution_instructions(assignee, task_iri, &agent_config.tool_scope, delegated);
     let task_prompt = format!(
         "currentDateTime: {}\n\nYou are executing the task: **{}**\n\n## Task Description\n{}{}\n\n## Execution and final report\n{}\n\nPreserve the original task instructions.",
         current_datetime, label, description, behavior_section, instructions
@@ -629,6 +672,9 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     if let Some(delegation) = &delegation {
         task_mgr_tools.push(delegation.definition());
     }
+    if delegated {
+        task_mgr_tools.push(delegated_report::definition());
+    }
     for tool in task_mgr_tools.iter_mut() {
         crate::commands::chat::loop_tools::inject_reason_into_schema(&mut tool.input_schema);
     }
@@ -643,6 +689,7 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     let observer = crate::commands::chat::task_return::evidence::Observer::new(task_iri);
     let loop_config = super::tool_loop::ToolLoopConfig {
         task_effects: Some(observer.clone()),
+        assignment: delegated.then(|| delegated_report::Assignment::new(task_iri, start_tx, &agent_iri)),
         procedure,
         budget: agent_config.budget,
         context_window: task_context_window(&agent_config.provider, agent_config.max_input_tokens),
@@ -670,6 +717,7 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     .await;
 
     let (last_text, loop_error, report) = match output {
+        Ok(output) if delegated => (output.last_text, None, output.report),
         Ok(output) => {
             let task = task_iri.to_string();
             let has_result = executor.read(move |conn| {
@@ -729,14 +777,11 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     let task_iri_done = task_iri.to_string();
     let outcome = executor
         .write(move |conn| -> Result<String> {
-            let (result_text, status) = crate::owl::with_transaction(conn, |conn| {
-                if let Some(report) = report.as_ref().filter(|_| {
-                    get_iri_property(conn, &task_iri_done, "foundation:hasStatus")
-                        .is_ok_and(|s| s.as_deref() != Some(CANCELLED))
-                }) {
-                    store_task_report(conn, &task_iri_done, start_tx, report)?;
-                }
-                let outcome = finalize_task_result(conn, &task_iri_done, start_tx, &last_text, loop_error.as_deref())?;
+            let saved = crate::owl::with_transaction(conn, |conn| {
+                let Some(outcome) = commit_outcome(conn, &task_iri_done, start_tx, delegated,
+                    report.as_ref(), &last_text, loop_error.as_deref())? else {
+                    return Ok(None);
+                };
                 if let Some(origin) = get_iri_property(conn, &task_iri_done, "foundation:delegatedFromConversation")
                     .map_err(|e| e.to_string())?
                 {
@@ -745,8 +790,9 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
                         conn, &origin, &task_iri_done, start_tx, &outcome.1, Some(effects),
                     )?;
                 }
-                Ok(outcome)
+                Ok(Some(outcome))
             })?;
+            let Some((result_text, status)) = saved else { return Ok(String::new()); };
             if status == "foundation:Completed" {
                 super::task_blocker::check_and_unblock(conn, &task_iri_done);
                 // The result may have been written while this run was still active.
@@ -759,6 +805,10 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
             serde_json::to_string(&(conv, result_text, status)).map_err(|e| e.to_string())
         })
         .await?;
+    if outcome.is_empty() {
+        // Another run or terminal writer owns the result and receipt.
+        return Ok(String::new());
+    }
     let (delegated_conv_iri, result_text, status): (String, String, String) =
         serde_json::from_str(&outcome).map_err(|e| e.to_string())?;
 
@@ -1106,7 +1156,7 @@ mod tests {
         t
     }
 
-    fn result_fixture() -> rusqlite::Connection {
+    pub(super) fn result_fixture() -> rusqlite::Connection {
         let mut conn = setup_test_db();
         let iri = |s: &str| Object::Iri(s.to_string());
         insert(&mut conn, &[
@@ -1144,6 +1194,58 @@ mod tests {
         assert_eq!(status, "foundation:Rejected");
         assert!(reason.contains("No access"));
         assert_eq!(get_literal_property(&conn, "test:task", "foundation:result").unwrap().as_deref(), Some(reason.as_str()));
+    }
+
+    // @bug foundation:Bug_1798643381066
+    #[test]
+    fn delegated_partial_literal_is_not_a_completion_receipt() {
+        let mut db = result_fixture();
+        let id = "test:task";
+        insert(&mut db, &[Triple::new(id,"foundation:delegatedFromConversation", Object::Iri("test:origin".into()))]);
+        let start = crate::owl::current_snapshot_tx(&db).unwrap();
+        set_result(&mut db, id, "Definitions created. No instances or values verified.").unwrap();
+        let (_, status) = finalize_task_result(&mut db, id, start, "", None).unwrap();
+        assert_ne!(status, "foundation:Completed");
+        assert!(get_literal_property(&db,id,"foundation:result").unwrap().unwrap().contains("Definitions created"));
+    }
+
+    #[test]
+    fn delegated_cancel_or_newer_assignment_wins_over_the_terminal_report() {
+        let task = "test:task";
+        for cancelled in [true, false] {
+            let mut db = result_fixture();
+            insert(&mut db, &[
+                Triple::new(CANCELLED, "rdf:type", Object::Iri("foundation:Status".into())),
+                Triple::new("foundation:InProgress", "rdf:type", Object::Iri("foundation:Status".into())),
+            ]);
+            set_status(&mut db, task, "foundation:InProgress").unwrap();
+            let start = crate::owl::current_snapshot_tx(&db).unwrap();
+            let report = parse_task_report(r#"{"status":"completed","result":"Old work"}"#).unwrap();
+            if cancelled {
+                set_status(&mut db, task, CANCELLED).unwrap();
+            } else {
+                insert(&mut db, &[Triple::new(task, "foundation:startedAt", Object::Literal {
+                    value: "2026-10-10T01:00:00Z".into(), datatype: Some("xsd:dateTime".into()), language: None,
+                })]);
+            }
+            assert!(delegated_report::active(&db, task, start).is_err());
+            let outcome = commit_outcome(&mut db, task, start, true, Some(&report), "", None).unwrap();
+            assert_eq!(outcome.map(|(_, s)| s), cancelled.then(|| CANCELLED.to_owned()));
+            assert!(get_literal_property(&db, task, "foundation:result").unwrap().is_none());
+            let status = get_iri_property(&db, task, "foundation:hasStatus").unwrap().unwrap();
+            assert_eq!(status, if cancelled { CANCELLED } else { "foundation:InProgress" });
+        }
+    }
+
+    #[test]
+    fn delegated_report_cannot_replace_a_concurrent_result() {
+        let mut db = result_fixture();
+        let task = "test:task";
+        let start = crate::owl::current_snapshot_tx(&db).unwrap();
+        set_result(&mut db, task, "New result").unwrap();
+        let old = parse_task_report(r#"{"status":"completed","result":"Old result"}"#).unwrap();
+        assert!(commit_outcome(&mut db, task, start, true, Some(&old), "", None).unwrap().is_none());
+        assert_eq!(get_literal_property(&db, task, "foundation:result").unwrap().as_deref(), Some("New result"));
     }
 
     #[test]

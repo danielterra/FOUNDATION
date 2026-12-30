@@ -414,7 +414,7 @@ async fn task_loop_checks_one_rejection_then_executes_an_alternative_or_records_
             crate::commands::chat::loop_tools::inject_reason_into_schema(&mut tool.input_schema);
         }
         let role = if writable { "Ontologist" } else { "Reader" };
-        let prompt = execution_instructions(role, TASK, &scope);
+        let prompt = execution_instructions(role, TASK, &scope, false);
         let config = tool_loop::ToolLoopConfig {
             tools,
             control_modeling: controls,
@@ -505,4 +505,134 @@ async fn task_loop_checks_one_rejection_then_executes_an_alternative_or_records_
         .await
         .unwrap();
     }
+}
+
+// @bug foundation:Bug_1798643381066
+// @ac foundation:AcceptanceCriterion_1798643381142
+#[tokio::test]
+async fn grouped_sum_needs_coverage_when_one_balance_awaits_an_optional_input() {
+    use crate::core_ontology::materialization::{
+        append_formula_result_if_fresh, append_formula_waiting_if_fresh,
+        formula_materialization_iri,
+    };
+
+    const OLD: &str = "test:legacy";
+    const NEW: &str = "test:recent";
+    const DUE: &str = "test:outstanding";
+    const STATE: &str = "foundation:materializationState";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("coverage.db");
+    let mut db =
+        crate::eavto::connection::initialize_db_with_emit_deferred(&path, None::<fn(&str, Value)>)
+            .unwrap();
+    let mut facts = vec![
+        link("test:group", "rdf:type", "test:Balance"),
+        link("test:members", "rdfs:domain", "test:Balance"),
+        link("test:group", "test:members", OLD),
+        link("test:group", "test:members", NEW),
+        link(OLD, "rdf:type", "test:Obligation"),
+        link(NEW, "rdf:type", "test:Obligation"),
+        literal(OLD, "test:amount", "60", "xsd:decimal"),
+        literal(NEW, "test:amount", "45", "xsd:decimal"),
+        // An old stored balance has no materialization marker.
+        literal(OLD, DUE, "60", "xsd:decimal"),
+        link("test:settles", "rdfs:domain", "test:Payment"),
+        link("test:p1", "rdf:type", "test:Payment"),
+        link("test:p1", "test:settles", NEW),
+        literal("test:p1", "test:amount", "15", "xsd:decimal"),
+        literal(
+            "test:paid",
+            "foundation:aggregation",
+            "SOMA({{test:settles}}.test:amount)",
+            "xsd:string",
+        ),
+        literal(
+            DUE,
+            "foundation:formula",
+            "{{test:amount}} + {{test:interest}} - {{test:paid}}",
+            "xsd:string",
+        ),
+        literal(
+            "test:sum",
+            "foundation:aggregation",
+            "SOMA({{test:members}}.test:outstanding)",
+            "xsd:string",
+        ),
+    ];
+    let inputs = ["test:amount", "test:interest", "test:paid"];
+    facts.extend(inputs.map(|p| link(p, "rdfs:range", "xsd:decimal")));
+    owl::assert_raw_triples_with_tx(&mut db, &facts, "fixture").unwrap();
+    for (item, expected) in [(OLD, "0"), (NEW, "15")] {
+        let paid = aggregation::evaluate_aggregation_for_instance(&db, item, "test:paid").unwrap();
+        assert_eq!(paid, expected);
+        save_number(&mut db, item, "test:paid", &paid);
+        let error = formula::evaluate_formula_for_instance_raw(&db, item, DUE).unwrap_err();
+        assert!(
+            error.contains("Missing value for {{test:interest}}"),
+            "{error}"
+        );
+    }
+    let deps = inputs.map(|p| (Some(NEW.to_string()), p.to_string()));
+    let executor = owl::DbExecutor::new(db, path);
+    append_formula_waiting_if_fresh(
+        &executor,
+        NEW.into(),
+        DUE.into(),
+        executor.current_snapshot_tx().await.unwrap(),
+        deps.to_vec(),
+    )
+    .await
+    .unwrap();
+    let check_group = |conn: &Connection, state: &str, due: Option<&str>, total: &str| {
+        let get = |id: &str, p: &str| owl::get_literal_property(conn, id, p).unwrap();
+        let mut members = owl::get_all_iri_properties(conn, "test:group", "test:members").unwrap();
+        members.sort();
+        assert_eq!(members, [OLD, NEW]);
+        assert_eq!(get(&formula_materialization_iri(OLD, DUE), STATE), None);
+        assert_eq!(get(OLD, "test:interest"), None);
+        assert_eq!(get(OLD, DUE).as_deref(), Some("60"));
+        assert_eq!(get(NEW, "test:paid").as_deref(), Some("15"));
+        assert_eq!(
+            get(&formula_materialization_iri(NEW, DUE), STATE).as_deref(),
+            Some(state)
+        );
+        assert_eq!(get(NEW, DUE).as_deref(), due);
+        let sum = aggregation::evaluate_aggregation_for_instance(conn, "test:group", "test:sum");
+        assert_eq!(sum.unwrap(), total);
+    };
+    executor
+        .read(move |conn| {
+            check_group(conn, "awaiting_input", None, "60");
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // The fixture supplies a known zero only for the recent member.
+    let due = executor
+        .write(|conn| {
+            save_number(conn, NEW, "test:interest", "0");
+            formula::evaluate_formula_for_instance_raw(conn, NEW, DUE)
+        })
+        .await
+        .unwrap();
+    append_formula_result_if_fresh(
+        &executor,
+        NEW.into(),
+        DUE.into(),
+        due,
+        "xsd:decimal".into(),
+        executor.current_snapshot_tx().await.unwrap(),
+        deps.to_vec(),
+    )
+    .await
+    .unwrap();
+    executor
+        .read(move |conn| {
+            // The member balance already includes the single payment.
+            check_group(conn, "current", Some("30"), "90");
+            Ok(())
+        })
+        .await
+        .unwrap();
 }

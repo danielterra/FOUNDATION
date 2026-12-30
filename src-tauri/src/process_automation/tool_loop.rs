@@ -1,7 +1,7 @@
 #[cfg(test)]
-use crate::ai::functions::execute_read_only_tool;
+use crate::ai::functions::{execute_read_only_tool, execute_tool as execute_fn};
 use crate::ai::functions::{
-    execute_tool as execute_fn, is_async_tool, is_read_only_tool,
+    execute_tool_observed, is_async_tool, is_read_only_tool,
     ToolCall as FunctionToolCall,
 };
 use crate::ai::providers::{ContentBlock, MessageContent, ToolDefinition};
@@ -33,6 +33,7 @@ const DEFAULT_TEMPERATURE: f32 = 0.3;
 const DEFAULT_MAX_ITERATIONS: usize = 100;
 
 pub struct ToolLoopConfig {
+    pub(crate) assignment: Option<super::task_manager::delegated_report::Assignment>,
     // @ac foundation:AcceptanceCriterion_1798601004105
     pub(crate) task_effects: Option<crate::commands::chat::task_return::evidence::Observer>,
     pub(crate) budget: crate::ai::context_budget::Budget,
@@ -120,6 +121,7 @@ impl Default for ToolLoopConfig {
             context_window: 180_000,
             persist_to: None,
             task_effects: None,
+            assignment: None,
             empty_response_max_retries: 3,
             empty_response_backoff_initial_ms: 500,
             empty_response_backoff_ceiling_ms: 4_000,
@@ -149,6 +151,7 @@ pub struct CompletionToolConfig {
 }
 
 pub struct ToolLoopOutput {
+    pub(crate) report: Option<super::task_manager::TaskReport>,
     /// All messages in order: initial + every assistant/tool-result turn.
     pub messages: Vec<ChatMessage>,
     /// Text of the last assistant response.
@@ -222,6 +225,8 @@ pub(crate) async fn run_with_generator(
     config.context_window = budget.input(reserve)?.0.min(u32::MAX as usize) as u32;
     let mut messages = initial_messages;
     let mut last_text = String::new();
+    let mut report = None;
+    let mut reminded = false;
     let mut completion: Option<CompletionResult> = None;
     let mut pending_compaction_before = None;
     let mut search_hint = SearchRecoveryHint::default();
@@ -229,7 +234,7 @@ pub(crate) async fn run_with_generator(
     // Review a proposed rejection once, before any write. Never replay a tool,
     // split a report/status batch, or spend the last available turn on review.
     let mut reviewed = false;
-    let mut review_available = config.task_effects.is_some()
+    let mut review_available = config.assignment.is_none() && config.task_effects.is_some()
         && config.tools.iter().any(|t| is_read_only_tool(&t.name) && t.name != "unzip_file");
 
     let conv_label = config
@@ -248,6 +253,9 @@ pub(crate) async fn run_with_generator(
     // @story foundation:UserStory_1798067532359
     // @ac foundation:AcceptanceCriterion_1798544685644
     'outer: for iteration in 0..config.max_iterations {
+        if let Some(assignment) = &config.assignment {
+            assignment.ensure_active(executor).await?;
+        }
         super::task_activity::advance(app, conv_label, "thinking", None);
         emit_progress(
             executor,
@@ -368,13 +376,14 @@ pub(crate) async fn run_with_generator(
             content: MessageContent::ContentBlocks(assistant_blocks),
         };
         if let Some(ref p) = config.persist_to {
-            persist_message(
+            if persist_message(
                 executor,
                 &p.conv_iri,
                 &assistant_msg,
                 Some(&p.model_identifier),
-            )
-            .await;
+            ).await.is_err() && config.assignment.is_some() {
+                return Err("Could not record the delegated action before dispatch.".into());
+            }
         }
         messages.push(assistant_msg);
 
@@ -388,6 +397,16 @@ pub(crate) async fn run_with_generator(
         // call_with_empty_retry before reaching this point; if we arrive here with
         // a blank stop_reason it means tool calls were present (inferred path).
         if !wants_tools {
+            // A text-only answer is not a receipt. A single reminder keeps the
+            // specialist and the original tool history together. No replay.
+            if config.assignment.is_some() && !reminded && response.tool_calls.is_empty()
+                && matches!(stop_reason.as_str(), "stop" | "completed" | "end_turn" | "stop_sequence")
+                && iteration + 1 < config.max_iterations
+            {
+                reminded = true;
+                messages.push(ChatMessage::text("user", super::task_manager::delegated_report::INSTRUCTIONS));
+                continue;
+            }
             if stop_reason.is_empty() && !response.tool_calls.is_empty() {
                 crate::commands::log_backend("warn", &format!(
                     "[tool_loop] iter={} blank stop_reason but {} tool call(s) present — continuing",
@@ -408,6 +427,13 @@ pub(crate) async fn run_with_generator(
         let mut collect_report = false;
         let mut result_blocks: Vec<ContentBlock> = Vec::new();
 
+        let submission = config.assignment.as_mut()
+            .filter(|a| a.report_batch(&response.tool_calls))
+            .map(|a| a.submit(&response.tool_calls, &config.tools, config.control_modeling.is_some(),
+                iteration + 1 < config.max_iterations));
+        if let Some(Ok(_)) = &submission {
+            super::task_activity::advance(app, conv_label, "report", None);
+        }
         for tc in &response.tool_calls {
             // The provider can return a tool that was not advertised. Reject it
             // before completion handling or any tool dispatch.
@@ -416,6 +442,17 @@ pub(crate) async fn run_with_generator(
                     tool_use_id: tc.id.clone(),
                     content: serde_json::Value::String("Tool is not available in this scope.".into()),
                     is_error: Some(true),
+                });
+                continue;
+            }
+            if let Some(outcome) = &submission {
+                result_blocks.push(ContentBlock::ToolResult {
+                    tool_use_id: tc.id.clone(),
+                    content: serde_json::Value::String(match outcome {
+                        Ok(_) => "Report received for final verification.".into(),
+                        Err(feedback) => feedback.clone(),
+                    }),
+                    is_error: Some(outcome.is_err()),
                 });
                 continue;
             }
@@ -525,9 +562,15 @@ pub(crate) async fn run_with_generator(
             )
             .await?;
             let tc_id = tc.id.clone();
+            if let Some(assignment) = &config.assignment {
+                if !is_read_only_tool(&tc.name) || tc.name == "unzip_file" {
+                    assignment.ensure_active(executor).await?;
+                }
+            }
             if let Some(observer) = &config.task_effects {
                 observer.start(&tc.name, &tc.input);
             }
+            let mut rolled_back = false;
             let result_json = if call.name == super::task_delegation::TOOL_NAME {
                 let delegation = config.task_delegation.as_ref().ok_or(
                     "Specialist delegation is unavailable in this task."
@@ -559,7 +602,10 @@ pub(crate) async fn run_with_generator(
                 let app_handle = app.cloned();
                 let read_call = call.clone();
                 let can_describe = config.tools.iter().any(|tool| tool.name == "describe_individual");
-                dispatch_sync_db_tool(
+                // Keep the transaction proof outside the model and MCP tool wire.
+                let (proof, mut received) = tokio::sync::oneshot::channel();
+                let run = config.assignment.as_ref().map(|a| (a.task.clone(), a.start_tx, a.assignee.clone()));
+                let dispatched = dispatch_sync_db_tool(
                     executor,
                     &tool_name,
                     move |conn| {
@@ -567,11 +613,15 @@ pub(crate) async fn run_with_generator(
                         serde_json::to_string(&result).map_err(|e| e.to_string())
                     },
                     move |conn| {
+                        if let Some((task, start, agent)) = run {
+                            super::task_manager::delegated_report::authorized(conn, &task, start, &agent, &call.name, control_modeling.is_some())?;
+                        }
+                        let mut rollback = false;
                         let mut execute = || match &control_modeling {
                             Some(scope) if scope.handles(&call.name) => {
-                                scope.execute(conn, &call, app_handle.as_ref())
+                                scope.execute_observed(conn, &call, app_handle.as_ref(), &mut rollback)
                             }
-                            _ => execute_fn(conn, &call, app_handle.as_ref(), None),
+                            _ => execute_tool_observed(conn, &call, app_handle.as_ref(), None, &mut rollback),
                         };
                         let r = match idempotency_context {
                             Some(context) => {
@@ -581,22 +631,30 @@ pub(crate) async fn run_with_generator(
                             }
                             None => execute(),
                         };
-                        serde_json::to_string(&r).map_err(|e| e.to_string())
+                        let encoded = serde_json::to_string(&r).map_err(|e| e.to_string())?;
+                        let _ = proof.send(rollback);
+                        Ok(encoded)
                     },
-                )
-                .await
-                .unwrap_or_else(|e| format!("\"{}\"", e))
+                ).await;
+                rolled_back = dispatched.is_ok() && received.try_recv().unwrap_or(false);
+                dispatched.unwrap_or_else(|e| format!("\"{}\"", e))
             };
 
             let tool_result: crate::ai::functions::ToolResult = serde_json::from_str(&result_json)
-                .unwrap_or(crate::ai::functions::ToolResult {
-                    success: false,
-                    result: None,
-                    error: Some(result_json.clone()),
-                    concept: None,
+                .unwrap_or_else(|_| {
+                    rolled_back = false;
+                    crate::ai::functions::ToolResult {
+                        success: false,
+                        result: None,
+                        error: Some(result_json.clone()),
+                        concept: None,
+                    }
                 });
             if let Some(observer) = &config.task_effects {
-                observer.finish(&tc.name, &tc.input, &tool_result);
+                observer.finish_observed(&tc.name, &tc.input, &tool_result, rolled_back);
+            }
+            if let Some(assignment) = &mut config.assignment {
+                assignment.observe(&tc.name, &tc.input, &tool_result);
             }
             emit_progress(
                 executor,
@@ -652,6 +710,10 @@ pub(crate) async fn run_with_generator(
                 tool_result_msg.tool_result_refs = refs;
             }
             messages.push(tool_result_msg);
+            if let Some(Ok(accepted)) = submission {
+                report = Some(accepted);
+                break;
+            }
             if collect_report {
                 break;
             }
@@ -659,6 +721,7 @@ pub(crate) async fn run_with_generator(
     }
 
     Ok(ToolLoopOutput {
+        report,
         messages,
         last_text,
         completion,
@@ -895,7 +958,7 @@ async fn persist_message(
     conv_iri: &str,
     msg: &ChatMessage,
     model: Option<&str>,
-) {
+) -> Result<()> {
     let persisted_content = compact_multimodal_tool_results(&msg.content);
     let blocks = super::agent_task::to_storage_blocks(&persisted_content);
     if let Err(e) = crate::commands::chat_storage::create_message(
@@ -907,7 +970,9 @@ async fn persist_message(
             "warn",
             &format!("[tool_loop] persist_message failed for {}: {}", conv_iri, e),
         );
+        return Err(e);
     }
+    Ok(())
 }
 
 pub(crate) fn compact_multimodal_tool_results(content: &MessageContent) -> MessageContent {

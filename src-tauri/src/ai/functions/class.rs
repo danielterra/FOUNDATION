@@ -319,6 +319,7 @@ pub fn define_class(
     conn: &mut Connection,
     args: &Value,
     app: Option<&tauri::AppHandle>,
+    rolled_back: &mut bool,
 ) -> ToolResult {
     // @story foundation:UserStory_1775152896820
     // @ac foundation:AcceptanceCriterion_1780779963345
@@ -326,7 +327,7 @@ pub fn define_class(
     // @ac foundation:AcceptanceCriterion_1780779963405
     // @ac foundation:AcceptanceCriterion_1780779963435
     // @ac foundation:AcceptanceCriterion_1780779963464
-    super::batch::run_atomic(conn, args, app, define_class_one)
+    super::batch::run_atomic_observed(conn, args, app, rolled_back, define_class_one)
 }
 
 pub(super) fn define_class_one(conn: &mut Connection, args: &Value) -> ToolResult {

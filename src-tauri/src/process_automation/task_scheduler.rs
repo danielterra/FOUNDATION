@@ -168,10 +168,6 @@ pub async fn start(app: AppHandle) {
         None => return,
     };
 
-    // Resume only committed, unacknowledged returns. Never rerun a task
-    // merely to reconstruct its response.
-    crate::commands::chat::task_return::recover(&app).await;
-
     // Reset any tasks that were InProgress when the app was last closed.
     // Only runs on initial startup — reload does NOT call this.
     let interrupted = match executor.read(collect_interrupted_tasks).await {
@@ -198,6 +194,15 @@ pub async fn start(app: AppHandle) {
                         .map_err(|error| error.to_string())?;
                     if status.as_deref() != Some("foundation:InProgress") || result.is_some() {
                         continue;
+                    }
+                    // A delegated write can have committed before the result.
+                    match super::task_manager::delegated_report::preserve_interrupted(conn, task_iri) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(_) => {
+                            log_backend("warn", "[task_scheduler] Unable to verify interrupted task. Replay skipped.");
+                            continue;
+                        }
                     }
                     if let Err(e) = Individual::clear_property(
                         conn,
@@ -246,6 +251,8 @@ pub async fn start(app: AppHandle) {
         }
     }
 
+    // Include any interrupted, unverified effects reconciled above.
+    crate::commands::chat::task_return::recover(&app).await;
     schedule(app).await;
 }
 
