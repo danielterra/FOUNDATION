@@ -580,20 +580,23 @@
   }
 
   async function defineClassProperty(propertyIri, vals) {
+    const classIri = entityId;
     savingClassProperty = true;
     try {
       await invoke('widget_inspector__define_class_property', {
-        classIri: entityId,
+        classIri,
         propertyIri: propertyIri ?? null,
         label: vals.label,
         propertyType: vals.propertyType,
         range: vals.range,
         unit: vals.unit ?? null,
         comment: vals.comment ?? null,
+        defaultValue: vals.defaultValue ?? null,
       });
-      showAddPropertyForm = false;
-    } catch (err) {
-      console.error('Failed to define class property:', err);
+      if (entityId === classIri) {
+        showAddPropertyForm = false;
+        scheduleLoad();
+      }
     } finally {
       savingClassProperty = false;
     }
@@ -699,6 +702,17 @@
     } catch (err) {
       console.error('Failed to remove input automation:', err);
     }
+  }
+
+  async function savePropertyDefault(propertyIri, defaultValue) {
+    const classIri = entityId;
+    const filled = await invoke('widget_inspector__set_property_default', {
+      classIri,
+      propertyIri,
+      defaultValue,
+    });
+    if (entityId === classIri) scheduleLoad();
+    return filled;
   }
 
   async function saveCardinality(propertyIri, minCount, maxCount) {
@@ -888,6 +902,7 @@
         return;
       }
       initialEntityId = nextEntityId;
+      showAddPropertyForm = false;
       entityLoadGeneration += 1;
       if (loadDebounceTimer !== null) {
         clearTimeout(loadDebounceTimer);
@@ -1207,6 +1222,7 @@
           onSaveReference={entityData.isClass || isLocked ? null : saveReferences}
           onClearProperty={entityData.isClass || isLocked ? null : clearProperty}
           onRemoveProperty={entityData.isClass && !isLocked ? initiateRemoveProperty : null}
+          onSaveDefault={entityData.isClass && !isLocked ? savePropertyDefault : null}
           onSaveCardinality={entityData.isClass && !isLocked ? saveCardinality : null}
           onSaveQueryConfig={entityData.isClass && !isLocked ? saveQueryConfig : null}
           onLoadMoreBacklinks={entityData.isClass ? null : loadMoreBacklinks}

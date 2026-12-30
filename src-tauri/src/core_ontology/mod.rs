@@ -10,6 +10,7 @@ pub mod ingestion;
 pub mod imap_transform_contract;
 pub mod inspector_property_order;
 pub mod materialization;
+pub mod property_defaults;
 pub mod property_configuration;
 pub mod qa_evidence;
 pub mod search;

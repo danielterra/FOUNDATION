@@ -18,6 +18,144 @@ fn setup_classes(conn: &mut Connection) {
 
 // ── define_property ──────────────────────────────────────────────────────────
 
+// @story foundation:UserStory_1798649316758
+// @ac foundation:AcceptanceCriterion_1798649316266
+#[test]
+fn responses_exposes_optional_typed_default_and_explicit_clear() {
+    use crate::ai::{openai_responses::OpenAIResponsesProvider, ChatMessage, GenerateRequest};
+    use serde_json::json;
+
+    let tool = crate::ai::functions::get_tool_definitions()
+        .into_iter()
+        .find(|tool| tool.name == "define_property")
+        .unwrap();
+    let provider = OpenAIResponsesProvider::new("fixture".into(), "gpt-6-luna".into(), 5);
+    let body = provider
+        .request_body(&GenerateRequest {
+            messages: vec![ChatMessage::text("user", "Define a reading")],
+            max_tokens: None,
+            temperature: None,
+            system: None,
+            blackboard_context: None,
+            tools: Some(vec![tool]),
+            supports_web_tools: false,
+            thinking: None,
+            tool_choice: None,
+        })
+        .unwrap();
+    let item = &body["tools"][0]["parameters"]["properties"]["operations"]["items"];
+    assert_eq!(item["required"], json!(["iri"]));
+    assert_eq!(
+        item["properties"]["default_value"]["anyOf"],
+        json!([{"type":"string"}, {"type":"number"}, {"type":"boolean"}, {"type":"null"}])
+    );
+    assert_eq!(
+        item["properties"]["clear_default"]["anyOf"],
+        json!([{"type":"boolean"}, {"type":"null"}])
+    );
+}
+
+// @story foundation:UserStory_1798649316758
+// @ac foundation:AcceptanceCriterion_1798649316428
+#[test]
+fn typed_default_failure_rolls_back_creation_and_clears_notifications() {
+    use crate::ai::functions::{batch, individual};
+    use serde_json::json;
+
+    let mut conn = setup_test_db();
+    setup_classes(&mut conn);
+    let result = execute_tool(
+        &mut conn,
+        &ToolCall {
+            name: "define_property".into(),
+            arguments: json!({"operations":[{
+                "iri":"test:enabled", "label":"Enabled", "property_type":"datatype",
+                "range":"xsd:boolean", "domains":["foundation:Event"], "default_value":false
+            }]}),
+        },
+        None,
+        None,
+    );
+    assert!(result.success, "{:?}", result.error);
+    assert_eq!(
+        crate::owl::defaults::get(&conn, "test:enabled").unwrap().as_deref(),
+        Some("false")
+    );
+    use crate::eavto::store::{drain_written_subject_predicates, drain_written_iri_objects, drain_written_triples};
+    assert!(!drain_written_triples().is_empty());
+    drain_written_subject_predicates();
+    drain_written_iri_objects();
+    // Only fail the final write of a default. The explicit creation and
+    // queued recalculation have already succeeded by then.
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER fail_default BEFORE INSERT ON triples
+         WHEN NEW.predicate='test:enabled'
+         BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;",
+    )
+    .unwrap();
+    let snapshot = crate::owl::current_snapshot_tx(&conn).unwrap();
+    let mut rollback = false;
+    let failed = batch::run_atomic_observed(
+        &mut conn,
+        &json!([{"class_iri":"foundation:Event", "label":"New", "icon":ICON}]),
+        None,
+        &mut rollback,
+        individual::assert_individual_one,
+    );
+    assert!(!failed.success && rollback && conn.is_autocommit());
+    assert!(failed.error.unwrap().contains("Failed to apply property defaults"));
+    assert!(drain_written_triples().is_empty());
+    assert!(drain_written_subject_predicates().is_empty());
+    assert!(drain_written_iri_objects().is_empty());
+    assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), snapshot);
+    assert!(batch::take_instance_recalcs_for_test().is_empty());
+}
+
+#[test]
+fn typed_default_class_edits_preserve_scope_until_explicit_clear() {
+    use serde_json::{json, Value};
+
+    let mut conn = setup_test_db();
+    setup_classes(&mut conn);
+    let mut one = |name: &str, op: Value| {
+        execute_tool(
+            &mut conn,
+            &ToolCall { name: name.into(), arguments: json!({"operations":[op]}) },
+            None,
+            None,
+        )
+    };
+    let field = "test:caption";
+    let current = "foundation:Event";
+    let other = "foundation:Task";
+    let created = one("define_property", json!({
+        "iri":field, "label":"Caption", "property_type":"datatype", "range":"xsd:string",
+        "domains":[current], "default_value":"new"
+    }));
+    assert!(created.success, "{:?}", created.error);
+    for op in [
+        json!({"iri":current, "add_properties":[field]}),
+        json!({"iri":other, "remove_properties":[field]}),
+    ] {
+        assert!(one("define_class", op).success);
+    }
+    let changes = [
+        json!({"iri":other, "add_properties":[field]}),
+        json!({"iri":current, "remove_properties":[field]}),
+    ];
+    for op in &changes {
+        let denied = one("define_class", op.clone());
+        assert!(!denied.success && denied.error.unwrap().contains("clear_default"));
+    }
+    let info = one("describe_property", json!({"iri":field})).result.unwrap();
+    assert_eq!(info["results"][0]["domains"], json!([current]));
+    assert_eq!(info["results"][0]["default_value"], "new");
+    assert!(one("define_property", json!({"iri":field, "clear_default":true})).success);
+    for op in changes {
+        assert!(one("define_class", op).success);
+    }
+}
+
 #[test]
 fn test_define_property_creates_object_property() {
     let mut conn = setup_test_db();

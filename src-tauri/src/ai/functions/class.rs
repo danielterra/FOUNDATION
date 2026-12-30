@@ -330,6 +330,31 @@ pub fn define_class(
     super::batch::run_atomic_observed(conn, args, app, rolled_back, define_class_one)
 }
 
+// @story foundation:UserStory_1798649316758
+// @ac foundation:AcceptanceCriterion_1798649316266
+// Editing the owning class must not silently change where a default applies.
+// A repeated request for the same membership has no effect on restrictions.
+fn default_domain_noop(
+    conn: &Connection,
+    property: &crate::owl::Property,
+    class: &str,
+    requested_membership: bool,
+) -> crate::owl::Result<bool> {
+    if crate::owl::defaults::get(conn, &property.iri)
+        .map_err(crate::owl::OwlError::ValidationError)?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    if property.domains.iter().any(|iri| iri == class) == requested_membership {
+        return Ok(true);
+    }
+    Err(crate::owl::OwlError::ValidationError(format!(
+        "Use define_property with clear_default=true on '{}' before changing its domains.",
+        property.iri
+    )))
+}
+
 pub(super) fn define_class_one(conn: &mut Connection, args: &Value) -> ToolResult {
     if let Some(result) = super::individual::reserved_mutation(args) {
         return result;
@@ -520,7 +545,10 @@ pub(super) fn define_class_one(conn: &mut Connection, args: &Value) -> ToolResul
         if let Some(remove_properties) = args.get("remove_properties").and_then(|v| v.as_array()) {
             for item in remove_properties {
                 if let Some(prop_iri) = item.as_str() {
-                    if crate::owl::Property::get(conn, prop_iri)?.is_none() {
+                    let Some(property) = crate::owl::Property::get(conn, prop_iri)? else {
+                        continue;
+                    };
+                    if default_domain_noop(conn, &property, iri, false)? {
                         continue;
                     }
                     let domain_triple = crate::eavto::Triple::new(
@@ -632,6 +660,9 @@ pub(super) fn define_class_one(conn: &mut Connection, args: &Value) -> ToolResul
                     ))
                 })?;
 
+                if default_domain_noop(conn, &prop, iri, true)? {
+                    continue;
+                }
                 if !prop.domains.contains(&iri.to_string()) {
                     prop.domains.push(iri.to_string());
                     let domains: Vec<&str> = prop.domains.iter().map(|s| s.as_str()).collect();

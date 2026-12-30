@@ -1,6 +1,6 @@
 use super::ToolResult;
 use crate::eavto::Connection;
-use crate::owl::{Property, PropertyType};
+use crate::owl::{defaults, OwlError, Property, PropertyType};
 use rusqlite;
 use serde_json::{json, Value};
 
@@ -15,6 +15,36 @@ pub fn define_property(
     rolled_back: &mut bool,
 ) -> ToolResult {
     super::batch::run_atomic_observed(conn, args, app, rolled_back, define_property_one)
+}
+
+// @story foundation:UserStory_1798649316758
+// @ac foundation:AcceptanceCriterion_1798649316266
+enum DefaultChange {
+    Keep,
+    Set(String),
+    Clear,
+}
+
+fn default_change(args: &Value) -> crate::owl::Result<DefaultChange> {
+    let clear = match &args["clear_default"] {
+        Value::Bool(flag) => *flag,
+        Value::Null => false,
+        _ => return Err(OwlError::ValidationError("clear_default must be a boolean".into())),
+    };
+    match &args["default_value"] {
+        Value::Null if clear => Ok(DefaultChange::Clear),
+        Value::Null => Ok(DefaultChange::Keep),
+        _ if clear => Err(OwlError::ValidationError(
+            "Do not combine default_value with clear_default=true".into(),
+        )),
+        // Keep the lexical form. In particular, never parse a decimal string as f64.
+        Value::String(v) => Ok(DefaultChange::Set(v.clone())),
+        Value::Number(v) => Ok(DefaultChange::Set(v.to_string())),
+        Value::Bool(v) => Ok(DefaultChange::Set(v.to_string())),
+        _ => Err(OwlError::ValidationError(
+            "default_value must be a string, number or boolean".into(),
+        )),
+    }
 }
 
 // The base ontology defines hasStatus on these four domains. A single
@@ -66,15 +96,14 @@ pub(super) fn define_property_one(conn: &mut Connection, args: &Value) -> ToolRe
 
     let existing = match Property::get(conn, iri) {
         Ok(existing) => existing,
-        Err(error) if iri == "foundation:hasStatus" => {
+        Err(error) => {
             return ToolResult {
                 success: false,
                 result: None,
-                error: Some(format!("Cannot inspect foundation:hasStatus before updating it: {error}")),
+                error: Some(format!("Cannot inspect {iri} before updating it: {error}")),
                 concept: None,
             };
         }
-        Err(_) => None,
     };
     let is_new = existing.is_none();
 
@@ -170,6 +199,33 @@ pub(super) fn define_property_one(conn: &mut Connection, args: &Value) -> ToolRe
     let label_str = label.unwrap_or("");
 
     match (|| {
+        let change = default_change(args)?;
+        let schema_change = is_new || args.as_object().is_some_and(|fields| {
+            fields.iter().any(|(key, value)| {
+                !value.is_null()
+                    && !matches!(key.as_str(), "iri" | "default_value" | "clear_default" | "reason")
+            })
+        });
+        if !schema_change {
+            // A default-only edit must not reassert labels, domains, ranges or units.
+            crate::owl::check_system_locked(conn, iri, None)?;
+            if matches!(change, DefaultChange::Keep) {
+                return Ok(json!({"iri": iri, "backfilled": 0}));
+            }
+        }
+        if !is_new && matches!(change, DefaultChange::Clear) {
+            defaults::configure(conn, iri, None, "ai").map_err(OwlError::ValidationError)?;
+        }
+        let adds_calculation = ["formula", "aggregation", "query_config"]
+            .iter()
+            .any(|key| args[*key].is_string());
+        if adds_calculation && (matches!(change, DefaultChange::Set(_))
+            || (!is_new && defaults::get(conn, iri).map_err(OwlError::ValidationError)?.is_some()))
+        {
+            return Err(OwlError::ValidationError(
+                "A calculated property cannot have a default. Clear the default before adding a calculation.".into(),
+            ));
+        }
         // @story foundation:UserStory_1797955838984
         // @ac foundation:AcceptanceCriterion_1797955881481
         // Validate the complete definition before replacing any existing schema.
@@ -194,16 +250,18 @@ pub(super) fn define_property_one(conn: &mut Connection, args: &Value) -> ToolRe
                 crate::owl::aggregation::validate_aggregation_references(conn, expression)?;
             }
         }
-        Property::new(iri).assert(
-            conn,
-            property_type,
-            label_str,
-            comment,
-            &domains,
-            range,
-            unit,
-            "ai",
-        )?;
+        if schema_change {
+            Property::new(iri).assert(
+                conn,
+                property_type,
+                label_str,
+                comment,
+                &domains,
+                range,
+                unit,
+                "ai",
+            )?;
+        }
 
         let has_formula = args.get("formula").and_then(|v| v.as_str()).is_some();
         let has_aggregation = args.get("aggregation").and_then(|v| v.as_str()).is_some();
@@ -375,6 +433,11 @@ pub(super) fn define_property_one(conn: &mut Connection, args: &Value) -> ToolRe
             }
         }
 
+        let backfilled = match change {
+            DefaultChange::Set(value) => defaults::configure(conn, iri, Some(&value), "ai")
+                .map_err(OwlError::ValidationError)?,
+            DefaultChange::Clear | DefaultChange::Keep => 0,
+        };
         super::batch::queue_event("entity-updated", json!({"entityId": iri}));
         for domain_iri in &domain_strings {
             super::batch::queue_event("entity-updated", json!({"entityId": domain_iri}));
@@ -382,6 +445,7 @@ pub(super) fn define_property_one(conn: &mut Connection, args: &Value) -> ToolRe
 
         Ok::<_, crate::owl::OwlError>(json!({
             "iri": iri,
+            "backfilled": backfilled,
         }))
     })() {
         Ok(result) => ToolResult {
@@ -515,6 +579,8 @@ fn get_property_one(conn: &Connection, args: &Value) -> ToolResult {
             "formula": prop.formula,
             "aggregation": prop.aggregation,
             "query_config": prop.query_config,
+            "default_value": defaults::get(conn, iri).map_err(OwlError::ValidationError)?,
+            "default_eligible": defaults::eligible(conn, iri).map_err(OwlError::ValidationError)?,
             "aiBehaviorRules": prop.ai_behavior_rules,
         }))
     })() {

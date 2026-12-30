@@ -5,6 +5,8 @@
   import { cubicOut } from 'svelte/easing';
   import { Button } from '#lib/components/ui/button';
   import FileGrid from './FileGrid.svelte';
+  import PropertyDefaultField from './PropertyDefaultField.svelte';
+  import { canEditDefault, defaultInput, defaultLabel, defaultLiteral, defaultRange } from './propertyDefault.js';
   import PropertyEditForm from './PropertyEditForm.svelte';
   import PropertyValuesGroup from './PropertyValuesGroup.svelte';
   import ReferenceSelect from './ReferenceSelect.svelte';
@@ -36,6 +38,7 @@
     onSaveReference = null,
     onClearProperty = null,
     onRemoveProperty = null,
+    onSaveDefault = null,
     onSaveCardinality = null,
     onSaveQueryConfig = null,
     onLoadMoreBacklinks = null,
@@ -116,6 +119,39 @@
   const initialCursor = $derived(detailGroup.isSymmetric ? detailGroup.symmetricNextCursor :
     isBacklink ? detailGroup.backlinkNextCursor : detailGroup.propertyNextCursor);
   const scopeKey = $derived(JSON.stringify([entityId, detailGroup._groupKey]));
+  const defaultEditable = $derived(isClass && onSaveDefault && canEditDefault(detailGroup));
+  const range = $derived(defaultRange(detailGroup));
+  const defaultAction = $derived(detailGroup.defaultValue == null ? 'Definir valor padrão' : 'Editar valor padrão');
+  let defaultDraft = $state(null);
+  let defaultSaving = $state(false);
+  let defaultError = $state(null);
+  let defaultNotice = $state(null);
+  const newDefault = $derived(defaultLiteral(range, defaultDraft));
+
+  function toggleDefault() {
+    defaultError = null;
+    defaultNotice = null;
+    defaultDraft = defaultDraft == null ? defaultInput(range, detailGroup.defaultValue) : null;
+  }
+
+  async function saveDefault(value) {
+    if (!defaultEditable || defaultSaving || value === undefined || defaultDraft == null) return;
+    const key = scopeKey;
+    defaultSaving = true;
+    defaultError = null;
+    try {
+      const filled = await onSaveDefault(detailGroup.property, value);
+      if (key !== scopeKey) return;
+      defaultDraft = null;
+      defaultNotice = value == null ? 'Padrão removido. Os valores foram mantidos.'
+        : `Padrão salvo. Registros preenchidos: ${filled}.`;
+    } catch (error) {
+      if (key === scopeKey) defaultError = String(error);
+    } finally {
+      if (key === scopeKey) defaultSaving = false;
+    }
+  }
+
   // An unrelated transaction can refresh the Inspector without changing this property's value set.
   const paginationKey = $derived(JSON.stringify([
     scopeKey, detailGroup.groupTotal,
@@ -131,6 +167,10 @@
     if (!pageIsCurrent) {
       if (loadedScopeKey !== scopeKey) {
         loadedScopeKey = scopeKey;
+        defaultDraft = null;
+        defaultSaving = false;
+        defaultError = null;
+        defaultNotice = null;
         isPreviewExpanded = false;
         hasPreviewOverflow = false;
       }
@@ -747,6 +787,13 @@
             <span class="material-symbols-outlined">manage_search</span>
           </Button>
         {/if}
+        {#if defaultEditable}
+          <Button variant="ghost" size="icon-sm" class={defaultDraft == null ? 'edit-btn' : 'edit-btn active'}
+            title={defaultAction} aria-label={`${defaultAction} de ${detailGroup.propertyLabel}`}
+            aria-expanded={defaultDraft != null} disabled={defaultSaving} onclick={toggleDefault}>
+            <span class="material-symbols-outlined" aria-hidden="true">tune</span>
+          </Button>
+        {/if}
         {#if onSaveCardinality && !detailGroup.sourceClassLabel}
           <Button
             variant="ghost"
@@ -789,6 +836,26 @@
       <div class="prop-actions"></div>
     {/if}
   </div>
+
+  {#if defaultEditable && defaultDraft != null}
+    <div class="default-editor">
+      <PropertyDefaultField {range} bind:draft={defaultDraft} saving={defaultSaving} canRemove={detailGroup.defaultValue != null} />
+      {#if defaultError}<span role="alert">{defaultError}</span>{/if}
+      <div class="default-actions">
+        <Button size="sm" disabled={defaultSaving || newDefault == null || (detailGroup.defaultValue != null && defaultDraft === defaultInput(range, detailGroup.defaultValue))}
+          onclick={() => saveDefault(newDefault)}>{defaultSaving ? 'Salvando…' : 'Salvar'}</Button>
+        <Button size="sm" variant="ghost" disabled={defaultSaving} onclick={toggleDefault}>Cancelar</Button>
+        {#if detailGroup.defaultValue != null}
+          <Button size="sm" variant="ghost" disabled={defaultSaving} onclick={() => saveDefault(null)}>Remover padrão</Button>
+        {/if}
+      </div>
+    </div>
+  {:else if isClass && detailGroup.defaultValue != null}
+    <div class="default-info">
+      Padrão · {defaultLabel(range, detailGroup.defaultValue)}
+    </div>
+  {/if}
+  {#if defaultNotice}<div role="status" class="default-info">{defaultNotice}</div>{/if}
 
   {#if ['foundation:timeCycle', 'foundation:syncSchedule'].includes(detailGroup.property) && !editMode && !isClass}
     {#each detailGroup.values as item}
@@ -1424,6 +1491,26 @@
     display: flex;
     gap: 2px;
     flex-shrink: 0;
+  }
+
+  .default-editor, .default-info {
+    font-family: var(--font-body);
+    font-size: 12px;
+    color: var(--color-neutral);
+    overflow-wrap: anywhere;
+  }
+
+  .default-editor {
+    display: grid;
+    gap: var(--space-2);
+    padding-block: var(--space-2);
+  }
+
+  .default-editor [role="alert"] { color: var(--color-error); }
+  .default-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-1);
   }
 
   .class-prop-actions {

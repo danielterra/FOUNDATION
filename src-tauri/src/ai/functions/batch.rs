@@ -265,7 +265,8 @@ pub(super) fn run_atomic_observed(
         }
     };
 
-    let _guard = enter_batch_transaction();
+    let guard = enter_batch_transaction();
+    let notifications = guard.track_notifications();
     let mut results = Vec::new();
 
     for (i, op) in ops.iter().enumerate() {
@@ -287,6 +288,23 @@ pub(super) fn run_atomic_observed(
             };
         }
         results.push(result.result);
+    }
+
+    // @story foundation:UserStory_1798649316758
+    // @ac foundation:AcceptanceCriterion_1798649316428
+    // Wait for the complete batch. Explicit values must take precedence and
+    // a default failure must invalidate every operation and its queued events.
+    if let Err(error) = guard.finish_creations(conn) {
+        *operation_rolled_back = conn.execute_batch("ROLLBACK").is_ok() && conn.is_autocommit();
+        take_events();
+        take_property_recalcs();
+        take_instance_recalcs();
+        return ToolResult {
+            success: false,
+            result: None,
+            error: Some(format!("Failed to apply property defaults: {error}")),
+            concept: None,
+        };
     }
 
     let output = ToolResult {
@@ -387,6 +405,7 @@ pub(super) fn run_atomic_observed(
         };
     }
 
+    notifications.committed();
     if let Some(app_handle) = app {
         for (name, payload) in pending_events {
             crate::realtime::emit_queued_from_committed_write(app_handle, &name, payload);

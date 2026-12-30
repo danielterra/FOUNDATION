@@ -1279,11 +1279,25 @@ fn validate_initial_properties(
         provided.insert(iri);
     }
 
+    // @story foundation:UserStory_1798649316758
+    // @ac foundation:AcceptanceCriterion_1798649316428
+    // Resolve only missing required fields. Core supplies the actual values
+    // once, after all explicit values have passed validation.
+    let mut defaults = None;
     for restriction in crate::owl::cardinality::get_class_cardinality_restrictions(conn, class_iri)? {
         let property = restriction.property_iri.as_str();
         if restriction.is_required() && !provided.contains(property) {
             if property == STATUS {
                 return Err(initial_status_error(conn, class_iri)?);
+            }
+            if defaults.is_none() {
+                defaults = Some(crate::owl::defaults::for_class(conn, class_iri)
+                    .map_err(crate::owl::OwlError::ValidationError)?);
+            }
+            if !restriction.is_violated(1)
+                && defaults.as_ref().is_some_and(|fields| fields.iter().any(|(p, _)| p == property))
+            {
+                continue;
             }
             return Err(crate::owl::OwlError::ValidationError(format!(
                 "Required property '{property}' must be provided when creating an instance of '{class_iri}'"

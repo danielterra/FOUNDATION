@@ -8,6 +8,8 @@
   import { Textarea } from '#lib/components/ui/textarea';
   import * as Select from '#lib/components/ui/select';
   import * as ToggleGroup from '#lib/components/ui/toggle-group';
+  import PropertyDefaultField from './PropertyDefaultField.svelte';
+  import { defaultLiteral, defaultType } from './propertyDefault.js';
   import EntitySearchCombobox from './EntitySearchCombobox.svelte';
 
   let {
@@ -41,6 +43,18 @@
   ));
 
   let labelInputRef = $state(null);
+  let defaultDraft = $state(null);
+  let saveError = $state(null);
+  const supportsDefault = $derived(mode === 'add' && propertyType === 'datatype' && !!defaultType(range));
+  const defaultValue = $derived(supportsDefault ? defaultLiteral(range, defaultDraft) : null);
+
+  function selectType(nextType, nextRange) {
+    if (!nextType || (nextType === propertyType && nextRange === range)) return;
+    defaultDraft = null;
+    saveError = null;
+    propertyType = nextType;
+    range = nextRange;
+  }
 
   $effect(() => {
     if (mode === 'add' && labelInputRef) labelInputRef.focus();
@@ -61,7 +75,7 @@
 
   const needsUnit = $derived(propertyType === 'datatype' && NUMERIC_TYPES.has(range));
   const canSave = $derived(
-    label.trim().length > 0 &&
+    defaultValue !== undefined && label.trim().length > 0 &&
     (propertyType === 'datatype'
       ? range.startsWith('xsd:')
       : range.length > 0) &&
@@ -83,15 +97,21 @@
     selectedClassName = '';
   }
 
-  function handleSave() {
+  async function handleSave() {
     if (!canSave || saving) return;
-    onsave({
-      label: label.trim(),
-      propertyType,
-      range,
-      unit: needsUnit ? unit.trim() : null,
-      comment: comment.trim() || null,
-    });
+    saveError = null;
+    try {
+      await onsave({
+        label: label.trim(),
+        propertyType,
+        range,
+        unit: needsUnit ? unit.trim() : null,
+        comment: comment.trim() || null,
+        ...(mode === 'add' ? { defaultValue } : {}),
+      });
+    } catch (error) {
+      saveError = String(error);
+    }
   }
 </script>
 
@@ -105,7 +125,7 @@
       type="text"
       placeholder="Property name"
       bind:value={label}
-      onkeydown={(e) => { if (e.key === 'Enter') handleSave(); if (e.key === 'Escape') oncancel(); }}
+      onkeydown={(e) => { if (e.key === 'Enter') handleSave(); if (e.key === 'Escape' && !saving) oncancel(); }}
     />
   </div>
 
@@ -114,8 +134,8 @@
     <ToggleGroup.Root
       type="single"
       value={propertyType}
-      disabled={mode === 'edit'}
-      onValueChange={(v) => { if (v) propertyType = v; }}
+      disabled={mode === 'edit' || saving}
+      onValueChange={(v) => selectType(v, range)}
       class="cpf-type-select"
     >
       <ToggleGroup.Item value="datatype" class="cpf-type-btn">
@@ -135,7 +155,8 @@
       <Select.Root
         type="single"
         value={range}
-        onValueChange={(v) => { if (v) range = v; }}
+        disabled={saving}
+        onValueChange={(v) => { if (v) selectType(propertyType, v); }}
       >
         <Select.Trigger class="cpf-select-trigger">
           {XSD_TYPES.find((type) => type.value === range)?.label ?? 'Selecionar tipo'}
@@ -196,6 +217,20 @@
     />
   </div>
 
+  {#if supportsDefault}
+    <div>
+      <Button variant="ghost" size="sm" disabled={saving} aria-expanded={defaultDraft != null}
+        onclick={() => defaultDraft = defaultDraft == null ? '' : null}>
+        <span class="material-symbols-outlined" aria-hidden="true">{defaultDraft == null ? 'add' : 'close'}</span>
+        {defaultDraft == null ? 'Definir valor padrão' : 'Não usar valor padrão'}
+      </Button>
+      {#if defaultDraft != null}
+        <PropertyDefaultField {range} bind:draft={defaultDraft} {saving} />
+      {/if}
+    </div>
+  {/if}
+
+  {#if saveError}<p role="alert">{saveError}</p>{/if}
   <div class="cpf-actions">
     <Button variant="default" size="sm" onclick={handleSave} disabled={!canSave || saving}>
       {#if saving}
@@ -205,7 +240,7 @@
       {/if}
       {mode === 'add' ? 'Add property' : 'Save'}
     </Button>
-    <Button variant="ghost" size="sm" onclick={oncancel}>
+    <Button variant="ghost" size="sm" disabled={saving} onclick={oncancel}>
       <span class="material-symbols-outlined">close</span>
       Cancel
     </Button>
@@ -328,6 +363,12 @@
 
   :global([data-slot="button"].cpf-clear-btn .material-symbols-outlined) {
     font-size: 14px;
+  }
+
+  [role="alert"] {
+    color: var(--color-error);
+    font-size: 12px;
+    overflow-wrap: anywhere;
   }
 
   .cpf-actions {

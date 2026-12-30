@@ -435,6 +435,8 @@ pub(super) fn get_individual_data(
         };
 
         properties.push(PropertyValue {
+            default_value: None,
+            default_eligible: None,
             presentation: None,
             language: None,
             property: property_iri.clone(),
@@ -598,6 +600,8 @@ pub(super) fn get_individual_data(
                     };
 
                     properties.push(PropertyValue {
+                        default_value: None,
+                        default_eligible: None,
                         presentation: None,
                         language: None,
                         property: prop_iri.clone(),
@@ -1026,6 +1030,8 @@ pub(super) fn get_individual_data(
             .flatten();
 
         properties.push(PropertyValue {
+            default_value: None,
+            default_eligible: None,
             presentation: None,
             language: None,
             property: b.predicate.clone(),

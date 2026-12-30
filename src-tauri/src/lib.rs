@@ -230,6 +230,7 @@ pub fn run() {
             commands::widget_inspector__get_delete_impact,
             commands::widget_inspector__delete_individual,
             commands::widget_inspector__define_class_property,
+            commands::widget_inspector__set_property_default,
             commands::widget_inspector__add_class_disjoint,
             commands::widget_inspector__remove_disjoint_pair,
             commands::widget_inspector__retract_disjoint_set,

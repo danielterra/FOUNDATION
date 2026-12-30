@@ -134,6 +134,13 @@ pub async fn serve(app: AppHandle) {
 // @ac foundation:AcceptanceCriterion_1797091013134
 // @ac foundation:AcceptanceCriterion_1797091013179
 async fn handle_mcp(State(state): State<McpState>, Json(req): Json<Value>) -> Response {
+    let executor = state.app.try_state::<DbExecutor>().map(|e| e.inner().clone());
+    dispatch_mcp(req, executor, Some((*state.app).clone())).await
+}
+
+// Keep the JSON-RPC contract and the database dispatch testable together
+// without starting a desktop window or connecting to the live service.
+async fn dispatch_mcp(req: Value, executor: Option<DbExecutor>, app: Option<AppHandle>) -> Response {
     let method = req["method"].as_str().unwrap_or("");
     let id = req.get("id").cloned().unwrap_or(Value::Null);
 
@@ -183,8 +190,8 @@ async fn handle_mcp(State(state): State<McpState>, Json(req): Json<Value>) -> Re
                 }
             };
 
-            let executor = match state.app.try_state::<DbExecutor>() {
-                Some(e) => e.inner().clone(),
+            let executor = match executor {
+                Some(e) => e,
                 None => return Json(error_response(
                     id,
                     JSONRPC_INTERNAL_ERROR,
@@ -193,7 +200,6 @@ async fn handle_mcp(State(state): State<McpState>, Json(req): Json<Value>) -> Re
                 .into_response(),
             };
 
-            let app = (*state.app).clone();
             let call = ToolCall {
                 name,
                 arguments: req["params"]["arguments"].clone(),
@@ -202,7 +208,7 @@ async fn handle_mcp(State(state): State<McpState>, Json(req): Json<Value>) -> Re
             // Async tools are self-contained and must not run inside executor.write().
             // Read-only tools run via the read pool. All others use the write actor.
             let result_json = if is_async_tool(&call.name) {
-                match serde_json::to_string(&execute_async_tool(&call, Some(&app)).await) {
+                match serde_json::to_string(&execute_async_tool(&call, app.as_ref()).await) {
                     Ok(json) => json,
                     Err(e) => {
                         return Json(error_response(id, JSONRPC_INTERNAL_ERROR, &e.to_string()))
@@ -239,7 +245,7 @@ async fn handle_mcp(State(state): State<McpState>, Json(req): Json<Value>) -> Re
                 }
             } else {
                 match write_mcp_operation(&executor, move |conn| {
-                    let result = execute_tool(conn, &call, Some(&app), None);
+                    let result = execute_tool(conn, &call, app.as_ref(), None);
                     serde_json::to_string(&result).map_err(|e| e.to_string())
                 })
                 .await
@@ -290,7 +296,10 @@ fn to_mcp_tool(f: crate::ai::functions::ToolTemplate) -> Value {
 
     for param in f.parameters {
         // Expose the same nested arguments for tools with a typed batch contract.
-        let mut schema = if matches!(f.name.as_str(), "retract_individuals_bulk" | "assert_individual") {
+        let mut schema = if matches!(
+            f.name.as_str(),
+            "retract_individuals_bulk" | "assert_individual" | "define_property"
+        ) {
             param.schema.unwrap_or_else(|| json!({ "type": param.param_type }))
         } else {
             json!({ "type": param.param_type })
@@ -333,6 +342,143 @@ fn to_mcp_tool(f: crate::ai::functions::ToolTemplate) -> Value {
         "description": f.description,
         "inputSchema": input_schema
     })
+}
+
+#[cfg(test)]
+mod typed_default_tests {
+    use super::*;
+
+    async fn rpc(executor: Option<DbExecutor>, method: &str, params: Value) -> Value {
+        let request = json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params});
+        let response = dispatch_mcp(request, executor, None).await;
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["id"], 1);
+        assert!(body.get("error").is_none(), "{body}");
+        body["result"].clone()
+    }
+
+    async fn call(db: &DbExecutor, name: &str, ops: Value) -> ToolResult {
+        let params = json!({"name":name, "arguments":{"operations":ops}});
+        let envelope = rpc(Some(db.clone()), "tools/call", params).await;
+        let result: ToolResult =
+            serde_json::from_str(envelope["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(envelope["isError"], !result.success);
+        result
+    }
+
+    async fn one(db: &DbExecutor, name: &str, op: Value) -> Value {
+        let result = call(db, name, json!([op])).await;
+        assert!(result.success, "{name}: {:?}", result.error);
+        result.result.unwrap()["results"][0].clone()
+    }
+
+    // @story foundation:UserStory_1798649316758
+    // @ac foundation:AcceptanceCriterion_1798649316266
+    #[tokio::test]
+    async fn typed_default_schema_matches_agent_contract() {
+        let list = rpc(None, "tools/list", json!({})).await;
+        let tool = list["tools"].as_array().unwrap().iter()
+            .find(|t| t["name"] == "define_property").unwrap();
+        let agent = crate::ai::functions::get_tool_definitions().into_iter()
+            .find(|t| t.name == "define_property").unwrap();
+        assert_eq!(tool["inputSchema"], agent.input_schema);
+    }
+
+    // @story foundation:UserStory_1798649316758
+    // @ac foundation:AcceptanceCriterion_1798649316266
+    // @ac foundation:AcceptanceCriterion_1798649316428
+    // @ac foundation:AcceptanceCriterion_1798649316459
+    #[tokio::test]
+    async fn typed_default_mcp_round_trip_preserves_explicit_values_and_schema() {
+        const FIELD: &str = "test:reading";
+        const CLASS: &str = "test:Gauge";
+        const EXACT: &str = "1.234567890123456789";
+        const ICON: &str = "https://example.com/icon.svg";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("defaults.db");
+        let conn = crate::eavto::connection::initialize_db_with_emit_deferred(
+            &path, None::<fn(&str, Value)>,
+        ).unwrap();
+        let db = DbExecutor::new(conn, path);
+        one(&db, "define_class", json!({
+            "iri":CLASS, "label":"Gauge", "icon":ICON, "super_classes":["owl:Thing"]
+        })).await;
+        let instance = |label: &str| json!({"class_iri":CLASS, "label":label, "icon":ICON});
+        let old = one(&db, "assert_individual", instance("Existing")).await;
+        let definition = one(&db, "define_property", json!({
+            "iri":FIELD, "label":"Reading", "property_type":"datatype", "range":"xsd:decimal",
+            "domains":[CLASS], "unit":"unit:Meter", "comment":"Sample", "default_value":0
+        })).await;
+        assert_eq!(definition["backfilled"], 1);
+        let key = json!({"iri":FIELD});
+        let before = one(&db, "describe_property", key.clone()).await;
+        assert_eq!(before["default_value"], "0");
+        assert_eq!(before["default_eligible"], true);
+        assert_eq!(before["domains"], json!([CLASS]));
+        assert_eq!(before["unit"], "unit:Meter");
+        // Generic fact mutation tools cannot bypass define_property validation.
+        for method in [
+            "add_property_values",
+            "replace_property_values",
+            "remove_property_values",
+            "clear_property",
+        ] {
+            let mut op = json!({"iri":FIELD, "property_iri":crate::owl::defaults::PREDICATE});
+            if method != "clear_property" {
+                op["values"] = json!(["0"]);
+            }
+            let denied = call(&db, method, json!([op])).await;
+            assert!(!denied.success, "{method} must reject direct metadata writes");
+        }
+        assert_eq!(one(&db, "describe_property", key.clone()).await, before);
+
+        one(&db, "define_class", json!({
+            "iri":CLASS, "property_restrictions":[{
+                "property_iri":FIELD, "cardinality_min":1, "cardinality_max":1
+            }]
+        })).await;
+        let mut explicit = instance("Explicit");
+        explicit["properties"] = json!([{"property_iri":FIELD, "values":["7"]}]);
+        let supplied = one(&db, "assert_individual", explicit).await;
+        let edit = one(&db, "define_property", json!({"iri":FIELD, "default_value":EXACT})).await;
+        assert_eq!(edit["backfilled"], 0);
+        one(&db, "define_property", json!({"iri":FIELD, "default_value":null})).await;
+        one(&db, "define_property", key.clone()).await;
+        let mut expected = before;
+        expected["default_value"] = json!(EXACT);
+        assert_eq!(one(&db, "describe_property", key.clone()).await, expected);
+
+        // A later invalid change must also roll back the first operation.
+        let batch = call(&db, "define_property", json!([
+            {"iri":FIELD, "default_value":2}, {"iri":FIELD, "default_value":"invalid"}
+        ])).await;
+        assert!(!batch.success);
+        for invalid in [
+            json!({"iri":FIELD, "default_value":2, "clear_default":true}),
+            json!({"iri":FIELD, "clear_default":"true"}),
+            json!({"iri":FIELD, "default_value":[0]}),
+        ] {
+            assert!(!call(&db, "define_property", json!([invalid])).await.success);
+        }
+        assert_eq!(one(&db, "describe_property", key.clone()).await, expected);
+        one(&db, "define_property", json!({"iri":FIELD, "default_value":"2.5"})).await;
+        let auto = one(&db, "assert_individual", instance("Defaulted")).await;
+        let cleared = one(&db, "define_property", json!({"iri":FIELD, "clear_default":true})).await;
+        assert_eq!(cleared["backfilled"], 0);
+        expected["default_value"] = Value::Null;
+        assert_eq!(one(&db, "describe_property", key).await, expected);
+        let missing = call(&db, "assert_individual", json!([instance("No default")])).await;
+        assert!(!missing.success && missing.error.unwrap().contains(FIELD));
+        db.read(move |conn| {
+            for (item, value) in [(old, "0"), (supplied, "7"), (auto, "2.5")] {
+                let iri = item["iri"].as_str().unwrap();
+                let facts = crate::owl::get_all_literal_properties(conn, iri, FIELD).unwrap();
+                assert_eq!(facts, vec![value]);
+            }
+            Ok(String::new())
+        }).await.unwrap();
+    }
 }
 
 #[cfg(test)]

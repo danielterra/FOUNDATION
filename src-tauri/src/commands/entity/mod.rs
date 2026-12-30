@@ -5,6 +5,8 @@ use tauri::{Emitter, Manager, State};
 
 mod individual;
 mod symmetric;
+#[cfg(test)]
+mod default_tests;
 
 fn is_false(value: &bool) -> bool { !*value }
 
@@ -149,6 +151,10 @@ pub struct PropertyValue {
     pub language: Option<String>,
     pub property_label: String,
     pub property_comment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_eligible: Option<bool>,
     pub value: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value_entity_kind: Option<crate::core_ontology::entity_kind::EntityKind>,
@@ -1338,6 +1344,7 @@ pub async fn widget_inspector__define_class_property(
     range: String,
     unit: Option<String>,
     comment: Option<String>,
+    default_value: Option<String>,
     app: tauri::AppHandle,
     executor: State<'_, DbExecutor>,
 ) -> Result<String, String> {
@@ -1353,36 +1360,43 @@ pub async fn widget_inspector__define_class_property(
 
     executor
         .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
-            let prop_type = match property_type.as_str() {
-                "object" => crate::owl::PropertyType::ObjectProperty,
-                _ => crate::owl::PropertyType::DatatypeProperty,
-            };
+            owl::with_transaction(conn, |conn| {
+                owl::check_system_locked(conn, &class_iri_clone, None).map_err(|e| e.to_string())?;
+                let prop_type = match property_type.as_str() {
+                    "object" => crate::owl::PropertyType::ObjectProperty,
+                    _ => crate::owl::PropertyType::DatatypeProperty,
+                };
 
-            let existing = Property::get(conn, &final_iri_clone).map_err(|e| e.to_string())?;
-            let domains: Vec<String> = if let Some(ref existing_prop) = existing {
-                let mut domains = existing_prop.domains.clone();
-                if !domains.contains(&class_iri_clone) {
-                    domains.push(class_iri_clone.clone());
+                let existing = Property::get(conn, &final_iri_clone).map_err(|e| e.to_string())?;
+                let domains: Vec<String> = if let Some(ref existing_prop) = existing {
+                    let mut domains = existing_prop.domains.clone();
+                    if !domains.contains(&class_iri_clone) {
+                        domains.push(class_iri_clone.clone());
+                    }
+                    domains
+                } else {
+                    vec![class_iri_clone.clone()]
+                };
+                let domain_refs: Vec<&str> = domains.iter().map(|s| s.as_str()).collect();
+
+                Property::new(&final_iri_clone)
+                    .assert(
+                        conn,
+                        prop_type,
+                        &label,
+                        comment.as_deref(),
+                        &domain_refs,
+                        Some(range.as_str()),
+                        unit.as_deref(),
+                        "user",
+                    )
+                    .map_err(|e| e.to_string())?;
+
+                if let Some(value) = default_value.as_deref() {
+                    owl::defaults::configure(conn, &final_iri_clone, Some(value), "user")?;
                 }
-                domains
-            } else {
-                vec![class_iri_clone.clone()]
-            };
-            let domain_refs: Vec<&str> = domains.iter().map(|s| s.as_str()).collect();
-
-            Property::new(&final_iri_clone)
-                .assert(
-                    conn,
-                    prop_type,
-                    &label,
-                    comment.as_deref(),
-                    &domain_refs,
-                    Some(range.as_str()),
-                    unit.as_deref(),
-                    "user",
-                )
-                .map_err(|e| e.to_string())?;
-
+                Ok(())
+            })?;
             Ok(final_iri_clone.clone())
         })
         .await?;
@@ -1390,6 +1404,48 @@ pub async fn widget_inspector__define_class_property(
     crate::realtime::emit_entity_updated(&app, &final_iri);
     crate::realtime::emit_entity_updated(&app, &class_iri);
     Ok(final_iri)
+}
+
+// @story foundation:UserStory_1798649316758
+// @ac foundation:AcceptanceCriterion_1798649316536
+fn set_class_property_default(
+    conn: &mut owl::Connection,
+    class: &str,
+    property: &str,
+    value: Option<&str>,
+) -> Result<usize, String> {
+    owl::with_transaction(conn, |conn| {
+        owl::check_system_locked(conn, class, None).map_err(|e| e.to_string())?;
+        let definition = Property::get(conn, property)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Propriedade não encontrada.".to_string())?;
+        if !definition.domains.iter().any(|iri| iri == class) {
+            return Err("Edite o padrão na classe que declara a propriedade.".into());
+        }
+        owl::defaults::configure(conn, property, value, "user")
+    })
+}
+
+#[tauri::command]
+#[allow(non_snake_case)]
+pub async fn widget_inspector__set_property_default(
+    class_iri: String,
+    property_iri: String,
+    default_value: Option<String>,
+    app: tauri::AppHandle,
+    executor: State<'_, DbExecutor>,
+) -> Result<usize, String> {
+    let class = class_iri.clone();
+    let property = property_iri.clone();
+    let count = executor
+        .write_with_priority(crate::write_priority::USER_ACTION, move |conn| {
+            set_class_property_default(conn, &class, &property, default_value.as_deref())
+                .map(|filled| filled.to_string())
+        })
+        .await?;
+    crate::realtime::emit_entity_updated(&app, &property_iri);
+    crate::realtime::emit_entity_updated(&app, &class_iri);
+    count.parse().map_err(|_| "Contagem de registros inválida.".into())
 }
 
 #[tauri::command]
@@ -1598,6 +1654,9 @@ pub async fn widget_inspector__set_property_query_config(
     let domain_iris: Vec<String> = executor.write_with_priority(
         crate::write_priority::USER_ACTION,
         move |conn| {
+        if owl::defaults::get(conn, &prop_iri)?.is_some() {
+            return Err("Remova o valor padrão antes de definir uma consulta.".to_string());
+        }
         let config = crate::owl::query_property::parse_query_config(&json)
             .map_err(|e| e.to_string())?;
         crate::owl::query_property::validate_query_config(conn, &config)
@@ -1889,6 +1948,8 @@ fn get_class_data(
 
     for type_thing in &class.types {
         properties.push(PropertyValue {
+            default_value: None,
+            default_eligible: None,
             presentation: None,
             language: None,
             property: "rdf:type".to_string(),
@@ -1933,6 +1994,8 @@ fn get_class_data(
 
     for super_class in &class.super_classes {
         properties.push(PropertyValue {
+            default_value: None,
+            default_eligible: None,
             presentation: None,
             language: None,
             property: "rdfs:subClassOf".to_string(),
@@ -2032,8 +2095,18 @@ fn get_class_data(
             .copied()
             .unwrap_or((None, None));
         let ai_behavior_rules = prop.ai_behavior_rules.clone();
+        let default_eligible = !is_object_property
+            && source_class.is_none()
+            && owl::defaults::eligible(conn, property_iri)?;
+        let default_value = if !is_object_property {
+            owl::defaults::get(conn, property_iri)?
+        } else {
+            None
+        };
 
         properties.push(PropertyValue {
+            default_value,
+            default_eligible: Some(default_eligible),
             presentation: None,
             language: None,
             property: property_iri.clone(),
@@ -2106,6 +2179,8 @@ fn get_class_data(
         };
 
         properties.push(PropertyValue {
+            default_value: None,
+            default_eligible: None,
             presentation: None,
             language: None,
             property: predicate.clone(),
@@ -2199,6 +2274,8 @@ fn get_class_data(
             .cloned();
 
         backlinks.push(PropertyValue {
+            default_value: None,
+            default_eligible: None,
             presentation: None,
             language: None,
             property: property_iri.clone(),

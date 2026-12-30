@@ -327,6 +327,7 @@
       <Button
         variant="ghost"
         size="sm"
+        disabled={savingClassProperty}
         onclick={() => showAddPropertyForm = !showAddPropertyForm}
         title="Adicionar propriedade"
       >
@@ -335,7 +336,7 @@
       </Button>
     {/if}
   </div>
-  {#if showAddPropertyForm}
+  {#if showAddPropertyForm && !isLocked}
     <ClassPropertyForm
       mode="add"
       saving={savingClassProperty}

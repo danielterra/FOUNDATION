@@ -570,7 +570,8 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
     // workers to be registered before any automation can reach its eager barrier.
     let materialization_schema_result =
         crate::core_ontology::calculated_checkpoint::sync_schema(&mut conn)
-            .and_then(|_| crate::core_ontology::materialization::sync_schema(&mut conn));
+            .and_then(|_| crate::core_ontology::materialization::sync_schema(&mut conn))
+            .and_then(|_| crate::core_ontology::property_defaults::sync_schema(&mut conn));
     if let Err(error) = materialization_schema_result {
         let message = format!("Failed to initialize materialization worker schemas: {error}");
         startup_maintenance.publish(

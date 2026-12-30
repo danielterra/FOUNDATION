@@ -117,6 +117,8 @@ fn narrower_catalog_only_for_assigned_tasks() {
             .all(|k| item["required"].as_array().unwrap().contains(&json!(k))));
         assert_eq!(item["additionalProperties"], false);
         assert!(item["properties"].get("new_iri").is_none());
+        assert!(item["properties"].get("default_value").is_none());
+        assert!(item["properties"].get("clear_default").is_none());
         assert!(fields(name)
             .unwrap()
             .iter()
@@ -203,6 +205,8 @@ fn domain_must_be_owned_by_this_execution_and_still_unlocked() {
         ("domains", json!([CONTROL, ROOT])),
         ("range", json!("rdf:JSON")),
         ("formula", json!("x")),
+        ("default_value", json!(false)),
+        ("clear_default", json!(true)),
     ] {
         payload[key] = value;
         assert!(!run(&scope, &mut db, "define_property", json!([payload])).success);

@@ -218,6 +218,24 @@ pub fn get_available_tools() -> Vec<ToolTemplate> {
                     required: false,
                     schema: None,
                 },
+                // @story foundation:UserStory_1798649316758
+                // @ac foundation:AcceptanceCriterion_1798649316266
+                Parameter {
+                    name: "default_value".into(),
+                    param_type: "string".into(),
+                    description: "Default for an eligible stored literal. Use its range and send exact decimals as strings. Fills only missing values on existing and new instances. Omit or send null to keep the default. The result reports backfilled.".into(),
+                    required: false,
+                    schema: Some(serde_json::json!({"anyOf": [
+                        {"type":"string"}, {"type":"number"}, {"type":"boolean"}, {"type":"null"}
+                    ]})),
+                },
+                Parameter {
+                    name: "clear_default".into(),
+                    param_type: "boolean".into(),
+                    description: "Set true to remove only the default. Existing values stay intact. Do not combine true with a default_value.".into(),
+                    required: false,
+                    schema: Some(serde_json::json!({"anyOf": [{"type":"boolean"}, {"type":"null"}]})),
+                },
                 Parameter {
                     name: "domain_labels".to_string(),
                     param_type: "array".to_string(),
@@ -304,7 +322,7 @@ Example — find all active Tasks whose due date is before this Project's deadli
                 Parameter {
                     name: "properties".to_string(),
                     param_type: "array".to_string(),
-                    description: r#"Initial values, one {property_iri, values} entry per property. Include all requiredFields in the create operation. If the class requires foundation:hasStatus, put exactly one IRI from its allowedStatuses directly in the flat values array. For example, for an Objective that should start Pending: {"property_iri":"foundation:hasStatus","values":["foundation:Pending"]}. Omit status if the class does not require it and none was requested."#.to_string(),
+                    description: r#"Initial values, one {property_iri, values} entry per property. Supply each required field unless a verified default supplies it. Explicit values override defaults. If the class requires foundation:hasStatus, put exactly one IRI from its allowedStatuses directly in the flat values array. For example, for an Objective that should start Pending: {"property_iri":"foundation:hasStatus","values":["foundation:Pending"]}. Omit status if the class does not require it and none was requested."#.to_string(),
                     required: false,
                     schema: Some(serde_json::json!({
                         "type": "array",
@@ -705,7 +723,7 @@ Example — find all active Tasks whose due date is before this Project's deadli
         ToolTemplate {
             name: "describe_property".to_string(),
             array_mode: true,
-            description: "Fetch full details for a property by IRI, or search by keywords.".to_string(),
+            description: "Fetch the full definition by IRI, including its lexical default_value (null if absent) and default_eligible. A keyword search returns summaries.".to_string(),
             parameters: vec![
                 Parameter {
                     name: "iri".to_string(),

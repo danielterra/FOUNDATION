@@ -20,6 +20,7 @@
     editMode = false, drafts = {}, fieldErrors = {}, onDraftChange = null,
     onClearProperty = null,
     onRemoveProperty = null,
+    onSaveDefault = null,
     onSaveCardinality = null,
     onSaveQueryConfig = null,
     onLoadMoreBacklinks = null,
@@ -159,6 +160,8 @@
           rangeClassIri: prop.rangeClassIri,
           rangeClassLabel: prop.rangeClassLabel,
           rangeClassIcon: prop.rangeClassIcon,
+          defaultEligible: prop.defaultEligible === true,
+          defaultValue: prop.defaultValue ?? null,
           isCalculated: prop.isCalculated ?? false,
           isQueryProperty: prop.isQueryProperty ?? false,
           calculationState: prop.calculationState ?? null,
@@ -291,6 +294,7 @@
     {onSaveReference}
     {onClearProperty}
     {onRemoveProperty}
+    {onSaveDefault}
     {onSaveCardinality}
     {onSaveQueryConfig}
     {onLoadMoreBacklinks}
