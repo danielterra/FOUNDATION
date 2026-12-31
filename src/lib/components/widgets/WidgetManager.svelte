@@ -32,6 +32,19 @@
   import { resolveEntityIris, watchEntityResolutions } from '#lib/ontologyReadRequests';
   import { canvasElementId, canvasElementSizes, fitCameraToWidgets, getCanvasZoomShortcutAction, MAX_CANVAS_SCALE, MIN_CANVAS_SCALE, restoreCameraZoom } from '#lib/utils/canvasCamera.js';
   import { changeGroupMember, layoutWidgetGroup, currentWidgetGroupLayout, parseWidgetGroupContent, resolveWidgetGroupDropTarget, serializeWidgetGroupContent, widgetGroupWidth, WIDGET_GROUP_WIDTH_ROLES } from '#lib/widgetGroups.js';
+  import { layoutBoardRows, nextBoardWidgetPosition, panCameraToWidget, readWidgetHeightPreferences, writeWidgetHeightPreferences } from '#lib/widgetBoardLayout.js';
+
+  // @story foundation:UserStory_1798310563642
+  // @ac foundation:AcceptanceCriterion_1798310594591
+  // @ac foundation:AcceptanceCriterion_1798310595404
+  // @ac foundation:AcceptanceCriterion_1798310595916
+  // @ac foundation:AcceptanceCriterion_1798310596390
+  // @ac foundation:AcceptanceCriterion_1798310596526
+  // @ac foundation:AcceptanceCriterion_1798310597636
+  // @ac foundation:AcceptanceCriterion_1798310597877
+  // @ac foundation:AcceptanceCriterion_1798310598659
+  // @ac foundation:AcceptanceCriterion_1798754057216
+  // @ac foundation:AcceptanceCriterion_1798754057237
 
   let { activeBlackboardIri = null, activeConversationIri = null } = $props();
 
@@ -43,6 +56,9 @@
   const CANVAS_SCALE_STEP = 0.1;
 
   let widgets = $state([]);
+  let widgetHeightPreferences = $state({});
+  let boardRowHeights = $state({});
+  let boardReflowFrame = null;
   let groupLayouts = $state({});
   /** @type {HTMLDialogElement | undefined} */
   let groupDialog = $state();
@@ -87,7 +103,7 @@
         is_transient: true,
       }];
       topZIndex = Math.min(topZIndex + 1, MAX_WIDGET_Z_INDEX);
-      scheduleWidgetPlacement(id, blackboardIri, true);
+      scheduleWidgetPlacement(id, blackboardIri);
     },
     refresh(diagram) {
       widgets = widgets.map(widget => widget.widget_type === 'relationship_diagram'
@@ -134,6 +150,8 @@
   }
   let managerDestroyed = false;
   let draggedWidget = $state(null);
+  let resizingWidgetId = $state(null);
+  let resizeOrigin = null;
   let draggedGroupId = $state(null);
   let groupDragOrigin = null;
   let dragOrigin = null;
@@ -173,13 +191,14 @@
   let canvasElement = $state(null);
   let reducedMotion = $state(false);
   let motionPreference = null;
-  const pendingEntityOpens = new Set();
+  const pendingEntityOpens = new Map();
   const pendingTypedWidgetOpens = new Set();
   const pendingWidgetPlacements = new Set();
   let widgetPlacementQueue = Promise.resolve();
   // A ticket is reserved at arrival, before placement yields to the DOM.
   // Only the newest request may move the camera, even across duplicate events.
   let pendingFocus = null;
+  let followedFocus = null;
   let widgetAnnouncement = $state('');
   let editingGroupLabelId = $state(null);
   // @story foundation:UserStory_1793817924820
@@ -259,6 +278,8 @@
       widgetLoadRetryGenerationByBoard.delete(blackboardIri);
       widgets = mergePendingWidgetSnapshot(result, widgets, pendingWidgetSnapshotEvents, pendingWidgetRemovals, blackboardIri, BASE_WIDGET_Z_INDEX);
       await tick();
+      if (requestId !== widgetLoadRequestId || blackboardIri !== activeBlackboardIri) return;
+      reflowBoardRows();
       for (const group of widgets.filter((widget) => widget.widget_type === 'widget_group')) {
         await reflowWidgetGroup(group.id, true);
       }
@@ -278,7 +299,11 @@
 
   $effect(() => {
     const blackboardIri = activeBlackboardIri;
-    pendingFocus = null;
+    releaseWidgetFocus();
+    widgetHeightPreferences = readWidgetHeightPreferences(blackboardIri);
+    boardRowHeights = {};
+    resizingWidgetId = null;
+    resizeOrigin = null;
     // Only board navigation should trigger a reload. loadWidgets also reads
     // local widget state when preserving pending events across boards.
     untrack(() => void loadWidgets(blackboardIri));
@@ -343,7 +368,7 @@
   // @ac foundation:AcceptanceCriterion_1798545980434
   // @ac foundation:AcceptanceCriterion_1798545980447
   async function focusWidget(widgetId, ticket = null) {
-    const request = ticket ?? { widgetId, blackboardIri: activeBlackboardIri, isNew: false };
+    const request = ticket ?? { widgetId, blackboardIri: activeBlackboardIri };
     if (ticket && pendingFocus !== ticket) return;
     pendingFocus = request;
     await tick();
@@ -354,11 +379,22 @@
     applyWidgetFocus();
   }
 
-  function applyWidgetFocus() {
-    if (!pendingFocus?.ready || panningCanvas || draggedWidget || draggedGroupId) return;
-    const { widgetId, blackboardIri, isNew } = pendingFocus;
+  function releaseWidgetFocus() {
     pendingFocus = null;
-    if (managerDestroyed || blackboardIri !== activeBlackboardIri) return;
+    followedFocus = null;
+  }
+
+  function applyWidgetFocus() {
+    if (!pendingFocus?.ready || panningCanvas || draggedWidget || draggedGroupId || resizingWidgetId) return;
+    followedFocus = pendingFocus;
+    pendingFocus = null;
+    centerFocusedWidget(followedFocus);
+  }
+
+  function centerFocusedWidget(focus) {
+    if (!focus || focus !== followedFocus || pendingFocus || managerDestroyed
+      || focus.blackboardIri !== activeBlackboardIri) return;
+    const { widgetId } = focus;
     const element = [...(canvasElement?.querySelectorAll('.widget-container, .widget-group-shell') ?? [])]
       .find(candidate => canvasElementId(candidate) === widgetId);
     const canvasRect = canvasElement?.getBoundingClientRect();
@@ -371,19 +407,17 @@
     const widget = widgets.find(candidate => candidate.id === widgetId);
     if (!widget) return;
 
-    const scale = isNew ? MAX_CANVAS_SCALE : camera.scale;
-    camera = {
-      scale,
-      x: canvasRect.width / 2 - (widget.position.x + widgetWidth / 2) * scale,
-      y: canvasRect.height / 2 - (widget.position.y + widgetHeight / 2) * scale
-    };
+    camera = panCameraToWidget(camera, widget.position, { width: widgetWidth, height: widgetHeight }, {
+      width: canvasRect.width,
+      height: canvasRect.height,
+    });
   }
 
   function entityOpenKey(blackboardIri, entityIri) {
     return JSON.stringify([blackboardIri, entityIri]);
   }
 
-  async function openReferencedEntity(entityIri) {
+  async function openReferencedEntity(entityIri, sourceWidgetId) {
     if (!entityIri) return;
 
     const key = entityOpenKey(activeBlackboardIri, entityIri);
@@ -392,7 +426,7 @@
       return;
     }
 
-    pendingEntityOpens.add(key);
+    pendingEntityOpens.set(key, sourceWidgetId);
     widgetAnnouncement = `Abrindo entidade: ${entityResolutionByIri.get(entityIri)?.label ?? entityIri}`;
     try {
       await openEntity(entityIri, activeConversationIri);
@@ -403,7 +437,7 @@
     }
   }
 
-  async function openEntityOnCurrentBlackboard(entityIri, widgetType = '') {
+  async function openEntityOnCurrentBlackboard(entityIri, widgetType = '', sourceWidgetId = null) {
     const blackboardIri = activeBlackboardIri;
     if (!blackboardIri) throw new Error('A lousa ativa ainda está carregando.');
 
@@ -441,6 +475,8 @@
     if (pendingTypedWidgetOpens.has(key)) return;
     pendingTypedWidgetOpens.add(key);
     try {
+      const entityKey = entityOpenKey(blackboardIri, entityIri);
+      if (sourceWidgetId) pendingEntityOpens.set(entityKey, sourceWidgetId);
       const widget = await invoke('widget_blackboard__add_widget', {
         widgetType,
         entityId: entityIri,
@@ -450,8 +486,9 @@
       });
 
       if (blackboardIri !== activeBlackboardIri) return;
-      handleWidgetAdded({ payload: widget });
+      handleWidgetAdded({ payload: widget }, sourceWidgetId);
     } finally {
+      if (sourceWidgetId) pendingEntityOpens.delete(entityOpenKey(blackboardIri, entityIri));
       pendingTypedWidgetOpens.delete(key);
     }
   }
@@ -460,7 +497,7 @@
     if (event.button !== 0 || !event.target.closest('.widget-header')) return;
     if (event.target.closest('button, a, input, textarea, select, [contenteditable="true"], [role="button"], .header-actions')) return;
 
-    pendingFocus = null;
+    releaseWidgetFocus();
     draggedWidget = widget;
     dragOrigin = { ...widget.position };
     dragOffset = {
@@ -473,6 +510,12 @@
   }
 
   function onDrag(event) {
+    if (resizingWidgetId && resizeOrigin) {
+      const height = boundedWidgetHeight(resizeOrigin.height + (event.clientY - resizeOrigin.mouseY) / camera.scale);
+      widgetHeightPreferences = { ...widgetHeightPreferences, [resizingWidgetId]: height };
+      reflowBoardRows();
+      return;
+    }
     if (panningCanvas) {
       camera = {
         ...camera,
@@ -510,6 +553,17 @@
   // @story foundation:UserStory_1797077399942
   // @ac foundation:AcceptanceCriterion_1797077408297
   function stopDrag(event) {
+    if (resizingWidgetId) {
+      const id = resizingWidgetId;
+      resizingWidgetId = null;
+      const before = resizeOrigin.positions;
+      resizeOrigin = null;
+      writeWidgetHeightPreferences(activeBlackboardIri, widgetHeightPreferences);
+      reflowBoardRows({ persist: true, previousPositions: before });
+      bringToFront(id);
+      if (pendingFocus?.ready) queueMicrotask(applyWidgetFocus);
+      return;
+    }
     if (pendingFocus?.ready) queueMicrotask(applyWidgetFocus);
     if (panningCanvas) {
       panningCanvas = false;
@@ -529,13 +583,27 @@
     draggedWidget = null;
 
     if (widget && dragOrigin && (widget.position.x !== dragOrigin.x || widget.position.y !== dragOrigin.y)) {
-      moveWidget(widget.id, widget.position);
       const dropPoint = {
         x: (event.clientX - camera.x) / camera.scale,
         y: (event.clientY - camera.y) / camera.scale,
       };
       const target = resolveWidgetGroupDropTarget(widgetGroups, groupLayouts, dropPoint);
-      void updateWidgetGroupMembership(widget.id, target?.id ?? null);
+      if (target || widget.group_id) {
+        if (!target) moveWidget(widget.id, widget.position);
+        void updateWidgetGroupMembership(widget.id, target?.id ?? null)
+          .then(() => reflowBoardRows({ persist: true }));
+      } else if (widget.is_transient) {
+        moveWidget(widget.id, widget.position);
+      } else {
+        const before = boardPositions();
+        before[widget.id] = dragOrigin;
+        const grid = boardGrid();
+        widgets = widgets.map(candidate => candidate.id === widget.id ? {
+          ...candidate,
+          position: { x: Math.round(widget.position.x / grid) * grid, y: Math.round(widget.position.y / grid) * grid },
+        } : candidate);
+        reflowBoardRows({ persist: true, previousPositions: before });
+      }
     }
     dragOrigin = null;
   }
@@ -546,7 +614,7 @@
   );
 
   function moveWidget(widgetId, position, snapPosition = true) {
-    const grid = parseFloat(getComputedStyle(canvasElement).getPropertyValue('--size-hud-grid')) || 24;
+    const grid = boardGrid();
     const snap = value => Math.round(value / grid) * grid;
     const positions = new Map(widgets.map(w => [w.id, { ...w.position }]));
     const sizes = new Map();
@@ -583,6 +651,120 @@
       writeWidgetPosition(id, positions.get(id))
         .catch(error => console.error('Failed to update widget position:', error));
     }
+  }
+
+  function boardGrid() {
+    return parseFloat(getComputedStyle(canvasElement).getPropertyValue('--size-hud-grid')) || 24;
+  }
+
+  function boardPositions() {
+    return Object.fromEntries(widgets.map(widget => [widget.id, { ...widget.position }]));
+  }
+
+  function measuredBoardWidgets() {
+    const elements = new Map([...canvasElement.querySelectorAll('.widget-container')]
+      .map(element => [element.dataset.widgetId, element]));
+    // Measure each widget's natural/preferred height without the previous row's stretch.
+    canvasElement.classList.add('measuring-board-rows');
+    try {
+      return widgets.flatMap(widget => {
+        const element = elements.get(widget.id);
+        if (!element || widget.group_id || widget.is_transient || widget.blackboard_iri !== activeBlackboardIri) return [];
+        return [{ ...widget, width: element.offsetWidth, height: effectiveWidgetHeight(widget.id) ?? element.offsetHeight }];
+      });
+    } finally {
+      canvasElement.classList.remove('measuring-board-rows');
+    }
+  }
+
+  function boundedWidgetHeight(height) {
+    return Math.max(160, Math.min(Math.floor(window.innerHeight * 0.8), height));
+  }
+
+  function effectiveWidgetHeight(widgetId) {
+    const preferred = widgetHeightPreferences[widgetId];
+    return Number.isFinite(preferred) && preferred > 0 ? boundedWidgetHeight(preferred) : null;
+  }
+
+  function reflowBoardRows({ persist = false, previousPositions = null, placingId = null } = {}) {
+    if (!canvasElement || managerDestroyed || draggedWidget || draggedGroupId) return;
+    const board = activeBlackboardIri;
+    const grid = boardGrid();
+    const candidates = measuredBoardWidgets().filter(widget =>
+      widget.id === placingId || !pendingWidgetPlacements.has(widget.id));
+    const laidOut = layoutBoardRows(candidates, { gap: grid, grid });
+    boardRowHeights = Object.fromEntries(laidOut.map(widget => [widget.id, widget.rowHeight]));
+    const nextPositions = new Map(laidOut.map(widget => [widget.id, widget.position]));
+    const changed = {};
+    const rollback = {};
+    widgets = widgets.map(widget => {
+      const position = nextPositions.get(widget.id);
+      if (!position) return widget;
+      const before = previousPositions?.[widget.id] ?? widget.position;
+      if (position.x !== before.x || position.y !== before.y) {
+        changed[widget.id] = position;
+        rollback[widget.id] = before;
+      }
+      if (position.x === widget.position.x && position.y === widget.position.y) return widget;
+      return { ...widget, position };
+    });
+    if (followedFocus) {
+      const focus = followedFocus;
+      void tick().then(() => centerFocusedWidget(focus));
+    }
+    if (!persist || Object.keys(changed).length === 0) return;
+    const reconcile = () => {
+      if (managerDestroyed || board !== activeBlackboardIri) return {};
+      const restore = {};
+      widgets = widgets.map(widget => {
+        const attempted = changed[widget.id];
+        if (!attempted || widget.position.x !== attempted.x || widget.position.y !== attempted.y) return widget;
+        restore[widget.id] = rollback[widget.id];
+        return { ...widget, position: restore[widget.id] };
+      });
+      return restore;
+    };
+    void persistReflow(changed, rollback, writeWidgetPosition, reconcile).then(result => {
+      if (!result.ok && board === activeBlackboardIri) {
+        widgetAnnouncement = 'Não foi possível salvar as posições da lousa.';
+        console.error('Failed to persist blackboard row layout:', result);
+      }
+    });
+  }
+
+  function startResizeWidget(event, widgetId) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const element = event.currentTarget.closest('.widget-container');
+    releaseWidgetFocus();
+    resizingWidgetId = widgetId;
+    resizeOrigin = { mouseY: event.clientY, height: element.offsetHeight, positions: boardPositions() };
+    bringToFront(widgetId);
+  }
+
+  function adjustWidgetHeight(widgetId, delta) {
+    releaseWidgetFocus();
+    const element = canvasElement?.querySelector(`[data-widget-id="${CSS.escape(widgetId)}"]`);
+    if (!element) return;
+    const height = boundedWidgetHeight((effectiveWidgetHeight(widgetId) ?? element.offsetHeight) + delta);
+    widgetHeightPreferences = { ...widgetHeightPreferences, [widgetId]: height };
+    writeWidgetHeightPreferences(activeBlackboardIri, widgetHeightPreferences);
+    reflowBoardRows({ persist: true });
+  }
+
+  function observeBoardSize(element) {
+    const observer = new ResizeObserver(() => {
+      if (boardReflowFrame !== null || resizingWidgetId || managerDestroyed) return;
+      const board = activeBlackboardIri;
+      boardReflowFrame = requestAnimationFrame(() => {
+        boardReflowFrame = null;
+        if (board === activeBlackboardIri && !resizingWidgetId) reflowBoardRows({ persist: true });
+      });
+    });
+    observer.observe(element);
+    for (const child of element.querySelectorAll('.widget-header, .widget-content')) observer.observe(child);
+    return { destroy() { observer.disconnect(); } };
   }
 
   let diagramReflowBusy = false;
@@ -871,7 +1053,7 @@
   // @ac foundation:AcceptanceCriterion_1797077729443
   function startGroupDrag(event, group) {
     if (event.button !== 0 || event.target.closest('button, input, a, [contenteditable="true"]')) return;
-    pendingFocus = null;
+    releaseWidgetFocus();
     draggedGroupId = group.id;
     const memberIds = widgetGroupSettings(group).memberIds;
     groupDragOrigin = {
@@ -896,7 +1078,7 @@
     if (event.button === 0 && event.target.closest('.canvas-controls')) return;
     if (event.button === 0 && event.target.closest('.widget-container, .widget-group-shell')) return;
     if (event.button !== 0 && event.button !== 1) return;
-    pendingFocus = null;
+    releaseWidgetFocus();
     panningCanvas = true;
     panStart = { mouseX: event.clientX, mouseY: event.clientY, cameraX: camera.x, cameraY: camera.y };
     event.preventDefault();
@@ -905,7 +1087,7 @@
   function zoomAt(clientX, clientY, nextScale) {
     const rect = canvasElement?.getBoundingClientRect();
     if (!rect) return;
-    pendingFocus = null;
+    releaseWidgetFocus();
     const anchorX = clientX - rect.left;
     const anchorY = clientY - rect.top;
     const scale = Math.max(MIN_CANVAS_SCALE, Math.min(MAX_CANVAS_SCALE, nextScale));
@@ -923,7 +1105,7 @@
   // @story foundation:UserStory_1796682443631
   // @ac foundation:AcceptanceCriterion_1797080588897
   function resetCanvasZoom() {
-    pendingFocus = null;
+    releaseWidgetFocus();
     const restored = restoreCameraZoom(camera);
     if (restored) camera = restored;
   }
@@ -943,7 +1125,7 @@
       height: canvasElement.clientHeight,
     });
     if (fitted) {
-      pendingFocus = null;
+      releaseWidgetFocus();
       camera = fitted;
     }
   }
@@ -983,13 +1165,13 @@
       const deltaY = wheelDeltaInPixels(event.deltaY, event.deltaMode, target);
       if (deltaY !== 0) scrollWidgetRegions(target, deltaY);
       else if (deltaX !== 0) {
-        pendingFocus = null;
+        releaseWidgetFocus();
         camera = { ...camera, x: camera.x - deltaX };
       }
       return;
     }
     event.preventDefault();
-    pendingFocus = null;
+    releaseWidgetFocus();
     camera = { ...camera, x: camera.x - event.deltaX, y: camera.y - event.deltaY };
   }
 
@@ -1014,7 +1196,7 @@
       ArrowUp: { x: 0, y: panStep }, ArrowDown: { x: 0, y: -panStep }
     }[event.key];
     if (movement) {
-      pendingFocus = null;
+      releaseWidgetFocus();
       camera = { ...camera, x: camera.x + movement.x, y: camera.y + movement.y };
       event.preventDefault();
     } else if (event.key === '+' || event.key === '=') {
@@ -1094,24 +1276,24 @@
     }
   }
 
-  function scheduleWidgetPlacement(widgetId, blackboardIri, isNew = false) {
+  function scheduleWidgetPlacement(widgetId, blackboardIri, anchorId = null) {
     if (!canvasElement || pendingWidgetPlacements.has(widgetId)) return;
     const center = {
       x: (canvasElement.clientWidth / 2 - camera.x) / camera.scale,
       y: (canvasElement.clientHeight / 2 - camera.y) / camera.scale
     };
-    const ticket = { widgetId, blackboardIri, isNew, ready: false };
+    const ticket = { widgetId, blackboardIri, ready: false };
     pendingFocus = ticket;
     pendingWidgetPlacements.add(widgetId);
     widgetPlacementQueue = widgetPlacementQueue
-      .then(() => placeWidgetNearCenter(widgetId, blackboardIri, center, ticket))
+      .then(() => placeWidgetNearCenter(widgetId, blackboardIri, center, ticket, anchorId))
       .catch(error => console.error('Failed to place widget:', error))
       .finally(() => {
         pendingWidgetPlacements.delete(widgetId);
       });
   }
 
-  async function placeWidgetNearCenter(widgetId, blackboardIri, center, ticket) {
+  async function placeWidgetNearCenter(widgetId, blackboardIri, center, ticket, anchorId) {
     await tick();
     if (blackboardIri !== activeBlackboardIri || !canvasElement) return;
 
@@ -1122,36 +1304,53 @@
     const widget = widgets.find(candidate => candidate.id === widgetId);
     if (!widget || !element || !element.offsetWidth || !element.offsetHeight) return;
 
-    const others = widgets.filter(candidate => !pendingWidgetPlacements.has(candidate.id) && candidate.window_state !== 'minimized')
-      .map(candidate => ({ widget: candidate, element: elements.get(candidate.id) }))
-      .filter(entry => entry.element?.offsetWidth && entry.element?.offsetHeight);
-    const distanceToCenter = ({ widget: candidate, element: node }) => {
-      const dx = Math.max(candidate.position.x - center.x, 0, center.x - candidate.position.x - node.offsetWidth);
-      const dy = Math.max(candidate.position.y - center.y, 0, center.y - candidate.position.y - node.offsetHeight);
-      return dx * dx + dy * dy;
-    };
-    others.sort((a, b) => distanceToCenter(a) - distanceToCenter(b) || b.widget.zIndex - a.widget.zIndex);
-    const reference = others[0];
-    const snap = value => Math.round(value / grid) * grid;
-    let position = reference
-      ? { x: Math.ceil((reference.widget.position.x + reference.element.offsetWidth + grid) / grid) * grid, y: snap(reference.widget.position.y) }
-      : { x: snap(center.x - element.offsetWidth / 2), y: snap(center.y - element.offsetHeight / 2) };
-
-    let collision;
-    while ((collision = others.find(({ widget: candidate, element: node }) =>
-      position.x < candidate.position.x + node.offsetWidth + grid && position.x + element.offsetWidth + grid > candidate.position.x &&
-      position.y < candidate.position.y + node.offsetHeight + grid && position.y + element.offsetHeight + grid > candidate.position.y))) {
-      position = { ...position, x: Math.ceil((collision.widget.position.x + collision.element.offsetWidth + grid) / grid) * grid };
-    }
-    widgets = widgets.map(candidate => candidate.id === widgetId ? { ...candidate, position } : candidate);
-    if (!widget.is_transient) {
-      writeWidgetPosition(widgetId, position)
-        .catch(error => console.error('Failed to update widget position:', error));
+    const size = { width: element.offsetWidth, height: effectiveWidgetHeight(widgetId) ?? element.offsetHeight };
+    if (widget.widget_type === 'widget_group' || widget.group_id || widget.is_transient) {
+      placeOutsideRows(widget, size, elements, center, grid);
+    } else {
+      const before = boardPositions();
+      const others = measuredBoardWidgets().filter(candidate => candidate.id !== widgetId
+        && !pendingWidgetPlacements.has(candidate.id) && candidate.window_state !== 'minimized');
+      const position = nextBoardWidgetPosition(others, null, size, grid, anchorId, center);
+      widgets = widgets.map(candidate => candidate.id === widgetId ? { ...candidate, position } : candidate);
+      if (draggedWidget || draggedGroupId) {
+        void writeWidgetPosition(widgetId, position).catch(error => console.error('Failed to place widget:', error));
+      } else {
+        reflowBoardRows({ persist: true, previousPositions: before, placingId: widgetId });
+      }
     }
     void focusWidget(widgetId, ticket);
   }
 
-  function handleWidgetAdded(event) {
+  // Explicit groups and temporary diagrams retain free placement.
+  function placeOutsideRows(widget, size, elements, center, grid) {
+    const others = widgets.flatMap(candidate => {
+      const node = elements.get(candidate.id);
+      if (candidate.id === widget.id || pendingWidgetPlacements.has(candidate.id)
+        || candidate.window_state === 'minimized' || !node?.offsetWidth || !node.offsetHeight) return [];
+      return [{ ...candidate, width: node.offsetWidth, height: node.offsetHeight }];
+    });
+    const distance = ({ position, width, height }) => {
+      const dx = Math.max(position.x - center.x, 0, center.x - position.x - width);
+      const dy = Math.max(position.y - center.y, 0, center.y - position.y - height);
+      return dx * dx + dy * dy;
+    };
+    others.sort((a, b) => distance(a) - distance(b) || b.zIndex - a.zIndex);
+    const reference = others[0];
+    const position = nextBoardWidgetPosition(reference ? [reference] : [], null, size, grid, reference?.id, center);
+    let collision;
+    while ((collision = others.find(({ position: other, width, height }) =>
+      position.x < other.x + width + grid && position.x + size.width + grid > other.x
+      && position.y < other.y + height + grid && position.y + size.height + grid > other.y))) {
+      position.x = Math.ceil((collision.position.x + collision.width + grid) / grid) * grid;
+    }
+    widgets = widgets.map(candidate => candidate.id === widget.id ? { ...candidate, position } : candidate);
+    if (!widget.is_transient) {
+      void writeWidgetPosition(widget.id, position).catch(error => console.error('Failed to place widget:', error));
+    }
+  }
+
+  function handleWidgetAdded(event, sourceWidgetId = null) {
     const w = event.payload;
     if (w.migration_refresh) {
       if (w.blackboard_iri !== activeBlackboardIri) return;
@@ -1169,7 +1368,9 @@
       }
       return;
     }
-    if (w.entity_id) pendingEntityOpens.delete(entityOpenKey(w.blackboard_iri, w.entity_id));
+    const openKey = entityOpenKey(w.blackboard_iri, w.entity_id);
+    const anchorId = sourceWidgetId ?? pendingEntityOpens.get(openKey);
+    pendingEntityOpens.delete(openKey);
     if (w.blackboard_iri !== activeBlackboardIri && !w.already_existed) {
       pendingWidgetSnapshotEvents.set(w.id, { ...w, zIndex: BASE_WIDGET_Z_INDEX });
     }
@@ -1213,7 +1414,7 @@
       if (w.window_state === 'minimized') restoreFromMinimized(w.id, true);
       else focusWidget(w.id);
     } else {
-      scheduleWidgetPlacement(w.id, activeBlackboardIri, true);
+      scheduleWidgetPlacement(w.id, activeBlackboardIri, anchorId);
     }
     if (pendingWidgetSnapshotEvents.has(w.id)) pendingWidgetSnapshotEvents.set(w.id, widgets.find(widget => widget.id === w.id));
   }
@@ -1356,6 +1557,7 @@
       window.removeEventListener('pagehide', saveDefaultCamera);
     }
     managerDestroyed = true;
+    if (boardReflowFrame !== null) cancelAnimationFrame(boardReflowFrame);
     clearTimeout(diagramReflowTimer);
     pendingDiagramReflows.clear();
     window.removeEventListener('foundation:show-open-widgets-sidebar', showOpenWidgetsSidebar);
@@ -1488,7 +1690,10 @@
   <div
     class="widget-container"
     class:diagram-natural={['automation', 'mermaid', 'graph', 'relationship_diagram'].includes(widget.widget_type)}
+    class:has-preferred-height={!widget.group_id && Boolean(widgetHeightPreferences[widget.id])}
+    class:has-row-height={!widget.group_id && Boolean(boardRowHeights[widget.id])}
     use:observeDiagramSize
+    use:observeBoardSize
     data-widget-id={widget.id}
     data-widget-type={widget.widget_type}
     data-width-role={widget.default_width_role}
@@ -1496,6 +1701,8 @@
     class:is-front={widget.zIndex === topZIndex}
     style:left="{widget.position.x}px"
     style:top="{widget.position.y}px"
+    style:--board-preferred-height={!widget.group_id && effectiveWidgetHeight(widget.id) ? `${effectiveWidgetHeight(widget.id)}px` : null}
+    style:--board-row-height={boardRowHeights[widget.id] && !widget.group_id ? `${boardRowHeights[widget.id]}px` : null}
     style:z-index={widget.zIndex}
     onmousedown={(e) => startDrag(e, widget)}
     onclick={() => bringToFront(widget.id)}
@@ -1516,7 +1723,7 @@
         <RelationshipDiagram architecture={widget.architecture} title={widget.title} />
       </WidgetContainer>
     {:else if widget.widget_type === 'inspector'}
-      <InspectorWidget entityId={widget.entity_id} widgetId={widget.id} refreshKey={widget.refreshKey ?? 0} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} onOpenEntityInspector={openReferencedEntity} onOpenEntityWidget={openEntityOnCurrentBlackboard} conversationIri={activeConversationIri} />
+      <InspectorWidget entityId={widget.entity_id} widgetId={widget.id} refreshKey={widget.refreshKey ?? 0} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} onOpenEntityInspector={(iri) => openReferencedEntity(iri, widget.id)} onOpenEntityWidget={(iri, type) => openEntityOnCurrentBlackboard(iri, type, widget.id)} conversationIri={activeConversationIri} />
     {:else if widget.widget_type === 'mermaid'}
       <MermaidWidget widgetId={widget.id} entityId={widget.entity_id} conversationIri={activeConversationIri} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
     {:else if widget.widget_type === 'software_feature'}
@@ -1547,7 +1754,20 @@
     {:else if widget.widget_type === 'semantic_json_render' || widget.widget_type === 'whatsapp_conversation'}
       <SemanticJsonRenderWidget widgetId={widget.id} displayTitle={sidebarMetadata.get(widget.id)?.title} displayIcon={sidebarMetadata.get(widget.id)?.icon} entityId={widget.entity_id} specTemplateIri={widget.spec_template_iri ?? null} isWhatsAppConversationWidget={widget.widget_type === 'whatsapp_conversation'} conversationIri={activeConversationIri} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} />
     {:else if widget.widget_type === 'whatsapp_hub'}
-      <WhatsAppHubWidget widgetId={widget.id} entityId={widget.entity_id} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} onOpenEntity={openReferencedEntity} />
+      <WhatsAppHubWidget widgetId={widget.id} entityId={widget.entity_id} windowState={widget.window_state ?? 'normal'} onWindowStateChange={(state) => updateWidgetWindowState(widget.id, state)} onOpenEntity={(iri) => openReferencedEntity(iri, widget.id)} />
+    {/if}
+    {#if !widget.group_id && !widget.is_transient}
+    <button
+      class="widget-resize-handle"
+      type="button"
+      aria-label="Ajustar altura do widget"
+      title="Arraste para ajustar a altura. Use as setas para alterar em passos de 24 pixels."
+      onmousedown={(event) => startResizeWidget(event, widget.id)}
+      onkeydown={(event) => {
+        if (event.key === 'ArrowUp' || event.key === 'ArrowRight') { adjustWidgetHeight(widget.id, 24); event.preventDefault(); }
+        else if (event.key === 'ArrowDown' || event.key === 'ArrowLeft') { adjustWidgetHeight(widget.id, -24); event.preventDefault(); }
+      }}
+    ><span class="material-symbols-outlined" aria-hidden="true">drag_handle</span></button>
     {/if}
   </div>
 {/each}
@@ -1724,9 +1944,52 @@
     box-shadow: 0px 0px 10px var(--background);
     pointer-events: auto;
     width: 0;
-    height: max-content;
+    height: var(--board-row-height, var(--board-preferred-height, max-content));
     min-height: 0;
   }
+
+  .widget-canvas:global(.measuring-board-rows) .widget-container {
+    height: var(--board-preferred-height, max-content);
+  }
+
+  .widget-container.has-preferred-height > :global(:has(> .widget)),
+  .widget-canvas:not(.measuring-board-rows) .widget-container.has-row-height > :global(:has(> .widget)) {
+    height: 100%;
+    min-height: 0;
+  }
+
+  .widget-container.has-preferred-height :global(.widget),
+  .widget-canvas:not(.measuring-board-rows) .widget-container.has-row-height :global(.widget) {
+    height: 100%;
+    max-height: 100%;
+    min-height: 0 !important;
+  }
+
+  .widget-container.has-preferred-height :global(.widget:not(.transcript-layout) > .content-wrapper),
+  .widget-canvas:not(.measuring-board-rows) .widget-container.has-row-height :global(.widget:not(.transcript-layout) > .content-wrapper) {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: auto;
+  }
+
+  .widget-resize-handle {
+    position: absolute;
+    right: 4px;
+    bottom: 2px;
+    z-index: 2;
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    color: var(--color-action);
+    background: color-mix(in srgb, var(--background) 88%, transparent);
+    cursor: ns-resize;
+    touch-action: none;
+  }
+
+  .widget-resize-handle .material-symbols-outlined { font-size: 20px; }
 
   .widget-container[data-width-role="1/6"] { width: min(var(--size-widget-width-1-6), var(--size-widget-max-width)); }
   .widget-container[data-width-role="2/6"] { width: min(var(--size-widget-width-2-6), var(--size-widget-max-width)); }
