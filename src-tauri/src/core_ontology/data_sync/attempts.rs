@@ -291,7 +291,8 @@ pub(crate) fn history(conn: &Connection, source: &str, raw: &str) -> Result<Hist
 
 impl History {
     pub(crate) fn exhausted(&self, legacy: Option<i64>) -> bool {
-        self.starts >= MAX_STARTS || (self.starts == 0 && legacy.unwrap_or(0) >= MAX_STARTS.into())
+        self.starts >= MAX_STARTS
+            || (self.starts == 0 && legacy.unwrap_or(0) >= i64::from(MAX_STARTS))
     }
 }
 
@@ -338,7 +339,7 @@ pub(crate) fn reserve(conn: &mut Connection, raw: &str, process: &str) -> Result
     // Mirror the real ordinal for new records. Retain larger historical
     // counters unchanged. The immutable execution links are authoritative.
     let ordinal = h.starts + 1;
-    if optional_i64(conn, raw, "foundation:retryCount")?.unwrap_or(0) < ordinal.into() {
+    if optional_i64(conn, raw, "foundation:retryCount")?.unwrap_or(0) < i64::from(ordinal) {
         super::write_retry_count(conn, raw, ordinal)?;
     }
     Ok(true)
