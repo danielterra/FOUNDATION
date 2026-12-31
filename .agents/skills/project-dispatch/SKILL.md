@@ -24,6 +24,12 @@ For Cloud product assignments and QA, require verified [release project setup](.
 
 Only the coordinator may assign an independent check of started work. Keep the same receipt. Reserve a distinct check and isolated workspace per worker in the release environment. Run the [readiness check](../code-deliver/SKILL.md#route-work-from-the-mac). For V22 use its [Cloud procedure](../code-deliver/SKILL.md#check-the-private-v22-linux-virtual-machine). Send only the [sanitized scope](#send-one-package). The check alone does not transfer ownership or change status. Never dispatch the implementation again.
 
+## Verify the Cloud QA checkout
+
+1. For a new assignment, the coordinator sets `RELEASE_BRANCH` and `BASE_SHA` from the current published Desktop release branch. On resume, keep the assigned base. On each machine, verify the authorized origin, clean checkout and initial HEAD. Use a matching checkout as is. Never switch a resumed, shared, dirty or checkout-only workspace.
+2. If the official Desktop checkout is stale, record the mismatch. Only on first entry to a disposable QA workspace with fetch and checkout permission, run `git fetch --no-tags origin "refs/heads/$RELEASE_BRANCH"`. Stop on failure. If `git rev-parse FETCH_HEAD` differs from `BASE_SHA`, stop and reconcile with the coordinator. Only on an exact match, run `git switch --detach "$BASE_SHA"`.
+3. Before testing, verify Desktop HEAD against `BASE_SHA` and Core HEAD against both the Desktop manifest and lockfile. Stop on any mismatch or dirty checkout. Record both verified commits. Keep the saved environment unchanged.
+
 ## Check eligibility for a new assignment
 
 Only the coordinator may continue from here. Require an authorized assignment and confirmed absence of prior dispatch. Apply [development governance](../development-govern/SKILL.md) to the proposed package. Check [independence](../project-prioritize/SKILL.md) against every active receipt. Require [closure](../development-govern/SKILL.md#package-closure) of a prerequisite before dependent work. Check [QA priority](../project-prioritize/SKILL.md) before starting a new group.
