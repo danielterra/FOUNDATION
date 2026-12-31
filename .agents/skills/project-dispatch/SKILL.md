@@ -16,9 +16,13 @@ Use this section alone to verify a receipt. Do not send work, change status or i
 3. For an overlap, changed owner, missing receipt after a send or uncertain result, stop and reconcile with the coordinator. A timeout does not prove that a send failed.
 4. If no assignment exists, report that fact and end the check. Execution skills must return the gap to the coordinator. They must never invoke dispatch.
 
+## Cloud prerequisite for V23 and later
+
+For Cloud product assignments and QA, require verified [release project setup](../release-create/SKILL.md#prepare-the-release-project-for-cloud). For each readiness check, use that release's environment ID, branch and verified revisions. The V22 values in Code Delivery apply only to V22. Return missing setup to the coordinator. Never create an environment per task.
+
 ## Check started work
 
-Only the coordinator may assign an independent check of started work. Keep the same receipt. Reserve a distinct check and environment per worker. Use the [Cloud procedure](../code-deliver/SKILL.md#check-the-private-v22-linux-virtual-machine) after the [readiness check](../code-deliver/SKILL.md#route-work-from-the-mac). Send only the [sanitized scope](#send-one-package). The check alone does not transfer ownership or change status. Never dispatch the implementation again.
+Only the coordinator may assign an independent check of started work. Keep the same receipt. Reserve a distinct check and isolated workspace per worker in the release environment. Run the [readiness check](../code-deliver/SKILL.md#route-work-from-the-mac). For V22 use its [Cloud procedure](../code-deliver/SKILL.md#check-the-private-v22-linux-virtual-machine). Send only the [sanitized scope](#send-one-package). The check alone does not transfer ownership or change status. Never dispatch the implementation again.
 
 ## Check eligibility for a new assignment
 

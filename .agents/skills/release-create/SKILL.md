@@ -1,6 +1,6 @@
 ---
 name: release-create
-description: "Creates a Foundation Desktop release by bumping the version, updating CHANGELOG and README, recording the release in Foundation MCP, and committing, tagging, and publishing it on GitHub."
+description: "Prepare the Cloud environment when a new Foundation release project has a verified branch. Publish a Desktop release only on a separate release request."
 ---
 
 # Release Foundation Desktop
@@ -8,6 +8,18 @@ description: "Creates a Foundation Desktop release by bumping the version, updat
 ## Applicable skill
 
 Follow `.agents/skills/devops-manage/SKILL.md` for branch, tag, build, and deployment constraints.
+
+## Prepare the release project for Cloud
+
+From V23 onward, the Mac coordinator must run this path when a new release Project has a confirmed, published branch. If the branch is missing or unconfirmed, keep setup pending. For project setup alone, stop after this section. It does not authorize a branch change, version bump, release record, tag or publication of the product.
+
+1. Verify the Project IRI and `Project.delivers` through local MCP. Match the approved release and branch to the authorized Desktop remote. Resolve the latest remote branch HEAD. Read the Core revision from that Desktop commit's `src-tauri/Cargo.toml` and `Cargo.lock`. Verify that both identify the same published Core commit, even when the Core branch has advanced. Resolve any mismatch before setup.
+2. Check the Project's setup evidence and all pages of saved Codex Cloud environments. Match the Project, branch, saved environment ID and repository access. A name alone is insufficient. Reuse the matching environment. Resume an existing draft or check an uncertain save before any retry. If matches conflict, stop and reconcile. If absent, record the creation intent. Use the official Codex Cloud setup flow for one private environment per release project. Limit access to `danielterra/FOUNDATION` and `danielterra/foundation-core`. Obtain required approvals before changes to access or configuration. Verify publication before testing. Keep credentials and live data out of setup.
+3. Track the release branch for Desktop and resolve its Core pin at each assignment. Use fresh release inputs. Never inherit another release's snapshot, fixed SHAs or setup paths. Try the official checkout first. Only after a verified failure, record the cause and use a permitted fallback for this release. Respect checkout-only access. Never apply the V22 branch or workarounds by default.
+4. Run two independent Luna setup checks in parallel on the published configuration. These probes precede product dispatch. Reuse confirmed results for an unchanged configuration and base. Give each a separate workspace and `CARGO_TARGET_DIR`. In each task, verify a connected shell, both checkout SHAs, the effective Core dependency and assets. Run a small synthetic smoke test in each workspace. Verify both results on the same published configuration and commit pair. A saved configuration alone cannot pass. If the branch moves during setup, resolve the new pin and refresh the affected checks. Resume an interrupted check by its task ID.
+5. Record the Project, release, branch, saved environment ID and published configuration revision in the project's release evidence. Keep that record current until both checks pass. Include the tested commits, task IDs, commands, results, limits, date and readiness. Link the evidence through a verified Project relation such as `foundation:hasFile` via local MCP. Read back the link and evidence. Keep setup readiness separate from Project status. If a check fails, record the owner and next action. Hold product dispatch to this environment until both checks pass and the record is verified. Keep the previous environment until the replacement passes, active work ends and retirement is authorized.
+
+**Handoff** — Give [project dispatch](../project-dispatch/SKILL.md) the verified release configuration. Reuse it across tasks. Recheck the current base for each task. Resume incomplete setup under the same Project.
 
 ## Release baseline
 
