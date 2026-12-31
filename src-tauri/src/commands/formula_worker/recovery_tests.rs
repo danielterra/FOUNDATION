@@ -397,3 +397,81 @@ async fn writer_error_delivers_committed_source_to_worker_even_without_a_scan() 
 
 #[path = "recovery_query_tests.rs"]
 mod query_inputs;
+
+// @ac foundation:AcceptanceCriterion_1798737287401
+async fn assert_count_progress(links: usize, hierarchy_change: bool) {
+    let (_dir, path, _) = fixture(1, &[]);
+    let mut conn = Connection::open(&path).unwrap();
+    let prop = "test:total";
+    assert_raw_triples(
+        &mut conn,
+        &[
+            Triple::new(prop, "rdfs:domain", Object::Iri(CLASS.into())),
+            Triple::new("test:link", "rdfs:domain", Object::Iri("test:Item".into())),
+            literal_fact(prop, "foundation:aggregation", "COUNT({{test:link}})"),
+        ],
+        "test",
+    )
+    .unwrap();
+    let db = open(&path);
+    let app = tauri::test::mock_app();
+    app.manage(FormulaWorker::spawn(app.handle().clone(), db.clone()));
+    assert_eq!(run(app.handle(), &db).await.unwrap(), 1);
+    assert_eq!(current_integer(&conn, OWNER, prop), Some(0));
+
+    // Each link must have its own transaction to cross the replay page boundary.
+    for i in 0..links {
+        let item = format!("test:item-{i}");
+        assert_raw_triples(
+            &mut conn,
+            &[
+                Triple::new(&item, "rdf:type", Object::Iri("test:Item".into())),
+                Triple::new(&item, "test:link", Object::Iri(OWNER.into())),
+            ],
+            "test",
+        )
+        .unwrap();
+    }
+    if hierarchy_change {
+        assert_raw_triples(
+            &mut conn,
+            &[Triple::new(
+                "test:Other",
+                "rdfs:subClassOf",
+                Object::Iri("test:Unrelated".into()),
+            )],
+            "test",
+        )
+        .unwrap();
+    }
+    let through = crate::owl::current_snapshot_tx(&conn).unwrap();
+    assert_eq!(observed_state(&conn, OWNER, prop).unwrap(), "pending");
+    assert_eq!(run(app.handle(), &db).await.unwrap(), 1);
+    assert!(progress(&conn).finished);
+    assert_eq!(current_integer(&conn, OWNER, prop), Some(links as i64));
+    assert_eq!(observed_state(&conn, OWNER, prop).unwrap(), "current");
+
+    let checkpoint = calculated_checkpoint_iri(OWNER, prop);
+    let cursor = "foundation:processedThroughTx";
+    assert!(current_integer(&conn, &checkpoint, cursor).unwrap() >= through);
+    let stamp = latest_current_tx(&conn, &checkpoint, cursor).unwrap();
+    let output = latest_current_tx(&conn, OWNER, prop).unwrap();
+    assert_eq!(run(app.handle(), &db).await.unwrap(), 0);
+    assert_eq!(latest_current_tx(&conn, &checkpoint, cursor), Some(stamp));
+    assert_eq!(latest_current_tx(&conn, OWNER, prop), Some(output));
+}
+
+#[tokio::test]
+async fn count_at_page_limit_survives_later_hierarchy_change() {
+    assert_count_progress(COUNT_REPLAY_MAX_TRANSACTIONS, true).await;
+}
+
+#[tokio::test]
+async fn count_crosses_page_limit_without_a_hierarchy_change() {
+    assert_count_progress(COUNT_REPLAY_MAX_TRANSACTIONS + 1, false).await;
+}
+
+#[tokio::test]
+async fn count_recovers_when_a_later_hierarchy_change_invalidates_the_first_page() {
+    assert_count_progress(COUNT_REPLAY_MAX_TRANSACTIONS + 1, true).await;
+}

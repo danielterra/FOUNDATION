@@ -1587,6 +1587,74 @@ fn validate_count_source(
     Ok(())
 }
 
+// @ac foundation:AcceptanceCriterion_1798737287401
+async fn rebuild_count_checkpoint(
+    executor: &crate::owl::DbExecutor,
+    instance_iri: &str,
+    property_iri: &str,
+    source_prop: &str,
+    filter_props: &[String],
+    checkpoint: &str,
+) -> Result<i64, MaterializationTerminal> {
+    // A new checkpoint must not commit a stale baseline after purge
+    // removed an older anchor. Retry if an input changed since the read.
+    const MAX_SNAPSHOT_RETRIES: usize = 8;
+    let mut last_conflict = String::new();
+    for _ in 0..MAX_SNAPSHOT_RETRIES {
+        let instance = instance_iri.to_string();
+        let property = property_iri.to_string();
+        let source = source_prop.to_owned();
+        let filters = filter_props.to_vec();
+        let baseline = executor
+            .read(move |conn| {
+                crate::owl::with_read_snapshot(conn, |conn, snapshot| {
+                    if !recovery::owns_field(conn, &instance, &property)? {
+                        return Ok(None);
+                    }
+                    validate_count_source(conn, &property, &source, &filters)?;
+                    let value = crate::owl::aggregation::evaluate_aggregation_for_instance(
+                        conn, &instance, &property,
+                    )?.parse::<i64>()
+                        .map_err(|error| format!("COUNT result is not an integer: {error}"))?;
+                    Ok(Some((snapshot, value)))
+                })
+            })
+            .await
+            .map_err(MaterializationTerminal::Failed)?
+            .ok_or_else(|| MaterializationTerminal::Cancelled("COUNT owner no longer applies".into()))?;
+        let mut dependencies = vec![
+            (String::new(), source_prop.to_string()),
+            (String::new(), "rdfs:subClassOf".into()),
+            (source_prop.to_string(), "foundation:queryConfig".into()),
+            (instance_iri.to_string(), "rdf:type".into()),
+            (property_iri.to_string(), "foundation:aggregation".into()),
+            (property_iri.to_string(), "foundation:formula".into()),
+            (property_iri.to_string(), "rdfs:range".into()),
+            (property_iri.to_string(), "rdfs:domain".into()),
+            (source_prop.to_string(), "rdfs:domain".into()),
+            (checkpoint.to_owned(), "foundation:processedThroughTx".into()),
+        ];
+        dependencies.extend(filter_props.iter().cloned().map(|predicate| (String::new(), predicate)));
+        let mut facts = checkpoint_identity(checkpoint, instance_iri, property_iri);
+        facts.push(crate::owl::Triple::new(checkpoint, "foundation:processedThroughTx", crate::owl::Object::Integer(baseline.0)));
+        match foundation_core::owl::materialization::write_computed_property_if_snapshot_current(
+            executor, instance_iri.to_string(), property_iri.to_string(), baseline.1.to_string(),
+            "xsd:integer".into(), baseline.0, dependencies, facts, ComputedPropertyKind::Aggregation,
+            "foundation:formula".into(), "foundation:aggregation".into(),
+        ).await {
+            Ok(_) => return Ok(baseline.1),
+            Err(error) if error.starts_with("calculated-property snapshot conflict") => {
+                last_conflict = error;
+                tokio::task::yield_now().await;
+            }
+            Err(error) => return Err(MaterializationTerminal::Failed(error)),
+        }
+    }
+    Err(MaterializationTerminal::Failed(format!(
+        "temporal snapshot conflict: COUNT baseline remained contended: {last_conflict}"
+    )))
+}
+
 async fn update_incremental_count(
     executor: &crate::owl::DbExecutor,
     instance_iri: &str,
@@ -1628,65 +1696,9 @@ async fn update_incremental_count(
         {
             (value, watermark)
         }
-        _ => {
-            // A new checkpoint must not commit a stale baseline after purge
-            // removed an older anchor. Retry if an input changed since the read.
-            const MAX_SNAPSHOT_RETRIES: usize = 8;
-            let mut last_conflict = String::new();
-            for _ in 0..MAX_SNAPSHOT_RETRIES {
-                let instance = instance_iri.to_string();
-                let property = property_iri.to_string();
-                let source = source_prop.to_owned();
-                let filters = filter_props.to_vec();
-                let baseline = executor
-                    .read(move |conn| {
-                        crate::owl::with_read_snapshot(conn, |conn, snapshot| {
-                            if !recovery::owns_field(conn, &instance, &property)? {
-                                return Ok(None);
-                            }
-                            validate_count_source(conn, &property, &source, &filters)?;
-                            let value = crate::owl::aggregation::evaluate_aggregation_for_instance(
-                                conn, &instance, &property,
-                            )?.parse::<i64>()
-                                .map_err(|error| format!("COUNT result is not an integer: {error}"))?;
-                            Ok(Some((snapshot, value)))
-                        })
-                    })
-                    .await
-                    .map_err(MaterializationTerminal::Failed)?
-                    .ok_or_else(|| MaterializationTerminal::Cancelled("COUNT owner no longer applies".into()))?;
-                let mut dependencies = vec![
-                    (String::new(), source_prop.to_string()),
-                    (String::new(), "rdfs:subClassOf".into()),
-                    (source_prop.to_string(), "foundation:queryConfig".into()),
-                    (instance_iri.to_string(), "rdf:type".into()),
-                    (property_iri.to_string(), "foundation:aggregation".into()),
-                    (property_iri.to_string(), "foundation:formula".into()),
-                    (property_iri.to_string(), "rdfs:range".into()),
-                    (property_iri.to_string(), "rdfs:domain".into()),
-                    (source_prop.to_string(), "rdfs:domain".into()),
-                    (checkpoint.clone(), "foundation:processedThroughTx".into()),
-                ];
-                dependencies.extend(filter_props.iter().cloned().map(|predicate| (String::new(), predicate)));
-                let mut facts = checkpoint_identity(&checkpoint, instance_iri, property_iri);
-                facts.push(crate::owl::Triple::new(&checkpoint, "foundation:processedThroughTx", crate::owl::Object::Integer(baseline.0)));
-                match foundation_core::owl::materialization::write_computed_property_if_snapshot_current(
-                    executor, instance_iri.to_string(), property_iri.to_string(), baseline.1.to_string(),
-                    "xsd:integer".into(), baseline.0, dependencies, facts, ComputedPropertyKind::Aggregation,
-                    "foundation:formula".into(), "foundation:aggregation".into(),
-                ).await {
-                    Ok(_) => return Ok(baseline.1),
-                    Err(error) if error.starts_with("calculated-property snapshot conflict") => {
-                        last_conflict = error;
-                        tokio::task::yield_now().await;
-                    }
-                    Err(error) => return Err(MaterializationTerminal::Failed(error)),
-                }
-            }
-            return Err(MaterializationTerminal::Failed(format!(
-                "temporal snapshot conflict: COUNT baseline remained contended: {last_conflict}"
-            )));
-        }
+        _ => return rebuild_count_checkpoint(
+            executor, instance_iri, property_iri, source_prop, filter_props, &checkpoint,
+        ).await,
     };
 
     let mut fixed_snapshot = None;
@@ -1780,15 +1792,26 @@ async fn update_incremental_count(
         }
         processed_through_tx = page.processed_through_tx;
         fixed_snapshot = page.has_more.then_some(page.snapshot_tx);
-        persist_count_checkpoint(
+        match persist_count_checkpoint(
             executor,
             instance_iri,
             property_iri,
             &checkpoint,
             value,
             processed_through_tx,
-        )
-        .await?;
+        ).await {
+            // An intermediate page can predate a later change to the class hierarchy.
+            // Replaying that page would hit the same guard. Recount from a fresh
+            // snapshot and commit the total and cursor together under the same guards.
+            Err(MaterializationTerminal::Failed(error))
+                if error.starts_with("calculated-property snapshot conflict") =>
+            {
+                return rebuild_count_checkpoint(
+                    executor, instance_iri, property_iri, source_prop, filter_props, &checkpoint,
+                ).await;
+            }
+            result => result?,
+        }
         if !page.has_more {
             break;
         }
