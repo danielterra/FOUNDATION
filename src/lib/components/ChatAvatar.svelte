@@ -92,11 +92,12 @@
 <!-- @ac foundation:AcceptanceCriterion_1798491596317 -->
 <!-- @story foundation:UserStory_1798654055835 -->
 <!-- @ac foundation:AcceptanceCriterion_1798654068716 -->
+<!-- @ac foundation:AcceptanceCriterion_1798735725239 -->
 {#if ready}
 	<boop-face bind:this={avatar} {size} data-avatar-action={action}
 		{skin} head-shape="original" head-roundness="100" antenna="false" motion="auto"
 		auto-sleep="0" petting={petting ? 'true' : 'false'} antenna-drag="false" wake-on="manual"
-		title="BoopFace · CX ArtLab"></boop-face>
+		title={skin === '1906' ? '' : 'BoopFace · CX ArtLab'}></boop-face>
 {/if}
 
 <style>
