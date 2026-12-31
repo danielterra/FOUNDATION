@@ -17,13 +17,25 @@ For product work, use the [independent validation](../delivery-validate/SKILL.md
 
 1. The Mac coordinator checks approval, conflicts, private handoff capability and available capacity. Verify each authorized remote and record the published `0.22.0` SHA. Verify the exact Core pin for Desktop. Keep MCP, local data, credentials, migrations, Mac hardware checks and live validation on the Mac.
 2. Before dispatch, list saved Cloud environments through all pages. Verify the intended private Foundation V22 configuration, ready state, runnable flag, authorized repository mounts and available Luna execution route. Record the result. A payment, model listing or saved revision cannot prove execution access.
-3. Reserve a separate Cloud workspace, writable checkout, task branch and exclusive `CARGO_TARGET_DIR` per independent package. Send only the [sanitized assignment](../project-dispatch/SKILL.md#send-one-package). Verify the environment and base before starting implementation. If the saved ref differs, use the exact published SHA from the coordinator. Respect checkout-only access. Never add credentials or bypass network policy.
+3. Reserve an isolated Cloud workspace and exclusive `CARGO_TARGET_DIR` per independent assignment. For implementation, also reserve a writable checkout and task branch. Send only the [sanitized assignment](../project-dispatch/SKILL.md#send-one-package). Verify the environment and base before starting implementation. If the saved ref differs, use the exact published SHA from the coordinator. Respect checkout-only access. Never add credentials or bypass network policy.
 4. If Cloud is unavailable, or the task requires local access, record the reason and local owner under the same assignment. Confirm that the remote run never started or has stopped. Recover any partial work and verify its state before transfer. An uncertain send or timeout requires reconciliation first. Do not start a competing copy. Use an isolated local checkout for fallback development. Keep the shared version checkout for the coordinator only.
 5. Keep the task environment until the coordinator verifies the handoff. Preserve unrelated work. Release only resources owned by this package.
 
 ## Check the private V22 Linux virtual machine
 
-In the assigned Cloud workspace, verify the actual repository path and access policy. Use the pinned setup for the configured image. For each repository, verify the coordinator's exact published base and the authorized remote. Fetch the version branch only if permitted and necessary. If the assigned base is missing, stop before editing and report it. Never fall back to the default branch. Run the following block only on first entry to the clean task checkout. On resumption, verify the same receipt, repository, branch, original base, last recorded revision and any pending diff. Preserve work in progress. Stop on unexplained changes. Never reset the checkout to pass a first-entry check.
+For Foundation V22, use the official CLI with the published environment ID and a sanitized brief. Omit `repoRef` and local-only `--sandbox` options. Record the Cloud thread ID.
+
+```sh
+codex exec --cloud --env "$ENV_ID" --model gpt-6-luna --effort high --skip-git-repo-check --json "$BRIEF"
+```
+
+Wait for `running`, `connected` and a working shell. If startup is uncertain, check the same thread. Resume it with `codex exec resume --cloud --skip-git-repo-check --json "$THREAD_ID" "$NEXT_CHECK"`. Never start a duplicate.
+
+Check the access policy before any clone. A mounted snapshot can point to an older revision. If policy permits, use normal per-command approval for HTTPS clones on `0.22.0`. Clone both authorized repositories for Desktop work and only the required repository for Core-only work. Use a private temporary directory. Limit file searches to the assigned paths. Leave mounts, credentials and persistent setup unchanged. Under checkout-only access, use only a matching mount. Stop if the assigned revision is unavailable.
+
+Verify the assigned repository HEAD against its published base. For Desktop builds or QA, match Core HEAD to the Desktop manifest revision and the lockfile source commit. For Core work, use the assigned Core base. Keep a separate pinned checkout for Desktop compatibility checks if the revisions differ. When `/workspace/v22/activate` exists, source it in the same shell as the check. Then set a unique `CARGO_TARGET_DIR` in the task directory and verify the active toolchain. For read-only QA, keep test files outside the clones and verify each checkout stays clean.
+
+Check repository paths and authorized remotes. Use the pinned setup for the configured image. Fetch the version branch only if permitted and necessary. Never fall back to the default branch. For implementation, run this block only on first entry to the clean task checkout. On resumption, verify the same receipt, repository, branch, original base, last recorded revision and any pending diff. Preserve work in progress. Stop on unexplained changes. Never reset the checkout to pass a first-entry check.
 
 ```sh
 test -n "$ASSIGNED_BRANCH" && test -n "$BASE_SHA" || exit 1
@@ -34,7 +46,7 @@ changes=$(git status --porcelain) || exit 1
 test -z "$changes" || exit 1
 ```
 
-Verify the writable checkout with a unique temporary file. Read it back and remove only that file. Check the assigned build target, Rust and Node versions and run a small synthetic smoke check. For Desktop verify the exact Core revision, effective Cargo source and assets path used by `build.rs`. In the V22 image with `/workspace/v22/activate`, activate that setup before the checks. Use this path check only for its matching layout. Do not replace an existing path.
+For implementation, verify the writable checkout with a unique temporary file. Read it back and remove only that file. Check the assigned build target, Rust and Node versions and run a small synthetic smoke check. For Desktop verify the exact Core revision, effective Cargo source and assets path used by `build.rs`. Use this path check only for its matching layout and assigned Core checkout. Never link to a stale mount or replace an existing path.
 
 ```sh
 core=/workspace/foundation-core

@@ -16,9 +16,13 @@ Use this section alone to verify a receipt. Do not send work, change status or i
 3. For an overlap, changed owner, missing receipt after a send or uncertain result, stop and reconcile with the coordinator. A timeout does not prove that a send failed.
 4. If no assignment exists, report that fact and end the check. Execution skills must return the gap to the coordinator. They must never invoke dispatch.
 
+## Check started work
+
+Only the coordinator may assign an independent check of started work. Keep the same receipt. Reserve a distinct check and environment per worker. Use the [Cloud procedure](../code-deliver/SKILL.md#check-the-private-v22-linux-virtual-machine) after the [readiness check](../code-deliver/SKILL.md#route-work-from-the-mac). Send only the [sanitized scope](#send-one-package). The check alone does not transfer ownership or change status. Never dispatch the implementation again.
+
 ## Check eligibility for a new assignment
 
-Only the coordinator may continue from here. Require an authorized assignment and confirmed absence of prior dispatch. Apply [development governance](../development-govern/SKILL.md) to the proposed package. Check [independence](../project-prioritize/SKILL.md) against every active receipt. Require [closure](../development-govern/SKILL.md#package-closure) of a prerequisite before dependent work. An unrelated open package does not block an independent assignment.
+Only the coordinator may continue from here. Require an authorized assignment and confirmed absence of prior dispatch. Apply [development governance](../development-govern/SKILL.md) to the proposed package. Check [independence](../project-prioritize/SKILL.md) against every active receipt. Require [closure](../development-govern/SKILL.md#package-closure) of a prerequisite before dependent work. Check [QA priority](../project-prioritize/SKILL.md) before starting a new group.
 
 - Read the applicable records, evidence, authorizations and scope again. Check the version and owner. Resolve missing dependencies and conflicting decisions first. Exclude unapproved changes and completed work.
 - For a [Bug](../bug-fix/SKILL.md#intake-on-the-mac), require `Pronto para Desenvolvimento`, the current release in `foundation:bugQueueProject`, evidence of the failure, a bounded correction and verifiable ACs. Skip the OPS approval and Problem metric requirements for this route.
