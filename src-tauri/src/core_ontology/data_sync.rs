@@ -1731,22 +1731,13 @@ pub fn list_data_sources(
         data_source_iris.pop();
     }
 
-    let snapshot_tx = list_records_page(
-        conn,
-        RecordListQuery {
-            type_predicate: TYPE_PREDICATE,
-            class_iri: RAW_RECORD_CLASS,
-            parent_predicate: SOURCE_PREDICATE,
-            parent_iri: None,
-            state_predicate: STATUS_PREDICATE,
-            state_iri: None,
-            snapshot_tx: None,
-            after_tx: None,
-            limit: 1,
-        },
-    )
-    .map_err(|e| e.to_string())?
-    .snapshot_tx;
+    let snapshot_tx = crate::owl::current_snapshot_tx(conn)?;
+    if snapshot_tx < 0 {
+        return Err(crate::owl::OwlError::DatabaseError(
+            "snapshot_tx must be non-negative".into(),
+        )
+        .to_string());
+    }
 
     let sources = data_source_iris
         .into_iter()
