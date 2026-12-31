@@ -3,6 +3,7 @@
 	import { avatarPresentation } from '#lib/chatAvatarPresentation.js';
 
 	let { size, skin = '1906', phase = null, feedback = null, lastActivity = null } = $props();
+	let petting = $derived(skin === '1906');
 	let avatar = $state(null);
 	let ready = $state(false);
 	let action = $state('idle');
@@ -42,6 +43,7 @@
 		if (!avatar) return;
 		const element = avatar;
 		const desired = action;
+		const resume = petting && ['waiting-bloom', 'input', 'inspect', 'sleep'].includes(desired);
 		let cancelled = false;
 		let frame;
 		element.reset();
@@ -55,7 +57,7 @@
 					await element.input(true);
 				} else {
 					await element.play(desired);
-					if (desired === 'inspect' && !cancelled) {
+					if (desired === 'inspect' && !resume && !cancelled) {
 						frame = requestAnimationFrame(animate);
 					}
 				}
@@ -64,9 +66,23 @@
 			}
 		}
 
-		void animate();
+		// Petting cancels the action promise. BoopFace emits idle after the nuzzle
+		// and after a full inspection. Ignore synchronous resets during startup.
+		function onState({ detail }) {
+			if (detail.state !== 'idle') return;
+			element.removeEventListener('face-state', onState);
+			frame = requestAnimationFrame(start);
+		}
+
+		function start() {
+			void animate();
+			if (resume) element.addEventListener('face-state', onState);
+		}
+
+		start();
 		return () => {
 			cancelled = true;
+			element.removeEventListener('face-state', onState);
 			if (frame !== undefined) cancelAnimationFrame(frame);
 		};
 	});
@@ -74,10 +90,12 @@
 
 <!-- @story foundation:UserStory_1798491598748 -->
 <!-- @ac foundation:AcceptanceCriterion_1798491596317 -->
+<!-- @story foundation:UserStory_1798654055835 -->
+<!-- @ac foundation:AcceptanceCriterion_1798654068716 -->
 {#if ready}
 	<boop-face bind:this={avatar} {size} data-avatar-action={action}
 		{skin} head-shape="original" head-roundness="100" antenna="false" motion="auto"
-		auto-sleep="0" petting="false" antenna-drag="false" wake-on="manual"
+		auto-sleep="0" petting={petting ? 'true' : 'false'} antenna-drag="false" wake-on="manual"
 		title="BoopFace · CX ArtLab"></boop-face>
 {/if}
 

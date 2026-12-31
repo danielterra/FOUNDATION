@@ -498,14 +498,16 @@
     z-index: 1;
   }
 
-  @media (max-width: 640px) {
+  @container workspace (max-width: 640px) {
     .workspace-layer.chat-open .chat-slot {
       width: 48%;
       min-width: 0;
       flex: 0 0 48%;
       min-height: 0;
     }
+  }
 
+  @media (max-width: 640px) {
     .canvas-area :global(.canvas-controls) {
       top: 4px;
       right: 4px;

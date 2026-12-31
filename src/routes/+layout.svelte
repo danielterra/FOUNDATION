@@ -688,9 +688,6 @@
   <main class="app-main">
     {@render children()}
   </main>
-</div>
-
-<GlobalModal />
 
 {#if whatsappActivity || recalcToast || automationUpdates.length > 0 || retentionRunning || startupToast || taskNotifications.length > 0 || widgetOperationErrors.length > 0 || sourceSyncs.length > 0 || $activityPanelOpen}
   <aside class="toast-stack hud-corners" class:activity-hidden={!$activityPanelOpen} aria-label="Atividades" inert={!$activityPanelOpen}>
@@ -700,6 +697,7 @@
         <span class="material-symbols-outlined">close</span>
       </Button>
     </div>
+    <div class="activity-list">
     {#if $activityCount === 0}
       <span class="activity-empty">Nenhuma atividade em execução.</span>
     {/if}
@@ -900,8 +898,12 @@
       </div>
     {/each}
 
+    </div>
   </aside>
 {/if}
+</div>
+
+<GlobalModal />
 
 <style>
   :global(body) {
@@ -915,8 +917,20 @@
     width: 100vw;
     height: 100vh;
     display: flex;
-    flex-direction: column;
     overflow: hidden;
+    box-sizing: border-box;
+    --shell-inset: 5px;
+    container: workspace / inline-size;
+    --workspace-inset: 0px;
+  }
+
+  .app-shell.activity-open {
+    padding: var(--shell-inset);
+    gap: calc(var(--spacing-section) - var(--workspace-inset));
+  }
+
+  .app-shell:has(:global(.workspace-layer.chat-open)) {
+    --workspace-inset: var(--spacing-widget-inset);
   }
 
   .app-main {
@@ -925,28 +939,40 @@
     overflow: hidden;
     display: flex;
     flex-direction: column;
-    padding: 5px;
+    min-width: 0;
+  }
+
+  .app-shell:not(.activity-open) .app-main {
+    padding: var(--shell-inset);
+  }
+
+  .activity-open .app-main {
+    container: workspace / inline-size;
   }
 
   .toast-stack {
-    position: fixed;
-    bottom: auto;
-    right: 0;
-    top: var(--app-header-height);
-    bottom: 0;
     display: flex;
     flex-direction: column;
+    /* Keep the column gap inside the existing narrow-window budget. */
+    flex: 0 0 min(var(--size-toast-max-width), calc(45vw - var(--spacing-section)));
+    min-width: 0;
     gap: var(--space-2);
-    width: min(var(--size-toast-max-width), 45vw);
-    max-height: min(var(--size-toast-stack-max-height), calc(100dvh - var(--app-header-height) - var(--space-8)));
-    overflow-y: auto;
+    margin-block: var(--workspace-inset);
+    margin-inline-end: var(--workspace-inset);
     padding: var(--space-1);
-    z-index: var(--z-toast);
     background: var(--color-surface-1);
     --corner-frame-color: var(--color-hud-line-subtle);
   }
 
-  .app-shell.activity-open { padding-right: min(var(--size-toast-max-width), 45vw); box-sizing: border-box; }
+  .activity-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    overflow-y: auto;
+    --size-toast-min-width: 0px;
+  }
+
+  .activity-list > :global(*) { flex-shrink: 0; }
   .toast-stack.activity-hidden { display: none; }
   .activity-panel-heading { display: flex; align-items: center; justify-content: space-between; padding: var(--space-2); }
   .activity-empty { padding: var(--space-3); color: var(--text-secondary); }
@@ -967,6 +993,14 @@
     backdrop-filter: blur(var(--blur-widget-surface));
     box-shadow: 0 var(--size-toast-shadow-y) var(--size-toast-shadow-blur) color-mix(in srgb, var(--color-black) 55%, transparent);
     transition: background-color 160ms ease, border-color 160ms ease;
+  }
+
+  .automation-toast:has(:global(.automation-action-btn)) {
+    flex-wrap: wrap;
+  }
+
+  .automation-toast:has(:global(.automation-action-btn)) .toast-body {
+    flex-basis: 12ch;
   }
 
   .automation-toast:hover {
@@ -1063,8 +1097,9 @@
     font-family: var(--font-body);
     font-size: var(--type-label);
     min-height: var(--size-touch-target);
-    flex-shrink: 0;
-    white-space: nowrap;
+    max-width: 100%;
+    height: auto;
+    white-space: normal;
   }
 
   :global([data-slot="button"].automation-action-btn:hover) {
