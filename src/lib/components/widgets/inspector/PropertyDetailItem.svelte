@@ -294,7 +294,7 @@
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
         if (!element.clientWidth) return;
-        const limit = parseFloat(getComputedStyle(element).maxHeight);
+        const limit = parseFloat(getComputedStyle(element).getPropertyValue('--inspector-preview-limit'));
         hasPreviewOverflow = element.scrollHeight > limit + 1;
         if (!hasPreviewOverflow) isPreviewExpanded = false;
       });
@@ -1290,26 +1290,32 @@
     min-width: 0;
   }
 
+  /* @story foundation:UserStory_1774129546324 */
+  /* @ac foundation:AcceptanceCriterion_1798653041317 */
+  /* Resolve the preview length in pixels even when the field has no height cap. */
+  @property --inspector-preview-limit {
+    syntax: "<length>";
+    inherits: false;
+    initial-value: 0px;
+  }
+
   .detail-content.read-preview {
-    max-height: var(--size-inspector-preview-lines);
+    --inspector-preview-limit: var(--size-inspector-preview-lines);
+  }
+
+  .detail-content.read-preview:not(.preview-expanded) {
+    max-height: var(--inspector-preview-limit);
     overflow: clip;
   }
 
   .read-preview:has(> :global(.detail-values-group > .detail-value > .value-plain)) {
     font-size: var(--type-body);
     line-height: var(--line-height-body);
-    max-height: calc(var(--size-inspector-preview-lines) + 2 * var(--spacing-inspector-label-value));
+    --inspector-preview-limit: calc(var(--size-inspector-preview-lines) + 2 * var(--spacing-inspector-label-value));
   }
 
   .read-preview:has(> :global(.detail-values-group > .entity-reference-chip)) {
-    max-height: calc(2 * var(--size-entity-reference-chip) + var(--spacing-field-group));
-  }
-
-  /* Retain the resolved preview limit for measurement at both sizes.
-     The intrinsic minimum takes precedence when showing the entire value. */
-  .detail-content.preview-expanded {
-    min-height: max-content;
-    overflow: visible;
+    --inspector-preview-limit: calc(2 * var(--size-entity-reference-chip) + var(--spacing-field-group));
   }
 
   .detail-name :global([data-slot="button"].preview-chevron) {
