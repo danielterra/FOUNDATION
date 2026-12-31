@@ -62,24 +62,29 @@ struct CachedQueryProperty {
 fn build_relevant_predicates(entries: &[CachedQueryProperty]) -> HashSet<String> {
     let mut set: HashSet<String> = ALWAYS_RELEVANT.iter().map(|s| s.to_string()).collect();
     for entry in entries {
-        for f in &entry.config.filters {
-            set.insert(f.property_iri.clone());
-            for value in [&f.value, &f.value_from, &f.value_to].into_iter().flatten() {
-                if let Some(property) = value
-                    .strip_prefix("{{self.")
-                    .and_then(|reference| reference.strip_suffix("}}"))
-                {
-                    if property != "iri" {
-                        set.insert(property.to_string());
-                    }
+        add_query_inputs(&mut set, &entry.config);
+    }
+    set
+}
+
+fn add_query_inputs(set: &mut HashSet<String>, config: &query_property::QueryConfig) {
+    for f in &config.filters {
+        set.insert(f.property_iri.clone());
+        for value in [&f.value, &f.value_from, &f.value_to].into_iter().flatten() {
+            if let Some(property) = value
+                .trim()
+                .strip_prefix("{{self.")
+                .and_then(|reference| reference.strip_suffix("}}"))
+            {
+                if property != "iri" {
+                    set.insert(property.to_string());
                 }
             }
         }
-        for o in &entry.config.order_by {
-            set.insert(o.property_iri.clone());
-        }
     }
-    set
+    for o in &config.order_by {
+        set.insert(o.property_iri.clone());
+    }
 }
 
 fn direct_owner_predicates(entries: &[CachedQueryProperty]) -> HashSet<String> {
@@ -831,9 +836,13 @@ async fn process_entity_update(
         let cfg = config.clone();
 
         let evaluation_started = Instant::now();
-        let new_results: Vec<String> = match executor
+        let (snapshot, new_results) = match executor
             .read_unmetered(move |conn| {
-                query_property::evaluate_query(conn, &owner, &cfg).map_err(|e| e.to_string())
+                crate::owl::with_read_snapshot(conn, |conn, tx| {
+                    query_property::evaluate_query(conn, &owner, &cfg)
+                        .map(|rows| (tx, rows))
+                        .map_err(|e| e.to_string())
+                })
             })
             .await
         {
@@ -875,9 +884,8 @@ async fn process_entity_update(
         let write_started = Instant::now();
         let changed: bool = match executor
             .write(move |conn| {
-                update_query_property_triples(conn, &owner_c, &prop_c, &results_c)
+                commit_latest_query_result(conn, &owner_c, &prop_c, &config, snapshot, &results_c)
                     .map(|b| b.to_string())
-                    .map_err(|e| e.to_string())
             })
             .await
         {
@@ -1215,6 +1223,171 @@ fn collect_affected_jobs(
     try_collect_affected_jobs(conn, entity_iri, entries).unwrap()
 }
 
+// Empty references can mean that the query has never run. Only its own
+// guarded observation, for this owner and definition, can prove an empty set.
+// @ac foundation:AcceptanceCriterion_1798653908981
+fn confirmed_empty(
+    conn: &crate::owl::Connection,
+    owner: &str,
+    property: &str,
+    marker: &str,
+) -> Result<bool, String> {
+    let record = crate::owl::query_by_entity(conn, marker).map_err(|e| e.to_string())?;
+    let fact = |p: &str| record.triples.iter().filter(|t| t.predicate == p).max_by_key(|t| t.tx);
+    if fact("foundation:materializationState").and_then(|t| t.object.as_literal()).as_deref() != Some("query_empty")
+        || fact("foundation:materializationSubject").and_then(|t| t.object.as_iri()) != Some(owner)
+        || fact("foundation:materializationProperty").and_then(|t| t.object.as_iri()) != Some(property)
+    {
+        return Ok(false);
+    }
+    let Some(stamp) = fact("foundation:sourceSnapshotTx") else { return Ok(false) };
+    let Some(source) = stamp.object.as_literal().and_then(|s| s.parse::<i64>().ok()) else {
+        return Ok(false);
+    };
+    Ok(source >= 0 && source <= stamp.tx
+        && !foundation_core::owl::materialization::dependencies_changed_since(conn, source, &[
+            (Some(property.into()), "foundation:queryConfig".into()),
+            (Some(property.into()), "rdfs:domain".into()),
+            (Some(owner.into()), "rdf:type".into()),
+        ])?)
+}
+
+pub(super) enum QueryInput {
+    Pending,
+    Direct(HashSet<String>),
+    Inverse,
+}
+
+pub(super) fn query_input(
+    conn: &crate::owl::Connection,
+    owner: &str,
+    property: &str,
+    marker: &str,
+    definition: &str,
+    verified_at: Option<i64>,
+) -> Result<QueryInput, String> {
+    // The source in an inverse aggregation is not a query on this owner.
+    let types = try_get_types(conn, owner)?;
+    let domains = try_get_property_domains(conn, property)?;
+    if domains.is_empty() || types.is_empty() {
+        return Ok(QueryInput::Pending);
+    }
+    if !domains.iter().any(|d| types.contains(d)) {
+        // An inherited source is not necessarily an inverse edge. Core
+        // navigates by exact type. Do not certify a possibly reversed set.
+        for kind in &types {
+            let ancestors = crate::owl::Class::get_ancestor_iris(conn, kind).map_err(|e| e.to_string())?;
+            if domains.iter().any(|d| ancestors.contains(d)) {
+                return Ok(QueryInput::Pending);
+            }
+        }
+        return Ok(QueryInput::Inverse);
+    }
+    if types.iter().any(|kind| domains.iter().any(|domain| domain != kind)) {
+        return Ok(QueryInput::Pending);
+    }
+    let links = crate::owl::query_by_entity_predicate(conn, owner, property).map_err(|e| e.to_string())?;
+    if links.triples.is_empty() && !confirmed_empty(conn, owner, property, marker)? {
+        return Ok(QueryInput::Pending);
+    }
+    // Check the set, not the cardinality. A prior observation may have been
+    // superseded while the query worker is still processing a source change.
+    let Ok(config) = query_property::parse_query_config(definition) else {
+        // A bad definition cannot supply evidence or abort unrelated jobs.
+        return Ok(QueryInput::Pending);
+    };
+    let mut inputs = HashSet::from(["rdf:type".to_owned()]);
+    add_query_inputs(&mut inputs, &config);
+    if let Some(tx) = verified_at {
+        // Reuse an existing result while the query inputs are unchanged.
+        // Reads of an already verified field do not run the query again.
+        let keys = inputs.drain().map(|key| (None, key)).collect::<Vec<_>>();
+        if !foundation_core::owl::materialization::dependencies_changed_since(conn, tx, &keys)? {
+            return Ok(QueryInput::Direct(inputs));
+        }
+    }
+    let expected = query_property::evaluate_query(conn, owner, &config).map_err(|e| e.to_string())?;
+    let actual = links.triples.iter().filter_map(|t| t.object.as_iri()).collect::<HashSet<_>>();
+    Ok(if expected.len() == actual.len() && expected.iter().all(|id| actual.contains(id.as_str())) {
+        QueryInput::Direct(inputs)
+    } else {
+        QueryInput::Pending
+    })
+}
+
+// A concurrent batch can finish while a read is waiting for the writer.
+// Refresh on that serialized writer once. The guarded commit still rejects
+// an invalid owner, changed definition or a later conflicting write.
+fn commit_latest_query_result(
+    conn: &mut crate::owl::Connection,
+    owner: &str,
+    property: &str,
+    config: &query_property::QueryConfig,
+    snapshot: i64,
+    results: &[String],
+) -> Result<bool, String> {
+    let current = crate::owl::current_snapshot_tx(conn)?;
+    if current == snapshot {
+        return commit_query_result(conn, owner, property, config, snapshot, results);
+    }
+    let latest = query_property::evaluate_query(conn, owner, config).map_err(|e| e.to_string())?;
+    commit_query_result(conn, owner, property, config, current, &latest)
+}
+
+fn commit_query_result(
+    conn: &mut crate::owl::Connection,
+    owner: &str,
+    property: &str,
+    config: &query_property::QueryConfig,
+    snapshot: i64,
+    results: &[String],
+) -> Result<bool, String> {
+    use crate::core_ontology::materialization::{formula_materialization_iri, record_observation};
+    crate::owl::with_transaction(conn, |conn| {
+        let types = try_get_types(conn, owner)?;
+        if !try_get_property_domains(conn, property)?.iter().any(|d| types.contains(d)) {
+            return Err("query owner no longer applies".into());
+        }
+        let marker = formula_materialization_iri(owner, property);
+        let was_empty = crate::owl::get_literal_property(conn, &marker, "foundation:materializationState")
+            .map_err(|e| e.to_string())?.as_deref() == Some("query_empty");
+        let definition = crate::owl::query_by_entity_predicate(conn, property, "foundation:queryConfig")
+            .map_err(|e| e.to_string())?.triples.into_iter().max_by_key(|t| t.tx)
+            .ok_or("missing query definition")?;
+        let text = definition.object.as_literal().ok_or("invalid query definition")?;
+        if query_property::parse_query_config(&text)? != *config {
+            return Err("query definition changed during evaluation".into());
+        }
+        if crate::owl::current_snapshot_tx(conn)? != snapshot
+            && query_property::evaluate_query(conn, owner, config).map_err(|e| e.to_string())? != results
+        {
+            return Err("query result changed during evaluation".into());
+        }
+        let changed = update_query_property_triples(conn, owner, property, results)
+            .map_err(|e| e.to_string())?;
+        // A first empty set has no changed edge. Wake the same dependents as
+        // an edge update, once, after committing the evidence. No self-wake.
+        let first_empty = results.is_empty() &&
+            (changed || !was_empty || !confirmed_empty(conn, owner, property, &marker)?);
+        // A changed definition may select exactly the same members. A single
+        // confirmation also releases consumers waiting for that definition.
+        let redefined = if !changed && !results.is_empty() && !was_empty {
+            let mut proof_tx = 0;
+            for (s, p) in [(owner, property), (marker.as_str(), "foundation:sourceSnapshotTx")] {
+                let latest = crate::owl::query_by_entity_predicate(conn, s, p)
+                    .map_err(|e| e.to_string())?.triples.into_iter().map(|t| t.tx).max().unwrap_or(0);
+                proof_tx = proof_tx.max(latest);
+            }
+            definition.tx > proof_tx
+        } else { false };
+        if first_empty || redefined || (was_empty && !results.is_empty()) {
+            let state = if results.is_empty() { "query_empty" } else { "query_nonempty" };
+            record_observation(conn, owner, property, snapshot, state)?;
+        }
+        Ok(changed || first_empty || redefined)
+    })
+}
+
 fn update_query_property_triples(
     conn: &mut rusqlite::Connection,
     owner_iri: &str,
@@ -1268,6 +1441,53 @@ mod tests {
     use crate::eavto::store;
     use futures_util::stream::{FuturesUnordered, StreamExt};
     use rusqlite::Connection;
+
+    #[tokio::test]
+    async fn empty_query_receipt_survives_restart_and_rejects_an_overtaken_empty_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty-query.sqlite");
+        let mut conn = foundation_core::eavto::test_helpers::setup_test_db();
+        let owner = "test:owner";
+        let property = "test:q";
+        let definition = r#"{"targetClass":"test:Target","filters":[]}"#;
+        crate::owl::assert_raw_triples(&mut conn, &[
+            Triple::new(owner, "rdf:type", Object::Iri("test:Owner".into())),
+            Triple::new(property, "rdfs:domain", Object::Iri("test:Owner".into())),
+            Triple::new(property, "foundation:queryConfig", Object::Literal {
+                value: definition.into(), datatype: Some("xsd:string".into()), language: None,
+            }),
+        ], "test").unwrap();
+        conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
+        let app = tauri::test::mock_app();
+        let db = foundation_core::eavto::test_helpers::open_isolated_fixture_executor(&path).unwrap();
+        let (mut cache, mut predicates) = load_cache_and_predicates(&conn).unwrap();
+        process_entity_update(app.handle(), &db, owner, &mut cache, &mut predicates,
+            false, &[], &["rdf:type".to_owned()], None).await.unwrap();
+        let mut reopened = Connection::open(&path).unwrap();
+        let marker = crate::core_ontology::materialization::formula_materialization_iri(owner, property);
+        let state = |conn: &Connection| crate::owl::get_literal_property(
+            conn, &marker, "foundation:materializationState",
+        ).unwrap();
+        assert_eq!(state(&reopened).as_deref(), Some("query_empty"));
+        let old = crate::owl::current_snapshot_tx(&reopened).unwrap();
+        crate::owl::assert_raw_triples(&mut reopened, &[
+            Triple::new("test:target", "rdf:type", Object::Iri("test:Target".into())),
+        ], "test").unwrap();
+        let config = query_property::parse_query_config(definition).unwrap();
+        assert!(commit_query_result(&mut reopened, owner, property, &config, old, &[]).is_err());
+        assert_eq!(state(&reopened).as_deref(), Some("query_empty"));
+        assert!(commit_latest_query_result(&mut reopened, owner, property, &config, old, &[]).unwrap());
+        assert_eq!(state(&reopened).as_deref(), Some("query_nonempty"));
+        let members = crate::owl::get_all_iri_properties(&reopened, owner, property).unwrap();
+        assert_eq!(members.len(), 1);
+        assert!(members.iter().any(|id| id == "test:target"));
+        let after_refresh = crate::owl::current_snapshot_tx(&reopened).unwrap();
+        assert!(!commit_latest_query_result(&mut reopened, owner, property, &config, old, &[]).unwrap());
+        assert_eq!(crate::owl::current_snapshot_tx(&reopened).unwrap(), after_refresh);
+        process_entity_update(app.handle(), &db, owner, &mut cache, &mut predicates,
+            false, &[], &["rdf:type".to_owned()], None).await.unwrap();
+        assert_eq!(state(&reopened).as_deref(), Some("query_nonempty"));
+    }
 
     #[test]
     fn revision_fence_rejects_stale_snapshot_and_accepts_target_or_newer() {
@@ -2461,6 +2681,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn query_guards_follow_space_padded_owner_inputs() {
+        let config = query_property::parse_query_config(r#"{
+            "targetClass":"test:Row",
+            "filters":[
+                {"propertyIri":"test:belongs","operator":"eq","value":" {{self.test:scope}} "},
+                {"propertyIri":"test:time","operator":"between",
+                 "valueFrom":" {{self.test:start}}", "valueTo":"{{self.test:end}} "}
+            ]
+        }"#).unwrap();
+        let mut inputs = HashSet::new();
+        add_query_inputs(&mut inputs, &config);
+        for field in ["test:scope", "test:start", "test:end"] {
+            assert!(inputs.contains(field));
+        }
+    }
+
     /// (d) Derivação do HashSet: filters + order_by + predicados fixos todos presentes.
     #[test]
     fn test_build_relevant_predicates_includes_all_sources() {
@@ -2517,4 +2754,25 @@ mod tests {
             );
         }
     }
+}
+// Isolated QA only. Call the real query worker on the fixture without any external event.
+#[cfg(test)]
+pub(super) async fn evaluate_test_owner<R: Runtime>(
+    app: &AppHandle<R>,
+    db: &DbExecutor,
+    owner: &str,
+) -> Result<(), String> {
+    let (mut cache, mut predicates) = db.read(|c| load_cache_and_predicates(c)).await?;
+    process_entity_update(
+        app,
+        db,
+        owner,
+        &mut cache,
+        &mut predicates,
+        false,
+        &[],
+        &["rdf:type".to_string()],
+        None,
+    )
+    .await
 }

@@ -54,7 +54,15 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
             "Temporal evaluation time and next wake",
             "rdf:JSON",
         )?;
+        ensure_property(
+            conn,
+            RECOVERY_CURSOR,
+            PropertyType::DatatypeProperty,
+            "Formula recovery cursor",
+            "rdf:JSON",
+        )?;
         for property in [
+            RECOVERY_CURSOR,
             "foundation:temporalCheckpoint",
             "foundation:checkpointForInstance",
             "foundation:checkpointForProperty",
@@ -65,6 +73,28 @@ pub fn sync_schema(conn: &mut Connection) -> Result<(), String> {
         }
         Ok(())
     })
+}
+
+const RECOVERY: &str = "foundation:CalculatedPropertyCheckpoint_FormulaRecovery";
+const RECOVERY_CURSOR: &str = "foundation:formulaRecoveryCursor";
+
+pub(crate) fn read_recovery_cursor(conn: &Connection) -> Result<Option<String>, String> {
+    crate::owl::get_literal_property(conn, RECOVERY, RECOVERY_CURSOR).map_err(|e| e.to_string())
+}
+
+pub(crate) async fn save_recovery_cursor(
+    executor: &crate::owl::DbExecutor,
+    json: String,
+) -> Result<(), String> {
+    use crate::owl::{Object, Triple};
+    executor.write(move |conn| {
+        crate::owl::assert_raw_triples(conn, &[
+            Triple::new(RECOVERY, "rdf:type", Object::Iri(CLASS.into())),
+            Triple::new(RECOVERY, RECOVERY_CURSOR, Object::Literal {
+                value: json, datatype: Some("rdf:JSON".into()), language: None,
+            }),
+        ], ORIGIN).map(|tx| tx.to_string())
+    }).await.map(|_| ())
 }
 
 /// Lowest replay watermark per source predicate among COUNT and temporal checkpoints.

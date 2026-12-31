@@ -56,12 +56,17 @@ pub enum WorkerCommand {
 }
 
 mod temporal;
+mod recovery;
+
+pub(super) fn calculation_state(conn: &Connection, owner: &str, property: &str) -> String {
+    recovery::observed_state(conn, owner, property).unwrap_or("pending").into()
+}
 
 type FormulaJobKey = (String, Option<String>, u64);
+const CAPACITY_ERROR: &str = "formula queue reached its bounded capacity; a recovery scan was scheduled";
 const FORMULA_WORKER_CHANNEL_CAPACITY: usize = 1024;
 const FORMULA_WORKER_PENDING_CAPACITY: usize = 1024;
 const STARTUP_RECALC_PAGE_SIZE: usize = 128;
-const STARTUP_REPLAY_PAGE_SIZE: usize = 500;
 const FORMULA_RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
 const FORMULA_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 
@@ -79,6 +84,7 @@ fn transient_database_error(error: &str) -> bool {
         "database or disk is full",
         "resource temporarily unavailable",
         "temporal snapshot conflict:",
+        "calculated-property snapshot conflict:",
     ]
     .iter()
     .any(|needle| error.contains(needle))
@@ -133,6 +139,9 @@ pub struct FormulaWorker {
     pub sender: mpsc::Sender<WorkerCommand>,
     pending_commands: Mutex<VecDeque<WorkerCommand>>,
     recovery_requested: AtomicBool,
+    overflow_attempts: AtomicU64,
+    recovery_gate: tokio::sync::Mutex<()>,
+    timers_restored: AtomicBool,
     waiters: Mutex<HashMap<u64, oneshot::Sender<Result<(), MaterializationTerminal>>>>,
     remaining_jobs: Mutex<HashMap<u64, usize>>,
     next_barrier_id: AtomicU64,
@@ -299,34 +308,29 @@ impl FormulaWorker {
     ) -> Self {
         let (tx, mut rx) = mpsc::channel::<WorkerCommand>(FORMULA_WORKER_CHANNEL_CAPACITY);
 
+        // One background consumer and at most one coalesced follow-up pass.
+        // A channel permit must never be awaited by the formula consumer itself.
+        let (recover, mut requests) = mpsc::channel::<()>(1);
+        let recovery_app = app.clone();
+        let recovery_executor = executor.clone();
+        tauri::async_runtime::spawn(async move {
+            while requests.recv().await.is_some() {
+                if let Err(error) = run_startup_recovery_with_retry(
+                    &recovery_app, &recovery_executor, None,
+                ).await {
+                    crate::diagnostics::log_backend(
+                        "error", &format!("[FORMULA_WORKER] overflow recovery failed: {error}"),
+                    );
+                }
+            }
+        });
         let supervisor_app = app.clone();
         let worker_task = tauri::async_runtime::spawn(async move {
             while let Some(cmd) = rx.recv().await {
                 if let Some(worker) = app.try_state::<FormulaWorker>() {
                     worker.flush_pending_commands();
                     if worker.recovery_requested.swap(false, Ordering::AcqRel) {
-                        let recovery_app = app.clone();
-                        let recovery_executor = executor.clone();
-                        tauri::async_runtime::spawn(async move {
-                            match run_startup_recovery_with_retry(
-                                &recovery_app,
-                                &recovery_executor,
-                                None,
-                            )
-                            .await
-                            {
-                                Ok(jobs) => crate::diagnostics::log_backend(
-                                    "warn",
-                                    &format!("[FORMULA_WORKER] bounded queue overflow recovery scan completed; processed {jobs} calculated values"),
-                                ),
-                                Err(error) => crate::diagnostics::log_backend(
-                                    "error",
-                                    &format!(
-                                        "[FORMULA_WORKER] overflow recovery scan failed: {error}"
-                                    ),
-                                ),
-                            }
-                        });
+                        let _ = recover.try_send(());
                     }
                 }
                 let (job, generation, attempt, correlations, barrier_ids) = match cmd {
@@ -394,7 +398,8 @@ impl FormulaWorker {
                 }
                 let subscribers = worker.finish_job(&key, result.as_ref().err());
                 match result {
-                    Ok(()) if subscribers.rerun_requested => {
+                    _ if subscribers.rerun_requested
+                        && !matches!(result, Err(MaterializationTerminal::Cancelled(_))) => {
                         let barriers = subscribers.barrier_ids.iter().copied().collect::<Vec<_>>();
                         if let Err(error) =
                             worker.enqueue(job, subscribers.correlations, barriers.clone())
@@ -443,10 +448,17 @@ impl FormulaWorker {
         });
         tauri::async_runtime::spawn(supervise_worker(supervisor_app, worker_task));
 
+        Self::new(tx)
+    }
+
+    fn new(sender: mpsc::Sender<WorkerCommand>) -> Self {
         FormulaWorker {
-            sender: tx,
+            sender,
             pending_commands: Mutex::new(VecDeque::new()),
             recovery_requested: AtomicBool::new(false),
+            overflow_attempts: AtomicU64::new(0),
+            recovery_gate: tokio::sync::Mutex::new(()),
+            timers_restored: AtomicBool::new(false),
             waiters: Mutex::new(HashMap::new()),
             remaining_jobs: Mutex::new(HashMap::new()),
             next_barrier_id: AtomicU64::new(1),
@@ -470,22 +482,19 @@ impl FormulaWorker {
         key: &FormulaJobKey,
         error: Option<&MaterializationTerminal>,
     ) -> JobSubscribers {
+        let mut scheduled = self.lock_scheduled_jobs();
         self.active_jobs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(key);
-        let subscribers = self
-            .scheduled_jobs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(key)
-            .unwrap_or_default();
-        if let Some(message) = error.map(ToString::to_string) {
+        let subscribers = scheduled.remove(key).unwrap_or_default();
+        drop(scheduled);
+        if let Some(MaterializationTerminal::Failed(message)) = error {
             if let Some(instance) = key.1.as_ref() {
                 self.formula_errors
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert((instance.clone(), key.0.clone()), message);
+                    .insert((instance.clone(), key.0.clone()), message.clone());
             }
         } else if let Some(instance) = key.1.as_ref() {
             self.formula_errors
@@ -552,12 +561,12 @@ impl FormulaWorker {
             job.instance_iri.clone(),
             generation,
         );
+        let mut scheduled = self.lock_scheduled_jobs();
         let is_active = self
             .active_jobs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(&key);
-        let mut scheduled = self.lock_scheduled_jobs();
         if let Some(subscribers) = scheduled.get_mut(&key) {
             // A queued job has not taken its snapshot yet, so one execution
             // will already observe the newest facts. Only an in-flight job
@@ -584,7 +593,6 @@ impl FormulaWorker {
         subscribers.correlations = correlations.clone();
         subscribers.barrier_ids.extend(barrier_ids.iter().copied());
         scheduled.insert(key.clone(), subscribers);
-        drop(scheduled);
         let command = if barrier_ids.is_empty() && correlations.is_empty() {
             WorkerCommand::Enqueue { job, generation }
         } else {
@@ -609,22 +617,17 @@ impl FormulaWorker {
                     if pending.len() < FORMULA_WORKER_PENDING_CAPACITY {
                         pending.push_back(command);
                     } else {
-                        self.scheduled_jobs
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .remove(&key);
+                        scheduled.remove(&key);
                         // Never grow an unbounded in-memory queue. The durable
                         // ontology remains authoritative; request a class-wide
                         // recovery scan so dropped derived work is replayed.
+                        self.overflow_attempts.fetch_add(1, Ordering::Relaxed);
                         self.recovery_requested.store(true, Ordering::Release);
-                        return Err("formula queue reached its bounded capacity; a recovery scan was scheduled".into());
+                        return Err(CAPACITY_ERROR.into());
                     }
                 }
                 Err(mpsc::error::TrySendError::Closed(_command)) => {
-                    self.scheduled_jobs
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&key);
+                    scheduled.remove(&key);
                     return Err("formula worker channel is closed".to_string());
                 }
             },
@@ -903,6 +906,7 @@ fn complete_barrier_jobs<R: Runtime>(app: &tauri::AppHandle<R>, barrier_ids: &[u
             }
         }
     }
+    drop(remaining);
     let mut waiters = worker
         .waiters
         .lock()
@@ -1010,6 +1014,9 @@ fn count_aggregation_source(
     conn: &Connection,
     property_iri: &str,
 ) -> Option<(String, Vec<String>)> {
+    if resolve_calculated_kind(conn, property_iri) != ComputedPropertyKind::Aggregation {
+        return None;
+    }
     let aggregation =
         crate::owl::query_by_entity_predicate(conn, property_iri, "foundation:aggregation")
             .ok()?
@@ -1103,6 +1110,8 @@ fn count_configuration_tx(
 ) -> Option<i64> {
     [
         latest_current_tx(conn, property_iri, "foundation:aggregation"),
+        latest_current_tx(conn, property_iri, "rdfs:domain"),
+        latest_current_tx(conn, property_iri, "rdfs:range"),
         latest_current_tx(conn, source_prop, "rdfs:domain"),
         latest_current_tx(conn, instance_iri, "rdf:type"),
     ]
@@ -1534,15 +1543,27 @@ async fn persist_count_checkpoint(
     value: i64,
     processed_through_tx: i64,
 ) -> Result<(), MaterializationTerminal> {
-    foundation_core::owl::materialization::write_computed_property_and_watermark(
+    let mut facts = checkpoint_identity(checkpoint_iri, instance_iri, property_iri);
+    facts.push(crate::owl::Triple::new(
+        checkpoint_iri, "foundation:processedThroughTx", crate::owl::Object::Integer(processed_through_tx),
+    ));
+    // Do not reintroduce an owner or its checkpoint backlink after a merge.
+    foundation_core::owl::materialization::write_computed_property_if_snapshot_current(
         executor,
         instance_iri.to_string(),
         property_iri.to_string(),
-        value,
-        checkpoint_iri.to_string(),
-        "foundation:processedThroughTx".into(),
+        value.to_string(),
+        "xsd:integer".into(),
         processed_through_tx,
-        checkpoint_identity(checkpoint_iri, instance_iri, property_iri),
+        vec![
+            (instance_iri.into(), "rdf:type".into()),
+            (String::new(), "rdfs:subClassOf".into()),
+            (property_iri.into(), "foundation:aggregation".into()),
+            (property_iri.into(), "foundation:formula".into()),
+            (property_iri.into(), "rdfs:range".into()),
+            (property_iri.into(), "rdfs:domain".into()),
+        ],
+        facts,
         ComputedPropertyKind::Aggregation,
         "foundation:formula".into(),
         "foundation:aggregation".into(),
@@ -1552,12 +1573,27 @@ async fn persist_count_checkpoint(
     .map_err(MaterializationTerminal::Failed)
 }
 
+fn validate_count_source(
+    conn: &Connection,
+    property: &str,
+    source: &str,
+    filters: &[String],
+) -> Result<(), String> {
+    if !count_aggregation_source(conn, property)
+        .is_some_and(|(current, predicates)| current == source && predicates == filters)
+    {
+        return Err("calculated-property snapshot conflict: COUNT definition changed".into());
+    }
+    Ok(())
+}
+
 async fn update_incremental_count(
     executor: &crate::owl::DbExecutor,
     instance_iri: &str,
     property_iri: &str,
     source_prop: &str,
     filter_props: &[String],
+    recovering: bool,
 ) -> Result<i64, MaterializationTerminal> {
     let checkpoint = calculated_checkpoint_iri(instance_iri, property_iri);
     let state_iri = checkpoint.clone();
@@ -1566,16 +1602,25 @@ async fn update_incremental_count(
     let aggregation_owner = property_iri.to_string();
     let source_owner = source_prop.to_string();
     let instance_owner = instance_iri.to_string();
+    let filters = filter_props.to_vec();
     let existing = executor
         .read(move |conn| {
-            Ok((
-                current_integer(conn, &state_iri, "foundation:processedThroughTx"),
+            if !recovery::owns_field(conn, &instance_owner, &aggregation_owner)? {
+                return Ok(None);
+            }
+            validate_count_source(conn, &aggregation_owner, &source_owner, &filters)?;
+            Ok(Some((
+                current_integer(conn, &state_iri, "foundation:processedThroughTx").filter(|tx| {
+                    recovery::checkpoint_matches(conn, &output_iri, &output_property, &state_iri)
+                        && crate::owl::current_snapshot_tx(conn).is_ok_and(|snapshot| *tx <= snapshot)
+                }),
                 current_integer(conn, &output_iri, &output_property),
                 count_configuration_tx(conn, &instance_owner, &aggregation_owner, &source_owner),
-            ))
+            )))
         })
         .await
-        .map_err(|error| MaterializationTerminal::Failed(error.to_string()))?;
+        .map_err(MaterializationTerminal::Failed)?
+        .ok_or_else(|| MaterializationTerminal::Cancelled("COUNT owner no longer applies".into()))?;
 
     let (mut value, mut processed_through_tx) = match (existing.0, existing.1, existing.2) {
         (Some(watermark), Some(value), Some(metadata_tx))
@@ -1591,22 +1636,34 @@ async fn update_incremental_count(
             for _ in 0..MAX_SNAPSHOT_RETRIES {
                 let instance = instance_iri.to_string();
                 let property = property_iri.to_string();
+                let source = source_prop.to_owned();
+                let filters = filter_props.to_vec();
                 let baseline = executor
                     .read(move |conn| {
                         crate::owl::with_read_snapshot(conn, |conn, snapshot| {
+                            if !recovery::owns_field(conn, &instance, &property)? {
+                                return Ok(None);
+                            }
+                            validate_count_source(conn, &property, &source, &filters)?;
                             let value = crate::owl::aggregation::evaluate_aggregation_for_instance(
                                 conn, &instance, &property,
                             )?.parse::<i64>()
                                 .map_err(|error| format!("COUNT result is not an integer: {error}"))?;
-                            Ok((snapshot, value))
+                            Ok(Some((snapshot, value)))
                         })
                     })
                     .await
-                    .map_err(|error| MaterializationTerminal::Failed(error.to_string()))?;
+                    .map_err(MaterializationTerminal::Failed)?
+                    .ok_or_else(|| MaterializationTerminal::Cancelled("COUNT owner no longer applies".into()))?;
                 let mut dependencies = vec![
                     (String::new(), source_prop.to_string()),
+                    (String::new(), "rdfs:subClassOf".into()),
+                    (source_prop.to_string(), "foundation:queryConfig".into()),
                     (instance_iri.to_string(), "rdf:type".into()),
                     (property_iri.to_string(), "foundation:aggregation".into()),
+                    (property_iri.to_string(), "foundation:formula".into()),
+                    (property_iri.to_string(), "rdfs:range".into()),
+                    (property_iri.to_string(), "rdfs:domain".into()),
                     (source_prop.to_string(), "rdfs:domain".into()),
                     (checkpoint.clone(), "foundation:processedThroughTx".into()),
                 ];
@@ -1634,7 +1691,9 @@ async fn update_incremental_count(
 
     let mut fixed_snapshot = None;
     loop {
-        tokio::time::sleep(COUNT_REPLAY_WINDOW).await;
+        if !recovering && fixed_snapshot.is_none() {
+            tokio::time::sleep(COUNT_REPLAY_WINDOW).await;
+        }
         let source = source_prop.to_string();
         let property_for_delta = property_iri.to_string();
         let mut replay_predicates = vec![source.clone()];
@@ -1651,7 +1710,6 @@ async fn update_incremental_count(
             group_count,
         ) = executor
             .read(move |conn| {
-                let inverse = is_inverse_count_navigation(conn, &instance, &source);
                 let query_started = std::time::Instant::now();
                 let page = foundation_core::owl::replay_predicate_value_deltas(
                     conn,
@@ -1662,6 +1720,16 @@ async fn update_incremental_count(
                     COUNT_REPLAY_MAX_GROUPS_PER_TX,
                 )
                 .map_err(|error| error.to_string())?;
+                if !recovery::owns_field(conn, &instance, &property_for_delta)? {
+                    return Ok(None);
+                }
+                validate_count_source(conn, &property_for_delta, &source, &replay_predicates[1..])?;
+                if count_configuration_tx(conn, &instance, &property_for_delta, &source)
+                    .is_some_and(|tx| tx > after_tx)
+                {
+                    return Err("calculated-property snapshot conflict: COUNT configuration changed".into());
+                }
+                let inverse = is_inverse_count_navigation(conn, &instance, &source);
                 let query_elapsed_ms = query_started.elapsed().as_millis();
                 let transaction_count = page.transactions.len();
                 let group_count = page
@@ -1683,17 +1751,18 @@ async fn update_incremental_count(
                     )?);
                 }
                 let delta_elapsed_ms = delta_started.elapsed().as_millis();
-                Ok((
+                Ok(Some((
                     page,
                     transaction_deltas,
                     query_elapsed_ms,
                     delta_elapsed_ms,
                     transaction_count,
                     group_count,
-                ))
+                )))
             })
             .await
-            .map_err(|error| MaterializationTerminal::Failed(error.to_string()))?;
+            .map_err(MaterializationTerminal::Failed)?
+            .ok_or_else(|| MaterializationTerminal::Cancelled("COUNT owner no longer applies".into()))?;
         crate::diagnostics::log_backend(
             "info",
             &format!(
@@ -1872,14 +1941,24 @@ async fn process_job<R: Runtime>(
         }
         let instance = instance_iri.clone();
         let property = job.property_iri.clone();
+        if count_source.is_some() || temporal_source.is_some() {
+            let (subject, field) = (instance.clone(), property.clone());
+            let ready = executor.read(move |conn| {
+                formula_dependency_keys(conn, &subject, &field, None).map(|keys| keys.is_some())
+            }).await.map_err(MaterializationTerminal::Failed)?;
+            if !ready {
+                continue;
+            }
+        }
         let incremental_count = if let Some((source_prop, filter_props)) = count_source.as_ref() {
             Some(
                 update_incremental_count(
                     executor,
                     instance_iri,
                     &job.property_iri,
-                    &source_prop,
-                    &filter_props,
+                    source_prop,
+                    filter_props,
+                    job.startup_batch_id.is_some(),
                 )
                 .await?,
             )
@@ -1889,140 +1968,29 @@ async fn process_job<R: Runtime>(
         // @story foundation:UserStory_1797955838984
         // @ac foundation:AcceptanceCriterion_1797955881524
         // @ac foundation:AcceptanceCriterion_1797955881541
-        let mut value = if let Some(definition) = &temporal_source {
+        if let Some(definition) = &temporal_source {
+            let owner = instance.clone();
+            let prop = property.clone();
+            if !executor.read(move |conn| recovery::owns_field(conn, &owner, &prop))
+                .await.map_err(MaterializationTerminal::Failed)?
+            {
+                return Err(MaterializationTerminal::Cancelled("temporal owner no longer applies".into()));
+            }
             let result = temporal::update(executor, instance_iri, &property, definition, chrono::Utc::now())
                 .await.map_err(MaterializationTerminal::Failed)?;
             temporal::schedule(app, job, generation, instance_iri, result.next_wake);
-            result.json
-        } else if let Some(count) = incremental_count {
-            count.to_string()
-        } else {
-            let evaluated = executor
-                .read(move |conn| Ok(evaluate_formula_for_instance(conn, &instance, &property)))
-                .await
-                .map_err(|e| MaterializationTerminal::Failed(e.to_string()))?;
-            match evaluated {
-                Ok(value) => value,
-                Err(message) if is_missing_formula_input(&message) => String::new(),
-                Err(message) => {
-                    if let Some(worker) = app.try_state::<FormulaWorker>() {
-                        worker
-                            .formula_errors
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert(
-                                (instance_iri.clone(), job.property_iri.clone()),
-                                message.clone(),
-                            );
-                    }
-                    return Err(MaterializationTerminal::Failed(message));
-                }
-            }
-        };
-        let instance = instance_iri.clone();
-        let property = job.property_iri.clone();
-        let computed = executor
-            .read(move |conn| {
-                let datatype = resolve_calculated_datatype(conn, &property);
-                let kind = resolve_calculated_kind(conn, &property);
-                let dependent =
-                    collect_instance_recalc_job_intents(conn, &instance, &property, None);
-                Ok((datatype, kind, dependent))
-            })
-            .await
-            .map_err(|e| MaterializationTerminal::Failed(e.to_string()))?;
-        if incremental_count.is_none() && temporal_source.is_none() {
-            if computed.1 == ComputedPropertyKind::Formula {
-                const MAX_SNAPSHOT_RETRIES: usize = 8;
-                let mut committed = false;
-                let mut waiting_for_input = false;
-                let mut last_conflict = String::new();
-                for _ in 0..MAX_SNAPSHOT_RETRIES {
-                    let instance = instance_iri.clone();
-                    let property = job.property_iri.clone();
-                    let evaluation = executor
-                        .read(move |conn| {
-                            crate::owl::with_read_snapshot(conn, |conn, snapshot_tx| {
-                                let dependencies =
-                                    formula_dependency_keys(conn, &instance, &property);
-                                let value =
-                                    evaluate_formula_for_instance(conn, &instance, &property);
-                                Ok((snapshot_tx, value, dependencies))
-                            })
-                        })
-                        .await
-                        .map_err(MaterializationTerminal::Failed)?;
-                    let source_snapshot_tx = evaluation.0;
-                    let write = match evaluation.1 {
-                        Ok(candidate_value) => {
-                            crate::core_ontology::materialization::append_formula_result_if_fresh(
-                                executor,
-                                instance_iri.clone(),
-                                job.property_iri.clone(),
-                                candidate_value.clone(),
-                                computed.0.clone(),
-                                source_snapshot_tx,
-                                evaluation.2,
-                            )
-                            .await
-                            .map(|_| candidate_value)
-                        }
-                        Err(error) if is_missing_formula_input(&error) => {
-                            waiting_for_input = true;
-                            crate::core_ontology::materialization::append_formula_waiting_if_fresh(
-                                executor,
-                                instance_iri.clone(),
-                                job.property_iri.clone(),
-                                source_snapshot_tx,
-                                evaluation.2,
-                            )
-                            .await
-                            .map(|_| String::new())
-                        }
-                        Err(error) => return Err(MaterializationTerminal::Failed(error)),
-                    };
-                    match write {
-                        Ok(_) => {
-                            committed = true;
-                            break;
-                        }
-                        Err(error)
-                            if error.starts_with("calculated-property snapshot conflict") =>
-                        {
-                            last_conflict = error;
-                            tokio::task::yield_now().await;
-                        }
-                        Err(error) => return Err(MaterializationTerminal::Failed(error)),
-                    }
-                }
-                if !committed {
-                    return Err(MaterializationTerminal::Failed(
-                        if last_conflict.is_empty() {
-                            "formula could not obtain a stable source snapshot".into()
-                        } else {
-                            format!("formula remained contended after retries: {last_conflict}")
-                        },
-                    ));
-                }
-                if waiting_for_input {
-                    // The explicit materialization marker is the checkpoint.
-                    // Startup discovery will skip it until one of its formula
-                    // dependencies changes after the recorded source snapshot.
-                    value.clear();
-                }
-            } else {
-                crate::core_ontology::materialization::append_calculated_value(
-                    executor,
-                    instance_iri.clone(),
-                    job.property_iri.clone(),
-                    value,
-                    computed.0,
-                    computed.1,
-                )
-                .await
-                .map_err(MaterializationTerminal::Failed)?;
+        } else if incremental_count.is_none() {
+            let force = job.instance_iri.is_none();
+            if !recovery::materialize_scalar(executor, instance_iri, &property, force, &ensure_current_generation).await?
+                && barrier_ids.is_empty()
+            {
+                continue;
             }
         }
+        let dependents = executor
+            .read(move |conn| Ok(collect_instance_recalc_job_intents(conn, &instance, &property, None)))
+            .await
+            .map_err(MaterializationTerminal::Failed)?;
         if let Some(worker) = app.try_state::<FormulaWorker>() {
             worker
                 .formula_errors
@@ -2031,9 +1999,9 @@ async fn process_job<R: Runtime>(
                 .remove(&(instance_iri.clone(), job.property_iri.clone()));
         }
         let mut dependents = if job.instance_iri.is_none() {
-            coalesce_class_wide_dependents(computed.2, &mut class_wide_dependents_seen)
+            coalesce_class_wide_dependents(dependents, &mut class_wide_dependents_seen)
         } else {
-            computed.2
+            dependents
         };
         register_barrier_jobs(app, barrier_ids, dependents.len())?;
         let mut dependent_correlations = correlations.to_vec();
@@ -2056,9 +2024,14 @@ async fn process_job<R: Runtime>(
                     "formula worker state disappeared while queuing dependent work".to_string(),
                 )
             })?;
-            worker
-                .enqueue(job, dependent_correlations.clone(), barrier_ids.to_vec())
-                .map_err(MaterializationTerminal::Failed)?;
+            if let Err(error) = worker.enqueue(job, dependent_correlations.clone(), barrier_ids.to_vec()) {
+                // The parent was committed. A downstream admission failure belongs
+                // to the barrier, never to the parent's verified value.
+                fail_barriers(app, barrier_ids, MaterializationTerminal::Failed(error.clone()));
+                if error != CAPACITY_ERROR {
+                    return Err(MaterializationTerminal::Failed(error));
+                }
+            }
         }
         let pct = ((index + 1) * 100 / total.max(1)) as u32;
         if pct != last_pct {
@@ -2144,6 +2117,7 @@ fn evaluate_formula_for_instance(
             )
         }
         Some("foundation:formula") => {
+            recovery::validate_inputs(conn, instance_iri, property_iri)?;
             crate::owl::formula::evaluate_formula_for_instance_raw(conn, instance_iri, property_iri)
         }
         _ => Err(format!(
@@ -2153,120 +2127,74 @@ fn evaluate_formula_for_instance(
     }
 }
 
+// None means that at least one forward query is still waiting for a
+// matching result. A consumer cannot infer zero from absent source links.
 fn formula_dependency_keys(
     conn: &Connection,
-    instance_iri: &str,
-    property_iri: &str,
-) -> Vec<(Option<String>, String)> {
+    instance: &str,
+    property: &str,
+    verified_at: Option<i64>,
+) -> Result<Option<Vec<(Option<String>, String)>>, String> {
+    use crate::owl::get_literal_property;
     let mut dependencies = HashSet::new();
-    let mut pending = vec![property_iri.to_string()];
+    let mut pending = vec![property.to_owned()];
     let mut visited = HashSet::new();
-    dependencies.insert((Some(instance_iri.to_string()), "rdf:type".to_string()));
-    dependencies.insert((Some(property_iri.to_string()), "rdfs:domain".to_string()));
-
-    while let Some(property) = pending.pop() {
-        if !visited.insert(property.clone()) {
+    dependencies.insert((Some(instance.to_owned()), "rdf:type".to_string()));
+    dependencies.insert((None, "rdfs:subClassOf".to_string()));
+    while let Some(p) = pending.pop() {
+        if !visited.insert(p.clone()) {
             continue;
         }
-        let formula = crate::owl::query_by_entity_predicate(conn, &property, "foundation:formula")
-            .ok()
-            .and_then(|result| result.triples.into_iter().max_by_key(|triple| triple.tx))
-            .and_then(|triple| triple.object.as_literal());
-        if let Some(formula) = formula {
-            dependencies.insert((Some(property.clone()), "foundation:formula".into()));
-            dependencies.insert((Some(property.clone()), "rdfs:range".into()));
+        for key in ["rdfs:domain", "rdfs:range", "foundation:formula", "foundation:aggregation"] {
+            dependencies.insert((Some(p.clone()), key.to_owned()));
+        }
+        if let Some(formula) = get_literal_property(conn, &p, "foundation:formula").map_err(|e| e.to_string())? {
             for reference in foundation_core::owl::formula::extract_references(&formula) {
-                dependencies.insert((Some(instance_iri.to_string()), reference.clone()));
-                dependencies.insert((Some(reference.clone()), "rdfs:range".into()));
-                let referenced_formula =
-                    crate::owl::query_by_entity_predicate(conn, &reference, "foundation:formula")
-                        .ok()
-                        .and_then(|result| {
-                            result.triples.into_iter().max_by_key(|triple| triple.tx)
-                        });
-                if referenced_formula.is_some() {
-                    pending.push(reference.clone());
-                } else if let Some(aggregation) = crate::owl::query_by_entity_predicate(
-                    conn,
-                    &reference,
-                    "foundation:aggregation",
-                )
-                .ok()
-                .and_then(|result| result.triples.into_iter().max_by_key(|triple| triple.tx))
-                .and_then(|triple| triple.object.as_literal())
-                {
-                    dependencies.insert((Some(reference.clone()), "foundation:aggregation".into()));
-                    if let Ok(call) =
-                        foundation_core::owl::aggregation::parse_aggregation_call(&aggregation)
-                    {
-                        dependencies.insert((None, call.source_prop));
-                        dependencies.extend(
-                            call.filters
-                                .into_iter()
-                                .map(|filter| (None, filter.property_iri)),
-                        );
+                dependencies.insert((Some(instance.to_owned()), reference.clone()));
+                pending.push(reference);
+            }
+        }
+        if let Some(expression) = get_literal_property(conn, &p, "foundation:aggregation").map_err(|e| e.to_string())? {
+            // Parsing is part of evaluation. A malformed definition must
+            // fail this field rather than abort discovery of its siblings.
+            let Ok(call) = crate::owl::aggregation::parse_aggregation_call(&expression) else {
+                continue;
+            };
+            dependencies.insert((Some(call.source_prop.clone()), "rdfs:domain".into()));
+            dependencies.insert((Some(call.source_prop.clone()), "foundation:queryConfig".into()));
+            let mut relation_owner = None;
+            if let Some(definition) = get_literal_property(conn, &call.source_prop, "foundation:queryConfig")
+                .map_err(|e| e.to_string())?
+            {
+                use crate::commands::query_worker::{query_input, QueryInput};
+                let marker = crate::core_ontology::materialization::formula_materialization_iri(
+                    instance, &call.source_prop,
+                );
+                match query_input(conn, instance, &call.source_prop, &marker, &definition, verified_at)? {
+                    QueryInput::Pending => return Ok(None),
+                    QueryInput::Inverse => {}
+                    QueryInput::Direct(write_guards) => {
+                        // A membership change may precede the corresponding
+                        // edge update. Guard it through the serialized write,
+                        // without making the writer's own rdf:type stale.
+                        dependencies.extend(write_guards.into_iter().map(|key| (None, key)));
+                        relation_owner = Some(instance.to_owned());
+                        dependencies.insert((Some(marker.clone()), "foundation:materializationState".into()));
+                        dependencies.insert((Some(marker), "foundation:sourceSnapshotTx".into()));
                     }
                 }
+            }
+            dependencies.insert((relation_owner, call.source_prop));
+            dependencies.extend(call.sub_prop.into_iter().map(|p| (None, p)));
+            dependencies.extend(call.filters.into_iter().map(|filter| (None, filter.property_iri)));
+            if let Some(spec) = call.temporal {
+                dependencies.insert((None, spec.timestamp_property));
             }
         }
     }
     let mut dependencies = dependencies.into_iter().collect::<Vec<_>>();
     dependencies.sort();
-    dependencies
-}
-
-fn formula_startup_dependencies(
-    conn: &Connection,
-    instance_iri: &str,
-    property_iri: &str,
-) -> Vec<(Option<String>, String)> {
-    formula_dependency_keys(conn, instance_iri, property_iri)
-}
-
-#[cfg(test)]
-fn formula_materialization_snapshot_tx(
-    conn: &Connection,
-    instance_iri: &str,
-    property_iri: &str,
-) -> Option<i64> {
-    let materialization = crate::core_ontology::materialization::formula_materialization_iri(
-        instance_iri,
-        property_iri,
-    );
-    crate::owl::query_by_entity_predicate(conn, &materialization, "foundation:sourceSnapshotTx")
-        .ok()?
-        .triples
-        .into_iter()
-        .max_by_key(|triple| triple.tx)?
-        .object
-        .as_literal()?
-        .parse()
-        .ok()
-}
-
-#[cfg(test)]
-fn formula_output_exists(conn: &Connection, instance_iri: &str, property_iri: &str) -> bool {
-    crate::owl::query_by_entity_predicate(conn, instance_iri, property_iri)
-        .is_ok_and(|result| !result.triples.is_empty())
-}
-
-#[cfg(test)]
-fn formula_needs_startup_recalc(conn: &Connection, instance_iri: &str, property_iri: &str) -> bool {
-    if !formula_output_exists(conn, instance_iri, property_iri) {
-        return true;
-    }
-    let Some(snapshot_tx) = formula_materialization_snapshot_tx(conn, instance_iri, property_iri)
-    else {
-        // Pre-provenance values are deliberately left unchanged and unverified.
-        return false;
-    };
-    let dependencies = formula_startup_dependencies(conn, instance_iri, property_iri);
-    foundation_core::owl::materialization::dependencies_changed_since(
-        conn,
-        snapshot_tx,
-        &dependencies,
-    )
-    .unwrap_or(true)
+    Ok(Some(dependencies))
 }
 
 /// Decides the `object_datatype` to store for a calculated value, from the
@@ -2913,7 +2841,13 @@ pub(crate) async fn enqueue_recalcs_for_committed_write<R: Runtime + 'static>(
         )
         .await?;
         for job in jobs {
-            worker.enqueue(job, vec![], vec![])?;
+            if let Err(error) = worker.enqueue(job, vec![], vec![]) {
+                if error != CAPACITY_ERROR {
+                    return Err(error);
+                }
+                // Overflow requests reconciliation from the committed source.
+                // Continue the batch so a hot key cannot suppress unrelated work.
+            }
         }
     }
     Ok(())
@@ -2979,12 +2913,6 @@ struct StartupCalculatedProperty {
     property_label: String,
 }
 
-#[derive(Debug, Clone)]
-struct StartupMaterializationMarker {
-    instance_iri: String,
-    source_snapshot_tx: i64,
-}
-
 fn startup_calculated_properties(
     conn: &Connection,
 ) -> Result<Vec<StartupCalculatedProperty>, String> {
@@ -3015,6 +2943,20 @@ fn startup_calculated_properties(
             }
         }
     }
+    // The keyset reader takes one exact type. Preserve the old class
+    // finder's inherited scope and keep one deterministic cursor per type.
+    let mut expanded = HashMap::new();
+    for declared in domains.values_mut() {
+        let mut concrete = Vec::new();
+        for domain in declared.drain(..) {
+            if !expanded.contains_key(&domain) {
+                expanded.insert(domain.clone(), crate::owl::Class::get_descendant_iris(conn, &domain)
+                    .map_err(|e| e.to_string())?);
+            }
+            concrete.extend(expanded[&domain].iter().cloned());
+        }
+        *declared = concrete;
+    }
     let mut properties = calculated
         .into_iter()
         .filter_map(|property_iri| {
@@ -3030,93 +2972,13 @@ fn startup_calculated_properties(
         })
         .collect::<Vec<_>>();
     properties.sort_by(|left, right| left.property_iri.cmp(&right.property_iri));
+    // A formula can consume a stored result. Materialize upstream fields first
+    // so a legacy dependency cannot briefly certify an obsolete downstream value.
+    let keys = properties.iter().map(|p| p.property_iri.as_str()).collect::<Vec<_>>();
+    let order = foundation_core::owl::formula::topological_sort_properties(conn, &keys);
+    let rank = order.into_iter().enumerate().map(|(i, p)| (p, i)).collect::<HashMap<_, _>>();
+    properties.sort_by_key(|p| rank.get(&p.property_iri).copied().unwrap_or(usize::MAX));
     Ok(properties)
-}
-
-fn startup_missing_jobs_page(
-    conn: &Connection,
-    property: &StartupCalculatedProperty,
-    domain: &str,
-) -> Result<Vec<NewFormulaRecalcJob>, String> {
-    use foundation_core::eavto::query::PropertyFilter;
-
-    let filter = PropertyFilter::Compare(&property.property_iri, "", "not_exists");
-    // The finder internally computes a total for pagination. We deliberately
-    // ignore it: discovery is a stream, and the UI uses an indeterminate state
-    // until the bounded scan finishes.
-    let (instances, _) =
-        foundation_core::owl::Individual::find_by_class_and_properties_with_options(
-            conn,
-            domain,
-            &[filter],
-            false,
-            STARTUP_RECALC_PAGE_SIZE,
-            0,
-            None,
-        )
-        .map_err(|error| error.to_string())?;
-    let now = now_millis();
-    Ok(instances
-        .into_iter()
-        .filter(|instance_iri| {
-            !formula_is_waiting_without_new_inputs(conn, instance_iri, &property.property_iri)
-        })
-        .map(|instance_iri| NewFormulaRecalcJob {
-            id: format!(
-                "startup_{now}_{}_{}",
-                property.property_iri.replace(':', "_"),
-                instance_iri.replace(':', "_")
-            ),
-            property_iri: property.property_iri.clone(),
-            property_label: Some(property.property_label.clone()),
-            class_iri: domain.to_string(),
-            class_label: Some(fetch_label(conn, domain)),
-            instance_iri: Some(instance_iri),
-            startup_batch_id: None,
-            startup_total_work: None,
-        })
-        .collect())
-}
-
-fn formula_is_waiting_without_new_inputs(
-    conn: &Connection,
-    instance_iri: &str,
-    property_iri: &str,
-) -> bool {
-    let marker = crate::core_ontology::materialization::formula_materialization_iri(
-        instance_iri,
-        property_iri,
-    );
-    if read_marker_value(conn, &marker, "foundation:materializationState").as_deref()
-        != Some("awaiting_input")
-    {
-        return false;
-    }
-    let Some(source_tx) = read_marker_value(conn, &marker, "foundation:sourceSnapshotTx")
-        .and_then(|value| value.parse::<i64>().ok())
-    else {
-        return false;
-    };
-    let dependencies = formula_startup_dependencies(conn, instance_iri, property_iri);
-    for (subject, predicate) in dependencies {
-        let changed: Result<bool, _> = if let Some(subject) = subject {
-            conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM triples WHERE subject=?1 AND predicate=?2 AND tx>?3 LIMIT 1)",
-                rusqlite::params![subject, predicate, source_tx],
-                |row| row.get(0),
-            )
-        } else {
-            conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM triples WHERE predicate=?1 AND tx>?2 LIMIT 1)",
-                rusqlite::params![predicate, source_tx],
-                |row| row.get(0),
-            )
-        };
-        if changed.unwrap_or(true) {
-            return false;
-        }
-    }
-    true
 }
 
 fn read_marker_value(conn: &Connection, marker_iri: &str, predicate: &str) -> Option<String> {
@@ -3129,218 +2991,11 @@ fn read_marker_value(conn: &Connection, marker_iri: &str, predicate: &str) -> Op
         .as_literal()
 }
 
-fn read_marker_iri(conn: &Connection, marker_iri: &str, predicate: &str) -> Option<String> {
-    crate::owl::query_by_entity_predicate(conn, marker_iri, predicate)
-        .ok()?
-        .triples
-        .into_iter()
-        .max_by_key(|triple| triple.tx)?
-        .object
-        .as_iri()
-        .map(str::to_string)
-}
-
-fn startup_stale_jobs_page(
-    conn: &Connection,
-    property: &StartupCalculatedProperty,
-    offset: usize,
-) -> Result<(Vec<NewFormulaRecalcJob>, usize), String> {
-    use foundation_core::eavto::query::{
-        PredicateReplayCursor, PropertyFilter, SortDirection, SortSpec,
-    };
-
-    if property.temporal {
-        return temporal::recovery_page(conn, property, offset);
-    }
-    let property_filter = PropertyFilter::Compare(
-        "foundation:materializationProperty",
-        &property.property_iri,
-        "=",
-    );
-    let (marker_iris, _) =
-        foundation_core::owl::Individual::find_by_class_and_properties_with_options(
-            conn,
-            "foundation:CalculatedValueMaterialization",
-            &[property_filter],
-            false,
-            STARTUP_RECALC_PAGE_SIZE,
-            offset,
-            Some(&SortSpec {
-                property_iri: "foundation:materializationSubject".into(),
-                direction: SortDirection::Asc,
-            }),
-        )
-        .map_err(|error| error.to_string())?;
-    if marker_iris.is_empty() {
-        return Ok((Vec::new(), 0));
-    }
-
-    let snapshot_tx = crate::owl::current_snapshot_tx(conn).map_err(|error| error.to_string())?;
-    let scanned_count = marker_iris.len();
-    let mut markers = Vec::with_capacity(scanned_count);
-    for marker_iri in marker_iris {
-        let Some(instance_iri) =
-            read_marker_iri(conn, &marker_iri, "foundation:materializationSubject")
-        else {
-            continue;
-        };
-        let Some(source_snapshot_tx) =
-            read_marker_value(conn, &marker_iri, "foundation:sourceSnapshotTx")
-                .and_then(|value| value.parse::<i64>().ok())
-        else {
-            // A malformed/incomplete provenance row is not sufficient grounds
-            // to mass-recompute the legacy value.
-            continue;
-        };
-        markers.push(StartupMaterializationMarker {
-            instance_iri,
-            source_snapshot_tx,
-        });
-    }
-    if markers.is_empty() {
-        return Ok((Vec::new(), scanned_count));
-    }
-
-    let dependencies = markers
-        .iter()
-        .map(|marker| {
-            formula_startup_dependencies(conn, &marker.instance_iri, &property.property_iri)
-                .into_iter()
-                .map(|dependency| {
-                    (
-                        marker.instance_iri.clone(),
-                        marker.source_snapshot_tx,
-                        dependency,
-                    )
-                })
-                .collect::<Vec<_>>()
-        })
-        .flatten()
-        .collect::<Vec<_>>();
-    let mut predicates = dependencies
-        .iter()
-        .map(|(_, _, (_, predicate))| predicate.clone())
-        .collect::<Vec<_>>();
-    predicates.sort();
-    predicates.dedup();
-    let minimum_source_tx = markers
-        .iter()
-        .map(|marker| marker.source_snapshot_tx)
-        .min()
-        .unwrap_or(snapshot_tx);
-    let mut stale_instances = HashSet::new();
-
-    for predicate_chunk in predicates.chunks(50) {
-        let chunk = predicate_chunk.to_vec();
-        let mut cursor: Option<PredicateReplayCursor> = None;
-        loop {
-            let page = crate::owl::replay_predicate_changes(
-                conn,
-                &chunk,
-                minimum_source_tx,
-                Some(snapshot_tx),
-                cursor.as_ref(),
-                STARTUP_REPLAY_PAGE_SIZE,
-            )
-            .map_err(|error| error.to_string())?;
-            for change in &page.changes {
-                // A global dependency (e.g. an aggregate member predicate)
-                // can invalidate markers other than the changed subject.
-                for (instance, source_tx, (subject, dependency_predicate)) in &dependencies {
-                    if *source_tx < change.cursor.tx
-                        && dependency_predicate == &change.cursor.predicate
-                        && subject
-                            .as_deref()
-                            .is_none_or(|expected| expected == change.cursor.subject)
-                    {
-                        stale_instances.insert(instance.clone());
-                    }
-                }
-            }
-            if !page.has_more {
-                break;
-            }
-            cursor = page.next_cursor;
-            if cursor.is_none() {
-                return Err("predicate replay indicated more rows without a cursor".into());
-            }
-        }
-    }
-
-    let now = now_millis();
-    let domain = property.domains.first().cloned().unwrap_or_default();
-    let class_label = fetch_label(conn, &domain);
-    let jobs = markers
-        .into_iter()
-        .filter(|marker| stale_instances.contains(&marker.instance_iri))
-        .map(|marker| NewFormulaRecalcJob {
-            id: format!(
-                "startup_{now}_{}_{}",
-                property.property_iri.replace(':', "_"),
-                marker.instance_iri.replace(':', "_")
-            ),
-            property_iri: property.property_iri.clone(),
-            property_label: Some(property.property_label.clone()),
-            class_iri: domain.clone(),
-            class_label: Some(class_label.clone()),
-            instance_iri: Some(marker.instance_iri),
-            startup_batch_id: None,
-            startup_total_work: None,
-        })
-        .collect();
-    Ok((jobs, scanned_count))
-}
-
-/// Test helper for small fixtures. Runtime recovery uses the streaming scanner
-/// below and never materializes the complete worklist.
 #[cfg(test)]
 pub async fn create_startup_recalc_jobs(
     executor: &crate::owl::DbExecutor,
 ) -> Result<Vec<NewFormulaRecalcJob>, String> {
-    let properties = executor
-        .read(|conn| startup_calculated_properties(conn))
-        .await?;
-    let mut jobs = HashMap::new();
-    for property in properties {
-        for domain in &property.domains {
-            let page = executor
-                .read({
-                    let property = property.clone();
-                    let domain = domain.clone();
-                    move |conn| startup_missing_jobs_page(conn, &property, &domain)
-                })
-                .await?;
-            for job in page {
-                jobs.entry((job.property_iri.clone(), job.instance_iri.clone()))
-                    .or_insert(job);
-            }
-        }
-        let mut offset = 0;
-        loop {
-            let (page, scanned) = executor
-                .read({
-                    let property = property.clone();
-                    move |conn| startup_stale_jobs_page(conn, &property, offset)
-                })
-                .await?;
-            if scanned == 0 {
-                break;
-            }
-            for job in page {
-                jobs.entry((job.property_iri.clone(), job.instance_iri.clone()))
-                    .or_insert(job);
-            }
-            offset += scanned;
-        }
-    }
-    let mut jobs = jobs.into_values().collect::<Vec<_>>();
-    let batch_id = uuid::Uuid::new_v4().to_string();
-    let total = jobs.len();
-    for job in &mut jobs {
-        job.startup_batch_id = Some(batch_id.clone());
-        job.startup_total_work = Some(total);
-    }
-    Ok(jobs)
+    executor.read(recovery::test_jobs).await
 }
 
 async fn enqueue_startup_page<R: Runtime>(
@@ -3402,68 +3057,24 @@ async fn run_startup_recovery_scan<R: Runtime>(
     recovery_ids: &StartupRecoveryIds,
     completed_work: &AtomicU64,
 ) -> Result<usize, String> {
-    let properties = executor.read(startup_calculated_properties).await?;
-    if properties.is_empty() {
-        if let Some(status) = maintenance_status {
-            status.publish(app, "complete", "recalculation_not_needed", None);
-        }
-        return Ok(0);
-    }
     if let Some(status) = maintenance_status {
         status.publish(app, "running", "recalculating_formulas", None);
     }
-
-    for property in properties {
-        for domain in &property.domains {
-            loop {
-                let jobs = executor
-                    .read({
-                        let property = property.clone();
-                        let domain = domain.clone();
-                        move |conn| startup_missing_jobs_page(conn, &property, &domain)
-                    })
-                    .await?;
-                if jobs.is_empty() {
-                    break;
-                }
-                let count = jobs.len();
-                enqueue_startup_page(app, jobs, &recovery_ids.batch_id).await?;
-                completed_work.fetch_add(count as u64, Ordering::AcqRel);
+    let result = recovery::scan(app, executor, recovery_ids, completed_work).await;
+    match &result {
+        Ok(completed) => {
+            emit_startup_batch_terminal(app, &recovery_ids.batch_id, *completed, Ok(()));
+            if let Some(status) = maintenance_status {
+                status.publish(app, "complete", "recalculation_complete", None);
             }
         }
-
-        // Markers are ordered by the stable materialized subject. Process one
-        // bounded set of stale pairs, then restart at offset zero because the
-        // worker updates those markers as each result is committed.
-        let mut offset = 0usize;
-        loop {
-            let (jobs, scanned) = executor
-                .read({
-                    let property = property.clone();
-                    move |conn| startup_stale_jobs_page(conn, &property, offset)
-                })
-                .await?;
-            if scanned == 0 {
-                break;
-            }
-            if jobs.is_empty() {
-                offset += scanned;
-                continue;
-            }
-            let count = jobs.len();
-            enqueue_startup_page(app, jobs, &recovery_ids.batch_id).await?;
-            completed_work.fetch_add(count as u64, Ordering::AcqRel);
-            // Temporal checkpoints remain in the scan after their timer is restored.
-            offset = if property.temporal { offset + scanned } else { 0 };
+        Err(error) if !transient_database_error(error) => {
+            emit_startup_batch_terminal(app, &recovery_ids.batch_id,
+                completed_work.load(Ordering::Acquire) as usize, Err(error.clone()));
         }
+        _ => {}
     }
-
-    let completed = completed_work.load(Ordering::Acquire) as usize;
-    emit_startup_batch_terminal(app, &recovery_ids.batch_id, completed, Ok(()));
-    if let Some(status) = maintenance_status {
-        status.publish(app, "complete", "recalculation_complete", None);
-    }
-    Ok(completed)
+    result
 }
 
 async fn run_startup_recovery_with_retry<R: Runtime>(
@@ -3698,17 +3309,8 @@ mod tests {
         let app = tauri::test::mock_app();
         let (sender, _receiver) = mpsc::channel(1);
         let worker = FormulaWorker {
-            sender,
-            pending_commands: Mutex::new(VecDeque::new()),
-            recovery_requested: AtomicBool::new(false),
-            waiters: Mutex::new(HashMap::new()),
             remaining_jobs: Mutex::new(HashMap::from([(17, 2)])),
-            next_barrier_id: AtomicU64::new(1),
-            active_jobs: Mutex::new(HashSet::new()),
-            property_generations: Mutex::new(HashMap::new()),
-            formula_errors: Mutex::new(HashMap::new()),
-            scheduled_jobs: Mutex::new(HashMap::new()),
-            temporal_wakes: Mutex::new(HashMap::new()),
+            ..FormulaWorker::new(sender)
         };
         app.manage(worker);
 
@@ -3731,17 +3333,9 @@ mod tests {
         let (waiter, receiver) = oneshot::channel();
         let (waiter_two, receiver_two) = oneshot::channel();
         let worker = FormulaWorker {
-            sender,
-            pending_commands: Mutex::new(VecDeque::new()),
-            recovery_requested: AtomicBool::new(false),
             waiters: Mutex::new(HashMap::from([(23, waiter), (24, waiter_two)])),
             remaining_jobs: Mutex::new(HashMap::from([(23, 1), (24, 1)])),
-            next_barrier_id: AtomicU64::new(1),
-            active_jobs: Mutex::new(HashSet::new()),
-            property_generations: Mutex::new(HashMap::new()),
-            formula_errors: Mutex::new(HashMap::new()),
-            scheduled_jobs: Mutex::new(HashMap::new()),
-            temporal_wakes: Mutex::new(HashMap::new()),
+            ..FormulaWorker::new(sender)
         };
         app.manage(worker);
         let worker_task = tauri::async_runtime::spawn(async {
@@ -3774,19 +3368,7 @@ mod tests {
     #[test]
     fn duplicate_formula_jobs_coalesce_and_preserve_barrier_subscribers() {
         let (sender, mut receiver) = mpsc::channel(4);
-        let worker = FormulaWorker {
-            sender,
-            pending_commands: Mutex::new(VecDeque::new()),
-            recovery_requested: AtomicBool::new(false),
-            waiters: Mutex::new(HashMap::new()),
-            remaining_jobs: Mutex::new(HashMap::new()),
-            next_barrier_id: AtomicU64::new(1),
-            active_jobs: Mutex::new(HashSet::new()),
-            property_generations: Mutex::new(HashMap::new()),
-            formula_errors: Mutex::new(HashMap::new()),
-            scheduled_jobs: Mutex::new(HashMap::new()),
-            temporal_wakes: Mutex::new(HashMap::new()),
-        };
+        let worker = FormulaWorker::new(sender);
         let make_job = || NewFormulaRecalcJob {
             id: "formula-1".into(),
             property_iri: "foundation:total".into(),
@@ -3821,19 +3403,7 @@ mod tests {
     #[tokio::test]
     async fn startup_enqueue_waits_for_capacity_and_coalesces_duplicates() {
         let (sender, mut receiver) = mpsc::channel(1024);
-        let worker = FormulaWorker {
-            sender,
-            pending_commands: Mutex::new(VecDeque::new()),
-            recovery_requested: AtomicBool::new(false),
-            waiters: Mutex::new(HashMap::new()),
-            remaining_jobs: Mutex::new(HashMap::new()),
-            next_barrier_id: AtomicU64::new(1),
-            active_jobs: Mutex::new(HashSet::new()),
-            property_generations: Mutex::new(HashMap::new()),
-            formula_errors: Mutex::new(HashMap::new()),
-            scheduled_jobs: Mutex::new(HashMap::new()),
-            temporal_wakes: Mutex::new(HashMap::new()),
-        };
+        let worker = FormulaWorker::new(sender);
         let make_job = |index: usize| NewFormulaRecalcJob {
             id: format!("job-{index}"),
             property_iri: format!("test:property-{index}"),
@@ -3875,19 +3445,7 @@ mod tests {
     #[test]
     fn pending_formula_queue_is_bounded_and_requests_recovery_on_overflow() {
         let (sender, _receiver) = mpsc::channel(1);
-        let worker = FormulaWorker {
-            sender,
-            pending_commands: Mutex::new(VecDeque::new()),
-            recovery_requested: AtomicBool::new(false),
-            waiters: Mutex::new(HashMap::new()),
-            remaining_jobs: Mutex::new(HashMap::new()),
-            next_barrier_id: AtomicU64::new(1),
-            active_jobs: Mutex::new(HashSet::new()),
-            property_generations: Mutex::new(HashMap::new()),
-            formula_errors: Mutex::new(HashMap::new()),
-            scheduled_jobs: Mutex::new(HashMap::new()),
-            temporal_wakes: Mutex::new(HashMap::new()),
-        };
+        let worker = FormulaWorker::new(sender);
         let make_job = |index: usize| NewFormulaRecalcJob {
             id: format!("overflow-{index}"),
             property_iri: format!("test:property-{index}"),
@@ -3918,19 +3476,7 @@ mod tests {
     #[test]
     fn enqueue_defers_overflow_until_bounded_channel_has_capacity() {
         let (sender, mut receiver) = mpsc::channel(1);
-        let worker = FormulaWorker {
-            sender,
-            pending_commands: Mutex::new(VecDeque::new()),
-            recovery_requested: AtomicBool::new(false),
-            waiters: Mutex::new(HashMap::new()),
-            remaining_jobs: Mutex::new(HashMap::new()),
-            next_barrier_id: AtomicU64::new(1),
-            active_jobs: Mutex::new(HashSet::new()),
-            property_generations: Mutex::new(HashMap::new()),
-            formula_errors: Mutex::new(HashMap::new()),
-            scheduled_jobs: Mutex::new(HashMap::new()),
-            temporal_wakes: Mutex::new(HashMap::new()),
-        };
+        let worker = FormulaWorker::new(sender);
         let make_job = |id: &str| NewFormulaRecalcJob {
             id: id.into(),
             property_iri: format!("test:{id}"),
@@ -4011,19 +3557,7 @@ mod tests {
     #[test]
     fn cancellation_advances_generation_for_subsequent_formula_jobs() {
         let (sender, mut receiver) = mpsc::channel(2);
-        let worker = FormulaWorker {
-            sender,
-            pending_commands: Mutex::new(VecDeque::new()),
-            recovery_requested: AtomicBool::new(false),
-            waiters: Mutex::new(HashMap::new()),
-            remaining_jobs: Mutex::new(HashMap::new()),
-            next_barrier_id: AtomicU64::new(1),
-            active_jobs: Mutex::new(HashSet::new()),
-            property_generations: Mutex::new(HashMap::new()),
-            formula_errors: Mutex::new(HashMap::new()),
-            scheduled_jobs: Mutex::new(HashMap::new()),
-            temporal_wakes: Mutex::new(HashMap::new()),
-        };
+        let worker = FormulaWorker::new(sender);
         let make_job = || NewFormulaRecalcJob {
             id: "formula-1".into(),
             property_iri: "foundation:total".into(),
@@ -4091,8 +3625,12 @@ mod tests {
         );
     }
 
+    fn formula_needs_startup_recalc(conn: &Connection, instance: &str, property: &str) -> bool {
+        recovery::field_state(conn, instance, property).unwrap() == "pending"
+    }
+
     #[test]
-    fn formula_startup_only_queues_missing_or_stamped_stale_values() {
+    fn formula_startup_rechecks_legacy_and_stale_values() {
         let conn = setup_test_db();
         let instance = "test:instance";
         let property = "test:computed";
@@ -4112,8 +3650,8 @@ mod tests {
         );
         triple(&conn, instance, property, None, Some("10"));
         assert!(
-            !formula_needs_startup_recalc(&conn, instance, property),
-            "legacy results without provenance stay unchanged"
+            formula_needs_startup_recalc(&conn, instance, property),
+            "legacy results need proof even when present"
         );
 
         let record =
@@ -4143,6 +3681,7 @@ mod tests {
             "INSERT INTO triples (subject,predicate,object_value,object_type,object_datatype,tx) VALUES (?1,'foundation:sourceSnapshotTx','0','literal','xsd:integer',0)",
             [&record],
         ).unwrap();
+        triple(&conn, &record, "foundation:materializationState", None, Some("current"));
         assert!(
             !formula_needs_startup_recalc(&conn, instance, property),
             "unchanged stamped values are skipped"
@@ -4188,13 +3727,11 @@ mod tests {
             "INSERT INTO triples (subject,predicate,object_value,object_type,object_datatype,tx) VALUES (?1,'foundation:sourceSnapshotTx','0','literal','xsd:integer',0)",
             [&marker],
         ).unwrap();
-        assert!(formula_is_waiting_without_new_inputs(
-            &conn, instance, property
-        ));
+        triple(&conn, &marker, "foundation:materializationSubject", Some(instance), None);
+        triple(&conn, &marker, "foundation:materializationProperty", Some(property), None);
+        assert_eq!(recovery::field_state(&conn, instance, property).unwrap(), "awaiting_input");
         insert_test_fact(&conn, 1, instance, "test:input", "8", false);
-        assert!(!formula_is_waiting_without_new_inputs(
-            &conn, instance, property
-        ));
+        assert_eq!(recovery::field_state(&conn, instance, property).unwrap(), "pending");
     }
 
     #[test]
@@ -4255,11 +3792,11 @@ mod tests {
             "INSERT INTO triples (subject,predicate,object_value,object_type,object_datatype,tx) VALUES (?1,'foundation:sourceSnapshotTx','0','literal','xsd:integer',0)",
             [&marker],
         ).unwrap();
+        triple(&conn, &marker, "foundation:materializationState", None, Some("current"));
         insert_test_fact(&conn, 1, instance, "test:input", "5", false);
         insert_test_fact(&conn, 2, instance, "test:input", "5", true);
 
-        let (stale, scanned) = startup_stale_jobs_page(&conn, &property, 0).unwrap();
-        assert_eq!(scanned, 1);
+        let stale = recovery::test_jobs(&conn).unwrap();
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].instance_iri.as_deref(), Some(instance));
     }
@@ -4388,7 +3925,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_missing_discovery_requeries_first_page_without_skipping() {
+    fn startup_discovery_visits_all_pages_without_skipping() {
         let conn = setup_test_db();
         let property = StartupCalculatedProperty {
             temporal: false,
@@ -4420,31 +3957,9 @@ mod tests {
             );
         }
 
-        let first_page = startup_missing_jobs_page(&conn, &property, "test:Class").unwrap();
-        assert_eq!(first_page.len(), STARTUP_RECALC_PAGE_SIZE);
-        for job in &first_page {
-            triple(
-                &conn,
-                job.instance_iri.as_deref().unwrap(),
-                &property.property_iri,
-                None,
-                Some("0"),
-            );
-        }
-
-        let second_page = startup_missing_jobs_page(&conn, &property, "test:Class").unwrap();
-        assert_eq!(second_page.len(), 2);
-        assert_ne!(
-            first_page
-                .iter()
-                .map(|job| job.instance_iri.as_deref().unwrap())
-                .collect::<HashSet<_>>(),
-            second_page
-                .iter()
-                .map(|job| job.instance_iri.as_deref().unwrap())
-                .collect::<HashSet<_>>(),
-            "requerying the first missing page after persistence must make progress without offset skips"
-        );
+        let jobs = recovery::test_jobs(&conn).unwrap();
+        assert_eq!(jobs.len(), STARTUP_RECALC_PAGE_SIZE + 2);
+        assert_eq!(jobs.iter().map(|job| &job.instance_iri).collect::<HashSet<_>>().len(), jobs.len());
     }
 
     #[test]
@@ -4508,17 +4023,10 @@ mod tests {
         let (sender, _) = mpsc::channel(1);
         let (waiter, receiver) = oneshot::channel();
         let worker = FormulaWorker {
-            sender,
-            pending_commands: Mutex::new(VecDeque::new()),
-            recovery_requested: AtomicBool::new(false),
             waiters: Mutex::new(HashMap::from([(1, waiter)])),
             remaining_jobs: Mutex::new(HashMap::from([(1, 1)])),
             next_barrier_id: AtomicU64::new(2),
-            active_jobs: Mutex::new(HashSet::new()),
-            property_generations: Mutex::new(HashMap::new()),
-            formula_errors: Mutex::new(HashMap::new()),
-            scheduled_jobs: Mutex::new(HashMap::new()),
-            temporal_wakes: Mutex::new(HashMap::new()),
+            ..FormulaWorker::new(sender)
         };
         worker.cancel_property("test:total");
         app.manage(worker);
@@ -4541,17 +4049,9 @@ mod tests {
         let (cancelled_tx, cancelled_rx) = oneshot::channel();
         let (failed_tx, failed_rx) = oneshot::channel();
         let worker = FormulaWorker {
-            sender,
-            pending_commands: Mutex::new(VecDeque::new()),
-            recovery_requested: AtomicBool::new(false),
             waiters: Mutex::new(HashMap::from([(31, cancelled_tx), (32, failed_tx)])),
             remaining_jobs: Mutex::new(HashMap::from([(31, 1), (32, 1)])),
-            next_barrier_id: AtomicU64::new(1),
-            active_jobs: Mutex::new(HashSet::new()),
-            property_generations: Mutex::new(HashMap::new()),
-            formula_errors: Mutex::new(HashMap::new()),
-            scheduled_jobs: Mutex::new(HashMap::new()),
-            temporal_wakes: Mutex::new(HashMap::new()),
+            ..FormulaWorker::new(sender)
         };
         app.manage(worker);
 
@@ -5028,19 +4528,7 @@ pub(crate) async fn exercise_barrier_during_cancel(
     cancel: bool,
 ) -> Result<(), MaterializationTerminal> {
     let (sender, mut commands) = mpsc::channel(1);
-    let worker = FormulaWorker {
-        sender,
-        pending_commands: Mutex::new(VecDeque::new()),
-        recovery_requested: AtomicBool::new(false),
-        waiters: Mutex::new(HashMap::new()),
-        remaining_jobs: Mutex::new(HashMap::new()),
-        next_barrier_id: AtomicU64::new(1),
-        active_jobs: Mutex::new(HashSet::new()),
-        property_generations: Mutex::new(HashMap::new()),
-        formula_errors: Mutex::new(HashMap::new()),
-        scheduled_jobs: Mutex::new(HashMap::new()),
-        temporal_wakes: Mutex::new(HashMap::new()),
-    };
+    let worker = FormulaWorker::new(sender);
     tauri::Manager::manage(app, worker);
     let (result, ()) = tokio::join!(barrier, async {
         let command = commands

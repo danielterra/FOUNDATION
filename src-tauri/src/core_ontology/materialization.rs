@@ -76,28 +76,21 @@ pub fn sync_schema(conn: &mut crate::owl::Connection) -> Result<(), String> {
     })
 }
 
-/// Append a formula/aggregation result through the trusted generic OWL writer.
-/// The caller supplies the domain vocabulary so Core-Ontology remains the only
-/// layer that knows Foundation's calculated-property predicates.
-pub async fn append_calculated_value(
-    executor: &crate::owl::DbExecutor,
-    subject: String,
-    property: String,
-    value: String,
-    datatype: String,
-    kind: ComputedPropertyKind,
-) -> Result<i64, String> {
-    foundation_core::owl::materialization::write_computed_property(
-        executor,
-        subject,
-        property,
-        value,
-        datatype,
-        kind,
-        "foundation:formula".to_string(),
-        "foundation:aggregation".to_string(),
-    )
-    .await
+/// Record an observation in the caller's guarded transaction without changing
+/// the prior value or storing an error payload.
+pub(crate) fn record_observation(
+    conn: &mut crate::owl::Connection,
+    owner: &str,
+    property: &str,
+    snapshot: i64,
+    state: &str,
+) -> Result<(), String> {
+    let record = formula_materialization_iri(owner, property);
+    let mut facts = formula_materialization_facts(&record, owner, property, snapshot);
+    facts.push(Triple::new(record, "foundation:materializationState", Object::Literal {
+        value: state.into(), datatype: Some("xsd:string".into()), language: None,
+    }));
+    crate::owl::assert_raw_triples(conn, &facts, "formula_worker").map(|_| ())
 }
 
 pub fn formula_materialization_iri(instance: &str, property: &str) -> String {
@@ -165,6 +158,33 @@ pub async fn append_formula_result_if_fresh(
     snapshot_tx: i64,
     dependencies: Vec<(Option<String>, String)>,
 ) -> Result<i64, String> {
+    append_result_if_fresh(executor, instance, property, value, datatype, snapshot_tx,
+        dependencies, ComputedPropertyKind::Formula).await
+}
+
+pub(crate) async fn append_aggregate_if_fresh(
+    executor: &crate::owl::DbExecutor,
+    instance: String,
+    property: String,
+    value: String,
+    datatype: String,
+    snapshot_tx: i64,
+    dependencies: Vec<(Option<String>, String)>,
+) -> Result<i64, String> {
+    append_result_if_fresh(executor, instance, property, value, datatype, snapshot_tx,
+        dependencies, ComputedPropertyKind::Aggregation).await
+}
+
+async fn append_result_if_fresh(
+    executor: &crate::owl::DbExecutor,
+    instance: String,
+    property: String,
+    value: String,
+    datatype: String,
+    snapshot_tx: i64,
+    dependencies: Vec<(Option<String>, String)>,
+    kind: ComputedPropertyKind,
+) -> Result<i64, String> {
     let record = formula_materialization_iri(&instance, &property);
     let companions = formula_materialization_facts(&record, &instance, &property, snapshot_tx);
     foundation_core::owl::materialization::write_computed_property_state_if_snapshot_current(
@@ -181,7 +201,7 @@ pub async fn append_formula_result_if_fresh(
             .map(|(subject, predicate)| (subject.unwrap_or_default(), predicate))
             .collect(),
         companions,
-        ComputedPropertyKind::Formula,
+        kind,
         "foundation:formula".to_string(),
         "foundation:aggregation".to_string(),
     )

@@ -20,6 +20,7 @@ pub(super) fn definition(conn: &Connection, property: &str) -> Result<Option<Str
     Ok(value.filter(|v| {
         v.trim_start().starts_with('{')
             && resolve_calculated_kind(conn, property) == ComputedPropertyKind::Aggregation
+            && parse_aggregation_call(v).is_ok_and(|call| call.temporal.is_some())
     }))
 }
 
@@ -28,6 +29,17 @@ pub(super) fn definition(conn: &Connection, property: &str) -> Result<Option<Str
 struct Timing {
     as_of: String,
     next_wake: Option<String>,
+}
+
+pub(super) fn timer_is_current(conn: &Connection, checkpoint: &str) -> bool {
+    let Some(timing) = read_marker_value(conn, checkpoint, TIMING)
+        .and_then(|json| serde_json::from_str::<Timing>(&json).ok())
+    else {
+        return false;
+    };
+    let now = Utc::now();
+    timing.as_of.parse::<DateTime<Utc>>().is_ok_and(|t| t <= now)
+        && timing.next_wake.is_none_or(|wake| wake.parse::<DateTime<Utc>>().is_ok_and(|t| t > now))
 }
 
 fn calculate(
@@ -43,20 +55,9 @@ fn calculate(
     {
         return Err("Temporal aggregation definition changed or range is not rdf:JSON".into());
     }
-    let domains = crate::owl::query_by_entity_predicate(conn, property, "rdfs:domain")
-        .map_err(|e| e.to_string())?;
-    if !crate::owl::query_by_entity_predicate(conn, owner, "rdf:type")
-        .map_err(|e| e.to_string())?
-        .triples
-        .iter()
-        .any(|t| {
-            t.object.as_iri().is_some_and(|iri| {
-                domains
-                    .triples
-                    .iter()
-                    .any(|d| d.object.as_iri() == Some(iri))
-            })
-        })
+    if crate::owl::get_all_iri_properties(conn, property, "rdfs:domain")
+        .map_err(|e| e.to_string())?.is_empty()
+        || !recovery::owns_field(conn, owner, property)?
     {
         return Err("Temporal aggregation owner is outside its domain".into());
     }
@@ -65,7 +66,8 @@ fn calculate(
     let existing = read_marker_value(conn, owner, property);
     let timing = read_marker_value(conn, &checkpoint, TIMING)
         .and_then(|json| serde_json::from_str::<Timing>(&json).ok());
-    let watermark = current_integer(conn, &checkpoint, WATERMARK);
+    let watermark = current_integer(conn, &checkpoint, WATERMARK)
+        .filter(|_| recovery::checkpoint_matches(conn, owner, property, &checkpoint));
     let config_tx = count_configuration_tx(conn, owner, property, &call.source_prop);
     let previous = match (existing.as_deref(), timing.as_ref(), watermark, config_tx) {
         (Some(json), Some(timing), Some(tx), Some(config)) if tx >= config && tx <= snapshot => {
@@ -171,6 +173,8 @@ async fn commit(
     let call = parse_aggregation_call(expression)?;
     let mut dependencies = vec![
         (call.source_prop.clone(), "rdfs:domain".into()),
+        (call.source_prop.clone(), "foundation:queryConfig".into()),
+        (String::new(), "rdfs:subClassOf".into()),
         (owner.into(), "rdf:type".into()),
         (property.into(), "foundation:aggregation".into()),
         (property.into(), "foundation:formula".into()),
@@ -205,62 +209,6 @@ async fn commit(
         }
     })?;
     Ok(())
-}
-
-// Rehydrate active checkpoint timers through the normal startup scan. The
-// current value and its persisted deadline are reused when nothing changed.
-pub(super) fn recovery_page(
-    conn: &Connection,
-    property: &StartupCalculatedProperty,
-    offset: usize,
-) -> Result<(Vec<NewFormulaRecalcJob>, usize), String> {
-    use foundation_core::eavto::query::{PropertyFilter, SortDirection, SortSpec};
-    let filter = PropertyFilter::Compare(
-        "foundation:checkpointForProperty",
-        &property.property_iri,
-        "=",
-    );
-    let (markers, _) = crate::owl::Individual::find_by_class_and_properties_with_options(
-        conn,
-        "foundation:CalculatedPropertyCheckpoint",
-        &[filter],
-        false,
-        STARTUP_RECALC_PAGE_SIZE,
-        offset,
-        Some(&SortSpec {
-            property_iri: "foundation:checkpointForInstance".into(),
-            direction: SortDirection::Asc,
-        }),
-    )
-    .map_err(|e| e.to_string())?;
-    let scanned = markers.len();
-    let mut jobs = Vec::new();
-    for marker in markers {
-        let Some(instance) = read_marker_iri(conn, &marker, "foundation:checkpointForInstance")
-        else {
-            continue;
-        };
-        let Some(domain) = crate::owl::query_by_entity_predicate(conn, &instance, "rdf:type")
-            .map_err(|e| e.to_string())?
-            .triples
-            .into_iter()
-            .filter_map(|t| t.object.as_iri().map(str::to_string))
-            .find(|v| property.domains.contains(v))
-        else {
-            continue;
-        };
-        jobs.push(NewFormulaRecalcJob {
-            id: format!("temporal_restore_{marker}"),
-            class_iri: domain,
-            class_label: None,
-            property_iri: property.property_iri.clone(),
-            property_label: Some(property.property_label.clone()),
-            instance_iri: Some(instance),
-            startup_batch_id: None,
-            startup_total_work: None,
-        });
-    }
-    Ok((jobs, scanned))
 }
 
 pub(super) fn schedule<R: Runtime>(
@@ -556,19 +504,7 @@ mod tests {
         // timer must leave only one runnable job for this owner/property.
         let app = tauri::test::mock_app();
         let (sender, mut receiver) = mpsc::channel(2);
-        app.manage(FormulaWorker {
-            sender,
-            pending_commands: Mutex::new(VecDeque::new()),
-            recovery_requested: AtomicBool::new(false),
-            waiters: Mutex::new(HashMap::new()),
-            remaining_jobs: Mutex::new(HashMap::new()),
-            next_barrier_id: AtomicU64::new(1),
-            active_jobs: Mutex::new(HashSet::new()),
-            property_generations: Mutex::new(HashMap::new()),
-            formula_errors: Mutex::new(HashMap::new()),
-            scheduled_jobs: Mutex::new(HashMap::new()),
-            temporal_wakes: Mutex::new(HashMap::new()),
-        });
+        app.manage(FormulaWorker::new(sender));
         let restored_job = jobs
             .iter()
             .find(|job| job.property_iri == "p:series")

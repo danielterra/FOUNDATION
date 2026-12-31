@@ -481,6 +481,9 @@ async fn run_email_triage_barrier_case(formula_fails: bool) {
             created_at INTEGER NOT NULL, retracted INTEGER NOT NULL DEFAULT 0,
             is_current INTEGER NOT NULL DEFAULT 1
         );
+        -- Core's paginated COUNT explicitly selects these indexes.
+        CREATE INDEX idx_spo ON triples(subject, predicate, object, object_value, tx, origin_id);
+        CREATE INDEX idx_osp ON triples(object, subject, predicate, tx, origin_id) WHERE object_type = 'iri';
         CREATE VIEW triples_current AS
             SELECT subject, predicate, object, object_value, object_datatype, object_language,
                    object_number, object_integer, object_boolean, tx, origin_id, object_type, created_at
