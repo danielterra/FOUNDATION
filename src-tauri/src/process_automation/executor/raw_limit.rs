@@ -33,7 +33,37 @@ pub(super) fn begin(
     process: &str,
     key: Option<&str>,
 ) -> Result<Option<(String, String, bool)>> {
+    begin_inner(conn, raw, process, key, None)
+}
+
+pub(super) fn begin_automatic(
+    conn: &mut Connection,
+    raw: &str,
+    process: &str,
+    source: &str,
+) -> Result<Option<(String, String, bool)>> {
+    begin_inner(conn, raw, process, None, Some(source))
+}
+
+fn begin_inner(
+    conn: &mut Connection,
+    raw: &str,
+    process: &str,
+    key: Option<&str>,
+    automatic_data_source: Option<&str>,
+) -> Result<Option<(String, String, bool)>> {
     owl::with_transaction(conn, |conn| {
+        if let Some(source) = automatic_data_source {
+            let owner = owl::get_iri_property(conn, raw, "foundation:belongsToDataSource")
+                .map_err(|error| error.to_string())?;
+            if owner.as_deref() != Some(source)
+                || !crate::ai::functions::data_sync::automatic_source_allows_transform(
+                    conn, source, process,
+                )?
+            {
+                return Ok(None);
+            }
+        }
         let keyed = key.map(deterministic_execution_iri);
         if let Some(old) = keyed.as_deref() {
             for existing in [
@@ -204,6 +234,56 @@ mod tests {
     fn advance(c: &mut Connection, r: &str) {
         Individual::clear_property(c, r, "foundation:rawNextRetryAt", "fixture").unwrap();
     }
+
+    #[test]
+    fn automatic_start_rechecks_source_and_binding_in_the_reservation() {
+        let (mut conn, source, raw) = fixture();
+        let active = sync::DATASOURCE_STATUS_ACTIVE;
+        let paused = sync::DATASOURCE_STATUS_PAUSED;
+        const REPLACEMENT: &str = "test:ReplacementTransform";
+        if owl::Class::get(&conn, "foundation:Automation").unwrap().is_none() {
+            define(
+                &mut conn,
+                "define_class",
+                json!({"operations":[{"iri":"foundation:Automation","label":"Automation","super_classes":["owl:Thing"],"icon":"sync_alt"}]}),
+            );
+        }
+        assert_triples(&mut conn, &[
+            Triple::new(source, "foundation:transportKind", lit_str("integrated_library")),
+            Triple::new(REPLACEMENT, "rdf:type", Object::Iri("foundation:Automation".into())),
+        ], "fixture").unwrap();
+
+        let set_iri = |conn: &mut Connection, property, value| {
+            owl::replace_all_property_iris(conn, source, property, &[value], "fixture").unwrap();
+        };
+        set_iri(&mut conn, "foundation:hasStatus", active);
+        assert!(crate::ai::functions::data_sync::automatic_source_allows_transform(
+            &conn, source, AUTO,
+        ).unwrap());
+
+        // Both writes occur between a successful source check and reservation.
+        set_iri(&mut conn, "foundation:hasStatus", paused);
+        let paused_at = owl::current_snapshot_tx(&conn).unwrap();
+        assert!(begin_automatic(&mut conn, raw, AUTO, source).unwrap().is_none());
+        assert_eq!(owl::current_snapshot_tx(&conn).unwrap(), paused_at);
+        set_iri(&mut conn, "foundation:hasStatus", active);
+        set_iri(&mut conn, "foundation:transformAutomation", REPLACEMENT);
+        let changed_at = owl::current_snapshot_tx(&conn).unwrap();
+        assert!(begin_automatic(&mut conn, raw, AUTO, source).unwrap().is_none());
+        assert_eq!(owl::current_snapshot_tx(&conn).unwrap(), changed_at);
+        assert_eq!(attempts::history(&conn, source, raw).unwrap().starts, 0);
+
+        assert_triples(&mut conn, &[Triple::new(
+            AUTO, "rdf:type", Object::Iri("foundation:Automation".into()),
+        )], "fixture").unwrap();
+        set_iri(&mut conn, "foundation:transformAutomation", AUTO);
+        assert!(begin_automatic(&mut conn, raw, AUTO, "test:AnotherSource").unwrap().is_none());
+        let (_, _, started) = begin_automatic(&mut conn, raw, AUTO, source).unwrap().unwrap();
+        assert!(started);
+        assert!(begin_automatic(&mut conn, raw, AUTO, source).is_err());
+        assert_eq!(attempts::history(&conn, source, raw).unwrap().starts, 1);
+    }
+
     fn failed_run(c: &mut Connection, s: &str, r: &str, key: &str, err: Option<&str>) -> String {
         let (exec, _, started) = begin(c, r, AUTO, Some(key)).unwrap().unwrap();
         assert!(started);

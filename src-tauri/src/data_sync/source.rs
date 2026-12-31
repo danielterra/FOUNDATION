@@ -840,6 +840,14 @@ pub struct DataSourceConfig {
     pub transform_automation_iri: Option<String>,
 }
 
+pub(crate) fn default_transform_trigger_mode(transport: &str) -> &'static str {
+    if transport == TRANSPORT_INTEGRATED_LIBRARY {
+        TRANSFORM_TRIGGER_AFTER_EVENT
+    } else {
+        TRANSFORM_TRIGGER_AFTER_EXTRACT
+    }
+}
+
 pub async fn load_data_source_config(
     executor: &DbExecutor,
     data_source_iri: &str,
@@ -859,13 +867,7 @@ pub async fn load_data_source_config(
             )
             .map_err(|e| e.to_string())?;
             let transform_trigger_mode = configured_trigger_mode.unwrap_or_else(|| {
-                if transport_kind == TRANSPORT_INTEGRATED_LIBRARY {
-                    TRANSFORM_TRIGGER_AFTER_EVENT.to_string()
-                } else {
-                    // Preserve the legacy HTTP contract: transform after a
-                    // completed extraction unless a DataSource opts out.
-                    TRANSFORM_TRIGGER_AFTER_EXTRACT.to_string()
-                }
+                default_transform_trigger_mode(&transport_kind).to_owned()
             });
             if !matches!(
                 transform_trigger_mode.as_str(),

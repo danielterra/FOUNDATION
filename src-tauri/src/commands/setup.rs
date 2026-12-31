@@ -889,6 +889,11 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
 
             let mut seen_subjects: Vec<String> = Vec::new();
             for (iri, predicates) in &subject_predicates {
+                crate::ai::functions::data_sync::notify_datasync_configuration_changed(
+                    &app_for_notify,
+                    iri,
+                    predicates,
+                );
                 crate::realtime::emit_entity_updated_with_tx(
                     &app_for_notify,
                     iri,

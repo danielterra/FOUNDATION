@@ -879,13 +879,40 @@ pub async fn run_process_with_context(
     process_iri: &str,
     ctx: &mut ExecutionContext,
 ) -> Result<Option<String>> {
+    run_process_with_context_inner(app, process_iri, ctx, None).await
+}
+
+pub(crate) async fn run_process_for_automatic_datasync(
+    app: &AppHandle,
+    process_iri: &str,
+    raw: String,
+    source: String,
+) -> Result<()> {
+    let mut ctx = ExecutionContext::new();
+    ctx.insert("inputIRIs".to_string(), raw);
+    run_process_with_context_inner(app, process_iri, &mut ctx, Some(source))
+        .await
+        .map(|_| ())
+}
+
+async fn run_process_with_context_inner(
+    app: &AppHandle,
+    process_iri: &str,
+    ctx: &mut ExecutionContext,
+    automatic_data_source: Option<String>,
+) -> Result<Option<String>> {
     let process_iri = process_iri.to_string();
     let executor = app.state::<DbExecutor>();
 
     // Direct and driver invocations share the same per-RAW guard. Dry runs
     // are excluded because they do not modify domain records.
     let dry_run = ctx.get("dryRun").map(String::as_str) == Some("true");
-    let transform = if let Some(raw) = ctx.get("inputIRIs").cloned() {
+    let transform = if let Some(source) = automatic_data_source.as_ref() {
+        let raw = ctx.get("inputIRIs").cloned().ok_or("Automatic transform requires a RAW")?;
+        // The transaction rechecks this admission. A changed binding must
+        // never send an automatic RAW through the generic process path.
+        Some((source.clone(), raw))
+    } else if let Some(raw) = ctx.get("inputIRIs").cloned() {
         let input = raw.clone();
         let process = process_iri.clone();
         executor.read(move |conn| raw_limit::transform_source(conn, &input, &process))
@@ -903,7 +930,10 @@ pub async fn run_process_with_context(
             let process_iri = process_iri.clone();
             move |conn| {
                 if let Some((_, raw)) = transform.as_ref().filter(|_| !dry_run) {
-                    let start = raw_limit::begin(conn, raw, &process_iri, idempotency_key.as_deref())?;
+                    let start = match automatic_data_source.as_deref() {
+                        Some(source) => raw_limit::begin_automatic(conn, raw, &process_iri, source)?,
+                        None => raw_limit::begin(conn, raw, &process_iri, idempotency_key.as_deref())?,
+                    };
                     return serde_json::to_string(&start).map_err(|e| e.to_string());
                 }
                 let deterministic_exec_iri = if transform.is_some() {

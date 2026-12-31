@@ -229,7 +229,7 @@ pub(crate) async fn execute_async_tool_with_idempotency(
         let action_key = idempotency_scope.map(|batch_iri| {
             batch::ingestion_action_context(batch_iri, &call.name, &call.arguments).action_iri
         });
-        return run_automation_tool_async(&call.arguments, app, action_key).await;
+        return run_automation_tool_async(&call.arguments, app, action_key, None).await;
     }
 
     let is_array_mode = get_available_tools()
@@ -728,6 +728,7 @@ fn run_automation_tool_async<'a>(
     args: &'a Value,
     app: Option<&'a tauri::AppHandle>,
     idempotency_key: Option<String>,
+    automatic_data_source: Option<String>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
     Box::pin(async move {
         use tauri::Manager;
@@ -745,7 +746,12 @@ fn run_automation_tool_async<'a>(
             Err(error) => return tool_error(error),
         };
         let task = tauri::async_runtime::spawn(async move {
-            if let Some(idempotency_key) = idempotency_key {
+            if let Some(source) = automatic_data_source {
+                let raw = invocation.input_iri.ok_or("Automatic transform requires a RAW")?;
+                crate::process_automation::executor::run_process_for_automatic_datasync(
+                    &app, &invocation.automation_iri, raw, source,
+                ).await
+            } else if let Some(idempotency_key) = idempotency_key {
                 crate::process_automation::executor::run_process_with_idempotency_key(
                     &app,
                     &invocation.automation_iri,
