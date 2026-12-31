@@ -527,6 +527,65 @@ fn task_context_window(provider: &crate::ai::AiProvider, configured: usize) -> u
     }
 }
 
+// @ac foundation:AcceptanceCriterion_1798752741506
+fn prepare_delegated_context(
+    config: &mut super::tool_loop::ToolLoopConfig,
+    provider: &crate::ai::AiProvider,
+    requested_reserve: Option<u32>,
+) -> Result<()> {
+    if matches!(provider, crate::ai::AiProvider::Local(_)) {
+        return Ok(());
+    }
+    let default = config.max_tokens;
+    let reserve = requested_reserve.unwrap_or(default.min(config.budget.limits.output.unwrap_or(default)));
+    let (target, hard_cap) = config.budget.input(reserve)?;
+    config.max_tokens = reserve;
+    if hard_cap.is_some() {
+        config.context_window = u32::try_from(target).unwrap_or(u32::MAX);
+    }
+    Ok(())
+}
+
+#[test]
+fn context_budget_delegation_respects_the_selected_model_and_reserve() {
+    use crate::ai::{
+        context_budget::{profile::Limits, Budget},
+        openai_responses::OpenAIResponsesProvider,
+        AiProvider,
+    };
+
+    let provider = AiProvider::OpenAIResponses(OpenAIResponsesProvider::new(
+        String::new(), "fixture-luna".into(), 30,
+    ));
+    let mut config = super::tool_loop::ToolLoopConfig::default();
+    prepare_delegated_context(&mut config, &provider, Some(64_000)).unwrap();
+    assert_eq!(config.context_window, 180_000);
+    assert_eq!(config.budget.input(config.max_tokens).unwrap().1, None);
+
+    config.budget = Budget {
+        limits: Limits {
+            input: None,
+            output: Some(128_000),
+            shared: Some(1_050_000),
+        },
+        preference: None,
+    };
+    prepare_delegated_context(&mut config, &provider, Some(64_000)).unwrap();
+    assert_eq!(config.max_tokens, 64_000);
+    assert_eq!(config.context_window, 986_000);
+    assert_eq!(config.budget.input(config.max_tokens).unwrap().1, Some(986_000));
+    assert!(prepare_delegated_context(&mut config, &provider, Some(128_001)).is_err());
+
+    config.budget.preference = Some(100_000);
+    prepare_delegated_context(&mut config, &provider, Some(64_000)).unwrap();
+    assert_eq!(config.context_window, 100_000);
+
+    let mut default_config = super::tool_loop::ToolLoopConfig::default();
+    default_config.budget.limits.output = Some(1_000);
+    prepare_delegated_context(&mut default_config, &provider, None).unwrap();
+    assert_eq!(default_config.max_tokens, 1_000);
+}
+
 // @ac foundation:AcceptanceCriterion_1798643381142
 // @ac foundation:AcceptanceCriterion_1798643381157
 pub(crate) fn execution_instructions(
@@ -572,7 +631,7 @@ pub(crate) fn execution_instructions(
 async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
     let executor = app.state::<DbExecutor>();
 
-    let (label, description, agent_iri, ai_behavior_rules, viewer) = executor
+    let (label, description, agent_iri, ai_behavior_rules, viewer, requested_reserve) = executor
         .read({
             let task_iri = task_iri.to_string();
             move |conn| {
@@ -600,7 +659,13 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
                             .ok().flatten().unwrap_or_else(|| "Especialista".into());
                         (parent, name)
                     });
-                Ok((label, description, agent_iri, ai_behavior_rules, viewer))
+                let requested_reserve = if viewer.is_some() {
+                    let snapshot = crate::owl::current_snapshot_tx(conn)?;
+                    crate::commands::chat::settings::configured_output_reserve(conn, &agent_iri, snapshot)?
+                } else {
+                    None
+                };
+                Ok((label, description, agent_iri, ai_behavior_rules, viewer, requested_reserve))
             }
         })
         .await?;
@@ -609,9 +674,18 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
         super::task_activity::preparing(app, task_iri, parent, agent);
     }
     let agent_config = super::agent_runner::resolve_task_agent_config(
-        &executor, &agent_iri,
+        &executor, &agent_iri, requested_reserve,
         |identifier| crate::commands::local_model::resolve_model_path(app, identifier),
     ).await?;
+
+    let mut context_config = super::tool_loop::ToolLoopConfig {
+        budget: agent_config.budget,
+        context_window: task_context_window(&agent_config.provider, agent_config.max_input_tokens),
+        ..Default::default()
+    };
+    if viewer.is_some() {
+        prepare_delegated_context(&mut context_config, &agent_config.provider, requested_reserve)?;
+    }
 
     let conv_iri = super::agent_task::create_conversation(
         &executor,
@@ -691,8 +765,6 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
         task_effects: Some(observer.clone()),
         assignment: delegated.then(|| delegated_report::Assignment::new(task_iri, start_tx, &agent_iri)),
         procedure,
-        budget: agent_config.budget,
-        context_window: task_context_window(&agent_config.provider, agent_config.max_input_tokens),
         system: Some(agent_config.system_prompt.clone()),
         tools: task_mgr_tools,
         control_modeling,
@@ -704,7 +776,7 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
             conv_iri: conv_iri.clone(),
             model_identifier: agent_config.model_identifier.clone(),
         }),
-        ..super::tool_loop::ToolLoopConfig::default()
+        ..context_config
     };
 
     let output = super::tool_loop::run_tool_loop(

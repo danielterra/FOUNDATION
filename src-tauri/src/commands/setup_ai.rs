@@ -1898,42 +1898,345 @@ mod setup_ai_mode_tests {
     }
 
     #[test]
-    fn context_budget_per_route_roundtrip_keeps_ambiguous_legacy_values() {
-        use crate::ai::context_budget::profile::{Limits,profile,save,record_catalog_window};
+    fn context_budget_installed_ai_model_limits_reach_request_admission() {
+        use crate::ai::{
+            context_budget::{admit, profile, Budget},
+            openai_responses::OpenAIResponsesProvider,
+            AiProvider, ChatMessage, GenerateRequest,
+        };
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("budget.db");
-        let open = || crate::eavto::connection::initialize_db_with_emit_deferred(
-            &path, None::<fn(&str, serde_json::Value)>,
-        ).unwrap();
+        let open = || {
+            crate::eavto::connection::initialize_db_with_emit_deferred(
+                &path,
+                None::<fn(&str, serde_json::Value)>,
+            )
+            .unwrap()
+        };
+        let mut conn = open();
+        crate::owl::seed_icon_library(&mut conn);
+        let schema_iris = [
+            "foundation:modelSharedContextTokens",
+            "foundation:modelMaxInputTokens",
+            "foundation:modelMaxOutputTokens",
+        ];
+        // Simulate an installed database from before these three declarations.
+        for iri in schema_iris {
+            conn.execute("DELETE FROM triples WHERE subject = ?1", [iri])
+                .unwrap();
+        }
+        let service = "test:Service";
+        let luna = "test:Luna";
+        let astra = "test:Astra";
+        let unknown = "test:Unknown";
+        let agent = "test:Agent";
+        add_test_service(&mut conn, service, None);
+        for (model, id) in [
+            (luna, "fixture-luna"),
+            (astra, "fixture-astra"),
+            (unknown, "fixture-unknown"),
+        ] {
+            add_test_model(&mut conn, model, service);
+            crate::owl::assert_raw_triples(
+                &mut conn,
+                &[Triple::new(
+                    model,
+                    "foundation:modelIdentifier",
+                    Object::Literal {
+                        value: id.into(),
+                        datatype: Some("xsd:string".into()),
+                        language: None,
+                    },
+                )],
+                "test",
+            )
+            .unwrap();
+        }
+        let schema_sync = crate::core_ontology::ai_services::sync_model_token_limits;
+        schema_sync(&mut conn).unwrap();
+        for iri in schema_iris {
+            let property = crate::owl::Property::get(&conn, iri)
+                .unwrap()
+                .unwrap_or_else(|| panic!("startup did not install {iri}"));
+            assert_eq!(
+                property.property_type,
+                crate::owl::PropertyType::DatatypeProperty
+            );
+            assert_eq!(property.domains, ["foundation:AIModel"]);
+            assert_eq!(property.ranges, ["xsd:integer"]);
+        }
+        let load = |conn: &crate::owl::Connection, model| Budget {
+            limits: profile::profile(conn, service, model).unwrap().effective(),
+            preference: None,
+        };
+        let unknown_budget = load(&conn, unknown);
+        assert_eq!(unknown_budget.input(64_000).unwrap(), (30_000, None));
+        crate::owl::assert_raw_triples(
+            &mut conn,
+            &[
+                Triple::new(
+                    agent,
+                    "rdf:type",
+                    Object::Iri("foundation:SoftwareAgent".into()),
+                ),
+                Triple::new(agent, "foundation:maxOutputTokens", Object::Integer(64_000)),
+            ],
+            "test",
+        )
+        .unwrap();
+        for (model, property, tokens) in [
+            (luna, "foundation:modelSharedContextTokens", 1_050_000),
+            (luna, "foundation:modelMaxOutputTokens", 128_000),
+            (astra, "foundation:modelSharedContextTokens", 1_050_000),
+            (astra, "foundation:modelMaxInputTokens", 922_000),
+            (astra, "foundation:modelMaxOutputTokens", 128_000),
+            (unknown, "foundation:contextWindow", 85_000),
+        ] {
+            Individual::new(model)
+                .add_property(&mut conn, property, vec![Object::Integer(tokens)], "test")
+                .unwrap();
+        }
+        let tx = crate::owl::current_snapshot_tx(&conn).unwrap();
+        schema_sync(&mut conn).unwrap();
+        assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), tx);
+        drop(conn);
+
+        let mut conn = open();
+        let (luna_budget, reserve) = crate::commands::chat::settings::load_context_budget(
+            &conn,
+            service,
+            luna,
+            agent,
+            crate::owl::current_snapshot_tx(&conn).unwrap(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(reserve, 64_000);
+        assert_eq!(
+            luna_budget.input(reserve).unwrap(),
+            (986_000, Some(986_000))
+        );
+        let provider = AiProvider::OpenAIResponses(OpenAIResponsesProvider::new(
+            String::new(),
+            "fixture-luna".into(),
+            30,
+        ));
+        let mut request = GenerateRequest {
+            messages: vec![ChatMessage::text("user", "Synthetic context test")],
+            max_tokens: Some(reserve),
+            temperature: None,
+            system: None,
+            blackboard_context: None,
+            tools: None,
+            supports_web_tools: false,
+            thinking: None,
+            tool_choice: None,
+        };
+        assert!(admit(&provider, &mut request, unknown_budget, true).is_ok());
+        assert!(admit(&provider, &mut request, luna_budget, true).is_ok());
+        request.max_tokens = Some(128_001);
+        assert!(admit(&provider, &mut request, luna_budget, true).is_err());
+        assert_eq!(
+            load(&conn, astra).input(64_000).unwrap(),
+            (922_000, Some(922_000))
+        );
+        let legacy = profile::profile(&conn, service, unknown).unwrap();
+        assert_eq!(legacy.legacy_window, Some(85_000));
+        assert_eq!(legacy.effective().shared, None);
+        assert_eq!(
+            load(&conn, unknown).input(64_000).unwrap(),
+            (85_000, Some(85_000))
+        );
+
+        let p = profile::profile(&conn, service, luna).unwrap();
+        profile::save(
+            &mut conn,
+            service,
+            luna,
+            &p.route,
+            profile::Limits {
+                input: Some(900_000),
+                output: Some(200_000),
+                shared: Some(2_000_000),
+            },
+        )
+        .unwrap();
+        let budget = load(&conn, luna);
+        assert_eq!(budget.input(64_000).unwrap(), (900_000, Some(900_000)));
+        assert!(budget.input(128_001).is_err());
+
+        let endpoint = |value: &str| Object::Literal {
+            value: value.into(),
+            datatype: Some("xsd:anyURI".into()),
+            language: None,
+        };
+        let service_record = Individual::new(service);
+        let first_url = "https://example.invalid/limited";
+        let other_url = "https://example.invalid/standard";
+        let set_route = |conn: &mut crate::owl::Connection, url| {
+            service_record
+                .replace_property_literals(
+                    conn,
+                    "foundation:apiBaseUrl",
+                    vec![endpoint(url)],
+                    "test",
+                )
+                .unwrap();
+        };
+        set_route(&mut conn, first_url);
+        let first_route = profile::profile(&conn, service, luna).unwrap().route;
+        profile::save(
+            &mut conn,
+            service,
+            luna,
+            &first_route,
+            profile::Limits {
+                shared: Some(800_000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            load(&conn, luna).input(64_000).unwrap(),
+            (736_000, Some(736_000))
+        );
+        set_route(&mut conn, other_url);
+        assert_eq!(
+            load(&conn, luna).input(64_000).unwrap(),
+            (986_000, Some(986_000))
+        );
+        set_route(&mut conn, first_url);
+        assert_eq!(
+            load(&conn, luna).input(64_000).unwrap(),
+            (736_000, Some(736_000))
+        );
+    }
+
+    #[test]
+    fn context_budget_per_route_roundtrip_keeps_ambiguous_legacy_values() {
+        use crate::ai::context_budget::profile::{profile, record_catalog_window, save, Limits};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("budget.db");
+        let open = || {
+            crate::eavto::connection::initialize_db_with_emit_deferred(
+                &path,
+                None::<fn(&str, serde_json::Value)>,
+            )
+            .unwrap()
+        };
         let mut conn = open();
         crate::owl::seed_icon_library(&mut conn);
         let svc = "test:OpenRouterService";
         let model = "test:OpenRouterModel";
-        add_test_service(&mut conn, svc, Some("https://openrouter.ai/api/v1"));
+        add_test_remote_service_without_credentials(&mut conn, svc, "https://openrouter.ai/api/v1");
         add_test_model(&mut conn, model, svc);
-        crate::eavto::store::assert_triples(&mut conn, &[
-            Triple::new(model, "foundation:modelIdentifier", Object::Literal {
-                value: "fixture/v1".into(), datatype: Some("xsd:string".into()), language: None,
-            }),
-            Triple::new(model, "foundation:maxInputTokens", Object::Integer(120000)),
-        ], "test").unwrap();
-        let p = profile(&conn,svc,model).unwrap();
-        assert_eq!(p.declared.input,Some(120000));
-        assert_eq!(p.declared.shared,None);
-        let settings = Limits{input:None,output:Some(10000),shared:Some(150000)};
-        assert!(save(&mut conn,svc,model,"stale",settings).is_err());
-        save(&mut conn,svc,model,&p.route,settings).unwrap();
+        crate::eavto::store::assert_triples(
+            &mut conn,
+            &[
+                Triple::new(
+                    model,
+                    "foundation:modelIdentifier",
+                    Object::Literal {
+                        value: "fixture/v1".into(),
+                        datatype: Some("xsd:string".into()),
+                        language: None,
+                    },
+                ),
+                Triple::new(model, "foundation:maxInputTokens", Object::Integer(120000)),
+            ],
+            "test",
+        )
+        .unwrap();
+        let p = profile(&conn, svc, model).unwrap();
+        assert_eq!(p.declared.input, Some(120000));
+        assert_eq!(p.declared.shared, None);
+        let settings = Limits {
+            input: None,
+            output: Some(10000),
+            shared: Some(150000),
+        };
+        assert!(save(&mut conn, svc, model, "stale", settings).is_err());
+        save(&mut conn, svc, model, &p.route, settings).unwrap();
         drop(conn);
-        let mut conn=open();
-        assert_eq!(profile(&conn,svc,model).unwrap().configured,settings);
-        assert_eq!(crate::owl::get_iri_property(&conn,&p.route,"foundation:hasStatus").unwrap().as_deref(),Some("foundation:Completed"));
-        assert!(save(&mut conn,svc,"test:missing",&p.route,settings).is_err());
-        record_catalog_window(&mut conn,svc,model,"fixture/v1",128000).unwrap();
-        let loaded = profile(&conn,svc,model).unwrap();
-        assert_eq!(loaded.effective().shared,Some(128000));
-        assert_eq!(loaded.legacy_input,Some(120000));
-        save(&mut conn,svc,model,&p.route,Limits::default()).unwrap();
-        assert_eq!(profile(&conn,svc,model).unwrap().configured,Limits::default());
+        let mut conn = open();
+        assert_eq!(profile(&conn, svc, model).unwrap().configured, settings);
+        assert_eq!(
+            crate::owl::get_iri_property(&conn, &p.route, "foundation:hasStatus")
+                .unwrap()
+                .as_deref(),
+            Some("foundation:Completed")
+        );
+        assert!(save(&mut conn, svc, "test:missing", &p.route, settings).is_err());
+        let legacy_catalog = "foundation:ContextSetting_b7035150ca4ed6bd2325803f14ecdfbb7beb47e031a30312a09edd9ba6a16ca9";
+        add_test_software_setting(
+            &mut conn,
+            legacy_catalog,
+            &format!("context.v1.{legacy_catalog}"),
+            r#"{"input":null,"output":null,"shared":128000}"#,
+            Some(svc),
+        );
+        record_catalog_window(&mut conn, model, 140000).unwrap();
+        record_catalog_window(&mut conn, model, 130000).unwrap();
+        assert_eq!(
+            crate::owl::get_literal_property(&conn, model, "foundation:modelSharedContextTokens",)
+                .unwrap()
+                .as_deref(),
+            Some("140000")
+        );
+        let loaded = profile(&conn, svc, model).unwrap();
+        assert_eq!(loaded.effective().shared, Some(128000));
+        assert_eq!(loaded.legacy_input, Some(120000));
+        save(&mut conn, svc, model, &p.route, Limits::default()).unwrap();
+        assert_eq!(
+            profile(&conn, svc, model).unwrap().configured,
+            Limits::default()
+        );
+
+        let fallback_model = "test:FallbackModel";
+        add_test_model(&mut conn, fallback_model, svc);
+        crate::owl::assert_raw_triples(
+            &mut conn,
+            &[
+                Triple::new(
+                    svc,
+                    "foundation:fallbackModelIdentifiers",
+                    Object::Literal {
+                        value: r#"["fixture/fallback","fixture/unregistered"]"#.into(),
+                        datatype: Some("xsd:string".into()),
+                        language: None,
+                    },
+                ),
+                Triple::new(
+                    fallback_model,
+                    "foundation:modelIdentifier",
+                    Object::Literal {
+                        value: "fixture/fallback".into(),
+                        datatype: Some("xsd:string".into()),
+                        language: None,
+                    },
+                ),
+                Triple::new(
+                    fallback_model,
+                    "foundation:modelMaxInputTokens",
+                    Object::Integer(80_000),
+                ),
+                Triple::new(
+                    fallback_model,
+                    "foundation:modelMaxOutputTokens",
+                    Object::Integer(8_000),
+                ),
+            ],
+            "test",
+        )
+        .unwrap();
+        let constrained = profile(&conn, svc, model).unwrap();
+        assert_eq!(constrained.effective().input, Some(80_000));
+        assert_eq!(constrained.effective().output, Some(8_000));
+        assert_eq!(constrained.effective().shared, Some(128_000));
+        assert_eq!(constrained.legacy_input, Some(120_000));
+        assert_ne!(constrained.route, p.route);
+        assert!(save(&mut conn, svc, model, &p.route, settings).is_err());
     }
 
     #[test]

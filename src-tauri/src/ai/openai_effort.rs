@@ -256,6 +256,7 @@ mod tests {
         let task = crate::process_automation::agent_runner::resolve_task_agent_config(
             &db,
             "test:specialist",
+            None,
             |_| panic!("OpenAI model resolved as local"),
         )
         .await

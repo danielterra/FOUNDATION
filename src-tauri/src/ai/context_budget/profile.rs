@@ -1,6 +1,8 @@
 // @solution foundation:Solution_1798564647382
-//! Versioned per-service/model limits. A route may tighten its model's limits.
-//! Existing model values and agent preferences are never written by this module.
+//! Limits declared on AIModel and optional tighter limits for a provider route.
+use crate::core_ontology::ai_services::{
+    MODEL_MAX_INPUT_TOKENS, MODEL_MAX_OUTPUT_TOKENS, MODEL_SHARED_CONTEXT_TOKENS,
+};
 use crate::owl::{self, Connection, Individual, Object};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -76,31 +78,32 @@ pub(crate) fn profile(conn: &Connection, service: &str, model: &str) -> Result<P
         &id,
         Some((endpoint.trim_end_matches('/'), &fallback)),
     );
-    let model_key = key(service, model, &id, None);
-    let get = |p| -> Result<Option<u32>, String> {
-        let obj = Individual::first_property_value_as_of(
-            conn,
-            model,
-            p,
-            owl::current_snapshot_tx(conn).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(obj
-            .and_then(|x| match x {
-                Object::Integer(n) => u32::try_from(n).ok(),
-                Object::Literal { value, .. } => value.parse().ok(),
-                _ => None,
-            })
-            .filter(|&n| n > 0))
-    };
-    // The seed describes contextWindow as INPUT. Older OpenRouter imports
-    // stored context_length under maxInputTokens. Do not infer a shared cap.
-    let legacy_input = get("foundation:maxInputTokens")?;
-    let legacy_window = get("foundation:contextWindow")?;
-    let declared = read(conn, &model_key)?.constrain(Limits {
-        input: minimum(legacy_input, legacy_window),
-        ..Default::default()
-    });
+    let snapshot = owl::current_snapshot_tx(conn).map_err(|error| error.to_string())?;
+    let (mut declared, legacy_input, legacy_window) =
+        model_limits(conn, service, model, &id, snapshot)?;
+    // OpenRouter can dispatch this request to any of its configured models.
+    // Unregistered identifiers do not supply a new bound.
+    if endpoint.contains("openrouter.ai") {
+        let fallback_models: Vec<String> = serde_json::from_str(&fallback).unwrap_or_default();
+        for identifier in fallback_models
+            .iter()
+            .filter(|identifier| *identifier != &id)
+        {
+            let candidates = Individual::find_by_class_and_properties(
+                conn,
+                "foundation:AIModel",
+                &[
+                    ("foundation:modelIdentifier", identifier),
+                    ("foundation:offeredBy", service),
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+            for candidate in candidates {
+                let (limits, _, _) = model_limits(conn, service, &candidate, identifier, snapshot)?;
+                declared = declared.constrain(limits);
+            }
+        }
+    }
     Ok(Profile {
         configured: read(conn, &route)?,
         declared,
@@ -108,6 +111,55 @@ pub(crate) fn profile(conn: &Connection, service: &str, model: &str) -> Result<P
         legacy_input,
         legacy_window,
     })
+}
+
+fn model_limits(
+    conn: &Connection,
+    service: &str,
+    model: &str,
+    identifier: &str,
+    snapshot: i64,
+) -> Result<(Limits, Option<u32>, Option<u32>), String> {
+    let typed = |iri| {
+        owl::entity_predicate_values_as_of(conn, model, iri, snapshot)
+            .map_err(|error| error.to_string())
+            .map(|values| {
+                values
+                    .into_iter()
+                    .filter_map(|fact| match fact.object {
+                        Object::Integer(n) => u32::try_from(n).ok().filter(|&n| n > 0),
+                        _ => None,
+                    })
+                    .min()
+            })
+    };
+    let legacy = |iri| {
+        Individual::first_property_value_as_of(conn, model, iri, snapshot)
+            .map_err(|error| error.to_string())
+            .map(|value| {
+                value
+                    .and_then(|object| match object {
+                        Object::Integer(n) => u32::try_from(n).ok(),
+                        Object::Literal { value, .. } => value.parse().ok(),
+                        _ => None,
+                    })
+                    .filter(|&n| n > 0)
+            })
+    };
+    // The old model properties kept an input ceiling of mixed provenance.
+    // Only the exact model-scoped catalog profile has shared-window provenance.
+    let legacy_input = legacy("foundation:maxInputTokens")?;
+    let legacy_window = legacy("foundation:contextWindow")?;
+    let declared = Limits {
+        input: minimum(
+            typed(MODEL_MAX_INPUT_TOKENS)?,
+            minimum(legacy_input, legacy_window),
+        ),
+        output: typed(MODEL_MAX_OUTPUT_TOKENS)?,
+        shared: typed(MODEL_SHARED_CONTEXT_TOKENS)?,
+    }
+    .constrain(read(conn, &key(service, model, identifier, None))?);
+    Ok((declared, legacy_input, legacy_window))
 }
 
 fn write(conn: &mut Connection, service: &str, key: &str, limits: Limits) -> Result<(), String> {
@@ -158,20 +210,27 @@ fn write(conn: &mut Connection, service: &str, key: &str, limits: Limits) -> Res
 
 pub(crate) fn record_catalog_window(
     conn: &mut Connection,
-    service: &str,
     model: &str,
-    id: &str,
     total: u32,
 ) -> Result<(), String> {
-    write(
-        conn,
-        service,
-        &key(service, model, id, None),
-        Limits {
-            shared: Some(total),
-            ..Default::default()
-        },
-    )
+    if total == 0 {
+        return Ok(());
+    }
+    let snapshot = owl::current_snapshot_tx(conn).map_err(|error| error.to_string())?;
+    if Individual::first_property_value_as_of(conn, model, MODEL_SHARED_CONTEXT_TOKENS, snapshot)
+        .map_err(|error| error.to_string())?
+        .is_none()
+    {
+        Individual::new(model)
+            .add_property(
+                conn,
+                MODEL_SHARED_CONTEXT_TOKENS,
+                vec![Object::Integer(i64::from(total))],
+                "openrouter_catalog",
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 pub(crate) fn save(

@@ -5,6 +5,10 @@ const OPENAI_API_BASE_URL: &str = "https://api.openai.com/v1";
 pub(crate) const LOCAL_GEMMA_E4B: &str = "gemma-4-E4B-it-Q4_K_M.gguf";
 pub(crate) const LOCAL_GEMMA_12B: &str = "gemma-4-12b-it-Q4_K_M.gguf";
 
+pub(crate) const MODEL_SHARED_CONTEXT_TOKENS: &str = "foundation:modelSharedContextTokens";
+pub(crate) const MODEL_MAX_INPUT_TOKENS: &str = "foundation:modelMaxInputTokens";
+pub(crate) const MODEL_MAX_OUTPUT_TOKENS: &str = "foundation:modelMaxOutputTokens";
+
 pub fn sync(conn: &mut Connection) -> Result<usize, String> {
     ensure_ai_service_credential_domain(conn)?;
     ensure_model_catalog_properties(conn)?;
@@ -43,6 +47,50 @@ pub fn sync(conn: &mut Connection) -> Result<usize, String> {
     )? as usize;
     ensure_local_gemma_12b(conn)?;
     Ok(created)
+}
+
+pub(crate) fn sync_model_token_limits(conn: &mut Connection) -> Result<(), String> {
+    owl::with_transaction(conn, |conn| {
+        for (iri, label, comment) in [
+            (
+                MODEL_SHARED_CONTEXT_TOKENS,
+                "Model Shared Context Window",
+                "Maximum combined input and output tokens per request. An absent value means the shared window is unknown.",
+            ),
+            (
+                MODEL_MAX_INPUT_TOKENS,
+                "Model Maximum Input Tokens",
+                "Independent maximum for input tokens per request. An absent value means the model's independent input limit is unknown.",
+            ),
+            (
+                MODEL_MAX_OUTPUT_TOKENS,
+                "Model Maximum Output Tokens",
+                "Maximum tokens the model can generate per request. An absent value means the model's output limit is unknown. This property describes model capacity independently of an agent's output reservation.",
+            ),
+        ] {
+            match Property::get(conn, iri).map_err(|error| error.to_string())? {
+                Some(property)
+                    if property.property_type == PropertyType::DatatypeProperty
+                        && property.domains == ["foundation:AIModel"]
+                        && property.ranges == ["xsd:integer"]
+                        && property.unit.as_deref() == Some("unit:TokenCount") => {}
+                Some(_) => return Err(format!("Incompatible AI model limit schema for {iri}")),
+                None => Property::new(iri)
+                    .assert(
+                        conn,
+                        PropertyType::DatatypeProperty,
+                        label,
+                        Some(comment),
+                        &["foundation:AIModel"],
+                        Some("xsd:integer"),
+                        Some("unit:TokenCount"),
+                        "core_ontology_sync",
+                    )
+                    .map_err(|error| error.to_string())?,
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Offer the second local model on installations that already have the

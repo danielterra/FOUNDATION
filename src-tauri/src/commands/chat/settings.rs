@@ -115,32 +115,11 @@ pub fn load_agent_config(
         .and_then(|v| v.as_literal())
         .unwrap_or_default();
 
-    let max_output_tokens = agent_value("foundation:maxOutputTokens")?.and_then(|v| {
-        if let Object::Integer(n) = v {
-            u32::try_from(n).ok().filter(|&n| n > 0)
-        } else {
-            None
-        }
-    });
-
     if !Individual::exists(conn, &model_iri).map_err(|e| format!("Failed to get model: {}", e))? {
         return Err(format!("Model {} not found", model_iri));
     }
-    let preference = agent_value("foundation:maxInputTokensPreference")?.and_then(|v| match v {
-        Object::Integer(n) => usize::try_from(n).ok(),
-        Object::Literal { value, .. } => value.parse().ok(),
-        _ => None,
-    }).filter(|&n| n > 0);
-    let limits = crate::ai::context_budget::profile::profile(conn, &service_iri, &model_iri)?.effective();
-    let budget = crate::ai::context_budget::Budget { limits, preference };
-    let max_output_tokens = max_output_tokens.unwrap_or_else(|| {
-        let default = crate::commands::chat::MAX_OUTPUT_TOKENS;
-        default.min(limits.output.unwrap_or(default))
-    });
-    let max_output_tokens = if is_local {
-        max_output_tokens.min(crate::ai::local::LOCAL_MAX_OUTPUT_TOKENS)
-    } else { max_output_tokens };
-    budget.input(max_output_tokens)?;
+    let (budget, max_output_tokens) =
+        load_context_budget(conn, &service_iri, &model_iri, &agent_iri, snapshot_tx, is_local)?;
 
     let supports_web_tools = crate::owl::entity_predicate_values_as_of(
         conn,
@@ -203,6 +182,62 @@ pub fn load_agent_config(
         supports_web_tools,
         timeout_secs,
     })
+}
+
+pub(crate) fn configured_output_reserve(
+    conn: &Connection,
+    agent_iri: &str,
+    snapshot_tx: i64,
+) -> Result<Option<u32>, String> {
+    Individual::first_property_value_as_of(
+        conn,
+        agent_iri,
+        "foundation:maxOutputTokens",
+        snapshot_tx,
+    )
+    .map_err(|error| format!("Failed to read agent property foundation:maxOutputTokens: {error}"))
+    .map(|value| {
+        value.and_then(|value| match value {
+            Object::Integer(tokens) => u32::try_from(tokens).ok().filter(|&tokens| tokens > 0),
+            _ => None,
+        })
+    })
+}
+
+pub(crate) fn load_context_budget(
+    conn: &Connection,
+    service_iri: &str,
+    model_iri: &str,
+    agent_iri: &str,
+    snapshot_tx: i64,
+    is_local: bool,
+) -> Result<(crate::ai::context_budget::Budget, u32), String> {
+    let agent_value = |property| {
+        Individual::first_property_value_as_of(conn, agent_iri, property, snapshot_tx)
+            .map_err(|error| format!("Failed to read agent property {property}: {error}"))
+    };
+    let reservation = configured_output_reserve(conn, agent_iri, snapshot_tx)?;
+    let preference = agent_value("foundation:maxInputTokensPreference")?
+        .and_then(|value| match value {
+            Object::Integer(tokens) => usize::try_from(tokens).ok(),
+            Object::Literal { value, .. } => value.parse().ok(),
+            _ => None,
+        })
+        .filter(|&tokens| tokens > 0);
+    let limits =
+        crate::ai::context_budget::profile::profile(conn, service_iri, model_iri)?.effective();
+    let budget = crate::ai::context_budget::Budget { limits, preference };
+    let reserve = reservation.unwrap_or_else(|| {
+        let default = crate::commands::chat::MAX_OUTPUT_TOKENS;
+        default.min(limits.output.unwrap_or(default))
+    });
+    let reserve = if is_local {
+        reserve.min(crate::ai::local::LOCAL_MAX_OUTPUT_TOKENS)
+    } else {
+        reserve
+    };
+    budget.input(reserve)?;
+    Ok((budget, reserve))
 }
 
 /// Get max input tokens with fallback logic:

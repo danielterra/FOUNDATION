@@ -310,9 +310,9 @@ fn parse_parameter_counts(description: &str) -> ParameterCounts {
     }
 }
 
-fn openrouter_context_length(value: Option<u64>) -> Result<Option<i64>, String> {
+fn openrouter_context_length(value: Option<u64>) -> Result<Option<u32>, String> {
     value
-        .map(i64::try_from)
+        .map(u32::try_from)
         .transpose()
         .map_err(|_| "OpenRouter context length exceeds the supported range".to_string())
 }
@@ -1025,22 +1025,20 @@ pub async fn ai__ensure_openrouter_model(
     let output_price_per_million = openrouter_price_per_million(output_cost_per_token);
 
     executor
-        .write(move |conn| {
-            // Return existing IRI if this model was already registered for this service.
-            // Query by offeredBy (IRI property) then filter by modelIdentifier (literal).
-            let existing =
-                owl::find_entities_with_property(conn, "foundation:offeredBy", &service_iri)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .find(|iri| {
-                        owl::get_literal_property(conn, iri, "foundation:modelIdentifier")
-                            .ok()
-                            .flatten()
-                            .as_deref()
-                            == Some(model_id.as_str())
-                    });
-
-            if let Some(iri) = existing {
+        .write(move |conn| crate::owl::with_transaction(conn, |conn| {
+            let existing = Individual::find_by_class_and_properties(
+                conn,
+                "foundation:AIModel",
+                &[
+                    ("foundation:modelIdentifier", model_id.as_str()),
+                    ("foundation:offeredBy", service_iri.as_str()),
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+            if let Some(iri) = existing.into_iter().next() {
+                if let Some(total) = context_length {
+                    crate::ai::context_budget::profile::record_catalog_window(conn, &iri, total)?;
+                }
                 return Ok(iri);
             }
 
@@ -1093,14 +1091,11 @@ pub async fn ai__ensure_openrouter_model(
             crate::owl::assert_raw_triples(conn, &props, "ai")
                 .map_err(|e| format!("Failed to persist model properties: {}", e))?;
 
-            if let Some(total) = context_length.filter(|&n| n > 0) {
-                crate::ai::context_budget::profile::record_catalog_window(
-                    conn, &service_iri, &model_iri, &model_id,
-                    u32::try_from(total).map_err(|_| "Invalid catalog context length")?,
-                )?;
+            if let Some(total) = context_length {
+                crate::ai::context_budget::profile::record_catalog_window(conn, &model_iri, total)?;
             }
             Ok(model_iri)
-        })
+        }))
         .await
 }
 

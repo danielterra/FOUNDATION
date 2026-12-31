@@ -22,15 +22,16 @@ pub struct AgentConfig {
 /// Resolves a fully configured AiProvider for the given agent IRI,
 /// falling back to the configured service/model when the agent has none.
 pub async fn resolve_agent_config(executor: &DbExecutor, agent_iri: &str) -> Result<AgentConfig> {
-    resolve_agent_config_inner(executor, agent_iri, false, None).await
+    resolve_agent_config_inner(executor, agent_iri, false, None, None).await
 }
 
 pub(crate) async fn resolve_task_agent_config(
     executor: &DbExecutor,
     agent_iri: &str,
+    requested_reserve: Option<u32>,
     local_model_path: impl Fn(&str) -> Result<PathBuf> + Sync,
 ) -> Result<AgentConfig> {
-    resolve_agent_config_inner(executor, agent_iri, false, Some(&local_model_path)).await
+    resolve_agent_config_inner(executor, agent_iri, false, Some(&local_model_path), requested_reserve).await
 }
 
 #[cfg(test)]
@@ -58,12 +59,42 @@ mod task_provider_tests {
             literal("test:model", "foundation:modelIdentifier", "test-local.gguf"),
         ], "test").unwrap();
         let executor = DbExecutor::new(conn, path);
-        let config = resolve_task_agent_config(&executor, "test:designer", |identifier| {
+        let config = resolve_task_agent_config(&executor, "test:designer", None, |identifier| {
             assert_eq!(identifier, "test-local.gguf");
             Ok(dir.path().join(identifier))
         }).await.unwrap();
         assert!(matches!(config.provider, AiProvider::Local(_)));
         assert!(config.tool_scope.allows("replace_property_values"));
+    }
+
+
+    #[tokio::test]
+    async fn context_budget_delegation_checks_reserve_before_provider_authentication() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delegated-reserve.sqlite");
+        let mut conn = crate::owl::initialize_db(&path).unwrap();
+        let iri = |s, p, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        let literal = |s, p, value: &str| Triple::new(s, p, Object::Literal {
+            value: value.into(),
+            datatype: Some("xsd:string".into()),
+            language: None,
+        });
+        store::assert_triples(&mut conn, &[
+            iri("test:agent", "rdf:type", "foundation:SoftwareAgent"),
+            iri("test:agent", "foundation:usesService", "test:service"),
+            iri("test:service", "rdf:type", "foundation:AIAPIService"),
+            iri("test:service", "foundation:configuredModel", "test:model"),
+            literal("test:service", "foundation:aiAuthenticationMode", "chatgpt_plan"),
+            literal("test:service", "foundation:apiBaseUrl", "https://api.openai.com/v1"),
+            iri("test:model", "rdf:type", "foundation:AIModel"),
+            literal("test:model", "foundation:modelIdentifier", "fixture-luna"),
+            Triple::new("test:model", "foundation:modelMaxOutputTokens", Object::Integer(128_000)),
+        ], "test").unwrap();
+        let executor = DbExecutor::new(conn, path);
+        let error = resolve_task_agent_config(&executor, "test:agent", Some(128_001), |_| {
+            unreachable!("the fixture declares a remote service")
+        }).await.err().expect("the controlled request must be rejected");
+        assert!(error.contains("reserva de saída"), "{error}");
     }
 }
 
@@ -75,7 +106,7 @@ pub async fn resolve_agent_config_without_request_deadline(
     executor: &DbExecutor,
     agent_iri: &str,
 ) -> Result<AgentConfig> {
-    resolve_agent_config_inner(executor, agent_iri, true, None).await
+    resolve_agent_config_inner(executor, agent_iri, true, None, None).await
 }
 
 async fn resolve_agent_config_inner(
@@ -83,6 +114,7 @@ async fn resolve_agent_config_inner(
     agent_iri: &str,
     without_request_deadline: bool,
     local_model_path: Option<&(dyn Fn(&str) -> Result<PathBuf> + Sync)>,
+    requested_reserve: Option<u32>,
 ) -> Result<AgentConfig> {
     // @story foundation:UserStory_1774329094232
     // @ac foundation:AcceptanceCriterion_1780779687213
@@ -237,6 +269,9 @@ async fn resolve_agent_config_inner(
             max_input_tokens,
             budget,
         });
+    }
+    if let Some(reserve) = requested_reserve {
+        budget.input(reserve)?;
     }
     if authentication_mode == "chatgpt_plan" {
         api_key = crate::ai::chatgpt_auth::access_token(executor).await?;

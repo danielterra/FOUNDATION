@@ -565,15 +565,15 @@ pub async fn initialize_app(app: AppHandle) -> Result<(), String> {
         })?;
     }
 
-    // Prepare the query/formula materialization schema before DbExecutor is exposed to MCP.
-    // This keeps the UI startup gate limited to the small schema setup while allowing both
-    // workers to be registered before any automation can reach its eager barrier.
-    let materialization_schema_result =
+    // Install required schemas before publishing the executor. The first catalog
+    // import can use the model properties as soon as the database is available.
+    let required_schema_result =
         crate::core_ontology::calculated_checkpoint::sync_schema(&mut conn)
             .and_then(|_| crate::core_ontology::materialization::sync_schema(&mut conn))
-            .and_then(|_| crate::core_ontology::property_defaults::sync_schema(&mut conn));
-    if let Err(error) = materialization_schema_result {
-        let message = format!("Failed to initialize materialization worker schemas: {error}");
+            .and_then(|_| crate::core_ontology::property_defaults::sync_schema(&mut conn))
+            .and_then(|_| crate::core_ontology::ai_services::sync_model_token_limits(&mut conn));
+    if let Err(error) = required_schema_result {
+        let message = format!("Failed to initialize required schemas: {error}");
         startup_maintenance.publish(
             &app,
             "failed",
