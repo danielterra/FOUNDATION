@@ -310,6 +310,16 @@ fn a_later_edit_invalidates_the_prior_check_and_requires_the_changed_field() {
 
 #[test]
 fn interrupted_delegated_write_is_reported_once_but_reads_can_resume() {
+    check_interrupted_assignment("define_property");
+}
+
+// @ac foundation:AcceptanceCriterion_1798546504894
+#[test]
+fn interrupted_archive_before_commit_does_not_restart_the_assignment() {
+    check_interrupted_assignment("unzip_file");
+}
+
+fn check_interrupted_assignment(protected_call: &str) {
     use super::super::tests::result_fixture;
     use crate::eavto::store;
     let mut db = result_fixture();
@@ -338,7 +348,7 @@ fn interrupted_delegated_write_is_reported_once_but_reads_can_resume() {
     )
     .unwrap();
     super::super::set_status(&mut db, task, "foundation:InProgress").unwrap();
-    for (name, protected) in [("describe_class", false), ("define_property", true)] {
+    for (name, protected) in [("describe_class", false), (protected_call, true)] {
         let msg = format!("test:msg-{name}");
         let call = format!("test:call-{name}");
         store::assert_triples(

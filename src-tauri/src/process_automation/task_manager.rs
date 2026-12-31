@@ -786,8 +786,13 @@ async fn execute_task(app: &AppHandle, task_iri: &str) -> Result<String> {
                     .map_err(|e| e.to_string())?
                 {
                     let effects = observer.finish_run(conn, &execution);
+                    // @ac foundation:AcceptanceCriterion_1798643381166
+                    // Never infer a missing report from untrusted specialist text.
+                    let unreported = delegated && report.is_none()
+                        && loop_error.is_none() && last_text.trim().is_empty();
                     crate::commands::chat::task_return::enqueue_observed(
                         conn, &origin, &task_iri_done, start_tx, &outcome.1, Some(effects),
+                        unreported.then_some(description.as_str()),
                     )?;
                 }
                 Ok(Some(outcome))

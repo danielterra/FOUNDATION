@@ -10,6 +10,10 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub(crate) struct Effects {
     pub(super) reads: usize,
+    // Transient. Only direct reads in the missing report's assignment can
+    // enter Pending. Never keep a specialist's lookup history in a receipt.
+    #[serde(skip)]
+    pub(super) direct_reads: std::collections::BTreeSet<String>,
     pub(super) failed_reads: usize,
     pub(super) writes: usize,
     pub(super) operations: std::collections::BTreeSet<String>,
@@ -24,6 +28,9 @@ impl Effects {
     }
     pub(super) fn no_effect(&self) -> bool {
         !self.uncertain() && self.writes == 0
+    }
+    pub(super) fn only_reads(&self) -> bool {
+        self.no_effect() && self.reads > 0 && self.operations.is_empty() && self.targets.is_empty()
     }
     fn target(&mut self, value: Option<&str>) -> bool {
         let Some(id) = value.filter(|id| {
@@ -121,7 +128,7 @@ impl Observer {
     }
 
     pub(crate) fn start(&self, name: &str, args: &Value) {
-        if (!is_read_only_tool(name) || name == "unzip_file") && !self.report_only(name, args) {
+        if !is_read_only_tool(name) && !self.report_only(name, args) {
             if let Ok(mut e) = self.effects.lock() {
                 e.outstanding += 1;
             }
@@ -143,9 +150,10 @@ impl Observer {
         let Ok(mut e) = self.effects.lock() else {
             return;
         };
-        if is_read_only_tool(name) && name != "unzip_file" {
+        if is_read_only_tool(name) {
             if result.success {
-                e.reads += 1
+                e.reads += 1;
+                e.direct_reads.extend(exact_iris(name, args, result));
             } else {
                 e.failed_reads += 1
             }

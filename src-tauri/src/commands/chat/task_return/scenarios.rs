@@ -64,7 +64,7 @@ fn project(status: &str, effects: Option<evidence::Effects>) -> (Connection, Job
         owl::replace_all_property_iris(&mut db, &id, "foundation:hasStatus", &[status], "test")
             .unwrap();
     }
-    enqueue_observed(&mut db, C, &id, run, status, effects).unwrap();
+    enqueue_observed(&mut db, C, &id, run, status, effects, None).unwrap();
     let job = next(&db, C).unwrap().unwrap();
     (db, job)
 }
@@ -152,7 +152,7 @@ async fn complete(ex: &DbExecutor, id: &str, report: &str, effects: evidence::Ef
         let run = owl::current_snapshot_tx(db)?;
         add(db, &[lit(&task, "foundation:result", &text)]);
         owl::replace_all_property_iris(db, &task, "foundation:hasStatus", &[DONE], "test").unwrap();
-        enqueue_observed(db, C, &task, run, DONE, Some(effects))?;
+        enqueue_observed(db, C, &task, run, DONE, Some(effects), None)?;
         Ok(String::new())
     })
     .await
@@ -347,7 +347,7 @@ async fn both_provider_budgets_deliver_the_utf8_excerpt_and_keep_the_tool_pair()
             "produção ".repeat(1600)
         );
         add(&mut db, &[lit(id, "foundation:result", &large)]);
-        enqueue_observed(&mut db, C, id, run, DONE, Some(Default::default())).unwrap();
+        enqueue_observed(&mut db, C, id, run, DONE, Some(Default::default()), None).unwrap();
         let job = next(&db, C).unwrap().unwrap();
         assert_eq!(job.report.len(), large.len());
         let mut req = job.request().unwrap();
@@ -737,7 +737,7 @@ async fn automator_rejection_then_ontologist_write_requires_real_class_read_befo
         )],
     );
     owl::replace_all_property_iris(&mut db, &id, "foundation:hasStatus", &[FAIL], "test").unwrap();
-    enqueue_observed(&mut db, C, &id, run_id, FAIL, Some(Default::default())).unwrap();
+    enqueue_observed(&mut db, C, &id, run_id, FAIL, Some(Default::default()), None).unwrap();
     let job = next(&db, C).unwrap().unwrap();
     let (_dir, ex) = executor(db);
     let stage = |recipient: &str, instruction: &str| {
@@ -781,7 +781,7 @@ async fn automator_rejection_then_ontologist_write_requires_real_class_read_befo
         assert!(effects.targets.contains(class) && !effects.uncertain());
         add(db,&[lit(&execution,"foundation:result","Classe de controle criada.")]);
         owl::replace_all_property_iris(db,&execution,"foundation:hasStatus",&[DONE],"test").unwrap();
-        enqueue_observed(db,C,&execution,run_id,DONE,Some(effects))?;
+        enqueue_observed(db,C,&execution,run_id,DONE,Some(effects), None)?;
         Ok(String::new())
     }).await.unwrap();
     let job = reopen(&ex).await;
@@ -1238,7 +1238,7 @@ fn own_route(status: &str, effects: evidence::Effects) -> (Connection, Job) {
         owl::replace_all_property_iris(&mut db, &id, "foundation:hasStatus", &[status], "test")
             .unwrap();
     }
-    enqueue_observed(&mut db, C, &id, run, status, Some(effects)).unwrap();
+    enqueue_observed(&mut db, C, &id, run, status, Some(effects), None).unwrap();
     let job = next(&db, C).unwrap().unwrap();
     (db, job)
 }
@@ -1558,4 +1558,214 @@ fn receipt_preview_cannot_authorize_the_unseen_seventeenth_target() {
     assert!(job.authorize_stage(&db, O, None, &checked).is_err());
     checked.insert(e.targets.last().unwrap().clone(), tx);
     assert!(job.authorize_stage(&db, O, None, &checked).is_ok());
+}
+
+// @bug foundation:Bug_1798643381066
+// @ac foundation:AcceptanceCriterion_1798643381166
+#[test]
+fn prerequisite_evidence_matches_a_whole_reference_only() {
+    let present = |text: &str| mentioned_iris(text).any(|id| id == "test:doc");
+    for suffix in ["/part", "#section", ".part", "_2", "1", "?field", ":nested"] {
+        assert!(!present(&format!("Verificar test:doc{suffix}.")));
+    }
+    assert!(present("Verificar (`test:doc`)."));
+    assert!(present("Ler test:doc, confirmar resultado."));
+    assert!(!present("Verificar <test:doc!>."));
+    assert!(!present("Verificar `test:doc?`"));
+    assert!(mentioned_iris("Leia <https://example.org/id#item>.")
+        .any(|id| id == "https://example.org/id#item"));
+}
+
+// @ac foundation:AcceptanceCriterion_1798546504894
+#[test]
+fn return_after_archive_inspection_distinguishes_a_read_from_an_uncertain_write() {
+    use std::io::Write;
+    let (mut db, job) = project(FAIL, None);
+    // The small delegation fixture lacks the indexes required by file protection.
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_cur_pos ON triples(predicate, object, object_value) WHERE is_current = 1 AND retracted = 0;
+         CREATE INDEX IF NOT EXISTS idx_pos ON triples(predicate, object, object_value, subject, tx, origin_id)",
+    )
+    .unwrap();
+    let mut archive = tempfile::NamedTempFile::new().unwrap();
+    {
+        let mut zip = zip::ZipWriter::new(archive.as_file_mut());
+        zip.start_file("sample.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"synthetic-only").unwrap();
+        zip.finish().unwrap();
+    }
+    add(
+        &mut db,
+        &[
+            link("test:exec", "foundation:generatedByTask", &job.task),
+            link("test:archive", "rdf:type", "foundation:File"),
+            lit(
+                "test:archive",
+                "foundation:filePath",
+                &format!("file://{}", archive.path().display()),
+            ),
+        ],
+    );
+    let obs = evidence::Observer::new(&job.task);
+    for path in [Value::Null, json!("sample.txt")] {
+        let call = functions::ToolCall {
+            name: "unzip_file".into(),
+            arguments: json!({"file_iri":"test:archive","extract_path":path}),
+        };
+        obs.start(&call.name, &call.arguments);
+        let r = functions::execute_read_only_tool(&db, &call);
+        assert!(r.success, "{:?}", r.error);
+        obs.finish(&call.name, &call.arguments, &r);
+    }
+    let effects = obs.finish_run(&db, "test:exec");
+    assert!(effects.no_effect(), "{effects:?}");
+    assert_eq!(effects.reads, 2);
+    assert!(effects.operations.is_empty());
+    obs.start("run_automation", &json!({}));
+    assert!(obs.finish_run(&db, "test:exec").uncertain());
+}
+
+#[tokio::test]
+async fn return_after_reportless_rejection_can_verify_a_scoped_read_and_continue_once() {
+    let (mut db, prior) = own_route(FAIL, only_reads());
+    let task = prior.task;
+    let instruction =
+        "Conferir a produção de test:objective e test:b em test:outside/parte\n\nExpected result\nResumo para test:outside";
+    add(
+        &mut db,
+        &[
+            link("test:exec", "foundation:generatedByTask", &task),
+            lit(&task, "rdfs:comment", instruction),
+            link("test:outside", "rdf:type", "foundation:Objective"),
+        ],
+    );
+    let attempt = owl::current_snapshot_tx(&db).unwrap();
+    let obs = evidence::Observer::new(&task);
+    let read_call = functions::ToolCall {
+        name: "describe_individual".into(),
+        arguments: json!({"iris":["test:objective","test:outside"]}),
+    };
+    obs.start(&read_call.name, &read_call.arguments);
+    let r = functions::execute_agent_read(&db, &read_call, true);
+    assert_eq!(
+        exact_iris(&read_call.name, &read_call.arguments, &r).len(),
+        2
+    );
+    obs.finish(&read_call.name, &read_call.arguments, &r);
+    add(
+        &mut db,
+        &[lit(
+            &task,
+            "foundation:result",
+            "Task ended without a new nonblank result. No final explanation was provided.",
+        )],
+    );
+    for _ in 0..2 {
+        let effects = obs.finish_run(&db, "test:exec");
+        enqueue_observed(
+            &mut db,
+            C,
+            &task,
+            attempt,
+            FAIL,
+            Some(effects),
+            Some(instruction),
+        )
+        .unwrap();
+    }
+    let (dir, ex) = executor(db);
+    let job = reopen(&ex).await;
+    assert_eq!(job.pending.run, attempt);
+    assert!(!job.report.contains("test:objective"));
+    assert!(job.context.recipients.contains(FIRST));
+    let req = job.request().unwrap();
+    let MessageContent::Text(content) = &req.messages[0].content else {
+        panic!("missing return context");
+    };
+    let payload: Value = serde_json::from_str(content).unwrap();
+    assert_eq!(payload["leituras_no_escopo"], json!(["test:objective"]));
+    assert_eq!(payload["efeitos_observados"]["writes"], 0);
+    assert!(req.tools.unwrap().iter().any(|t| t.name == "delegate_task"));
+    let narrow = |reference: &str| {
+        let mut data = input(FIRST);
+        data["instruction"] = json!(format!("Verifique apenas o mês faltante de {reference}."));
+        data["expected_result"] = json!("Dados verificados do mês ausente");
+        reply("", vec![call("next", "delegate_task", data)], "tool_calls")
+    };
+    for rejected in [
+        vec![narrow("test:objective")],
+        vec![read_target("wrong", "test:b"), narrow("test:b")],
+        vec![
+            read_target("prefix", "test:objective"),
+            narrow("test:objective/parte"),
+        ],
+        vec![
+            read_target("outside", "test:outside"),
+            narrow("test:outside"),
+        ],
+    ] {
+        assert!(run(&ex, &job, &Model::new(rejected)).await.is_err());
+        assert!(load(&ex).await.return_stages.is_empty());
+    }
+    let model = Model::new(vec![
+        read_target("verify", "test:objective"),
+        narrow("test:objective"),
+    ]);
+    let result = run(&ex, &job, &model).await.unwrap();
+    assert_eq!(model.history.lock().unwrap().len(), 2);
+    assert_eq!(load(&ex).await.return_stages.len(), 1);
+    drop(ex);
+    let path = dir.path().join("flow.db");
+    let ex = DbExecutor::new(Connection::open(&path).unwrap(), path);
+    let restored = reopen(&ex).await;
+    assert!(restored.request().is_none());
+    assert!(store(&ex, &restored, &result).await.is_some());
+    assert!(store(&ex, &restored, &result).await.is_none());
+    let state = load(&ex).await;
+    assert_eq!(state.return_stages.len(), 1);
+    assert_eq!(state.task_receipts.len(), 1);
+    assert!(state.pending_returns.is_empty());
+    assert!(state
+        .receipt_effects
+        .values()
+        .all(|e| e.direct_reads.is_empty()));
+}
+
+// @ac foundation:AcceptanceCriterion_1798643381166
+#[test]
+fn diagnostic_text_cannot_enable_a_gap_without_a_verified_assignment_read() {
+    let description = "Verificar test:objective\n\nExpected result\nTotais";
+    for (assignment, direct_read) in [
+        (Some(description), None),
+        (Some("other assignment"), Some("test:objective")),
+        (Some(description), Some("test:b")),
+        (None, Some("test:objective")),
+    ] {
+        let (mut db, prior) = own_route(FAIL, only_reads());
+        let task = prior.task;
+        add(&mut db, &[lit(&task, "rdfs:comment", description)]);
+        let attempt = owl::current_snapshot_tx(&db).unwrap();
+        let mut evidence = only_reads();
+        evidence.direct_reads.extend(direct_read.map(str::to_owned));
+        add(
+            &mut db,
+            &[lit(
+                &task,
+                "foundation:result",
+                "No final explanation was provided.",
+            )],
+        );
+        enqueue_observed(&mut db, C, &task, attempt, FAIL, Some(evidence), assignment).unwrap();
+        let job = next(&db, C).unwrap().unwrap();
+        assert!(job.request().is_some());
+        if assignment.is_some() {
+            assert!(!job.context.recipients.contains(FIRST));
+        } else {
+            // A real report can contain the same words as a diagnostic.
+            assert!(job.pending.unreported_reads.is_none());
+        }
+        let checked = BTreeMap::from([("test:objective".to_owned(), attempt)]);
+        assert!(job.authorize_stage(&db, FIRST, None, &checked).is_err());
+    }
 }

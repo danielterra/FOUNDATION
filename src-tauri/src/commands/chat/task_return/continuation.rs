@@ -140,10 +140,12 @@ impl Context {
                 // own specialist finish a distinct gap. A failed or rolled
                 // back write is not a read-only run.
                 let read_only = p.status == "foundation:Rejected"
-                    && no_effect
-                    && p.effects.as_ref().is_some_and(|e| {
-                        e.reads > 0 && e.operations.is_empty() && e.targets.is_empty()
-                    });
+                    && p.effects
+                        .as_ref()
+                        .is_some_and(evidence::Effects::only_reads)
+                    && p.unreported_reads
+                        .as_ref()
+                        .is_none_or(|ids| !ids.is_empty());
                 for r in delegation_routing::configured_routes(conn, &p.agent) {
                     if r.agent_iri != p.agent
                         && (r.agent_iri != initial_agent || read_only)
@@ -248,11 +250,13 @@ impl Job {
             && !checked.keys().any(|id| {
                 id != &self.task
                     && id != &stage.root
-                    && (effects.targets.contains(id)
-                        || self
-                            .report
-                            .split(|ch: char| !ch.is_alphanumeric() && !":_-".contains(ch))
-                            .any(|s| s == id))
+                    && match &self.pending.unreported_reads {
+                        Some(ids) => own_gap && ids.contains(id),
+                        None => {
+                            effects.targets.contains(id)
+                                || mentioned_iris(&self.report).any(|s| s == id)
+                        }
+                    }
                     && rechecked(id)
             })
         {

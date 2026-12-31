@@ -81,17 +81,27 @@ impl Job {
             return None;
         }
         let ctx = &self.context;
+        let read_scope = self
+            .pending
+            .unreported_reads
+            .as_ref()
+            .filter(|_| ctx.recipients.contains(&ctx.initial_agent));
         let mut tools = loop_tools::build_conversation_tools_for_scope(&ctx.scope);
         tools.retain(|t| {
             verification(&t.name) || (t.name == "delegate_task" && ctx.next_stage.is_some())
         });
         if let Some(t) = tools.iter_mut().find(|t| t.name == "delegate_task") {
-            t.description = concat!(
+            let proof = if read_scope.is_some() {
+                "There was no final report. Recheck a prerequisite from leituras_no_escopo before assigning a distinct gap to the original specialist."
+            } else {
+                "Read the exact prerequisite cited in the report first."
+            };
+            t.description = format!(concat!(
                 "Only the authorized missing stage. Choose from destinatarios. Quote the human authorization in authorization_quote. ",
                 "Never repeat an effect. The origin and objective are inherited. ",
                 "For a read-only rejection, a listed original specialist can only fill a distinct gap. ",
-                "Read the exact prerequisite cited in the report first, cite its IRI in the new instruction and give a distinct acceptance condition."
-            ).into();
+                "{} Cite its IRI in the new instruction and give a distinct acceptance condition."
+            ), proof);
             if !ctx.resume && ctx.recipients.contains(&ctx.initial_agent) {
                 t.input_schema["properties"]["agent_iri"] = json!({
                     "type":"string", "enum":ctx.recipients, "description":"Exact authorized specialist IRI."
@@ -129,7 +139,7 @@ impl Job {
                 "complemento distinto, apenas pré-requisito faltante"
             }
         });
-        let payload = json!({
+        let mut payload = json!({
             "pedido":question, "escopo_original":ctx.instruction,"tarefa_original":ctx.root,
             "especialista_original":ctx.initial_agent,
             "tarefa":self.task,"especialista":ctx.specialist,"objetivo":ctx.objective,
@@ -146,6 +156,9 @@ impl Job {
             "etapa_disponivel":stage,"destinatarios":ctx.recipients,"tarefas_ativas":ctx.active,
             "pedido_ainda_atual":ctx.current_topic
         });
+        if let Some(ids) = read_scope {
+            payload["leituras_no_escopo"] = json!(ids);
+        }
         Some(GenerateRequest {
             messages: vec![ChatMessage::text("user", payload.to_string())],
             system: Some(POLICY.into()),
@@ -384,14 +397,14 @@ fn preflight(
                 &job.context.origin.user_message,
             ]
             .contains(&id)
-                && work
-                    .split(|ch: char| !ch.is_alphanumeric() && !":_-".contains(ch))
-                    .any(|token| token == id)
+                && mentioned_iris(work).any(|token| token == id)
         });
     }
     job.authorize_stage(db, target, job.context.objective.as_deref(), checked)
         .map(|_| ())
-        .map_err(|_| if job.context.resume || own_gap && target == &job.context.initial_agent {
+        .map_err(|_| if own_gap && target == &job.context.initial_agent && job.pending.unreported_reads.is_some() {
+            "Falta conferir a referência da etapa pendente.\nLeia diretamente uma referência de leituras_no_escopo e inclua a mesma IRI na instrução do complemento."
+        } else if job.context.resume || own_gap && target == &job.context.initial_agent {
             "Falta verificar o pré-requisito indicado no relatório para continuar a parte pendente.\nFaça uma leitura direta da referência citada no relatório e inclua a IRI na instrução da etapa pendente."
         } else {
             "Falta uma leitura atual de cada registro alterado para confirmar o que ainda está pendente.\nConfira as IRIs exatas nos efeitos observados. Uma busca não confirma a alteração."

@@ -26,6 +26,10 @@ pub(crate) struct Pending {
     agent: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) effects: Option<evidence::Effects>,
+    // Only for a read-only failure without a specialist report. An empty
+    // set means no scoped prerequisite was observed. Old receipts lack it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unreported_reads: Option<std::collections::BTreeSet<String>>,
     #[serde(default)]
     stopped: bool,
 }
@@ -112,6 +116,20 @@ fn iri(conn: &Connection, id: &str, prop: &str) -> Result<Option<String>, String
     owl::get_iri_property(conn, id, prop).map_err(|e| e.to_string())
 }
 
+// An authorization check must match a whole reference. Paths, fragments
+// and embedded punctuation can distinguish two different entities.
+fn mentioned_iris(text: &str) -> impl Iterator<Item = &str> {
+    text.split_whitespace()
+        .map(|word| {
+            // Strip prose outside the delimiters, preserving punctuation
+            // inside the reference (for example, <test:doc!>).
+            word.trim_end_matches(['.', ',', ';', '!', '?'])
+                .trim_start_matches(|c: char| "`*<([{\"'“".contains(c))
+                .trim_end_matches(|c: char| "`*>)]}\"'”".contains(c))
+        })
+        .filter(|word| word.contains(':'))
+}
+
 // Called in the task writer transaction. A child has only a parent, never
 // a direct delegation origin. Store no reports, prompts or credentials here.
 pub(crate) fn enqueue(
@@ -121,7 +139,7 @@ pub(crate) fn enqueue(
     run: i64,
     status: &str,
 ) -> Result<(), String> {
-    enqueue_observed(conn, conv, task, run, status, None)
+    enqueue_observed(conn, conv, task, run, status, None, None)
 }
 
 pub(crate) fn enqueue_observed(
@@ -130,7 +148,8 @@ pub(crate) fn enqueue_observed(
     task: &str,
     run: i64,
     status: &str,
-    effects: Option<evidence::Effects>,
+    mut effects: Option<evidence::Effects>,
+    unreported_assignment: Option<&str>,
 ) -> Result<(), String> {
     if iri(conn, task, "foundation:delegatedFromConversation")?.as_deref() != Some(conv)
         || iri(conn, conv, "foundation:generatedByTask")?.is_some()
@@ -161,6 +180,29 @@ pub(crate) fn enqueue_observed(
     {
         return Ok(());
     }
+    // @ac foundation:AcceptanceCriterion_1798643381166
+    // Only the executor can identify a missing report. Scope the fallback
+    // to the instruction that was sent, never the goal or diagnostic text.
+    let unreported_reads = effects.as_mut().and_then(|e| {
+        let reads = std::mem::take(&mut e.direct_reads);
+        let assignment = unreported_assignment?;
+        if status != "foundation:Rejected" || !e.only_reads() {
+            return None;
+        }
+        let current = owl::get_literal_property(conn, task, "rdfs:comment")
+            .ok()
+            .flatten();
+        let instruction = assignment
+            .split_once("\n\nExpected result\n")
+            .filter(|_| current.as_deref() == Some(assignment))
+            .map_or("", |(text, _)| text);
+        Some(
+            mentioned_iris(instruction)
+                .filter(|token| reads.contains(*token))
+                .map(str::to_owned)
+                .collect(),
+        )
+    });
     let epoch = state.history_through_tx;
     state.pending_returns.insert(
         task.into(),
@@ -169,6 +211,7 @@ pub(crate) fn enqueue_observed(
             status: status.into(),
             result_tx,
             effects,
+            unreported_reads,
             stopped: false,
             epoch,
             agent,
