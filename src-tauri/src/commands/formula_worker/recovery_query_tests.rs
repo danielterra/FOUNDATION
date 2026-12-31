@@ -99,6 +99,9 @@ async fn qa_v22_a_delayed_query_not_zero() {
     wait_for_net(&conn).await;
     assert_eq!(current_integer(&conn, OWNER, "test:total"), Some(900));
     assert_eq!(current_integer(&conn, OWNER, "test:net"), Some(800));
+    // @ac foundation:AcceptanceCriterion_1798720439401
+    // The consumer's own receipt cannot invalidate the verified sum.
+    assert_eq!(crate::commands::formula_worker::calculation_state(&conn, OWNER, "test:total"), "current");
     assert_eq!(
         observed_state(&conn, OWNER, "test:total").unwrap(),
         "current"

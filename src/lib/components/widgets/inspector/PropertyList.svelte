@@ -177,7 +177,8 @@
           values: []
         };
       }
-      if (!prop.isEmpty && prop.calculationState !== 'awaiting_input') {
+      if (!prop.isEmpty && prop.calculationState !== 'awaiting_input'
+          && !(prop.isQueryProperty && !prop.value?.trim())) {
         acc[key].isEmpty = false;
         mergeRelationValue(acc[key].values, {
           value: prop.value,
@@ -247,7 +248,7 @@
       };
     } else {
       const visible = all.filter(g => g.isCalculated
-        ? !g.isEmpty || g.calculationState === 'awaiting_input'
+        ? !g.isEmpty || Boolean(g.calculationState)
         : !g.isEmpty || (editMode && !g.isQueryProperty));
 
       // A dependent field exists only once its parent has a value, and it belongs

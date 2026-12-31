@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use tauri::{Emitter, Manager, State};
 
 mod individual;
+mod calculations;
 mod symmetric;
 #[cfg(test)]
 mod default_tests;
@@ -587,6 +588,7 @@ pub async fn inspector__get_property_value_page(
 #[tauri::command]
 #[allow(non_snake_case)]
 pub async fn widget_inspector__get_entity_property_snapshot(
+    app: tauri::AppHandle,
     entity_iri: String,
     property_iris: Vec<String>,
     property_projections: Option<HashMap<String, Vec<String>>>,
@@ -595,8 +597,8 @@ pub async fn widget_inspector__get_entity_property_snapshot(
     executor: State<'_, DbExecutor>,
 ) -> Result<String, String> {
     executor
-        .read(move |conn| {
-            let snapshot =
+        .read(move |conn| owl::with_read_snapshot(conn, |conn, _| {
+            let mut snapshot =
                 crate::core_ontology::semantic_widget_data::get_entity_property_snapshot(
                     conn,
                     &entity_iri,
@@ -605,8 +607,13 @@ pub async fn widget_inspector__get_entity_property_snapshot(
                     page_size.unwrap_or(20),
                     property_projections.as_ref(),
                 )?;
+            let worker = app.try_state::<crate::commands::formula_worker::FormulaWorker>();
+            let mut view = calculations::Projection::new(conn, worker.as_deref(), snapshot.snapshot_tx);
+            for page in &mut snapshot.properties {
+                view.page(page);
+            }
             serde_json::to_string(&snapshot).map_err(|error| error.to_string())
-        })
+        }))
         .await
 }
 
@@ -614,6 +621,7 @@ pub async fn widget_inspector__get_entity_property_snapshot(
 #[tauri::command]
 #[allow(non_snake_case)]
 pub async fn widget_inspector__get_entity_property_page(
+    app: tauri::AppHandle,
     entity_iri: String,
     property_iri: String,
     projection_property_iris: Option<Vec<String>>,
@@ -623,8 +631,8 @@ pub async fn widget_inspector__get_entity_property_page(
     executor: State<'_, DbExecutor>,
 ) -> Result<String, String> {
     executor
-        .read(move |conn| {
-            let page =
+        .read(move |conn| owl::with_read_snapshot(conn, |conn, _| {
+            let mut page =
                 crate::core_ontology::semantic_widget_data::get_property_page_with_projection(
                     conn,
                     &entity_iri,
@@ -634,8 +642,10 @@ pub async fn widget_inspector__get_entity_property_page(
                     cursor.as_ref(),
                     projection_property_iris.as_deref(),
                 )?;
+            let worker = app.try_state::<crate::commands::formula_worker::FormulaWorker>();
+            calculations::Projection::new(conn, worker.as_deref(), snapshot_tx).page(&mut page);
             serde_json::to_string(&page).map_err(|error| error.to_string())
-        })
+        }))
         .await
 }
 
@@ -643,16 +653,26 @@ pub async fn widget_inspector__get_entity_property_page(
 #[tauri::command]
 #[allow(non_snake_case)]
 pub async fn widget_inspector__get_entity_records_page(
+    app: tauri::AppHandle,
     request: crate::core_ontology::semantic_widget_data::EntityRecordsPageRequest,
     executor: State<'_, DbExecutor>,
 ) -> Result<String, String> {
     executor
-        .read(move |conn| {
-            let page = crate::core_ontology::semantic_widget_data::get_entity_records_page(
+        .read(move |conn| owl::with_read_snapshot(conn, |conn, _| {
+            let mut page = crate::core_ontology::semantic_widget_data::get_entity_records_page(
                 conn, &request,
             )?;
+            let worker = app.try_state::<crate::commands::formula_worker::FormulaWorker>();
+            let mut projection = calculations::Projection::new(conn, worker.as_deref(), page.snapshot_tx);
+            for info in &mut page.sources {
+                if request.sources.iter().any(|source| source.alias == info.alias
+                    && source.direction.as_deref() != Some("incoming")) {
+                    info.calculation_state = projection.state(&page.entity_iri, &info.property_iri);
+                }
+            }
+            projection.rows(&mut page.rows, &request.sources);
             serde_json::to_string(&page).map_err(|error| error.to_string())
-        })
+        }))
         .await
 }
 
@@ -765,6 +785,7 @@ fn apply_property_presentations(
 #[allow(non_snake_case)]
 pub async fn inspector__get_entity(
     app: tauri::AppHandle,
+    refresh: Option<bool>,
     entity_id: String,
     executor: State<'_, DbExecutor>,
 ) -> Result<String, String> {
@@ -776,7 +797,9 @@ pub async fn inspector__get_entity(
     let entity_id_log = entity_id.clone();
     // Keep the popularity update asynchronous; the central index worker
     // batches both the persisted counter and the corresponding Tantivy refresh.
-    crate::search::track_access(&entity_id);
+    if !refresh.unwrap_or(false) {
+        crate::search::track_access(&entity_id);
+    }
 
     let entity_id_for_read = entity_id.clone();
     let result = executor
@@ -901,7 +924,13 @@ pub async fn inspector__get_entity(
             };
             if let Some(worker) = app.try_state::<crate::commands::formula_worker::FormulaWorker>()
             {
-                if let Some(error) = worker.formula_error(&entity_id, property_iri) {
+                let computed = property.get("calculationState").is_some_and(|state| state.is_string());
+                let phase = computed.then(|| worker.field_phase(&entity_id, property_iri)).flatten();
+                let error = worker.formula_error(&entity_id, property_iri);
+                if let Some(state) = phase {
+                    property["calculationState"] = serde_json::Value::String(state.into());
+                }
+                if let Some(error) = error.filter(|_| !matches!(phase, Some("running" | "pending"))) {
                     property["formulaError"] = serde_json::Value::String(error);
                 }
             }

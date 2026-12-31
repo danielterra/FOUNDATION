@@ -11,6 +11,7 @@
   import QueryConfigEditor from '#lib/components/widgets/inspector/QueryConfigEditor.svelte';
   import RecurrenceEditor from '#lib/components/widgets/inspector/RecurrenceEditor.svelte';
   import OntologyEntityReferenceChip from '#lib/components/widgets/inspector/OntologyEntityReferenceChip.svelte';
+  import CalculationStatus from '#lib/components/CalculationStatus.svelte';
   import { ENTITY_BINDING_CONTEXT, type BoundPropertyItem, type EntityBindingContext, type OptimisticOutgoingMessage, type SemanticRecordsColumn, type SemanticRecordsRow } from './entityBindingContext';
   import { semanticCatalog } from './catalog';
   import { informationFactLabelVisible, informationPrimaryChildSpans as shouldSpanPrimaryInformationChild, informationSummaryVisible, SEMANTIC_COMPONENT_CONTRACT_VERSIONS } from './runtimeSpec';
@@ -393,7 +394,12 @@
     const timer = setInterval(() => relativeNow = Date.now(), 60_000);
     return () => clearInterval(timer);
   });
+  let comparisonFields = $derived([currentComparisonPage, referenceComparisonPage, comparisonPeriodStartPage, comparisonPeriodEndPage]);
+  let waitingForComparison = $derived(comparisonFields.some(
+    page => page?.calculationState && page.calculationState !== 'current',
+  ));
   let comparison = $derived.by(() => {
+    if (waitingForComparison) return null;
     if (!comparisonPeriodClosed) return null;
     const currentItem = currentComparisonPage?.items[0];
     const referenceItem = referenceComparisonPage?.items[0];
@@ -412,7 +418,17 @@
     referenceComparisonPage?.unitIri,
     referenceComparisonPage?.unitLabel,
   ));
-  let distribution = $derived.by(() => distributionPage && distributionProjection.measure && distributionProjection.groupBy
+  let unconfirmedDistribution = $derived.by(() => {
+    if (!distributionPage) return;
+    if (distributionPage.calculationState && distributionPage.calculationState !== 'current') return distributionPage;
+    for (const item of distributionPage.items) {
+      const field = item.projectedProperties?.find(page =>
+        (page.propertyIri === distributionProjection.measure || page.propertyIri === distributionProjection.groupBy)
+          && page.calculationState && page.calculationState !== 'current');
+      if (field) return field;
+    }
+  });
+  let distribution = $derived.by(() => !unconfirmedDistribution && distributionPage && distributionProjection.measure && distributionProjection.groupBy
     ? aggregateDistribution(distributionPage.items, distributionProjection.measure, distributionProjection.groupBy)
     : null);
   let distributionCoverage = $derived(resolveDistributionCoverage(Boolean(distributionPage?.hasMore)));
@@ -646,6 +662,7 @@
       {:else if valuePage.error && !valuePage.items.length}
         <div class="binding-error" role="alert"><span>{valuePage.error}</span><Button variant="outline" size="sm" onclick={() => entityBindingContext?.retry(valuePage.propertyIri)}>Tentar novamente</Button></div>
       {:else if valuePage.items.length}
+        <CalculationStatus state={valuePage.calculationState} hasValue />
         <div class="bound-value-list">
           {#each valuePage.items as item, index (`${item.value}:${index}`)}
             {#if item.isObjectProperty && item.valueEntityKind}
@@ -663,6 +680,8 @@
         </div>
         {#if valuePage.error}<p class="binding-error" role="alert">{valuePage.error}</p>{/if}
         {#if valuePage.hasMore}<Button variant="outline" size="sm" disabled={valuePage.loadingMore} onclick={() => entityBindingContext?.loadMore(valuePage.propertyIri)}><span class="material-symbols-outlined" aria-hidden="true">{valuePage.loadingMore ? 'progress_activity' : 'expand_more'}</span>{valuePage.loadingMore ? 'Carregando…' : 'Mostrar mais'}</Button>{/if}
+      {:else if valuePage.calculationState && valuePage.calculationState !== 'current'}
+        <CalculationStatus state={valuePage.calculationState} hasValue={false} showDash />
       {:else}
         <p class="supporting-text">Sem valor registrado.</p>
       {/if}
@@ -933,6 +952,7 @@
         {/each}
       </dl>
     {:else if ontologyBindings.facts && factsPage}
+      <CalculationStatus state={factsPage.calculationState} hasValue={Boolean(factsPage.items.length)} showDash />
       {#if factsPage.loading && !factsPage.items.length}<p class="supporting-text" role="status">Carregando {factsPage.propertyLabel}…</p>
       {:else if factsPage.error && !factsPage.items.length}<div class="binding-error" role="alert"><span>{factsPage.error}</span><Button variant="outline" size="sm" onclick={() => entityBindingContext?.retry(factsPage.propertyIri)}>Tentar novamente</Button></div>
       {:else if factsPage.items.length}
@@ -952,7 +972,7 @@
         </dl>
         {#if factsPage.error}<p class="binding-error" role="alert">{factsPage.error}</p>{/if}
         {#if factsPage.hasMore}<Button variant="outline" size="sm" disabled={factsPage.loadingMore} onclick={() => entityBindingContext?.loadMore(factsPage.propertyIri)}><span class="material-symbols-outlined" aria-hidden="true">expand_more</span>{factsPage.loadingMore ? 'Carregando…' : 'Mostrar mais'}</Button>{/if}
-      {:else if !props.__hasContent && !ontologyBindings.relationships}<p class="supporting-text">Sem valor registrado.</p>{/if}
+      {:else if !factsPage.calculationState && !props.__hasContent && !ontologyBindings.relationships}<p class="supporting-text">Sem valor registrado.</p>{/if}
     {/if}
     {#if !ontologyBindings.relationships && Array.isArray(props.relationships) && props.relationships.length}
       <dl class="relationship-list">
@@ -961,10 +981,11 @@
         {/each}
       </dl>
     {:else if ontologyBindings.relationships && relationshipsPage}
+      <CalculationStatus state={relationshipsPage.calculationState} hasValue={Boolean(relationshipsPage.items.length)} showDash />
       {#if relationshipsPage.loading && !relationshipsPage.items.length}<p class="supporting-text" role="status">Carregando {relationshipsPage.propertyLabel}…</p>
       {:else if relationshipsPage.error && !relationshipsPage.items.length}<div class="binding-error" role="alert"><span>{relationshipsPage.error}</span><Button variant="outline" size="sm" onclick={() => entityBindingContext?.retry(relationshipsPage.propertyIri)}>Tentar novamente</Button></div>
       {:else if relationshipsPage.items.length}<div class={['bound-value-list', { 'metric-value': singleMetric }]}>{#each relationshipsPage.items as item, index (`${item.value}:${index}`)}{#if item.isObjectProperty && item.valueEntityKind}<OntologyEntityReferenceChip kind={item.valueEntityKind} label={item.valueLabel ?? item.value} icon={item.valueIcon} entityIri={item.value} onopen={(iri) => entityBindingContext?.openEntity(iri)} />{:else}{@render boundText(item)}{/if}{/each}</div>{#if relationshipsPage.error}<p class="binding-error" role="alert">{relationshipsPage.error}</p>{/if}{#if relationshipsPage.hasMore}<Button variant="outline" size="sm" disabled={relationshipsPage.loadingMore} onclick={() => entityBindingContext?.loadMore(relationshipsPage.propertyIri)}><span class="material-symbols-outlined" aria-hidden="true">expand_more</span>{relationshipsPage.loadingMore ? 'Carregando…' : 'Mostrar mais'}</Button>{/if}
-      {:else if !(factsPage?.items.length || (Array.isArray(props.facts) && props.facts.length) || props.__hasContent)}<p class="supporting-text">Nenhum item.</p>{/if}
+      {:else if !relationshipsPage.calculationState && !(factsPage?.items.length || (Array.isArray(props.facts) && props.facts.length) || props.__hasContent)}<p class="supporting-text">Nenhum item.</p>{/if}
     {/if}
     {#if supportsDefaultSlot && children && props.__hasContent}
     <div class="semantic-children" data-layout-columns={informationColumns} style={`--information-columns: ${informationColumns}; ${informationChildSpanStyle}`}>
@@ -993,7 +1014,8 @@
     {#if props.relevance}<p class="supporting-text">{props.relevance}</p>{/if}
     <dl class="fact-list detail-list">
       {#if ontologyBindings.details && detailsPage}
-        {#if detailsPage.loading && !detailsPage.items.length}<p class="supporting-text" role="status">Carregando {detailsPage.propertyLabel}…</p>
+        <CalculationStatus state={detailsPage.calculationState} hasValue={Boolean(detailsPage.items.length)} showDash />
+      {#if detailsPage.loading && !detailsPage.items.length}<p class="supporting-text" role="status">Carregando {detailsPage.propertyLabel}…</p>
         {:else if detailsPage.error && !detailsPage.items.length}<div class="binding-error" role="alert"><span>{detailsPage.error}</span><Button variant="outline" size="sm" onclick={() => entityBindingContext?.retry(detailsPage.propertyIri)}>Tentar novamente</Button></div>
         {:else if detailsPage.items.length}
           {#each detailsPage.items as item, index (`${item.value}:${index}`)}
@@ -1003,7 +1025,7 @@
           {/each}
           {#if detailsPage.error}<p class="binding-error" role="alert">{detailsPage.error}</p>{/if}
           {#if detailsPage.hasMore}<Button variant="outline" size="sm" disabled={detailsPage.loadingMore} onclick={() => entityBindingContext?.loadMore(detailsPage.propertyIri)}><span class="material-symbols-outlined" aria-hidden="true">expand_more</span>{detailsPage.loadingMore ? 'Carregando…' : 'Mostrar mais'}</Button>{/if}
-        {:else}<p class="supporting-text">Sem valor registrado.</p>{/if}
+        {:else if !detailsPage.calculationState}<p class="supporting-text">Sem valor registrado.</p>{/if}
       {:else}
       {#each (props.details as Detail[] | undefined) ?? [] as detail (detail.label)}
         <div class="fact"><dt>{detail.label}</dt><dd>{detail.value}</dd></div>
@@ -1017,7 +1039,17 @@
       <div><p class="eyebrow">{props.metric}</p><h2 id={semanticDomIds.comparisonTitle}>{props.title}</h2></div>
       <span class="material-symbols-outlined semantic-icon" aria-hidden="true">compare_arrows</span>
     </header>
-    {#if (currentComparisonPage?.loading && !currentComparisonPage.items.length) || (referenceComparisonPage?.loading && !referenceComparisonPage.items.length) || (comparisonPeriodStartPage?.loading && !comparisonPeriodStartPage.items.length) || (comparisonPeriodEndPage?.loading && !comparisonPeriodEndPage.items.length)}
+    {#if waitingForComparison}
+      {#each comparisonFields as field}
+        {#if field && (field === currentComparisonPage || field === referenceComparisonPage || (field.calculationState && field.calculationState !== 'current'))}
+          <div class="comparison-current">
+            <span class="semantic-metadata">{field.propertyLabel}</span>
+            <span class="comparison-value">{field.items[0]?.value ?? '—'}</span>
+            <CalculationStatus state={field.calculationState} hasValue={Boolean(field.items.length)} />
+          </div>
+        {/if}
+      {/each}
+    {:else if (currentComparisonPage?.loading && !currentComparisonPage.items.length) || (referenceComparisonPage?.loading && !referenceComparisonPage.items.length) || (comparisonPeriodStartPage?.loading && !comparisonPeriodStartPage.items.length) || (comparisonPeriodEndPage?.loading && !comparisonPeriodEndPage.items.length)}
       <p class="supporting-text" role="status" aria-live="polite">Carregando os períodos para comparação…</p>
     {:else if currentComparisonPage?.error || referenceComparisonPage?.error || comparisonPeriodStartPage?.error || comparisonPeriodEndPage?.error}
       <div class="binding-error" role="alert">
@@ -1097,6 +1129,8 @@
       <p class="supporting-text" role="status" aria-live="polite">Carregando itens…</p>
     {:else if distributionPage?.error && !distributionPage.items.length}
       <div class="binding-error" role="alert"><span>{distributionPage.error}</span><Button variant="outline" size="sm" onclick={() => entityBindingContext?.retry(distributionPage.propertyIri)}>Tentar novamente</Button></div>
+    {:else if unconfirmedDistribution}
+      <CalculationStatus state={unconfirmedDistribution.calculationState} hasValue={false} showDash />
     {:else if distributionPage && distribution && distributionPage.items.length}
       {#if distributionPage.error}<div class="binding-error" role="alert"><span>{distributionPage.error}</span><Button variant="outline" size="sm" onclick={() => entityBindingContext?.retry(distributionPage.propertyIri)}>Tentar novamente</Button></div>{/if}
       {#if distribution.hasMixedUnits}<p class="supporting-text" role="status">Os itens usam unidades diferentes; os grupos permanecem separados e não são somados entre si.</p>{/if}
@@ -1114,7 +1148,7 @@
       </ul>
       <div class="distribution-total">
         <span>{distributionCoverage.totalLabel}</span>
-        {#if !distribution.hasMixedUnits}<strong>{formatSemanticAmount(distribution.total, distribution.unitLabel)}</strong>{:else}<strong>Totais separados por unidade</strong>{/if}
+        {#if !distribution.hasMixedUnits}<strong>{distribution.pricedCount ? formatSemanticAmount(distribution.total, distribution.unitLabel) : '—'}</strong>{:else}<strong>Totais separados por unidade</strong>{/if}
       </div>
       <p class="semantic-metadata distribution-coverage" role="status" aria-live="polite">
         {distribution.pricedCount} itens com medida, de {distributionPage.items.length} carregados
@@ -1155,6 +1189,14 @@
           {/key}
         {/if}
       </div>
+      {#each recordsPage.sources as source (source.alias)}
+        {#if source.calculationState && source.calculationState !== 'current'}
+          <div>
+            {#if recordsPage.sources.length > 1}<span>{source.label ?? source.alias}</span>{/if}
+            <CalculationStatus state={source.calculationState} hasValue={recordsPage.rows.some(row => row.sourceAlias === source.alias)} showDash />
+          </div>
+        {/if}
+      {/each}
       {#if recordsPage.loading && !recordsPage.rows.length}
         <p class="supporting-text" role="status">Carregando registros…</p>
       {:else if recordsPage.error && !recordsPage.rows.length}
@@ -1194,7 +1236,10 @@
                   {#each recordsColumns as column (column.id)}
                     {@const cellItem = row.values[column.id]?.[0]}
                     <td data-column-type={column.valueType}>
-                      {#if column.id === messageScopeKey && cellItem?.value === 'status'}
+                      <CalculationStatus state={row.calculationStates?.[column.id]} hasValue={Boolean(cellItem)} />
+                      {#if row.calculationStates?.[column.id] === 'empty' && !cellItem}
+                        <!-- The empty collection is already labelled above. -->
+                      {:else if column.id === messageScopeKey && cellItem?.value === 'status'}
                         <strong>Status do WhatsApp</strong>
                       {:else if cellItem?.isObjectProperty}
                         <OntologyEntityReferenceChip kind={cellItem.valueEntityKind ?? 'individual'} label={cellItem.valueLabel ?? cellItem.value} icon={cellItem.valueIcon} entityIri={cellItem.value} onopen={(iri) => entityBindingContext?.openEntity(iri)} />
@@ -1217,7 +1262,7 @@
           <span class="semantic-metadata">{recordsPage.rows.length} de {recordsPage.pageInfo.totalCount} {recordsPage.pageInfo.totalCount === 1 ? 'registro' : 'registros'}{#if recordsPage.loading} · atualizando{/if}</span>
           {#if recordsPage.pageInfo.hasMore}<Button variant="outline" size="sm" disabled={recordsPage.loading} onclick={() => entityBindingContext?.loadRecords(recordsElementId, recordsPage.criteria, recordsPage.pageInfo.nextCursor)}><span class="material-symbols-outlined" aria-hidden="true">{recordsPage.loading ? 'progress_activity' : 'expand_more'}</span>Carregar próxima página</Button>{/if}
         </footer>
-      {:else}
+      {:else if !recordsPage.sources.some(source => source.calculationState && source.calculationState !== 'current')}
         <p class="supporting-text">{props.emptyMessage ?? 'Nenhum registro encontrado.'}</p>
       {/if}
     {:else}

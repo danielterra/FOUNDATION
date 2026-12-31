@@ -21,6 +21,7 @@ pub(super) fn get_individual_data(
     let t0 = std::time::Instant::now();
     let (group_class, group_individual, group_literal) = groups;
     let n_props = individual.properties.len();
+    let mut field_states = HashMap::<String, String>::new();
     let n_backlinks = individual.backlinks.len();
     let n_types = individual.types.len();
     crate::commands::logging::log_backend("debug", &format!("[INSPECTOR] {individual_id}: Individual (props={n_props} backlinks={n_backlinks} types={n_types})"));
@@ -463,8 +464,10 @@ pub(super) fn get_individual_data(
             is_calculated,
             is_query_property: is_query_prop,
             formula_error,
-            calculation_state: (is_calculated && !is_query_prop).then(|| {
-                crate::commands::formula_worker::calculation_state(conn, individual_id, property_iri)
+            calculation_state: is_calculated.then(|| {
+                field_states.entry(property_iri.to_owned()).or_insert_with(||
+                    crate::commands::formula_worker::calculation_state(conn, individual_id, property_iri)
+                ).clone()
             }),
             is_empty: false,
             range_class_iri,
@@ -575,7 +578,7 @@ pub(super) fn get_individual_data(
                         };
 
                     let ai_behavior_rules = prop.ai_behavior_rules.clone();
-                    let calculation_state = if prop.formula.is_some() || prop.aggregation.is_some()
+                    let calculation_state = if prop.formula.is_some() || prop.aggregation.is_some() || prop.query_config.is_some()
                     {
                         Some(crate::commands::formula_worker::calculation_state(
                             conn, individual_id, prop_iri,
@@ -583,11 +586,9 @@ pub(super) fn get_individual_data(
                     } else {
                         None
                     };
-                    let is_empty = if prop.formula.is_some() || prop.aggregation.is_some() {
-                        calculation_state.as_deref() != Some("awaiting_input")
-                    } else {
-                        prop.query_config.is_none()
-                    };
+                    // @bug foundation:Bug_1798651806892
+                    // An absent edge is never a reference, even when a query is configured.
+                    let is_empty = true;
 
                     properties.push(PropertyValue {
                         default_value: None,

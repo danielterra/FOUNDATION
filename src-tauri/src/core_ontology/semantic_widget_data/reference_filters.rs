@@ -124,6 +124,7 @@ fn filter_projection(
     let mut rows = keys
         .iter()
         .map(|(id, _)| EntityRecordRow {
+            calculation_states: Default::default(),
             entity_iri: id.clone(),
             source_alias: source.alias.clone(),
             values: BTreeMap::new(),

@@ -118,6 +118,8 @@ pub struct EntityRecordsPage {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EntityRecordsSourceInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calculation_state: Option<String>,
     pub alias: String,
     pub property_iri: String,
     pub source_class_iri: Option<String>,
@@ -126,6 +128,8 @@ pub struct EntityRecordsSourceInfo {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EntityRecordRow {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub calculation_states: BTreeMap<String, String>,
     pub entity_iri: String,
     pub source_alias: String,
     pub values: BTreeMap<String, Vec<SnapshotPropertyValue>>,
@@ -267,6 +271,7 @@ pub fn get_entity_records_page(
                 );
             }
             rows.push(EntityRecordRow {
+                calculation_states: BTreeMap::new(),
                 entity_iri: entity_iri.clone(),
                 source_alias: source.alias.clone(),
                 values,
@@ -301,6 +306,7 @@ pub fn get_entity_records_page(
             entity_iri: request.entity_iri.clone(),
             snapshot_tx,
             sources: vec![EntityRecordsSourceInfo {
+                calculation_state: None,
                 alias: source.alias.clone(),
                 property_iri: source.property_iri.clone(),
                 source_class_iri: Some(class_iri.to_string()),
@@ -327,6 +333,7 @@ pub fn get_entity_records_page(
         .into_iter()
         .next();
         source_info.push(EntityRecordsSourceInfo {
+            calculation_state: None,
             alias: source.alias.clone(),
             property_iri: source.property_iri.clone(),
             source_class_iri,
@@ -370,6 +377,7 @@ pub fn get_entity_records_page(
                 );
             }
             let row = EntityRecordRow {
+                calculation_states: BTreeMap::new(),
                 entity_iri,
                 source_alias: source.alias.clone(),
                 values,
@@ -1277,6 +1285,8 @@ pub struct EntityPropertySnapshot {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotPropertyPage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calculation_state: Option<String>,
     pub entity_iri: String,
     pub property_iri: String,
     pub property_label: String,
@@ -1503,6 +1513,7 @@ pub fn get_property_page_with_projection(
         })
         .collect::<Result<Vec<_>, String>>()?;
     Ok(SnapshotPropertyPage {
+        calculation_state: None,
         entity_iri: entity_iri.to_string(),
         property_iri: property_iri.to_string(),
         property_label,
@@ -1633,7 +1644,7 @@ mod tests {
         }
         store::assert_triples(&mut conn, &facts, "fixture").unwrap();
         let tx = owl::current_snapshot_tx(&conn).unwrap();
-        let mut rows = vec![EntityRecordRow { entity_iri: "test:message".into(), source_alias: "messages".into(),
+        let mut rows = vec![EntityRecordRow { calculation_states: BTreeMap::new(), entity_iri: "test:message".into(), source_alias: "messages".into(),
             values: BTreeMap::new(), related_records: BTreeMap::new(), related_record_entity_iris: BTreeMap::new() }];
         let source = EntityRecordsSource { source: "entity".into(), alias: "messages".into(),
             property_iri: "foundation:partOfConversation".into(), direction: Some("incoming".into()),
@@ -1665,7 +1676,7 @@ mod tests {
         }
         store::assert_triples(&mut conn, &facts, "fixture").unwrap();
         let tx = owl::current_snapshot_tx(&conn).unwrap();
-        let mut rows = vec![EntityRecordRow { entity_iri: "test:message".into(), source_alias: "messages".into(),
+        let mut rows = vec![EntityRecordRow { calculation_states: BTreeMap::new(), entity_iri: "test:message".into(), source_alias: "messages".into(),
             values: BTreeMap::new(), related_records: BTreeMap::new(), related_record_entity_iris: BTreeMap::new() }];
         let source = EntityRecordsSource { source: "entity".into(), alias: "messages".into(),
             property_iri: "foundation:partOfConversation".into(), direction: Some("incoming".into()),

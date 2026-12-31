@@ -1,4 +1,5 @@
 <script>
+  import CalculationStatus from '#lib/components/CalculationStatus.svelte';
   import NumberFlow from '@number-flow/svelte';
 
   let { detailGroup } = $props();
@@ -27,7 +28,7 @@
 <div class="big-number-card">
   <div class="card-label">{detailGroup.propertyLabel}</div>
   <div class="card-value-row">
-    {#if numericValue !== null && !val?.formulaError}
+    {#if numericValue !== null}
       {#if isCurrency}
         <NumberFlow
           class="big-number"
@@ -42,14 +43,11 @@
           <span class="card-unit">{val.unitLabel}</span>
         {/if}
       {/if}
-    {:else if val?.formulaError}
-      <span class="card-error-value">
-        <span class="material-symbols-outlined card-error-icon">warning</span>
-      </span>
     {:else}
       <span class="card-empty">—</span>
     {/if}
   </div>
+  <CalculationStatus state={detailGroup.calculationState} hasValue={numericValue !== null} />
   {#if val?.formulaError}
     <div class="card-error" title={val.formulaError}>
       {val.formulaError}
@@ -108,16 +106,6 @@
     color: var(--color-neutral);
     opacity: 0.3;
     line-height: 1;
-  }
-
-  .card-error-value {
-    display: flex;
-    align-items: center;
-  }
-
-  .card-error-icon {
-    font-size: 22px;
-    color: var(--color-error, #ef4444);
   }
 
   .card-error {

@@ -57,9 +57,10 @@ pub enum WorkerCommand {
 
 mod temporal;
 mod recovery;
+pub(crate) mod display;
 
 pub(super) fn calculation_state(conn: &Connection, owner: &str, property: &str) -> String {
-    recovery::observed_state(conn, owner, property).unwrap_or("pending").into()
+    display::stored_state(conn, owner, property).unwrap_or("unknown").into()
 }
 
 type FormulaJobKey = (String, Option<String>, u64);
@@ -136,6 +137,7 @@ struct JobSubscribers {
 }
 
 pub struct FormulaWorker {
+    display: display::Display,
     pub sender: mpsc::Sender<WorkerCommand>,
     pending_commands: Mutex<VecDeque<WorkerCommand>>,
     recovery_requested: AtomicBool,
@@ -306,6 +308,7 @@ impl FormulaWorker {
         app: tauri::AppHandle<R>,
         executor: crate::owl::DbExecutor,
     ) -> Self {
+        let ui = app.clone();
         let (tx, mut rx) = mpsc::channel::<WorkerCommand>(FORMULA_WORKER_CHANNEL_CAPACITY);
 
         // One background consumer and at most one coalesced follow-up pass.
@@ -448,11 +451,17 @@ impl FormulaWorker {
         });
         tauri::async_runtime::spawn(supervise_worker(supervisor_app, worker_task));
 
-        Self::new(tx)
+        let mut worker = Self::new(tx);
+        worker.display.notify = Some(Box::new(move |owner, property| {
+            // Invalidate the visible field, never publish a value from a job.
+            let _ = ui.emit("calculated-field-changed", (owner, property));
+        }));
+        worker
     }
 
     fn new(sender: mpsc::Sender<WorkerCommand>) -> Self {
         FormulaWorker {
+            display: display::Display::default(),
             sender,
             pending_commands: Mutex::new(VecDeque::new()),
             recovery_requested: AtomicBool::new(false),
@@ -501,6 +510,9 @@ impl FormulaWorker {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&(instance.clone(), key.0.clone()));
+        }
+        if let Some(owner) = key.1.as_deref() {
+            self.display.changed(owner, &key.0);
         }
         subscribers
     }
@@ -631,6 +643,10 @@ impl FormulaWorker {
                     return Err("formula worker channel is closed".to_string());
                 }
             },
+        }
+        drop(scheduled);
+        if let Some(owner) = key.1.as_deref() {
+            self.display.changed(owner, &key.0);
         }
         Ok(())
     }
@@ -1964,6 +1980,7 @@ async fn process_job<R: Runtime>(
         }
         let instance = instance_iri.clone();
         let property = job.property_iri.clone();
+        let activity = worker.observe_job(instance_iri, &property, true);
         if count_source.is_some() || temporal_source.is_some() {
             let (subject, field) = (instance.clone(), property.clone());
             let ready = executor.read(move |conn| {
@@ -2010,17 +2027,13 @@ async fn process_job<R: Runtime>(
                 continue;
             }
         }
+        worker.formula_errors.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(instance_iri.clone(), job.property_iri.clone()));
+        drop(activity);
         let dependents = executor
             .read(move |conn| Ok(collect_instance_recalc_job_intents(conn, &instance, &property, None)))
             .await
             .map_err(MaterializationTerminal::Failed)?;
-        if let Some(worker) = app.try_state::<FormulaWorker>() {
-            worker
-                .formula_errors
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&(instance_iri.clone(), job.property_iri.clone()));
-        }
         let mut dependents = if job.instance_iri.is_none() {
             coalesce_class_wide_dependents(dependents, &mut class_wide_dependents_seen)
         } else {
@@ -2158,6 +2171,16 @@ fn formula_dependency_keys(
     property: &str,
     verified_at: Option<i64>,
 ) -> Result<Option<Vec<(Option<String>, String)>>, String> {
+    dependency_keys(conn, instance, property, verified_at, true)
+}
+
+fn dependency_keys(
+    conn: &Connection,
+    instance: &str,
+    property: &str,
+    verified_at: Option<i64>,
+    allow_evaluation: bool,
+) -> Result<Option<Vec<(Option<String>, String)>>, String> {
     use crate::owl::get_literal_property;
     let mut dependencies = HashSet::new();
     let mut pending = vec![property.to_owned()];
@@ -2193,7 +2216,7 @@ fn formula_dependency_keys(
                 let marker = crate::core_ontology::materialization::formula_materialization_iri(
                     instance, &call.source_prop,
                 );
-                match query_input(conn, instance, &call.source_prop, &marker, &definition, verified_at)? {
+                match query_input(conn, instance, &call.source_prop, &marker, &definition, verified_at, allow_evaluation)? {
                     QueryInput::Pending => return Ok(None),
                     QueryInput::Inverse => {}
                     QueryInput::Direct(write_guards) => {

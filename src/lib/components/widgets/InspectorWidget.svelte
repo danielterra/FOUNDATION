@@ -1,7 +1,9 @@
 <script>
   import SemanticInspectorAction from './inspector/SemanticInspectorAction.svelte';
   import InspectorConfirmation from './inspector/InspectorConfirmation.svelte';
-  import { onDestroy, untrack } from 'svelte';
+  import { listen as listenToFields } from '@tauri-apps/api/event';
+  import { observeCalculations } from '#lib/calculationDisplay.js';
+  import { onDestroy, onMount, untrack } from 'svelte';
 
   import { invoke } from '@tauri-apps/api/core';
   import { convertFileSrc } from '@tauri-apps/api/core';
@@ -196,7 +198,7 @@
 
     try {
       const t0 = performance.now();
-      const resultStr = await invoke('inspector__get_entity', { entityId: requestedEntityId });
+      const resultStr = await invoke('inspector__get_entity', { entityId: requestedEntityId, refresh: Boolean(entityData) });
       if (!isCurrent()) return;
       const t1 = performance.now();
       entityData = JSON.parse(resultStr);
@@ -930,6 +932,14 @@
     entitySub.destroy();
     if (deleteCloseTimer !== null) clearTimeout(deleteCloseTimer);
   }
+
+  onMount(() => observeCalculations(
+    listenToFields,
+    (owner, property) => owner === entityId && (!entityData ||
+      entityData.properties?.some(p => p.property === property && p.isCalculated)),
+    () => { entityLoadGeneration += 1; },
+    () => { void loadEntity(); },
+  ));
 
   onDestroy(cleanupInspector);
 </script>

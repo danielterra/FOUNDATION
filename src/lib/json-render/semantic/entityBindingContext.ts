@@ -10,6 +10,7 @@ export type BoundPropertyItem = {
 };
 
 export type BoundPropertyProjectionPage = {
+  calculationState?: string;
   entityIri: string;
   propertyIri: string;
   propertyLabel: string;
@@ -22,6 +23,7 @@ export type BoundPropertyProjectionPage = {
 };
 
 export type BoundPropertyState = {
+  calculationState?: string;
   propertyIri: string;
   propertyLabel: string;
   entityIri?: string;
@@ -51,8 +53,9 @@ export type SemanticRecordsCriteria = {
   timeRange?: { columnId: string; start: string; end: string };
 };
 
-export type SemanticRecordsSource = { alias: string; label?: string; classIri?: string };
+export type SemanticRecordsSource = { alias: string; calculationState?: string; label?: string; classIri?: string };
 export type SemanticRecordsRow = {
+  calculationStates?: Record<string, string>;
   entityIri: string;
   sourceAlias: string;
   values: Record<string, BoundPropertyItem[]>;
@@ -60,6 +63,7 @@ export type SemanticRecordsRow = {
   relatedRecordEntityIris?: Record<string, string>;
 };
 export type SemanticRecordsPageState = {
+  restoreCount?: number;
   rows: SemanticRecordsRow[];
   sources: SemanticRecordsSource[];
   pageInfo: { returnedCount: number; totalCount: number; hasMore: boolean; nextCursor?: string };

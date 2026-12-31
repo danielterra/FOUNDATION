@@ -8,6 +8,7 @@
   import PropertyDefaultField from './PropertyDefaultField.svelte';
   import { canEditDefault, defaultInput, defaultLabel, defaultLiteral, defaultRange } from './propertyDefault.js';
   import PropertyEditForm from './PropertyEditForm.svelte';
+  import CalculationStatus from '#lib/components/CalculationStatus.svelte';
   import PropertyValuesGroup from './PropertyValuesGroup.svelte';
   import ReferenceSelect from './ReferenceSelect.svelte';
   import ReferenceSingleSelect from './ReferenceSingleSelect.svelte';
@@ -764,6 +765,9 @@
             Calculado
           </span>
         {/if}
+        {#if !isClass && detailGroup.isCalculated && detailGroup.values.length > 0}
+          <CalculationStatus state={detailGroup.calculationState} hasValue />
+        {/if}
         {#if (detailGroup.values.length + extraValues.length) > 1}
           <span class="detail-count">{detailGroup.values.length + extraValues.length}{#if detailGroup.groupTotal && (detailGroup.values.length + extraValues.length) < detailGroup.groupTotal}/{detailGroup.groupTotal}{/if}</span>
         {/if}
@@ -1098,6 +1102,8 @@
         oncancel={cancelRefEdit}
       />
     {/if}
+  {:else if detailGroup.isCalculated && detailGroup.calculationState && !detailGroup.values.length && !isClass}
+    <CalculationStatus state={detailGroup.calculationState} hasValue={false} showDash />
   {:else if detailGroup.isEmpty && editingKey !== editKey(detailGroup.property, 0)}
     <div class="empty-value">—</div>
   {:else if !editMode && detailGroup.isEmpty && editingKey === editKey(detailGroup.property, 0)}

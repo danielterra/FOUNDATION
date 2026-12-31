@@ -37,6 +37,14 @@
     const column = columns.find(c => c.id === id);
     return column ? cell(row, column) : '';
   }
+  // Presentation only. Never use the status label as the Kanban group key.
+  import { calculationLabel } from '#lib/calculationDisplay.js';
+  function displayValue(row: SemanticRecordsRow, id?: string, fallback = '') {
+    const present = hasValue(row, id);
+    const status = calculationLabel(id && row.calculationStates?.[id], present);
+    if (!present) return status || fallback || value(row, id);
+    return value(row, id) + (status ? ' · ' + status : '');
+  }
   const requestedAvatars = new Set<string>();
   const requestedAssets = new Set<string>();
   function image(row: SemanticRecordsRow) {
@@ -135,7 +143,7 @@
         <span class="tick-label">{tickLabel(tick)}</span><span class="tick-mark" aria-hidden="true"></span>
         <div class="tick-records">
           {#each recordsAt(tick, nextTick(index)) as row (`${row.sourceAlias}:${row.entityIri}`)}
-            <button class="record-card" onclick={() => open(row)}>{value(row, presentation.titleColumn)}{#if hasValue(row, presentation.previewColumn)}<span class="record-preview">{value(row, presentation.previewColumn)}</span>{/if}</button>
+            <button class="record-card" onclick={() => open(row)}>{displayValue(row, presentation.titleColumn)}{#if hasValue(row, presentation.previewColumn) || (presentation.previewColumn && row.calculationStates?.[presentation.previewColumn])}<span class="record-preview">{displayValue(row, presentation.previewColumn)}</span>{/if}</button>
           {/each}
         </div>
       </div>
@@ -146,7 +154,7 @@
     {#each groupNames() as group}
       <section class="record-group"><h3>{group}</h3>
         {#each rows.filter(row => value(row, presentation.groupColumn) === group) as row (`${row.sourceAlias}:${row.entityIri}`)}
-          <button class="record-card" onclick={() => open(row)}>{value(row, presentation.titleColumn)}{#if hasValue(row, presentation.previewColumn)}<span class="record-preview">{value(row, presentation.previewColumn)}</span>{/if}</button>
+          <button class="record-card" onclick={() => open(row)}>{displayValue(row, presentation.titleColumn)}{#if hasValue(row, presentation.previewColumn) || (presentation.previewColumn && row.calculationStates?.[presentation.previewColumn])}<span class="record-preview">{displayValue(row, presentation.previewColumn)}</span>{/if}</button>
         {/each}
       </section>
     {/each}
@@ -157,16 +165,16 @@
       {@const scope = messageScopeKey ? row.values[messageScopeKey]?.[0]?.value : undefined}
       {@const publication = transcriptionIsStatus(messageTypeKey ? row.values[messageTypeKey]?.[0]?.value : undefined, scope)}
       {@const scopeLabel = transcriptionScopeLabel(scope)}
-      <button class="record-card" class:list-row={mode === 'list'} aria-label={scopeLabel ? `Abrir ${scopeLabel}: ${value(row, presentation.titleColumn)}` : undefined} onclick={() => open(row)}>
+      <button class="record-card" class:list-row={mode === 'list'} aria-label={scopeLabel ? `Abrir ${scopeLabel}: ${displayValue(row, presentation.titleColumn)}` : undefined} onclick={() => open(row)}>
         {#if publication}
           <span class="material-symbols-outlined publication-icon" aria-hidden="true">amp_stories</span>
         {:else if presentation.imageColumn}
           {@const src = image(row)}
           {#if src}<img class:thumbnail={mode === 'gallery'} {src} alt="" />{:else}<span class="image-placeholder" aria-hidden="true">{mode === 'gallery' ? '▧' : initials(row) || '·'}</span>{/if}
         {/if}
-        <span class="record-text"><strong>{hasValue(row, presentation.titleColumn) ? value(row, presentation.titleColumn) : 'Registro sem nome'}</strong>
+        <span class="record-text"><strong>{displayValue(row, presentation.titleColumn, 'Registro sem nome')}</strong>
           {#if publication}<span class="publication-label">Status do WhatsApp</span>{/if}
-          {#if hasValue(row, presentation.previewColumn)}<span class="record-preview">{value(row, presentation.previewColumn)}</span>{/if}
+          {#if hasValue(row, presentation.previewColumn) || (presentation.previewColumn && row.calculationStates?.[presentation.previewColumn])}<span class="record-preview">{displayValue(row, presentation.previewColumn)}</span>{/if}
         </span>
         {#if relativeTime(row)}<span class="record-time semantic-metadata">{relativeTime(row)}</span>{/if}
       </button>

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { listen as listenToFields } from '@tauri-apps/api/event';
+  import { observeCalculations } from '#lib/calculationDisplay.js';
   import { onDestroy, onMount, setContext, tick } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { createEntitySubscription } from '#lib/realtime/subscriptions';
@@ -40,7 +42,7 @@ import { semanticWidthLimit, addWhatsAppDeliveryProjection, buildRuntimeSemantic
   type EntityData = { id: string; label?: string; snapshotTx?: number; properties?: PropertyValue[] };
   type PropertyCursor = { entityIri: string; predicate: string; snapshotTx: number; valueKey: string; valueTx: number; datatype?: string | null; language?: string | null; objectType: string } | null;
   type SnapshotItem = { valueType: string; value: string; datatype?: string | null; language?: string | null; entityKind?: 'class' | 'individual' | null; label?: string | null; icon?: string | null; status?: BoundPropertyItem['valueStatus']; projectedProperties?: SnapshotPage[] | null };
-  type SnapshotPage = { entityIri: string; propertyIri: string; propertyLabel: string; unitIri?: string | null; unitLabel?: string | null; items: SnapshotItem[]; hasMore: boolean; nextCursor?: PropertyCursor; snapshotTx?: number };
+  type SnapshotPage = { calculationState?: string; entityIri: string; propertyIri: string; propertyLabel: string; unitIri?: string | null; unitLabel?: string | null; items: SnapshotItem[]; hasMore: boolean; nextCursor?: PropertyCursor; snapshotTx?: number };
   type SnapshotResult = { entityIri: string; snapshotTx: number; properties: SnapshotPage[] };
   type PropertyBinding = { source: 'entity'; propertyIri: string; projections?: Record<string, string> };
   type Element = { type?: string; props?: Record<string, unknown>; bindings?: Record<string, PropertyBinding>; [key: string]: unknown };
@@ -83,8 +85,8 @@ import { semanticWidthLimit, addWhatsAppDeliveryProjection, buildRuntimeSemantic
   type RecordsPageResponse = {
     entityIri: string;
     snapshotTx: number;
-    sources: Array<{ alias: string; sourceClassIri?: string }>;
-    rows: Array<{ entityIri: string; sourceAlias: string; values: Record<string, SnapshotItem[]>; relatedRecords?: Record<string, Record<string, SnapshotItem[]>>; relatedRecordEntityIris?: Record<string, string> }>;
+    sources: Array<{ alias: string; sourceClassIri?: string; calculationState?: string }>;
+    rows: Array<{ calculationStates?: Record<string, string>; entityIri: string; sourceAlias: string; values: Record<string, SnapshotItem[]>; relatedRecords?: Record<string, Record<string, SnapshotItem[]>>; relatedRecordEntityIris?: Record<string, string> }>;
     pageInfo: { returnedCount: number; totalCount: number; hasMore: boolean; nextCursor?: string };
   };
 
@@ -347,6 +349,7 @@ import { semanticWidthLimit, addWhatsAppDeliveryProjection, buildRuntimeSemantic
   function normalizeSnapshotPage(page: SnapshotPage): BoundPropertyState {
     return {
       propertyIri: page.propertyIri,
+      calculationState: page.calculationState,
       propertyLabel: propertyDisplayLabel(page.propertyIri, page.propertyLabel || propertyLabelByIri[page.propertyIri]),
       entityIri: page.entityIri,
       unitIri: page.unitIri,
@@ -513,15 +516,17 @@ import { semanticWidthLimit, addWhatsAppDeliveryProjection, buildRuntimeSemantic
     return element?.props?.__ontologyRecordsBinding as RecordsBinding | undefined;
   }
 
-  async function loadRecordsPage(elementId: string, criteria: SemanticRecordsCriteria, cursor?: string) {
+  async function loadRecordsPage(elementId: string, criteria: SemanticRecordsCriteria, cursor?: string, restoreCount?: number) {
     if (!sourceEntityIri) return;
     const recordsBinding = recordsBindingFor(elementId);
     if (!recordsBinding) return;
     const generation = specLoadController.generation;
+    const requestRefresh = sourceRefreshGeneration;
     const requestGeneration = (recordsRequestGeneration[elementId] ?? 0) + 1;
     recordsRequestGeneration[elementId] = requestGeneration;
     const previousState = recordsStates[elementId];
     recordsStates[elementId] = {
+      restoreCount,
       rows: previousState?.rows ?? [],
       sources: previousState?.sources ?? recordsBinding.sources.map(({ alias, label }) => ({ alias, label })),
       pageInfo: previousState?.pageInfo ?? { returnedCount: 0, totalCount: 0, hasMore: false },
@@ -550,10 +555,11 @@ import { semanticWidthLimit, addWhatsAppDeliveryProjection, buildRuntimeSemantic
         },
       });
       const response = JSON.parse(raw) as RecordsPageResponse;
-      if (!specLoadController.isCurrent(generation) || recordsRequestGeneration[elementId] !== requestGeneration) return;
+      if (!isSemanticRequestCurrent(generation, specLoadController.generation, requestRefresh, sourceRefreshGeneration) || recordsRequestGeneration[elementId] !== requestGeneration) return;
       const rows: SemanticRecordsRow[] = response.rows.map((row) => ({
         entityIri: row.entityIri,
         sourceAlias: row.sourceAlias,
+        calculationStates: row.calculationStates,
         values: Object.fromEntries(columns.map(({ id }) => [id, normalizeSnapshotItems(row.values[id] ?? [])])),
         relatedRecords: Object.fromEntries(Object.entries(row.relatedRecords ?? {}).map(([alias, fields]) => [
           alias,
@@ -565,7 +571,11 @@ import { semanticWidthLimit, addWhatsAppDeliveryProjection, buildRuntimeSemantic
         rows: isTranscription
           ? mergeTranscriptionPage(cursor ? previousState?.rows ?? [] : [], rows, Boolean(cursor), initialWindow)
           : cursor ? [...(previousState?.rows ?? []), ...rows] : rows,
-        sources: recordsBinding.sources.map(({ alias, label }) => ({ alias, label, classIri: response.sources?.find((source) => source.alias === alias)?.sourceClassIri })),
+        restoreCount,
+        sources: recordsBinding.sources.map(({ alias, label }) => {
+          const source = response.sources?.find(item => item.alias === alias);
+          return { alias, label, classIri: source?.sourceClassIri, calculationState: source?.calculationState };
+        }),
         pageInfo: response.pageInfo,
         loading: false,
         error: '',
@@ -585,7 +595,7 @@ import { semanticWidthLimit, addWhatsAppDeliveryProjection, buildRuntimeSemantic
       }
       syncReferenceSubscriptions();
     } catch (error) {
-      if (!specLoadController.isCurrent(generation) || recordsRequestGeneration[elementId] !== requestGeneration) return;
+      if (!isSemanticRequestCurrent(generation, specLoadController.generation, requestRefresh, sourceRefreshGeneration) || recordsRequestGeneration[elementId] !== requestGeneration) return;
       recordsStates[elementId] = {
         ...recordsStates[elementId],
         loading: false,
@@ -704,16 +714,54 @@ import { semanticWidthLimit, addWhatsAppDeliveryProjection, buildRuntimeSemantic
       }
     };
     const recordElements = Object.entries(spec?.elements ?? {}).filter(([, element]) => element.type === 'Records' || element.type === 'Transcription');
-    const collectionLoads = recordElements.map(([elementId, element]) => {
+    const collectionLoads = recordElements.map(async ([elementId, element]) => {
       const criteria = recordsStates[elementId]?.criteria ?? {
         filters: [],
         sort: (element.props?.defaultSort as SemanticRecordsCriteria['sort']) ?? { columnId: '', direction: 'desc' },
       };
-      return loadRecordsPage(elementId, criteria);
+      // A second invalidation can interrupt the first restoration mid-page.
+      const previous = recordsStates[elementId];
+      const visible = Math.max(previous?.restoreCount ?? 0, previous?.rows.length ?? 0);
+      let cursor: string | undefined;
+      let count = 0;
+      // Preserve the visible window, never reuse a cursor from an earlier revision.
+      while (isSemanticRequestCurrent(generation, specLoadController.generation, refreshGeneration, sourceRefreshGeneration)) {
+        const next = (recordsRequestGeneration[elementId] ?? 0) + 1;
+        await loadRecordsPage(elementId, criteria, cursor, visible);
+        const page = recordsStates[elementId];
+        if (recordsRequestGeneration[elementId] !== next || !page || page.error ||
+            !isSemanticRequestCurrent(generation, specLoadController.generation, refreshGeneration, sourceRefreshGeneration)) return;
+        if (page.rows.length >= visible || page.rows.length <= count || !page.pageInfo.hasMore ||
+            !page.pageInfo.nextCursor || cursor === page.pageInfo.nextCursor) {
+          page.restoreCount = undefined;
+          break;
+        }
+        count = page.rows.length;
+        cursor = page.pageInfo.nextCursor;
+      }
     });
     await Promise.all(propertyLoads);
     await Promise.all([...propertyIris.map(restorePages), ...collectionLoads]);
   }
+
+  function showsField(owner: string, property: string) {
+    if (owner === sourceEntityIri && bindingStates[property]) return true;
+    if (owner !== sourceEntityIri && !referencedEntityIris.has(owner)) return false;
+    if (Object.values(bindingStates).some(page => page.items.some(item =>
+      item.projectedProperties?.some(p => p.entityIri === owner && p.propertyIri === property)))) return true;
+    return Object.entries(recordsStates).some(([elementId, page]) =>
+      recordsBindingFor(elementId)?.sources.some(source =>
+        (owner === sourceEntityIri && source.direction !== 'incoming' && source.propertyIri === property) ||
+        (Object.values(source.fields).includes(property) &&
+          page.rows.some(row => row.entityIri === owner && row.sourceAlias === source.alias))));
+  }
+
+  onMount(() => observeCalculations(
+    listenToFields,
+    showsField,
+    () => { sourceRefreshGeneration += 1; },
+    () => { void refreshSourceSnapshotAt(undefined, true); },
+  ));
 
   const refreshCoalescedEventSnapshot = createCoalescedSnapshotRefresh((eventTx) => refreshSourceSnapshotAt(eventTx));
 
@@ -721,7 +769,7 @@ import { semanticWidthLimit, addWhatsAppDeliveryProjection, buildRuntimeSemantic
     return eventTx == null ? refreshSourceSnapshotAt() : refreshCoalescedEventSnapshot(eventTx);
   }
 
-  async function refreshSourceSnapshotAt(eventTx?: number) {
+  async function refreshSourceSnapshotAt(eventTx?: number, calculationOnly = false) {
     if (!sourceEntityIri) return;
     const snapshot = resolveSemanticRefreshSnapshot(sourceSnapshotTx, eventTx);
     if (snapshot.kind === 'ignore') return;
@@ -730,6 +778,13 @@ import { semanticWidthLimit, addWhatsAppDeliveryProjection, buildRuntimeSemantic
     try {
       if (snapshot.kind === 'event') {
         sourceSnapshotTx = snapshot.snapshotTx;
+      } else if (calculationOnly) {
+        // The renderer needs the latest revision, not an Inspector access or a new calculation.
+        const raw = await invoke<string>('widget_inspector__get_entity_property_snapshot', {
+          entityIri: sourceEntityIri, propertyIris: [],
+        });
+        if (!isSemanticRequestCurrent(generation, specLoadController.generation, refreshGeneration, sourceRefreshGeneration)) return;
+        sourceSnapshotTx = (JSON.parse(raw) as SnapshotResult).snapshotTx;
       } else {
         const raw = await invoke<string>('inspector__get_entity', { entityId: sourceEntityIri });
         if (generation !== specLoadController.generation || refreshGeneration !== sourceRefreshGeneration) return;

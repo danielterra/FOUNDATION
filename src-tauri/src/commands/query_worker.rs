@@ -818,7 +818,16 @@ async fn process_entity_update(
 
     let formula_worker = app.try_state::<crate::commands::formula_worker::FormulaWorker>();
 
-    for (owner_iri, property_iri, config) in jobs {
+    // The update's source may not be the query's owner. Track only
+    // resolved pairs. Dropping the iterator also releases skipped jobs.
+    let jobs = jobs.into_iter().map(|(owner, property, config)| {
+        let activity = formula_worker.as_ref().map(|w| w.observe_job(&owner, &property, false));
+        (owner, property, config, activity)
+    }).collect::<Vec<_>>();
+    for (owner_iri, property_iri, config, activity) in jobs {
+        if let Some(ref field) = activity {
+            field.running();
+        }
         for correlation in correlations {
             emit_progress(
                 app,
@@ -859,6 +868,9 @@ async fn process_entity_update(
                         error
                     ),
                 );
+                if let Some(field) = activity {
+                    field.failed();
+                }
                 return Err(format!(
                     "query evaluation failed for {} / {}: {}",
                     owner_iri, property_iri, error
@@ -902,6 +914,9 @@ async fn process_entity_update(
                         error
                     ),
                 );
+                if let Some(field) = activity {
+                    field.failed();
+                }
                 return Err(format!(
                     "query result write failed for {} / {}: {}",
                     owner_iri, property_iri, error
@@ -920,6 +935,7 @@ async fn process_entity_update(
             ),
         );
 
+        drop(activity);
         if changed {
             if let Some(ref worker) = formula_worker {
                 let formula_queue_started = Instant::now();
@@ -1226,7 +1242,7 @@ fn collect_affected_jobs(
 // Empty references can mean that the query has never run. Only its own
 // guarded observation, for this owner and definition, can prove an empty set.
 // @ac foundation:AcceptanceCriterion_1798653908981
-fn confirmed_empty(
+pub(super) fn confirmed_empty(
     conn: &crate::owl::Connection,
     owner: &str,
     property: &str,
@@ -1252,6 +1268,107 @@ fn confirmed_empty(
         ])?)
 }
 
+// @bug foundation:Bug_1798651806892
+// Only inspect change keys and membership metadata. Never run the projection
+// during a view read. Unknown coverage cannot certify a current result.
+pub(super) fn query_view_state(
+    conn: &crate::owl::Connection,
+    owner: &str,
+    property: &str,
+    config: &query_property::QueryConfig,
+) -> Result<&'static str, String> {
+    use crate::core_ontology::materialization::formula_materialization_iri;
+    let marker = formula_materialization_iri(owner, property);
+    let links = crate::owl::query_by_entity_predicate(conn, owner, property).map_err(|e| e.to_string())?;
+    let empty = links.triples.is_empty();
+    if empty && !confirmed_empty(conn, owner, property, &marker)? {
+        return Ok("pending");
+    }
+    let proof = crate::owl::query_by_entity_predicate(conn, &marker, "foundation:sourceSnapshotTx")
+        .map_err(|e| e.to_string())?.triples.into_iter().map(|t| t.tx).max().unwrap_or(0);
+    let through = links.triples.iter().map(|t| t.tx).max().unwrap_or(0).max(proof);
+    if foundation_core::owl::materialization::dependencies_changed_since(conn, through, &[
+        (Some(property.to_owned()), "foundation:queryConfig".into()),
+        (Some(property.to_owned()), "rdfs:domain".into()),
+        (Some(owner.to_owned()), "rdf:type".into()),
+    ])? {
+        return Ok("pending");
+    }
+    use foundation_core::owl::materialization::dependencies_changed_since;
+    let result = if empty { "empty" } else { "current" };
+    let snapshot = crate::owl::current_snapshot_tx(conn)?;
+    if through == snapshot {
+        return Ok(result);
+    }
+    let direct = config.filters.iter().find(|f| {
+        f.operator == "eq" && f.value.as_deref() == Some("{{self.iri}}")
+    });
+    let mut keys = HashSet::new();
+    add_query_inputs(&mut keys, config);
+    let members: HashSet<_> = links.triples.iter().filter_map(|link| link.object.as_iri()).collect();
+    // Check the owner's dynamic filter values and the previously linked
+    // targets, including removed types and reassigned relationships.
+    let mut dirty = Vec::new();
+    keys.insert("rdf:type".into());
+    for key in keys {
+        if dependencies_changed_since(conn, through, &[(None, key.clone())])? {
+            dirty.push(key);
+        }
+    }
+    if dirty.is_empty() { return Ok(result); }
+    let changed = |id: &str| {
+        let deps = dirty.iter().map(|k| (Some(id.to_owned()), k.clone())).collect::<Vec<_>>();
+        dependencies_changed_since(conn, through, &deps)
+    };
+    if changed(owner)? { return Ok("pending"); }
+    for id in &members {
+        if changed(id)? { return Ok("pending"); }
+    }
+    if let Some(filter) = direct {
+        // The dispatcher uses the same exact owner filter. Other owners'
+        // changes cannot leave this owner waiting for a job it will never get.
+        let mut scoped = crate::owl::query_by_predicate_object(conn, &filter.property_iri, owner)
+            .map_err(|e| e.to_string())?.triples;
+        scoped.extend(crate::owl::query_by_predicate_literal_value(conn, &filter.property_iri, owner)
+            .map_err(|e| e.to_string())?.triples);
+        for link in scoped {
+            if !members.contains(link.subject.as_str()) && changed(&link.subject)?
+                && try_get_types(conn, &link.subject)?.contains(&config.target_class) {
+                return Ok("pending");
+            }
+        }
+        return Ok(result);
+    }
+    // Without an owner key, type assertions for other classes (including
+    // receipts) cannot invalidate this result. Inspect a bounded metadata
+    // page. If coverage is incomplete only the worker can renew the proof.
+    if dirty.iter().any(|p| p == "rdf:type") {
+        let page = crate::owl::get_all_backlinks_page(conn, &config.target_class, snapshot, None, 64)?;
+        if page.iter().any(|e| e.last_tx > through && e.predicate == "rdf:type") {
+            return Ok("pending");
+        }
+        if page.len() == 64 && page.last().is_some_and(|e| e.last_tx > through) {
+            return Ok("unknown");
+        }
+    }
+    dirty.retain(|p| p != "rdf:type");
+    if !dirty.is_empty() {
+        let page = crate::owl::replay_predicate_value_deltas(conn, &dirty, through, Some(snapshot), 64, 128)
+            .map_err(|e| e.to_string())?;
+        let subjects = page.transactions.iter().flat_map(|t| &t.changes)
+            .map(|change| change.subject.clone()).collect::<HashSet<_>>();
+        for chunk in subjects.into_iter().collect::<Vec<_>>().chunks(128) {
+            if crate::owl::get_predicates_for_subjects(conn, chunk, &["rdf:type"])
+                .map_err(|e| e.to_string())?.iter().any(|(_, _, value)|
+                    value.as_iri() == Some(config.target_class.as_str())) {
+                return Ok("pending");
+            }
+        }
+        if page.has_more { return Ok("unknown"); }
+    }
+    Ok(result)
+}
+
 pub(super) enum QueryInput {
     Pending,
     Direct(HashSet<String>),
@@ -1265,6 +1382,7 @@ pub(super) fn query_input(
     marker: &str,
     definition: &str,
     verified_at: Option<i64>,
+    allow_evaluation: bool,
 ) -> Result<QueryInput, String> {
     // The source in an inverse aggregation is not a query on this owner.
     let types = try_get_types(conn, owner)?;
@@ -1305,6 +1423,14 @@ pub(super) fn query_input(
         if !foundation_core::owl::materialization::dependencies_changed_since(conn, tx, &keys)? {
             return Ok(QueryInput::Direct(inputs));
         }
+    }
+    // The Inspector checks the same owner-scoped receipt as the query field.
+    // Only the writer needs predicate-wide race guards during its commit.
+    if !allow_evaluation {
+        return Ok(match query_view_state(conn, owner, property, &config)? {
+            "current" | "empty" => QueryInput::Direct(HashSet::new()),
+            _ => QueryInput::Pending,
+        });
     }
     let expected = query_property::evaluate_query(conn, owner, &config).map_err(|e| e.to_string())?;
     let actual = links.triples.iter().filter_map(|t| t.object.as_iri()).collect::<HashSet<_>>();
@@ -1380,11 +1506,15 @@ fn commit_query_result(
             }
             definition.tx > proof_tx
         } else { false };
-        if first_empty || redefined || (was_empty && !results.is_empty()) {
+        // An unchanged set can also finish a pending refresh. Renew its proof
+        // only after the worker verified it, never from an Inspector read.
+        let refresh_proof = !changed && !first_empty && !redefined &&
+            matches!(query_view_state(conn, owner, property, config), Ok("pending" | "unknown"));
+        if first_empty || redefined || (was_empty && !results.is_empty()) || refresh_proof {
             let state = if results.is_empty() { "query_empty" } else { "query_nonempty" };
             record_observation(conn, owner, property, snapshot, state)?;
         }
-        Ok(changed || first_empty || redefined)
+        Ok(changed || first_empty || redefined || refresh_proof)
     })
 }
 
@@ -1457,6 +1587,10 @@ mod tests {
                 value: definition.into(), datatype: Some("xsd:string".into()), language: None,
             }),
         ], "test").unwrap();
+        // @bug foundation:Bug_1798651806892
+        // @ac foundation:AcceptanceCriterion_1798651817669
+        let view = |conn: &Connection| crate::commands::formula_worker::calculation_state(conn, owner, property);
+        assert_eq!(view(&conn), "pending");
         conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
         let app = tauri::test::mock_app();
         let db = foundation_core::eavto::test_helpers::open_isolated_fixture_executor(&path).unwrap();
@@ -1469,15 +1603,28 @@ mod tests {
             conn, &marker, "foundation:materializationState",
         ).unwrap();
         assert_eq!(state(&reopened).as_deref(), Some("query_empty"));
+        let before_read = crate::owl::current_snapshot_tx(&reopened).unwrap();
+        assert_eq!(view(&reopened), "empty");
+        assert_eq!(view(&reopened), "empty");
+        assert_eq!(crate::owl::current_snapshot_tx(&reopened).unwrap(), before_read);
+        crate::owl::assert_raw_triples(&mut reopened, &[
+            Triple::new("test:unrelated", "rdf:type", Object::Iri("test:Other".into())),
+        ], "test").unwrap();
+        assert_eq!(view(&reopened), "empty");
         let old = crate::owl::current_snapshot_tx(&reopened).unwrap();
         crate::owl::assert_raw_triples(&mut reopened, &[
             Triple::new("test:target", "rdf:type", Object::Iri("test:Target".into())),
         ], "test").unwrap();
         let config = query_property::parse_query_config(definition).unwrap();
+        // The old receipt does not prove an empty result after a new target appeared.
+        let overtaken = crate::owl::current_snapshot_tx(&reopened).unwrap();
+        assert_eq!(view(&reopened), "pending");
+        assert_eq!(crate::owl::current_snapshot_tx(&reopened).unwrap(), overtaken);
         assert!(commit_query_result(&mut reopened, owner, property, &config, old, &[]).is_err());
         assert_eq!(state(&reopened).as_deref(), Some("query_empty"));
         assert!(commit_latest_query_result(&mut reopened, owner, property, &config, old, &[]).unwrap());
         assert_eq!(state(&reopened).as_deref(), Some("query_nonempty"));
+        assert_eq!(view(&reopened), "current");
         let members = crate::owl::get_all_iri_properties(&reopened, owner, property).unwrap();
         assert_eq!(members.len(), 1);
         assert!(members.iter().any(|id| id == "test:target"));
@@ -1487,6 +1634,78 @@ mod tests {
         process_entity_update(app.handle(), &db, owner, &mut cache, &mut predicates,
             false, &[], &["rdf:type".to_owned()], None).await.unwrap();
         assert_eq!(state(&reopened).as_deref(), Some("query_nonempty"));
+    }
+
+    // @ac foundation:AcceptanceCriterion_1798651817669
+    #[test]
+    fn query_view_ignores_unrelated_owners_and_large_unrelated_batches() {
+        let mut conn = foundation_core::eavto::test_helpers::setup_test_db();
+        let owner = "test:a";
+        let prop = "test:targets";
+        let text = r#"{"targetClass":"test:Target","filters":[{"propertyIri":"test:owner","operator":"eq","value":"{{self.iri}}"}]}"#;
+        let config = query_property::parse_query_config(text).unwrap();
+        let link = |s: &str,p: &str,o: &str| Triple::new(s,p,Object::Iri(o.into()));
+        let write = |conn: &mut Connection, facts: &[Triple]| crate::owl::assert_raw_triples(conn, facts,"isolated").unwrap();
+        write(&mut conn, &[
+            link(owner, "rdf:type", "test:Owner"),
+            link(prop, "rdfs:domain", "test:Owner"),
+            Triple::new(prop, "foundation:queryConfig", Object::Literal {
+                value: text.into(), datatype: Some("xsd:string".into()), language: None,
+            }),
+        ]);
+        let before = crate::owl::current_snapshot_tx(&conn).unwrap();
+        assert!(commit_query_result(&mut conn, owner, prop, &config, before, &[]).unwrap());
+        let view = |conn: &Connection| query_view_state(conn, owner, prop, &config).unwrap();
+        assert_eq!(view(&conn), "empty");
+        write(&mut conn, &[
+            link("test:new", "rdf:type", "test:Target"),
+            link("test:new", "test:owner", "test:b"),
+        ]);
+        assert_eq!(view(&conn), "empty");
+        for n in 0..33 {
+            write(&mut conn, &[link(&format!("test:u{n}"), "rdf:type", "test:Other")]);
+        }
+        write(&mut conn, &(0..65).map(|n| link(&format!("test:b{n}"),"rdf:type","test:Other")).collect::<Vec<_>>());
+        assert_eq!(view(&conn), "empty");
+        let after = crate::owl::current_snapshot_tx(&conn).unwrap();
+        assert!(!commit_query_result(&mut conn, owner, prop, &config, after, &[]).unwrap());
+        assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), after);
+        write(&mut conn, &[link("test:new", "test:owner", owner)]);
+        assert_eq!(view(&conn), "pending");
+        let revision = crate::owl::current_snapshot_tx(&conn).unwrap();
+        assert!(commit_query_result(&mut conn, owner, prop, &config, revision, &["test:new".into()]).unwrap());
+        assert_eq!(view(&conn), "current");
+        write(&mut conn, &[link("test:new", "test:owner", "test:b")]);
+        assert_eq!(view(&conn), "pending");
+    }
+
+    #[test]
+    fn query_refresh_renews_unchanged_empty_proof_and_wakes_consumers_once() {
+        let mut conn = foundation_core::eavto::test_helpers::setup_test_db();
+        let owner = "test:owner";
+        let prop = "test:empty";
+        let text = r#"{"targetClass":"test:Target","filters":[{"propertyIri":"test:ready","operator":"exists"}]}"#;
+        let config = query_property::parse_query_config(text).unwrap();
+        let link = |s: &str,p: &str,o: &str| Triple::new(s,p,Object::Iri(o.into()));
+        crate::owl::assert_raw_triples(&mut conn, &[
+            link(owner, "rdf:type", "test:Owner"),
+            link(prop, "rdfs:domain", "test:Owner"),
+            Triple::new(prop, "foundation:queryConfig", Object::Literal {
+                value: text.into(), datatype: Some("xsd:string".into()), language: None,
+            }),
+        ], "isolated").unwrap();
+        let commit = |db: &mut Connection| {
+            let tx = crate::owl::current_snapshot_tx(db).unwrap();
+            commit_query_result(db, owner, prop, &config, tx, &[]).unwrap()
+        };
+        assert!(commit(&mut conn));
+        crate::owl::assert_raw_triples(&mut conn, &[link("test:new", "rdf:type", "test:Target")], "isolated").unwrap();
+        assert_eq!(query_view_state(&conn, owner, prop, &config).unwrap(), "pending");
+        assert!(commit(&mut conn));
+        assert_eq!(query_view_state(&conn, owner, prop, &config).unwrap(), "empty");
+        let done = crate::owl::current_snapshot_tx(&conn).unwrap();
+        assert!(!commit(&mut conn));
+        assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), done);
     }
 
     #[test]

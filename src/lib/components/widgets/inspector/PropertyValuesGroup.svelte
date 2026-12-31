@@ -309,7 +309,7 @@
         class:markdown-value={val.datatype === 'foundation:markdown' && editingKey !== editKey(detailGroup.property, idx) && (val.value ?? '').length <= 50_000}
       >
         {#if (val.datatype ?? detailGroup.datatype) === 'xsd:boolean'}
-          {#if !val.formulaError && detailGroup.calculationState !== 'awaiting_input'}
+          {#if detailGroup.calculationState !== 'awaiting_input'}
             <BooleanSwitch
               label={detailGroup.values.length + extraValues.length > 1 ? `${fieldLabel}, valor ${idx + 1}` : fieldLabel}
               value={val.value}

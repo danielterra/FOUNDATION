@@ -39,6 +39,12 @@ pub(super) fn field_state(
     owner: &str,
     property: &str,
 ) -> Result<&'static str, String> {
+    scalar_state(conn, owner, property, true)
+}
+
+fn scalar_state(
+    conn: &Connection, owner: &str, property: &str, allow_evaluation: bool,
+) -> Result<&'static str, String> {
     let marker = formula_materialization_iri(owner, property);
     let facts = crate::owl::query_by_entity(conn, &marker).map_err(|e| e.to_string())?.triples;
     let fact = |predicate: &str| facts.iter()
@@ -56,7 +62,7 @@ pub(super) fn field_state(
     {
         return Ok("pending");
     }
-    let Some(dependencies) = formula_dependency_keys(conn, owner, property, Some(stamp.tx))? else {
+    let Some(dependencies) = dependency_keys(conn, owner, property, Some(stamp.tx), allow_evaluation)? else {
         return Ok("pending");
     };
     if dependencies_changed_since(conn, snapshot, &dependencies)? {
@@ -90,19 +96,25 @@ pub(super) fn checkpoint_matches(
 pub(super) fn observed_state(
     conn: &Connection, owner: &str, property: &str,
 ) -> Result<&'static str, String> {
+    inspect_state(conn, owner, property, true)
+}
+
+pub(super) fn inspect_state(
+    conn: &Connection, owner: &str, property: &str, allow_evaluation: bool,
+) -> Result<&'static str, String> {
     if resolve_calculated_kind(conn, property) == ComputedPropertyKind::Aggregation {
         let Some(expression) = literal(conn, property, "foundation:aggregation")? else {
             return Ok("pending");
         };
         let Ok(call) = crate::owl::aggregation::parse_aggregation_call(&expression) else {
-            return field_state(conn, owner, property);
+            return scalar_state(conn, owner, property, allow_evaluation);
         };
         if call.temporal.is_some() || call.func == crate::owl::aggregation::AggregationFunc::Count {
             let checkpoint = calculated_checkpoint_iri(owner, property);
             let Some(tx) = current_integer(conn, &checkpoint, "foundation:processedThroughTx") else {
                 return Ok("pending");
             };
-            let Some(dependencies) = formula_dependency_keys(conn, owner, property, Some(tx))? else {
+            let Some(dependencies) = dependency_keys(conn, owner, property, Some(tx), allow_evaluation)? else {
                 return Ok("pending");
             };
             if tx < 0 || tx > crate::owl::current_snapshot_tx(conn)?
@@ -116,7 +128,7 @@ pub(super) fn observed_state(
             return Ok("current");
         }
     }
-    field_state(conn, owner, property)
+    scalar_state(conn, owner, property, allow_evaluation)
 }
 
 // Core can read a stored calculated operand before evaluating its expression.

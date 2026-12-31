@@ -475,3 +475,73 @@ async fn count_crosses_page_limit_without_a_hierarchy_change() {
 async fn count_recovers_when_a_later_hierarchy_change_invalidates_the_first_page() {
     assert_count_progress(COUNT_REPLAY_MAX_TRANSACTIONS + 1, true).await;
 }
+
+// @story foundation:UserStory_1798720457230
+// @ac foundation:AcceptanceCriterion_1798720439209
+// @ac foundation:AcceptanceCriterion_1798720439317
+// @ac foundation:AcceptanceCriterion_1798720439401
+#[tokio::test]
+async fn display_reopens_without_work_and_preserves_the_last_committed_value() {
+    let p = "test:calc";
+    let (_dir, path, _) = fixture(2, &[(p, SUM)]);
+    let db = open(&path);
+    let mut conn = Connection::open(&path).unwrap();
+    let read = |owner| {
+        let conn = Connection::open(&path).unwrap();
+        crate::owl::with_read_snapshot(&conn, |conn, _| {
+            Ok((calculation_state(conn, owner, p), current_integer(conn, owner, p)))
+        }).unwrap()
+    };
+    assert_eq!(read(OWNER), ("pending".into(), None));
+    for owner in [OWNER, "test:i0001"] {
+        assert!(materialize_scalar(&db, owner, p, false, &|| Ok(())).await.unwrap());
+    }
+    let old = crate::owl::current_snapshot_tx(&conn).unwrap();
+    assert_eq!(read(OWNER), ("current".into(), Some(5)));
+    assert_raw_triples(&mut conn, &[Triple::new(OWNER, "test:a", Object::Integer(-3))], "test").unwrap();
+    let before_read = crate::owl::current_snapshot_tx(&conn).unwrap();
+    assert_eq!(read(OWNER), ("pending".into(), Some(5)));
+    assert_eq!(read("test:i0001"), ("current".into(), Some(5)));
+    assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), before_read);
+    assert!(materialize_scalar(&db, OWNER, p, false, &|| Ok(())).await.unwrap());
+    assert_eq!(read(OWNER), ("current".into(), Some(0)));
+    assert_eq!(display::at_snapshot(&conn, OWNER, p, old).unwrap(), "pending");
+    let tx = crate::owl::current_snapshot_tx(&conn).unwrap();
+    let deps = formula_dependency_keys(&conn, OWNER, p, None).unwrap().unwrap();
+    record_failure(&db, OWNER, p, tx, deps).await.unwrap();
+    assert_eq!(read(OWNER), ("failed".into(), Some(0)));
+    assert_eq!(read("test:i0001"), ("current".into(), Some(5)));
+}
+
+#[tokio::test]
+async fn display_distinguishes_queued_running_and_retry_for_exact_owner_only() {
+    let (sender, _rx) = mpsc::channel(2);
+    let worker = FormulaWorker::new(sender);
+    let p = "test:calc";
+    let job = NewFormulaRecalcJob {
+        id: "test:job".into(), property_iri: p.into(), property_label: None,
+        class_iri: CLASS.into(), class_label: None, instance_iri: Some(OWNER.into()),
+        startup_total_work: None, startup_batch_id: None,
+    };
+    worker.enqueue(job, vec![], vec![]).unwrap();
+    assert_eq!(worker.field_phase(OWNER, p), Some("pending"));
+    let key = (p.to_owned(), Some(OWNER.to_owned()), 0);
+    worker.register_job(key.clone());
+    {
+        let _active = worker.observe_job(OWNER, p, true);
+        assert_eq!(worker.field_phase(OWNER, p), Some("running"));
+        assert_eq!(worker.field_phase("test:other", p), None);
+        assert_eq!(worker.field_phase(OWNER, "test:other"), None);
+    }
+    assert_eq!(worker.field_phase(OWNER, p), Some("pending"));
+    worker.finish_job(&key, None);
+    assert_eq!(worker.field_phase(OWNER, p), None);
+    let activity = worker.observe_job(OWNER, "test:q", false);
+    assert_eq!(worker.field_phase(OWNER, "test:q"), Some("pending"));
+    activity.running();
+    assert_eq!(worker.field_phase(OWNER, "test:q"), Some("running"));
+    activity.failed();
+    assert_eq!(worker.field_phase(OWNER, "test:q"), Some("failed"));
+    drop(worker.observe_job(OWNER, "test:q", true));
+    assert_eq!(worker.field_phase(OWNER, "test:q"), None);
+}
