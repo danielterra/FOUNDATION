@@ -10,7 +10,7 @@
   import { readWhatsAppHubSnapshot, readWhatsAppHubPage, loadWhatsAppHubData, loadWhatsAppHubPages, loadWhatsAppConversationPage } from '#lib/whatsappHubLoading';
   import { whatsappStatusPresentation } from '#lib/whatsappStatusPresentation';
   import { createWhatsAppIdentityLoader, identityLabel, type WhatsAppConversationIdentity } from '#lib/whatsappConversationIdentities';
-  import { mergeWhatsAppImportProgress, whatsappImportPresentation } from '#lib/whatsappImportPresentation';
+  import { mergeWhatsAppImportProgress, whatsappHistoryCoverageLabel, whatsappImportPresentation } from '#lib/whatsappImportPresentation';
   import { createEntitySubscription } from '#lib/realtime/subscriptions';
 
   type SessionSnapshot = {
@@ -726,13 +726,6 @@
     return ['disconnected', 'connecting', 'canceling', 'cancel_failed', 'disconnecting', 'disconnect_failed', 'awaiting_qr', 'connected', 'reconnecting', 'restoring', 'restore_failed', 'revoked', 'error'].includes(state ?? '');
   }
 
-  function coverageLabel(state: string | null | undefined) {
-    if (state === 'exhausted') return 'Histórico completo';
-    if (state === 'no_access') return 'Acesso ao histórico indisponível';
-    if (state === 'more_available') return 'Histórico sendo descoberto';
-    return 'Aguardando histórico';
-  }
-
   function formatDate(value: string | null | undefined) {
     if (!value) return '';
     const parsed = Date.parse(value);
@@ -934,7 +927,7 @@
                           {:else}
                             <span class="latest-message">Nenhuma mensagem importada ainda</span>
                           {/if}
-                          <span class="semantic-metadata">{#if conversation.importedMessageCount != null}{conversation.importedMessageCount.toLocaleString()} IMPORTADAS · {/if}{coverageLabel(conversation.historyCoverageState)}{conversation.latestMessage?.timestamp || conversation.lastActivityAt ? ` · ${formatDate(conversation.latestMessage?.timestamp ?? conversation.lastActivityAt)}` : ''}</span>
+                          <span class="semantic-metadata">{#if conversation.importedMessageCount != null}{conversation.importedMessageCount.toLocaleString()} IMPORTADAS · {/if}{whatsappHistoryCoverageLabel(conversation.historyCoverageState)}{conversation.latestMessage?.timestamp || conversation.lastActivityAt ? ` · ${formatDate(conversation.latestMessage?.timestamp ?? conversation.lastActivityAt)}` : ''}</span>
                         </span>
                       </button>
                     </li>

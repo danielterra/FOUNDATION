@@ -1,3 +1,19 @@
+// @story foundation:UserStory_1794857495179
+// @ac foundation:AcceptanceCriterion_1798319939872
+export function whatsappHistoryCoverageLabel(state: string | null | undefined) {
+  if (state === 'complete' || state === 'exhausted') return 'Fim do histórico disponível nesta sessão';
+  if (state === 'no_access') return 'Acesso ao histórico indisponível';
+  if (state === 'more_available') return 'Histórico sendo descoberto';
+  if (state === 'no_anchor') return 'Falta uma mensagem de referência';
+  if (state === 'error_invalid_anchor') return 'Mensagem de referência inválida';
+  if (state === 'error_retry_exhausted') return 'Limite de tentativas atingido';
+  if (state === 'request_error_uncertain') return 'Envio do pedido não confirmado';
+  if (state?.startsWith('error_reservation:')) return 'Falha ao preparar o pedido';
+  if (state === 'timeout_retry') return 'Tempo de espera esgotado';
+  if (state?.startsWith('awaiting_response:')) return 'Aguardando resposta do WhatsApp';
+  return 'Aguardando histórico';
+}
+
 /** Presents only import activity confirmed by the backend snapshot. */
 export function whatsappImportPresentation(state: string | undefined, phase: string | undefined, activeConversationCount?: number) {
   const active = state === 'processing' || state === 'importing';
