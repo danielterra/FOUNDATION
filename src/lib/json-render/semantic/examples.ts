@@ -12,7 +12,7 @@ export const semanticExamples: Record<string, Spec & { elements: Record<string, 
   },
   ValueEntry: {
     root: 'amount',
-    elements: { amount: { type: 'ValueEntry', children: [], props: { label: 'Valor mensal', value: { $bindState: '/monthlyAmount' }, valueType: 'currency', unit: 'BRL', valid: true, editable: true } } },
+    elements: { amount: { type: 'ValueEntry', children: [], props: { label: 'Valor mensal', value: { $bindState: '/monthlyAmount' }, valueType: 'currency', unit: 'BRL', numericVariant: 'card', valid: true, editable: false } } },
     state: { monthlyAmount: '1200' },
   },
   MediaPreview: {

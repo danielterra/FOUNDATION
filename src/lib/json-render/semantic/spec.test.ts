@@ -11,6 +11,8 @@ const loadedModules: any[] = await Promise.all([
   jiti.import('./spec.ts'),
 ]);
 const [{ componentCatalog }, { semanticExamples }, { semanticCatalog }, { validateLegacyJsonSpec, validateSemanticSpec }] = loadedModules;
+const numericValueModule: any = await jiti.import('../../numericValue.ts');
+const { resolveNumericVariant } = numericValueModule;
 const decisionPresentationModule: any = await jiti.import('./decisionPresentation.ts');
 const { resolveDecisionPresentation } = decisionPresentationModule;
 const contractHashModule: any = await jiti.import('./contractHash.ts');
@@ -250,7 +252,7 @@ test('ontology-published component contract versions match the frontend declarat
   assert.equal(semanticCatalogManifest.version, 2, 'component contract updates must not bump the global manifest version');
   assert.deepEqual(
     { ValueEntry: versions.ValueEntry, MediaPreview: versions.MediaPreview, Message: versions.Message, StatusUpdate: versions.StatusUpdate, Information: versions.Information, Details: versions.Details, Comparison: versions.Comparison, Distribution: versions.Distribution, Records: versions.Records, Transcription: versions.Transcription },
-    { ValueEntry: 2, MediaPreview: 2, Message: 1, StatusUpdate: 1, Information: 1, Details: 2, Comparison: 3, Distribution: 2, Records: 4, Transcription: 8 },
+    { ValueEntry: 3, MediaPreview: 2, Message: 1, StatusUpdate: 1, Information: 1, Details: 2, Comparison: 3, Distribution: 2, Records: 4, Transcription: 8 },
   );
 });
 
@@ -883,7 +885,7 @@ test('nested Information and Details retain their own entity bindings at runtime
   assert.equal(Object.hasOwn(source.elements.overview.props, '__ontologyBindings'), false, 'runtime bindings must not mutate the saved spec');
 });
 
-test('ValueEntry v2 preserves entity bindings and multi-value cardinality at runtime', () => {
+test('ValueEntry v3 preserves legacy entity bindings and multi-value cardinality at runtime', () => {
   const source = {
     root: 'aliases',
     elements: {
@@ -898,12 +900,71 @@ test('ValueEntry v2 preserves entity bindings and multi-value cardinality at run
     { elementId: 'aliases', target: 'value', propertyIri: 'foundation:alternateNames' },
   ]);
 
-  assert.equal(semanticCatalog.data.components.ValueEntry.contractVersion, 2);
+  assert.equal(semanticCatalog.data.components.ValueEntry.contractVersion, 3);
   assert.equal(result.spec.elements.aliases.props?.cardinality, 'multiple');
   assert.deepEqual(result.spec.elements.aliases.props?.value, ['A', 'B']);
   assert.deepEqual(result.spec.elements.aliases.props?.__ontologyBindings, { value: 'foundation:alternateNames' });
   assert.deepEqual(result.bindingTargets, { value: ['foundation:alternateNames'] });
   assert.equal(Object.hasOwn(source.elements.aliases.props, '__ontologyBindings'), false, 'runtime bindings must not mutate the saved spec');
+});
+
+test('the catalog validator and runtime binding preserve a Designer-selected numeric variant', () => {
+  const contract = semanticComponentPropsContract('ValueEntry');
+  assert.deepEqual((contract?.properties as Record<string, unknown>).numericVariant, {
+    type: 'string',
+    enum: ['inline', 'card'],
+  });
+  const source = {
+    root: 'amount',
+    elements: {
+      amount: {
+        type: 'ValueEntry',
+        children: [],
+        props: { label: 'Total sintético', valueType: 'currency', unit: 'BRL', numericVariant: 'card', editable: false },
+        bindings: { value: { source: 'entity', propertyIri: 'foundation:syntheticAmount' } },
+      },
+    },
+  };
+  assert.equal(validateSemanticSpec(source).success, true);
+  const result = buildRuntimeSemanticSpec(source, [
+    { elementId: 'amount', target: 'value', propertyIri: 'foundation:syntheticAmount' },
+  ]);
+  const props = result.spec.elements.amount.props;
+  assert.equal(resolveNumericVariant(props?.numericVariant, 3), 'card');
+  assert.equal(resolveNumericVariant('inline', 3), 'inline');
+  assert.deepEqual(props?.__ontologyBindings, { value: 'foundation:syntheticAmount' });
+  assert.deepEqual(result.bindingTargets, { value: ['foundation:syntheticAmount'] });
+  assert.equal(Object.hasOwn(source.elements.amount.props, '__ontologyBindings'), false);
+});
+
+test('ValueEntry without an explicit variant retains the prior rendering even after repinning', () => {
+  const source = {
+    root: 'amount',
+    elements: {
+      amount: {
+        type: 'ValueEntry',
+        children: [],
+        props: { label: 'Total sintético', valueType: 'currency', unit: 'BRL', editable: false },
+        bindings: { value: { source: 'entity', propertyIri: 'foundation:syntheticAmount' } },
+      },
+    },
+  };
+  assert.equal(validateSemanticSpec(source).success, true);
+  const result = buildRuntimeSemanticSpec(source, [
+    { elementId: 'amount', target: 'value', propertyIri: 'foundation:syntheticAmount' },
+  ]);
+  assert.equal(resolveNumericVariant(result.spec.elements.amount.props?.numericVariant, 2), null);
+  assert.equal(resolveNumericVariant(result.spec.elements.amount.props?.numericVariant, 3), null);
+  assert.equal(resolveNumericVariant('card', 2), null);
+  assert.deepEqual(result.spec.elements.amount.props?.__ontologyBindings, { value: 'foundation:syntheticAmount' });
+});
+
+test('ValueEntry rejects unsupported numeric variants', () => {
+  const result = validateSemanticSpec({
+    root: 'amount',
+    elements: { amount: { type: 'ValueEntry', children: [], props: { label: 'Total', valueType: 'number', numericVariant: 'hero' } } },
+  });
+  assert.equal(result.success, false);
 });
 
 test('a class template keeps its source separate from the entity whose data it renders', () => {

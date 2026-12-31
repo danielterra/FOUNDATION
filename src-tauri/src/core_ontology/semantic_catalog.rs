@@ -3170,6 +3170,55 @@ mod tests {
     }
 
     #[test]
+    fn valueentry_v3_is_discoverable_by_numeric_card_terms() {
+        let mut conn = crate::eavto::test_helpers::setup_test_db();
+        crate::owl::seed_icon_library(&mut conn);
+        seed_catalog_test_ontology(&mut conn);
+        sync_schema(&mut conn).unwrap();
+        let manifest: SemanticCatalogManifest = serde_json::from_str(MANIFEST).unwrap();
+        sync_manifest(&mut conn, manifest).unwrap();
+
+        let iri = component_iri("ValueEntry", 3);
+        for query in ["numeric card", "número grande", "totalizador"] {
+            let outcome = crate::ai::functions::individual::search(
+                &conn,
+                &serde_json::json!({
+                    "type": "individual",
+                    "class_iri": COMPONENT_CLASS,
+                    "query": query,
+                    "limit": 20,
+                }),
+            );
+            assert!(outcome.success, "{query}: {:?}", outcome.error);
+            let value = outcome.result.unwrap();
+            let results = value["entities"].as_array().unwrap();
+            assert!(
+                results.iter().any(|result| result["id"].as_str() == Some(iri.as_str())),
+                "the catalog search must find ValueEntry v3 for {query}"
+            );
+            println!("Designer catalog search {query:?} found ValueEntry v3");
+        }
+
+        let schema = owl::get_literal_property(&conn, &iri, COMPONENT_PROPS_SCHEMA)
+            .unwrap()
+            .unwrap();
+        let schema: Value = serde_json::from_str(&schema).unwrap();
+        assert_eq!(
+            schema["properties"]["numericVariant"]["enum"],
+            serde_json::json!(["inline", "card"])
+        );
+        let golden: Value = serde_json::from_str(include_str!(
+            "../../../scripts/ontology-base-pipeline/contract-hash-golden.json"
+        ))
+        .unwrap();
+        let hash = owl::get_literal_property(&conn, &iri, CONTRACT_HASH).unwrap();
+        assert_eq!(
+            hash.as_deref(),
+            golden["hashes"]["ValueEntry"]["hash"].as_str()
+        );
+    }
+
+    #[test]
     fn generated_manifest_contains_the_versioned_catalog_contract() {
         let manifest: SemanticCatalogManifest = serde_json::from_str(MANIFEST).unwrap();
         let expected_versions = BTreeMap::from([
@@ -3186,7 +3235,7 @@ mod tests {
             ("RelationshipDiagram", 1),
             ("StatusUpdate", 1),
             ("Transcription", 8),
-            ("ValueEntry", 2),
+            ("ValueEntry", 3),
         ]);
         let component_ids = manifest
             .components

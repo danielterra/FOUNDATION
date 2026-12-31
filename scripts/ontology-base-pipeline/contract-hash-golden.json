@@ -23,8 +23,8 @@
       "hash": "sha256:24ff8da1b2b90d74511ce13e666cdcaa175a538db346dfeb6117c72873d3efc3"
     },
     "ValueEntry": {
-      "contractVersion": 2,
-      "hash": "sha256:0dce753b2847b1d12001d8a4a4d3c707c7540972187dcd6c1ea97f729c6d407f"
+      "contractVersion": 3,
+      "hash": "sha256:b42af13e2c71b78781c499970bb90d100a111d6ccf2f799e1b805127f5bc2d79"
     },
     "Action": {
       "contractVersion": 1,

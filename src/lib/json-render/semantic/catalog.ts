@@ -79,7 +79,7 @@ export const semanticCatalog = defineCatalog(schema, {
       description: 'Ajuda a escolher uma ou mais alternativas pelo domínio, volume, complexidade e fatores de comparação.',
     },
     ValueEntry: {
-      contractVersion: 2,
+      contractVersion: 3,
       props: z.object({
         label: text,
         labelVisible: z.boolean().optional(),
@@ -90,6 +90,7 @@ export const semanticCatalog = defineCatalog(schema, {
         description: optionalText,
         placeholder: optionalText,
         unit: optionalText,
+        numericVariant: z.enum(['inline', 'card']).optional(),
         validationMessage: optionalText,
         valid: z.boolean().optional(),
         sensitive: z.boolean().optional(),
@@ -97,7 +98,7 @@ export const semanticCatalog = defineCatalog(schema, {
         required: z.boolean().optional(),
       }),
       slots: [],
-      description: 'Apresenta ou coleta um valor respeitando tipo, unidade, validação, sensibilidade e editabilidade.',
+      description: 'Apresenta ou coleta um valor respeitando tipo, unidade, validação, sensibilidade e editabilidade. Para exibir um número grande ou totalizador, escolha a variante cartão numérico (numeric card).',
     },
     MediaPreview: {
       contractVersion: 2,

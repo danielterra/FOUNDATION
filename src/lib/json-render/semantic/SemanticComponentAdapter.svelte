@@ -12,6 +12,8 @@
   import RecurrenceEditor from '#lib/components/widgets/inspector/RecurrenceEditor.svelte';
   import OntologyEntityReferenceChip from '#lib/components/widgets/inspector/OntologyEntityReferenceChip.svelte';
   import CalculationStatus from '#lib/components/CalculationStatus.svelte';
+  import NumericValue from '#lib/components/NumericValue.svelte';
+  import { resolveNumericVariant } from '#lib/numericValue';
   import { ENTITY_BINDING_CONTEXT, type BoundPropertyItem, type EntityBindingContext, type OptimisticOutgoingMessage, type SemanticRecordsColumn, type SemanticRecordsRow } from './entityBindingContext';
   import { semanticCatalog } from './catalog';
   import { informationFactLabelVisible, informationPrimaryChildSpans as shouldSpanPrimaryInformationChild, informationSummaryVisible, SEMANTIC_COMPONENT_CONTRACT_VERSIONS } from './runtimeSpec';
@@ -38,6 +40,7 @@
   let { props, componentType, children, emit, on, bindings = {} }: SemanticProps = $props();
   const componentContractVersions = getContext<Record<string, number | null>>(SEMANTIC_COMPONENT_CONTRACT_VERSIONS);
   let componentContractVersion = $derived(componentContractVersions?.[componentType] ?? null);
+  let numericVariant = $derived(resolveNumericVariant(props.numericVariant, componentContractVersion));
   const componentInstanceId = $props.id();
   const semanticDomIds = createSemanticDomIds(componentInstanceId);
   const entityBindingContext = getContext<EntityBindingContext | undefined>(ENTITY_BINDING_CONTEXT);
@@ -673,6 +676,13 @@
                 value={item.value}
                 invalid={props.valid === false}
               />
+            {:else if !item.isObjectProperty && numericVariant && ['number', 'currency', 'percentage'].includes(String(props.valueType))}
+              <NumericValue
+                variant={numericVariant}
+                value={item.value}
+                unit={String(props.unit ?? valuePage.unitLabel ?? '') || undefined}
+                calculationState={valuePage.calculationState}
+              />
             {:else}
               <output class="read-only-value">{@render boundText(item)}{#if props.unit}<span>{props.unit}</span>{/if}</output>
             {/if}
@@ -700,11 +710,13 @@
       </div>
     {:else if props.editable === false}
       <output class="read-only-value">
-        {#if props.valueType === 'date' || props.valueType === 'date_time'}
+        {#if numericVariant && ['number', 'currency', 'percentage'].includes(String(props.valueType))}
+          <NumericValue variant={numericVariant} value={value} unit={String(props.unit ?? '') || undefined} />
+        {:else if props.valueType === 'date' || props.valueType === 'date_time'}
           {@const date = dateValue(value, props.valueType)}
           {#if date}<span class="date-value-display"><time class="date-value-absolute" datetime={date.dateTime}>{date.absolute}</time><span class="date-value-relative semantic-metadata">{date.relative}</span></span>{:else}{value}{/if}
         {:else}{value}{/if}
-        {#if props.unit}<span>{props.unit}</span>{/if}
+        {#if props.unit && !(numericVariant && ['number', 'currency', 'percentage'].includes(String(props.valueType)))}<span>{props.unit}</span>{/if}
       </output>
     {:else if props.cardinality === 'multiple'}
       <div class="multiple-value-list">

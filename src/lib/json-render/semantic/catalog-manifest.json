@@ -138,8 +138,8 @@
     },
     {
       "id": "ValueEntry",
-      "contractVersion": 2,
-      "description": "Apresenta ou coleta um valor respeitando tipo, unidade, validação, sensibilidade e editabilidade.",
+      "contractVersion": 3,
+      "description": "Apresenta ou coleta um valor respeitando tipo, unidade, validação, sensibilidade e editabilidade. Para exibir um número grande ou totalizador, escolha a variante cartão numérico (numeric card).",
       "propsSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -200,6 +200,13 @@
           },
           "unit": {
             "type": "string"
+          },
+          "numericVariant": {
+            "type": "string",
+            "enum": [
+              "inline",
+              "card"
+            ]
           },
           "validationMessage": {
             "type": "string"
@@ -1932,7 +1939,8 @@
             "valueType": "currency",
             "unit": "BRL",
             "valid": true,
-            "editable": true
+            "editable": false,
+            "numericVariant": "card"
           }
         }
       },
