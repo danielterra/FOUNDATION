@@ -534,9 +534,16 @@
     return target instanceof Element && Boolean(target.closest('button, a, input, select, textarea, audio, video, [role="button"], [role="link"], .entity-reference-chip'));
   }
 
+  // @ac foundation:AcceptanceCriterion_1796566191501
   function openRecordFromRow(event: MouseEvent, entityIri: string) {
     if (isNestedEntityAction(event.target)) return;
     entityBindingContext?.openEntity(entityIri);
+  }
+
+  function openRecordFromRowKeyboard(event: KeyboardEvent, entityIri: string) {
+    if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return;
+    event.preventDefault();
+    if (!event.repeat) entityBindingContext?.openEntity(entityIri);
   }
 
   function openTranscriptionFromMessage(event: MouseEvent, entityIri: string) {
@@ -1238,13 +1245,20 @@
                 </th>
               {/each}
               {#if recordsPage.sources.length > 1}<th scope="col">Tipo</th>{/if}
-              <th scope="col"><span class="visually-hidden">Ações</span></th>
             </tr></thead>
             <tbody>
               {#each recordsPage.rows as row (`${row.sourceAlias}:${row.entityIri}`)}
                 {@const rowLabel = recordsColumns.length ? recordCell(row, recordsColumns[0]) : 'registro'}
-                <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-                <tr class="records-row" onclick={(event) => openRecordFromRow(event, row.entityIri)}>
+                <!-- Keep the table row semantics for its cells and nested controls. -->
+                <!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_no_noninteractive_tabindex -->
+                <tr
+                  class="records-row"
+                  aria-label={`Abrir registro: ${rowLabel}`}
+                  aria-keyshortcuts="Enter Space"
+                  tabindex="0"
+                  onclick={(event) => openRecordFromRow(event, row.entityIri)}
+                  onkeydown={(event) => openRecordFromRowKeyboard(event, row.entityIri)}
+                >
                   {#each recordsColumns as column (column.id)}
                     {@const cellItem = row.values[column.id]?.[0]}
                     <td data-column-type={column.valueType}>
@@ -1262,7 +1276,6 @@
                     </td>
                   {/each}
                   {#if recordsPage.sources.length > 1}<td><span class="records-source">{recordsPage.sources.find((source) => source.alias === row.sourceAlias)?.label ?? row.sourceAlias}</span></td>{/if}
-                  <td class="records-row-action"><Button type="button" variant="ghost" size="sm" aria-label={`Abrir registro: ${rowLabel}`} onclick={() => entityBindingContext?.openEntity(row.entityIri)}><span class="material-symbols-outlined" aria-hidden="true">open_in_new</span></Button></td>
                 </tr>
               {/each}
             </tbody>
@@ -1645,10 +1658,9 @@
   .records-block > .comparison-heading { align-items: center; }
   .records-table-scroll { overflow-x: auto; container-type: inline-size; }
   @container (max-width: 38rem) {
-    .records-table:has(thead th:is(:nth-child(5), :nth-child(6)):last-child):not(:has([data-column-type="currency"])) {
+    .records-table:has(thead th:is(:nth-child(4), :nth-child(5)):last-child):not(:has([data-column-type="currency"])) {
       table-layout: fixed;
     }
-    .records-table th:last-child { width: calc(var(--size-touch-target) + 2 * var(--spacing-control-internal)); }
     .records-table :is(th, td) { padding-inline: var(--spacing-label-to-value); }
     .records-table :is(.date-value-absolute, .date-value-relative) { white-space: normal; }
     .records-table td :global(.entity-reference-chip .identity-icon) { display: none; }
@@ -1661,7 +1673,6 @@
   .records-table td { font-size: var(--type-body); overflow-wrap: anywhere; }
   .records-table :is(th, td):is([data-column-type="currency"], [data-column-type="number"], [data-column-type="percentage"]) { text-align: end; white-space: nowrap; font-variant-numeric: tabular-nums; overflow-wrap: normal; }
   .records-row:nth-child(even) > td { background: var(--color-surface-2); }
-  .records-row-action { width: 1%; white-space: nowrap; }
   .records-row:focus-within > td { background: var(--color-action-hover-surface); }
   .records-table td[data-column-type="date"], .records-table td[data-column-type="date_time"] { white-space: normal; }
   .date-value-display { display: grid; gap: var(--spacing-label-to-value); min-width: 0; }
