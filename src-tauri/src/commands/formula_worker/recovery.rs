@@ -6,9 +6,6 @@ use crate::core_ontology::materialization::{
     append_formula_result_if_fresh, append_formula_waiting_if_fresh, formula_materialization_iri,
 };
 use crate::owl::{get_all_iri_properties, get_literal_property, DbExecutor};
-use foundation_core::owl::materialization::dependencies_changed_since;
-
-type Dependencies = Vec<(Option<String>, String)>;
 
 pub(super) fn owns_field(conn: &Connection, owner: &str, property: &str) -> Result<bool, String> {
     let types = get_all_iri_properties(conn, owner, "rdf:type").map_err(|e| e.to_string())?;
@@ -65,7 +62,7 @@ fn scalar_state(
     let Some(dependencies) = dependency_keys(conn, owner, property, Some(stamp.tx), allow_evaluation)? else {
         return Ok("pending");
     };
-    if dependencies_changed_since(conn, snapshot, &dependencies)? {
+    if dependencies.changed_since(conn, snapshot)? {
         return Ok("pending");
     }
     let state = fact("foundation:materializationState").and_then(|t| t.object.as_literal());
@@ -120,7 +117,7 @@ pub(super) fn inspect_state(
             if tx < 0 || tx > crate::owl::current_snapshot_tx(conn)?
                 || !owns_field(conn, owner, property)?
                 || !checkpoint_matches(conn, owner, property, &checkpoint)
-                || dependencies_changed_since(conn, tx, &dependencies)?
+                || dependencies.changed_since(conn, tx)?
                 || (call.temporal.is_some() && !temporal::timer_is_current(conn, &checkpoint))
             {
                 return Ok("pending");
@@ -228,15 +225,15 @@ pub(super) async fn materialize_scalar(
 
 // Keep the last value for inspection. No error text or source data is persisted.
 async fn record_failure(
-    executor: &DbExecutor, owner: &str, property: &str, snapshot: i64, deps: Dependencies,
+    executor: &DbExecutor, owner: &str, property: &str, snapshot: i64, deps: SnapshotDependencies,
 ) -> Result<(), String> {
     let (owner, property) = (owner.to_owned(), property.to_owned());
     executor.write(move |conn| {
         crate::owl::with_transaction(conn, |conn| {
-            if !owns_field(conn, &owner, &property)? || dependencies_changed_since(conn, snapshot, &deps)? {
+            if !owns_field(conn, &owner, &property)? || deps.changed_since(conn, snapshot)? {
                 return Err("calculated-property snapshot conflict: failure superseded".into());
             }
-            if field_state(conn, &owner, &property)? == "failed" {
+            if scalar_state(conn, &owner, &property, false)? == "failed" {
                 return Ok(String::new());
             }
             crate::core_ontology::materialization::record_observation(

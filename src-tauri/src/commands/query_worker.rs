@@ -67,7 +67,7 @@ fn build_relevant_predicates(entries: &[CachedQueryProperty]) -> HashSet<String>
     set
 }
 
-fn add_query_inputs(set: &mut HashSet<String>, config: &query_property::QueryConfig) {
+pub(super) fn add_query_inputs(set: &mut HashSet<String>, config: &query_property::QueryConfig) {
     for f in &config.filters {
         set.insert(f.property_iri.clone());
         for value in [&f.value, &f.value_from, &f.value_to].into_iter().flatten() {
@@ -824,7 +824,7 @@ async fn process_entity_update(
         let activity = formula_worker.as_ref().map(|w| w.observe_job(&owner, &property, false));
         (owner, property, config, activity)
     }).collect::<Vec<_>>();
-    for (owner_iri, property_iri, config, activity) in jobs {
+    for (owner_iri, property_iri, _, activity) in jobs {
         if let Some(ref field) = activity {
             field.running();
         }
@@ -841,99 +841,22 @@ async fn process_entity_update(
                 None,
             );
         }
-        let owner = owner_iri.clone();
-        let cfg = config.clone();
-
-        let evaluation_started = Instant::now();
-        let (snapshot, new_results) = match executor
-            .read_unmetered(move |conn| {
-                crate::owl::with_read_snapshot(conn, |conn, tx| {
-                    query_property::evaluate_query(conn, &owner, &cfg)
-                        .map(|rows| (tx, rows))
-                        .map_err(|e| e.to_string())
-                })
-            })
-            .await
-        {
-            Ok(r) => r,
+        let changed = match refresh_query_result(executor, &owner_iri, &property_iri).await {
+            Ok(changed) => changed,
             Err(error) => {
                 crate::diagnostics::log_backend(
                     "error",
                     &format!(
-                        "[QUERY_WORKER] materialization phase=evaluate_query failed entity={} owner={} property={} duration_ms={} error={}",
-                        entity_iri,
-                        owner_iri,
-                        property_iri,
-                        evaluation_started.elapsed().as_millis(),
-                        error
+                        "[QUERY_WORKER] materialization failed entity={} owner={} property={} error={}",
+                        entity_iri, owner_iri, property_iri, error
                     ),
                 );
                 if let Some(field) = activity {
                     field.failed();
                 }
-                return Err(format!(
-                    "query evaluation failed for {} / {}: {}",
-                    owner_iri, property_iri, error
-                ));
+                return Err(error);
             }
         };
-        crate::diagnostics::log_backend(
-            "debug",
-            &format!(
-                "[QUERY_WORKER] materialization phase=evaluate_query entity={} owner={} property={} duration_ms={} results={}",
-                entity_iri,
-                owner_iri,
-                property_iri,
-                evaluation_started.elapsed().as_millis(),
-                new_results.len()
-            ),
-        );
-
-        let owner_c = owner_iri.clone();
-        let prop_c = property_iri.clone();
-        let results_c = new_results.clone();
-
-        let write_started = Instant::now();
-        let changed: bool = match executor
-            .write(move |conn| {
-                commit_latest_query_result(conn, &owner_c, &prop_c, &config, snapshot, &results_c)
-                    .map(|b| b.to_string())
-            })
-            .await
-        {
-            Ok(value) => value == "true",
-            Err(error) => {
-                crate::diagnostics::log_backend(
-                    "error",
-                    &format!(
-                        "[QUERY_WORKER] materialization phase=write_property failed entity={} owner={} property={} duration_ms={} error={}",
-                        entity_iri,
-                        owner_iri,
-                        property_iri,
-                        write_started.elapsed().as_millis(),
-                        error
-                    ),
-                );
-                if let Some(field) = activity {
-                    field.failed();
-                }
-                return Err(format!(
-                    "query result write failed for {} / {}: {}",
-                    owner_iri, property_iri, error
-                ));
-            }
-        };
-        crate::diagnostics::log_backend(
-            "debug",
-            &format!(
-                "[QUERY_WORKER] materialization phase=write_property entity={} owner={} property={} duration_ms={} changed={}",
-                entity_iri,
-                owner_iri,
-                property_iri,
-                write_started.elapsed().as_millis(),
-                changed
-            ),
-        );
 
         drop(activity);
         if changed {
@@ -1371,7 +1294,7 @@ pub(super) fn query_view_state(
 
 pub(super) enum QueryInput {
     Pending,
-    Direct(HashSet<String>),
+    Direct(query_property::QuerySnapshot),
     Inverse,
 }
 
@@ -1391,6 +1314,15 @@ pub(super) fn query_input(
         return Ok(QueryInput::Pending);
     }
     if !domains.iter().any(|d| types.contains(d)) {
+        // A prior forward result cannot become evidence for an inverse
+        // result when the definition moves to a different domain.
+        let has_links = !crate::owl::query_by_entity_predicate(conn, owner, property)
+            .map_err(|e| e.to_string())?.triples.is_empty();
+        let previous_state = crate::owl::get_literal_property(conn, marker, "foundation:materializationState")
+            .map_err(|e| e.to_string())?;
+        if has_links || matches!(previous_state.as_deref(), Some("query_empty" | "query_nonempty")) {
+            return Ok(QueryInput::Pending);
+        }
         // An inherited source is not necessarily an inverse edge. Core
         // navigates by exact type. Do not certify a possibly reversed set.
         for kind in &types {
@@ -1414,62 +1346,148 @@ pub(super) fn query_input(
         // A bad definition cannot supply evidence or abort unrelated jobs.
         return Ok(QueryInput::Pending);
     };
-    let mut inputs = HashSet::from(["rdf:type".to_owned()]);
-    add_query_inputs(&mut inputs, &config);
+    let proof = query_property::QuerySnapshot {
+        owner: owner.into(),
+        members: links.triples.iter().filter_map(|t| t.object.as_iri().map(str::to_owned)).collect(),
+        config,
+        member_predicates: HashSet::new(),
+    };
     if let Some(tx) = verified_at {
-        // Reuse an existing result while the query inputs are unchanged.
-        // Reads of an already verified field do not run the query again.
-        let keys = inputs.drain().map(|key| (None, key)).collect::<Vec<_>>();
-        if !foundation_core::owl::materialization::dependencies_changed_since(conn, tx, &keys)? {
-            return Ok(QueryInput::Direct(inputs));
+        if !proof.changed_since(conn, tx)? {
+            return Ok(QueryInput::Direct(proof));
         }
     }
-    // The Inspector checks the same owner-scoped receipt as the query field.
-    // Only the writer needs predicate-wide race guards during its commit.
     if !allow_evaluation {
-        return Ok(match query_view_state(conn, owner, property, &config)? {
-            "current" | "empty" => QueryInput::Direct(HashSet::new()),
+        return Ok(match query_view_state(conn, owner, property, &proof.config)? {
+            "current" | "empty" => QueryInput::Direct(proof),
             _ => QueryInput::Pending,
         });
     }
-    let expected = query_property::evaluate_query(conn, owner, &config).map_err(|e| e.to_string())?;
-    let actual = links.triples.iter().filter_map(|t| t.object.as_iri()).collect::<HashSet<_>>();
-    Ok(if expected.len() == actual.len() && expected.iter().all(|id| actual.contains(id.as_str())) {
-        QueryInput::Direct(inputs)
+    let expected = query_property::evaluate_query(conn, owner, &proof.config).map_err(|e| e.to_string())?;
+    Ok(if expected.len() == proof.members.len() && expected.iter().all(|id| proof.members.contains(id)) {
+        QueryInput::Direct(proof)
     } else {
         QueryInput::Pending
     })
 }
 
-// A concurrent batch can finish while a read is waiting for the writer.
-// Refresh on that serialized writer once. The guarded commit still rejects
-// an invalid owner, changed definition or a later conflicting write.
-fn commit_latest_query_result(
-    conn: &mut crate::owl::Connection,
+const QUERY_SNAPSHOT_CONFLICT: &str = "query snapshot conflict";
+
+struct QueryEvaluation {
+    snapshot: i64,
+    config: query_property::QueryConfig,
+    results: Vec<String>,
+    refresh_proof: bool,
+}
+
+fn evaluate_owner_query(
+    conn: &crate::owl::Connection,
     owner: &str,
     property: &str,
-    config: &query_property::QueryConfig,
     snapshot: i64,
-    results: &[String],
-) -> Result<bool, String> {
-    let current = crate::owl::current_snapshot_tx(conn)?;
-    if current == snapshot {
-        return commit_query_result(conn, owner, property, config, snapshot, results);
+) -> Result<Option<QueryEvaluation>, String> {
+    let types = try_get_types(conn, owner)?;
+    if !try_get_property_domains(conn, property)?.iter().any(|d| types.contains(d)) {
+        return Ok(None);
     }
-    let latest = query_property::evaluate_query(conn, owner, config).map_err(|e| e.to_string())?;
-    commit_query_result(conn, owner, property, config, current, &latest)
+    let Some(text) = crate::owl::get_literal_property(conn, property, "foundation:queryConfig")
+        .map_err(|e| e.to_string())? else { return Ok(None) };
+    let config = query_property::parse_query_config(&text)?;
+    let results = query_property::evaluate_query(conn, owner, &config)
+        .map_err(|e| e.to_string())?;
+    let refresh_proof = matches!(
+        query_view_state(conn, owner, property, &config)?,
+        "pending" | "unknown"
+    );
+    Ok(Some(QueryEvaluation { snapshot, config, results, refresh_proof }))
+}
+
+// @bug foundation:Bug_1798766931507
+// @ac foundation:AcceptanceCriterion_1798766970482
+async fn refresh_query_result(
+    executor: &DbExecutor,
+    owner: &str,
+    property: &str,
+) -> Result<bool, String> {
+    for _ in 0..8 {
+        let (instance, field) = (owner.to_owned(), property.to_owned());
+        let evaluation_started = Instant::now();
+        let evaluated = executor.read_unmetered(move |conn| {
+            crate::owl::with_read_snapshot(conn, |conn, tx| {
+                evaluate_owner_query(conn, &instance, &field, tx)
+            })
+        }).await?;
+        let Some(evaluation) = evaluated else { return Ok(false) };
+        crate::diagnostics::log_backend(
+            "debug",
+            &format!(
+                "[QUERY_WORKER] materialization phase=evaluate_query owner={owner} property={property} duration_ms={} results={}",
+                evaluation_started.elapsed().as_millis(), evaluation.results.len()
+            ),
+        );
+        let (instance, field) = (owner.to_owned(), property.to_owned());
+        let write_started = Instant::now();
+        let written = executor.write(move |conn| {
+            commit_query_result(conn, &instance, &field, Some(evaluation))
+                .map(|changed| changed.to_string())
+        }).await;
+        match written {
+            Ok(result) => {
+                let changed = result == "true";
+                crate::diagnostics::log_backend("debug", &format!(
+                    "[QUERY_WORKER] materialization phase=write_property owner={owner} property={property} duration_ms={} changed={changed}",
+                    write_started.elapsed().as_millis()
+                ));
+                return Ok(changed);
+            }
+            Err(error) if error.starts_with(QUERY_SNAPSHOT_CONFLICT) => tokio::task::yield_now().await,
+            Err(error) => return Err(error),
+        }
+    }
+    // A conservative conflict can come from a write that will never wake
+    // this owner. Re-read once under the writer lock before releasing the job.
+    let (instance, field) = (owner.to_owned(), property.to_owned());
+    executor.write(move |conn| {
+        commit_query_result(conn, &instance, &field, None).map(|changed| changed.to_string())
+    }).await.map(|result| result == "true")
 }
 
 fn commit_query_result(
     conn: &mut crate::owl::Connection,
     owner: &str,
     property: &str,
-    config: &query_property::QueryConfig,
-    snapshot: i64,
-    results: &[String],
+    candidate: Option<QueryEvaluation>,
 ) -> Result<bool, String> {
     use crate::core_ontology::materialization::{formula_materialization_iri, record_observation};
     crate::owl::with_transaction(conn, |conn| {
+        let current = crate::owl::current_snapshot_tx(conn)?;
+        let evaluation = match candidate {
+            Some(evaluation) => evaluation,
+            None => {
+                let Some(latest) = evaluate_owner_query(conn, owner, property, current)? else {
+                    return Ok(false);
+                };
+                latest
+            }
+        };
+        let QueryEvaluation { snapshot, config, results, refresh_proof } = evaluation;
+        if current != snapshot {
+            use foundation_core::owl::materialization::dependencies_changed_since;
+            let keys = [
+                (Some(property.to_owned()), "foundation:queryConfig".into()),
+                (Some(property.to_owned()), "rdfs:domain".into()),
+                (Some(owner.to_owned()), "rdf:type".into()),
+            ];
+            let proof = query_property::QuerySnapshot {
+                owner: owner.into(),
+                config: config.clone(),
+                members: results.iter().cloned().collect(),
+                member_predicates: HashSet::new(),
+            };
+            if dependencies_changed_since(conn, snapshot, &keys)? || proof.changed_since(conn, snapshot)? {
+                return Err(format!("{QUERY_SNAPSHOT_CONFLICT}: source dependencies changed"));
+            }
+        }
         let types = try_get_types(conn, owner)?;
         if !try_get_property_domains(conn, property)?.iter().any(|d| types.contains(d)) {
             return Err("query owner no longer applies".into());
@@ -1481,15 +1499,10 @@ fn commit_query_result(
             .map_err(|e| e.to_string())?.triples.into_iter().max_by_key(|t| t.tx)
             .ok_or("missing query definition")?;
         let text = definition.object.as_literal().ok_or("invalid query definition")?;
-        if query_property::parse_query_config(&text)? != *config {
+        if query_property::parse_query_config(&text)? != config {
             return Err("query definition changed during evaluation".into());
         }
-        if crate::owl::current_snapshot_tx(conn)? != snapshot
-            && query_property::evaluate_query(conn, owner, config).map_err(|e| e.to_string())? != results
-        {
-            return Err("query result changed during evaluation".into());
-        }
-        let changed = update_query_property_triples(conn, owner, property, results)
+        let changed = update_query_property_triples(conn, owner, property, &results)
             .map_err(|e| e.to_string())?;
         // A first empty set has no changed edge. Wake the same dependents as
         // an edge update, once, after committing the evidence. No self-wake.
@@ -1497,19 +1510,22 @@ fn commit_query_result(
             (changed || !was_empty || !confirmed_empty(conn, owner, property, &marker)?);
         // A changed definition may select exactly the same members. A single
         // confirmation also releases consumers waiting for that definition.
-        let redefined = if !changed && !results.is_empty() && !was_empty {
+        let proof_tx = if changed || first_empty {
+            0
+        } else {
             let mut proof_tx = 0;
             for (s, p) in [(owner, property), (marker.as_str(), "foundation:sourceSnapshotTx")] {
                 let latest = crate::owl::query_by_entity_predicate(conn, s, p)
                     .map_err(|e| e.to_string())?.triples.into_iter().map(|t| t.tx).max().unwrap_or(0);
                 proof_tx = proof_tx.max(latest);
             }
-            definition.tx > proof_tx
-        } else { false };
-        // An unchanged set can also finish a pending refresh. Renew its proof
-        // only after the worker verified it, never from an Inspector read.
-        let refresh_proof = !changed && !first_empty && !redefined &&
-            matches!(query_view_state(conn, owner, property, config), Ok("pending" | "unknown"));
+            proof_tx
+        };
+        let redefined = !changed && !results.is_empty() && !was_empty && definition.tx > proof_tx;
+        // A second confirmation may have renewed the proof while this
+        // candidate was queued for the writer.
+        let refresh_proof = refresh_proof && !changed && !first_empty && !redefined
+            && proof_tx <= snapshot;
         if first_empty || redefined || (was_empty && !results.is_empty()) || refresh_proof {
             let state = if results.is_empty() { "query_empty" } else { "query_nonempty" };
             record_observation(conn, owner, property, snapshot, state)?;
@@ -1572,6 +1588,118 @@ mod tests {
     use futures_util::stream::{FuturesUnordered, StreamExt};
     use rusqlite::Connection;
 
+    fn commit_fixture_query_result(
+        conn: &mut Connection, owner: &str, property: &str,
+        config: &query_property::QueryConfig, snapshot: i64, results: &[String],
+    ) -> Result<bool, String> {
+        let refresh = matches!(query_view_state(conn, owner, property, config), Ok("pending" | "unknown"));
+        commit_query_result(conn, owner, property, Some(QueryEvaluation {
+            snapshot, config: config.clone(), results: results.to_vec(), refresh_proof: refresh,
+        }))
+    }
+
+    // @ac foundation:AcceptanceCriterion_1798766970482
+    #[test]
+    fn contended_limited_query_confirms_only_the_latest_member_under_the_writer_lock() {
+        let mut conn = foundation_core::eavto::test_helpers::setup_test_db();
+        let owner = "test:owner";
+        let property = "test:selection";
+        let definition = r#"{"targetClass":"test:Entry","filters":[],"limit":1}"#;
+        let kind = |id: &str, class: &str| Triple::new(id, "rdf:type", Object::Iri(class.into()));
+        crate::owl::assert_raw_triples(&mut conn, &[
+            kind(owner, "test:Owner"),
+            kind("test:first", "test:Entry"),
+            Triple::new(property, "rdfs:domain", Object::Iri("test:Owner".into())),
+            Triple::new(property, "foundation:queryConfig", Object::Literal {
+                value: definition.into(), datatype: Some("xsd:string".into()), language: None,
+            }),
+        ], "fixture").unwrap();
+        let snapshot = crate::owl::current_snapshot_tx(&conn).unwrap();
+        let old = evaluate_owner_query(&conn, owner, property, snapshot).unwrap().unwrap();
+        assert_eq!(old.results, ["test:first"]);
+        crate::owl::assert_raw_triples(&mut conn, &[
+            kind("test:first", "test:Other"), kind("test:replacement", "test:Entry"),
+        ], "race").unwrap();
+        let stale = commit_query_result(&mut conn, owner, property, Some(old));
+        assert!(stale.is_err_and(|error| error.starts_with(QUERY_SNAPSHOT_CONFLICT)));
+        assert!(commit_query_result(&mut conn, owner, property, None).unwrap());
+        assert_eq!(crate::owl::get_all_iri_properties(&conn, owner, property).unwrap(), ["test:replacement"]);
+        let confirmed = crate::owl::current_snapshot_tx(&conn).unwrap();
+        assert!(!commit_query_result(&mut conn, owner, property, None).unwrap());
+        assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), confirmed);
+    }
+
+    // Writer occupancy spans the transaction, excluding submission and queue wait.
+    #[tokio::test]
+    #[ignore = "paired synthetic writer benchmark"]
+    async fn qa_v22_scoped_query_writer_benchmark() {
+        const OWNER: &str = "bench:a";
+        const PROPERTY: &str = "bench:selection";
+        let definition = r#"{"targetClass":"bench:Entry","filters":[{"propertyIri":"bench:owner","operator":"eq","value":"{{self.iri}}"},{"propertyIri":"bench:status","operator":"eq","value":"bench:Open"}]}"#;
+        let config = query_property::parse_query_config(definition).unwrap();
+        let iri = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        for pair in 1..=5 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("writer-bench.sqlite");
+            let mut conn = foundation_core::eavto::test_helpers::setup_test_db();
+            let mut facts = vec![
+                iri(OWNER, "rdf:type", "bench:Owner"),
+                iri(PROPERTY, "rdfs:domain", "bench:Owner"),
+                Triple::new(PROPERTY, "foundation:queryConfig", Object::Literal {
+                    value: definition.into(), datatype: Some("xsd:string".into()), language: None,
+                }),
+            ];
+            for i in 0..1200 {
+                let id = format!("bench:item{i}");
+                let owner = if i % 3 == 0 { OWNER } else { "bench:b" };
+                let status = if i % 5 == 0 { "bench:Open" } else { "bench:Closed" };
+                facts.extend([
+                    iri(&id, "rdf:type", "bench:Entry"),
+                    iri(&id, "bench:owner", owner),
+                    iri(&id, "bench:status", status),
+                ]);
+            }
+            crate::owl::assert_raw_triples(&mut conn, &facts, "bench").unwrap();
+            let evaluated = query_property::evaluate_query(&conn, OWNER, &config).unwrap();
+            assert_eq!(evaluated.len(), 80);
+            let snapshot = crate::owl::current_snapshot_tx(&conn).unwrap();
+            commit_fixture_query_result(&mut conn, OWNER, PROPERTY, &config, snapshot, &evaluated).unwrap();
+            conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
+            let db = foundation_core::eavto::test_helpers::open_isolated_fixture_executor(&path).unwrap();
+            let mut writer_ns = 0u128;
+            for iteration in 0..25 {
+                let cfg = config.clone();
+                let (snapshot, results, refresh) = db.read(move |conn| {
+                    crate::owl::with_read_snapshot(conn, |conn, snapshot| {
+                        let results = query_property::evaluate_query(conn, OWNER, &cfg)
+                            .map_err(|e| e.to_string())?;
+                        let refresh = matches!(query_view_state(conn, OWNER, PROPERTY, &cfg), Ok("pending" | "unknown"));
+                        Ok((snapshot, results, refresh))
+                    })
+                }).await.unwrap();
+                assert_eq!(results.len(), 80);
+                db.write(move |conn| {
+                    let fact = Triple::new(&format!("bench:receipt{iteration}"), "rdf:type", Object::Iri("bench:Receipt".into()));
+                    crate::owl::assert_raw_triples(conn, &[fact], "bench").map(|_| String::new())
+                }).await.unwrap();
+                let cfg = config.clone();
+                let sample = db.write(move |conn| {
+                    let started = Instant::now();
+                    let result = commit_query_result(conn, OWNER, PROPERTY, Some(QueryEvaluation {
+                        snapshot, config: cfg, results, refresh_proof: refresh,
+                    }));
+                    let ns = started.elapsed().as_nanos();
+                    assert_eq!(result, Ok(false));
+                    Ok(ns.to_string())
+                }).await.unwrap().parse::<u128>().unwrap();
+                if iteration >= 5 {
+                    writer_ns += sample;
+                }
+            }
+            println!("writer_benchmark pair={pair} measured=20 entities=1200 writer_ns={writer_ns}");
+        }
+    }
+
     #[tokio::test]
     async fn empty_query_receipt_survives_restart_and_rejects_an_overtaken_empty_set() {
         let dir = tempfile::tempdir().unwrap();
@@ -1620,16 +1748,16 @@ mod tests {
         let overtaken = crate::owl::current_snapshot_tx(&reopened).unwrap();
         assert_eq!(view(&reopened), "pending");
         assert_eq!(crate::owl::current_snapshot_tx(&reopened).unwrap(), overtaken);
-        assert!(commit_query_result(&mut reopened, owner, property, &config, old, &[]).is_err());
+        assert!(commit_fixture_query_result(&mut reopened, owner, property, &config, old, &[]).is_err());
         assert_eq!(state(&reopened).as_deref(), Some("query_empty"));
-        assert!(commit_latest_query_result(&mut reopened, owner, property, &config, old, &[]).unwrap());
+        assert!(refresh_query_result(&db, owner, property).await.unwrap());
         assert_eq!(state(&reopened).as_deref(), Some("query_nonempty"));
         assert_eq!(view(&reopened), "current");
         let members = crate::owl::get_all_iri_properties(&reopened, owner, property).unwrap();
         assert_eq!(members.len(), 1);
         assert!(members.iter().any(|id| id == "test:target"));
         let after_refresh = crate::owl::current_snapshot_tx(&reopened).unwrap();
-        assert!(!commit_latest_query_result(&mut reopened, owner, property, &config, old, &[]).unwrap());
+        assert!(!refresh_query_result(&db, owner, property).await.unwrap());
         assert_eq!(crate::owl::current_snapshot_tx(&reopened).unwrap(), after_refresh);
         process_entity_update(app.handle(), &db, owner, &mut cache, &mut predicates,
             false, &[], &["rdf:type".to_owned()], None).await.unwrap();
@@ -1654,7 +1782,7 @@ mod tests {
             }),
         ]);
         let before = crate::owl::current_snapshot_tx(&conn).unwrap();
-        assert!(commit_query_result(&mut conn, owner, prop, &config, before, &[]).unwrap());
+        assert!(commit_fixture_query_result(&mut conn, owner, prop, &config, before, &[]).unwrap());
         let view = |conn: &Connection| query_view_state(conn, owner, prop, &config).unwrap();
         assert_eq!(view(&conn), "empty");
         write(&mut conn, &[
@@ -1668,12 +1796,12 @@ mod tests {
         write(&mut conn, &(0..65).map(|n| link(&format!("test:b{n}"),"rdf:type","test:Other")).collect::<Vec<_>>());
         assert_eq!(view(&conn), "empty");
         let after = crate::owl::current_snapshot_tx(&conn).unwrap();
-        assert!(!commit_query_result(&mut conn, owner, prop, &config, after, &[]).unwrap());
+        assert!(!commit_fixture_query_result(&mut conn, owner, prop, &config, after, &[]).unwrap());
         assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), after);
         write(&mut conn, &[link("test:new", "test:owner", owner)]);
         assert_eq!(view(&conn), "pending");
         let revision = crate::owl::current_snapshot_tx(&conn).unwrap();
-        assert!(commit_query_result(&mut conn, owner, prop, &config, revision, &["test:new".into()]).unwrap());
+        assert!(commit_fixture_query_result(&mut conn, owner, prop, &config, revision, &["test:new".into()]).unwrap());
         assert_eq!(view(&conn), "current");
         write(&mut conn, &[link("test:new", "test:owner", "test:b")]);
         assert_eq!(view(&conn), "pending");
@@ -1696,7 +1824,7 @@ mod tests {
         ], "isolated").unwrap();
         let commit = |db: &mut Connection| {
             let tx = crate::owl::current_snapshot_tx(db).unwrap();
-            commit_query_result(db, owner, prop, &config, tx, &[]).unwrap()
+            commit_fixture_query_result(db, owner, prop, &config, tx, &[]).unwrap()
         };
         assert!(commit(&mut conn));
         crate::owl::assert_raw_triples(&mut conn, &[link("test:new", "rdf:type", "test:Target")], "isolated").unwrap();

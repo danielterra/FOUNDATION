@@ -2,7 +2,7 @@ use crate::owl::materialization::{
     emit_progress, MaterializationCorrelation, MaterializationTerminal,
 };
 use crate::owl::Connection;
-use foundation_core::owl::materialization::ComputedPropertyKind;
+use foundation_core::owl::materialization::{ComputedPropertyKind, SnapshotDependencies};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -2170,7 +2170,7 @@ fn formula_dependency_keys(
     instance: &str,
     property: &str,
     verified_at: Option<i64>,
-) -> Result<Option<Vec<(Option<String>, String)>>, String> {
+) -> Result<Option<SnapshotDependencies>, String> {
     dependency_keys(conn, instance, property, verified_at, true)
 }
 
@@ -2180,13 +2180,14 @@ fn dependency_keys(
     property: &str,
     verified_at: Option<i64>,
     allow_evaluation: bool,
-) -> Result<Option<Vec<(Option<String>, String)>>, String> {
+) -> Result<Option<SnapshotDependencies>, String> {
     use crate::owl::get_literal_property;
     let mut dependencies = HashSet::new();
+    let mut query_snapshots = Vec::new();
+    let mut has_scoped_query = false;
     let mut pending = vec![property.to_owned()];
     let mut visited = HashSet::new();
     dependencies.insert((Some(instance.to_owned()), "rdf:type".to_string()));
-    dependencies.insert((None, "rdfs:subClassOf".to_string()));
     while let Some(p) = pending.pop() {
         if !visited.insert(p.clone()) {
             continue;
@@ -2209,6 +2210,7 @@ fn dependency_keys(
             dependencies.insert((Some(call.source_prop.clone()), "rdfs:domain".into()));
             dependencies.insert((Some(call.source_prop.clone()), "foundation:queryConfig".into()));
             let mut relation_owner = None;
+            let mut scoped = false;
             if let Some(definition) = get_literal_property(conn, &call.source_prop, "foundation:queryConfig")
                 .map_err(|e| e.to_string())?
             {
@@ -2219,28 +2221,57 @@ fn dependency_keys(
                 match query_input(conn, instance, &call.source_prop, &marker, &definition, verified_at, allow_evaluation)? {
                     QueryInput::Pending => return Ok(None),
                     QueryInput::Inverse => {}
-                    QueryInput::Direct(write_guards) => {
-                        // A membership change may precede the corresponding
-                        // edge update. Guard it through the serialized write,
-                        // without making the writer's own rdf:type stale.
-                        dependencies.extend(write_guards.into_iter().map(|key| (None, key)));
+                    QueryInput::Direct(mut proof) => {
                         relation_owner = Some(instance.to_owned());
                         dependencies.insert((Some(marker.clone()), "foundation:materializationState".into()));
                         dependencies.insert((Some(marker), "foundation:sourceSnapshotTx".into()));
+                        if call.temporal.is_none() && call.func != crate::owl::aggregation::AggregationFunc::Count {
+                            if verified_at.is_some() {
+                                // query_input already confirmed membership against the
+                                // receipt. Check the values read from those members.
+                                // The write guard also covers changes during evaluation.
+                                for member in proof.members {
+                                    dependencies.extend(call.sub_prop.iter().map(|predicate| {
+                                        (Some(member.clone()), predicate.clone())
+                                    }));
+                                }
+                            } else {
+                                proof.member_predicates.extend(call.sub_prop.iter().cloned());
+                                query_snapshots.push(proof);
+                            }
+                            scoped = true;
+                            has_scoped_query = true;
+                        } else {
+                            let mut keys = HashSet::from(["rdf:type".to_owned()]);
+                            crate::commands::query_worker::add_query_inputs(&mut keys, &proof.config);
+                            dependencies.extend(keys.into_iter().map(|key| (None, key)));
+                        }
                     }
                 }
             }
+            if !scoped {
+                dependencies.extend(call.sub_prop.into_iter().map(|p| (None, p)));
+                dependencies.extend(call.filters.into_iter().map(|filter| (None, filter.property_iri)));
+            }
             dependencies.insert((relation_owner, call.source_prop));
-            dependencies.extend(call.sub_prop.into_iter().map(|p| (None, p)));
-            dependencies.extend(call.filters.into_iter().map(|filter| (None, filter.property_iri)));
             if let Some(spec) = call.temporal {
                 dependencies.insert((None, spec.timestamp_property));
             }
         }
     }
+    if !has_scoped_query || resolve_calculated_kind(conn, property) != ComputedPropertyKind::Aggregation {
+        dependencies.insert((None, "rdfs:subClassOf".into()));
+    } else {
+        // Query target types and aggregate navigation use exact types.
+        // Hierarchy can still change which domain applies to the owner.
+        for kind in crate::owl::get_all_iri_properties(conn, instance, "rdf:type").map_err(|e| e.to_string())? {
+            let ancestors = crate::owl::Class::get_ancestor_iris(conn, &kind).map_err(|e| e.to_string())?;
+            dependencies.extend(ancestors.into_iter().map(|class| (Some(class), "rdfs:subClassOf".into())));
+        }
+    }
     let mut dependencies = dependencies.into_iter().collect::<Vec<_>>();
     dependencies.sort();
-    Ok(Some(dependencies))
+    Ok(Some(SnapshotDependencies { keys: dependencies, queries: query_snapshots }))
 }
 
 /// Decides the `object_datatype` to store for a calculated value, from the

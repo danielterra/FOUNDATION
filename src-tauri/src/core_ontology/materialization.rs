@@ -1,3 +1,4 @@
+use foundation_core::owl::materialization::SnapshotDependencies;
 use crate::owl::{Class, ClassType, Object, Property, PropertyType, Triple};
 use foundation_core::owl::materialization::ComputedPropertyKind;
 
@@ -156,10 +157,10 @@ pub async fn append_formula_result_if_fresh(
     value: String,
     datatype: String,
     snapshot_tx: i64,
-    dependencies: Vec<(Option<String>, String)>,
+    dependencies: impl Into<SnapshotDependencies>,
 ) -> Result<i64, String> {
     append_result_if_fresh(executor, instance, property, value, datatype, snapshot_tx,
-        dependencies, ComputedPropertyKind::Formula).await
+        dependencies.into(), ComputedPropertyKind::Formula).await
 }
 
 pub(crate) async fn append_aggregate_if_fresh(
@@ -169,7 +170,7 @@ pub(crate) async fn append_aggregate_if_fresh(
     value: String,
     datatype: String,
     snapshot_tx: i64,
-    dependencies: Vec<(Option<String>, String)>,
+    dependencies: SnapshotDependencies,
 ) -> Result<i64, String> {
     append_result_if_fresh(executor, instance, property, value, datatype, snapshot_tx,
         dependencies, ComputedPropertyKind::Aggregation).await
@@ -182,12 +183,15 @@ async fn append_result_if_fresh(
     value: String,
     datatype: String,
     snapshot_tx: i64,
-    dependencies: Vec<(Option<String>, String)>,
+    mut dependencies: SnapshotDependencies,
     kind: ComputedPropertyKind,
 ) -> Result<i64, String> {
     let record = formula_materialization_iri(&instance, &property);
     let companions = formula_materialization_facts(&record, &instance, &property, snapshot_tx);
-    foundation_core::owl::materialization::write_computed_property_state_if_snapshot_current(
+    if !dependencies.queries.is_empty() {
+        dependencies.keys.push((Some(record.clone()), "foundation:sourceSnapshotTx".into()));
+    }
+    foundation_core::owl::materialization::write_computed_property_state_with_dependencies(
         executor,
         instance,
         property,
@@ -196,10 +200,7 @@ async fn append_result_if_fresh(
         "foundation:materializationState".to_string(),
         "current".to_string(),
         snapshot_tx,
-        dependencies
-            .into_iter()
-            .map(|(subject, predicate)| (subject.unwrap_or_default(), predicate))
-            .collect(),
+        dependencies,
         companions,
         kind,
         "foundation:formula".to_string(),
@@ -215,11 +216,15 @@ pub async fn append_formula_waiting_if_fresh(
     instance: String,
     property: String,
     snapshot_tx: i64,
-    dependencies: Vec<(Option<String>, String)>,
+    dependencies: impl Into<SnapshotDependencies>,
 ) -> Result<i64, String> {
+    let mut dependencies = dependencies.into();
     let record = formula_materialization_iri(&instance, &property);
     let companions = formula_materialization_facts(&record, &instance, &property, snapshot_tx);
-    foundation_core::owl::materialization::write_computed_property_state_if_snapshot_current(
+    if !dependencies.queries.is_empty() {
+        dependencies.keys.push((Some(record.clone()), "foundation:sourceSnapshotTx".into()));
+    }
+    foundation_core::owl::materialization::write_computed_property_state_with_dependencies(
         executor,
         instance,
         property,
@@ -228,10 +233,7 @@ pub async fn append_formula_waiting_if_fresh(
         "foundation:materializationState".to_string(),
         "awaiting_input".to_string(),
         snapshot_tx,
-        dependencies
-            .into_iter()
-            .map(|(subject, predicate)| (subject.unwrap_or_default(), predicate))
-            .collect(),
+        dependencies,
         companions,
         ComputedPropertyKind::Formula,
         "foundation:formula".to_string(),
