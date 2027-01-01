@@ -128,6 +128,12 @@ fn sync_import_scope_calculated_properties(conn: &mut Connection) -> Result<(), 
             .map_err(|error| error.to_string())?;
         crate::owl::aggregation::validate_aggregation_references(conn, formula)
             .map_err(|error| error.to_string())?;
+        // @story foundation:UserStory_1798821765772
+        // @ac foundation:AcceptanceCriterion_1798821765888
+        // @ac foundation:AcceptanceCriterion_1798821765897
+        if super::defer_calculated_count_seeds() {
+            continue;
+        }
         if Property::get(conn, iri)
             .map_err(|e| e.to_string())?
             .and_then(|property| property.aggregation)

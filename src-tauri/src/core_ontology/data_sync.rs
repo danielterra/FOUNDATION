@@ -747,6 +747,12 @@ fn ensure_data_source_calculated_count(
         .map_err(|error| format!("DataSource calculated count property {iri}: {error}"))?;
     crate::owl::aggregation::validate_aggregation_references(conn, aggregation)
         .map_err(|error| format!("DataSource calculated count property {iri}: {error}"))?;
+    // @story foundation:UserStory_1798821765772
+    // @ac foundation:AcceptanceCriterion_1798821765888
+    // @ac foundation:AcceptanceCriterion_1798821765897
+    if super::defer_calculated_count_seeds() {
+        return Ok(());
+    }
     let existing_aggregation = Property::get(conn, iri)
         .map_err(|error| error.to_string())?
         .and_then(|property| property.aggregation);

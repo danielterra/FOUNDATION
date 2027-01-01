@@ -24,5 +24,18 @@ pub mod whatsapp;
 pub mod widget_shortcuts;
 pub(crate) mod whatsapp_mentions;
 
+/// Set FOUNDATION_DEFER_CALCULATED_COUNT_SEEDS=1 before starting Desktop to
+/// restore the five DataSource and two WhatsAppImportScope counts manually.
+/// Omit the setting on the next normal start to resume automatic provisioning.
+// @story foundation:UserStory_1798821765772
+// @ac foundation:AcceptanceCriterion_1798821765843
+// @ac foundation:AcceptanceCriterion_1798821765906
+fn defer_calculated_count_seeds() -> bool {
+    std::env::var("FOUNDATION_DEFER_CALCULATED_COUNT_SEEDS").as_deref() == Ok("1")
+}
+
 #[cfg(test)]
 mod data_sync_installation_tests;
+
+#[cfg(test)]
+mod count_seed_tests;
