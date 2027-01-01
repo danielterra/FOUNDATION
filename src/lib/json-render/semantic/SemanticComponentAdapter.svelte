@@ -6,6 +6,7 @@
   import { getContext, tick } from 'svelte';
   import { Button } from '#lib/components/ui/button';
   import * as Tooltip from '#lib/components/ui/tooltip';
+  import { isIconUrl, resolveIconSrc } from '#lib/utils/icon';
   import { resolveDecisionPresentation } from './decisionPresentation';
   import CodeEditor from '#lib/components/widgets/inspector/CodeEditor.svelte';
   import QueryConfigEditor from '#lib/components/widgets/inspector/QueryConfigEditor.svelte';
@@ -27,7 +28,7 @@
   import ArchitectureRelationshipBinding from '#lib/components/widgets/ArchitectureRelationshipBinding.svelte';
   import BooleanSwitch from './BooleanSwitch.svelte';
   import RecordsFilters from './RecordsFilters.svelte';
-  import type { FilterBinding } from './recordsReferenceFilters';
+  import { isTextStatusColumn, type FilterBinding } from './recordsReferenceFilters';
   import RecordsPresentation from './RecordsPresentation.svelte';
   import { legacyWhatsAppPlaceholderMediaType, transcriptionAvatarInitials, transcriptionExtractionStatusMessage, transcriptionFileReady, transcriptionIngestionPresentation, transcriptionIsStatus, transcriptionScopeLabel, transcriptionCountLabel, transcriptionMediaPresentation, transcriptionMediaStatusMessage, transcriptionPayloadHasMedia, transcriptionPayloadPresentation } from './transcriptionPresentation';
 
@@ -40,6 +41,8 @@
   let { props, componentType, children, emit, on, bindings = {} }: SemanticProps = $props();
   const componentContractVersions = getContext<Record<string, number | null>>(SEMANTIC_COMPONENT_CONTRACT_VERSIONS);
   let componentContractVersion = $derived(componentContractVersions?.[componentType] ?? null);
+  // @story foundation:UserStory_1798720457230
+  // @ac foundation:AcceptanceCriterion_1798720439209
   let numericVariant = $derived(resolveNumericVariant(props.numericVariant, componentContractVersion));
   const componentInstanceId = $props.id();
   const semanticDomIds = createSemanticDomIds(componentInstanceId);
@@ -133,6 +136,11 @@
     return sources.flatMap(source => [source.fields ?? {}, ...(source.relatedRecords ?? []).map(related => related.fields)])
       .flatMap(fields => Object.entries(fields)).find(([, iri]) => iri === 'foundation:messageScope')?.[0];
   });
+  // @story foundation:UserStory_1796701883751
+  // @ac foundation:AcceptanceCriterion_1798843837752
+  // @ac foundation:AcceptanceCriterion_1798843837797
+  // @ac foundation:AcceptanceCriterion_1798844262135
+  let recordsBinding = $derived(props.__ontologyRecordsBinding as FilterBinding | undefined);
   let recordsMode = $derived(recordsPresentation.mode ?? 'table');
   let transcriptionSenderColumn = $derived(String(props.senderColumn ?? ''));
   let transcriptionTimestampColumn = $derived(String(props.timestampColumn ?? ''));
@@ -560,7 +568,9 @@
   function recordCell(row: SemanticRecordsRow, column: typeof recordsColumns[number]) {
     const item = row.values[column.id]?.[0];
     if (!item) return '—';
-    if (item.isObjectProperty) return item.valueLabel ?? item.value;
+    if (item.isObjectProperty) return isTextStatusColumn(column, recordsBinding)
+      ? (item.valueLabel && item.valueLabel !== item.value ? item.valueLabel : '—')
+      : (item.valueLabel ?? item.value);
     if (column.id === messageScopeKey) return transcriptionScopeLabel(item.value) ?? item.value;
     if (item.datatype === 'xsd:boolean' || item.datatype === 'http://www.w3.org/2001/XMLSchema#boolean') {
       if (item.value === 'true' || item.value === '1') return 'Sim';
@@ -672,7 +682,9 @@
       {:else if valuePage.error && !valuePage.items.length}
         <div class="binding-error" role="alert"><span>{valuePage.error}</span><Button variant="outline" size="sm" onclick={() => entityBindingContext?.retry(valuePage.propertyIri)}>Tentar novamente</Button></div>
       {:else if valuePage.items.length}
-        <CalculationStatus state={valuePage.calculationState} hasValue />
+        {#if numericVariant !== 'card' || !['number', 'currency', 'percentage'].includes(String(props.valueType)) || valuePage.items.some(item => item.isObjectProperty)}
+          <CalculationStatus state={valuePage.calculationState} hasValue />
+        {/if}
         <div class="bound-value-list">
           {#each valuePage.items as item, index (`${item.value}:${index}`)}
             {#if item.isObjectProperty && item.valueEntityKind}
@@ -689,6 +701,7 @@
                 value={item.value}
                 unit={String(props.unit ?? valuePage.unitLabel ?? '') || undefined}
                 calculationState={valuePage.calculationState}
+                showCalculationStatus={numericVariant === 'card' && !valuePage.items.some(item => item.isObjectProperty)}
               />
             {:else}
               <output class="read-only-value">{@render boundText(item)}{#if props.unit}<span>{props.unit}</span>{/if}</output>
@@ -698,7 +711,11 @@
         {#if valuePage.error}<p class="binding-error" role="alert">{valuePage.error}</p>{/if}
         {#if valuePage.hasMore}<Button variant="outline" size="sm" disabled={valuePage.loadingMore} onclick={() => entityBindingContext?.loadMore(valuePage.propertyIri)}><span class="material-symbols-outlined" aria-hidden="true">{valuePage.loadingMore ? 'progress_activity' : 'expand_more'}</span>{valuePage.loadingMore ? 'Carregando…' : 'Mostrar mais'}</Button>{/if}
       {:else if valuePage.calculationState && valuePage.calculationState !== 'current'}
-        <CalculationStatus state={valuePage.calculationState} hasValue={false} showDash />
+        {#if numericVariant === 'card' && ['number', 'currency', 'percentage'].includes(String(props.valueType))}
+          <NumericValue variant="card" value={null} unit={String(props.unit ?? valuePage.unitLabel ?? '') || undefined} calculationState={valuePage.calculationState} showCalculationStatus />
+        {:else}
+          <CalculationStatus state={valuePage.calculationState} hasValue={false} showDash />
+        {/if}
       {:else}
         <p class="supporting-text">Sem valor registrado.</p>
       {/if}
@@ -1201,7 +1218,7 @@
         {#if recordsFilterOpen || recordsPage.criteria.filters.length}
           {#key JSON.stringify([recordsElementId, entityBindingContext?.getSourceEntityIri?.()])}
             <RecordsFilters bind:this={recordsFilterField} columns={recordsColumns} page={recordsPage}
-              binding={props.__ontologyRecordsBinding as FilterBinding | undefined} ids={semanticDomIds}
+              binding={recordsBinding} ids={semanticDomIds}
               apply={(filters) => {
                 if (recordsPage) entityBindingContext?.loadRecords(recordsElementId, { ...recordsPage.criteria, filters });
               }} />
@@ -1210,9 +1227,9 @@
       </div>
       {#each recordsPage.sources as source (source.alias)}
         {#if source.calculationState && source.calculationState !== 'current'}
-          <div>
+          <div class="records-source-state">
             {#if recordsPage.sources.length > 1}<span>{source.label ?? source.alias}</span>{/if}
-            <CalculationStatus state={source.calculationState} hasValue={recordsPage.rows.some(row => row.sourceAlias === source.alias)} showDash />
+            <CalculationStatus state={source.calculationState} hasValue={recordsPage.rows.some(row => row.sourceAlias === source.alias)} compact collection />
           </div>
         {/if}
       {/each}
@@ -1259,15 +1276,19 @@
                   onclick={(event) => openRecordFromRow(event, row.entityIri)}
                   onkeydown={(event) => openRecordFromRowKeyboard(event, row.entityIri)}
                 >
-                  {#each recordsColumns as column (column.id)}
+                  {#each recordsColumns as column, columnIndex (column.id)}
                     {@const cellItem = row.values[column.id]?.[0]}
-                    <td data-column-type={column.valueType}>
+                    <td data-column-type={column.valueType} data-status-text={isTextStatusColumn(column, recordsBinding) || undefined}>
+                      {#if columnIndex === 0}
+                        {#if row.icon && isIconUrl(row.icon)}<img class="records-item-icon" src={resolveIconSrc(row.icon)} alt="" />
+                        {:else}<span class="records-item-icon material-symbols-outlined" aria-hidden="true">{row.icon ?? 'description'}</span>{/if}
+                      {/if}
                       <CalculationStatus state={row.calculationStates?.[column.id]} hasValue={Boolean(cellItem)} />
                       {#if row.calculationStates?.[column.id] === 'empty' && !cellItem}
                         <!-- The empty collection is already labelled above. -->
                       {:else if column.id === messageScopeKey && cellItem?.value === 'status'}
                         <strong>Status do WhatsApp</strong>
-                      {:else if cellItem?.isObjectProperty}
+                      {:else if cellItem?.isObjectProperty && !isTextStatusColumn(column, recordsBinding)}
                         <OntologyEntityReferenceChip kind={cellItem.valueEntityKind ?? 'individual'} label={cellItem.valueLabel ?? cellItem.value} icon={cellItem.valueIcon} entityIri={cellItem.value} onopen={(iri) => entityBindingContext?.openEntity(iri)} />
                       {:else if cellItem && (column.valueType === 'date' || column.valueType === 'date_time')}
                         {@const date = dateValue(cellItem.value, column.valueType)}
@@ -1594,6 +1615,7 @@
   .information-block:has(> .bound-value-list.metric-value) { background: var(--color-surface-2); padding: var(--spacing-field-group); gap: var(--spacing-label-to-value); }
   .bound-value-list.metric-value { font-size: var(--type-title); font-weight: var(--weight-primary-title); font-variant-numeric: tabular-nums; color: var(--text-primary); }
   .information-block:first-child > .bound-value-list.metric-value { font-size: var(--type-display); }
+  :global(.semantic-children) > .value-entry.numeric-value:has(:global(.numeric-renderer-card)) { container: numeric-tile / inline-size; }
   .bound-value-list { display: grid; justify-items: start; gap: var(--spacing-control-internal); min-width: 0; }
   .binding-error { display: flex; align-items: center; flex-wrap: wrap; gap: var(--spacing-control-internal); color: var(--color-error); overflow-wrap: anywhere; }
   .validation-message { color: var(--color-success); font-size: var(--type-body-compact); }
@@ -1656,9 +1678,11 @@
   .distribution-total strong { text-align: end; }
   .records-filter-count { color: var(--text-accent); font-size: var(--type-label); }
   .records-block > .comparison-heading { align-items: center; }
+  .records-source-state { display: flex; flex-wrap: wrap; gap: var(--spacing-inline-related); align-items: center; font-size: var(--type-label); color: var(--text-secondary); }
+  .semantic-block.records-block > .comparison-heading h2 { font-size: var(--type-title); font-weight: var(--weight-primary-title); color: var(--text-primary); }
   .records-table-scroll { overflow-x: auto; container-type: inline-size; }
   @container (max-width: 38rem) {
-    .records-table:has(thead th:is(:nth-child(4), :nth-child(5)):last-child):not(:has([data-column-type="currency"])) {
+    .records-table:has(thead th:is(:nth-child(4), :nth-child(5)):last-child):not(:has([data-column-type="currency"], .records-source)) {
       table-layout: fixed;
     }
     .records-table :is(th, td) { padding-inline: var(--spacing-label-to-value); }
@@ -1668,12 +1692,14 @@
   }
   .records-table-scroll:focus-visible { outline: var(--size-hud-frame-line) solid var(--color-interactive); outline-offset: 2px; }
   .records-table { width: 100%; border-collapse: collapse; color: var(--text-primary); }
-  .records-table th, .records-table td { padding: var(--spacing-control-internal); text-align: start; vertical-align: top; border-block-end: var(--size-hud-frame-line) solid var(--color-hud-line-subtle); }
+  .records-table th, .records-table td { padding: var(--spacing-control-internal); text-align: start; vertical-align: top; border-block-end: var(--size-hud-frame-line) solid color-mix(in srgb, var(--text-primary) 12%, transparent); }
   .records-table th { color: var(--text-secondary); font-size: var(--type-label); font-weight: var(--weight-primary-title); }
   .records-table td { font-size: var(--type-body); overflow-wrap: anywhere; }
+  .records-table td[data-status-text] { overflow-wrap: normal; word-break: normal; }
+  .records-table td:has(> .records-source) { width: 1%; white-space: nowrap; overflow-wrap: normal; }
+  .records-item-icon { display: inline-block; width: 1.2em; height: 1.2em; margin-inline-end: var(--spacing-inline-related); vertical-align: text-bottom; object-fit: contain; color: inherit; font-size: var(--type-icon-small); }
   .records-table :is(th, td):is([data-column-type="currency"], [data-column-type="number"], [data-column-type="percentage"]) { text-align: end; white-space: nowrap; font-variant-numeric: tabular-nums; overflow-wrap: normal; }
   .records-row:nth-child(even) > td { background: var(--color-surface-2); }
-  .records-row:focus-within > td { background: var(--color-action-hover-surface); }
   .records-table td[data-column-type="date"], .records-table td[data-column-type="date_time"] { white-space: normal; }
   .date-value-display { display: grid; gap: var(--spacing-label-to-value); min-width: 0; }
   .date-value-absolute { white-space: nowrap; }
@@ -1681,9 +1707,9 @@
   .records-sort { display: inline-flex; align-items: center; gap: var(--spacing-inline-related); padding: 0; color: var(--color-interactive); font: inherit; background: transparent; border: 0; cursor: pointer; }
   .records-sort .material-symbols-outlined { font-size: var(--type-icon-small); }
   .records-row { cursor: pointer; }
-  .records-row:hover > td { background: var(--color-action-hover-surface); }
+  .records-row:hover:not(:has(:is(button, a, input, select, textarea, [role="button"]):hover)) > td,
+  .records-row:focus-visible > td { background: var(--color-selection-subtle); color: var(--color-action-hover); }
   .records-row:focus-visible { outline: var(--size-hud-frame-line) solid var(--color-selection); outline-offset: -1px; }
-  .records-row:focus-visible > td { background: var(--color-action-hover-surface); }
   .records-pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--spacing-control-internal); }
   .supplemental-info { min-width: 0; }
   .supplemental-info > summary { color: var(--color-action); min-height: var(--size-touch-target); font-size: var(--type-body); padding-inline: var(--spacing-control-internal); }

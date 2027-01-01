@@ -4,7 +4,7 @@ import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { createJiti } from 'jiti';
 
 const jiti = createJiti(import.meta.url);
-const { addReference, referenceSearch } = await jiti.import<typeof import('./recordsReferenceFilters')>('./recordsReferenceFilters.ts');
+const { addReference, isReferenceFilterColumn, referenceSearch } = await jiti.import<typeof import('./recordsReferenceFilters')>('./recordsReferenceFilters.ts');
 const status = { sources: [{ source: 'entity' as const, propertyIri: 'test:items', alias: 'items', fields: { state: 'foundation:hasStatus' } }] };
 const source = { sources: [{ source: 'entity' as const, propertyIri: 'test:items', alias: 'items', fields: { owner: 'test:owner' } }] };
 const page = (propertyIri: string, choices: string[]) => JSON.stringify({
@@ -90,4 +90,18 @@ test('reads every declared option at the same revision and refuses a repeated cu
   assert.equal((await search()('fim'))[0].id, 'test:last');
   repeat = true;
   await assert.rejects(search()('fim'), /cursor/);
+});
+
+ test('text presentation of status keeps reference filter even on empty pages', () => {
+  assert.equal(isReferenceFilterColumn({ id: 'state', label: 'Estado', valueType: 'text' }, status), true);
+  assert.equal(isReferenceFilterColumn({ id: 'item', label: 'Item', valueType: 'text' }, status), false);
+  assert.equal(isReferenceFilterColumn({ id: 'owner', label: 'Responsável', valueType: 'reference' }, source), true);
+});
+
+test('a mixed binding cannot turn an unrelated reference into a status', () => {
+  const field = { id: 'state', label: 'Estado', valueType: 'text' as const };
+  const other = { ...source.sources[0], alias: 'other', fields: { state: 'test:owner' } };
+  assert.equal(isReferenceFilterColumn(field, { sources: [status.sources[0], other] }), false);
+  assert.equal(isReferenceFilterColumn(field, { sources: [] }), false);
+  assert.equal(isReferenceFilterColumn({ ...field, valueType: 'reference' }, { sources: [other] }), true);
 });

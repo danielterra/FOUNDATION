@@ -16,6 +16,15 @@ export function calculationLabel(state, hasValue) {
   return (names.get(state) ?? 'Estado desconhecido') + (hasValue ? ' · valor anterior' : '');
 }
 
+// Compact card text; the full description remains available to assistive
+// technology and as a tooltip through calculationLabel.
+export function calculationCardLabel(state, hasValue) {
+  if (!state || state === 'current') return '';
+  if (state === 'empty' && !hasValue) return 'Sem resultados';
+  return ({ pending: 'Pendente', running: 'Calculando', awaiting_input: 'Sem dados',
+    failed: 'Falha', unknown: 'Não confirmado' })[state] ?? 'Não confirmado';
+}
+
 // Late notifications carry no state. Always reread the visible owner's
 // snapshot, including transitions that did not change the last value.
 export function observeCalculations(listen, matches, invalidate, refresh) {

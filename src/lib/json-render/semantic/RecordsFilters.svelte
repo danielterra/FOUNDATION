@@ -2,11 +2,12 @@
   // @story foundation:UserStory_1796701883751
   // @ac foundation:AcceptanceCriterion_1796701856091
   // @traceability-gap missing-ac Reference multiselect for Records (foundation:Solution_1798584301570).
+  // @ac foundation:AcceptanceCriterion_1798843837797
   import { untrack } from 'svelte';
   import { Button } from '#lib/components/ui/button';
   import EntitySearchCombobox from '#lib/components/widgets/inspector/EntitySearchCombobox.svelte';
   import type { SemanticRecordsColumn, SemanticRecordsPageState } from './entityBindingContext';
-  import { addReference, referenceSearch, type FilterBinding, type RecordsFilter, type ReferenceOption } from './recordsReferenceFilters';
+  import { addReference, isReferenceFilterColumn, referenceSearch, type FilterBinding, type RecordsFilter, type ReferenceOption } from './recordsReferenceFilters';
 
   let { columns, binding, page, ids, apply }: {
     columns: SemanticRecordsColumn[];
@@ -21,7 +22,7 @@
   let filters = $derived(page.criteria.filters);
   let columnId = $state(untrack(() => filters[0]?.columnId ?? ''));
   let column = $derived(columns.find(c => c.id === columnId));
-  let reference = $derived(column?.valueType === 'reference');
+  let reference = $derived(isReferenceFilterColumn(column, binding));
   let labels = $state<Record<string, string>>({});
   let input = $state('');
   let operator = $state<RecordsFilter['operator']>('contains');
@@ -48,7 +49,7 @@
 
   function description(f: RecordsFilter) {
     const col = columns.find(c => c.id === f.columnId);
-    if (col?.valueType === 'reference' && f.operator === 'equals') {
+    if (isReferenceFilterColumn(col, binding) && f.operator === 'equals') {
       return labels[key(f.columnId, f.value)] ??
         page.rows.flatMap(row => row.values[f.columnId] ?? []).find(v => v.value === f.value)?.valueLabel ?? f.value;
     }

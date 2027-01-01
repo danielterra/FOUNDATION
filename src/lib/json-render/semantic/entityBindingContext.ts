@@ -54,10 +54,13 @@ export type SemanticRecordsCriteria = {
 };
 
 export type SemanticRecordsSource = { alias: string; calculationState?: string; label?: string; classIri?: string };
+// @story foundation:UserStory_1796701883751
+// @ac foundation:AcceptanceCriterion_1798843837752
 export type SemanticRecordsRow = {
   calculationStates?: Record<string, string>;
   entityIri: string;
   sourceAlias: string;
+  icon?: string | null;
   values: Record<string, BoundPropertyItem[]>;
   relatedRecords?: Record<string, Record<string, BoundPropertyItem[]>>;
   relatedRecordEntityIris?: Record<string, string>;

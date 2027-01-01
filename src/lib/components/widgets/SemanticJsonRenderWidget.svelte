@@ -1,5 +1,6 @@
 <script lang="ts">
   import { listen as listenToFields } from '@tauri-apps/api/event';
+  import { recordsTableSources, recordIcon } from '#lib/json-render/semantic/recordsTableMetadata.js';
   import { observeCalculations } from '#lib/calculationDisplay.js';
   import { onDestroy, onMount, setContext, tick } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
@@ -39,6 +40,7 @@ import { semanticWidthLimit, addWhatsAppDeliveryProjection, buildRuntimeSemantic
     valueLabel?: string | null;
     valueIcon?: string | null;
   };
+
   type EntityData = { id: string; label?: string; snapshotTx?: number; properties?: PropertyValue[] };
   type PropertyCursor = { entityIri: string; predicate: string; snapshotTx: number; valueKey: string; valueTx: number; datatype?: string | null; language?: string | null; objectType: string } | null;
   type SnapshotItem = { valueType: string; value: string; datatype?: string | null; language?: string | null; entityKind?: 'class' | 'individual' | null; label?: string | null; icon?: string | null; status?: BoundPropertyItem['valueStatus']; projectedProperties?: SnapshotPage[] | null };
@@ -539,12 +541,17 @@ import { semanticWidthLimit, addWhatsAppDeliveryProjection, buildRuntimeSemantic
       const element = spec?.elements[elementId];
       const isTranscription = element?.type === 'Transcription';
       const initialWindow = element?.props?.initialWindow === 'earliest' ? 'earliest' : 'latest';
+      const mode = (element?.props?.presentation as { mode?: string } | undefined)?.mode ?? 'table';
+      // @story foundation:UserStory_1796701883751
+      // @ac foundation:AcceptanceCriterion_1798843837752
+      const tableMetadata = element?.type === 'Records' && mode === 'table'
+        ? recordsTableSources(recordsBinding.sources) : null;
       const requestSort = isTranscription ? resolveTranscriptionPageSort(criteria.sort, initialWindow) : criteria.sort;
       const raw = await invoke<string>('widget_inspector__get_entity_records_page', {
         request: {
           entityIri: sourceEntityIri,
           snapshotTx: sourceSnapshotTx,
-          sources: recordsBinding.sources,
+          sources: tableMetadata?.sources ?? recordsBinding.sources,
           filters: [...criteria.filters, ...(criteria.timeRange ? [
             { columnId: criteria.timeRange.columnId, operator: 'gte', value: criteria.timeRange.start },
             { columnId: criteria.timeRange.columnId, operator: 'lt', value: criteria.timeRange.end },
@@ -559,6 +566,7 @@ import { semanticWidthLimit, addWhatsAppDeliveryProjection, buildRuntimeSemantic
       const rows: SemanticRecordsRow[] = response.rows.map((row) => ({
         entityIri: row.entityIri,
         sourceAlias: row.sourceAlias,
+        icon: tableMetadata ? recordIcon(row.values[tableMetadata.keysBySource[row.sourceAlias]?.icon ?? ''] ?? [], row.values[tableMetadata.keysBySource[row.sourceAlias]?.type ?? ''] ?? []) : null,
         calculationStates: row.calculationStates,
         values: Object.fromEntries(columns.map(({ id }) => [id, normalizeSnapshotItems(row.values[id] ?? [])])),
         relatedRecords: Object.fromEntries(Object.entries(row.relatedRecords ?? {}).map(([alias, fields]) => [

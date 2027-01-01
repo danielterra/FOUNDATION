@@ -1,4 +1,6 @@
 <script lang="ts">
+  // @story foundation:UserStory_1798720457230
+  // @ac foundation:AcceptanceCriterion_1798720439209
   import NumberFlow from '@number-flow/svelte';
   import CalculationStatus from '#lib/components/CalculationStatus.svelte';
   import { parseNumericValue, retainConfirmedNumericValue, type NumericVariant } from '#lib/numericValue';
@@ -75,7 +77,7 @@
     {/if}
   </span>
   {#if showCalculationStatus}
-    <span class="numeric-renderer-status"><CalculationStatus state={calculationState} {hasValue} /></span>
+    <span class="numeric-renderer-status"><CalculationStatus state={calculationState} {hasValue} compact={variant === 'card'} /></span>
   {/if}
   {#if formulaError}
     <span class="numeric-display-error" title={formulaError} role="status">{formulaError}</span>
@@ -86,7 +88,7 @@
   .numeric-renderer { display: inline-flex; align-items: baseline; min-width: 0; }
   .numeric-renderer-card { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; }
   .numeric-display { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; }
-  .numeric-renderer-status { display: block; }
+  .numeric-renderer-status { display: block; max-width: 100%; min-width: 0; }
   .numeric-display-value { font-variant-numeric: tabular-nums; }
   .numeric-display-unit { color: var(--color-neutral); white-space: nowrap; }
   .numeric-display-empty { color: var(--color-neutral); }
@@ -96,6 +98,9 @@
   .numeric-renderer-card .numeric-display-empty { font-family: var(--font-title); font-size: 26px; font-weight: 700; opacity: 0.3; line-height: 1; }
   .numeric-renderer-inline :global(.numeric-display-value),
   .numeric-renderer-inline .numeric-display-unit { color: var(--text-primary); }
+  @container numeric-tile (max-width: 72px) {
+    .numeric-renderer-card :global(.numeric-display-value) { font-size: clamp(24px, 51cqi, 36px); }
+  }
   @media (prefers-reduced-motion: reduce) {
     .numeric-display :global(number-flow-svelte) { transition: none; }
   }

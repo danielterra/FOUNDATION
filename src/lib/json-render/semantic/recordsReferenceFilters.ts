@@ -3,7 +3,7 @@
 // @traceability-gap missing-ac Searchable reference filters (foundation:Solution_1798584301570).
 import { invoke } from '@tauri-apps/api/core';
 import type { SemanticRecordsBinding, SemanticRecordsSourceBinding } from './runtimeSpec';
-import type { SemanticRecordsCriteria, SemanticRecordsSource } from './entityBindingContext';
+import type { SemanticRecordsColumn, SemanticRecordsCriteria, SemanticRecordsSource } from './entityBindingContext';
 
 export type RecordsFilter = SemanticRecordsCriteria['filters'][number];
 export type ReferenceOption = { id: string; label: string; icon?: string | null };
@@ -11,6 +11,18 @@ type Projection = Pick<SemanticRecordsSourceBinding, 'fields' | 'classIri'>;
 export type FilterBinding = SemanticRecordsBinding;
 type Item = { valueType: string; value: string; label?: string; icon?: string | null };
 type PropertyPage = { propertyIri: string; items: Item[]; hasMore: boolean; nextCursor?: unknown };
+
+// @story foundation:UserStory_1796701883751
+// @ac foundation:AcceptanceCriterion_1798843837797
+// Text presentation of a status keeps the exact IRI as the filter key.
+export function isTextStatusColumn(col: SemanticRecordsColumn | undefined, binding?: FilterBinding): boolean {
+  if (col?.valueType !== 'text' || !binding?.sources.length) return false;
+  return binding.sources.every(source => source.fields[col.id] === 'foundation:hasStatus');
+}
+
+export function isReferenceFilterColumn(col: SemanticRecordsColumn | undefined, binding?: FilterBinding): boolean {
+  return col?.valueType === 'reference' || isTextStatusColumn(col, binding);
+}
 
 // Keep the wire shape unchanged: one equals entry for every selected IRI.
 export function addReference(filters: RecordsFilter[], columnId: string, iri: string): RecordsFilter[] {

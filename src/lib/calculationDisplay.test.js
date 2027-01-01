@@ -6,7 +6,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { calculationLabel, observeCalculations } from './calculationDisplay.js';
+import { calculationCardLabel, calculationLabel, observeCalculations } from './calculationDisplay.js';
+
+test('compact card labels retain distinct states and full previous-value descriptions', () => {
+  for (const [state, short] of [['pending', 'Pendente'], ['running', 'Calculando'],
+    ['failed', 'Falha'], ['awaiting_input', 'Sem dados'], ['unknown', 'Não confirmado']]) {
+    assert.equal(calculationCardLabel(state, true), short);
+    assert.match(calculationLabel(state, true), /valor anterior/);
+    assert.doesNotMatch(calculationLabel(state, false), /valor anterior/);
+  }
+  assert.equal(calculationCardLabel('empty', false), 'Sem resultados');
+  assert.equal(calculationCardLabel('current', true), '');
+  assert.equal(calculationCardLabel(undefined, false), '');
+});
 
 test('only a confirmed empty collection is labelled empty', () => {
   assert.equal(calculationLabel('empty', false), 'Nenhum resultado');
