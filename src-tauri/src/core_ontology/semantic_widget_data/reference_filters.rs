@@ -127,6 +127,7 @@ fn filter_projection(
             calculation_states: Default::default(),
             entity_iri: id.clone(),
             source_alias: source.alias.clone(),
+            icon: None,
             values: BTreeMap::new(),
             related_records: BTreeMap::new(),
             related_record_entity_iris: BTreeMap::new(),
@@ -227,6 +228,7 @@ fn filter_value(
         entity_kind: None,
         label: None,
         icon: None,
+        color: None,
         status: None,
         projected_properties: None,
     })

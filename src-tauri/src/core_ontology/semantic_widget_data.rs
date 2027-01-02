@@ -132,6 +132,8 @@ pub struct EntityRecordRow {
     pub calculation_states: BTreeMap<String, String>,
     pub entity_iri: String,
     pub source_alias: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     pub values: BTreeMap<String, Vec<SnapshotPropertyValue>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub related_records: BTreeMap<String, BTreeMap<String, Vec<SnapshotPropertyValue>>>,
@@ -274,11 +276,13 @@ pub fn get_entity_records_page(
                 calculation_states: BTreeMap::new(),
                 entity_iri: entity_iri.clone(),
                 source_alias: source.alias.clone(),
+                icon: None,
                 values,
                 related_records: BTreeMap::new(),
                 related_record_entity_iris: BTreeMap::new(),
             });
         }
+        attach_record_icons(conn, &mut rows, snapshot_tx)?;
         attach_related_records(conn, &mut rows, &request.sources, snapshot_tx)?;
         project_whatsapp_record_senders(conn, &mut rows, &request.sources, snapshot_tx)?;
         project_whatsapp_deletion_notices(conn, &mut rows, &request.sources, snapshot_tx)?;
@@ -380,6 +384,7 @@ pub fn get_entity_records_page(
                 calculation_states: BTreeMap::new(),
                 entity_iri,
                 source_alias: source.alias.clone(),
+                icon: None,
                 values,
                 related_records: BTreeMap::new(),
                 related_record_entity_iris: BTreeMap::new(),
@@ -452,6 +457,7 @@ pub fn get_entity_records_page(
             }
         }
     }
+    attach_record_icons(conn, &mut page_rows, snapshot_tx)?;
     project_whatsapp_mention_content(conn, &mut page_rows, &request.sources, snapshot_tx);
     project_whatsapp_record_senders(conn, &mut page_rows, &request.sources, snapshot_tx)?;
     project_whatsapp_deletion_notices(conn, &mut page_rows, &request.sources, snapshot_tx)?;
@@ -710,6 +716,7 @@ fn attach_related_records(
                                     entity_kind: None,
                                     label: None,
                                     icon: None,
+                                    color: None,
                                     status: None,
                                     projected_properties: None,
                                 }],
@@ -1307,6 +1314,8 @@ pub struct SnapshotPropertyValue {
     pub entity_kind: Option<super::entity_kind::EntityKind>,
     pub label: Option<String>,
     pub icon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
     pub status: Option<SnapshotStatusInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub projected_properties: Option<Vec<SnapshotPropertyPage>>,
@@ -1490,6 +1499,7 @@ pub fn get_property_page_with_projection(
                 entity_kind: None,
                 label: None,
                 icon: None,
+                color: None,
                 status: None,
                 projected_properties: None,
             }),
@@ -1538,9 +1548,32 @@ fn literal_value(
         entity_kind: None,
         label: None,
         icon: None,
+        color: None,
         status: None,
         projected_properties: None,
     })
+}
+
+// @story foundation:UserStory_1798209508311
+// @ac foundation:AcceptanceCriterion_1798899993964
+// @ac foundation:AcceptanceCriterion_1798899993984
+// @ac foundation:AcceptanceCriterion_1798899993993
+fn entity_icon_as_of(conn: &Connection, iri: &str, snapshot_tx: i64) -> Result<Option<String>, String> {
+    Ok(owl::get_property_values_as_of(conn, iri, "foundation:hasIcon", snapshot_tx)?
+        .into_iter()
+        .next()
+        .and_then(|icon| match (icon.iri, icon.literal) {
+            (Some(iri), _) => owl::icon_iri_to_display(conn, &iri),
+            (_, Some(icon)) => Some(owl::icon_literal_to_display(&icon)),
+            (None, None) => None,
+        }))
+}
+
+fn attach_record_icons(conn: &Connection, rows: &mut [EntityRecordRow], snapshot_tx: i64) -> Result<(), String> {
+    for row in rows {
+        row.icon = entity_icon_as_of(conn, &row.entity_iri, snapshot_tx)?;
+    }
+    Ok(())
 }
 
 fn reference_value(
@@ -1550,14 +1583,8 @@ fn reference_value(
 ) -> Result<SnapshotPropertyValue, String> {
     let label = owl::get_literal_property_as_of(conn, &value, "rdfs:label", snapshot_tx)?
         .unwrap_or_else(|| value.clone());
-    let icon = owl::get_property_values_as_of(conn, &value, "foundation:hasIcon", snapshot_tx)?
-        .into_iter()
-        .next()
-        .and_then(|icon| match (icon.iri, icon.literal) {
-            (Some(iri), _) => owl::icon_iri_to_display(conn, &iri),
-            (_, Some(icon)) => Some(owl::icon_literal_to_display(&icon)),
-            (None, None) => None,
-        });
+    let icon = entity_icon_as_of(conn, &value, snapshot_tx)?;
+    let color = owl::get_literal_property_as_of(conn, &value, "foundation:color", snapshot_tx)?;
     let types = owl::get_all_iri_properties_as_of(conn, &value, "rdf:type", snapshot_tx)?;
     let entity_kind = if types
         .iter()
@@ -1596,6 +1623,7 @@ fn reference_value(
         entity_kind,
         label: Some(label),
         icon,
+        color,
         status,
         projected_properties: None,
     })
@@ -1644,7 +1672,7 @@ mod tests {
         }
         store::assert_triples(&mut conn, &facts, "fixture").unwrap();
         let tx = owl::current_snapshot_tx(&conn).unwrap();
-        let mut rows = vec![EntityRecordRow { calculation_states: BTreeMap::new(), entity_iri: "test:message".into(), source_alias: "messages".into(),
+        let mut rows = vec![EntityRecordRow { calculation_states: BTreeMap::new(), entity_iri: "test:message".into(), source_alias: "messages".into(), icon: None,
             values: BTreeMap::new(), related_records: BTreeMap::new(), related_record_entity_iris: BTreeMap::new() }];
         let source = EntityRecordsSource { source: "entity".into(), alias: "messages".into(),
             property_iri: "foundation:partOfConversation".into(), direction: Some("incoming".into()),
@@ -1676,7 +1704,7 @@ mod tests {
         }
         store::assert_triples(&mut conn, &facts, "fixture").unwrap();
         let tx = owl::current_snapshot_tx(&conn).unwrap();
-        let mut rows = vec![EntityRecordRow { calculation_states: BTreeMap::new(), entity_iri: "test:message".into(), source_alias: "messages".into(),
+        let mut rows = vec![EntityRecordRow { calculation_states: BTreeMap::new(), entity_iri: "test:message".into(), source_alias: "messages".into(), icon: None,
             values: BTreeMap::new(), related_records: BTreeMap::new(), related_record_entity_iris: BTreeMap::new() }];
         let source = EntityRecordsSource { source: "entity".into(), alias: "messages".into(),
             property_iri: "foundation:partOfConversation".into(), direction: Some("incoming".into()),
@@ -1927,6 +1955,10 @@ mod tests {
     fn incoming_records_query_projects_and_pages_entities_linked_to_owner() {
         let mut conn = incoming_test_db();
         let triples = [
+            Triple::new("test:message-a", "foundation:hasIcon", Object::Iri(owl::icon_name_to_iri("description"))),
+            Triple::new("test:message-a", "test:state", Object::Iri("test:state-a".into())),
+            Triple::new("test:state-a", "foundation:color", Object::Literal { value: "#123456".into(), datatype: None, language: None }),
+            Triple::new("test:state-a", "foundation:hasIcon", Object::Iri(owl::icon_name_to_iri("autorenew"))),
             Triple::new(
                 "test:message-a",
                 "rdf:type",
@@ -2011,7 +2043,7 @@ mod tests {
                 property_iri: "test:conversation".into(),
                 direction: Some("incoming".into()),
                 class_iri: Some("test:Message".into()),
-                fields: BTreeMap::from([("body".into(), "test:body".into())]),
+                fields: BTreeMap::from([("body".into(), "test:body".into()), ("state".into(), "test:state".into())]),
                 related_records: Vec::new(),
                 membership_watch: None,
             }],
@@ -2029,6 +2061,11 @@ mod tests {
         assert_eq!(first_page.page_info.returned_count, 2);
         assert!(first_page.page_info.has_more);
         assert_eq!(first_page.rows[0].entity_iri, "test:message-a");
+        assert_eq!(first_page.rows[0].icon.as_deref(), Some("description"));
+        assert_eq!(first_page.rows[0].values["state"][0].color.as_deref(), Some("#123456"));
+        assert_eq!(first_page.rows[0].values["state"][0].icon.as_deref(), Some("autorenew"));
+        assert_eq!(first_page.rows[1].icon, None);
+        assert!(first_page.rows[1].values["state"].is_empty());
         assert_eq!(first_page.rows[1].entity_iri, "test:message-b");
 
         let second_page = get_entity_records_page(
@@ -2044,6 +2081,34 @@ mod tests {
         assert_eq!(second_page.page_info.returned_count, 1);
         assert!(!second_page.page_info.has_more);
         assert_eq!(second_page.rows[0].entity_iri, "test:message-c");
+    }
+
+    #[test]
+    fn records_visual_metadata_reads_reference_color_and_record_icon_at_snapshot() {
+        let mut conn = setup_test_db();
+        let literal = |subject: &str, predicate: &str, value: &str| Triple::new(
+            subject, predicate, Object::Literal { value: value.into(), datatype: None, language: None }
+        );
+        let old_color = literal("test:state", "foundation:color", "#123456");
+        let old_icon = literal("test:record", "foundation:hasIcon", "https://example.test/old.png");
+        store::assert_triples(&mut conn, &[old_color.clone(), old_icon.clone(),
+            literal("test:state", "rdfs:label", "State"),
+            Triple::new("test:state", "foundation:hasIcon", Object::Iri(owl::icon_name_to_iri("autorenew")))], "records-test").unwrap();
+        let old_tx = owl::current_snapshot_tx(&conn).unwrap();
+        store::retract_triples(&mut conn, &[old_color, old_icon], "records-test").unwrap();
+        store::assert_triples(&mut conn, &[
+            literal("test:state", "foundation:color", "#abcdef"),
+            literal("test:record", "foundation:hasIcon", "https://example.test/new.png")
+        ], "records-test").unwrap();
+        let new_tx = owl::current_snapshot_tx(&conn).unwrap();
+        let old = reference_value(&conn, "test:state".into(), old_tx).unwrap();
+        let new = reference_value(&conn, "test:state".into(), new_tx).unwrap();
+        assert_eq!(old.color.as_deref(), Some("#123456"));
+        assert_eq!(new.color.as_deref(), Some("#abcdef"));
+        assert_eq!(new.icon.as_deref(), Some("autorenew"));
+        assert_eq!(entity_icon_as_of(&conn, "test:record", old_tx).unwrap().as_deref(), Some("https://example.test/old.png"));
+        assert_eq!(entity_icon_as_of(&conn, "test:record", new_tx).unwrap().as_deref(), Some("https://example.test/new.png"));
+        assert_eq!(entity_icon_as_of(&conn, "test:missing", new_tx).unwrap(), None);
     }
 
     #[test]

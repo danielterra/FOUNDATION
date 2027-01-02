@@ -4,6 +4,7 @@ export type BoundPropertyItem = {
   valueEntityKind?: 'class' | 'individual';
   valueLabel?: string | null;
   valueIcon?: string | null;
+  valueColor?: string | null;
   valueStatus?: { iri: string; label: string; color?: string | null; icon?: string | null } | null;
   datatype?: string | null;
   projectedProperties?: BoundPropertyProjectionPage[] | null;

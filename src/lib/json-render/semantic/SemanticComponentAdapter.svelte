@@ -30,6 +30,7 @@
   import RecordsFilters from './RecordsFilters.svelte';
   import { isTextStatusColumn, type FilterBinding } from './recordsReferenceFilters';
   import RecordsPresentation from './RecordsPresentation.svelte';
+  import { recordsDescriptionVisible } from './recordsPresentation';
   import { legacyWhatsAppPlaceholderMediaType, transcriptionAvatarInitials, transcriptionExtractionStatusMessage, transcriptionFileReady, transcriptionIngestionPresentation, transcriptionIsStatus, transcriptionScopeLabel, transcriptionCountLabel, transcriptionMediaPresentation, transcriptionMediaStatusMessage, transcriptionPayloadHasMedia, transcriptionPayloadPresentation } from './transcriptionPresentation';
 
   type Candidate = { value: string; title: string; description?: string; disabled?: boolean; comparison?: Record<string, string> };
@@ -123,7 +124,7 @@
   let recordsColumns = $derived((Array.isArray(props.columns) ? props.columns : []) as SemanticRecordsColumn[]);
   let recordsPresentation = $derived((props.presentation ?? {}) as {
     mode?: 'table' | 'list' | 'grid' | 'kanban' | 'timeline' | 'gallery';
-    titleColumn?: string; previewColumn?: string; timestampColumn?: string; groupColumn?: string; imageColumn?: string;
+    titleColumn?: string; previewColumn?: string; timestampColumn?: string; groupColumn?: string; imageColumn?: string; tagColumns?: string[]; groupOrder?: string[];
   });
   let messageTypeKey = $derived.by(() => {
     const binding = props.__ontologyRecordsBinding as { sources?: Array<{ relatedRecords?: Array<{ fields: Record<string, string> }> }> } | undefined;
@@ -1205,7 +1206,7 @@
 {:else if componentType === 'Records'}
   <section class="semantic-block records-block" aria-labelledby={semanticDomIds.recordsTitle} aria-busy={recordsPage?.loading ?? true}>
     <header class="comparison-heading">
-      <div><h2 class={{ 'visually-hidden': Boolean(props.__titleInHeader) }} id={semanticDomIds.recordsTitle}>{props.title}</h2></div>
+      <div><h2 class={{ 'visually-hidden': Boolean(props.__titleInHeader) }} id={semanticDomIds.recordsTitle}>{props.title}</h2>{#if recordsDescriptionVisible(props.description, props.title)}<p class="records-description">{props.description}</p>{/if}</div>
       {#if recordsPage && recordsColumns.some(column => column.filterOperators?.length)}
         <Button type="button" variant="ghost" size="sm" aria-expanded={recordsFilterOpen || Boolean(recordsPage.criteria.filters.length)} aria-controls={`${semanticDomIds.recordsFilterColumn}-panel`} onclick={toggleRecordsFilter}>
           <span class="material-symbols-outlined" aria-hidden="true">filter_alt</span>Filtrar
@@ -1233,12 +1234,13 @@
           </div>
         {/if}
       {/each}
-      {#if recordsPage.loading && !recordsPage.rows.length}
+      {#if recordsPage.loading && !recordsPage.rows.length && recordsMode !== 'timeline'}
         <p class="supporting-text" role="status">Carregando registros…</p>
-      {:else if recordsPage.error && !recordsPage.rows.length}
+      {:else if recordsPage.error && !recordsPage.rows.length && recordsMode !== 'timeline'}
         <div class="binding-error" role="alert"><span>{recordsPage.error}</span><Button variant="outline" size="sm" onclick={() => entityBindingContext?.retryRecords(recordsElementId)}>Tentar novamente</Button></div>
       {:else if recordsPage.rows.length || recordsMode === 'timeline'}
         {#if recordsMode !== 'table'}
+          {#if recordsMode === 'timeline' && recordsPage.loading && !recordsPage.rows.length}<p class="supporting-text" role="status">Carregando registros…</p>{/if}
           <RecordsPresentation
             mode={recordsMode}
             presentation={recordsPresentation}
@@ -1249,9 +1251,11 @@
             {entityBindingContext}
             cell={recordCell}
             criteria={recordsPage.criteria}
+            loading={recordsPage.loading}
             elementId={recordsElementId}
           />
         {:else}
+        <!-- @ac foundation:AcceptanceCriterion_1798894945160 -->
         <div class="records-table-scroll" role="region" aria-label={`Tabela de ${props.title}`} tabindex="0">
           <table class="records-table">
             <thead><tr>
@@ -1680,6 +1684,7 @@
   .records-block > .comparison-heading { align-items: center; }
   .records-source-state { display: flex; flex-wrap: wrap; gap: var(--spacing-inline-related); align-items: center; font-size: var(--type-label); color: var(--text-secondary); }
   .semantic-block.records-block > .comparison-heading h2 { font-size: var(--type-title); font-weight: var(--weight-primary-title); color: var(--text-primary); }
+  .records-description { margin: var(--spacing-inline-tight) 0 0; color: var(--text-secondary); font-size: var(--type-body); }
   .records-table-scroll { overflow-x: auto; container-type: inline-size; }
   @container (max-width: 38rem) {
     .records-table:has(thead th:is(:nth-child(4), :nth-child(5)):last-child):not(:has([data-column-type="currency"], .records-source)) {
@@ -1692,14 +1697,15 @@
   }
   .records-table-scroll:focus-visible { outline: var(--size-hud-frame-line) solid var(--color-interactive); outline-offset: 2px; }
   .records-table { width: 100%; border-collapse: collapse; color: var(--text-primary); }
-  .records-table th, .records-table td { padding: var(--spacing-control-internal); text-align: start; vertical-align: top; border-block-end: var(--size-hud-frame-line) solid color-mix(in srgb, var(--text-primary) 12%, transparent); }
+  .records-table th, .records-table td { padding: var(--spacing-control-internal); text-align: start; vertical-align: top; }
+  .records-table th { border-block-end: var(--size-hud-frame-line) solid color-mix(in srgb, var(--text-primary) 12%, transparent); }
   .records-table th { color: var(--text-secondary); font-size: var(--type-label); font-weight: var(--weight-primary-title); }
   .records-table td { font-size: var(--type-body); overflow-wrap: anywhere; }
   .records-table td[data-status-text] { overflow-wrap: normal; word-break: normal; }
   .records-table td:has(> .records-source) { width: 1%; white-space: nowrap; overflow-wrap: normal; }
   .records-item-icon { display: inline-block; width: 1.2em; height: 1.2em; margin-inline-end: var(--spacing-inline-related); vertical-align: text-bottom; object-fit: contain; color: inherit; font-size: var(--type-icon-small); }
   .records-table :is(th, td):is([data-column-type="currency"], [data-column-type="number"], [data-column-type="percentage"]) { text-align: end; white-space: nowrap; font-variant-numeric: tabular-nums; overflow-wrap: normal; }
-  .records-row:nth-child(even) > td { background: var(--color-surface-2); }
+  .records-row:nth-child(even) > td { background: var(--color-surface-3); }
   .records-table td[data-column-type="date"], .records-table td[data-column-type="date_time"] { white-space: normal; }
   .date-value-display { display: grid; gap: var(--spacing-label-to-value); min-width: 0; }
   .date-value-absolute { white-space: nowrap; }

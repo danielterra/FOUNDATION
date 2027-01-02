@@ -252,7 +252,7 @@ test('ontology-published component contract versions match the frontend declarat
   assert.equal(semanticCatalogManifest.version, 2, 'component contract updates must not bump the global manifest version');
   assert.deepEqual(
     { ValueEntry: versions.ValueEntry, MediaPreview: versions.MediaPreview, Message: versions.Message, StatusUpdate: versions.StatusUpdate, Information: versions.Information, Details: versions.Details, Comparison: versions.Comparison, Distribution: versions.Distribution, Records: versions.Records, Transcription: versions.Transcription },
-    { ValueEntry: 3, MediaPreview: 2, Message: 1, StatusUpdate: 1, Information: 1, Details: 2, Comparison: 3, Distribution: 2, Records: 4, Transcription: 8 },
+    { ValueEntry: 3, MediaPreview: 2, Message: 1, StatusUpdate: 1, Information: 1, Details: 2, Comparison: 3, Distribution: 2, Records: 5, Transcription: 8 },
   );
 });
 
@@ -1564,4 +1564,27 @@ test('semantic width limits distinguish lists, small tables, conversations and w
   assert.equal(limit('Transcription'), '3/6');
   assert.equal(limit('Records', {columns: Array(5)}), '5/6');
   assert.equal(limit('Information'), undefined);
+});
+
+test('Records v5 accepts opt-in ordered tags and group identities while v4 source remains valid', () => {
+  const original = structuredClone(semanticExamples.Records);
+  assert.equal(validateSemanticSpec(original).success, true);
+  const configured = structuredClone(original);
+  const props = configured.elements[configured.root].props as any;
+  const ids = props.columns.map((column: any) => column.id);
+  props.presentation = { mode: 'kanban', titleColumn: ids[0], groupColumn: ids[1], tagColumns: [ids[1], ids[0]], groupOrder: ['fixture:pending', 'fixture:progress', 'fixture:done'] };
+  assert.equal(validateSemanticSpec(configured).success, true);
+  const reopened = JSON.parse(JSON.stringify(configured));
+  assert.deepEqual(reopened.elements[reopened.root].props.presentation, props.presentation);
+  props.presentation.tagColumns = ['missing'];
+  assert.equal(validateSemanticSpec(configured).success, false);
+  props.presentation.tagColumns = [ids[0], ids[0]];
+  assert.equal(validateSemanticSpec(configured).success, true);
+});
+
+
+test('Records v5 accepts optional contextual description', () => {
+  const spec = structuredClone(semanticExamples.Records);
+  (spec.elements[spec.root].props as any).description = 'Contexto específico deste quadro';
+  assert.equal(validateSemanticSpec(spec).success, true);
 });

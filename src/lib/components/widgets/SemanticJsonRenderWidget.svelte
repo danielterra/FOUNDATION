@@ -43,7 +43,7 @@ import { semanticWidthLimit, addWhatsAppDeliveryProjection, buildRuntimeSemantic
 
   type EntityData = { id: string; label?: string; snapshotTx?: number; properties?: PropertyValue[] };
   type PropertyCursor = { entityIri: string; predicate: string; snapshotTx: number; valueKey: string; valueTx: number; datatype?: string | null; language?: string | null; objectType: string } | null;
-  type SnapshotItem = { valueType: string; value: string; datatype?: string | null; language?: string | null; entityKind?: 'class' | 'individual' | null; label?: string | null; icon?: string | null; status?: BoundPropertyItem['valueStatus']; projectedProperties?: SnapshotPage[] | null };
+  type SnapshotItem = { valueType: string; value: string; datatype?: string | null; language?: string | null; entityKind?: 'class' | 'individual' | null; label?: string | null; icon?: string | null; color?: string | null; status?: BoundPropertyItem['valueStatus']; projectedProperties?: SnapshotPage[] | null };
   type SnapshotPage = { calculationState?: string; entityIri: string; propertyIri: string; propertyLabel: string; unitIri?: string | null; unitLabel?: string | null; items: SnapshotItem[]; hasMore: boolean; nextCursor?: PropertyCursor; snapshotTx?: number };
   type SnapshotResult = { entityIri: string; snapshotTx: number; properties: SnapshotPage[] };
   type PropertyBinding = { source: 'entity'; propertyIri: string; projections?: Record<string, string> };
@@ -88,7 +88,7 @@ import { semanticWidthLimit, addWhatsAppDeliveryProjection, buildRuntimeSemantic
     entityIri: string;
     snapshotTx: number;
     sources: Array<{ alias: string; sourceClassIri?: string; calculationState?: string }>;
-    rows: Array<{ calculationStates?: Record<string, string>; entityIri: string; sourceAlias: string; values: Record<string, SnapshotItem[]>; relatedRecords?: Record<string, Record<string, SnapshotItem[]>>; relatedRecordEntityIris?: Record<string, string> }>;
+    rows: Array<{ calculationStates?: Record<string, string>; entityIri: string; sourceAlias: string; icon?: string | null; values: Record<string, SnapshotItem[]>; relatedRecords?: Record<string, Record<string, SnapshotItem[]>>; relatedRecordEntityIris?: Record<string, string> }>;
     pageInfo: { returnedCount: number; totalCount: number; hasMore: boolean; nextCursor?: string };
   };
 
@@ -329,6 +329,7 @@ import { semanticWidthLimit, addWhatsAppDeliveryProjection, buildRuntimeSemantic
       valueEntityKind: item.entityKind ?? undefined,
       valueLabel: item.label,
       valueIcon: item.icon,
+      valueColor: item.color,
       valueStatus: item.status,
       datatype: item.datatype,
       projectedProperties: item.projectedProperties?.map((page) => ({
@@ -566,7 +567,7 @@ import { semanticWidthLimit, addWhatsAppDeliveryProjection, buildRuntimeSemantic
       const rows: SemanticRecordsRow[] = response.rows.map((row) => ({
         entityIri: row.entityIri,
         sourceAlias: row.sourceAlias,
-        icon: tableMetadata ? recordIcon(row.values[tableMetadata.keysBySource[row.sourceAlias]?.icon ?? ''] ?? [], row.values[tableMetadata.keysBySource[row.sourceAlias]?.type ?? ''] ?? []) : null,
+        icon: tableMetadata ? recordIcon(row.values[tableMetadata.keysBySource[row.sourceAlias]?.icon ?? ''] ?? [], row.values[tableMetadata.keysBySource[row.sourceAlias]?.type ?? ''] ?? []) : row.icon ?? null,
         calculationStates: row.calculationStates,
         values: Object.fromEntries(columns.map(({ id }) => [id, normalizeSnapshotItems(row.values[id] ?? [])])),
         relatedRecords: Object.fromEntries(Object.entries(row.relatedRecords ?? {}).map(([alias, fields]) => [

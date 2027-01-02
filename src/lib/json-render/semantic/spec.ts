@@ -284,6 +284,15 @@ export function validateSemanticSpec(input: unknown): SemanticSpecValidation {
             return { success: false, message: 'A apresentação de Records referencia uma coluna inexistente.' };
           }
         }
+        for (const key of ['tagColumns', 'groupOrder']) {
+          const values = presentation[key];
+          if (values !== undefined && (mode !== 'kanban' || !Array.isArray(values))) {
+            return { success: false, message: 'A configuração de tags e ordem exige a apresentação Kanban.' };
+          }
+        }
+        if (Array.isArray(presentation.tagColumns) && presentation.tagColumns.some(id => !columnIds.has(String(id)))) {
+          return { success: false, message: 'Uma tag de Records referencia uma coluna inexistente.' };
+        }
         if (mode === 'timeline' && !columns.some(c => c.id === presentation.timestampColumn && ['date', 'date_time'].includes(String((c as { valueType?: string }).valueType)))) {
           return { success: false, message: 'A linha do tempo precisa de uma coluna de data.' };
         }

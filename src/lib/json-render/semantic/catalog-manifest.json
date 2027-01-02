@@ -1097,13 +1097,17 @@
     },
     {
       "id": "Records",
-      "contractVersion": 4,
-      "description": "Permite inspecionar uma coleção estruturada, comparar seus campos e refinar o conjunto com filtros, ordenação e paginação, sem ocultar registros.",
+      "contractVersion": 5,
+      "description": "Permite inspecionar uma coleção estruturada e refiná-la com filtros, ordenação e paginação. No Kanban, tagColumns seleciona IDs de colunas na ordem exibida; groupOrder ordena valores brutos ou IRIs de referência, sem copiar dados. Valores não listados e ausentes vêm depois.",
       "propsSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
           "title": {
+            "type": "string"
+          },
+          "description": {
+            "description": "Descrição contextual visível deste quadro; omitir quando não houver contexto adicional.",
             "type": "string"
           },
           "columns": {
@@ -1207,6 +1211,22 @@
               },
               "groupColumn": {
                 "type": "string"
+              },
+              "tagColumns": {
+                "description": "IDs de colunas de Records para tags, em ordem. Os valores vêm de cada entidade; omitir para preservar o comportamento anterior.",
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "groupOrder": {
+                "description": "Ordem das colunas Kanban pelos valores brutos do agrupador ou IRIs, nunca pelos rótulos. Valores novos ou ausentes vêm depois; omitir preserva a ordem anterior.",
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
               },
               "imageColumn": {
                 "type": "string"
@@ -1938,9 +1958,9 @@
             },
             "valueType": "currency",
             "unit": "BRL",
+            "numericVariant": "card",
             "valid": true,
-            "editable": false,
-            "numericVariant": "card"
+            "editable": false
           }
         }
       },

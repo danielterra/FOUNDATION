@@ -228,9 +228,10 @@ export const semanticCatalog = defineCatalog(schema, {
       description: 'Apresenta uma prévia de relações e permite abri-las na lousa usando seus controles de navegação.',
     },
     Records: {
-      contractVersion: 4,
+      contractVersion: 5,
       props: z.object({
         title: text,
+        description: optionalText.describe('Descrição contextual visível deste quadro; omitir quando não houver contexto adicional.'),
         columns: z.array(recordsColumn).min(1),
         defaultSort: z.object({ columnId: text.min(1), direction: z.enum(['asc', 'desc']) }).strict(),
         presentation: z.object({
@@ -239,13 +240,15 @@ export const semanticCatalog = defineCatalog(schema, {
           previewColumn: optionalText,
           timestampColumn: optionalText,
           groupColumn: optionalText,
+          tagColumns: z.array(text.min(1)).optional().describe('IDs de colunas de Records para tags, em ordem. Os valores vêm de cada entidade; omitir para preservar o comportamento anterior.'),
+          groupOrder: z.array(text.min(1)).optional().describe('Ordem das colunas Kanban pelos valores brutos do agrupador ou IRIs, nunca pelos rótulos. Valores novos ou ausentes vêm depois; omitir preserva a ordem anterior.'),
           imageColumn: optionalText,
         }).strict().optional(),
         pageSize: z.number().int().min(1).max(100).optional(),
         emptyMessage: optionalText,
       }).strict(),
       slots: [],
-      description: 'Permite inspecionar uma coleção estruturada, comparar seus campos e refinar o conjunto com filtros, ordenação e paginação, sem ocultar registros.',
+      description: 'Permite inspecionar uma coleção estruturada e refiná-la com filtros, ordenação e paginação. No Kanban, tagColumns seleciona IDs de colunas na ordem exibida; groupOrder ordena valores brutos ou IRIs de referência, sem copiar dados. Valores não listados e ausentes vêm depois.',
     },
     Transcription: {
       contractVersion: 8,

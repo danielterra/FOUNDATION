@@ -1833,12 +1833,40 @@ pub fn link_spec_to_latest_contracts(
         .iter()
         .map(|component_id| contract_iri_for_component(conn, component_id, true))
         .collect::<Result<Vec<_>, _>>()?;
-    let Some(contract_iris) = resolved_contract_iris
+    let Some(mut contract_iris) = resolved_contract_iris
         .into_iter()
         .collect::<Option<Vec<_>>>()
     else {
         return Ok(false);
     };
+    // A routine edit of an existing Records spec must not opt it into v5.
+    // A new spec or one that explicitly uses v5 options receives v5.
+    let existing_pins = owl::get_all_iri_properties(conn, spec_iri, SPEC_CONTRACT)
+        .map_err(|error| error.to_string())?;
+    let previous_records = (0..5)
+        .map(|version| component_iri("Records", version))
+        .find(|iri| existing_pins.contains(iri));
+    let spec: Value = serde_json::from_str(spec_source).map_err(|error| error.to_string())?;
+    let uses_records_v5 = spec
+        .get("elements")
+        .and_then(Value::as_object)
+        .is_some_and(|elements| {
+            elements.values().any(|element| {
+                element.get("type").and_then(Value::as_str) == Some("Records")
+                    && element.get("props").is_some_and(|props| {
+                        props.get("description").is_some()
+                            || props.get("presentation").and_then(Value::as_object).is_some_and(|presentation| {
+                                presentation.contains_key("tagColumns") || presentation.contains_key("groupOrder")
+                            })
+                    })
+            })
+        });
+    if let Some(previous) = previous_records.filter(|_| !uses_records_v5) {
+        let v5 = component_iri("Records", 5);
+        if let Some(pin) = contract_iris.iter_mut().find(|pin| pin.as_str() == v5.as_str()) {
+            *pin = previous;
+        }
+    }
     set_spec_contracts(conn, spec_iri, &contract_iris)
 }
 
@@ -2094,7 +2122,11 @@ fn plan_compatible_spec_repins(
                 if let (Some(target_contract), Some(target_version)) =
                     (target_contract, target_version)
                 {
-                    if old_version < target_version {
+                    // Records v5 is opt-in: existing Records widgets keep their exact
+                    // contract pin until their owner explicitly updates the spec.
+                    if component_id == "Records" && old_version < 5 && target_version == 5 {
+                        desired.push(old.iri);
+                    } else if old_version < target_version {
                         match validate_spec_component_occurrences(
                             &spec,
                             component_id,
@@ -4211,6 +4243,7 @@ mod tests {
     #[test]
     fn per_component_versions_are_persisted_and_existing_specs_repin_idempotently() {
         let mut conn = crate::eavto::test_helpers::setup_test_db();
+        owl::seed_icon_library(&mut conn);
         seed_catalog_test_ontology(&mut conn);
         sync_schema(&mut conn).unwrap();
 
@@ -4283,6 +4316,95 @@ mod tests {
                 .as_deref(),
             Some(spec_source)
         );
+    }
+
+    #[test]
+    fn records_v4_pin_is_preserved_when_v5_is_registered() {
+        let mut conn = crate::eavto::test_helpers::setup_test_db();
+        owl::seed_icon_library(&mut conn);
+        seed_catalog_test_ontology(&mut conn);
+        sync_schema(&mut conn).unwrap();
+        let initial = test_manifest(vec![semantic_component("Records", 4, "Records")]);
+        sync_manifest(&mut conn, initial).unwrap();
+        let spec_iri = "foundation:JsonRenderSpec_RecordsV4Synthetic";
+        let source = r#"{"root":"records","elements":{"records":{"type":"Records"}}}"#;
+        Individual::new(spec_iri)
+            .assert_without_icon(&mut conn, SPEC_CLASS, "Synthetic", "test")
+            .unwrap();
+        Individual::new(spec_iri)
+            .add_property(
+                &mut conn,
+                SPEC_SOURCE,
+                vec![Object::Literal {
+                    value: source.to_string(),
+                    datatype: Some("xsd:string".to_string()),
+                    language: None,
+                }],
+                "test",
+            )
+            .unwrap();
+        assert!(link_spec_to_latest_contracts(&mut conn, spec_iri, source).unwrap());
+        let updated = test_manifest(vec![semantic_component("Records", 5, "Records v5")]);
+        sync_manifest(&mut conn, updated.clone()).unwrap();
+        sync_manifest(&mut conn, updated).unwrap();
+        assert_eq!(
+            owl::get_all_iri_properties(&conn, spec_iri, SPEC_CONTRACT).unwrap(),
+            vec![component_iri("Records", 4)]
+        );
+        assert_eq!(
+            owl::get_literal_property(&conn, spec_iri, SPEC_SOURCE).unwrap().as_deref(),
+            Some(source)
+        );
+        assert!(Individual::get(&conn, &component_iri("Records", 5)).unwrap().is_some());
+        assert!(!link_spec_to_latest_contracts(&mut conn, spec_iri, source).unwrap());
+        let opted_in = r#"{"root":"records","elements":{"records":{"type":"Records","props":{"presentation":{"tagColumns":["owner"]}}}}}"#;
+        assert!(link_spec_to_latest_contracts(&mut conn, spec_iri, opted_in).unwrap());
+        assert_eq!(
+            owl::get_all_iri_properties(&conn, spec_iri, SPEC_CONTRACT).unwrap(),
+            vec![component_iri("Records", 5)]
+        );
+        let new_spec = "foundation:JsonRenderSpec_RecordsV5Synthetic";
+        Individual::new(new_spec)
+            .assert_without_icon(&mut conn, SPEC_CLASS, "New synthetic", "test")
+            .unwrap();
+        assert!(link_spec_to_latest_contracts(&mut conn, new_spec, source).unwrap());
+        assert_eq!(
+            owl::get_all_iri_properties(&conn, new_spec, SPEC_CONTRACT).unwrap(),
+            vec![component_iri("Records", 5)]
+        );
+    }
+
+    #[test]
+    fn published_records_v4_source_remains_pinned_when_v5_is_registered() {
+        let mut conn = crate::eavto::test_helpers::setup_test_db();
+        owl::seed_icon_library(&mut conn);
+        seed_catalog_test_ontology(&mut conn);
+        sync_schema(&mut conn).unwrap();
+        let old: SemanticCatalogManifest = serde_json::from_str(include_str!(
+            "../../../src/lib/json-render/semantic/records-v4-contract.fixture.json"
+        )).unwrap();
+        let source = serde_json::to_string(&old.examples["Records"]).unwrap();
+        let mut described = old.examples["Records"].clone();
+        described["elements"]["ledger"]["props"]["description"] = Value::String("Contexto sintético".into());
+        assert!(validate_spec_component_occurrences(&described, "Records", &old.components[0].props_schema.to_string()).is_err());
+        sync_manifest(&mut conn, old).unwrap();
+        let iri = "foundation:JsonRenderSpec_RecordsPublishedV4Synthetic";
+        Individual::new(iri).assert_without_icon(&mut conn, SPEC_CLASS, "Synthetic", "test").unwrap();
+        Individual::new(iri).add_property(&mut conn, SPEC_SOURCE, vec![Object::Literal {
+            value: source.clone(), datatype: Some("xsd:string".to_string()), language: None,
+        }], "test").unwrap();
+        assert!(link_spec_to_latest_contracts(&mut conn, iri, &source).unwrap());
+        let mut current: SemanticCatalogManifest = serde_json::from_str(MANIFEST).unwrap();
+        current.components.retain(|component| component.id == "Records");
+        current.examples.retain(|id, _| id == "Records");
+        assert!(validate_spec_component_occurrences(&described, "Records", &current.components[0].props_schema.to_string()).is_ok());
+        sync_manifest(&mut conn, current).unwrap();
+        assert_eq!(owl::get_all_iri_properties(&conn, iri, SPEC_CONTRACT).unwrap(), vec![component_iri("Records", 4)]);
+        assert_eq!(owl::get_literal_property(&conn, iri, SPEC_SOURCE).unwrap().as_deref(), Some(source.as_str()));
+        assert!(!link_spec_to_latest_contracts(&mut conn, iri, &source).unwrap());
+        let described_source = serde_json::to_string(&described).unwrap();
+        assert!(link_spec_to_latest_contracts(&mut conn, iri, &described_source).unwrap());
+        assert_eq!(owl::get_all_iri_properties(&conn, iri, SPEC_CONTRACT).unwrap(), vec![component_iri("Records", 5)]);
     }
 
     #[test]
