@@ -8,7 +8,7 @@ use crate::data_sync::{checkpoint, staging};
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader};
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize, Debug, PartialEq)]
 struct Cursor {
@@ -59,6 +59,30 @@ pub(super) fn scan(
         scan_stream(stream, account, db, app, cancel)
     } else {
         scan_stream(tcp, account, db, app, cancel)
+    }
+}
+
+pub(super) fn history_scan(
+    account: &AccountConfig,
+    db: &DbExecutor,
+    cancel: &watch::Receiver<bool>,
+    folder: &str,
+    limit: usize,
+    request_id: &str,
+    revalidate_generation: bool,
+) -> Result<usize, String> {
+    let tcp = tcp_connect(&account.host, account.port)?;
+    let timeout = Some(Duration::from_secs(TCP_SESSION_READ_TIMEOUT_SECS));
+    tcp.set_read_timeout(timeout).map_err(|e| e.to_string())?;
+    tcp.set_write_timeout(timeout).map_err(|e| e.to_string())?;
+    if account.use_tls {
+        let stream = native_tls::TlsConnector::new()
+            .map_err(|e| e.to_string())?
+            .connect(&account.host, tcp)
+            .map_err(|e| format!("TLS: {e}"))?;
+        history_snapshot_stream(stream, account, db, cancel, folder, limit, request_id, revalidate_generation)
+    } else {
+        history_snapshot_stream(tcp, account, db, cancel, folder, limit, request_id, revalidate_generation)
     }
 }
 
@@ -231,6 +255,334 @@ fn scan_stream<T: Read + Write>(
     Ok(total)
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct HistoryPage {
+    request_id: String,
+    before_uid: u64,
+    limit: usize,
+    uids: Vec<u32>,
+    // None is accepted for prepared pages saved by the previous version.
+    #[serde(default)]
+    next_before_uid: Option<u64>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct HistoryCursor {
+    uid_validity: u32,
+    initial_before_uid: u64,
+    next_before_uid: u64,
+    pending: Option<HistoryPage>,
+    #[serde(default)]
+    request_binding_version: u8,
+    #[serde(default)]
+    legacy_receipt_epochs: Vec<u32>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct HistoryRequestBinding {
+    request_id: String,
+    uid_validity: u32,
+    limit: usize,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct HistoryReceipt {
+    request_id: String,
+    limit: usize,
+    count: usize,
+}
+
+// One explicit page request, using a boundary frozen at recovery start.
+// @story foundation:UserStory_1797330106330
+// @ac foundation:AcceptanceCriterion_1798602967503
+// @ac foundation:AcceptanceCriterion_1798602967540
+// @ac foundation:AcceptanceCriterion_1798602967562
+// @ac foundation:AcceptanceCriterion_1798602967583
+pub(super) fn history_snapshot_stream<T: Read + Write>(
+    stream: T,
+    account: &AccountConfig,
+    db: &DbExecutor,
+    cancel: &watch::Receiver<bool>,
+    folder: &str,
+    limit: usize,
+    request_id: &str,
+    revalidate_generation: bool,
+) -> Result<usize, String> {
+    if limit == 0 || limit > MAX_EMAILS_PER_FETCH || request_id.is_empty() || request_id.len() > 256 {
+        return Err("Invalid historical IMAP request".into());
+    }
+    let folder = account.monitored_folders.iter().find(|f| {
+        f.as_str() == folder || (f.eq_ignore_ascii_case("INBOX") && folder.eq_ignore_ascii_case("INBOX"))
+    }).ok_or("IMAP historical folder is not selected")?.as_str();
+    let part = partition(&account.source_account_identifier, folder);
+    let key = format!("history:{part}");
+    let rt = tokio::runtime::Handle::current();
+    let mut expected = rt.block_on(checkpoint::load_checkpoint(db, &account.iri, &key))?;
+    let mut saved = expected.as_deref().map(serde_json::from_str::<HistoryCursor>)
+        .transpose().map_err(|_| "Invalid historical IMAP checkpoint")?;
+    if let Some(legacy) = saved.as_ref().filter(|state| state.request_binding_version == 0) {
+        // The unreleased candidate wrote receipts before request bindings
+        // existed. Discover their epochs once, and bind a pending request in
+        // the same transaction that marks this cursor as migrated.
+        let mut migrated = legacy.clone();
+        let source = account.iri.clone();
+        let legacy_part = part.clone();
+        let history_key = key.clone();
+        let original = expected.clone().ok_or("Missing historical IMAP checkpoint")?;
+        let updated = rt.block_on(db.write(move |conn| {
+            crate::owl::with_transaction(conn, |conn| {
+                let prefix = format!("history-receipt:{legacy_part}:");
+                let triples = crate::owl::query_by_predicate(conn, "foundation:checkpointPartitionKey")
+                    .map_err(|e| e.to_string())?.triples;
+                for triple in triples {
+                    let Some(partition_key) = triple.object.as_literal() else { continue };
+                    let Some(suffix) = partition_key.strip_prefix(&prefix) else { continue };
+                    if triple.subject != checkpoint::checkpoint_iri(&source, &partition_key) { continue; }
+                    let (epoch, hash) = suffix.split_once(':').ok_or("Invalid legacy IMAP receipt key")?;
+                    let epoch = epoch.parse::<u32>().map_err(|_| "Invalid legacy IMAP receipt generation")?;
+                    if epoch == 0 || hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err("Invalid legacy IMAP receipt key".into());
+                    }
+                    let value = checkpoint::read_checkpoint_in_connection(conn, &source, &partition_key)?
+                        .ok_or("Missing legacy IMAP receipt")?;
+                    let receipt: HistoryReceipt = serde_json::from_str(&value)
+                        .map_err(|_| "Invalid legacy IMAP receipt")?;
+                    if hex::encode(sha2::Sha256::digest(receipt.request_id.as_bytes())) != hash
+                        || receipt.request_id.is_empty() || receipt.limit == 0 || receipt.limit > MAX_EMAILS_PER_FETCH
+                    {
+                        return Err("Invalid legacy IMAP receipt identity".into());
+                    }
+                    if !migrated.legacy_receipt_epochs.contains(&epoch) {
+                        migrated.legacy_receipt_epochs.push(epoch);
+                    }
+                }
+                if let Some(page) = &migrated.pending {
+                    let pending_key = format!("history-request:{legacy_part}:{}", hex::encode(sha2::Sha256::digest(page.request_id.as_bytes())));
+                    let pending_binding = serde_json::to_string(&HistoryRequestBinding {
+                        request_id: page.request_id.clone(), uid_validity: migrated.uid_validity, limit: page.limit,
+                    }).map_err(|e| e.to_string())?;
+                    checkpoint::advance_checkpoint_in_transaction(conn, &source, &pending_key, None, &pending_binding, &[])?;
+                }
+                migrated.request_binding_version = 1;
+                let encoded = serde_json::to_string(&migrated).map_err(|e| e.to_string())?;
+                checkpoint::advance_checkpoint_in_transaction(conn, &source, &history_key, Some(&original), &encoded, &[])?;
+                Ok(encoded)
+            })
+        }))?;
+        saved = Some(serde_json::from_str(&updated).map_err(|_| "Invalid migrated IMAP checkpoint")?);
+        expected = Some(updated);
+    }
+    let wire = RefCell::new(BufReader::new(stream));
+    let mut client = imap::Client::new(Transport(&wire));
+    client.read_greeting().map_err(|e| e.to_string())?;
+    let mut session = client.login(&account.username, &account.password).map_err(|(e, _)| format!("login: {e}"))?;
+    let objectid = session.capabilities().map_err(|e| e.to_string())?.has_str("OBJECTID");
+    let ctx = Capture { account, db, app: None, cancel, rt, objectid, uncertain: std::cell::Cell::new(false) };
+    ctx.active()?;
+    let mailbox = session.examine(folder).map_err(|_| "IMAP selected folder unavailable")?;
+    let validity = mailbox.uid_validity.filter(|v| *v > 0).ok_or("Invalid or missing IMAP UIDVALIDITY")?;
+    if saved.as_ref().is_some_and(|state| state.uid_validity != validity) && !revalidate_generation {
+        return Err("IMAP historical UIDVALIDITY changed or is missing".into());
+    }
+    // The request identity belongs to one generation, even after the folder
+    // has been explicitly revalidated and its cursor has moved on.
+    let request_hash = hex::encode(sha2::Sha256::digest(request_id.as_bytes()));
+    let binding_key = format!("history-request:{part}:{request_hash}");
+    let legacy_receipt_epochs = saved.as_ref().map(|s| s.legacy_receipt_epochs.clone()).unwrap_or_default();
+    let encoded_binding = serde_json::to_string(&HistoryRequestBinding {
+        request_id: request_id.into(), uid_validity: validity, limit,
+    }).map_err(|e| e.to_string())?;
+    match ctx.rt.block_on(checkpoint::load_checkpoint(db, &account.iri, &binding_key))? {
+        Some(previous) => {
+            let previous: HistoryRequestBinding = serde_json::from_str(&previous)
+                .map_err(|_| "Invalid historical IMAP request binding")?;
+            if previous.uid_validity != validity {
+                return Err("IMAP historical UIDVALIDITY changed or is missing".into());
+            }
+            if previous.request_id != request_id || previous.limit != limit {
+                return Err("Historical IMAP request parameters changed".into());
+            }
+        }
+        None => {
+            // Candidate 0067b63 persisted generation-scoped receipts before
+            // global request bindings existed. Retain those epoch identities
+            // across revalidation instead of treating an old ID as a new page.
+            for epoch in &legacy_receipt_epochs {
+                if *epoch == validity { continue; }
+                let legacy_key = format!("history-receipt:{part}:{epoch}:{request_hash}");
+                if let Some(value) = ctx.rt.block_on(checkpoint::load_checkpoint(db, &account.iri, &legacy_key))? {
+                    let receipt: HistoryReceipt = serde_json::from_str(&value)
+                        .map_err(|_| "Invalid historical IMAP receipt")?;
+                    if receipt.request_id != request_id || receipt.limit != limit {
+                        return Err("Historical IMAP request parameters changed".into());
+                    }
+                    return Err("IMAP historical UIDVALIDITY changed or is missing".into());
+                }
+            }
+            ctx.rt.block_on(checkpoint::advance_checkpoint_after_staged_page(
+                db, &account.iri, &binding_key, None, &encoded_binding, &[],
+            ))?;
+        }
+    }
+    if revalidate_generation {
+        // Bind this explicit revalidation request to the first observed epoch.
+        // Retrying it after another generation change must stop again.
+        let revalidation_key = format!("history-revalidation:{part}:{}", hex::encode(sha2::Sha256::digest(request_id.as_bytes())));
+        let observed = format!("{validity}");
+        match ctx.rt.block_on(checkpoint::load_checkpoint(db, &account.iri, &revalidation_key))? {
+            Some(previous) if previous != observed => return Err("IMAP historical UIDVALIDITY changed or is missing".into()),
+            Some(_) => (),
+            None => {
+                ctx.rt.block_on(checkpoint::advance_checkpoint_after_staged_page(
+                    db, &account.iri, &revalidation_key, None, &observed, &[],
+                ))?;
+            }
+        }
+    }
+    let mut state = match saved {
+        Some(s) if s.uid_validity != validity && !revalidate_generation => return Err("IMAP historical UIDVALIDITY changed or is missing".into()),
+        Some(s) if s.uid_validity == validity => s,
+        _ => {
+            // UIDNEXT is a verified upper bound even if earlier UIDs were
+            // expunged. If unavailable, one complete search establishes it.
+            let before = match mailbox.uid_next {
+                Some(n) if n > 0 => u64::from(n),
+                None => u64::from(ctx.exchange(session.uid_search("ALL"), "IMAP historical high watermark unavailable")?
+                    .into_iter().max().unwrap_or(0)) + 1,
+                _ => return Err("Invalid IMAP UIDNEXT".into()),
+            };
+            let initial = HistoryCursor {
+                uid_validity: validity, initial_before_uid: before, next_before_uid: before,
+                pending: None, request_binding_version: 1, legacy_receipt_epochs,
+            };
+            let encoded = serde_json::to_string(&initial).map_err(|e| e.to_string())?;
+            ctx.rt.block_on(checkpoint::advance_checkpoint_after_staged_page(db, &account.iri, &key, expected.as_deref(), &encoded, &[]))?;
+            expected = Some(encoded);
+            initial
+        }
+    };
+    let receipt_key = format!("history-receipt:{part}:{validity}:{}", hex::encode(sha2::Sha256::digest(request_id.as_bytes())));
+    let receipt = ctx.rt.block_on(checkpoint::load_checkpoint(db, &account.iri, &receipt_key))?
+        .as_deref().map(serde_json::from_str::<HistoryReceipt>)
+        .transpose().map_err(|_| "Invalid historical IMAP receipt")?;
+    if let Some(r) = receipt {
+        if r.request_id != request_id || r.limit != limit { return Err("Historical IMAP request parameters changed".into()); }
+        session.logout().ok();
+        return Ok(r.count);
+    }
+    if let Some(page) = &state.pending {
+        if page.request_id != request_id || page.limit != limit { return Err("Historical IMAP page is pending under another request".into()); }
+    }
+    if state.pending.is_none() {
+        // Limit each SEARCH response and the number of windows per explicit
+        // request. Sparse ranges advance without claiming they are exhausted.
+        const UID_WINDOW: u64 = 512;
+        const MAX_WINDOWS_PER_REQUEST: usize = 4;
+        let before = state.next_before_uid;
+        let mut scan_before = before;
+        let mut ids = Vec::new();
+        for _ in 0..MAX_WINDOWS_PER_REQUEST {
+            if scan_before <= 1 { break; }
+            ctx.active()?;
+            let high = scan_before - 1;
+            let low = high.saturating_sub(UID_WINDOW - 1).max(1);
+            let found = ctx.exchange(
+                session.uid_search(format!("UID {low}:{high}")),
+                "IMAP historical UID search failed",
+            )?;
+            ids.extend(found.into_iter().filter(|uid| {
+                u64::from(*uid) >= low && u64::from(*uid) <= high
+            }));
+            ids.sort_unstable();
+            ids.dedup();
+            scan_before = low;
+            if ids.len() >= limit { break; }
+        }
+        let overflow = ids.len() > limit;
+        if overflow { ids.drain(..ids.len() - limit); }
+        let next_before = if overflow { u64::from(ids[0]) } else { scan_before };
+        state.pending = Some(HistoryPage {
+            request_id: request_id.into(), before_uid: before, limit, uids: ids,
+            next_before_uid: Some(next_before),
+        });
+        let prepared = serde_json::to_string(&state).map_err(|e| e.to_string())?;
+        ctx.rt.block_on(checkpoint::advance_checkpoint_after_staged_page(db, &account.iri, &key, expected.as_deref(), &prepared, &[]))?;
+        expected = Some(prepared);
+    }
+    let page = state.pending.take().ok_or("Missing historical IMAP page")?;
+    let staged = ctx.stage_history_page(&mut session, &wire, folder, validity, &page.uids)?;
+    ctx.active()?;
+    let revalidated = session.examine(folder).map_err(|_| "IMAP selected folder unavailable")?;
+    if revalidated.uid_validity != Some(validity) { return Err("IMAP historical UIDVALIDITY changed or is missing".into()); }
+    state.next_before_uid = page.next_before_uid
+        .unwrap_or_else(|| page.uids.first().map_or(1, |uid| u64::from(*uid)));
+    let encoded = serde_json::to_string(&state).map_err(|e| e.to_string())?;
+    let receipt = serde_json::to_string(&HistoryReceipt { request_id: request_id.into(), limit, count: staged.len() }).map_err(|e| e.to_string())?;
+    let ds = account.iri.clone();
+    let account_for_write = account.source_account_identifier.clone();
+    let folder_for_write = folder.to_owned();
+    let uids_for_write = page.uids.clone();
+    let staged_for_write = staged.clone();
+    ctx.rt.block_on(db.write(move |conn| {
+        crate::owl::with_transaction(conn, |conn| {
+            let verified = verified_history_raws(conn, &ds, &account_for_write, &folder_for_write, validity, &uids_for_write)?;
+            if verified.len() != uids_for_write.len() || uids_for_write.iter().zip(&staged_for_write)
+                .any(|(uid, iri)| verified.get(uid) != Some(iri))
+            {
+                return Err("Historical IMAP RAW identity changed before checkpoint".into());
+            }
+            checkpoint::advance_checkpoint_in_transaction(conn, &ds, &key, expected.as_deref(), &encoded, &staged_for_write)?;
+            checkpoint::advance_checkpoint_in_transaction(conn, &ds, &receipt_key, None, &receipt, &[])?;
+            Ok(String::new())
+        })
+    }))?;
+    session.logout().ok();
+    Ok(staged.len())
+}
+
+fn verified_history_raws(
+    conn: &crate::owl::Connection,
+    source: &str,
+    account: &str,
+    folder: &str,
+    validity: u32,
+    uids: &[u32],
+) -> Result<HashMap<u32, String>, String> {
+    let source_accounts = crate::owl::get_all_literal_properties(conn, source, "foundation:sourceAccountIdentifier")
+        .map_err(|e| e.to_string())?;
+    if source_accounts.as_slice() != [account] {
+        return Err("IMAP DataSource account identity changed or is ambiguous".into());
+    }
+    let mut found = HashMap::new();
+    for &uid in uids {
+        let ack = DataSyncImapAckContext { account_iri: account.to_owned(), folder: folder.to_owned(), uid, uid_validity: validity };
+        let external = ack.external_id();
+        let iri = staging::structured_event_iri(source, Some(&external), None);
+        if !Individual::exists(conn, &iri).map_err(|e| e.to_string())? { continue; }
+        let raw = crate::core_ontology::data_sync::inspect_raw_record(conn, &iri)?;
+        let sources = crate::owl::get_all_iri_properties(conn, &iri, "foundation:belongsToDataSource").map_err(|e| e.to_string())?;
+        let externals = crate::owl::get_all_literal_properties(conn, &iri, "foundation:externalId").map_err(|e| e.to_string())?;
+        let references = crate::owl::get_all_literal_properties(conn, &iri, "foundation:rawSourceRef").map_err(|e| e.to_string())?;
+        let payloads = crate::owl::get_all_literal_properties(conn, &iri, "foundation:rawPayload").map_err(|e| e.to_string())?;
+        let statuses = crate::owl::get_all_iri_properties(conn, &iri, "foundation:hasStatus").map_err(|e| e.to_string())?;
+        if sources.as_slice() != [source] || externals.as_slice() != [external.as_str()]
+            || references.len() != 1 || payloads.len() != 1 || statuses.len() != 1
+        {
+            return Err("Existing IMAP RAW identity is incomplete or inconsistent".into());
+        }
+        let stored_ack = parse_imap_ack_context(&references[0])?;
+        let parsed: ParsedEmail = serde_json::from_str(&payloads[0]).map_err(|_| "Existing IMAP RAW payload is invalid")?;
+        if stored_ack.account_iri != account || stored_ack.folder != folder
+            || stored_ack.uid_validity != validity || stored_ack.uid != uid
+            || raw.received_at.is_none() || parsed.message_id.is_empty() || parsed.conversation_key.is_empty()
+        {
+            return Err("Existing IMAP RAW identity is incomplete or inconsistent".into());
+        }
+        found.insert(uid, iri);
+    }
+    Ok(found)
+}
+
 fn uid_set(ids: &[u32]) -> String {
     ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
 }
@@ -345,54 +697,7 @@ impl Capture<'_> {
                 } else {
                     page.to_vec()
                 };
-                let mut staged = Vec::with_capacity(eligible.len());
-                if !eligible.is_empty() {
-                    let objects = if self.objectid {
-                        self.exchange(
-                            object_ids(&mut *wire.borrow_mut(), &eligible),
-                            "Invalid IMAP OBJECTID response",
-                        )?
-                    } else {
-                        HashMap::new()
-                    };
-                    self.active()?;
-                    let messages = self.exchange(
-                        s.uid_fetch(uid_set(&eligible), "(UID BODY.PEEK[])"),
-                        "IMAP page fetch failed",
-                    )?;
-                    let mut bodies = HashMap::new();
-                    for m in messages.iter() {
-                        if let (Some(uid), Some(body)) = (m.uid, m.body()) {
-                            if eligible.contains(&uid) && bodies.insert(uid, body).is_some() {
-                                return Err("Ambiguous IMAP UID in page".into());
-                            }
-                        }
-                    }
-                    for uid in eligible {
-                        self.active()?;
-                        let body = bodies
-                            .get(&uid)
-                            .ok_or("Incomplete IMAP page; retaining checkpoint")?;
-                        let ack = DataSyncImapAckContext {
-                            account_iri: self.account.source_account_identifier.clone(),
-                            folder: folder.into(),
-                            uid,
-                            uid_validity: validity,
-                        };
-                        let payload = payload(body, &ack, objects.get(&uid).map(String::as_str))?;
-                        staged.push(self.rt.block_on(staging::stage_structured_event(
-                            self.db,
-                            staging::StructuredEventInput {
-                                data_source_iri: source,
-                                structured_payload: payload,
-                                external_id: Some(ack.external_id()),
-                                revision: None,
-                                source_ref:
-                                    serde_json::to_string(&ack).map_err(|e| e.to_string())?,
-                            },
-                        ))?);
-                    }
-                }
+                let staged = self.stage_page(s, wire, folder, validity, &eligible)?;
                 cursor.last_uid = *page.last().unwrap();
                 self.commit(key, &mut expected, cursor, &staged)?;
                 count += staged.len();
@@ -408,6 +713,90 @@ impl Capture<'_> {
         cursor.reconcile_through = None;
         self.commit(key, &mut expected, cursor, &[])?;
         Ok(count)
+    }
+
+    // Reuse only a complete RAW with the exact deterministic occurrence
+    // identity and source context. An absent or inconsistent body cannot be
+    // inferred from a UID alone.
+    fn stage_history_page<T: Read + Write>(
+        &self,
+        session: &mut imap::Session<Transport<'_, T>>,
+        wire: &RefCell<BufReader<T>>,
+        folder: &str,
+        validity: u32,
+        uids: &[u32],
+    ) -> Result<Vec<String>, String> {
+        let source = self.account.iri.clone();
+        let account = self.account.source_account_identifier.clone();
+        let folder_owned = folder.to_owned();
+        let uids_owned = uids.to_vec();
+        let verified = self.rt.block_on(self.db.read(move |conn| {
+            verified_history_raws(conn, &source, &account, &folder_owned, validity, &uids_owned)
+        }))?;
+        let missing: Vec<_> = uids.iter().copied().filter(|uid| !verified.contains_key(uid)).collect();
+        let newly_staged = self.stage_page(session, wire, folder, validity, &missing)?;
+        let mut by_uid = verified;
+        for (uid, iri) in missing.into_iter().zip(newly_staged) { by_uid.insert(uid, iri); }
+        uids.iter().map(|uid| by_uid.get(uid).cloned().ok_or_else(|| "Incomplete IMAP page; retaining checkpoint".into())).collect()
+    }
+
+    fn stage_page<T: Read + Write>(
+        &self,
+        s: &mut imap::Session<Transport<'_, T>>,
+        wire: &RefCell<BufReader<T>>,
+        folder: &str,
+        validity: u32,
+        eligible: &[u32],
+    ) -> Result<Vec<String>, String> {
+        let mut staged = Vec::with_capacity(eligible.len());
+        if eligible.is_empty() {
+            return Ok(staged);
+        }
+        let objects = if self.objectid {
+            self.exchange(
+                object_ids(&mut *wire.borrow_mut(), eligible),
+                "Invalid IMAP OBJECTID response",
+            )?
+        } else {
+            HashMap::new()
+        };
+        self.active()?;
+        let messages = self.exchange(
+            s.uid_fetch(uid_set(eligible), "(UID BODY.PEEK[])"),
+            "IMAP page fetch failed",
+        )?;
+        let mut bodies = HashMap::new();
+        for m in messages.iter() {
+            if let (Some(uid), Some(body)) = (m.uid, m.body()) {
+                if eligible.contains(&uid) && bodies.insert(uid, body).is_some() {
+                    return Err("Ambiguous IMAP UID in page".into());
+                }
+            }
+        }
+        for &uid in eligible {
+            self.active()?;
+            let body = bodies
+                .get(&uid)
+                .ok_or("Incomplete IMAP page; retaining checkpoint")?;
+            let ack = DataSyncImapAckContext {
+                account_iri: self.account.source_account_identifier.clone(),
+                folder: folder.into(),
+                uid,
+                uid_validity: validity,
+            };
+            let payload = payload(body, &ack, objects.get(&uid).map(String::as_str))?;
+            staged.push(self.rt.block_on(staging::stage_structured_event(
+                self.db,
+                staging::StructuredEventInput {
+                    data_source_iri: &self.account.iri,
+                    structured_payload: payload,
+                    external_id: Some(ack.external_id()),
+                    revision: None,
+                    source_ref: serde_json::to_string(&ack).map_err(|e| e.to_string())?,
+                },
+            ))?);
+        }
+        Ok(staged)
     }
 
     fn commit(

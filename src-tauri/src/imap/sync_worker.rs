@@ -5,13 +5,27 @@ use std::net::TcpStream;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::{watch, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
 use sha2::Digest;
 
 use crate::imap::extractor::{ParsedAttachment, ParsedEmail};
 use crate::owl::{DbExecutor, Individual, Object};
 
 mod incremental;
+
+#[cfg(test)]
+pub(crate) async fn capture_history_transform_fixture(
+    db: &DbExecutor, source: &str, account_key: &str,
+) -> Result<usize, String> {
+    incremental::tests::capture_transform_fixture(db, source, account_key).await
+}
+
+#[cfg(test)]
+pub(crate) async fn qa_control_capture(
+    db: &DbExecutor, source: &str, account_key: &str, high: u32, request: Option<&str>,
+) -> Result<usize, String> {
+    incremental::tests::qa_control_capture(db, source, account_key, high, request).await
+}
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct DataSyncImapAckContext {
@@ -173,7 +187,7 @@ fn validate_raw_ready_for_ack(status: Option<&str>, transformed_result_count: us
 mod data_sync_ack_context_tests {
     use super::*;
 
-    async fn temp_executor() -> (tempfile::TempDir, std::path::PathBuf, DbExecutor) {
+    pub(super) async fn temp_executor() -> (tempfile::TempDir, std::path::PathBuf, DbExecutor) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("imap-ack-integration.db");
         let mut conn = crate::eavto::connection::initialize_db(&path).unwrap();
@@ -181,7 +195,7 @@ mod data_sync_ack_context_tests {
         (dir, path.clone(), DbExecutor::new(conn, path))
     }
 
-    async fn configure_fixture_account(
+    pub(super) async fn configure_fixture_account(
         executor: &DbExecutor,
         account_iri: &str,
         port: u16,
@@ -810,6 +824,57 @@ pub async fn start_data_source_sync(app: AppHandle, data_source_iri: String) -> 
     Ok(())
 }
 
+struct HistoryRequest {
+    folder: String,
+    limit: usize,
+    request_id: String,
+    revalidate_generation: bool,
+    reply: oneshot::Sender<Result<usize, String>>,
+}
+
+static HISTORY_QUEUES: OnceLock<Mutex<HashMap<String, mpsc::Sender<HistoryRequest>>>> = OnceLock::new();
+static HISTORY_START_GATES: OnceLock<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>> = OnceLock::new();
+
+pub async fn ensure_data_source_history_worker(app: AppHandle, data_source_iri: String) -> Result<(), String> {
+    let gate = HISTORY_START_GATES.get_or_init(|| Mutex::new(HashMap::new()))
+        .lock().unwrap().entry(data_source_iri.clone())
+        .or_insert_with(|| Arc::new(AsyncMutex::new(()))).clone();
+    let _guard = gate.lock().await;
+    let running = HISTORY_QUEUES.get_or_init(|| Mutex::new(HashMap::new()))
+        .lock().unwrap().get(&data_source_iri).is_some_and(|sender| !sender.is_closed());
+    if running { return Ok(()); }
+    start_data_source_sync(app, data_source_iri).await
+}
+
+pub async fn recover_data_source_history(
+    data_source_iri: String,
+    folder: String,
+    limit: usize,
+    request_id: String,
+    revalidate_generation: bool,
+) -> Result<usize, String> {
+    if folder.trim().is_empty() || limit == 0 || limit > MAX_EMAILS_PER_FETCH
+        || request_id.is_empty() || request_id.len() > 256
+    {
+        return Err("Invalid historical IMAP request".into());
+    }
+    let queues = HISTORY_QUEUES.get_or_init(|| Mutex::new(HashMap::new()));
+    let sender = queues.lock().unwrap().get(&data_source_iri).cloned()
+        .filter(|sender| !sender.is_closed())
+        .ok_or("IMAP worker is unavailable")?;
+    submit_history_request(sender, folder, limit, request_id, revalidate_generation).await
+}
+
+async fn submit_history_request(
+    sender: mpsc::Sender<HistoryRequest>, folder: String, limit: usize, request_id: String,
+    revalidate_generation: bool,
+) -> Result<usize, String> {
+    let (reply, response) = oneshot::channel();
+    sender.try_send(HistoryRequest { folder, limit, request_id, revalidate_generation, reply })
+        .map_err(|_| "IMAP history queue is busy or unavailable")?;
+    response.await.map_err(|_| "IMAP worker stopped before completing the history page")?
+}
+
 // @story foundation:UserStory_1776972953892
 // @ac foundation:AcceptanceCriterion_1780781149918
 #[derive(Default)]
@@ -838,13 +903,43 @@ fn spawn_data_source_sync(executor: DbExecutor, app: AppHandle, source: DataSour
     let (cancel, gate) = WORKERS
         .get_or_init(AccountWorkers::default)
         .replace(&source.data_source_iri);
+    let (history_sender, history_requests) = mpsc::channel(8);
+    HISTORY_QUEUES.get_or_init(|| Mutex::new(HashMap::new()))
+        .lock().unwrap().insert(source.data_source_iri.clone(), history_sender);
     tauri::async_runtime::spawn(async move {
         // Wait for any in-flight sync/IDLE to finish before starting the replacement.
         let _guard = gate.lock().await;
         if !*cancel.borrow() {
-            run_data_source_loop(executor, app, source, cancel).await;
+            run_data_source_loop(executor, Some(app), source, cancel, history_requests).await;
         }
     });
+}
+
+async fn process_history_request(
+    app: Option<&AppHandle>,
+    executor: &DbExecutor,
+    source: &str,
+    account: &AccountConfig,
+    cancel: &watch::Receiver<bool>,
+    request: HistoryRequest,
+) {
+    let page_account = account.clone();
+    let page_db = executor.clone();
+    let page_cancel = cancel.clone();
+    let folder = request.folder;
+    let request_id = request.request_id;
+    let limit = request.limit;
+    let revalidate_generation = request.revalidate_generation;
+    let result = tokio::task::spawn_blocking(move || {
+        incremental::history_scan(&page_account, &page_db, &page_cancel, &folder, limit, &request_id, revalidate_generation)
+    }).await.map_err(|_| "IMAP history worker failed".to_string()).and_then(|r| r);
+    if result.as_ref().is_ok_and(|count| *count > 0) {
+        if let Some(app) = app {
+            let _ = crate::ai::functions::data_sync::trigger_transform_after_event(app, source).await;
+            let _ = crate::ai::functions::data_sync::trigger_transform_after_extract(app, source).await;
+        }
+    }
+    let _ = request.reply.send(result);
 }
 
 // @story foundation:UserStory_1776972972770
@@ -854,10 +949,12 @@ fn spawn_data_source_sync(executor: DbExecutor, app: AppHandle, source: DataSour
 // @ac foundation:AcceptanceCriterion_1780781150286
 async fn run_data_source_loop(
     executor: DbExecutor,
-    app: AppHandle,
+    app: Option<AppHandle>,
     source: DataSourceAccountConfig,
     mut cancel: watch::Receiver<bool>,
+    mut history_requests: mpsc::Receiver<HistoryRequest>,
 ) {
+    let mut pending_history: Option<HistoryRequest> = None;
     const BACKOFFS: [u64; 3] = [5, 30, 120];
     let mut failure_count: usize = 0;
     let mut connection_recorded = false;
@@ -889,17 +986,19 @@ async fn run_data_source_loop(
                 None
             }
         };
-        let _ = app.emit(
-            "data-source-sync-started",
-            serde_json::json!({
-                "dataSourceIri": source.data_source_iri,
-                "sourceLabel": account.username,
-            }),
-        );
+        if let Some(app) = &app {
+            let _ = app.emit(
+                "data-source-sync-started",
+                serde_json::json!({
+                    "dataSourceIri": source.data_source_iri,
+                    "sourceLabel": account.username,
+                }),
+            );
+        }
         let account_clone = account.clone();
         let (db, handle, stopped) = (executor.clone(), app.clone(), cancel.clone());
         let result = tokio::task::spawn_blocking(move || {
-            incremental::scan(&account_clone, &db, Some(&handle), &stopped)
+            incremental::scan(&account_clone, &db, handle.as_ref(), &stopped)
         }).await;
         if *cancel.borrow() {
             if let Some(run_iri) = run_iri {
@@ -959,14 +1058,16 @@ async fn run_data_source_loop(
                 // @ac foundation:AcceptanceCriterion_1797330175132
                 // @ac foundation:AcceptanceCriterion_1797330175150
                 let data_source_iri = source.data_source_iri.clone();
-                let _ = app.emit(
-                    "data-source-sync-finished",
-                    serde_json::json!({
-                        "dataSourceIri": data_source_iri,
-                        "sourceLabel": account.username,
-                        "storedCount": stored_count,
-                    }),
-                );
+                if let Some(app) = &app {
+                    let _ = app.emit(
+                        "data-source-sync-finished",
+                        serde_json::json!({
+                            "dataSourceIri": data_source_iri,
+                            "sourceLabel": account.username,
+                            "storedCount": stored_count,
+                        }),
+                    );
+                }
 
                 if let Some(run_iri) = run_iri {
                     let _ = finish_data_source_sync_run(
@@ -979,24 +1080,53 @@ async fn run_data_source_loop(
                     .await;
                 }
                 if stored_count > 0 {
-                    let _ = crate::ai::functions::data_sync::trigger_transform_after_extract(&app, &data_source_iri).await;
+                    if let Some(app) = &app {
+                        let _ = crate::ai::functions::data_sync::trigger_transform_after_extract(app, &data_source_iri).await;
+                    }
                 }
 
-                // IDLE only accelerates the next sweep. Even a perfectly quiet
-                // primary mailbox must not starve any other selected mailbox.
+                // Complete live capture first. Process at most one requested page,
+                // then run live again before serving another historical request.
+                if let Some(request) = pending_history.take().or_else(|| history_requests.try_recv().ok()) {
+                    process_history_request(app.as_ref(), &executor, &source.data_source_iri, &account, &cancel, request).await;
+                    continue;
+                }
+
+                // A queued page wakes IDLE. Close that session before the next
+                // live scan and the requested historical page.
                 let deadline = std::time::Instant::now() + poll_interval(&account);
-                let cancel_for_idle = cancel.clone();
-                let pushed = tokio::task::spawn_blocking(move || {
-                    idle_wait_blocking(&account, &cancel_for_idle, deadline)
-                }).await.unwrap_or(false);
+                let (idle_stop, idle_cancel) = watch::channel(false);
+                let mut idle_task = tokio::task::spawn_blocking(move || {
+                    idle_wait_blocking(&account, &idle_cancel, deadline)
+                });
+                let pushed = tokio::select! {
+                    result = &mut idle_task => result.unwrap_or(false),
+                    request = history_requests.recv() => {
+                        let _ = idle_stop.send(true);
+                        let _ = idle_task.await;
+                        pending_history = request;
+                        continue;
+                    },
+                    _ = cancel.changed() => {
+                        let _ = idle_stop.send(true);
+                        let _ = idle_task.await;
+                        return;
+                    },
+                };
                 if !pushed && !*cancel.borrow() {
                     tokio::select! {
                         _ = tokio::time::sleep_until(deadline.into()) => {},
+                        request = history_requests.recv() => { pending_history = request; },
                         _ = cancel.changed() => return,
                     }
                 }
             }
             err => {
+                if let Some(request) = pending_history.take().or_else(|| history_requests.try_recv().ok()) {
+                    // A live sweep can fail for just one folder. Attempt the
+                    // requested folder independently after the live sweep.
+                    process_history_request(app.as_ref(), &executor, &source.data_source_iri, &account, &cancel, request).await;
+                }
                 let msg = match err {
                     Ok(Err(e)) => e,
                     Err(e) => e.to_string(),
@@ -1018,14 +1148,16 @@ async fn run_data_source_loop(
                 connection_recorded = false;
 
                 if should_alert_after_failure(failure_count) {
-                    let _ = app.emit(
-                        "data-source-sync-finished",
-                        serde_json::json!({
-                            "dataSourceIri": source.data_source_iri,
-                            "sourceLabel": account.username,
-                            "error": msg,
-                        }),
-                    );
+                    if let Some(app) = &app {
+                        let _ = app.emit(
+                            "data-source-sync-finished",
+                            serde_json::json!({
+                                "dataSourceIri": source.data_source_iri,
+                                "sourceLabel": account.username,
+                                "error": msg,
+                            }),
+                        );
+                    }
                     failure_count = 0;
                     let err_msg = msg.clone();
                     let account_iri = account.iri.clone();
@@ -1040,10 +1172,10 @@ async fn run_data_source_loop(
                         account.iri, msg
                     ));
                     let wait = poll_interval(&account);
-                    tokio::select! { _ = tokio::time::sleep(wait) => {}, _ = cancel.changed() => return }
+                    tokio::select! { _ = tokio::time::sleep(wait) => {}, request = history_requests.recv() => { pending_history = request; }, _ = cancel.changed() => return }
                 } else {
                     let wait = BACKOFFS[(failure_count.saturating_sub(1)).min(2)];
-                    tokio::select! { _ = tokio::time::sleep(Duration::from_secs(wait)) => {}, _ = cancel.changed() => return }
+                    tokio::select! { _ = tokio::time::sleep(Duration::from_secs(wait)) => {}, request = history_requests.recv() => { pending_history = request; }, _ = cancel.changed() => return }
                 }
             }
         }
@@ -2010,6 +2142,133 @@ Content-Type: text/html; charset=utf-8\r\n\
 #[cfg(test)]
 mod worker_replacement_tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn real_worker_prioritizes_live_between_bounded_history_pages() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = stop.clone();
+        let high = Arc::new(AtomicU32::new(100_000));
+        let server_high = high.clone();
+        let (search_started, search_notice) = oneshot::channel();
+        let server = std::thread::spawn(move || {
+            let mut sessions: Vec<Vec<String>> = Vec::new();
+            let mut counts = Vec::new();
+            let mut started = Some(search_started);
+            while !stop_server.load(Ordering::SeqCst) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(value) => value,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("fixture accept: {error}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut input = BufReader::new(stream.try_clone().unwrap());
+                let mut commands = Vec::new();
+                write!(stream, "* OK fixture ready\r\n").unwrap();
+                loop {
+                    let mut line = String::new();
+                    if input.read_line(&mut line).unwrap_or(0) == 0 { break; }
+                    let (tag, cmd) = line.trim_end().split_once(' ').unwrap();
+                    if !cmd.starts_with("LOGIN ") { commands.push(cmd.to_string()); }
+                    let mut response = String::new();
+                    if cmd.starts_with("LOGIN ") {
+                    } else if cmd == "CAPABILITY" {
+                        response.push_str("* CAPABILITY IMAP4rev1\r\n");
+                    } else if cmd.starts_with("EXAMINE ") {
+                        let h = server_high.load(Ordering::SeqCst);
+                        response = format!("* {h} EXISTS\r\n* OK [UIDVALIDITY 9] epoch\r\n* OK [UIDNEXT {}] next\r\n", h + 1);
+                    } else if let Some(range) = cmd.strip_prefix("UID SEARCH UID ") {
+                        let (lo, hi) = range.split_whitespace().next().unwrap().split_once(':').unwrap();
+                        let (lo, hi): (u32, u32) = (lo.parse().unwrap(), hi.parse().unwrap());
+                        if hi > lo && started.is_some() {
+                            server_high.store(100_001, Ordering::SeqCst);
+                            let _ = started.take().unwrap().send(());
+                            std::thread::sleep(Duration::from_millis(1200));
+                        }
+                        let h = server_high.load(Ordering::SeqCst);
+                        let ids: Vec<_> = (lo..=hi.min(h)).collect();
+                        counts.push(ids.len());
+                        response = format!("* SEARCH {}\r\n", ids.iter().map(u32::to_string).collect::<Vec<_>>().join(" "));
+                    } else if let Some(fetch) = cmd.strip_prefix("UID FETCH ") {
+                        let (uids, attrs) = fetch.split_once(' ').unwrap();
+                        assert_eq!(attrs, "(UID BODY.PEEK[])");
+                        for uid in uids.split(',').map(|value| value.parse::<u32>().unwrap()) {
+                            let body = format!("Message-ID: <worker{uid}@example.test>\r\nFrom: sender@example.test\r\nTo: synthetic-user\r\nSubject: fixture\r\n\r\n{uid}");
+                            let flag = if uid % 2 == 0 { "\\Seen" } else { "" };
+                            response.push_str(&format!("* {uid} FETCH (UID {uid} FLAGS ({flag}) BODY[] {{{}}}\r\n{body})\r\n", body.len()));
+                        }
+                    } else if cmd == "LOGOUT" {
+                        response.push_str("* BYE done\r\n");
+                    } else {
+                        panic!("unexpected worker IMAP command: {cmd}");
+                    }
+                    write!(stream, "{response}{tag} OK done\r\n").unwrap();
+                    if cmd == "LOGOUT" { break; }
+                }
+                sessions.push(commands);
+            }
+            (sessions, counts)
+        });
+
+        let (_dir, _path, executor) = super::data_sync_ack_context_tests::temp_executor().await;
+        let account_key = "synthetic-worker-priority";
+        super::data_sync_ack_context_tests::configure_fixture_account(&executor, account_key, port).await;
+        let source_iri = crate::data_sync::source::integrated_library_data_source_iri("imap", account_key);
+        let source_for_read = source_iri.clone();
+        let source = executor.read(move |conn| load_imap_data_source_config(conn, &source_for_read)).await.unwrap().unwrap();
+        let (cancel_tx, cancel) = watch::channel(false);
+        let (sender, receiver) = mpsc::channel(8);
+        let worker = tokio::spawn(run_data_source_loop(executor.clone(), None, source, cancel, receiver));
+        let started_at = std::time::Instant::now();
+        let first = tokio::spawn(submit_history_request(sender.clone(), "INBOX".into(), 50, "worker-1".into(), false));
+        tokio::time::timeout(Duration::from_secs(30), search_notice).await.unwrap().unwrap();
+        let second = tokio::spawn(submit_history_request(sender.clone(), "INBOX".into(), 50, "worker-2".into(), false));
+        assert_eq!(tokio::time::timeout(Duration::from_secs(45), first).await.unwrap().unwrap(), Ok(50));
+        assert_eq!(tokio::time::timeout(Duration::from_secs(45), second).await.unwrap().unwrap(), Ok(50));
+        let elapsed = started_at.elapsed();
+        let _ = cancel_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(30), worker).await.unwrap().unwrap();
+        stop.store(true, Ordering::SeqCst);
+        let (sessions, counts) = server.join().unwrap();
+        assert!(counts.iter().all(|count| *count <= 512), "search counts: {counts:?}");
+        assert!(sessions.iter().flatten().all(|cmd| !cmd.contains("UNSEEN") && !cmd.contains("STORE")));
+        let history_sessions: Vec<_> = sessions.iter().enumerate().filter(|(_, commands)| commands.iter().any(|cmd| {
+            cmd.strip_prefix("UID SEARCH UID ").and_then(|range| range.split_once(':')).is_some_and(|(lo, hi)| lo != hi)
+        })).map(|(index, _)| index).collect();
+        assert_eq!(history_sessions.len(), 2, "sessions: {sessions:?}");
+        assert!(history_sessions[0] >= 1 && history_sessions[1] > history_sessions[0] + 1, "live must run before and between pages: {sessions:?}");
+        let live_partition = format!("imap:{}", hex::encode(sha2::Sha256::digest(format!("{account_key}\0INBOX"))));
+        let live_cursor = crate::data_sync::checkpoint::load_checkpoint(&executor, &source_iri, &live_partition)
+            .await.unwrap().unwrap();
+        let live_cursor: serde_json::Value = serde_json::from_str(&live_cursor).unwrap();
+        assert_eq!(live_cursor["last_uid"], 100_001);
+        let source_for_count = source_iri.clone();
+        let (raw, errors) = executor.read(move |conn| crate::core_ontology::data_sync::list_eligible_raw_iris(
+            conn, &source_for_count, 1000, chrono::Utc::now(), &std::collections::HashSet::new(),
+        )).await.unwrap();
+        assert!(errors.is_empty());
+        assert_eq!(raw.len(), 101, "100 historical occurrences and one live occurrence");
+        let live_key = format!("imap:{account_key}:INBOX:9:100001");
+        let live_count = executor.read(move |conn| {
+            let mut count = 0;
+            for iri in raw {
+                if crate::owl::get_literal_property(conn, &iri, "foundation:externalId").map_err(|e| e.to_string())?.as_deref() == Some(live_key.as_str()) { count += 1; }
+            }
+            Ok(count)
+        }).await.unwrap();
+        assert_eq!(live_count, 1);
+        println!("worker search response counts={counts:?}; injected delay=1200ms; two page and live elapsed={}ms", elapsed.as_millis());
+    }
 
     #[tokio::test]
     async fn replacement_waits_for_old_idle_and_keeps_other_sources_independent() {

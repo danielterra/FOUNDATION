@@ -139,7 +139,7 @@ pub async fn stage_structured_event(
     Ok(iri)
 }
 
-fn structured_event_iri(source: &str, external_id: Option<&str>, revision: Option<&str>) -> String {
+pub(crate) fn structured_event_iri(source: &str, external_id: Option<&str>, revision: Option<&str>) -> String {
     match external_id {
         Some(id) => {
             let identity = format!("{source}\0{id}\0{}", revision.unwrap_or(""));

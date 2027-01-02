@@ -438,6 +438,29 @@ pub async fn datasource__start_sync(app: AppHandle, data_source_iri: String, exe
 
 #[tauri::command]
 #[allow(non_snake_case)]
+pub async fn datasource__ensure_imap_history_worker(
+    app: AppHandle,
+    data_source_iri: String,
+) -> Result<(), String> {
+    crate::imap::sync_worker::ensure_data_source_history_worker(app, data_source_iri).await
+}
+
+#[tauri::command]
+#[allow(non_snake_case)]
+pub async fn datasource__recover_imap_history(
+    data_source_iri: String,
+    folder: String,
+    limit: usize,
+    request_id: String,
+    revalidate_generation: Option<bool>,
+) -> Result<usize, String> {
+    crate::imap::sync_worker::recover_data_source_history(
+        data_source_iri, folder, limit, request_id, revalidate_generation.unwrap_or(false),
+    ).await
+}
+
+#[tauri::command]
+#[allow(non_snake_case)]
 pub async fn datasource__sync_history(
     data_source_iri: String,
     cursor: Option<crate::core_ontology::data_sync::EntityPageCursor>,

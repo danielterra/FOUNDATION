@@ -322,6 +322,8 @@ pub fn run() {
             commands::datasource__save,
             commands::datasource__delete,
             commands::datasource__start_sync,
+            commands::datasource__ensure_imap_history_worker,
+            commands::datasource__recover_imap_history,
             commands::datasource__sync_history,
             commands::settings__is_folder_configured,
             commands::settings__get_foundation_dir,

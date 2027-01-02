@@ -1,7 +1,9 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
+  import { onMount } from 'svelte';
   import { Button } from '#lib/components/ui/button';
   import { Input } from '#lib/components/ui/input';
+  import { historyPageControls, parsePendingHistory } from './historyRequestState.mjs';
 
   // @story foundation:UserStory_1776972953845
   // @ac foundation:AcceptanceCriterion_1780781149396
@@ -40,6 +42,86 @@
   let password = $state('');
   let tested = $state<TestResult | null>(null);
   let generation = 0;
+  let historyFolder = $state('');
+  let historyLimit = $state(50);
+  let historyBusy = $state(false);
+  let historyMessage = $state('');
+  let historyError = $state('');
+  let historyNeedsRevalidation = $state(false);
+  type PendingHistoryRequest = { id: string; limit: number; revalidateGeneration?: boolean };
+  let pendingHistory = $state<PendingHistoryRequest | null>(null);
+  let historyStorageError = $state('');
+  let historyControls = $derived(historyPageControls(pendingHistory, historyLimit, historyBusy || busy || !!historyStorageError));
+
+  function historyStorageKey(iri: string, folder: string): string {
+    return `imap-history-request:${JSON.stringify([iri, folder])}`;
+  }
+
+  function refreshPendingHistory(iri: string, folder: string) {
+    try {
+      const raw = folder ? localStorage.getItem(historyStorageKey(iri, folder)) : null;
+      pendingHistory = parsePendingHistory(raw) as PendingHistoryRequest | null;
+      historyStorageError = '';
+    } catch {
+      pendingHistory = null;
+      historyStorageError = 'Não foi possível ler a solicitação pendente desta pasta.';
+    }
+  }
+
+  $effect(() => { refreshPendingHistory(sourceIri, historyFolder); });
+  onMount(() => {
+    const changed = (event: StorageEvent) => {
+      if (event.key === historyStorageKey(sourceIri, historyFolder)) {
+        refreshPendingHistory(sourceIri, historyFolder);
+      }
+    };
+    window.addEventListener('storage', changed);
+    return () => window.removeEventListener('storage', changed);
+  });
+
+  async function recoverHistory(revalidate = false) {
+    if (!original || !original.monitored_folders.includes(historyFolder)
+      || historyStorageError || !Number.isInteger(historyControls.limit)
+      || historyControls.limit < 1 || historyControls.limit > 50) return;
+    const storageKey = historyStorageKey(sourceIri, historyFolder);
+    historyBusy = true; historyMessage = ''; historyError = '';
+    try {
+      const stored = revalidate ? null : localStorage.getItem(storageKey);
+      const request = stored ? parsePendingHistory(stored) as PendingHistoryRequest
+        : { id: crypto.randomUUID(), limit: historyControls.limit, revalidateGeneration: revalidate };
+      if (stored && (pendingHistory?.id !== request.id || historyControls.limit !== request.limit)) {
+        pendingHistory = request;
+        historyMessage = `Há uma página pendente com limite de ${request.limit} mensagens. Retome-a para continuar.`;
+        return;
+      }
+      if (!stored) localStorage.setItem(storageKey, JSON.stringify(request));
+      pendingHistory = request;
+      const parameters = {
+        dataSourceIri: sourceIri, folder: historyFolder, limit: request.limit, requestId: request.id,
+        revalidateGeneration: request.revalidateGeneration ?? false,
+      };
+      let count: number;
+      try {
+        count = await invoke<number>('datasource__recover_imap_history', parameters);
+      } catch (reason) {
+        if (String(reason) !== 'IMAP worker is unavailable') throw reason;
+        await invoke('datasource__ensure_imap_history_worker', { dataSourceIri: sourceIri });
+        count = await invoke<number>('datasource__recover_imap_history', parameters);
+      }
+      const current = localStorage.getItem(storageKey);
+      if (current && (parsePendingHistory(current) as PendingHistoryRequest).id === request.id) {
+        localStorage.removeItem(storageKey);
+        pendingHistory = null;
+      }
+      historyNeedsRevalidation = false;
+      historyMessage = count === 0
+        ? 'Nenhum item nesta página. Você pode continuar a varredura.'
+        : `Itens verificados nesta página: ${count}. Os itens seguem o processamento configurado para a fonte.`;
+    } catch (reason) {
+      historyNeedsRevalidation = String(reason).includes('IMAP historical UIDVALIDITY changed or is missing');
+      historyError = `${String(reason)}. Ao tentar novamente, a mesma solicitação será retomada.`;
+    } finally { historyBusy = false; }
+  }
 
   function invalidate() { generation++; tested = null; notice = ''; }
   function currentConfig(): Config {
@@ -98,6 +180,10 @@
       original = saved;
       config = { ...saved, monitored_folders: [...saved.monitored_folders] };
       folderText = saved.monitored_folders.join('\n');
+      historyFolder = saved.monitored_folders[0] ?? '';
+      historyMessage = '';
+      historyError = '';
+      historyNeedsRevalidation = false;
       aliasText = (saved.aliases ?? []).join('\n');
       password = '';
       tested = null;
@@ -183,8 +269,36 @@
         {#each intervals as minutes}<option value={minutes}>{minutes} min</option>{/each}
       </select>
     </label>
-    <p>Selecione as pastas que deseja acompanhar, incluindo a de enviados. Somente novas mensagens serão coletadas. O estado de leitura será preservado.</p>
+    <p>Selecione as pastas que deseja acompanhar, incluindo a de enviados. A sincronização automática coleta novas mensagens; o histórico pode ser recuperado abaixo. O estado de leitura será preservado.</p>
     <label>Pastas monitoradas, uma por linha <textarea bind:value={folderText} oninput={invalidate} disabled={busy}></textarea></label>
+    <section aria-label="Recuperação de histórico">
+      <p>Recupere mensagens disponíveis em uma pasta, uma página por vez.</p>
+      <label>Pasta
+        <select bind:value={historyFolder} disabled={historyBusy || busy}
+          onchange={() => { historyNeedsRevalidation = false; historyError = ''; historyMessage = ''; }}>
+          {#each original.monitored_folders as folder}<option value={folder}>{folder}</option>{/each}
+        </select>
+      </label>
+      <label>Máximo por página
+        <Input type="number" min="1" max="50" value={historyControls.limit}
+          oninput={(event) => historyLimit = event.currentTarget.valueAsNumber} disabled={historyControls.limitDisabled} />
+      </label>
+      {#if historyControls.pending}
+        <p role="status">Página pendente: limite de {historyControls.limit} mensagens. Retome esta solicitação antes de iniciar outra.</p>
+      {/if}
+      {#if historyStorageError}<p role="alert">{historyStorageError}</p>{/if}
+      <Button variant="outline" disabled={historyBusy || busy || !!historyStorageError || !historyFolder || historyControls.limit < 1 || historyControls.limit > 50} onclick={() => recoverHistory(false)}>
+        {historyBusy ? 'Recuperando…' : historyControls.pending ? 'Retomar página pendente' : 'Recuperar próxima página'}
+      </Button>
+      {#if historyMessage}<p role="status">{historyMessage}</p>{/if}
+      {#if historyError}<p role="alert">{historyError}</p>{/if}
+      {#if historyNeedsRevalidation}
+        <p>A geração desta pasta mudou. Revalidar reinicia a varredura desta pasta e preserva os itens já capturados.</p>
+        <Button variant="outline" disabled={historyBusy || busy} onclick={() => recoverHistory(true)}>
+          Revalidar esta pasta
+        </Button>
+      {/if}
+    </section>
     <Button variant="outline" disabled={busy} onclick={listFolders}>Listar pastas do servidor</Button>
     {#if availableFolders}
       <div class="folder-list" aria-label="Pastas do servidor">

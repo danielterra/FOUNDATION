@@ -502,6 +502,131 @@ async fn packaged_imap_code_task_creates_shared_conversation_and_message() {
         reply.is_none(),
         "An unknown reply target must not be guessed"
     );
+
+    // Exercise the historical adapter and the packaged transform on the same
+    // synthetic DataSource, then replay the page after both records complete.
+    let source_for_config = source.clone();
+    let config_before = executor.read(move |conn| {
+        Ok((
+            crate::owl::get_literal_property(conn, &source_for_config, "foundation:integratedLibraryConfig").map_err(|e| e.to_string())?,
+            crate::owl::get_iri_property(conn, &source_for_config, "foundation:integratedLibraryCredential").map_err(|e| e.to_string())?,
+            crate::owl::get_literal_property(conn, &source_for_config, "foundation:sourceAccountIdentifier").map_err(|e| e.to_string())?,
+        ))
+    }).await.unwrap();
+    assert_eq!(crate::imap::sync_worker::capture_history_transform_fixture(
+        &executor, &source, "synthetic-script-account",
+    ).await.unwrap(), 2);
+    let source_for_read = source.clone();
+    let (historical_raw, errors) = executor.read(move |conn| {
+        crate::core_ontology::data_sync::list_eligible_raw_iris(
+            conn, &source_for_read, 100, chrono::Utc::now(), &std::collections::HashSet::new(),
+        )
+    }).await.unwrap();
+    assert!(errors.is_empty());
+    assert_eq!(historical_raw.len(), 2);
+    let mut historical_links = Vec::new();
+    for raw in &historical_raw {
+        run_imap_transform(&executor, raw).await;
+        crate::data_sync::integrated_library::acknowledge_item(&executor, raw).await.unwrap();
+        let (links, status, _) = stored_entities(&executor, raw).await;
+        assert_eq!(status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_TRANSFORMED));
+        assert!(links.iter().any(|iri| iri.contains("Message")));
+        assert!(links.iter().any(|iri| iri.contains("Conversation")));
+        historical_links.push(links);
+    }
+    assert_eq!(crate::imap::sync_worker::capture_history_transform_fixture(
+        &executor, &source, "synthetic-script-account",
+    ).await.unwrap(), 2);
+    for (raw, expected) in historical_raw.iter().zip(historical_links) {
+        let (links, status, _) = stored_entities(&executor, raw).await;
+        assert_eq!(links, expected);
+        assert_eq!(status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_TRANSFORMED));
+    }
+    let source_for_config = source.clone();
+    let config_after = executor.read(move |conn| {
+        Ok((
+            crate::owl::get_literal_property(conn, &source_for_config, "foundation:integratedLibraryConfig").map_err(|e| e.to_string())?,
+            crate::owl::get_iri_property(conn, &source_for_config, "foundation:integratedLibraryCredential").map_err(|e| e.to_string())?,
+            crate::owl::get_literal_property(conn, &source_for_config, "foundation:sourceAccountIdentifier").map_err(|e| e.to_string())?,
+        ))
+    }).await.unwrap();
+    assert_eq!(config_after, config_before);
+}
+
+#[tokio::test]
+async fn qa_control_eight_history_one_live_four_reopens_one_conversation() {
+    let (_dir, path, mut executor) = temp_executor().await;
+    executor.write(|conn| {
+        crate::owl::assert_raw_triples_with_tx(conn, &[crate::owl::Triple::new(
+            "foundation:ThisUser", "rdf:type", crate::owl::Object::Iri("foundation:Person".into()),
+        )], "test").map_err(|e| e.to_string())?;
+        crate::core_ontology::semantic_catalog::sync_schema(conn)?;
+        Individual::new("foundation:JsonRenderSpec_SoftwareFeature")
+            .assert_without_icon(conn, "foundation:JsonRenderSpec", "Fixture feature", "test")
+            .map_err(|e| e.to_string())?;
+        crate::core_ontology::semantic_catalog::sync(conn).map_err(|e| e.to_string())?;
+        crate::core_ontology::shared_conversation::sync_schema(conn)?;
+        crate::core_ontology::imap_transform_contract::sync(conn)?;
+        Ok(String::new())
+    }).await.unwrap();
+    let account = "synthetic-qa-control";
+    let source = configure_data_source(&executor, account, 1).await;
+    let source_for_config = source.clone();
+    executor.write(move |conn| {
+        let value = crate::owl::get_literal_property(conn, &source_for_config, "foundation:integratedLibraryConfig")
+            .map_err(|e| e.to_string())?.ok_or("missing config")?;
+        let mut config: serde_json::Value = serde_json::from_str(&value).map_err(|e| e.to_string())?;
+        config["username"] = "user@example.test".into();
+        crate::owl::replace_all_property_literals(conn, &source_for_config,
+            "foundation:integratedLibraryConfig", &[&config.to_string()], "test").map_err(|e| e.to_string())?;
+        Ok(String::new())
+    }).await.unwrap();
+    assert_eq!(crate::imap::sync_worker::qa_control_capture(&executor, &source, account, 8, None).await.unwrap(), 0);
+    for page in 0..4 {
+        assert_eq!(crate::imap::sync_worker::qa_control_capture(
+            &executor, &source, account, 8, Some(&format!("control-{page}")),
+        ).await.unwrap(), 2);
+        drop(executor);
+        executor = DbExecutor::new(crate::owl::Connection::open(&path).unwrap(), path.clone());
+    }
+    assert_eq!(crate::imap::sync_worker::qa_control_capture(&executor, &source, account, 9, None).await.unwrap(), 1);
+    let source_for_read = source.clone();
+    let (raw, errors) = executor.read(move |conn| crate::core_ontology::data_sync::list_eligible_raw_iris(
+        conn, &source_for_read, 100, chrono::Utc::now(), &std::collections::HashSet::new(),
+    )).await.unwrap();
+    assert!(errors.is_empty());
+    assert_eq!(raw.len(), 9);
+    let mut messages = std::collections::HashSet::new();
+    let mut conversations = std::collections::HashSet::new();
+    for iri in &raw {
+        run_imap_transform(&executor, iri).await;
+        crate::data_sync::integrated_library::acknowledge_item(&executor, iri).await.unwrap();
+        let (links, status, _) = stored_entities(&executor, iri).await;
+        assert_eq!(status.as_deref(), Some(crate::core_ontology::data_sync::STATUS_TRANSFORMED));
+        let classes = executor.read(move |conn| {
+            let mut result = Vec::new();
+            for iri in links {
+                if crate::owl::is_instance_of(conn, &iri, "foundation:Message") { result.push(("message", iri)); }
+                else if crate::owl::is_instance_of(conn, &iri, "foundation:Conversation") { result.push(("conversation", iri)); }
+            }
+            Ok(result)
+        }).await.unwrap();
+        for (class, iri) in classes {
+            if class == "message" { messages.insert(iri); } else { conversations.insert(iri); }
+        }
+    }
+    assert_eq!(messages.len(), 9);
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(crate::imap::sync_worker::qa_control_capture(
+        &executor, &source, account, 9, Some("control-3"),
+    ).await.unwrap(), 2);
+    let source_for_read = source.clone();
+    let (pending, errors) = executor.read(move |conn| crate::core_ontology::data_sync::list_eligible_raw_iris(
+        conn, &source_for_read, 100, chrono::Utc::now(), &std::collections::HashSet::new(),
+    )).await.unwrap();
+    assert!(errors.is_empty());
+    assert!(pending.is_empty());
+    println!("QA control: 8 historical + 1 live, 9 messages, 1 conversation, 4 database reopens, no extra RAW on replay");
 }
 
 async fn run_imap_transform(executor: &DbExecutor, raw: &str) {
