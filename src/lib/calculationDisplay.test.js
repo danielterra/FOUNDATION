@@ -21,6 +21,7 @@ test('compact card labels retain distinct states and full previous-value descrip
 });
 
 test('only a confirmed empty collection is labelled empty', () => {
+  assert.equal(calculationLabel('unknown', false), 'Não confirmado');
   assert.equal(calculationLabel('empty', false), 'Nenhum resultado');
   for (const key of ['unknown', 'pending', 'failed', 'running', 'awaiting_input']) {
     assert.doesNotMatch(calculationLabel(key, false), /Nenhum resultado|valor anterior/);

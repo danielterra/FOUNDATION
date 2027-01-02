@@ -59,6 +59,9 @@ impl Display {
 }
 
 impl FormulaWorker {
+    pub(crate) fn notify_field_changed(&self, owner: &str, property: &str) {
+        self.display.changed(owner, property);
+    }
     pub(crate) fn observe_job<'a>(&'a self, owner: &str, property: &str, running: bool) -> Activity<'a> {
         let field = (owner.to_owned(), property.to_owned());
         self.display.set(&field, if running { "running" } else { "pending" });
@@ -66,6 +69,7 @@ impl FormulaWorker {
     }
 
     pub(crate) fn field_phase(&self, owner: &str, property: &str) -> Option<&'static str> {
+        if self.sender.is_closed() { self.clear_closed_jobs(); }
         let field = (owner.to_owned(), property.to_owned());
         let phase = self.display.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&field).copied();
@@ -74,7 +78,7 @@ impl FormulaWorker {
         }
         let generation = self.property_generations.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(property).copied().unwrap_or(0);
-        if self.lock_scheduled_jobs().contains_key(&(field.1, Some(field.0), generation)) {
+        if !self.sender.is_closed() && self.lock_scheduled_jobs().contains_key(&(field.1, Some(field.0), generation)) {
             return Some("pending");
         }
         self.formula_error(owner, property).map(|_| "failed")
@@ -106,7 +110,7 @@ pub(crate) fn at_snapshot(
         (Some(formula_materialization_iri(owner, property)), "foundation:sourceSnapshotTx".into()),
         (Some(calculated_checkpoint_iri(owner, property)), "foundation:processedThroughTx".into()),
     ])? {
-        return Ok("pending".into());
+        return Ok("unknown".into());
     }
     Ok(calculation_state(conn, owner, property))
 }

@@ -587,8 +587,8 @@ pub async fn inspector__get_property_value_page(
 /// Reads only requested forward property values for a semantic widget from one revision.
 #[tauri::command]
 #[allow(non_snake_case)]
-pub async fn widget_inspector__get_entity_property_snapshot(
-    app: tauri::AppHandle,
+pub async fn widget_inspector__get_entity_property_snapshot<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     entity_iri: String,
     property_iris: Vec<String>,
     property_projections: Option<HashMap<String, Vec<String>>>,
@@ -608,7 +608,8 @@ pub async fn widget_inspector__get_entity_property_snapshot(
                     property_projections.as_ref(),
                 )?;
             let worker = app.try_state::<crate::commands::formula_worker::FormulaWorker>();
-            let mut view = calculations::Projection::new(conn, worker.as_deref(), snapshot.snapshot_tx);
+            let query = app.try_state::<crate::commands::query_worker::QueryWorker>();
+            let mut view = calculations::Projection::new(conn, worker.as_deref(), snapshot.snapshot_tx).with_query_worker(query.as_deref());
             for page in &mut snapshot.properties {
                 view.page(page);
             }
@@ -643,7 +644,8 @@ pub async fn widget_inspector__get_entity_property_page(
                     projection_property_iris.as_deref(),
                 )?;
             let worker = app.try_state::<crate::commands::formula_worker::FormulaWorker>();
-            calculations::Projection::new(conn, worker.as_deref(), snapshot_tx).page(&mut page);
+            let query = app.try_state::<crate::commands::query_worker::QueryWorker>();
+            calculations::Projection::new(conn, worker.as_deref(), snapshot_tx).with_query_worker(query.as_deref()).page(&mut page);
             serde_json::to_string(&page).map_err(|error| error.to_string())
         }))
         .await
@@ -663,7 +665,8 @@ pub async fn widget_inspector__get_entity_records_page(
                 conn, &request,
             )?;
             let worker = app.try_state::<crate::commands::formula_worker::FormulaWorker>();
-            let mut projection = calculations::Projection::new(conn, worker.as_deref(), page.snapshot_tx);
+            let query = app.try_state::<crate::commands::query_worker::QueryWorker>();
+            let mut projection = calculations::Projection::new(conn, worker.as_deref(), page.snapshot_tx).with_query_worker(query.as_deref());
             for info in &mut page.sources {
                 if request.sources.iter().any(|source| source.alias == info.alias
                     && source.direction.as_deref() != Some("incoming")) {
@@ -802,6 +805,7 @@ pub async fn inspector__get_entity(
     }
 
     let entity_id_for_read = entity_id.clone();
+    let app_for_read = app.clone();
     let result = executor
         .read(move |conn| {
             let t_read = std::time::Instant::now();
@@ -831,6 +835,16 @@ pub async fn inspector__get_entity(
                     ));
                 };
                 symmetric::consolidate(conn, &entity_id_for_read, snapshot_tx, data.is_class, &mut data.properties)?;
+                if !data.is_class {
+                    let formula = app_for_read.try_state::<crate::commands::formula_worker::FormulaWorker>();
+                    let query = app_for_read.try_state::<crate::commands::query_worker::QueryWorker>();
+                    let mut projection = calculations::Projection::new(conn, formula.as_deref(), snapshot_tx).with_query_worker(query.as_deref());
+                    for property in &mut data.properties {
+                        if property.calculation_state.is_some() {
+                            property.calculation_state = projection.state(&entity_id_for_read, &property.property);
+                        }
+                    }
+                }
                 let entity_loaded = std::time::Instant::now();
                 if data.is_class {
                     let order = crate::core_ontology::inspector_property_order::for_class(
@@ -2893,4 +2907,12 @@ pub async fn inspector__get_symmetric_page(
             serde_json::to_string(&page).map_err(|e| e.to_string())
         })
     }).await
+}
+
+#[cfg(test)]
+pub(crate) fn qa_26_projection(conn:&crate::owl::Connection, worker:&crate::commands::formula_worker::FormulaWorker,owner:&str,p:&str)->String {
+    crate::owl::with_read_snapshot(conn,|conn,tx|{
+        let mut view=calculations::Projection::new(conn,Some(worker),tx);
+        Ok(view.state(owner,p).unwrap())
+    }).unwrap()
 }

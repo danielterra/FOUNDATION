@@ -533,7 +533,7 @@ mod tests {
         assert_eq!(job.instance_iri.as_deref(), Some("ex:owner"));
         assert_eq!(job.property_iri, "p:series");
         assert!(receiver.try_recv().is_err());
-        process_job(app.handle(), &executor, &job, generation, &[], &[])
+        process_job(app.handle(), &executor, &job, generation, &[], &[], false)
             .await
             .unwrap();
         let worker = app.state::<FormulaWorker>();

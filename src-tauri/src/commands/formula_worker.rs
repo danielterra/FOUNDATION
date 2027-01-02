@@ -48,6 +48,7 @@ pub enum WorkerCommand {
         barrier_ids: Vec<u64>,
         generation: u64,
     },
+    RetryVisible { job: NewFormulaRecalcJob, generation: u64 },
     Retry {
         job: NewFormulaRecalcJob,
         generation: u64,
@@ -60,13 +61,17 @@ mod recovery;
 pub(crate) mod display;
 
 pub(super) fn calculation_state(conn: &Connection, owner: &str, property: &str) -> String {
-    display::stored_state(conn, owner, property).unwrap_or("unknown").into()
+    match display::stored_state(conn, owner, property) {
+        Ok("pending") | Err(_) => "unknown",
+        Ok(state) => state,
+    }.into()
 }
 
 type FormulaJobKey = (String, Option<String>, u64);
 const CAPACITY_ERROR: &str = "formula queue reached its bounded capacity; a recovery scan was scheduled";
 const FORMULA_WORKER_CHANNEL_CAPACITY: usize = 1024;
 const FORMULA_WORKER_PENDING_CAPACITY: usize = 1024;
+const VISIBLE_RETRY_CAPACITY: usize = 1024;
 const STARTUP_RECALC_PAGE_SIZE: usize = 128;
 const FORMULA_RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
 const FORMULA_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
@@ -134,12 +139,20 @@ struct JobSubscribers {
     /// A source update arrived while this job was in flight. Re-run once after
     /// the current snapshot is committed so the newer transaction is not lost.
     rerun_requested: bool,
+    // A view request may be skipped if another admitted job has already
+    // confirmed the field. Source events retain their normal rerun semantics.
+    visible_only: bool,
 }
+
+#[cfg(test)]
+struct FormulaWorkerStartHook(Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>);
 
 pub struct FormulaWorker {
     display: display::Display,
     pub sender: mpsc::Sender<WorkerCommand>,
     pending_commands: Mutex<VecDeque<WorkerCommand>>,
+    visible_retries: Mutex<HashSet<FormulaJobKey>>,
+    pending_wake: std::sync::Arc<tokio::sync::Notify>,
     recovery_requested: AtomicBool,
     overflow_attempts: AtomicU64,
     recovery_gate: tokio::sync::Mutex<()>,
@@ -311,6 +324,9 @@ impl FormulaWorker {
         let ui = app.clone();
         let (tx, mut rx) = mpsc::channel::<WorkerCommand>(FORMULA_WORKER_CHANNEL_CAPACITY);
 
+        let mut worker = Self::new(tx);
+        let pending_wake = worker.pending_wake.clone();
+
         // One background consumer and at most one coalesced follow-up pass.
         // A channel permit must never be awaited by the formula consumer itself.
         let (recover, mut requests) = mpsc::channel::<()>(1);
@@ -329,7 +345,43 @@ impl FormulaWorker {
         });
         let supervisor_app = app.clone();
         let worker_task = tauri::async_runtime::spawn(async move {
-            while let Some(cmd) = rx.recv().await {
+            #[cfg(test)]
+            {
+                let hook = app.try_state::<FormulaWorkerStartHook>().and_then(|hook| hook.0.lock().unwrap().take());
+                if let Some((ready, resume)) = hook {
+                    let _ = ready.send(());
+                    let _ = resume.await;
+                }
+            }
+            loop {
+                let sender = app.try_state::<FormulaWorker>().and_then(|worker| {
+                    if worker.visible_retries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty() { None }
+                    else { Some(worker.sender.clone()) }
+                });
+                let cmd = if let Some(sender) = sender {
+                    tokio::select! {
+                        biased;
+                        cmd = rx.recv() => cmd,
+                        _ = pending_wake.notified() => {
+                            if let Some(worker) = app.try_state::<FormulaWorker>() { worker.flush_pending_commands(); }
+                            continue;
+                        },
+                        permit = sender.reserve() => {
+                            if let Ok(permit) = permit { drop(permit); } else { break; }
+                            if let Some(worker) = app.try_state::<FormulaWorker>() { worker.flush_pending_commands(); }
+                            continue;
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        cmd = rx.recv() => cmd,
+                        _ = pending_wake.notified() => {
+                            if let Some(worker) = app.try_state::<FormulaWorker>() { worker.flush_pending_commands(); }
+                            continue;
+                        }
+                    }
+                };
+                let Some(cmd) = cmd else { break; };
                 if let Some(worker) = app.try_state::<FormulaWorker>() {
                     worker.flush_pending_commands();
                     if worker.recovery_requested.swap(false, Ordering::AcqRel) {
@@ -337,6 +389,21 @@ impl FormulaWorker {
                     }
                 }
                 let (job, generation, attempt, correlations, barrier_ids) = match cmd {
+                    WorkerCommand::RetryVisible { job, generation } => {
+                        let Some(worker) = app.try_state::<FormulaWorker>() else { continue; };
+                        let key = (job.property_iri.clone(), job.instance_iri.clone(), generation);
+                        worker.visible_retries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
+                        let mut scheduled = worker.lock_scheduled_jobs();
+                        if worker.sender.is_closed() || !worker.is_generation_current(&job.property_iri, generation)
+                            || key.1.as_ref().is_some_and(|owner| worker.formula_errors.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(&(owner.clone(), key.0.clone())))
+                            || scheduled.contains_key(&key) { continue; }
+                        let mut subscribers = JobSubscribers::default();
+                        subscribers.visible_only = true;
+                        scheduled.insert(key.clone(), subscribers);
+                        drop(scheduled);
+                        if let Some(owner) = key.1.as_deref() { worker.display.changed(owner, &key.0); }
+                        (job, generation, 0, Vec::new(), Vec::new())
+                    }
                     WorkerCommand::Enqueue { job, generation } => {
                         (job, generation, 0, Vec::new(), Vec::new())
                     }
@@ -384,15 +451,21 @@ impl FormulaWorker {
                     continue;
                 };
                 worker.register_job(key.clone());
-                let result = process_job(
-                    &app,
-                    &executor,
-                    &job,
-                    generation,
-                    &correlations,
-                    &barrier_ids,
-                )
-                .await;
+                let visible_only = worker.lock_scheduled_jobs().get(&key).is_some_and(|job| job.visible_only);
+                let should_process = if visible_only {
+                    let owner = job.instance_iri.clone();
+                    let property = job.property_iri.clone();
+                    executor.read(move |conn| crate::owl::with_read_snapshot(conn, |conn, _| {
+                        Ok(owner.as_deref().is_some_and(|owner|
+                            visible_count_needs_confirmation(conn, owner, &property, None)))
+                    })).await
+                        .map_err(MaterializationTerminal::Failed)
+                } else { Ok(true) };
+                let result = match should_process {
+                    Ok(false) => Ok(()),
+                    Err(error) => Err(error),
+                    Ok(true) => process_job(&app, &executor, &job, generation, &correlations, &barrier_ids, visible_only).await,
+                };
                 if let Err(MaterializationTerminal::Failed(error)) = &result {
                     if transient_database_error(error) {
                         schedule_formula_retry(&app, job, generation, attempt.saturating_add(1));
@@ -451,7 +524,6 @@ impl FormulaWorker {
         });
         tauri::async_runtime::spawn(supervise_worker(supervisor_app, worker_task));
 
-        let mut worker = Self::new(tx);
         worker.display.notify = Some(Box::new(move |owner, property| {
             // Invalidate the visible field, never publish a value from a job.
             let _ = ui.emit("calculated-field-changed", (owner, property));
@@ -464,6 +536,8 @@ impl FormulaWorker {
             display: display::Display::default(),
             sender,
             pending_commands: Mutex::new(VecDeque::new()),
+            visible_retries: Mutex::new(HashSet::new()),
+            pending_wake: std::sync::Arc::new(tokio::sync::Notify::new()),
             recovery_requested: AtomicBool::new(false),
             overflow_attempts: AtomicU64::new(0),
             recovery_gate: tokio::sync::Mutex::new(()),
@@ -497,7 +571,6 @@ impl FormulaWorker {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(key);
         let subscribers = scheduled.remove(key).unwrap_or_default();
-        drop(scheduled);
         if let Some(MaterializationTerminal::Failed(message)) = error {
             if let Some(instance) = key.1.as_ref() {
                 self.formula_errors
@@ -511,6 +584,7 @@ impl FormulaWorker {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&(instance.clone(), key.0.clone()));
         }
+        drop(scheduled);
         if let Some(owner) = key.1.as_deref() {
             self.display.changed(owner, &key.0);
         }
@@ -532,13 +606,43 @@ impl FormulaWorker {
         }
     }
 
+    fn clear_closed_jobs(&self) {
+        if !self.sender.is_closed() { return; }
+        let keys = {
+            let mut scheduled = self.lock_scheduled_jobs();
+            self.active_jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+            self.pending_commands.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+            self.visible_retries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+            scheduled.drain().map(|(key, _)| key).collect::<Vec<_>>()
+        };
+        for (property, owner, _) in keys {
+            if let Some(owner) = owner { self.display.changed(&owner, &property); }
+        }
+    }
+
     pub fn enqueue(
         &self,
         job: NewFormulaRecalcJob,
         correlations: Vec<MaterializationCorrelation>,
         barrier_ids: Vec<u64>,
     ) -> Result<(), String> {
-        self.enqueue_with_permit(job, correlations, barrier_ids, None)
+        self.enqueue_with_permit(job, correlations, barrier_ids, None, false)
+    }
+
+    /// Admit one visible COUNT only when its own evidence needs renewal and
+    /// its inputs are already confirmed. The execution rechecks this decision.
+    pub(crate) fn request_visible_count(&self, conn: &Connection, owner: &str, property: &str, snapshot: i64) -> bool {
+        if crate::owl::current_snapshot_tx(conn).ok() != Some(snapshot)
+            || !visible_count_needs_confirmation(conn, owner, property, Some(snapshot)) {
+            return false;
+        }
+        let job = NewFormulaRecalcJob {
+            id: format!("visible_count_{}_{}", owner, property),
+            property_iri: property.into(), property_label: None,
+            class_iri: String::new(), class_label: None, instance_iri: Some(owner.into()),
+            startup_batch_id: None, startup_total_work: None,
+        };
+        self.enqueue_with_permit(job, vec![], vec![], None, true).is_ok()
     }
 
     async fn enqueue_waiting_for_capacity(
@@ -552,7 +656,7 @@ impl FormulaWorker {
             .reserve()
             .await
             .map_err(|error| error.to_string())?;
-        self.enqueue_with_permit(job, correlations, barrier_ids, Some(permit))
+        self.enqueue_with_permit(job, correlations, barrier_ids, Some(permit), false)
     }
 
     fn enqueue_with_permit(
@@ -561,7 +665,12 @@ impl FormulaWorker {
         correlations: Vec<MaterializationCorrelation>,
         barrier_ids: Vec<u64>,
         permit: Option<mpsc::Permit<'_, WorkerCommand>>,
+        visible_only: bool,
     ) -> Result<(), String> {
+        if permit.is_none() && self.sender.is_closed() {
+            self.clear_closed_jobs();
+            return Err("formula worker channel is closed".to_string());
+        }
         let generation = *self
             .property_generations
             .lock()
@@ -574,6 +683,17 @@ impl FormulaWorker {
             generation,
         );
         let mut scheduled = self.lock_scheduled_jobs();
+        if permit.is_none() && self.sender.is_closed() {
+            drop(scheduled);
+            self.clear_closed_jobs();
+            return Err("formula worker channel is closed".to_string());
+        }
+        if visible_only && key.1.as_ref().is_some_and(|owner| {
+            self.formula_errors.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&(owner.clone(), key.0.clone()))
+        }) {
+            return Err("calculated field is suspended after failure".into());
+        }
         let is_active = self
             .active_jobs
             .lock()
@@ -583,7 +703,10 @@ impl FormulaWorker {
             // A queued job has not taken its snapshot yet, so one execution
             // will already observe the newest facts. Only an in-flight job
             // needs a rerun to cover changes that arrived during evaluation.
-            subscribers.rerun_requested |= is_active;
+            if !visible_only {
+                subscribers.rerun_requested |= is_active;
+                subscribers.visible_only = false;
+            }
             for correlation in &correlations {
                 if !subscribers.correlations.contains(correlation) {
                     subscribers.correlations.push(correlation.clone());
@@ -602,6 +725,7 @@ impl FormulaWorker {
             return Ok(());
         }
         let mut subscribers = JobSubscribers::default();
+        subscribers.visible_only = visible_only;
         subscribers.correlations = correlations.clone();
         subscribers.barrier_ids.extend(barrier_ids.iter().copied());
         scheduled.insert(key.clone(), subscribers);
@@ -626,10 +750,23 @@ impl FormulaWorker {
                         .pending_commands
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if pending.len() < FORMULA_WORKER_PENDING_CAPACITY {
+                    if pending.iter().filter(|c| !matches!(c, WorkerCommand::RetryVisible { .. })).count() < FORMULA_WORKER_PENDING_CAPACITY {
                         pending.push_back(command);
                     } else {
                         scheduled.remove(&key);
+                        if visible_only {
+                            let mut retries = self.visible_retries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if retries.contains(&key) { return Err("visible confirmation awaiting capacity".into()); }
+                            if retries.len() < VISIBLE_RETRY_CAPACITY {
+                                retries.insert(key);
+                                if let WorkerCommand::Enqueue { job, generation } = command {
+                                    pending.push_back(WorkerCommand::RetryVisible { job, generation });
+                                    self.pending_wake.notify_one();
+                                }
+                            }
+                            self.overflow_attempts.fetch_add(1, Ordering::Relaxed);
+                            return Err("visible confirmation awaiting capacity".into());
+                        }
                         // Never grow an unbounded in-memory queue. The durable
                         // ontology remains authoritative; request a class-wide
                         // recovery scan so dropped derived work is replayed.
@@ -1019,6 +1156,7 @@ async fn supervise_worker<R: Runtime>(
         Err(error) => format!("formula worker terminated unexpectedly: {}", error),
         Ok(()) => "formula worker command channel closed".to_string(),
     };
+    if let Some(worker) = app.try_state::<FormulaWorker>() { worker.clear_closed_jobs(); }
     fail_all_waiters(&app, MaterializationTerminal::Failed(failure.clone()));
 }
 
@@ -1049,6 +1187,18 @@ fn count_aggregation_source(
             .map(|filter| filter.property_iri)
             .collect(),
     ))
+}
+
+fn visible_count_needs_confirmation(conn: &Connection, owner: &str, property: &str, snapshot: Option<i64>) -> bool {
+    if snapshot.is_some_and(|tx| crate::owl::current_snapshot_tx(conn).ok() != Some(tx))
+        || count_aggregation_source(conn, property).is_none()
+        || !recovery::owns_field(conn, owner, property).unwrap_or(false)
+        || !matches!(recovery::inspect_state(conn, owner, property, false), Ok("pending")) {
+        return false;
+    }
+    // This is metadata-only: unlike formula_dependency_keys it may not
+    // evaluate a query from a view read.
+    matches!(dependency_keys(conn, owner, property, None, false), Ok(Some(_)))
 }
 
 fn calculated_checkpoint_iri(instance_iri: &str, property_iri: &str) -> String {
@@ -1863,6 +2013,7 @@ async fn process_job<R: Runtime>(
     generation: u64,
     correlations: &[MaterializationCorrelation],
     barrier_ids: &[u64],
+    visible_only: bool,
 ) -> Result<(), MaterializationTerminal> {
     // A cancelled job must not complete its barrier even when its class has no instances.
     let ensure_current_generation = || {
@@ -1983,8 +2134,15 @@ async fn process_job<R: Runtime>(
         let activity = worker.observe_job(instance_iri, &property, true);
         if count_source.is_some() || temporal_source.is_some() {
             let (subject, field) = (instance.clone(), property.clone());
+            let is_count = count_source.is_some();
             let ready = executor.read(move |conn| {
-                formula_dependency_keys(conn, &subject, &field, None).map(|keys| keys.is_some())
+                if is_count && dependency_keys(conn, &subject, &field, None, false)?.is_some() {
+                    Ok(true)
+                } else if visible_only {
+                    Ok(false)
+                } else {
+                    formula_dependency_keys(conn, &subject, &field, None).map(|keys| keys.is_some())
+                }
             }).await.map_err(MaterializationTerminal::Failed)?;
             if !ready {
                 continue;
@@ -2241,7 +2399,14 @@ fn dependency_keys(
                             }
                             scoped = true;
                             has_scoped_query = true;
-                        } else {
+                        } else if call.func != crate::owl::aggregation::AggregationFunc::Count
+                            || call.temporal.is_some() || verified_at.is_none()
+                        {
+                            // For a stored non-temporal count, query_input has
+                            // already checked the query membership at the
+                            // checkpoint. The owner's relation and query
+                            // receipt below fence that evidence. A global type
+                            // change alone does not change this count.
                             let mut keys = HashSet::from(["rdf:type".to_owned()]);
                             crate::commands::query_worker::add_query_inputs(&mut keys, &proof.config);
                             dependencies.extend(keys.into_iter().map(|key| (None, key)));
@@ -4110,7 +4275,7 @@ mod tests {
         let job = cancel_and_create_property_job(&executor, "test:total")
             .await
             .unwrap();
-        let result = process_job(app.handle(), &executor, &job, 0, &[], &[1]).await;
+        let result = process_job(app.handle(), &executor, &job, 0, &[], &[1], false).await;
         let terminal = result.expect_err("cancelled job must not complete");
         fail_barriers(app.handle(), &[1], terminal);
         assert!(matches!(
@@ -4635,7 +4800,7 @@ pub(crate) async fn exercise_barrier_during_cancel(
             .expect("definition update must succeed while the barrier waits");
         }
         let result =
-            process_job(app, executor, &job, generation, &correlations, &barrier_ids).await;
+            process_job(app, executor, &job, generation, &correlations, &barrier_ids, false).await;
         match result {
             Ok(()) => complete_barrier_jobs(app, &barrier_ids),
             Err(error) => fail_barriers(app, &barrier_ids, error),

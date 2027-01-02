@@ -7,7 +7,7 @@ const names = new Map([
   ['running', 'Calculando…'],
   ['awaiting_input', 'Desconhecido · aguardando dados'],
   ['failed', 'Falha no cálculo'],
-  ['unknown', 'Estado desconhecido'],
+  ['unknown', 'Não confirmado'],
 ]);
 
 export function calculationLabel(state, hasValue) {

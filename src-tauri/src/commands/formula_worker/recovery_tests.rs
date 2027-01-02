@@ -237,7 +237,7 @@ async fn absorbed_owner_cannot_return_on_retry_or_replay() {
         }).await;
         assert!(matches!(result, Err(MaterializationTerminal::Cancelled(_))), "{result:?}");
         assert!(matches!(
-            process_job(app.handle(), &db, &queued, 0, &[], &[]).await,
+            process_job(app.handle(), &db, &queued, 0, &[], &[], false).await,
             Err(MaterializationTerminal::Cancelled(_))
         ));
         assert_eq!(run(app.handle(), &db).await.unwrap(), 1);
@@ -279,7 +279,7 @@ async fn saturated_dependents_recover_automatically_without_failing_the_parent()
     }
     let key = ("test:x".to_owned(), Some(OWNER.to_owned()), 0);
     worker.register_job(key.clone());
-    let result = process_job(app.handle(), &db, &parent, 0, &[], &[]).await;
+    let result = process_job(app.handle(), &db, &parent, 0, &[], &[], false).await;
     worker.finish_job(&key, result.as_ref().err());
     result.unwrap();
     assert!(worker.recovery_requested.load(Ordering::Acquire));
@@ -492,7 +492,7 @@ async fn display_reopens_without_work_and_preserves_the_last_committed_value() {
             Ok((calculation_state(conn, owner, p), current_integer(conn, owner, p)))
         }).unwrap()
     };
-    assert_eq!(read(OWNER), ("pending".into(), None));
+    assert_eq!(read(OWNER), ("unknown".into(), None));
     for owner in [OWNER, "test:i0001"] {
         assert!(materialize_scalar(&db, owner, p, false, &|| Ok(())).await.unwrap());
     }
@@ -500,12 +500,12 @@ async fn display_reopens_without_work_and_preserves_the_last_committed_value() {
     assert_eq!(read(OWNER), ("current".into(), Some(5)));
     assert_raw_triples(&mut conn, &[Triple::new(OWNER, "test:a", Object::Integer(-3))], "test").unwrap();
     let before_read = crate::owl::current_snapshot_tx(&conn).unwrap();
-    assert_eq!(read(OWNER), ("pending".into(), Some(5)));
+    assert_eq!(read(OWNER), ("unknown".into(), Some(5)));
     assert_eq!(read("test:i0001"), ("current".into(), Some(5)));
     assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(), before_read);
     assert!(materialize_scalar(&db, OWNER, p, false, &|| Ok(())).await.unwrap());
     assert_eq!(read(OWNER), ("current".into(), Some(0)));
-    assert_eq!(display::at_snapshot(&conn, OWNER, p, old).unwrap(), "pending");
+    assert_eq!(display::at_snapshot(&conn, OWNER, p, old).unwrap(), "unknown");
     let tx = crate::owl::current_snapshot_tx(&conn).unwrap();
     let deps = formula_dependency_keys(&conn, OWNER, p, None).unwrap().unwrap();
     record_failure(&db, OWNER, p, tx, deps).await.unwrap();
@@ -544,4 +544,245 @@ async fn display_distinguishes_queued_running_and_retry_for_exact_owner_only() {
     assert_eq!(worker.field_phase(OWNER, "test:q"), Some("failed"));
     drop(worker.observe_job(OWNER, "test:q", true));
     assert_eq!(worker.field_phase(OWNER, "test:q"), None);
+}
+
+#[test]
+fn qa_26_overflow_comparison() {
+    use tauri::Listener;
+    use std::sync::Arc;
+    use std::time::Instant;
+    const P:&str="test:total"; const MON:&str="test:probe"; const M:&str="test:measure";
+    let name=env!("CARGO_MANIFEST_DIR").split('/').rev().nth(1).unwrap();
+    for n in [4,130] {
+        for (mode,bursts,normal,passive) in [("passive",1,false,20),("event",1,true,0),("mixed",1,true,20),("repressured",3,false,20),("repeat_event",3,true,0)] {
+            let wall=Instant::now();
+            let (_dir,path,_)=fixture(n,&[]);
+            let mut conn=Connection::open(&path).unwrap();
+            let link=|s:&str,p:&str,o:&str|Triple::new(s,p,Object::Iri(o.into()));
+            assert_raw_triples(&mut conn,&[
+                link(P,"rdfs:domain",CLASS),link(P,"rdfs:range","xsd:integer"),
+                link("test:link","rdfs:domain","test:Child"),
+                literal_fact(P,"foundation:aggregation","COUNT({{test:link}})"),
+                link("test:kid","rdf:type","test:Child"),link("test:kid","test:link",OWNER),
+                link(M,"rdfs:domain","test:ProbeClass"),link(M,"rdfs:range","xsd:integer"),
+                literal_fact(M,"foundation:formula",SUM),link(MON,"rdf:type","test:ProbeClass"),
+                Triple::new(MON,"test:a",Object::Integer(2)),Triple::new(MON,"test:b",Object::Integer(3))
+            ],"fixture").unwrap();
+            let db=open(&path);
+            let app=tauri::test::mock_app();
+            let terminals=Arc::new(Mutex::new(Vec::<(String,u128,usize)>::new()));
+            let completions=Arc::new(Mutex::new(Vec::<(String,u128)>::new()));
+            let r=terminals.clone();let done=completions.clone();
+            app.listen("formula-recalc-progress",move|ev|{
+                let payload=ev.payload();
+                if !payload.contains("startupBatchTerminal") && !payload.contains("qa-probe-"){return;}
+                let v:serde_json::Value=serde_json::from_str(payload).unwrap();
+                if v["startupBatchTerminal"]==true {
+                    r.lock().unwrap().push((v["startupBatchId"].as_str().unwrap().into(),wall.elapsed().as_micros(),v["startupTotalWork"].as_u64().unwrap() as usize));
+                } else if v["status"]=="completed" {
+                    done.lock().unwrap().push((v["jobId"].as_str().unwrap().into(),wall.elapsed().as_micros()));
+                }
+            });
+            app.manage(FormulaWorker::spawn(app.handle().clone(),db.clone()));
+            let w=app.state::<FormulaWorker>();
+            let gate=if bursts>1 {Some(tauri::async_runtime::block_on(w.recovery_gate.lock()))} else {None};
+            let job=|id:String,prop:&str,owner:String|NewFormulaRecalcJob{
+                id,property_iri:prop.to_owned(),property_label:None,class_iri:String::new(),class_label:None,
+                instance_iri:Some(owner),startup_total_work:None,startup_batch_id:None
+            };
+            let count=||w.overflow_attempts.load(Ordering::Acquire);
+            let flag=||w.recovery_requested.load(Ordering::Acquire);
+            let check=||assert!(wall.elapsed()<Duration::from_secs(10),"timebox {name}/{mode}/{n} overflows={} flag={} jobs={} terms={:?}",count(),flag(),w.lock_scheduled_jobs().len(),terminals.lock().unwrap());
+            let pause=||{check();std::thread::sleep(Duration::from_millis(2));};
+            let read=||crate::commands::entity::qa_26_projection(&conn,&w,OWNER,P);
+            let mut events=vec![];
+            let mut start=0;
+            let mut flags=0;
+            for wave in 0..bursts {
+                // Keep the input unchanged but remove the synthetic receipt after each
+                // completed wave so all three waves exercise rejected passive reads.
+                if mode == "repressured" && wave > 0 {
+                    let marker = calculated_checkpoint_iri(OWNER, P);
+                    let facts = crate::owl::query_by_entity_predicate(&conn, &marker, "foundation:processedThroughTx").unwrap().triples;
+                    assert_eq!(facts.len(), 1);
+                    let mut editing = Connection::open(&path).unwrap();
+                    crate::owl::retract_raw_triples(&mut editing, &facts, "synthetic-proof-only").unwrap();
+                }
+                let permits=tauri::async_runtime::block_on(w.sender.reserve_many(FORMULA_WORKER_CHANNEL_CAPACITY)).unwrap();
+                for i in 0..FORMULA_WORKER_PENDING_CAPACITY {
+                    w.enqueue(job(format!("fill-{i}"),"test:filler",format!("test:dummy{i}")),vec![],vec![]).unwrap();
+                }
+                assert_eq!(w.sender.capacity(),0);
+                assert_eq!(w.pending_commands.lock().unwrap().len(),1024);
+                assert!(!flag());
+                let tx=crate::owl::current_snapshot_tx(&conn).unwrap();
+                let before=count();
+                let stamp=Instant::now();
+                if normal {assert!(w.enqueue(job("qa-normal".into(),P,OWNER.into()),vec![],vec![]).is_err());}
+                let mut label=String::new();
+                for _ in 0..passive {label=read();assert!(label=="unknown"||label=="pending"||(wave>0 && label=="current"),"{label}");}
+                assert_eq!(w.field_phase(OWNER,P),None);
+                assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(),tx);
+                if flag(){ flags+=1; }
+                println!("SAT_WAVE {name} {n} {mode} round={wave} rejects={} flag={} reads={passive} label={label} projection_us={} tx_added=0",count()-before,flag(),stamp.elapsed().as_micros());
+                w.cancel_property("test:filler");
+                start=wall.elapsed().as_micros();
+                drop(permits);
+                w.enqueue(job(format!("qa-probe-{wave}"),M,MON.into()),vec![],vec![]).unwrap();
+                while completions.lock().unwrap().len()<=wave { pause(); }
+                events.push(completions.lock().unwrap()[wave].1-start);
+                assert_eq!(current_integer(&conn,MON,M),Some(5));
+                if bursts>1 {
+                    while !w.lock_scheduled_jobs().is_empty() || flag()
+                        || (mode == "repressured" && display::at_snapshot(&conn, OWNER, P, crate::owl::current_snapshot_tx(&conn).unwrap()).unwrap() != "current") { pause(); }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            if bursts>1 {start=wall.elapsed().as_micros();}
+            drop(gate);
+            let mut midway=None;
+            let mut stable=Instant::now();
+            let mut prev=0;
+            loop {
+                pause();
+                let len=terminals.lock().unwrap().len();
+                if n==130 && midway.is_none() && len==0 && w.next_barrier_id.load(Ordering::Acquire)>1 {
+                    let earlier=w.lock_scheduled_jobs().len();
+                    let submitted=wall.elapsed().as_micros();
+                    let result=w.enqueue(job("qa-probe-mid".into(),M,MON.into()),vec![],vec![]);
+                    assert!(result.is_ok());
+                    midway=Some((submitted,earlier));
+                }
+                if len!=prev {stable=Instant::now();prev=len;}
+                if w.lock_scheduled_jobs().is_empty() && !flag() && (len>0 || flags==0) && w.recovery_gate.try_lock().is_ok() && stable.elapsed()>=Duration::from_millis(180) {break;}
+            }
+            if let Some((submitted,ahead))=midway {
+                let observed=completions.lock().unwrap().iter().find(|(id,_)|id=="qa-probe-mid").map(|(_,us)|*us-submitted);
+                println!("SAT_PRIORITY {name} {n} {mode} already_scheduled={ahead} during_recovery_us={observed:?}");
+            }
+            let t=terminals.lock().unwrap().clone();
+            let ids=t.iter().map(|x|x.0.clone()).collect::<std::collections::HashSet<_>>();
+            let stats=t.iter().map(|x|(x.1-start,x.2)).collect::<Vec<_>>();
+            let jobs=w.next_barrier_id.load(Ordering::Acquire)-1;
+            let probe=current_integer(&conn,OWNER,P);
+            let last=read_recovery_cursor(&conn).unwrap().map(|_|{let c=progress(&conn);(c.examined,c.committed,c.failed,c.finished)});
+            let before=crate::owl::current_snapshot_tx(&conn).unwrap();
+            let mut again=String::new();
+            for _ in 0..20 {again=read();}
+            std::thread::sleep(Duration::from_millis(90));
+            let added=crate::owl::current_snapshot_tx(&conn).unwrap()-before;
+            println!("SAT_RESULT {name} {n} {mode} attempts={} flags={flags} scans={} terminals_us_jobs={stats:?} last_cursor={last:?} barrier_jobs={jobs} live_us={events:?} value={probe:?} reread={again} extra_tx={added} wall_ms={}",count(),ids.len(),wall.elapsed().as_millis());
+            if !normal { assert_eq!(flags, 0); assert_eq!(ids.len(), 0); assert_eq!(probe, Some(1)); }
+            if normal { assert!(flags > 0); assert!(!ids.is_empty()); }
+            assert_eq!(t.len(),ids.len());
+            assert_eq!(terminals.lock().unwrap().len(),t.len());
+            assert_eq!(added,0);
+            if flags>0 {
+                assert_eq!(probe,Some(1));
+                assert_eq!(again,"current");
+                assert!(last.is_some_and(|(_,_,f,ok)|f==0 && ok));
+            }
+        }
+    }
+}
+
+#[test]
+fn passive_retry_once_without_followup_activity() {
+    for n in [4, 130] {
+        let (_dir, path, _) = fixture(n, &[]);
+        let mut conn = Connection::open(&path).unwrap();
+        let link = |s: &str, p: &str, o: &str| Triple::new(s,p,Object::Iri(o.into()));
+        assert_raw_triples(&mut conn, &[
+            link("test:total","rdfs:domain",CLASS),
+            link("test:total","rdfs:range","xsd:integer"),
+            link("test:link","rdfs:domain","test:Child"),
+            literal_fact("test:total","foundation:aggregation","COUNT({{test:link}})"),
+            link("test:kid","rdf:type","test:Child"),
+            link("test:kid","test:link",OWNER),
+        ], "fixture").unwrap();
+        let db = open(&path);
+        let app = tauri::test::mock_app();
+        app.manage(FormulaWorker::spawn(app.handle().clone(), db));
+        let w = app.state::<FormulaWorker>();
+        let permits = tauri::async_runtime::block_on(w.sender.reserve_many(FORMULA_WORKER_CHANNEL_CAPACITY)).unwrap();
+        for i in 0..FORMULA_WORKER_PENDING_CAPACITY {
+            w.enqueue(NewFormulaRecalcJob { id: format!("fill-{i}"), property_iri: "test:filler".into(), property_label: None, class_iri: String::new(), class_label: None, instance_iri: Some(format!("test:dummy{i}")), startup_total_work: None, startup_batch_id: None }, vec![], vec![]).unwrap();
+        }
+        let snapshot = crate::owl::current_snapshot_tx(&conn).unwrap();
+        assert_eq!(crate::commands::entity::qa_26_projection(&conn,&w,OWNER,"test:total"),"unknown");
+        assert_eq!(w.field_phase(OWNER,"test:total"),None);
+        assert!(!w.recovery_requested.load(Ordering::Acquire));
+        assert_eq!(crate::owl::current_snapshot_tx(&conn).unwrap(),snapshot);
+        w.cancel_property("test:filler");
+        drop(permits);
+        let start=std::time::Instant::now();
+        while current_integer(&conn, OWNER, "test:total") != Some(1) {
+            assert!(start.elapsed() < Duration::from_secs(10), "single passive retry did not complete for {n}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(w.next_barrier_id.load(Ordering::Acquire),1);
+        assert!(!w.recovery_requested.load(Ordering::Acquire));
+        println!("PASSIVE_ONCE owners={n} elapsed_ms={}",start.elapsed().as_millis());
+    }
+}
+
+#[test]
+fn passive_retry_obeys_suspension_before_capacity_returns() {
+    let (_dir, path, _) = fixture(4, &[]);
+    let mut conn = Connection::open(&path).unwrap();
+    let link = |s: &str, p: &str, o: &str| Triple::new(s,p,Object::Iri(o.into()));
+    assert_raw_triples(&mut conn, &[
+        link("test:total","rdfs:domain",CLASS), link("test:total","rdfs:range","xsd:integer"),
+        link("test:link","rdfs:domain","test:Child"), literal_fact("test:total","foundation:aggregation","COUNT({{test:link}})"),
+        link("test:kid","rdf:type","test:Child"), link("test:kid","test:link",OWNER),
+    ], "fixture").unwrap();
+    let db = open(&path);
+    let app = tauri::test::mock_app();
+    app.manage(FormulaWorker::spawn(app.handle().clone(), db));
+    let w = app.state::<FormulaWorker>();
+    let permits = tauri::async_runtime::block_on(w.sender.reserve_many(FORMULA_WORKER_CHANNEL_CAPACITY)).unwrap();
+    for i in 0..FORMULA_WORKER_PENDING_CAPACITY {
+        w.enqueue(NewFormulaRecalcJob { id: format!("fill-{i}"), property_iri: "test:filler".into(), property_label: None, class_iri: String::new(), class_label: None, instance_iri: Some(format!("test:dummy{i}")), startup_total_work: None, startup_batch_id: None }, vec![], vec![]).unwrap();
+    }
+    assert_eq!(crate::commands::entity::qa_26_projection(&conn,&w,OWNER,"test:total"),"unknown");
+    assert_eq!(w.visible_retries.lock().unwrap().len(), 1);
+    w.formula_errors.lock().unwrap().insert((OWNER.into(), "test:total".into()), "suspended".into());
+    w.cancel_property("test:filler");
+    drop(permits);
+    let start=std::time::Instant::now();
+    while !w.visible_retries.lock().unwrap().is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(current_integer(&conn,OWNER,"test:total"),None);
+    assert_eq!(w.field_phase(OWNER,"test:total"),Some("failed"));
+    assert!(!w.recovery_requested.load(Ordering::Acquire));
+    assert_eq!(w.next_barrier_id.load(Ordering::Acquire),1);
+}
+
+#[test]
+fn passive_retry_is_discarded_when_receiver_closes() {
+    let (_dir, path, _) = fixture(1, &[]);
+    let mut conn = Connection::open(&path).unwrap();
+    let link = |s: &str, p: &str, o: &str| Triple::new(s,p,Object::Iri(o.into()));
+    assert_raw_triples(&mut conn, &[
+        link("test:total","rdfs:domain",CLASS), link("test:total","rdfs:range","xsd:integer"),
+        link("test:link","rdfs:domain","test:Child"), literal_fact("test:total","foundation:aggregation","COUNT({{test:link}})"),
+        link("test:kid","rdf:type","test:Child"), link("test:kid","test:link",OWNER),
+    ], "fixture").unwrap();
+    let (sender, receiver) = mpsc::channel(FORMULA_WORKER_CHANNEL_CAPACITY);
+    let w = FormulaWorker::new(sender);
+    for i in 0..(FORMULA_WORKER_CHANNEL_CAPACITY+FORMULA_WORKER_PENDING_CAPACITY) {
+        w.enqueue(NewFormulaRecalcJob { id: format!("fill-{i}"), property_iri: "test:filler".into(), property_label: None, class_iri: String::new(), class_label: None, instance_iri: Some(format!("test:dummy{i}")), startup_total_work: None, startup_batch_id: None }, vec![], vec![]).unwrap();
+    }
+    assert_eq!(crate::commands::entity::qa_26_projection(&conn,&w,OWNER,"test:total"),"unknown");
+    assert_eq!(w.visible_retries.lock().unwrap().len(),1);
+    drop(receiver);
+    assert_eq!(w.field_phase(OWNER,"test:total"),None);
+    assert!(w.visible_retries.lock().unwrap().is_empty());
+    assert!(w.pending_commands.lock().unwrap().is_empty());
+    assert!(!w.recovery_requested.load(Ordering::Acquire));
+    assert_eq!(crate::commands::entity::qa_26_projection(&conn,&w,OWNER,"test:total"),"unknown");
+    assert!(w.visible_retries.lock().unwrap().is_empty());
 }

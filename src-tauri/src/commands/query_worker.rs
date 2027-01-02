@@ -19,6 +19,7 @@ const ALWAYS_RELEVANT: &[&str] = &["rdf:type", "foundation:queryConfig", "rdfs:d
 
 #[derive(Debug)]
 pub enum WorkerCommand {
+    Verify { owner: String, property: String },
     Enqueue {
         entity_iri: String,
         /// Predicates written in this batch for this entity. Empty when enqueued
@@ -44,7 +45,16 @@ pub struct QueryWorker {
     active_entity: Arc<Mutex<Option<String>>>,
     startup_error: Arc<Mutex<Option<String>>>,
     direct_filter_predicates: Arc<RwLock<HashSet<String>>>,
+    confirmations: Arc<Mutex<HashMap<(String, String), Confirmation>>>,
+    #[cfg(test)]
+    abort_handle: Option<tokio::task::AbortHandle>,
 }
+
+#[derive(Clone, Copy)]
+struct Confirmation { requested: i64, running: bool, failed: bool, done: bool }
+
+#[cfg(test)]
+struct QueryWorkerStartHook(Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>);
 
 /// Parsed query property with its domain classes, loaded once and cached between writes.
 struct CachedQueryProperty {
@@ -120,8 +130,10 @@ impl QueryWorker {
         let active_entity = Arc::new(Mutex::new(None));
         let startup_error = Arc::new(Mutex::new(None));
         let direct_filter_predicates = Arc::new(RwLock::new(HashSet::new()));
+        let confirmations = Arc::new(Mutex::new(HashMap::new()));
 
-        let worker = QueryWorker {
+        #[allow(unused_mut)]
+        let mut worker = QueryWorker {
             sender: tx,
             waiters: Mutex::new(HashMap::new()),
             next_barrier_id: AtomicU64::new(1),
@@ -129,10 +141,24 @@ impl QueryWorker {
             active_entity: active_entity.clone(),
             startup_error: startup_error.clone(),
             direct_filter_predicates: direct_filter_predicates.clone(),
+            confirmations: confirmations.clone(),
+            #[cfg(test)]
+            abort_handle: None,
         };
 
         let worker_app = app.clone();
+        let confirmations_on_exit = confirmations.clone();
+        let pending_on_exit = pending_commands.clone();
+        let active_on_exit = active_entity.clone();
         let worker_task = tauri::async_runtime::spawn(async move {
+            #[cfg(test)]
+            {
+                let hook = app.try_state::<QueryWorkerStartHook>().and_then(|hook| hook.0.lock().unwrap().take());
+                if let Some((ready, resume)) = hook {
+                    let _ = ready.send(());
+                    let _ = resume.await;
+                }
+            }
             // Eager cache init: populate before the loop so the in-memory guard
             // (relevant_predicates) is available from the very first event, at the cost
             // of one read on boot — far cheaper than 307 reads per batch without a guard.
@@ -175,6 +201,13 @@ impl QueryWorker {
             }
 
             while let Some(cmd) = rx.recv().await {
+                if let WorkerCommand::Verify { owner, property } = cmd {
+                    complete_pending_commands(&pending_commands, 1);
+                    set_active_entity(&active_entity, Some(&owner));
+                    run_confirmation(&app, &executor, &confirmations, &startup_error, &owner, &property).await;
+                    set_active_entity(&active_entity, None);
+                    continue;
+                }
                 // Batch-drain: consume all pending commands before processing, deduplicating
                 // by entity_iri. This cuts re-saturation during boot recovery — a burst of
                 // automation writes produces dozens of enqueues for the same entity; we
@@ -184,6 +217,7 @@ impl QueryWorker {
                     String,
                     (Vec<String>, bool, Vec<u64>, Vec<MaterializationCorrelation>, Option<Vec<(String, String)>>),
                 > = HashMap::new();
+                let mut confirmations_in_batch = Vec::new();
                 let mut received_commands = 1usize;
                 let first = cmd;
                 let WorkerCommand::Enqueue {
@@ -193,7 +227,7 @@ impl QueryWorker {
                     force_reload,
                     barrier_id,
                     correlations,
-                } = first;
+                } = first else { unreachable!() };
                 let entry = batch
                     .entry(entity_iri)
                     .or_insert((vec![], false, vec![], vec![], Some(vec![])));
@@ -229,6 +263,12 @@ impl QueryWorker {
                                 correlations,
                                 written_facts,
                             );
+                        }
+                        Ok(WorkerCommand::Verify { owner, property }) => {
+                            // An earlier normal event can already cover this
+                            // field. Let the event run before checking whether
+                            // this accepted confirmation is still necessary.
+                            confirmations_in_batch.push((owner, property));
                         }
                         Err(_) => break,
                     }
@@ -327,8 +367,16 @@ impl QueryWorker {
                     set_active_entity(&active_entity, None);
                     resolve_waiters(&app, barrier_ids, Ok(()));
                 }
+                for (owner, property) in confirmations_in_batch {
+                    complete_pending_commands(&pending_commands, 1);
+                    set_active_entity(&active_entity, Some(&owner));
+                    run_confirmation(&app, &executor, &confirmations, &startup_error, &owner, &property).await;
+                    set_active_entity(&active_entity, None);
+                }
             }
         });
+        #[cfg(test)]
+        { worker.abort_handle = Some(worker_task.inner().abort_handle()); }
         tauri::async_runtime::spawn(async move {
             if let Err(error) = worker_task.await {
                 fail_all_waiters(
@@ -340,6 +388,17 @@ impl QueryWorker {
                     &worker_app,
                     "query worker command channel closed".to_string(),
                 );
+            }
+            let keys = {
+                let mut entries = confirmations_on_exit.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let keys = entries.keys().cloned().collect::<Vec<_>>();
+                entries.retain(|_, entry| entry.failed);
+                keys
+            };
+            pending_on_exit.store(0, Ordering::Release);
+            set_active_entity(&active_on_exit, None);
+            if let Some(worker) = worker_app.try_state::<crate::commands::formula_worker::FormulaWorker>() {
+                for (owner, property) in keys { worker.notify_field_changed(&owner, &property); }
             }
         });
 
@@ -465,6 +524,94 @@ impl QueryWorker {
             }
         }
     }
+
+    // Future global admission must reject here before reserving or sending.
+    // This boundary only represents acceptance by the current worker channel.
+    pub(crate) fn request_confirmation(&self, owner: &str, property: &str, revision: i64) -> bool {
+        if self.sender.is_closed() { self.clear_closed_confirmations(); return false; }
+        if self.startup_error.lock().map_or(true, |e| e.is_some()) { return false; }
+        let key = (owner.to_owned(), property.to_owned());
+        let mut entries = self.confirmations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.sender.is_closed() {
+            drop(entries);
+            self.clear_closed_confirmations();
+            return false;
+        }
+        let mut previous = None;
+        if let Some(entry) = entries.get_mut(&key) {
+            if entry.failed { return false; }
+            if !entry.done {
+                entry.requested = entry.requested.max(revision);
+                return true;
+            }
+            if revision <= entry.requested { return false; }
+            previous = Some(*entry);
+        } else if entries.len() >= 4096 {
+            let old = entries.iter().find(|(_, entry)| entry.done).map(|(key, _)| key.clone());
+            if let Some(old) = old { entries.remove(&old); } else { return false; }
+        }
+        entries.insert(key.clone(), Confirmation { requested: revision, running: false, failed: false, done: false });
+        if self.enqueue(WorkerCommand::Verify { owner: key.0.clone(), property: key.1.clone() }).is_err() {
+            if let Some(previous) = previous { entries.insert(key, previous); } else { entries.remove(&key); }
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn confirmation_phase(&self, owner: &str, property: &str) -> Option<&'static str> {
+        if self.sender.is_closed() { self.clear_closed_confirmations(); }
+        let entries = self.confirmations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.get(&(owner.into(), property.into())).filter(|e| !e.done).map(|e| {
+            if e.failed { "failed" } else if e.running { "running" } else { "pending" }
+        })
+    }
+
+    fn clear_closed_confirmations(&self) {
+        let mut entries = self.confirmations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.retain(|_, entry| entry.failed);
+        self.pending_commands.store(0, Ordering::Release);
+        set_active_entity(&self.active_entity, None);
+    }
+
+    pub(crate) fn note_confirmation_revision(&self, owner: &str, property: &str, revision: i64) {
+        if let Some(entry) = self.confirmations.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&(owner.into(), property.into())) {
+            if !entry.failed && !entry.done { entry.requested = entry.requested.max(revision); }
+        }
+    }
+
+    fn clear_failed_confirmation(&self, owner: &str, property: &str) {
+        let mut entries = self.confirmations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (owner.into(), property.into());
+        if entries.get(&key).is_some_and(|entry| entry.failed) { entries.remove(&key); }
+    }
+
+    pub(crate) fn confirm_visible_query(&self, conn: &crate::owl::Connection, owner: &str, property: &str, snapshot: i64) -> bool {
+        if crate::owl::current_snapshot_tx(conn).ok() != Some(snapshot) { return false; }
+        let Ok(Some(definition)) = crate::owl::get_literal_property(conn, property, "foundation:queryConfig") else { return false };
+        let Ok(config) = query_property::parse_query_config(&definition) else { return false };
+        let Ok(types) = try_get_types(conn, owner) else { return false };
+        let Ok(domains) = try_get_property_domains(conn, property) else { return false };
+        if !types.iter().any(|t| domains.contains(t)) { return false; }
+        let state = match query_view_state(conn, owner, property, &config) {
+            Ok(state) => state,
+            Err(_) => return false,
+        };
+        if state == "pending" {
+            // A previously observed result can be reconfirmed after a relevant
+            // change. Do not make an absent first observation into work merely
+            // because a view was rendered.
+            let marker = crate::core_ontology::materialization::formula_materialization_iri(owner, property);
+            let proof = crate::owl::query_by_entity_predicate(conn, &marker, "foundation:sourceSnapshotTx")
+                .is_ok_and(|facts| !facts.triples.is_empty());
+            let links = crate::owl::query_by_entity_predicate(conn, owner, property)
+                .is_ok_and(|facts| !facts.triples.is_empty());
+            if !proof && !links { return false; }
+        } else if state != "unknown" {
+            return false;
+        }
+        self.request_confirmation(owner, property, snapshot)
+    }
 }
 
 fn complete_pending_commands(
@@ -483,6 +630,73 @@ fn complete_pending_commands(
         ) {
             Ok(_) => return (remaining, counter_underflow),
             Err(observed) => pending = observed,
+        }
+    }
+}
+
+async fn run_confirmation<R: Runtime>(
+    app: &AppHandle<R>, executor: &DbExecutor,
+    confirmations: &Mutex<HashMap<(String, String), Confirmation>>,
+    startup_error: &Mutex<Option<String>>,
+    owner: &str, property: &str,
+) {
+    let key = (owner.to_owned(), property.to_owned());
+    if startup_error.lock().map_or(true, |error| error.is_some()) {
+        confirmations.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
+        if let Some(worker) = app.try_state::<crate::commands::formula_worker::FormulaWorker>() {
+            worker.notify_field_changed(owner, property);
+        }
+        return;
+    }
+    loop {
+        let requested = {
+            let mut entries = confirmations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(entry) = entries.get_mut(&key) else { return };
+            entry.running = true;
+            entry.requested
+        };
+        let formula_worker = app.try_state::<crate::commands::formula_worker::FormulaWorker>();
+        let activity = formula_worker.as_ref().map(|w| w.observe_job(owner, property, true));
+        let (instance, field) = (owner.to_owned(), property.to_owned());
+        let needs_confirmation = executor.read_unmetered(move |conn| {
+            crate::owl::with_read_snapshot(conn, |conn, _| {
+                let Some(definition) = crate::owl::get_literal_property(conn, &field, "foundation:queryConfig").map_err(|e| e.to_string())? else { return Ok(false) };
+                let config = query_property::parse_query_config(&definition)?;
+                Ok(!matches!(query_view_state(conn, &instance, &field, &config)?, "current" | "empty"))
+            })
+        }).await;
+        let mut result = match needs_confirmation {
+            Ok(true) => refresh_query_result(executor, owner, property).await,
+            Ok(false) => Ok(false),
+            Err(error) => Err(error),
+        };
+        if let Ok(true) = result {
+            if let Some(worker) = formula_worker.as_ref() {
+                match crate::commands::formula_worker::create_instance_recalc_jobs(executor, owner, property).await {
+                    Ok(jobs) => for job in jobs {
+                        if let Err(error) = worker.enqueue(job, vec![], vec![]) { result = Err(error); break; }
+                    },
+                    Err(error) => result = Err(error),
+                }
+            }
+            crate::realtime::emit_entity_updated(app, owner);
+        }
+        drop(activity);
+        let mut entries = confirmations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = entries.get_mut(&key) else { return };
+        if result.is_err() {
+            entry.failed = true;
+            entry.running = false;
+            drop(entries);
+            if let Some(worker) = formula_worker.as_ref() { worker.notify_field_changed(owner, property); }
+            return;
+        }
+        if entry.requested <= requested {
+            entry.done = true;
+            entry.running = false;
+            drop(entries);
+            if let Some(worker) = formula_worker.as_ref() { worker.notify_field_changed(owner, property); }
+            return;
         }
     }
 }
@@ -857,6 +1071,10 @@ async fn process_entity_update(
                 return Err(error);
             }
         };
+
+        if let Some(worker) = app.try_state::<QueryWorker>() {
+            worker.clear_failed_confirmation(&owner_iri, &property_iri);
+        }
 
         drop(activity);
         if changed {
@@ -1363,6 +1581,8 @@ pub(super) fn query_input(
             _ => QueryInput::Pending,
         });
     }
+    #[cfg(test)]
+    if let Some(count) = CONFIRMATION_EVALUATIONS.lock().unwrap().get_mut(owner) { *count += 1; }
     let expected = query_property::evaluate_query(conn, owner, &proof.config).map_err(|e| e.to_string())?;
     Ok(if expected.len() == proof.members.len() && expected.iter().all(|id| proof.members.contains(id)) {
         QueryInput::Direct(proof)
@@ -1372,6 +1592,14 @@ pub(super) fn query_input(
 }
 
 const QUERY_SNAPSHOT_CONFLICT: &str = "query snapshot conflict";
+
+#[cfg(test)]
+static CONFIRMATION_TEST_HOOK: std::sync::LazyLock<Mutex<HashMap<String, (oneshot::Sender<()>, oneshot::Receiver<()>)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+static CONFIRMATION_EVALUATIONS: std::sync::LazyLock<Mutex<HashMap<String, usize>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 struct QueryEvaluation {
     snapshot: i64,
@@ -1386,6 +1614,8 @@ fn evaluate_owner_query(
     property: &str,
     snapshot: i64,
 ) -> Result<Option<QueryEvaluation>, String> {
+    #[cfg(test)]
+    if let Some(count) = CONFIRMATION_EVALUATIONS.lock().unwrap().get_mut(owner) { *count += 1; }
     let types = try_get_types(conn, owner)?;
     if !try_get_property_domains(conn, property)?.iter().any(|d| types.contains(d)) {
         return Ok(None);
@@ -1418,6 +1648,17 @@ async fn refresh_query_result(
             })
         }).await?;
         let Some(evaluation) = evaluated else { return Ok(false) };
+        #[cfg(test)]
+        {
+            let hook = {
+                let mut hook = CONFIRMATION_TEST_HOOK.lock().unwrap();
+                hook.remove(owner)
+            };
+            if let Some((ready, resume)) = hook {
+                let _ = ready.send(());
+                let _ = resume.await;
+            }
+        }
         crate::diagnostics::log_backend(
             "debug",
             &format!(
@@ -1718,7 +1959,7 @@ mod tests {
         // @bug foundation:Bug_1798651806892
         // @ac foundation:AcceptanceCriterion_1798651817669
         let view = |conn: &Connection| crate::commands::formula_worker::calculation_state(conn, owner, property);
-        assert_eq!(view(&conn), "pending");
+        assert_eq!(view(&conn), "unknown");
         conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
         let app = tauri::test::mock_app();
         let db = foundation_core::eavto::test_helpers::open_isolated_fixture_executor(&path).unwrap();
@@ -1746,7 +1987,7 @@ mod tests {
         let config = query_property::parse_query_config(definition).unwrap();
         // The old receipt does not prove an empty result after a new target appeared.
         let overtaken = crate::owl::current_snapshot_tx(&reopened).unwrap();
-        assert_eq!(view(&reopened), "pending");
+        assert_eq!(view(&reopened), "unknown");
         assert_eq!(crate::owl::current_snapshot_tx(&reopened).unwrap(), overtaken);
         assert!(commit_fixture_query_result(&mut reopened, owner, property, &config, old, &[]).is_err());
         assert_eq!(state(&reopened).as_deref(), Some("query_empty"));
@@ -1807,6 +2048,40 @@ mod tests {
         assert_eq!(view(&conn), "pending");
     }
 
+    // @bug foundation:Bug_1798849148113
+    #[tokio::test]
+    async fn bug_1798849148113_query_recovers_after_reopen_and_unrelated_deltas() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("query.sqlite");
+        let mut conn = foundation_core::eavto::test_helpers::setup_test_db();
+        let owner = "test:owner";
+        let prop = "test:query";
+        let text = r#"{"targetClass":"test:Target","filters":[{"propertyIri":"test:eligible","operator":"exists"}]}"#;
+        let config = query_property::parse_query_config(text).unwrap();
+        let iri = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        crate::owl::assert_raw_triples(&mut conn, &[
+            iri(owner, "rdf:type", "test:Owner"),
+            iri(prop, "rdfs:domain", "test:Owner"),
+            Triple::new(prop, "foundation:queryConfig", Object::Literal {
+                value: text.into(), datatype: Some("xsd:string".into()), language: None,
+            }),
+        ], "test").unwrap();
+        let snapshot = crate::owl::current_snapshot_tx(&conn).unwrap();
+        assert!(commit_fixture_query_result(&mut conn, owner, prop, &config, snapshot, &[]).unwrap());
+        for n in 0..65 {
+            crate::owl::assert_raw_triples(&mut conn, &[
+                iri(&format!("test:other{n}"), "test:eligible", "test:yes"),
+            ], "test").unwrap();
+        }
+        conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
+        drop(conn);
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(query_view_state(&conn, owner, prop, &config).unwrap(), "unknown");
+        let executor = foundation_core::eavto::test_helpers::open_isolated_fixture_executor(&path).unwrap();
+        assert!(refresh_query_result(&executor, owner, prop).await.unwrap());
+        assert_eq!(query_view_state(&conn, owner, prop, &config).unwrap(), "empty");
+    }
+
     #[test]
     fn query_refresh_renews_unchanged_empty_proof_and_wakes_consumers_once() {
         let mut conn = foundation_core::eavto::test_helpers::setup_test_db();
@@ -1855,6 +2130,8 @@ mod tests {
             active_entity: Arc::new(Mutex::new(None)),
             startup_error: Arc::new(Mutex::new(None)),
             direct_filter_predicates: Arc::new(RwLock::new(HashSet::new())),
+            confirmations: Arc::new(Mutex::new(HashMap::new())),
+            abort_handle: None,
         };
         let result = worker.enqueue(WorkerCommand::Enqueue {
             entity_iri: "foundation:test".into(),
@@ -1866,6 +2143,404 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(worker.pending_commands.load(Ordering::Acquire), 0);
+        assert!(!worker.request_confirmation("test:owner", "test:query", 3));
+        assert_eq!(worker.confirmation_phase("test:owner", "test:query"), None);
+        assert_eq!(worker.pending_commands.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn confirmation_coalesces_requests_and_does_not_reactivate_failure() {
+        let (sender, mut receiver) = unbounded_channel();
+        let worker = QueryWorker {
+            sender,
+            waiters: Mutex::new(HashMap::new()),
+            next_barrier_id: AtomicU64::new(1),
+            pending_commands: Arc::new(AtomicUsize::new(0)),
+            active_entity: Arc::new(Mutex::new(None)),
+            startup_error: Arc::new(Mutex::new(None)),
+            direct_filter_predicates: Arc::new(RwLock::new(HashSet::new())),
+            confirmations: Arc::new(Mutex::new(HashMap::new())),
+            abort_handle: None,
+        };
+        std::thread::scope(|scope| {
+            for n in 0..24 {
+                let worker = &worker;
+                scope.spawn(move || assert!(worker.request_confirmation("o", "p", 5 + (n % 2))));
+            }
+        });
+        assert_eq!(worker.pending_commands.load(Ordering::Acquire), 1);
+        assert!(matches!(receiver.try_recv(), Ok(WorkerCommand::Verify { .. })));
+        assert!(receiver.try_recv().is_err());
+        let mut entries = worker.confirmations.lock().unwrap();
+        let entry = entries.get_mut(&("o".into(), "p".into())).unwrap();
+        assert_eq!(entry.requested, 6);
+        entry.failed = true;
+        drop(entries);
+        assert!(!worker.request_confirmation("o", "p", 7));
+        assert_eq!(worker.confirmation_phase("o", "p"), Some("failed"));
+        *worker.startup_error.lock().unwrap() = Some("worker unavailable".into());
+        assert!(!worker.request_confirmation("other", "p", 8));
+        assert_eq!(worker.confirmation_phase("other", "p"), None);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn accepted_confirmation_is_not_reported_after_receiver_closes() {
+        let (sender, receiver) = unbounded_channel();
+        let worker = QueryWorker {
+            sender, waiters: Mutex::new(HashMap::new()), next_barrier_id: AtomicU64::new(1),
+            pending_commands: Arc::new(AtomicUsize::new(0)), active_entity: Arc::new(Mutex::new(None)),
+            startup_error: Arc::new(Mutex::new(None)), direct_filter_predicates: Arc::new(RwLock::new(HashSet::new())),
+            confirmations: Arc::new(Mutex::new(HashMap::new())),
+            abort_handle: None,
+        };
+        assert!(worker.request_confirmation("owner", "property", 5));
+        assert_eq!(worker.confirmation_phase("owner", "property"), Some("pending"));
+        drop(receiver);
+        assert!(!worker.request_confirmation("owner", "property", 6));
+        assert_eq!(worker.confirmation_phase("owner", "property"), None);
+        assert_eq!(worker.pending_commands.load(Ordering::Acquire), 0);
+        assert!(worker.confirmations.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn accepted_work_is_cleared_after_worker_abort_and_new_worker_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aborted-confirmation.sqlite");
+        let mut initial = foundation_core::eavto::test_helpers::setup_test_db();
+        let owner = "test:abort-owner";
+        let property = "test:abort-query";
+        let definition = r#"{"targetClass":"test:Target","filters":[{"propertyIri":"test:eligible","operator":"exists"}]}"#;
+        let config = query_property::parse_query_config(definition).unwrap();
+        let link = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        crate::owl::assert_raw_triples(&mut initial, &[
+            link(owner, "rdf:type", "test:Owner"), link(property, "rdfs:domain", "test:Owner"),
+            Triple::new(property, "foundation:queryConfig", Object::Literal {
+                value: definition.into(), datatype: Some("xsd:string".into()), language: None,
+            }),
+        ], "test").unwrap();
+        let tx = crate::owl::current_snapshot_tx(&initial).unwrap();
+        assert!(commit_fixture_query_result(&mut initial, owner, property, &config, tx, &[]).unwrap());
+        for n in 0..65 {
+            crate::owl::assert_raw_triples(&mut initial, &[link(&format!("test:abort-other{n}"), "test:eligible", "test:yes")], "test").unwrap();
+        }
+        let tx = crate::owl::current_snapshot_tx(&initial).unwrap();
+        initial.execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
+        drop(initial);
+        let db = foundation_core::eavto::test_helpers::open_isolated_fixture_executor(&path).unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(crate::commands::formula_worker::FormulaWorker::spawn(app.handle().clone(), db.clone()));
+        app.manage(QueryWorker::spawn(app.handle().clone(), db.clone()));
+        let worker = app.state::<QueryWorker>();
+        let (ready, ready_rx) = oneshot::channel();
+        let (resume, resume_rx) = oneshot::channel();
+        CONFIRMATION_TEST_HOOK.lock().unwrap().insert(owner.into(), (ready, resume_rx));
+        assert!(worker.request_confirmation(owner, property, tx));
+        tokio::time::timeout(std::time::Duration::from_secs(5), ready_rx).await.unwrap().unwrap();
+        assert_eq!(worker.confirmation_phase(owner, property), Some("running"));
+        assert!(worker.request_confirmation(owner, "test:queued", tx));
+        assert_eq!(worker.confirmation_phase(owner, "test:queued"), Some("pending"));
+        worker.confirmations.lock().unwrap().insert((owner.into(), "test:suspended".into()),
+            Confirmation { requested: tx, running: false, failed: true, done: false });
+        worker.abort_handle.as_ref().unwrap().abort();
+        drop(resume);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if worker.sender.is_closed() && worker.confirmation_phase(owner, property).is_none()
+                    && worker.confirmation_phase(owner, "test:queued").is_none()
+                    && worker.pending_commands.load(Ordering::Acquire) == 0
+                    && worker.active_entity.lock().unwrap().is_none() { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("worker shutdown must release accepted and queued work");
+        assert_eq!(worker.confirmation_phase(owner, "test:suspended"), Some("failed"));
+        for _ in 0..5 {
+            assert!(!worker.request_confirmation(owner, "test:suspended", tx + 1));
+            assert!(!worker.request_confirmation(owner, property, tx + 1));
+        }
+        assert!(app.state::<crate::commands::formula_worker::FormulaWorker>().field_phase(owner, property).is_none());
+        let fresh = tauri::test::mock_app();
+        fresh.manage(QueryWorker::spawn(fresh.handle().clone(), db));
+        let new_worker = fresh.state::<QueryWorker>();
+        let conn = Connection::open(&path).unwrap();
+        assert!(new_worker.confirm_visible_query(&conn, owner, property, crate::owl::current_snapshot_tx(&conn).unwrap()));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if query_view_state(&conn, owner, property, &config).unwrap() == "empty"
+                    && new_worker.confirmation_phase(owner, property).is_none() { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("new worker must recover the unconfirmed query");
+    }
+
+    #[tokio::test]
+    async fn failed_confirmation_stays_suspended_when_worker_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("failed-confirmation.sqlite");
+        let mut conn = foundation_core::eavto::test_helpers::setup_test_db();
+        let (owner, property) = ("test:failure-owner", "test:failure-query");
+        let definition = r#"{"targetClass":"test:Target","filters":[{"propertyIri":"test:eligible","operator":"exists"}]}"#;
+        let config = query_property::parse_query_config(definition).unwrap();
+        let link = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        let literal = |value: &str| Triple::new(property, "foundation:queryConfig", Object::Literal {
+            value: value.into(), datatype: Some("xsd:string".into()), language: None,
+        });
+        crate::owl::assert_raw_triples(&mut conn, &[link(owner, "rdf:type", "test:Owner"),
+            link(property, "rdfs:domain", "test:Owner"), literal(definition)], "test").unwrap();
+        let tx = crate::owl::current_snapshot_tx(&conn).unwrap();
+        assert!(commit_fixture_query_result(&mut conn, owner, property, &config, tx, &[]).unwrap());
+        for n in 0..65 {
+            crate::owl::assert_raw_triples(&mut conn, &[link(&format!("test:failure-other{n}"), "test:eligible", "test:yes")], "test").unwrap();
+        }
+        conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
+        drop(conn);
+        let db = foundation_core::eavto::test_helpers::open_isolated_fixture_executor(&path).unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(QueryWorker::spawn(app.handle().clone(), db.clone()));
+        let worker = app.state::<QueryWorker>();
+        let mut conn = Connection::open(&path).unwrap();
+        let (ready, ready_rx) = oneshot::channel();
+        let (resume, resume_rx) = oneshot::channel();
+        CONFIRMATION_TEST_HOOK.lock().unwrap().insert(owner.into(), (ready, resume_rx));
+        assert!(worker.confirm_visible_query(&conn, owner, property, crate::owl::current_snapshot_tx(&conn).unwrap()));
+        tokio::time::timeout(std::time::Duration::from_secs(5), ready_rx).await.unwrap().unwrap();
+        crate::owl::assert_raw_triples(&mut conn, &[literal("invalid query")], "test").unwrap();
+        resume.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while worker.confirmation_phase(owner, property) != Some("failed") {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("the failed evaluation must suspend confirmation");
+        for _ in 0..5 {
+            assert!(!worker.request_confirmation(owner, property, crate::owl::current_snapshot_tx(&conn).unwrap()));
+            assert_eq!(worker.confirmation_phase(owner, property), Some("failed"));
+        }
+        worker.abort_handle.as_ref().unwrap().abort();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !worker.sender.is_closed() { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+        }).await.unwrap();
+        assert_eq!(worker.confirmation_phase(owner, property), Some("failed"));
+        assert!(!worker.request_confirmation(owner, property, crate::owl::current_snapshot_tx(&conn).unwrap()));
+        crate::owl::assert_raw_triples(&mut conn, &[literal(definition)], "test").unwrap();
+        let fresh = tauri::test::mock_app();
+        fresh.manage(QueryWorker::spawn(fresh.handle().clone(), db));
+        let new_worker = fresh.state::<QueryWorker>();
+        assert!(new_worker.confirm_visible_query(&conn, owner, property, crate::owl::current_snapshot_tx(&conn).unwrap()));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if query_view_state(&conn, owner, property, &config).unwrap() == "empty"
+                    && new_worker.confirmation_phase(owner, property).is_none() { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("a new worker should recover after the definition is fixed");
+    }
+
+    #[tokio::test]
+    async fn confirmation_covers_relevant_change_during_evaluation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("confirmation-race.sqlite");
+        let mut initial = foundation_core::eavto::test_helpers::setup_test_db();
+        let owner = "test:confirmation-race-owner";
+        let property = "test:confirmation-race-query";
+        let definition = r#"{"targetClass":"test:Target","filters":[{"propertyIri":"test:eligible","operator":"exists"}]}"#;
+        let config = query_property::parse_query_config(definition).unwrap();
+        let link = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        crate::owl::assert_raw_triples(&mut initial, &[
+            link(owner, "rdf:type", "test:Owner"),
+            link(property, "rdfs:domain", "test:Owner"),
+            Triple::new(property, "foundation:queryConfig", Object::Literal {
+                value: definition.into(), datatype: Some("xsd:string".into()), language: None,
+            }),
+        ], "test").unwrap();
+        let tx = crate::owl::current_snapshot_tx(&initial).unwrap();
+        assert!(commit_fixture_query_result(&mut initial, owner, property, &config, tx, &[]).unwrap());
+        for n in 0..65 {
+            crate::owl::assert_raw_triples(&mut initial, &[link(&format!("test:race-other{n}"), "test:eligible", "test:yes")], "test").unwrap();
+        }
+        let tx = crate::owl::current_snapshot_tx(&initial).unwrap();
+        initial.execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
+        drop(initial);
+        let db = foundation_core::eavto::test_helpers::open_isolated_fixture_executor(&path).unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(QueryWorker::spawn(app.handle().clone(), db));
+        let worker = app.state::<QueryWorker>();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        CONFIRMATION_TEST_HOOK.lock().unwrap().insert(owner.into(), (ready_tx, resume_rx));
+        assert!(worker.request_confirmation(owner, property, tx));
+        tokio::time::timeout(std::time::Duration::from_secs(5), ready_rx).await.unwrap().unwrap();
+        assert_eq!(worker.confirmation_phase(owner, property), Some("running"));
+        let mut conn = Connection::open(&path).unwrap();
+        crate::owl::assert_raw_triples(&mut conn, &[
+            link("test:confirmation-race-target", "rdf:type", "test:Target"),
+            link("test:confirmation-race-target", "test:eligible", "test:yes"),
+        ], "test").unwrap();
+        let newer = crate::owl::current_snapshot_tx(&conn).unwrap();
+        worker.note_confirmation_revision(owner, property, newer);
+        assert!(worker.request_confirmation(owner, property, newer));
+        resume_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while worker.confirmation_phase(owner, property).is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(query_view_state(&conn, owner, property, &config).unwrap(), "current");
+        assert_eq!(crate::owl::get_all_iri_properties(&conn, owner, property).unwrap(), vec!["test:confirmation-race-target"]);
+    }
+
+    #[test]
+    fn widget_race_uses_normal_event_once_and_covers_new_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("widget-event-race.sqlite");
+        let mut conn = foundation_core::eavto::test_helpers::setup_test_db();
+        let (owner, property) = ("test:ipc-race-owner", "test:ipc-race-query");
+        let definition = r#"{"targetClass":"test:Target","filters":[{"propertyIri":"test:eligible","operator":"exists"}]}"#;
+        let link = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        crate::owl::assert_raw_triples(&mut conn, &[
+            link("test:Owner", "rdf:type", "owl:Class"), link(owner, "rdf:type", "test:Owner"),
+            link(property, "rdf:type", "owl:ObjectProperty"), link(property, "rdfs:domain", "test:Owner"),
+            link(property, "rdfs:range", "test:Target"),
+            Triple::new(property, "foundation:queryConfig", Object::Literal {
+                value: definition.into(), datatype: Some("xsd:string".into()), language: None,
+            }),
+        ], "test").unwrap();
+        let tx = crate::owl::current_snapshot_tx(&conn).unwrap();
+        crate::core_ontology::materialization::record_observation(&mut conn, owner, property, tx, "query_empty").unwrap();
+        for n in 0..65 {
+            crate::owl::assert_raw_triples(&mut conn, &[link(&format!("test:ipc-race-other{n}"), "test:eligible", "test:yes")], "test").unwrap();
+        }
+        conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
+        drop(conn);
+        let db = foundation_core::eavto::test_helpers::open_isolated_fixture_executor(&path).unwrap();
+        let (started, started_rx) = oneshot::channel();
+        let (start, start_rx) = oneshot::channel();
+        let app = tauri::test::mock_builder().manage(db.clone())
+            .manage(QueryWorkerStartHook(Mutex::new(Some((started, start_rx)))))
+            .invoke_handler(tauri::generate_handler![crate::commands::entity::widget_inspector__get_entity_property_snapshot])
+            .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+        app.manage(crate::commands::formula_worker::FormulaWorker::spawn(app.handle().clone(), db.clone()));
+        app.manage(QueryWorker::spawn(app.handle().clone(), db));
+        tauri::async_runtime::block_on(async { tokio::time::timeout(std::time::Duration::from_secs(5), started_rx).await.unwrap().unwrap() });
+        let worker = app.state::<QueryWorker>();
+        worker.enqueue(WorkerCommand::Enqueue { entity_iri: owner.into(), written_predicates: vec![], written_facts: None,
+            force_reload: false, barrier_id: None, correlations: vec![] }).unwrap();
+        let window = tauri::WebviewWindowBuilder::new(&app, "event-race", Default::default()).build().unwrap();
+        let read = || {
+            let req = tauri::webview::InvokeRequest {
+                cmd: "widget_inspector__get_entity_property_snapshot".into(), callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1), url: "tauri://localhost".parse().unwrap(),
+                body: tauri::ipc::InvokeBody::Json(serde_json::json!({"entityIri":owner,"propertyIris":[property]})),
+                headers: Default::default(), invoke_key: tauri::test::INVOKE_KEY.into(),
+            };
+            let body = tauri::test::get_ipc_response(&window, req).unwrap().deserialize::<String>().unwrap();
+            let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+            value["properties"][0]["calculationState"].as_str().unwrap().to_owned()
+        };
+        let queued_state = read();
+        assert_eq!(queued_state, "pending");
+        assert_eq!(worker.pending_commands.load(Ordering::Acquire), 2);
+        CONFIRMATION_EVALUATIONS.lock().unwrap().insert(owner.into(), 0);
+        let (ready, ready_rx) = oneshot::channel();
+        let (resume, resume_rx) = oneshot::channel();
+        CONFIRMATION_TEST_HOOK.lock().unwrap().insert(owner.into(), (ready, resume_rx));
+        start.send(()).unwrap();
+        tauri::async_runtime::block_on(async { tokio::time::timeout(std::time::Duration::from_secs(5), ready_rx).await.unwrap().unwrap() });
+        let mut conn = Connection::open(&path).unwrap();
+        crate::owl::assert_raw_triples(&mut conn, &[
+            link("test:ipc-race-target", "rdf:type", "test:Target"),
+            link("test:ipc-race-target", "test:eligible", "test:yes"),
+        ], "test").unwrap();
+        let running_state = read();
+        assert_eq!(running_state, "running", "active normal work must take precedence over a queued confirmation");
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut node = Command::new("node").current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args(["--input-type=module", "-e", "import { calculationLabel } from '../src/lib/calculationDisplay.js'; import { readFileSync } from 'node:fs'; console.log(JSON.stringify(JSON.parse(readFileSync(0,'utf8')).map(s=>calculationLabel(s,false))));"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        node.stdin.take().unwrap().write_all(serde_json::json!([queued_state, running_state]).to_string().as_bytes()).unwrap();
+        let labels = node.wait_with_output().unwrap();
+        assert!(labels.status.success());
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&labels.stdout).unwrap(), serde_json::json!(["Aguardando cálculo", "Calculando…"]));
+        resume.send(()).unwrap();
+        let started = std::time::Instant::now();
+        while read() != "current" {
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(crate::owl::get_all_iri_properties(&conn, owner, property).unwrap(), vec!["test:ipc-race-target"]);
+        let count = CONFIRMATION_EVALUATIONS.lock().unwrap().remove(owner).unwrap();
+        assert_eq!(count, 2, "the normal event should evaluate N and retry N+1, without another query evaluation");
+    }
+
+    #[test]
+    fn widget_read_after_accepted_worker_shutdown_is_unconfirmed_and_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("widget-closed.sqlite");
+        let mut conn = foundation_core::eavto::test_helpers::setup_test_db();
+        let (owner, property) = ("test:ipc-close-owner", "test:ipc-close-query");
+        let definition = r#"{"targetClass":"test:Target","filters":[{"propertyIri":"test:eligible","operator":"exists"}]}"#;
+        let link = |s: &str, p: &str, o: &str| Triple::new(s, p, Object::Iri(o.into()));
+        crate::owl::assert_raw_triples(&mut conn, &[
+            link("test:Owner", "rdf:type", "owl:Class"), link(owner, "rdf:type", "test:Owner"),
+            link(property, "rdf:type", "owl:ObjectProperty"), link(property, "rdfs:domain", "test:Owner"),
+            link(property, "rdfs:range", "test:Target"),
+            Triple::new(property, "foundation:queryConfig", Object::Literal {
+                value: definition.into(), datatype: Some("xsd:string".into()), language: None,
+            }),
+        ], "test").unwrap();
+        let tx = crate::owl::current_snapshot_tx(&conn).unwrap();
+        crate::core_ontology::materialization::record_observation(&mut conn, owner, property, tx, "query_empty").unwrap();
+        for n in 0..65 {
+            crate::owl::assert_raw_triples(&mut conn, &[link(&format!("test:ipc-close-other{n}"), "test:eligible", "test:yes")], "test").unwrap();
+        }
+        conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
+        drop(conn);
+        let db = foundation_core::eavto::test_helpers::open_isolated_fixture_executor(&path).unwrap();
+        let (started, started_rx) = oneshot::channel();
+        let (_start, start_rx) = oneshot::channel();
+        let app = tauri::test::mock_builder().manage(db.clone())
+            .manage(QueryWorkerStartHook(Mutex::new(Some((started, start_rx)))))
+            .invoke_handler(tauri::generate_handler![crate::commands::entity::widget_inspector__get_entity_property_snapshot])
+            .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+        app.manage(crate::commands::formula_worker::FormulaWorker::spawn(app.handle().clone(), db.clone()));
+        app.manage(QueryWorker::spawn(app.handle().clone(), db.clone()));
+        tauri::async_runtime::block_on(async { tokio::time::timeout(std::time::Duration::from_secs(5), started_rx).await.unwrap().unwrap() });
+        let window = tauri::WebviewWindowBuilder::new(&app, "close-widget", Default::default()).build().unwrap();
+        let read = |window: &tauri::WebviewWindow<tauri::test::MockRuntime>| {
+            let req = tauri::webview::InvokeRequest {
+                cmd: "widget_inspector__get_entity_property_snapshot".into(), callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1), url: "tauri://localhost".parse().unwrap(),
+                body: tauri::ipc::InvokeBody::Json(serde_json::json!({"entityIri":owner,"propertyIris":[property]})),
+                headers: Default::default(), invoke_key: tauri::test::INVOKE_KEY.into(),
+            };
+            let body = tauri::test::get_ipc_response(window, req).unwrap().deserialize::<String>().unwrap();
+            let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+            value["properties"][0]["calculationState"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(read(&window), "pending");
+        let worker = app.state::<QueryWorker>();
+        assert_eq!(worker.pending_commands.load(Ordering::Acquire), 1);
+        worker.abort_handle.as_ref().unwrap().abort();
+        let started = std::time::Instant::now();
+        while !worker.sender.is_closed() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for _ in 0..5 { assert_eq!(read(&window), "unknown"); }
+        assert_eq!(worker.confirmation_phase(owner, property), None);
+        assert_eq!(worker.pending_commands.load(Ordering::Acquire), 0);
+        assert!(worker.active_entity.lock().unwrap().is_none());
+        let fresh = tauri::test::mock_builder().manage(db.clone())
+            .invoke_handler(tauri::generate_handler![crate::commands::entity::widget_inspector__get_entity_property_snapshot])
+            .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+        fresh.manage(crate::commands::formula_worker::FormulaWorker::spawn(fresh.handle().clone(), db.clone()));
+        fresh.manage(QueryWorker::spawn(fresh.handle().clone(), db));
+        let fresh_window = tauri::WebviewWindowBuilder::new(&fresh, "recovered-widget", Default::default()).build().unwrap();
+        let started = std::time::Instant::now();
+        while read(&fresh_window) != "empty" {
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[tokio::test]
@@ -1885,6 +2560,8 @@ mod tests {
                 "query worker initial cache load failed: fixture".into(),
             ))),
             direct_filter_predicates: Arc::new(RwLock::new(HashSet::new())),
+            confirmations: Arc::new(Mutex::new(HashMap::new())),
+            abort_handle: None,
         };
         let result = worker
             .await_drained(
@@ -1916,6 +2593,8 @@ mod tests {
             active_entity: Arc::new(Mutex::new(None)),
             startup_error: Arc::new(Mutex::new(None)),
             direct_filter_predicates: Arc::new(RwLock::new(HashSet::new())),
+            confirmations: Arc::new(Mutex::new(HashMap::new())),
+            abort_handle: None,
         };
         app.manage(worker);
 
@@ -2638,6 +3317,8 @@ mod tests {
             pending_commands: Arc::new(AtomicUsize::new(0)), active_entity: Arc::new(Mutex::new(None)),
             startup_error: Arc::new(Mutex::new(None)),
             direct_filter_predicates: Arc::new(RwLock::new(HashSet::from(["test:owner".into()]))),
+            confirmations: Arc::new(Mutex::new(HashMap::new())),
+            abort_handle: None,
         };
         let triples = vec![
             crate::eavto::WrittenTriple { subject: "test:message".into(), predicate: "test:owner".into(), object_iri: Some("test:ownerA".into()), object_value: None, tx: 1 },
@@ -3122,4 +3803,16 @@ pub(super) async fn evaluate_test_owner<R: Runtime>(
         None,
     )
     .await
+}
+
+#[cfg(test)]
+pub(crate) fn qa_count_evaluations(owner:&str, reset:bool) ->usize {
+    let mut data=CONFIRMATION_EVALUATIONS.lock().unwrap();
+    if reset {data.insert(owner.to_string(), 0);}
+    *data.get(owner).unwrap()
+}
+
+#[cfg(test)]
+pub(crate) async fn qa_confirm_source_only(db:&DbExecutor,owner:&str,field:&str) {
+    refresh_query_result(db,owner,field).await.unwrap();
 }
